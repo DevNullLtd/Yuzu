@@ -289,9 +289,6 @@ private:
     /// counts), since the edit replaces that set.
     [[nodiscard]] guardian::AuditFact baseline_edit_fact(const std::string& baseline_id,
                                                          const httplib::Request& req) const;
-    /// The set a deploy of this Baseline would persist and then push: its live members together
-    /// with every already-deployed member.
-    [[nodiscard]] guardian::AuditFact deploy_set_fact(const std::string& baseline_id) const;
 
     // -- Dependency pointers (stored by register_routes) -----------------------
     AuthFn auth_fn_;

@@ -1610,7 +1610,7 @@ template <class AuditFn>
 
 /// The set `ids` resolves to in `rules`, judged. A dangling id (a rule deleted after it was saved
 /// into a member list or a deployed snapshot) is dropped by the same filter the fan-out uses, so
-/// deploy, edit and push judge the one set; an empty or all-dangling set is not admitted.
+/// create and edit judge the set the fan-out would send; an empty or all-dangling set is not admitted.
 bool ids_admitted(const std::vector<GuaranteedStateRuleRow>& rules,
                   const std::unordered_set<std::string>& ids) {
     return guardian::audit_set_admitted(guardian::filter_deployed_members(rules, ids));
@@ -1676,23 +1676,6 @@ guardian::AuditFact GuardianRoutes::baseline_edit_fact(const std::string& baseli
     // Baseline holds nothing to drop.
     return fact_of(posted_guards_admitted(*rules, req) &&
                    guardian::rules_are_audit_only(guardian::filter_deployed_members(*rules, ids)));
-}
-
-guardian::AuditFact GuardianRoutes::deploy_set_fact(const std::string& baseline_id) const {
-    if (!baseline_store_ || !baseline_store_->is_open() || !store_ || !store_->is_open())
-        return guardian::AuditFact::kUnreadable;
-    const auto members = baseline_store_->get_members_checked(baseline_id);
-    const auto deployed = baseline_store_->deployed_member_rule_ids();
-    const auto rules = store_->list_rules();
-    if (!members || !deployed || !rules)
-        return guardian::AuditFact::kUnreadable;
-    std::unordered_set<std::string> ids(members->begin(), members->end());
-    // Deploying a Baseline whose own member set is empty (or all dangling) would withdraw its
-    // guards from the fleet: not a ticket-free act.
-    if (!ids_admitted(*rules, ids))
-        return guardian::AuditFact::kNeedsTicket;
-    ids.insert(deployed->begin(), deployed->end());
-    return fact_of(ids_admitted(*rules, ids));
 }
 
 void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
@@ -1860,82 +1843,6 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         return;
     }
 
-    // An audit-only admission (a supervised token's deploy, admitted without a ticket) holds only
-    // while the set this deploy PERSISTS is audit rules on allow-listed targets: judged here on
-    // the exact members about to be snapshotted, together with every already-deployed member
-    // (the push that follows sends their union), BEFORE anything is stored. The fan-out judges
-    // the send set once more.
-    if (const auto* admission = guardian::AuditOnlyAdmissionScope::current();
-        admission != nullptr && admission->audit_only()) {
-        const auto fact = deploy_set_fact(baseline_id);
-        if (fact == guardian::AuditFact::kUnreadable) {
-            (void)detail::emit_behavioral_audit(
-                audit_fn_, req, res, "guaranteed_state.baseline.deploy", "degraded",
-                "GuaranteedState", baseline_id, "audit-only admission could not read the set");
-            res.set_content(panel("Deploy failed: the set to deploy could not be checked. Nothing "
-                                  "was deployed. Retry."),
-                            "text/html; charset=utf-8");
-            return;
-        }
-        if (fact != guardian::AuditFact::kAuditOnly) {
-            (void)detail::emit_behavioral_audit(
-                audit_fn_, req, res, "guaranteed_state.baseline.deploy", "denied",
-                "GuaranteedState", baseline_id, "audit-only admission refused the deploy set");
-            res.set_content(panel("Deploy refused: the set to deploy holds a rule that is not an "
-                                  "audit-mode rule on an ordinary target. Nothing was deployed."),
-                            "text/html; charset=utf-8");
-            return;
-        }
-    }
-
-    // The row as it stands now, kept so an admitted deploy can be put back exactly if the set it
-    // wrote turns out not to be an audit set (see the re-judgement after the write below).
-    const Baseline prior = *b;
-    enum class PutBack { kRestored, kSuperseded, kFailed };
-    // Put the deploy back after an admission refused what this request just wrote. The store
-    // restores in one conditional statement, only the columns a deploy sets and only while the row
-    // still holds THIS request's deploy. One retry on a store fault. The generation moves so the
-    // reconcile converges, EXCEPT when the row may still hold the refused set: moving it then
-    // would make the reconcile send that set. (A first attempt may have taken effect with its
-    // reply lost, so a failed restore reads the row once before deciding.)
-    const auto put_back = [&]() -> PutBack {
-        PutBack outcome = PutBack::kFailed;
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            const auto restored = baseline_store_->restore_deploy_if_unchanged(prior, *b);
-            if (!restored)
-                continue;
-            outcome = *restored ? PutBack::kRestored : PutBack::kSuperseded;
-            break;
-        }
-        if (outcome == PutBack::kFailed) {
-            const auto stored = baseline_store_->get_baseline(baseline_id);
-            if (stored && (stored->deployed_snapshot != b->deployed_snapshot ||
-                           stored->deployed_at != b->deployed_at ||
-                           stored->deployed_by != b->deployed_by))
-                outcome = PutBack::kSuperseded; // it no longer holds this deploy
-        }
-        if (store_ && outcome != PutBack::kFailed)
-            store_->bump_policy_generation();
-        if (outcome == PutBack::kFailed)
-            spdlog::error("Guardian deploy: Baseline {} could not be put back after an audit-only "
-                          "refusal; its stored snapshot is not covered by the admission",
-                          ::yuzu::log_key_token(baseline_id));
-        return outcome;
-    };
-    const auto put_back_words = [](PutBack r) -> std::string {
-        switch (r) {
-        case PutBack::kRestored:
-            return "the Baseline was put back";
-        case PutBack::kSuperseded:
-            return "the Baseline no longer held this request's deploy (another request changed "
-                   "it, or an earlier restore attempt took effect) and was left as it is";
-        case PutBack::kFailed:
-            break;
-        }
-        return "RESTORE FAILED: the stored snapshot is not covered by the admission, re-deploy "
-               "with a ticket or delete the Baseline";
-    };
-
     // Mark deployed (lifecycle + deploy stamps). Re-deploy just refreshes them.
     b->lifecycle = kBaselineDeployed;
     b->deployed_at = now_epoch_seconds();
@@ -1953,47 +1860,13 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         return; // 401 written: the gate's credential is gone, so nothing is deployed
     b->deployed_by = session->username;
     b->updated_by = session->username;
-    if (!admission_audit_ok(audit_fn_, req, res, "guaranteed_state.baseline.deploy", baseline_id))
-        return; // admitted without a ticket and the audit row could not be stored: 503, no change
-    if (auto r = baseline_store_->record_deploy(*b); !r) {
+    if (auto r = baseline_store_->update_baseline(*b); !r) {
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "failure", "GuaranteedState", baseline_id,
                                             "update failed: " + r.error());
         res.set_content(panel("Deploy failed: " + html_escape(r.error())),
                         "text/html; charset=utf-8");
         return;
-    }
-
-    // An audit-only admission is judged once more on what is now STORED, before the generation
-    // moves and before anything is sent: a rule that became an enforce rule between the first
-    // look and the write is caught here and the row is put back. This narrows the time the
-    // stored snapshot can hold a set the admission did not cover to the few statements between
-    // the write and the put-back; it does not remove it (the reconcile has no caller to judge,
-    // so the write is the one place the judgement can sit).
-    if (const auto* admission = guardian::AuditOnlyAdmissionScope::current();
-        admission != nullptr && admission->audit_only()) {
-      if (const auto fact = deploy_set_fact(baseline_id); fact != guardian::AuditFact::kAuditOnly) {
-        const bool unread = fact == guardian::AuditFact::kUnreadable;
-        const PutBack result = put_back();
-        (void)detail::emit_behavioral_audit(
-            audit_fn_, req, res, "guaranteed_state.baseline.deploy",
-            result == PutBack::kFailed ? "failure" : unread ? "degraded" : "denied", "GuaranteedState",
-            baseline_id,
-            std::string(unread ? "audit-only admission could not read the stored set; "
-                               : "audit-only admission refused the stored set; ") +
-                put_back_words(result));
-        res.set_content(
-            panel(result == PutBack::kFailed
-                      ? "Deploy refused, and the Baseline could not be put back: its stored set "
-                        "is not covered by the ticket-free admission. Re-deploy it with a ticket "
-                        "or delete it."
-                      : unread ? "Deploy failed: the stored set could not be checked. Nothing was "
-                               "sent. Retry."
-                             : "Deploy refused: a rule in the set to deploy is not an audit-mode "
-                               "rule on an ordinary target. Nothing was sent."),
-            "text/html; charset=utf-8");
-        return;
-    }
     }
 
     // Deploy changes the desired guard set WITHOUT mutating any rule, so bump the
@@ -2009,28 +1882,6 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     int pushed = -1;
     if (push_fn_)
         pushed = push_fn_(/*scope=*/"", /*full_sync=*/true);
-
-    // -4: an audit-only admission was in force and the set the fan-out resolved held a rule that
-    // is not an audit rule on an allow-listed target (the rules changed after the pre-persist
-    // judgement above). Nothing was sent; say so instead of "push not wired".
-    if (pushed == guardian::kPushAuditOnlyRefused) {
-        // The generation has already moved, so the put-back moves it again: the reconcile then
-        // converges the agents to the set that was in force before this deploy.
-        const PutBack result = put_back();
-        (void)detail::emit_behavioral_audit(
-            audit_fn_, req, res, "guaranteed_state.baseline.deploy",
-            result == PutBack::kFailed ? "failure" : "denied", "GuaranteedState", baseline_id,
-            "audit-only admission refused the send set; nothing sent; " + put_back_words(result));
-        res.set_content(
-            panel(result == PutBack::kFailed
-                      ? "Deploy refused and nothing was sent, but the Baseline could not be put "
-                        "back: its stored set is not covered by the ticket-free admission. "
-                        "Re-deploy it with a ticket or delete it."
-                      : "Deploy refused and nothing was sent: the set to send holds a rule that "
-                        "is not an audit-mode rule on an ordinary target."),
-            "text/html; charset=utf-8");
-        return;
-    }
 
     // Gate 2 LOW2: -2 is "a store read degraded" (a rule, deployed-set, tag, property or
     // group-membership read; distinct from -1 "not wired / other push failure"). The
@@ -3293,7 +3144,7 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                     // Render-only capability probe, once per page load: a scratch response
                     // absorbs perm_fn_'s 403 so a denial never touches the real one.
                     // A supervised-tier token is ticketed on both pairs on this
-                    // transport (a render is not one of the five audit-only routes); the hint
+                    // transport (a render is not one of the three audit-only routes); the hint
                     // answers from the session so the probe writes no auth.approval_required
                     // row (mcp::approval_gated_hint).
                     std::string tier;
@@ -3465,21 +3316,10 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
     sink.Post(R"(/fragments/guardian/baseline/([A-Za-z0-9._\-]+)/deploy)",
              [this](const httplib::Request& req, httplib::Response& res) {
                  const std::string id = req.matches[1].str();
-                 std::optional<auth::Session> who;
                  if (deny_service_scoped_mutation_(req, res, "Push",
-                                                   "guaranteed_state.baseline.deploy", id, &who))
+                                                   "guaranteed_state.baseline.deploy", id))
                      return;
                  if (deny_cross_origin_(req, res, "guaranteed_state.baseline.deploy", id)) return;
-                 // Audit-only admission, supervised token only: the fact covers the set this
-                 // deploy persists and pushes; deploy_baseline and the fan-out judge it again on
-                 // the very rows they use.
-                 std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
-                 if (who && who->mcp_tier == "supervised")
-                     audit_only_scope.emplace(guardian::AuditOnlyRoute::kBaselineDeploy,
-                                              may_read_guardian_(req)
-                                                  ? deploy_set_fact(id)
-                                                  : guardian::AuditFact::kNeedsTicket,
-                                              /*require_all_audit=*/true);
                  if (!perm_fn_(req, res, "GuaranteedState", "Push")) return;
                  deploy_baseline(req, res, id);
              });
@@ -3507,8 +3347,8 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                  if (deny_cross_origin_(req, res, "guaranteed_state.baseline.update", id)) return;
                  // Audit-only admission, supervised token only (see the create route above). An edit
                  // replaces the member set, so both the posted guards and the members the baseline
-                 // holds now must be audit-only: no enforce member is dropped. An edit sends nothing, so the other
-                 // deployed Baselines are judged at deploy and push only.
+                 // holds now must be audit-only: no enforce member is dropped. An edit sends nothing: the change
+                 // reaches devices only through a deploy, which takes a ticket.
                  std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
                  if (who && who->mcp_tier == "supervised")
                      audit_only_scope.emplace(guardian::AuditOnlyRoute::kBaselineEdit,

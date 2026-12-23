@@ -3399,12 +3399,12 @@ TEST_CASE("AuthRoutes::require_tier_policy - a call the handler could not judge 
     session.mcp_tier = "supervised";
     httplib::Request req;
     req.method = "POST";
-    req.path = "/api/v1/guaranteed-state/push";
+    req.path = "/api/v1/guaranteed-state/rules";
     httplib::Response res;
     yuzu::server::guardian::AuditOnlyAdmissionScope scope(
-        yuzu::server::guardian::AuditOnlyRoute::kPush,
-        yuzu::server::guardian::AuditFact::kUnreadable, true);
-    CHECK_FALSE(ar.require_tier_policy(req, res, session, "GuaranteedState", "Push", true));
+        yuzu::server::guardian::AuditOnlyRoute::kRuleCreate,
+        yuzu::server::guardian::AuditFact::kUnreadable);
+    CHECK_FALSE(ar.require_tier_policy(req, res, session, "GuaranteedState", "Write", true));
     CHECK(res.status == 503);
     CHECK(res.body.find("retry_after_ms") != std::string::npos);
 
@@ -3417,7 +3417,7 @@ TEST_CASE("AuthRoutes::require_tier_policy - a call the handler could not judge 
     REQUIRE(raw.has_value());
     req.set_header("Authorization", "Bearer " + *raw);
     httplib::Response scoped;
-    CHECK(ar.require_scoped_permission_outcome(req, scoped, "GuaranteedState", "Push",
+    CHECK(ar.require_scoped_permission_outcome(req, scoped, "GuaranteedState", "Write",
                                                     "agent-1") == ScopedGateOutcome::Unavailable);
     CHECK(scoped.status == 503);
 

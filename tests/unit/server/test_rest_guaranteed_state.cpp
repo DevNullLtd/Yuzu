@@ -14771,8 +14771,8 @@ TEST_CASE("REST gs.rules create: a supervised token needs no ticket for an expli
     CHECK(cookie->status == 201);
 }
 
-TEST_CASE("REST gs.push: a supervised token needs no ticket when every deployed rule is audit-only, "
-          "and is refused when the deployed set holds an enforce rule or cannot be read",
+TEST_CASE("REST gs.push: a supervised token is ticketed even when every deployed rule is "
+          "audit-only",
           "[pg][rest][guaranteed_state][push][audit_only][security]") {
     RestGsHarness h;
     h.mirror_supervised_gate = true;
@@ -14801,11 +14801,6 @@ TEST_CASE("REST gs.push: a supervised token needs no ticket when every deployed 
     h.session_mcp_tier = "supervised";
 
     deploy("bl-audit", {"r-a"});
-    auto ok = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
-    REQUIRE(ok);
-    CHECK(ok->status == 202);
-
-    deploy("bl-enforce", {"r-e"});
     auto refused = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
     REQUIRE(refused);
     CHECK(refused->status == 403);
@@ -14817,10 +14812,9 @@ TEST_CASE("REST gs.push: a supervised token needs no ticket when every deployed 
     CHECK(cookie->status == 202);
 }
 
-TEST_CASE("REST gs.rules create and push: an admitted ticket-free call writes its attempted row "
-          "with the admission marker first, is refused when that row cannot be stored, and an "
-          "empty deployed set is not admitted",
-          "[pg][rest][guaranteed_state][create][push][audit_only][security]") {
+TEST_CASE("REST gs.rules create: an admitted ticket-free call writes its attempted row with the "
+          "admission marker first and is refused when that row cannot be stored",
+          "[pg][rest][guaranteed_state][create][audit_only][security]") {
     RestGsHarness h;
     h.mirror_supervised_gate = true;
     REQUIRE(h.baseline_store != nullptr);
@@ -14849,35 +14843,13 @@ TEST_CASE("REST gs.rules create and push: an admitted ticket-free call writes it
     CHECK_FALSE(none->has_value());
     h.audit_succeeds = true;
 
-    // Push with nothing deployed: not admitted (an empty set would converge agents to no guards).
-    nlohmann::json push = {{"full_sync", true}};
-    auto empty = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
-    REQUIRE(empty);
-    CHECK(empty->status == 403);
-
-    // Push of an audit-only deployed set carries the marker on its attempted row.
-    Baseline b;
-    b.baseline_id = "bl-audit";
-    b.name = "bl-audit";
-    REQUIRE(h.baseline_store->create_baseline(b));
-    REQUIRE(h.baseline_store->set_members("bl-audit", {"r-a"}));
-    auto got = h.baseline_store->get_baseline("bl-audit");
-    REQUIRE(got.has_value());
-    got->lifecycle = kBaselineDeployed;
-    got->deployed_snapshot = nlohmann::json(std::vector<std::string>{"r-a"}).dump();
-    REQUIRE(h.baseline_store->update_baseline(*got));
-    auto pushed = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
-    REQUIRE(pushed);
-    CHECK(pushed->status == 202);
-    CHECK(marked("guaranteed_state.push"));
-
-    // An operator-tier-free caller (untiered) writes no marker row.
+    // An untiered caller writes no marker row.
     h.audit_log.clear();
     h.session_mcp_tier.clear();
-    auto cookie = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
+    auto cookie = h.sink.Post("/api/v1/guaranteed-state/rules", audit_rule_body("r-c", "C").dump());
     REQUIRE(cookie);
-    CHECK(cookie->status == 202);
-    CHECK_FALSE(marked("guaranteed_state.push"));
+    CHECK(cookie->status == 201);
+    CHECK_FALSE(marked("guaranteed_state.rule.create"));
 }
 
 TEST_CASE("REST gs.rules create: a supervised token cannot re-use a rule id a deployed Baseline "

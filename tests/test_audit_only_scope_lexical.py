@@ -10,20 +10,15 @@ mirror site that asks a different question, or a fan-out that stopped reading it
 green. This pins, on comment-stripped text:
 
   1. `AuditOnlyAdmissionScope` is CONSTRUCTED (a declaration or an `.emplace(`) only in
-     rest_api_v1.cpp (the rule create and the push) and guardian_routes.cpp (Baseline create,
-     edit and deploy), one site per route enumerator, never on the heap, never anywhere else under server/core/src
+     rest_api_v1.cpp (the rule create) and guardian_routes.cpp (Baseline create and edit), one
+     site per route enumerator, never on the heap, never anywhere else under server/core/src
      except guardian_audit_only.{hpp,cpp}, which define it;
   2. each construction site is guarded by `mcp_tier == "supervised"` within the 900 characters
      before it (a non-supervised caller never gets a scope, and no pre-authorization parse);
   3. `rest_audit_only_admits(` is called exactly twice, both in auth_routes.cpp (the two mirror
      sites: require_tier_policy and require_scoped_permission_outcome), each directly after a
      `requires_approval(` call in the same condition;
-  4. `AuditOnlyAdmissionScope::current()` is read only in guardian_routes.cpp (the deploy's two
-     judgements: before it persists and on the stored set); the push fan-out in server.cpp asks
-     `push_set_refused_by_admission(` instead;
-  5. the fan-out returns `kPushAuditOnlyRefused` exactly once, in server.cpp, from the
-     `push_set_refused_by_admission(` check that follows the `filter_deployed_members(` call that
-     resolves the set it sends.
+  4. `AuditOnlyAdmissionScope::current()` is read nowhere outside the definers.
 
 Exit 0 when clean, 1 on any problem (listed).
 """
@@ -64,8 +59,8 @@ def read(name: str) -> str:
 CONSTRUCT = re.compile(r"AuditOnlyAdmissionScope\s*(?:\w+\s*[({]|>?\s*\w+\s*;)|\.emplace\(\s*guardian::AuditOnlyRoute::(\w+)")
 ROUTE_ARG = re.compile(r"guardian::AuditOnlyRoute::(k\w+)")
 ALLOWED_SITES = {
-    "rest_api_v1.cpp": {"kRuleCreate", "kPush"},
-    "guardian_routes.cpp": {"kBaselineCreate", "kBaselineEdit", "kBaselineDeploy"},
+    "rest_api_v1.cpp": {"kRuleCreate"},
+    "guardian_routes.cpp": {"kBaselineCreate", "kBaselineEdit"},
 }
 DEFINERS = {"guardian_audit_only.hpp", "guardian_audit_only.cpp"}
 
@@ -91,7 +86,7 @@ def problems() -> list[str]:
                 out.append(f'{name}: the {route} scope is not guarded by mcp_tier == "supervised"')
         # a direct declaration (not an emplace into an optional) is also a construction
         for m in re.finditer(r"(?<![\w:])(?:guardian::)?AuditOnlyAdmissionScope\s+\w+\s*[({]", t):
-            out.append(f"{name}: declares an AuditOnlyAdmissionScope directly; the five handlers "
+            out.append(f"{name}: declares an AuditOnlyAdmissionScope directly; the three handlers "
                        "build it through a guarded std::optional emplace")
         # The scope is a stack-linked chain (each one restores its predecessor on destruction), so a
         # heap-held or moved scope could be destroyed out of order and leave a dangling pointer in
@@ -106,10 +101,10 @@ def problems() -> list[str]:
             out.append(f"{name}: calls rest_audit_only_admits( ({calls}x); only auth_routes.cpp may")
         # (4) reads of the scope
         reads = len(re.findall(r"AuditOnlyAdmissionScope::current\(\)", t))
-        if reads and name != "guardian_routes.cpp":
-            out.append(f"{name}: reads AuditOnlyAdmissionScope::current() ({reads}x); only the "
-                       "deploy (guardian_routes.cpp) may")
-    for route in ("kRuleCreate", "kPush", "kBaselineCreate", "kBaselineEdit", "kBaselineDeploy"):
+        if reads:
+            out.append(f"{name}: reads AuditOnlyAdmissionScope::current() ({reads}x); only "
+                       "guardian_audit_only.cpp may")
+    for route in ("kRuleCreate", "kBaselineCreate", "kBaselineEdit"):
         if seen_routes.get(route, 0) != 1:
             out.append(f"the {route} scope has {seen_routes.get(route, 0)} construction sites, want exactly 1")
 
@@ -119,31 +114,6 @@ def problems() -> list[str]:
         out.append("auth_routes.cpp: want exactly two rest_audit_only_admits( calls, each directly "
                    "after a requires_approval( call in the same condition")
 
-    srv = read("server.cpp")
-    if len(re.findall(r"AuditOnlyAdmissionScope::current\(\)", srv)) != 0:
-        out.append("server.cpp: the push fan-out must ask guardian::push_set_refused_by_admission() "
-                   "and must not read the scope itself")
-    calls = [m.start() for m in re.finditer(r"guardian::push_set_refused_by_admission\(", srv)]
-    refusals = [m.start() for m in re.finditer(r"return guardian::kPushAuditOnlyRefused;", srv)]
-    if len(calls) != 1 or len(refusals) != 1:
-        out.append("server.cpp: want exactly one push_set_refused_by_admission( call and exactly one "
-                   "`return guardian::kPushAuditOnlyRefused;`")
-    else:
-        filter_at = srv.rfind("filter_deployed_members(", 0, calls[0])
-        if filter_at < 0 or not calls[0] < refusals[0]:
-            out.append("server.cpp: the audit-only refusal must follow the filter_deployed_members( "
-                       "call that resolves the send set, and come from the push_set_refused_by_admission( check")
-    # The fan-out check reads the admission from the calling thread, so the push function must not
-    # hand the send to another thread before it.
-    if calls:
-        start = srv.rfind("guardian_push_fn_ = [this]", 0, calls[0])
-        if start < 0 or re.search(r"std::(?:thread|jthread|async|packaged_task)\b|\.detach\(|\b(?:submit|enqueue|post|dispatch_async)\(", srv[start:calls[0]]):
-            out.append("server.cpp: the push function must reach push_set_refused_by_admission( on "
-                       "the calling thread (no thread, async or pool hop before it)")
-    gr = read("guardian_routes.cpp")
-    if len(re.findall(r"AuditOnlyAdmissionScope::current\(\)", gr)) != 2:
-        out.append("guardian_routes.cpp: deploy_baseline must read the scope exactly twice: before it "
-                   "persists, and again on the stored set before the generation moves")
     return out
 
 

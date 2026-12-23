@@ -44,12 +44,6 @@ using PushIntentFn = std::function<bool(const std::vector<std::string>& targets)
 /// fan-out is called without a PushIntentFn.
 inline constexpr int kPushAuditRefused = -3;
 
-/// The fan-out's return when an audit-only admission (guardian_audit_only.hpp) is in force on the
-/// calling thread and the set the fan-out resolved to send holds a rule that is not an audit rule
-/// on an allow-listed target: nothing was sent. Only a supervised token's audit-only call can see
-/// it, because only those handlers build the scope; every other caller never gets -4.
-inline constexpr int kPushAuditOnlyRefused = -4;
-
 // ---------------------------------------------------------------------------
 // Two argument-level refusals of the operator push, decided before the push id is minted and before
 // the fan-out, one copy for REST and MCP (#5718, UP-103 and UP-10). Both are client-input refusals

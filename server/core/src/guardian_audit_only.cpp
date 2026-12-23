@@ -185,9 +185,6 @@ RoutePair pair_of(AuditOnlyRoute r) {
     case AuditOnlyRoute::kBaselineCreate:
     case AuditOnlyRoute::kBaselineEdit:
         return {"GuaranteedState", "Write"};
-    case AuditOnlyRoute::kBaselineDeploy:
-    case AuditOnlyRoute::kPush:
-        return {"GuaranteedState", "Push"};
     }
     return {"", ""}; // unreachable: no enumerator falls through; matches nothing
 }
@@ -386,17 +383,6 @@ bool rules_are_audit_only(std::span<const GuaranteedStateRuleRow> rules) {
     });
 }
 
-std::optional<std::string>
-push_set_refused_by_admission(std::span<const GuaranteedStateRuleRow> rules) {
-    const auto* scope = AuditOnlyAdmissionScope::current();
-    if (scope == nullptr || !scope->require_all_audit() || audit_set_admitted(rules))
-        return std::nullopt;
-    for (const auto& r : rules)
-        if (!judge_audit_only(r.enforcement_mode, r.spec_json).admitted())
-            return r.rule_id;
-    return std::string{};
-}
-
 bool admission_unreadable() noexcept {
     const auto* scope = AuditOnlyAdmissionScope::current();
     return scope != nullptr && scope->unreadable();
@@ -432,31 +418,21 @@ std::optional<AuditOnlyRoute> audit_only_route_for(std::string_view method, std:
         return std::nullopt;
     if (path == "/api/v1/guaranteed-state/rules")
         return AuditOnlyRoute::kRuleCreate;
-    if (path == "/api/v1/guaranteed-state/push")
-        return AuditOnlyRoute::kPush;
     if (path == "/fragments/guardian/baselines")
         return AuditOnlyRoute::kBaselineCreate;
     constexpr std::string_view kBaseline = "/fragments/guardian/baseline/";
     if (!path.starts_with(kBaseline))
         return std::nullopt;
     const auto rest = path.substr(kBaseline.size());
-    const auto slash = rest.find('/');
-    if (slash == std::string_view::npos)
-        return id_segment(rest) ? std::optional(AuditOnlyRoute::kBaselineEdit) : std::nullopt;
-    if (!id_segment(rest.substr(0, slash)))
-        return std::nullopt;
-    return rest.substr(slash) == "/deploy" ? std::optional(AuditOnlyRoute::kBaselineDeploy)
-                                           : std::nullopt;
+    return id_segment(rest) ? std::optional(AuditOnlyRoute::kBaselineEdit) : std::nullopt;
 }
 
 bool is_audit_only_route(std::string_view method, std::string_view path) {
     return audit_only_route_for(method, path).has_value();
 }
 
-AuditOnlyAdmissionScope::AuditOnlyAdmissionScope(AuditOnlyRoute route, AuditFact fact,
-                                                 bool require_all_audit)
-    : route_(route), fact_(fact), require_all_audit_(require_all_audit),
-      prev_(g_scope) {
+AuditOnlyAdmissionScope::AuditOnlyAdmissionScope(AuditOnlyRoute route, AuditFact fact)
+    : route_(route), fact_(fact), prev_(g_scope) {
     g_scope = this;
 }
 

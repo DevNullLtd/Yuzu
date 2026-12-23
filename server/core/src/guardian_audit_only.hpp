@@ -3,9 +3,10 @@
 // The audit-only Guardian admission for the supervised MCP tier.
 //
 // The supervised tier tickets every non-read pair (mcp_policy.hpp). ONE conditional exemption
-// stands beside the two closed exemption lists there: a supervised token may create, edit, deploy
-// and push Guardian rules WITHOUT a ticket when EVERYTHING the call creates, stores or sends is an
-// `audit` rule whose target is on the allow-list below. Audit mode writes nothing to a managed
+// stands beside the two closed exemption lists there: a supervised token may create Guardian rules
+// and create or edit Baselines WITHOUT a ticket when EVERYTHING the call creates or stores is an
+// `audit` rule whose target is on the allow-list below. Deploy and push are NOT exempt: what
+// reaches a device always takes a ticket. Audit mode writes nothing to a managed
 // target, but an audit rule still READS and reports (a registry rule returns the live value of
 // the key it names), so the mode alone is not enough: the target is bounded too, and the bound is
 // an ALLOW-list, because a deny-list of credential material can never be complete.
@@ -21,7 +22,7 @@
 //   3. `AuditOnlyAdmissionScope`, the request-scoped fact: computed by the handler BEFORE its gate
 //      runs, default "ticket required", absent means "ticket required".
 //
-// The scope is constructed ONLY by the five handlers named in the route table, pinned by
+// The scope is constructed ONLY by the three handlers named in the route table, pinned by
 // tests/test_audit_only_scope_lexical.py (a best-effort lexical backstop). EXTEND these, never
 // fork a second predicate or a second admission path. Branch order in the mirror is unchanged:
 // this sits inside the existing `requires_approval` call site, so the `mcp_tier` branch of
@@ -70,18 +71,11 @@ inline constexpr std::string_view kAdmissionMarker = "tier=supervised admission=
 /// SEND or a STORE must use `audit_set_admitted` below.
 [[nodiscard]] bool rules_are_audit_only(std::span<const GuaranteedStateRuleRow> rules);
 
-/// The push fan-out's own check, on the rows it is about to send. Engaged when an admission on
-/// this thread requires every sent rule to be an audit rule (the push and deploy handlers) and
-/// the set is not admitted; it holds the first refused rule's id (empty for an empty set).
-/// Disengaged otherwise, including for every caller of the fan-out that has no scope.
-[[nodiscard]] std::optional<std::string>
-push_set_refused_by_admission(std::span<const GuaranteedStateRuleRow> rules);
-
 /// The admission decision for a set of rules a ticket-free call would store or send: every rule
 /// must be admitted, and at least one must be enabled, deliverable and armable (an empty,
 /// all-dangling, all-disabled or unarmable set converges agents to no guards, which withdraws
 /// protection and so keeps its ticket). One definition for the
-/// rule-create, baseline create/edit/deploy and push sites, so they cannot disagree.
+/// rule-create and baseline create/edit sites, so they cannot disagree.
 [[nodiscard]] bool audit_set_admitted(std::span<const GuaranteedStateRuleRow> rules);
 
 /// Is this registry target on the allow-list? `hive`, `key` and `value_name` are the raw
@@ -132,29 +126,25 @@ enum class AuditOnlyRoute {
     kRuleCreate,      ///< POST /api/v1/guaranteed-state/rules                     GuaranteedState:Write
     kBaselineCreate,  ///< POST /fragments/guardian/baselines                      GuaranteedState:Write
     kBaselineEdit,    ///< POST /fragments/guardian/baseline/{id}                  GuaranteedState:Write
-    kBaselineDeploy,  ///< POST /fragments/guardian/baseline/{id}/deploy           GuaranteedState:Push
-    kPush,            ///< POST /api/v1/guaranteed-state/push                      GuaranteedState:Push
 };
 
-/// The route a (method, path) names, if it is one of the five; segment-boundary matching, never a
+/// The route a (method, path) names, if it is one of the three; segment-boundary matching, never a
 /// bare prefix test.
 [[nodiscard]] std::optional<AuditOnlyRoute> audit_only_route_for(std::string_view method,
                                                                  std::string_view path);
 
 /// RAII, thread-local, never copied or moved: a handler builds one after it has resolved the
-/// session (the three /fragments handlers also after their service-scope and cross-site
-/// denials; the REST rule-create and push handlers right after `auth_fn`, with the service-scope
-/// and cross-site refusals running inside and after the gate), with the verdict it computed from
-/// the request and the stores BEFORE calling its gate. `audit_only` false (or no scope at all) means "ticket
-/// required". `require_all_audit` makes the push fan-out refuse, on the set it is about to send,
-/// anything that is not admitted: the fan-out check is the authority, the pre-gate fact is only
-/// the fast first look.
+/// session (the two /fragments handlers also after their service-scope and cross-site denials;
+/// the REST rule-create handler right after `auth_fn`, with the service-scope and cross-site
+/// refusals running inside and after the gate), with the verdict it computed from the request and
+/// the stores BEFORE calling its gate. `audit_only` false (or no scope at all) means "ticket
+/// required".
 class AuditOnlyAdmissionScope {
 public:
-    AuditOnlyAdmissionScope(AuditOnlyRoute route, AuditFact fact, bool require_all_audit = false);
-    AuditOnlyAdmissionScope(AuditOnlyRoute route, bool audit_only, bool require_all_audit = false)
-        : AuditOnlyAdmissionScope(route, audit_only ? AuditFact::kAuditOnly : AuditFact::kNeedsTicket,
-                                  require_all_audit) {}
+    AuditOnlyAdmissionScope(AuditOnlyRoute route, AuditFact fact);
+    AuditOnlyAdmissionScope(AuditOnlyRoute route, bool audit_only)
+        : AuditOnlyAdmissionScope(route,
+                                  audit_only ? AuditFact::kAuditOnly : AuditFact::kNeedsTicket) {}
     ~AuditOnlyAdmissionScope();
     AuditOnlyAdmissionScope(const AuditOnlyAdmissionScope&) = delete;
     AuditOnlyAdmissionScope& operator=(const AuditOnlyAdmissionScope&) = delete;
@@ -162,7 +152,6 @@ public:
     [[nodiscard]] AuditOnlyRoute route() const noexcept { return route_; }
     [[nodiscard]] bool audit_only() const noexcept { return fact_ == AuditFact::kAuditOnly; }
     [[nodiscard]] bool unreadable() const noexcept { return fact_ == AuditFact::kUnreadable; }
-    [[nodiscard]] bool require_all_audit() const noexcept { return require_all_audit_; }
 
     /// The innermost scope on this thread, or nullptr.
     [[nodiscard]] static const AuditOnlyAdmissionScope* current() noexcept;
@@ -170,7 +159,6 @@ public:
 private:
     AuditOnlyRoute route_;
     AuditFact fact_;
-    bool require_all_audit_;
     const AuditOnlyAdmissionScope* prev_;
 };
 

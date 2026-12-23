@@ -75,7 +75,7 @@
                                      // the #3789 GET /api/executions precedent, not re-derived
 #include "guardian_order_json.hpp" // UP-14: the shared JSON of a device's ordering block
 #include "guardian_rule_body_shape.hpp" // SG-5: the one rule type table and value sets
-#include "guardian_audit_only.hpp" // the audit-only admission scope (supervised tier, five Guardian routes)
+#include "guardian_audit_only.hpp" // the audit-only admission scope (supervised tier, three Guardian routes)
 #include "guardian_rule_spec.hpp"
 #include "guardian_schema_registry.hpp"
 #include "http_route_sink.hpp"
@@ -21297,7 +21297,7 @@ void RestApiV1::register_routes(
     sink.Post("/api/v1/guaranteed-state/push", [auth_fn, perm_fn, audit_fn, step_up_fn,
                                                 guaranteed_state_store, baseline_store,
                                                 guardian_push_fn, deny_fleet_wide_service_scoped,
-                                                trusted_origins = csrf_trusted_origins_, may_read_guardian](
+                                                trusted_origins = csrf_trusted_origins_](
                                                     const httplib::Request& req,
                                                     httplib::Response& res) {
         // BLOCKING finding from external review (PR #3156): ITServiceOwner
@@ -21317,28 +21317,6 @@ void RestApiV1::register_routes(
         auto session = auth_fn(req, res);
         if (!session)
             return;
-        // The audit-only admission for a supervised token (guardian_audit_only.hpp): the fact is
-        // read from the stores BEFORE the gate, over the very set a push sends (the deployed
-        // Baseline members), and the fan-out judges that set again on the rows it sends. A read
-        // that fails, an unwired store and anything else the predicate cannot judge are "ticket
-        // required".
-        std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
-        if (session->mcp_tier == "supervised") {
-            auto fact = guardian::AuditFact::kUnreadable;
-            if (!may_read_guardian(req)) {
-                fact = guardian::AuditFact::kNeedsTicket;
-            } else if (guaranteed_state_store && baseline_store && baseline_store->is_open()) {
-                const auto all_rules = guaranteed_state_store->list_rules();
-                const auto deployed = baseline_store->deployed_member_rule_ids();
-                if (all_rules && deployed)
-                    fact = guardian::audit_set_admitted(
-                               guardian::filter_deployed_members(*all_rules, *deployed))
-                               ? guardian::AuditFact::kAuditOnly
-                               : guardian::AuditFact::kNeedsTicket;
-            }
-            audit_only_scope.emplace(guardian::AuditOnlyRoute::kPush, fact,
-                                     /*require_all_audit=*/true);
-        }
         if (!perm_fn(req, res, "GuaranteedState", "Push"))
             return;
         if (step_up_fn && !step_up_fn(req, res, *session, "POST /api/v1/guaranteed-state/push"))
@@ -21596,10 +21574,7 @@ void RestApiV1::register_routes(
         // rule set is distinguishable from an ordinary one in the audit trail.
         const std::string ack_tokens =
             std::string(ack_fleet_wide_used ? guardian::kPushAckFleetWideToken : "") +
-            (ack_empty_rule_set_used ? guardian::kPushAckEmptyRuleSetToken : "") +
-            (guardian::admitted_without_ticket()
-                 ? " " + std::string(guardian::kAdmissionMarker)
-                 : std::string());
+            (ack_empty_rule_set_used ? guardian::kPushAckEmptyRuleSetToken : "");
         int pushed = 0;
         if (guardian_push_fn) {
             // #5718: "no audit row, no mutation", the posture of the sibling policy-generation
@@ -21640,23 +21615,6 @@ void RestApiV1::register_routes(
             // The hook refused: it has already written the 503 and nothing was sent.
             if (pushed == guardian::kPushAuditRefused)
                 return;
-            // The audit-only admission held on the pre-gate read but not on the set the fan-out
-            // resolved (the rules changed in between): nothing was sent.
-            if (pushed == guardian::kPushAuditOnlyRefused) {
-                res.status = 403;
-                res.set_content(
-                    detail::a4_error(res, "the push set holds a rule that is not an audit-mode "
-                                          "rule on an ordinary target; nothing was sent",
-                                     {.remediation = "make every deployed rule an audit rule on the audit-only "
-                                                     "allow-list and retry, or use the MCP push_guardian_rules "
-                                                     "tool, which takes an approval ticket"}),
-                    "application/json");
-                (void)detail::emit_behavioral_audit(
-                    audit_fn, req, res, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                    "audit-only admission refused the send set scope=\"" +
-                        sanitize_audit_string(scope) + "\"" + push_id_suffix);
-                return;
-            }
             // -2 is the ADR-0038 degraded-store sentinel (distinct from -1's
             // "unparseable scope") — a guaranteed-state read degrade must render
             // 503, never the misleading 400 "invalid scope expression".

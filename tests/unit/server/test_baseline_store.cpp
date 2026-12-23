@@ -1051,51 +1051,6 @@ TEST_CASE("BaselineStore: a create fires the baseline-mutation hook only when th
     CHECK(fired == 1);
 }
 
-TEST_CASE("BaselineStore restores a deploy only while the row still holds it", "[pg][baseline_store]") {
-    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
-    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
-    BaselineStore store{pool};
-    REQUIRE(store.is_open());
-    const auto id = store.create_baseline(make_baseline("Restore me"));
-    REQUIRE(id.has_value());
-    const auto prior = store.get_baseline(*id);
-    REQUIRE(prior.has_value());
-    Baseline written = *prior;
-    written.lifecycle = kBaselineDeployed;
-    written.deployed_snapshot = R"(["r1"])";
-    written.deployed_at = 1000;
-    written.deployed_by = "bob";
-    REQUIRE(store.update_baseline(written).has_value());
-
-    // Another deploy (snapshot, time or principal differs): nothing is touched.
-    for (auto other : {Baseline{written}, Baseline{written}, Baseline{written}}) {
-        static int which = 0;
-        if (which % 3 == 0)
-            other.deployed_snapshot = R"(["other"])";
-        else if (which % 3 == 1)
-            other.deployed_at = 999;
-        else
-            other.deployed_by = "carol";
-        ++which;
-        const auto r = store.restore_deploy_if_unchanged(*prior, other);
-        REQUIRE(r.has_value());
-        CHECK_FALSE(*r);
-    }
-    CHECK(store.get_baseline(*id)->lifecycle == kBaselineDeployed);
-
-    // A rename saved after the deploy survives the put-back.
-    REQUIRE(store.update_name_and_members(*id, "Renamed since", "carol", {"r1"}).has_value());
-    const auto r = store.restore_deploy_if_unchanged(*prior, written);
-    REQUIRE(r.has_value());
-    CHECK(*r);
-    const auto after = store.get_baseline(*id);
-    REQUIRE(after.has_value());
-    CHECK(after->lifecycle == kBaselineDraft);
-    CHECK(after->deployed_snapshot.empty());
-    CHECK(after->deployed_by.empty());
-    CHECK(after->name == "Renamed since");
-}
-
 TEST_CASE("BaselineStore edits the row and its members together or not at all",
           "[pg][baseline_store]") {
     YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
@@ -1125,8 +1080,7 @@ TEST_CASE("BaselineStore edits the row and its members together or not at all",
     CHECK(store.get_baseline(*id)->name == "Renamed");
 }
 
-TEST_CASE("BaselineStore records a deploy without writing the name, and an edit reports a name "
-          "conflict as one",
+TEST_CASE("BaselineStore edit reports a name conflict as one",
           "[pg][baseline_store]") {
     YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -1135,20 +1089,9 @@ TEST_CASE("BaselineStore records a deploy without writing the name, and an edit 
     REQUIRE(store.create_baseline(make_baseline("Taken")).has_value());
     const auto id = store.create_baseline(make_baseline("Mine"));
     REQUIRE(id.has_value());
-    auto stale = store.get_baseline(*id);
-    REQUIRE(stale.has_value());
-    REQUIRE(store.update_name_and_members(*id, "Renamed since", "bob", {}).has_value());
-
-    stale->lifecycle = kBaselineDeployed;
-    stale->deployed_snapshot = R"(["r1"])";
-    stale->deployed_at = 1000;
-    stale->deployed_by = "alice";
-    REQUIRE(store.record_deploy(*stale).has_value());
-    CHECK(store.get_baseline(*id)->name == "Renamed since");
-    CHECK(store.get_baseline(*id)->deployed_snapshot == R"(["r1"])");
-
     const auto conflict = store.update_name_and_members(*id, "Taken", "bob", {"r2"});
     REQUIRE_FALSE(conflict.has_value());
     CHECK(conflict.error().starts_with(kConflictPrefix));
     CHECK(store.get_members(*id).empty());
+    CHECK(store.get_baseline(*id)->name == "Mine");
 }

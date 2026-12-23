@@ -251,21 +251,21 @@ struct AuditProbeScope {
 std::string approval_gated_remediation(std::string_view securable_type, std::string_view operation,
                                        std::string_view method, std::string_view path,
                                        const AuthRoutes::ApprovalGatedToolsFn& tools_for_pair) {
-    // The five Guardian routes that admit an audit-only call without a ticket. A refused call on
+    // The three Guardian routes that admit an audit-only call without a ticket. A refused call on
     // one of them held an enforce rule, an audit rule outside the lists, an empty set (nothing to
-    // send or store) or a rule id a deployed Baseline still lists; there is no ticket flow on the
+    // store) or a rule id a deployed Baseline still lists; there is no ticket flow on the
     // route for it. A failed store read is answered 503 before this text is reached.
     if (securable_type == "GuaranteedState" && guardian::is_audit_only_route(method, path))
         return "this call is approval-gated for the supervised MCP tier and this route has no "
                "ticket flow for it. A supervised token needs no ticket when everything the call "
-               "creates, stores or sends is an audit-mode rule on an ordinary target, meaning a "
+               "creates or stores is an audit-mode rule on an ordinary target, meaning a "
                "registry value, service or file path on the server's exact lists; this call held "
                "an enforce-mode rule, an audit rule whose target is not on those lists (or a file "
                "hash), an empty set, or a new rule under an id a deployed Baseline still lists. "
                "Use audit-mode rules on ordinary targets or a credential without an MCP tier; a "
-               "rule create or update and a push (not the Baseline routes, which have no MCP "
-               "twin) can instead use the MCP tools create_guardian_rule, update_guardian_rule "
-               "and push_guardian_rules (ticket-then-recall)";
+               "rule create or update (not the Baseline routes, which have no MCP twin) can "
+               "instead use the MCP tools create_guardian_rule and update_guardian_rule "
+               "(ticket-then-recall)";
     if (securable_type == "Workflow" && operation == "Execute")
         return "this operation is approval-gated for the supervised MCP tier; call the MCP "
                "execute_workflow tool (POST /mcp/v1/) with an idempotency_key: the first call "
@@ -1591,8 +1591,8 @@ bool AuthRoutes::require_tier_policy(const httplib::Request& req, httplib::Respo
     // endpoint. Keep the denial for EVERY OTHER transport: a REST route hit
     // by an MCP token must not bypass the ticket flow (#520).
     // One conditional exemption beside the two closed lists in mcp_policy.hpp: a supervised token
-    // on one of the five Guardian routes whose handler computed, BEFORE this gate, that
-    // everything the call creates or sends is an audit rule on the allow-list (see
+    // on one of the three Guardian routes whose handler computed, BEFORE this gate, that
+    // everything the call creates or stores is an audit rule on the allow-list (see
     // guardian_audit_only.hpp). Absent scope, a different route or a refused fact: the ticket
     // denial below stands. require_scoped_permission_outcome carries the identical test.
     if (req.path != "/mcp/v1/" &&

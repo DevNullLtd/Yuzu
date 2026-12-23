@@ -296,11 +296,11 @@ TEST_CASE("audit-only: the rule-create body fact needs an explicit audit mode an
 TEST_CASE("audit-only: the route table is closed and matches on segment boundaries",
           "[guardian][audit_only][security]") {
     CHECK(audit_only_route_for("POST", "/api/v1/guaranteed-state/rules") == AuditOnlyRoute::kRuleCreate);
-    CHECK(audit_only_route_for("POST", "/api/v1/guaranteed-state/push") == AuditOnlyRoute::kPush);
     CHECK(audit_only_route_for("POST", "/fragments/guardian/baselines") == AuditOnlyRoute::kBaselineCreate);
     CHECK(audit_only_route_for("POST", "/fragments/guardian/baseline/bl-1.x_2") == AuditOnlyRoute::kBaselineEdit);
-    CHECK(audit_only_route_for("POST", "/fragments/guardian/baseline/bl1/deploy") == AuditOnlyRoute::kBaselineDeploy);
-    for (const char* no : {"/api/v1/guaranteed-state/rules/", "/api/v1/guaranteed-state/rules/r1",
+    // Deploy and push are not in the table: what reaches a device always takes a ticket.
+    for (const char* no : {"/api/v1/guaranteed-state/push", "/fragments/guardian/baseline/bl1/deploy",
+                           "/api/v1/guaranteed-state/rules/", "/api/v1/guaranteed-state/rules/r1",
                            "/api/v1/guaranteed-state/pushx", "/api/v1/guaranteed-state/push/x",
                            "/fragments/guardian/baseline/bl1/delete", "/fragments/guardian/baseline/",
                            "/fragments/guardian/baseline/bl1/deploy/x",
@@ -312,53 +312,43 @@ TEST_CASE("audit-only: the route table is closed and matches on segment boundari
         CHECK_FALSE(is_audit_only_route("POST", no));
     }
     for (const char* method : {"GET", "PUT", "DELETE", "post", ""})
-        CHECK_FALSE(is_audit_only_route(method, "/api/v1/guaranteed-state/push"));
+        CHECK_FALSE(is_audit_only_route(method, "/api/v1/guaranteed-state/rules"));
 }
 
 TEST_CASE("audit-only: the mirror decision needs a supervised token, the exact pair, and a scope for "
           "that route whose fact is audit-only",
           "[guardian][audit_only][security]") {
-    const auto push = [](std::string_view tier, std::string_view sec, std::string_view op) {
-        return rest_audit_only_admits(tier, sec, op, "POST", "/api/v1/guaranteed-state/push");
+    const auto rule = [](std::string_view tier, std::string_view sec, std::string_view op) {
+        return rest_audit_only_admits(tier, sec, op, "POST", "/api/v1/guaranteed-state/rules");
     };
     // No scope: ticket required.
-    CHECK_FALSE(push("supervised", "GuaranteedState", "Push"));
+    CHECK_FALSE(rule("supervised", "GuaranteedState", "Write"));
     {
-        AuditOnlyAdmissionScope scope(AuditOnlyRoute::kPush, /*audit_only=*/true);
-        CHECK(push("supervised", "GuaranteedState", "Push"));
+        AuditOnlyAdmissionScope scope(AuditOnlyRoute::kRuleCreate, /*audit_only=*/true);
+        CHECK(rule("supervised", "GuaranteedState", "Write"));
         // Another tier, an untiered caller, the wrong pair, another method or path.
-        CHECK_FALSE(push("operator", "GuaranteedState", "Push"));
-        CHECK_FALSE(push("readonly", "GuaranteedState", "Push"));
-        CHECK_FALSE(push("", "GuaranteedState", "Push"));
-        CHECK_FALSE(push("supervised", "GuaranteedState", "Write"));
-        CHECK_FALSE(push("supervised", "GuaranteedState", "Delete"));
-        CHECK_FALSE(push("supervised", "Infrastructure", "Push"));
-        CHECK_FALSE(rest_audit_only_admits("supervised", "GuaranteedState", "Push", "GET",
-                                           "/api/v1/guaranteed-state/push"));
+        CHECK_FALSE(rule("operator", "GuaranteedState", "Write"));
+        CHECK_FALSE(rule("readonly", "GuaranteedState", "Write"));
+        CHECK_FALSE(rule("", "GuaranteedState", "Write"));
+        CHECK_FALSE(rule("supervised", "GuaranteedState", "Push"));
+        CHECK_FALSE(rule("supervised", "GuaranteedState", "Delete"));
+        CHECK_FALSE(rule("supervised", "Infrastructure", "Write"));
+        CHECK_FALSE(rest_audit_only_admits("supervised", "GuaranteedState", "Write", "GET",
+                                           "/api/v1/guaranteed-state/rules"));
         // The scope belongs to ONE route: it admits nothing on another.
         CHECK_FALSE(rest_audit_only_admits("supervised", "GuaranteedState", "Write", "POST",
-                                           "/api/v1/guaranteed-state/rules"));
-        CHECK_FALSE(rest_audit_only_admits("supervised", "GuaranteedState", "Push", "POST",
-                                           "/fragments/guardian/baseline/b1/deploy"));
+                                           "/fragments/guardian/baselines"));
         // A scope with a refused fact admits nothing, and an inner scope decides.
         {
-            AuditOnlyAdmissionScope refused(AuditOnlyRoute::kPush, /*audit_only=*/false);
-            CHECK_FALSE(push("supervised", "GuaranteedState", "Push"));
+            AuditOnlyAdmissionScope refused(AuditOnlyRoute::kRuleCreate, /*audit_only=*/false);
+            CHECK_FALSE(rule("supervised", "GuaranteedState", "Write"));
         }
-        CHECK(push("supervised", "GuaranteedState", "Push"));
+        CHECK(rule("supervised", "GuaranteedState", "Write"));
     }
     // Gone with its scope: nothing lingers on the thread.
-    CHECK_FALSE(push("supervised", "GuaranteedState", "Push"));
+    CHECK_FALSE(rule("supervised", "GuaranteedState", "Write"));
     CHECK(AuditOnlyAdmissionScope::current() == nullptr);
-    // Each route admits only its own pair: Write for create and edit, Push for deploy and push.
-    {
-        AuditOnlyAdmissionScope s(AuditOnlyRoute::kBaselineDeploy, true, /*require_all_audit=*/true);
-        CHECK(AuditOnlyAdmissionScope::current()->require_all_audit());
-        CHECK(rest_audit_only_admits("supervised", "GuaranteedState", "Push", "POST",
-                                     "/fragments/guardian/baseline/b1/deploy"));
-        CHECK_FALSE(rest_audit_only_admits("supervised", "GuaranteedState", "Write", "POST",
-                                           "/fragments/guardian/baseline/b1/deploy"));
-    }
+    // Every admitted route is a Write; none admits Push.
     {
         AuditOnlyAdmissionScope s(AuditOnlyRoute::kBaselineEdit, true);
         CHECK(rest_audit_only_admits("supervised", "GuaranteedState", "Write", "POST",
@@ -419,7 +409,7 @@ TEST_CASE("audit-only: the admission scope chain survives nesting, unwinding and
     static_assert(!std::is_move_constructible_v<AuditOnlyAdmissionScope>);
     CHECK_FALSE(admitted_without_ticket());
     {
-        AuditOnlyAdmissionScope outer(AuditOnlyRoute::kPush, true, true);
+        AuditOnlyAdmissionScope outer(AuditOnlyRoute::kBaselineCreate, true);
         CHECK(admitted_without_ticket());
         {
             AuditOnlyAdmissionScope inner(AuditOnlyRoute::kRuleCreate, false);
@@ -435,53 +425,24 @@ TEST_CASE("audit-only: the admission scope chain survives nesting, unwinding and
     CHECK(AuditOnlyAdmissionScope::current() == nullptr);
     // An exception unwinding through a scope restores the predecessor.
     try {
-        AuditOnlyAdmissionScope s(AuditOnlyRoute::kBaselineDeploy, true, true);
+        AuditOnlyAdmissionScope s(AuditOnlyRoute::kBaselineEdit, true);
         throw std::runtime_error("boom");
     } catch (const std::runtime_error&) {
     }
     CHECK(AuditOnlyAdmissionScope::current() == nullptr);
 }
 
-TEST_CASE("audit-only: the push fan-out refuses a send set the admission does not cover, and only "
-          "when an admission requires it",
-          "[guardian][audit_only][security]") {
-    std::vector<GuaranteedStateRuleRow> audit(1), mixed(2), none;
-    audit[0].rule_id = "a1";
-    audit[0].enforcement_mode = "audit";
-    audit[0].spec_json = R"({"spark":{"type":"service-status-change"},"assertion":{"type":"service-running","params":{"service_name":"wuauserv"}}})";
-    mixed[0] = audit[0];
-    mixed[1] = audit[0];
-    mixed[1].rule_id = "e1";
-    mixed[1].enforcement_mode = "enforce";
-
-    // No scope: every other caller of the fan-out (the MCP twin, the dashboard wrapper, an
-    // operator token) is not refused by this check.
-    CHECK_FALSE(push_set_refused_by_admission(mixed));
-    CHECK_FALSE(push_set_refused_by_admission(none));
-
-    // A scope that does not require every sent rule to be an audit rule changes nothing either.
-    {
-        AuditOnlyAdmissionScope s(AuditOnlyRoute::kRuleCreate, true, /*require_all_audit=*/false);
-        CHECK_FALSE(push_set_refused_by_admission(mixed));
-    }
-    // The push and deploy scopes: an enforce rule, or nothing at all, is refused; an audit set not.
-    AuditOnlyAdmissionScope s(AuditOnlyRoute::kPush, true, /*require_all_audit=*/true);
-    CHECK(push_set_refused_by_admission(mixed) == std::optional<std::string>{"e1"});
-    CHECK(push_set_refused_by_admission(none));
-    CHECK_FALSE(push_set_refused_by_admission(audit));
-}
-
 TEST_CASE("audit-only: an unreadable fact admits nothing and is told apart from a ticket",
           "[guardian][audit_only][security]") {
     CHECK_FALSE(admission_unreadable());
     {
-        AuditOnlyAdmissionScope scope(AuditOnlyRoute::kPush, AuditFact::kUnreadable, true);
+        AuditOnlyAdmissionScope scope(AuditOnlyRoute::kRuleCreate, AuditFact::kUnreadable);
         CHECK(admission_unreadable());
         CHECK_FALSE(admitted_without_ticket());
-        CHECK_FALSE(rest_audit_only_admits("supervised", "GuaranteedState", "Push", "POST",
-                                           "/api/v1/guaranteed-state/push"));
+        CHECK_FALSE(rest_audit_only_admits("supervised", "GuaranteedState", "Write", "POST",
+                                           "/api/v1/guaranteed-state/rules"));
     }
-    AuditOnlyAdmissionScope refused(AuditOnlyRoute::kPush, AuditFact::kNeedsTicket, true);
+    AuditOnlyAdmissionScope refused(AuditOnlyRoute::kRuleCreate, AuditFact::kNeedsTicket);
     CHECK_FALSE(admission_unreadable());
 }
 

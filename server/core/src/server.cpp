@@ -170,7 +170,6 @@
 #include "guaranteed_state_store.hpp"
 #include "baseline_store.hpp"
 #include "guardian_online_agents.hpp" // #7553 the online list GuardianApi counts against
-#include "guardian_audit_only.hpp" // AuditOnlyAdmissionScope: the push fan-out judges the send set
 #include "guardian_push_builder.hpp"
 #include "guardian_rule_scope_preflight.hpp"
 #include "guardian_directory_route.hpp" // HA WS-5 (#5685) the route-directory decision for the reconcile send
@@ -27123,17 +27122,6 @@ private:
                 }
                 const auto rules =
                     guardian::filter_deployed_members(*rules_result, *deployed_result);
-                // An audit-only admission on this thread (a supervised token's push or deploy,
-                // admitted without a ticket on the strength of an audit-only fact) holds only
-                // while the set sent is exactly that: judged here, on the very rows about to be
-                // sent, so a rule deleted and re-created between the handler's first look and
-                // this read cannot slip through. Nothing is sent on a refusal.
-                if (const auto refused = guardian::push_set_refused_by_admission(rules)) {
-                    spdlog::warn("Guardian push: audit-only admission refused the send set "
-                                 "(rule={}); nothing sent",
-                                 ::yuzu::log_key_token(*refused));
-                    return guardian::kPushAuditOnlyRefused;
-                }
 
                 // Resolve the agent set this push is ADDRESSED to. H1 scopes a single
                 // toggle to the affected rule's scope_expr (was the whole fleet); an
