@@ -181,8 +181,9 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
 
 - A request queued behind an open breaker is not sent and ends `expired` when its own expiry
   passes; the queue holds it, and counts it toward the cap, until then.
-- One failing kind of request can pause the whole connection for up to four minutes: the breaker is
-  per connection, not per definition.
+- One failing kind of request can pause the whole connection: the breaker is per connection, not
+  per definition. Each wait is at most four minutes, but a failed test opens the breaker again, so
+  the pauses repeat while the tested requests keep failing.
 - A failure of the local side before the first byte (a certificate or bind problem on the server)
   counts like a vendor fault.
 - No read surface and no alert rule ship with it: the gauge, the audit rows and the log are the

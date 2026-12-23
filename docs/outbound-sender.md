@@ -309,8 +309,10 @@ counted in `stale_settlements_total`; a settle that failed with a store error is
 | `outbound.request.outcome` | after a settle, by the sender, or later by the reconciler (`reconciled=true`). The result is `success` for a clean delivery and `recorded` for everything else, including a delivery whose reference could not be read. The detail carries `has_ref=true` or `has_ref=false`, never the reference. |
 | `outbound.request.authorization_revoked` | a send-time denial (`denied`) or a hold (`held`; held requests are audited too, throttled to at most one row per connection and reason every 5 minutes; the refusal counter is never throttled) |
 | `outbound_connection.credential.binding_mismatch` | a credential sealed for another destination (at most one row per connection every 5 minutes) |
+| `outbound.request.circuit_opened` | a connection's circuit breaker opened, including a re-open after a failed test (at most one row per connection every 5 minutes; see "Circuit breaker") |
+| `outbound.request.circuit_closed` | a test request succeeded and the circuit breaker closed (at most one row per connection every 5 minutes, counted apart from the opened rows) |
 
-The detail is `key=value` pairs separated by one space. The principal of the first three rows is `system:outbound-sender`. Rows hold ids, pack and definition names, the attempt
+The detail is `key=value` pairs separated by one space. The principal of the first three rows and of the two circuit breaker rows is `system:outbound-sender`. Rows hold ids, pack and definition names, the attempt
 number and fixed reason names. They never hold a variable value, a caller key, a credential, the
 wire key or any text the vendor sent. If the outcome audit row cannot be stored after a settle, the
 request keeps the state the settle gave it (an ambiguous send is never repeated; a request that

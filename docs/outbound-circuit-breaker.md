@@ -25,19 +25,19 @@ how to read what it did.
 
 The breaker reads facts the sender already has for each send: the transport's outcome and reason,
 the response status, and whether the answer was read as a throttle. It does not read a definition's
-own rules, so a pack cannot make the breaker blind or trigger-happy. Each send result is one of
-three signals.
+own rules, but the rules decide the last of these: an answer they read as a throttle is Neutral.
+A 5xx answer to a mutation is never read as a throttle. Each send result is one of three signals.
 
 | Result of one send | Signal |
 |---|---|
 | The connection could not be made, did not resolve, or failed before any byte was written (refused, timed out while connecting, a TLS failure) | Failure |
-| A timeout, a reset or a read error after the request may have been written | Failure |
+| A timeout, a reset or another transport error after the request may have been written and before a 2xx status line was read (a read or write error, a cancelled send, a refused reconnect) | Failure |
 | The transport threw while sending | Failure |
 | A 2xx status line was read but the deadline cut the body | Failure |
-| A complete response with a status from 500 to 599 that was not read as a throttle | Failure |
+| A complete response with a status from 500 to 599 that was not read as a throttle (a 503 that carries a `Retry-After` is a Failure, unless a read definition's rule reads that status as a throttle) | Failure |
 | A complete response with a 2xx, 3xx or 4xx status other than 429 that was not read as a throttle (this includes 401, 403, 404 and 422: the vendor answered) | Success |
 | A 2xx status line was read but the body was over the cap, truncated, unreadable or encoded | Success |
-| A complete 429 response, or any answer the sender read as a throttle (for example a 503 that carries a `Retry-After`) | Neutral |
+| A complete 429 response, or any answer the sender read as a throttle (for example a status on a mutation's not-processed list that carries a `Retry-After`) | Neutral |
 | A refusal by the sender's own policy or capacity (an invalid request, a destination the guard refused, a busy resolver, a local resource limit, a deadline that ran out before the connect) | Neutral |
 | A 2xx answer before the body was acknowledged, an unrecognised outcome, or a status outside 200 to 599 | Neutral |
 | Anything that stops a send before it starts: a paused or denied connection, an unknown authority, a claim that is too short, an unavailable audit store, a spacing or quota hold, a lost leadership, a stop request | no signal |
@@ -48,8 +48,8 @@ What the three signals do:
 - A **Success** ends the run.
 - **Neutral** and **no signal** change nothing. A throttle is the vendor asking for slower sends, not
   a failed vendor, so it neither counts toward opening nor resets a run of real failures: a vendor
-  that alternates 503 and 429 still opens the breaker. Spacing after a throttle is the job of the
-  sender's [spacing](outbound-sender.md), not of the breaker.
+  that alternates 503 and 429 still opens the breaker. The wait after a throttle is the job of the
+  sender's [quota group hold](outbound-sender.md#quota-groups), not of the breaker.
 
 A `401` is counted as a Success because the vendor answered. A rejected credential already holds the
 connection through the sender's own credential hold, and counting it again would penalise it twice.
@@ -182,11 +182,15 @@ the [metrics reference](user-manual/metrics.md).
 |---|---|---|
 | `yuzu_server_outbound_circuit_transitions_total{to}` | counter | One per transition. `to` is `open`, `half_open` or `closed`. A failed test counts `open` again |
 | `yuzu_server_outbound_circuit_signals_total{signal}` | counter | One per send result that reached the breaker. `signal` is `failure`, `success` or `neutral` |
-| `yuzu_server_outbound_circuit_deferred_total` | counter | Claims given back unsent by the breaker (the rare race above) |
+| `yuzu_server_outbound_circuit_deferred_total` | counter | Claims given back unsent by the breaker (the rare race above, or a half-open breaker whose test is still in flight) |
 | `yuzu_server_outbound_circuit_connections{state}` | gauge | Connections in each state now on this replica. `state` is `open` or `half_open`. 0 on a replica that is not the leader |
 
-A gauge of `open` above 0 for a long time means a vendor that keeps failing its tests. Because the
-metrics carry no connection label, the audit rows and the log say which connection.
+A gauge of `open` above 0 for a long time usually means a vendor that keeps failing its tests. An
+open circuit stays counted until a claim for that connection next finds its wait over, so a
+connection with nothing queued (its requests expired or were cancelled, or it was deleted) can keep
+the gauge above 0 until a change of leader or a restart. To be told when a breaker opens, watch the
+counter `yuzu_server_outbound_circuit_transitions_total` for `to` = `open`, not the gauge alone.
+Because the metrics carry no connection label, the audit rows and the log say which connection.
 
 ### Audit rows
 
@@ -203,9 +207,11 @@ fixed words only, for example
 It never holds a variable value, a credential or any text the vendor sent. A move to half-open writes
 no audit row.
 
-Each action is written at most once per connection every 5 minutes, so a breaker that flaps leaves
-a trail without filling the log; the counters and the log lines below are not throttled. A refused or
-failed audit write never blocks a send or a transition. See the [audit log reference](user-manual/audit-log.md).
+Each action is written at most once per connection every 5 minutes, and the two actions are counted
+apart, so a breaker that flaps leaves a trail without filling the log. For a connection that flaps,
+the last row is not always its current state: the gauge shows that, and the counters and the log
+lines below are not throttled. A refused or failed audit write never blocks a send or a transition,
+and is not retried. See the [audit log reference](user-manual/audit-log.md).
 
 ### Log lines
 
@@ -216,9 +222,11 @@ closes.
 
 ## Known limits
 
-- **A run of failures to one kind of request can pause the whole connection for up to four
-  minutes.** The breaker is per connection, not per definition. The longest pause is the 240 second
-  open wait, and the half-open test ends it as soon as one request gets an answer.
+- **A run of failures to one kind of request can pause the whole connection.** The breaker is per
+  connection, not per definition. Each wait is at most the 240 second open wait, but a test that
+  fails opens the breaker again, so the pauses repeat for as long as the requests chosen as tests
+  keep failing. A test that gets a Success ends the pause. Fixing the vendor, or cancelling the
+  failing requests so that a healthy request is the next test, lets the breaker close.
 - **A local fault before the first byte is counted like a vendor fault.** A local cause of a failed
   connect (a certificate or bind problem on this server) cannot be told apart from an unreachable
   vendor at this point and counts as a Failure. The effect is only a slower repeat of a failure that
