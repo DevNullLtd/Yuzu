@@ -2043,6 +2043,8 @@ private:
                     skip = 0;
                     piece = 0;
                 }
+                if (replaced->depth()) // the walk restarts and the driver drops the occurrence a piece went on from: from the first piece
+                    piece = 0;
             }
             const std::string guard = guard_before(index);
             const auto position_at = [&](std::size_t k, std::size_t at_piece) {

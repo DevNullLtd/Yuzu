@@ -4647,6 +4647,7 @@ struct RestartRig {
     cc::CountingFs tree;
     unsigned max_restarts = 3;
     std::size_t chunk_items = 1; ///< what one read of the file source may hold
+    std::size_t stop_rows = 1;   ///< rows a slice writes before its stop is raised (checked between items, never inside one)
     std::size_t written = 0;
 
     [[nodiscard]] static std::string pem(std::size_t seed) {
@@ -4679,7 +4680,7 @@ struct RestartRig {
         env.decode = fake_decode;
         env.chunk_items = chunk_items;
         env.max_restarts = max_restarts;
-        env.stop = [this] { return written >= 1; };
+        env.stop = [this] { return written >= stop_rows; };
         Out out;
         out.answer.result = cd::run_slice(env, [&](std::string_view row) {
             out.answer.rows.emplace_back(row);
@@ -5940,4 +5941,166 @@ TEST_CASE("pem list pieces: a block of exactly 16 MiB is in pieces, one byte mor
     const PemList over({grown_cert(sc::kMaxPiecedObjectBytes + 1)});
     CHECK(over.scan.cut); // no block is framed: the shell reports the budget's reason
     CHECK(over.read("").items.empty());
+}
+
+// ---- an object in a file is delivered in pieces over slices, and a file that moves between two pieces is read again ----
+
+namespace {
+
+/// Whether the bytes assembled are `whole` (a failed compare of megabytes is never printed).
+bool same_bytes(const Assembled& got, const PieceBytes& whole) {
+    return got.bytes == as_text(whole);
+}
+
+/// The rows of every answer in `out` that start with `kind` and name `place` and `reason`.
+std::size_t gap_rows(const std::vector<Answer>& answers, std::string_view reason, std::string_view place) {
+    std::size_t n = 0;
+    for (const auto& a : answers)
+        for (const auto& r : a.rows)
+            n += r.starts_with("gap|") && r.find(reason) != std::string::npos && r.find(place) != std::string::npos;
+    return n;
+}
+
+/// Slices of `rig` from `cursor` to the end of the source, `between(n)` run before the n-th slice after the first.
+template <typename Between>
+std::vector<RestartRig::Out> slices_to_end(RestartRig& rig, RestartRig::Out first, Between&& between) {
+    std::vector<RestartRig::Out> out;
+    out.push_back(std::move(first));
+    for (std::size_t n = 1; n < 40 && out.back().has_cursor; ++n) {
+        between(n);
+        const std::string cursor = out.back().answer.cursor();
+        out.push_back(rig.slice(cursor));
+    }
+    return out;
+}
+
+std::vector<Answer> answers_of(const std::vector<RestartRig::Out>& outs, std::size_t from = 0) {
+    std::vector<Answer> answers;
+    for (std::size_t i = from; i < outs.size(); ++i)
+        answers.push_back(outs[i].answer);
+    return answers;
+}
+
+} // namespace
+
+TEST_CASE("file pieces: a certificate over 4 MiB in a PEM file is delivered over slices, byte for byte, with no restart",
+          "[certificates_discover][pieces][file]") {
+    const PieceBytes big = grown_cert(5u << 20);
+    RestartRig rig;
+    rig.tree.add("/r/a.pem", RestartRig::pem(1));
+    rig.tree.add("/r/b.pem", pem_block(big));
+    rig.tree.add("/r/c.pem", RestartRig::pem(2));
+    const auto outs = slices_to_end(rig, rig.slice({}), [](std::size_t) {});
+    REQUIRE(outs.size() > 3);
+    for (const auto& o : outs)
+        CHECK(o.generation == 0);
+    const auto answers = answers_of(outs);
+    const Assembled got = assembled(answers, id_of_bytes(big));
+    CHECK(same_bytes(got, big));
+    CHECK(got.contiguous);
+    CHECK(got.totals == std::set<std::string>{std::to_string(big.size())});
+    CHECK(rows_of_kind(answers, "occ") == 3); // each file's object once: the pieces of the big one are one occurrence
+    CHECK(rows_of_kind(answers, "gap") == 0);
+    for (const auto& a : answers)
+        for (const auto& r : a.rows)
+            CHECK(r.find("over_object_bound") == std::string::npos);
+    CHECK(outs.back().answer.trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+    // the file is read from its start for each piece, and for no other reason
+    CHECK(rig.tree.reads_of("/r/b.pem") > 0);
+}
+
+TEST_CASE("file pieces: a file rewritten after its first piece is read from its start, with one changed gap that names it",
+          "[certificates_discover][pieces][file]") {
+    const PieceBytes big = grown_cert(5u << 20);
+    RestartRig rig;
+    rig.tree.add("/r/big.pem", pem_block(big));
+    RestartRig::Out first = rig.slice({});
+    REQUIRE(first.has_cursor);
+    CHECK(assembled({first.answer}, id_of_bytes(big)).bytes.size() == sc::kPieceBytes); // the first piece, and the slice ends
+    rig.tree.add("/r/big.pem", pem_block(big) + "# the file moved\n");
+    const auto outs = slices_to_end(rig, std::move(first), [](std::size_t) {});
+    const auto after = answers_of(outs, 1);
+    REQUIRE(after.size() >= 2);
+    CHECK(outs[1].generation == 1); // one restart
+    CHECK(gap_rows(after, "changed", "/r/big.pem") == 1);
+    const Assembled got = assembled(after, id_of_bytes(big));
+    CHECK(same_bytes(got, big)); // from the first piece of the file as it is now, never the second piece of the file as it was
+    CHECK(got.contiguous);
+    CHECK(outs.back().answer.trailer().find("|coverage=partial|") != std::string::npos);
+}
+
+TEST_CASE("file pieces: a file rewritten after every piece is given up at the third restart as a walk_budget gap",
+          "[certificates_discover][pieces][file][restart_cap]") {
+    const PieceBytes big = grown_cert(5u << 20);
+    RestartRig rig;
+    rig.stop_rows = 2; // a slice that restarts goes on to the first piece of the file as it is now: the gap is one row, the piece is not
+    rig.tree.add("/r/big.pem", pem_block(big));
+    rig.tree.add("/r/z.pem", RestartRig::pem(9));
+    std::size_t rewrites = 0;
+    const auto touch = [&](std::size_t n) {
+        if (n <= 3)
+            rig.tree.add("/r/big.pem", pem_block(big) + std::string(++rewrites, '#') + "\n"); // a new size each time
+    };
+    const auto outs = slices_to_end(rig, rig.slice({}), touch);
+    const auto answers = answers_of(outs);
+    CHECK(gap_rows(answers, "walk_budget", "/r/big.pem") == 1); // the first two restarts are read again, the third is one too many
+    std::size_t gave_up_in = 0;
+    for (std::size_t i = 0; i < outs.size() && gave_up_in == 0; ++i)
+        if (has_gap_row(outs[i], "/r/big.pem"))
+            gave_up_in = i;
+    CHECK(gave_up_in == 3);
+    CHECK(outs[1].generation == 1);
+    CHECK(outs[2].generation == 2);
+    CHECK(outs[gave_up_in].generation == 0); // the count starts again past the file
+    CHECK_FALSE(outs.back().has_cursor);     // and the source went on to the file after it
+    CHECK(gap_rows(answers, "changed", "/r/big.pem") == 2);
+}
+
+TEST_CASE("file pieces: a directory replaced where a read stands is restarted once, and the pieces after it stand in the new directory",
+          "[certificates_discover][pieces][file][restart_cap]") {
+    const PieceBytes big = grown_cert(5u << 20);
+    RestartRig rig;
+    rig.tree.add("/r/a/x/a0.pem", RestartRig::pem(1));
+    rig.tree.add("/r/a/x/f2.pem", pem_block(big));
+    rig.tree.add("/r/b/h.pem", RestartRig::pem(3));
+    RestartRig::Out first = rig.slice({}); // stands in /r/a/x after the first file
+    REQUIRE(first.has_cursor);
+    rig.tree.files.erase("/r/a/x/a0.pem"); // so the read that finds the directory replaced starts with the big file
+    rig.tree.replace_dir("/r/a/x");
+    const auto outs = slices_to_end(rig, std::move(first), [](std::size_t) {});
+    REQUIRE(outs.size() > 3);
+    CHECK(outs[1].generation == 1); // the one restart, in the read that delivers the first piece
+    for (std::size_t i = 2; i < outs.size(); ++i)
+        CHECK(outs[i].generation == 0); // no later slice meets the replacement again: its positions name the directory as it is
+    const auto after = answers_of(outs, 1);
+    const Assembled got = assembled(after, id_of_bytes(big));
+    CHECK(same_bytes(got, big));
+    CHECK(got.contiguous);
+    CHECK(gap_rows(after, "changed", "/r/a/x") == 0);
+    CHECK(gap_rows(after, "walk_budget", "/r/a/x") == 0);
+    CHECK(outs.back().answer.trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+TEST_CASE("file pieces: a directory replaced between two pieces of a file is read again from the first piece, with no gap",
+          "[certificates_discover][pieces][file][restart_cap]") {
+    const PieceBytes big = grown_cert(5u << 20);
+    RestartRig rig;
+    rig.tree.add("/r/a/x/a0.pem", RestartRig::pem(1));
+    rig.tree.add("/r/a/x/f2.pem", pem_block(big));
+    RestartRig::Out out = rig.slice({}); // a0; stands in /r/a/x
+    REQUIRE(out.has_cursor);
+    out = rig.slice(out.answer.cursor()); // the first piece of the big file, its position names /r/a/x
+    REQUIRE(out.has_cursor);
+    CHECK(assembled({out.answer}, id_of_bytes(big)).bytes.size() == sc::kPieceBytes);
+    rig.tree.files.erase("/r/a/x/a0.pem"); // the walk the restart makes starts with the file the piece was of
+    rig.tree.replace_dir("/r/a/x");
+    const auto outs = slices_to_end(rig, std::move(out), [](std::size_t) {});
+    REQUIRE(outs.size() > 2);
+    CHECK(outs[1].generation == 1);
+    const auto after = answers_of(outs, 1);
+    const Assembled got = assembled(after, id_of_bytes(big));
+    CHECK(same_bytes(got, big)); // from its first piece: the occurrence the earlier piece went on from is no longer held
+    CHECK(got.contiguous);
+    CHECK(gap_rows(after, "changed", "/r/a/x") == 0);
+    CHECK(outs.back().answer.trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 }
