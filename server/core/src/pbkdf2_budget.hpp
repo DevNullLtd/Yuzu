@@ -24,6 +24,11 @@
 ///     `max(1, main_cap/2)` (31), and at most `per_principal_cap` (3) per principal, so one
 ///     session holder cannot fill even that. The split with kUnauthenticated is fixed (no
 ///     borrowing), so neither class can fill the main share and starve /login or step-up.
+///   - kReserved (a login-route or MFA recovery-code hash from a reserved source, #10879) is a
+///     small EXTRA lane of kReservedLaneSlots outside C, with no per-source or per-principal
+///     sub-budget. The caller tries it first and falls back to the ordinary class when it is
+///     full, so other sources filling every lane above cannot stop a reserved source hashing.
+///     It does not count toward `in_flight()` or the peak.
 /// Per-source keys are per class ("bg:" prefix for break-glass), so an unauthenticated hash from
 /// an address never blocks that address's break-glass attempt and vice versa.
 /// Header-only, no I/O.
@@ -41,8 +46,10 @@ namespace yuzu::server {
 /// pools of 10-15 workers and 4 from a pool of 64). The lane, taken per source address and
 /// non-blocking, IS the bound on concurrent break-glass guesses; there is no second gate.
 inline constexpr int kBreakGlassLaneMax = 4;
+/// Slots of the reserved-source lane, on top of the cap.
+inline constexpr int kReservedLaneSlots = 2;
 
-enum class Pbkdf2Class { kUnauthenticated, kAuthenticated, kBreakGlass };
+enum class Pbkdf2Class { kUnauthenticated, kAuthenticated, kBreakGlass, kReserved };
 enum class Pbkdf2Refusal { kNone, kPerSource, kPerPrincipal, kClassFull, kGlobalFull };
 
 class Pbkdf2Budget {
@@ -134,6 +141,13 @@ public:
     [[nodiscard]] Slot try_acquire(Pbkdf2Class cls = Pbkdf2Class::kAuthenticated,
                                    const std::string& source = {},
                                    const std::string& principal = {}) {
+        if (cls == Pbkdf2Class::kReserved) {
+            std::lock_guard lk(mu_);
+            if (reserved_ >= kReservedLaneSlots)
+                return Slot{Pbkdf2Refusal::kClassFull};
+            ++reserved_;
+            return Slot{this, cls, std::string{}};
+        }
         // Build everything that can throw (the key copy) BEFORE touching a counter, so a
         // bad_alloc cannot leak a slot.
         std::string key = cls == Pbkdf2Class::kAuthenticated ? principal
@@ -190,6 +204,10 @@ private:
 
     void release(Pbkdf2Class cls, const std::string& key) {
         std::lock_guard lk(mu_);
+        if (cls == Pbkdf2Class::kReserved) {
+            --reserved_;
+            return;
+        }
         --total_;
         (cls == Pbkdf2Class::kUnauthenticated ? unauth_
          : cls == Pbkdf2Class::kBreakGlass    ? break_glass_
@@ -207,6 +225,7 @@ private:
     int unauth_{0};
     int break_glass_{0};
     int auth_{0};
+    int reserved_{0};
     int per_principal_cap_{3};
     std::unordered_map<std::string, int> per_principal_;
     std::unordered_map<std::string, int> per_source_;

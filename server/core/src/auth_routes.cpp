@@ -2746,6 +2746,13 @@ Pbkdf2Budget::Slot AuthRoutes::acquire_pbkdf2(Pbkdf2Class cls, const httplib::Re
     // IPv6 on its /64, a trusted proxy's X-Forwarded-For claim), not the raw TCP peer. Not
     // counted here: the pre-routing login limiter counts each login-bucket request once.
     const auto client = client_key::resolve_login_client_key(req, client_key_cfg_);
+    // #10879: a login or recovery-code hash from a reserved source tries the extra lane first and
+    // falls back to its ordinary class. It does not depend on the submitted name, so it tells a
+    // caller nothing about which account is the break-glass one.
+    if (client.reserved && (route == "login" || route == "mfa_recovery")) {
+        if (auto extra = pbkdf2_budget_.try_acquire(Pbkdf2Class::kReserved); extra.ok())
+            return extra;
+    }
     auto slot = pbkdf2_budget_.try_acquire(cls, client.key, principal);
     if (!slot.ok()) {
         if (auto* m = auth_mgr_.metrics_registry())

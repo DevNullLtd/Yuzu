@@ -14,12 +14,17 @@
 /// every audit `source_ip` is the raw TCP peer (`req.remote_addr`).
 
 #include "client_key.hpp"
+#include "rate_limiter.hpp"
 
 #include <yuzu/metrics.hpp>
 
 #include <httplib.h>
 #include <spdlog/spdlog.h>
 
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace yuzu::server::client_key {
@@ -53,29 +58,90 @@ namespace yuzu::server::client_key {
                                             const TrustedProxyConfig& cfg) {
     if (is_login)
         return resolve_login_client_key(req, cfg);
-    return {canonical_peer_key(req.remote_addr), Note::kOk};
+    return {canonical_peer_key(req.remote_addr), Note::kOk, is_reserved_peer(req.remote_addr, cfg)};
+}
+
+/// Key ceiling of each reserved-source limiter instance. The reserved list bounds who can reach
+/// them; this bounds their memory.
+inline constexpr std::size_t kReservedMaxBuckets = std::size_t{1} << 16;
+
+/// The pre-routing limiters: the two ordinary ones, and the two only reserved sources use.
+struct LimiterSet {
+    RateLimiter& login;
+    RateLimiter& api;
+    RateLimiter& login_reserved;
+    RateLimiter& api_reserved;
+};
+
+[[nodiscard]] inline RateLimiter& limiter_for(const LimiterSet& set, bool is_login, bool reserved) {
+    if (reserved)
+        return is_login ? set.login_reserved : set.api_reserved;
+    return is_login ? set.login : set.api;
+}
+
+struct Admission {
+    bool admitted{false};
+    Result key;
+};
+
+/// The pre-routing rate-limit decision: one key, one limiter, one token. A reserved source has
+/// its own limiter instance (same rate), so keys created by other sources can neither fill its
+/// map nor spend its overflow bucket (#10879). It is still rate limited.
+[[nodiscard]] inline Admission admit_rate_limit(const LimiterSet& set, const httplib::Request& req,
+                                                bool is_login, const TrustedProxyConfig& cfg) {
+    auto key = limiter_key_for(req, is_login, cfg);
+    const bool ok = limiter_for(set, is_login, key.reserved).allow(key.key);
+    return {ok, std::move(key)};
 }
 
 /// The boot log of the resolved posture: a WARN for each trusted range wider than /16 (IPv4) or
-/// /48 (IPv6), then one INFO line. Called where the server installs the configuration: the log
-/// file sink exists by then, and a `Config` built without `main.cpp` is logged too.
-inline void log_client_key_posture(const TrustedProxyConfig& cfg) {
+/// /48 (IPv6), then the trusted-proxy line and the reserved-source line. With no proxy configured
+/// the first is a WARN while a reserved list or the account lockout is active: behind a proxy on
+/// this host every client is then one loopback address. Called where the server installs the
+/// configuration: the log file sink exists by then, and a `Config` built without `main.cpp` is
+/// logged too.
+inline void log_client_key_posture(const TrustedProxyConfig& cfg, bool lockout_active) {
     for (const auto& wide : cfg.wide_ranges())
         spdlog::warn("--auth-trusted-proxy-cidr '{}' is wider than /16 (IPv4) or /48 (IPv6): "
                      "every host in it is trusted to choose its own login rate-limit and "
                      "password-hash key through X-Forwarded-For. Name the proxy addresses "
                      "(or a narrow range) instead.",
                      wide);
+    const auto reserved = cfg.reserved_sources().network_count();
     if (cfg.enabled())
         spdlog::info("Login client key: {} trusted proxy range(s), proxy count {}: a peer inside "
                      "one is keyed on its X-Forwarded-For entry {} place(s) from the right; any "
                      "other peer on its own address (IPv6 on its /64). Audit source_ip is the "
                      "TCP peer; the API and probe rate limits never read the header.",
                      cfg.network_count(), cfg.count(), cfg.count());
+    else if (reserved > 0 || lockout_active)
+        spdlog::warn("Login client key: no trusted proxy configured; every client is its TCP peer "
+                     "(IPv6 on its /64). Behind a proxy, load balancer or NAT all users share one "
+                     "key, and behind a proxy on this host every client is loopback, so every "
+                     "client counts as a reserved source: set --auth-trusted-proxy-cidr and "
+                     "--auth-trusted-proxy-count if there is one. Ignore this if clients connect "
+                     "to this server directly.");
     else
         spdlog::info("Login client key: no trusted proxy configured; every client is its TCP peer "
-                     "(IPv6 on its /64). Behind a proxy, load balancer or NAT all users share one "
-                     "key: set --auth-trusted-proxy-cidr and --auth-trusted-proxy-count.");
+                     "(IPv6 on its /64).");
+    spdlog::info("Reserved sources (--auth-reserved-source-cidr): {} range(s){}", reserved,
+                 reserved == 0 ? "; no address keeps login capacity of its own" : "");
+}
+
+/// At most one WARN per 60 s: a trusted, reserved peer sent no X-Forwarded-For entry.
+inline void warn_no_claim_from_reserved_peer() {
+    static std::atomic<std::int64_t> next_ms{0};
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+    auto due = next_ms.load(std::memory_order_relaxed);
+    if (now < due || !next_ms.compare_exchange_strong(due, now + 60'000))
+        return;
+    spdlog::warn("A trusted proxy address that is also a reserved source sent no X-Forwarded-For "
+                 "header; the request is keyed on that address and treated as reserved. Expected "
+                 "for a client on the proxy host connecting directly. If the proxy forwards "
+                 "clients without the header, every client behind it is reserved and shares one "
+                 "key: configure the proxy to append X-Forwarded-For.");
 }
 
 /// Count a degraded outcome in `yuzu_auth_client_key_degraded_total{reason}` (closed label set,
@@ -85,6 +151,8 @@ inline void count_degraded(yuzu::MetricsRegistry& metrics, Note note) {
         return;
     metrics.counter("yuzu_auth_client_key_degraded_total", {{"reason", to_string(note)}})
         .increment();
+    if (note == Note::kNoClaimReservedPeer)
+        warn_no_claim_from_reserved_peer();
 }
 
 } // namespace yuzu::server::client_key
