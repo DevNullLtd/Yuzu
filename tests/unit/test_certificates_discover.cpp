@@ -1400,6 +1400,10 @@ TEST_CASE("file position: each field is refused over its bound, a guard is fourt
     CHECK_FALSE(decodes("3", "5", "1", "999", hex, "15", ""));
     CHECK_FALSE(decodes("3", "5", "1", "999", hex, "15", "-1"));
     CHECK_FALSE(decodes("3", "5", "1", "999", hex, "15", std::to_string(cd::kCursorPieceBytes))); // an offset is not an index
+    // the index is judged before it is multiplied: 2^50 pieces of 255 x 2^14 bytes are 255 x 2^64, which is 0 in 64 bits
+    CHECK_FALSE(decodes("3", "5", "1", "999", hex, "15", "1125899906842624"));  // 2^50
+    CHECK_FALSE(decodes("3", "5", "1", "999", hex, "15", "1125899906842625"));  // 2^50 + 1
+    CHECK_FALSE(decodes("3", "5", "1", "999", hex, "15", "18446744073709551615")); // the largest 64-bit number
     // a piece needs the file's stamp and count: it is the place in a file the first piece was read from
     CHECK(cd::detail::decode_file_pos(token + "|0|||0|0||0|0").has_value()); // the control: the same with no piece
     CHECK_FALSE(cd::detail::decode_file_pos(token + "|0|||0|0||0|1").has_value());

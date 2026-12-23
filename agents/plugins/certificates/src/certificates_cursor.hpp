@@ -361,7 +361,8 @@ inline constexpr fsr::QueryHash kZeroQuery{};
 /// and the count are both set or both empty, the guard is empty exactly when `passed` is zero, and every number is an unsigned
 /// decimal under its own bound: skip and count kMaxFilePosCount, tries kMaxReadTries, passed kBatchCandidates, passes
 /// kMaxPassSlices, piece the index of a piece (its offset over kCursorPieceBytes, under kCursorMaxPiecedBytes) that needs the
-/// stamp. Anything else, and a tenth field, is refused.
+/// stamp; the index is compared with the last piece's index before it is multiplied, which wraps at 2^50. Anything else, and a
+/// tenth field, is refused.
 [[nodiscard]] inline std::optional<FilePos> decode_file_pos(std::string_view t) {
     FilePos out;
     if (t.empty())
@@ -383,7 +384,7 @@ inline constexpr fsr::QueryHash kZeroQuery{};
     const auto passes = parse_number<std::uint64_t>(f[7]);
     const auto piece = parse_number<std::uint64_t>(f[8]);
     if (!cursor || !skip || *skip > kMaxFilePosCount || !tries || *tries >= kMaxReadTries || !passed ||
-        *passed > kBatchCandidates || !passes || *passes >= kMaxPassSlices || !piece || *piece * kCursorPieceBytes >= kCursorMaxPiecedBytes ||
+        *passed > kBatchCandidates || !passes || *passes >= kMaxPassSlices || !piece || *piece > (kCursorMaxPiecedBytes - 1) / kCursorPieceBytes ||
         (*piece != 0 && f[2].empty()))
         return std::nullopt;
     out.pos = cursor->position;
