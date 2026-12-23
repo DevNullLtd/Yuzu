@@ -5,6 +5,11 @@
 #include "guardian_state_reader.hpp" // read_registry_value
 
 #include <yuzu/agent/guard_registry.hpp> // registry_support::parse_registry_dword / qword
+#include <yuzu/log_token.hpp>
+
+#include <spdlog/spdlog.h>
+
+#include <utility>
 
 #include <win_str.hpp> // shared yuzu::win wide<->UTF-8 helpers (#1681)
 
@@ -182,6 +187,34 @@ FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a,
     if (!root)
         return out;
     const auto t0 = std::chrono::steady_clock::now();
+    // Whether a value write reached Windows. write_registry_value refuses an unparsable
+    // value without calling it.
+    const bool issued =
+        writable && registry_support::expected_is_writable(a.value_type, a.expected_value);
+    // The rule can be withdrawn or edited while the calls below run, so each further
+    // mutating call asks again first (with the same observation, because a new read can
+    // block). The window
+    // between an ask and its call stays open, as it does for the first write.
+    const auto still_wanted = [&] {
+        return !may_write || may_write(seen);
+    };
+    // A key chain already created is left in place and is a change: it is reported as a
+    // failed registry-create, recorded and charged like any attempt. With neither that nor
+    // a value write issued, this is no attempt.
+    bool created = false;
+    const auto withdrawn = [&] {
+        if (created) {
+            try {
+                spdlog::warn("Guardian: registry key created for rule '{}' and left without its "
+                             "value: the fix was not confirmed as still wanted",
+                             yuzu::log_id_token(a.rule_id));
+            } catch (...) {}
+        }
+        out.attempted = issued || created;
+        out.action = created ? "registry-create" : issued ? "registry-write" : "";
+        out.latency_us = micros_since(t0);
+        return std::move(out); // a copy could throw, and apply() would report it wrongly
+    };
     if (writable)
         out.success = fix_actions::write_registry_value(held, a.value_name, a.value_type,
                                                         a.expected_value);
@@ -202,12 +235,20 @@ FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a,
             }
             out.action = "registry-create";
             // A value the write would refuse must not create the key chain first.
-            if (!registry_support::expected_is_writable(a.value_type, a.expected_value) ||
-                !fix_actions::create_registry_key(root, p.key, again.h)) {
+            if (!registry_support::expected_is_writable(a.value_type, a.expected_value)) {
                 out.latency_us = micros_since(t0);
                 return out;
             }
+            if (!still_wanted())
+                return withdrawn();
+            if (!fix_actions::create_registry_key(root, p.key, again.h)) {
+                out.latency_us = micros_since(t0);
+                return out;
+            }
+            created = true;
         }
+        if (!still_wanted())
+            return withdrawn();
         out.success = fix_actions::write_registry_value(at_root ? root : again.h, a.value_name,
                                                         a.value_type, a.expected_value);
     }
