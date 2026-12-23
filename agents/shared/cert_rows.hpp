@@ -650,7 +650,9 @@ struct Window {
 /// `window`: `bytes` are one piece of an object over kMaxObjectBytes. The piece at offset 0 writes the group as for any
 /// object, its `bytes` rows written although the object is not decoded (decode `skipped`); a later piece writes `bytes` rows
 /// only (none without `with_identity_rows`, as the first piece's), their offsets absolute and their total the object's, and
-/// the row index counts from its first row. A request (kind csr) gets no `bytes` row in any window.
+/// the row index counts from its first row. Without `with_identity_rows`, the case of another place of an object whose
+/// pieces were all written in the slice, the piece at offset 0 writes the `occ` and `prop` rows only and a later piece none.
+/// A request (kind csr) gets no `bytes` row in any window.
 template <class Fn>
 bool for_each_row(const ObjectRecord& rec, std::span<const unsigned char> bytes, const Occurrence& occ,
                   bool with_identity_rows, std::size_t first_row, Fn&& fn, const std::optional<Window>& window = std::nullopt) {
