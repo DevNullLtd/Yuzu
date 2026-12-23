@@ -164,7 +164,7 @@ cd::Source keyed(const std::string& id, const std::string& kind, FakeStore& stor
     cd::Source s;
     s.id = id;
     s.kind = kind;
-    s.read = cd::keyed_reader([&store](const std::string& floor, std::size_t items, std::size_t bytes) {
+    s.read = cd::keyed_reader([&store](const std::string& floor, std::size_t items, std::size_t bytes, const std::string&, std::size_t) {
         auto p = store.page(floor, items, bytes);
         for (auto& it : p.items) {
             it.occ.source_kind = "machine";
@@ -1870,7 +1870,7 @@ TEST_CASE("discover keyed adapter: a resume inside a run never drops a different
     const std::string &lo = names[0], &mid = names[1], &hi = names[2];
     const std::string mid_id = sc::object_id(bytes_of(mid));
     const auto reader_of = [](FakeStore& st) {
-        return cd::keyed_reader([&st](const std::string& f, std::size_t n, std::size_t b) { return st.page(f, n, b); });
+        return cd::keyed_reader([&st](const std::string& f, std::size_t n, std::size_t b, const std::string&, std::size_t) { return st.page(f, n, b); });
     };
     const auto texts = [&](const cd::Chunk& c) { // the certificates of a chunk, by their text
         std::vector<std::string> out;
@@ -1995,7 +1995,7 @@ TEST_CASE("discover keyed adapter: positions resume strictly above the floor, an
         store.certs.push_back("cert-" + std::to_string(i));
     store.certs.push_back("cert-2"); // a second copy of one certificate
     store.certs.push_back("cert-2"); // and a third
-    auto reader = cd::keyed_reader([&store](const std::string& f, std::size_t n, std::size_t b) { return store.page(f, n, b); });
+    auto reader = cd::keyed_reader([&store](const std::string& f, std::size_t n, std::size_t b, const std::string&, std::size_t) { return store.page(f, n, b); });
     const auto all = reader("", 100, 1u << 20);
     REQUIRE(all.ok);
     REQUIRE(all.items.size() == 7);
@@ -2034,7 +2034,7 @@ TEST_CASE("discover keyed adapter: positions resume strictly above the floor, an
     FakeStore dups;
     for (int i = 0; i < 4; ++i)
         dups.certs.push_back("same");
-    auto r2 = cd::keyed_reader([&dups](const std::string& f, std::size_t n, std::size_t b) { return dups.page(f, n, b); });
+    auto r2 = cd::keyed_reader([&dups](const std::string& f, std::size_t n, std::size_t b, const std::string&, std::size_t) { return dups.page(f, n, b); });
     const auto stuck = r2("", 3, 1u << 20);
     CHECK_FALSE(stuck.ok);
     CHECK(stuck.failure.state == cd::CoverageState::partial);
@@ -2042,7 +2042,7 @@ TEST_CASE("discover keyed adapter: positions resume strictly above the floor, an
     // the failure of the store itself passes through
     FakeStore failing;
     failing.fail = true;
-    auto r3 = cd::keyed_reader([&failing](const std::string& f, std::size_t n, std::size_t b) { return failing.page(f, n, b); });
+    auto r3 = cd::keyed_reader([&failing](const std::string& f, std::size_t n, std::size_t b, const std::string&, std::size_t) { return failing.page(f, n, b); });
     const auto f = r3("", 10, 1u << 20);
     CHECK_FALSE(f.ok);
     CHECK(f.failure.reason.view() == "permission_denied");
@@ -5520,4 +5520,288 @@ TEST_CASE("pieces: a carried piece keeps its window and its bytes are charged, a
         if (const auto c = coverage_by_source(a).at("m"); c[1] == "partial")
             reasons.insert(c[2]);
     CHECK(reasons == std::set<std::string>{"unreadable_file,changed"});
+}
+
+// ---- a keyed store delivers an object over 4 MiB in pieces ----
+
+namespace {
+
+namespace wcs = yuzu::agent::win;
+
+/// A store as the Windows page read serves it: the real two-pass page over fixed contents, its items mapped as the shell maps
+/// them. Every call is counted, with the piece it was asked for.
+struct OsStore {
+    std::vector<PieceBytes> objects;
+    int page_calls = 0;
+    std::vector<std::pair<std::string, std::size_t>> asked;
+
+    cd::KeyedPage page(const std::string& floor, std::size_t items, std::size_t bytes, const std::string& piece_id,
+                       std::size_t piece_offset) {
+        ++page_calls;
+        asked.emplace_back(piece_id, piece_offset);
+        std::size_t at = 0;
+        wcs::CertStoreOps ops;
+        ops.next = [&]() -> std::optional<std::span<const std::uint8_t>> {
+            if (at >= objects.size())
+                return std::nullopt;
+            return std::span<const std::uint8_t>(objects[at++]);
+        };
+        ops.rewind = [&] { at = 0; };
+        ops.read_props = [](wcs::CertStoreItem&) {};
+        const wcs::CertStorePage read = wcs::detail::page_cert_store(ops, floor, items, bytes, piece_id, piece_offset);
+        cd::KeyedPage p;
+        p.more = read.more;
+        p.changed = read.changed;
+        for (const wcs::CertStoreItem& it : read.items)
+            p.items.push_back(cd::keyed_item_of(it, "machine", "fake", "Fake\\Store"));
+        return p;
+    }
+    cd::ReadFn reader() {
+        return cd::keyed_reader([this](const std::string& floor, std::size_t items, std::size_t bytes, const std::string& piece_id,
+                                       std::size_t piece_offset) { return page(floor, items, bytes, piece_id, piece_offset); });
+    }
+    cd::Source source(const std::string& id) {
+        cd::Source s;
+        s.id = id;
+        s.kind = "machine";
+        s.read = reader();
+        return s;
+    }
+};
+
+std::string id_of_bytes(const PieceBytes& b) {
+    return sc::object_id(b);
+}
+
+/// A certificate of `target` bytes whose id sorts after (`after` true) or before `other`, found by changing its filler.
+PieceBytes grown_cert_beside(std::size_t target, const std::string& other, bool after) {
+    for (unsigned fill = 0x30; fill < 0x7f; ++fill) {
+        PieceBytes b = grown_cert(target, static_cast<unsigned char>(fill));
+        if ((id_of_bytes(b) > other) == after)
+            return b;
+    }
+    FAIL("no filler gives the order");
+    return {};
+}
+
+std::string piece_at(std::size_t offset, const std::string& id) {
+    return "+" + std::to_string(offset) + "@" + id;
+}
+
+} // namespace
+
+TEST_CASE("keyed pieces: a read delivers one piece, its position ends at the next piece, and the last piece goes to the floor",
+          "[certificates_discover][pieces][keyed]") {
+    OsStore os;
+    os.objects = {grown_cert(5u << 20)};
+    const std::string id = id_of_bytes(os.objects[0]);
+    const auto read = os.reader();
+
+    const cd::Chunk first = read("", 256, 8u << 20);
+    REQUIRE(first.ok);
+    REQUIRE(first.items.size() == 1);
+    CHECK(first.items[0].pieced());
+    CHECK(first.items[0].piece_offset == 0);
+    CHECK(first.items[0].bytes.size() == sc::kPieceBytes);
+    CHECK(first.items[0].der_len == os.objects[0].size());
+    CHECK(first.items[0].position_before.empty());
+    CHECK_FALSE(first.finished);
+    CHECK(first.end_position == piece_at(sc::kPieceBytes, id));
+    CHECK(os.asked.back() == std::make_pair(std::string{}, std::size_t{0}));
+
+    const cd::Chunk second = read(first.end_position, 256, 8u << 20);
+    REQUIRE(second.ok);
+    REQUIRE(second.items.size() == 1);
+    CHECK(second.items[0].piece_offset == sc::kPieceBytes);
+    CHECK(second.items[0].bytes.size() == os.objects[0].size() - sc::kPieceBytes);
+    CHECK(second.items[0].last_piece());
+    CHECK(second.items[0].position_before == first.end_position); // a slice that ends here resumes at this piece
+    CHECK(second.finished);
+    CHECK(os.asked.back() == std::make_pair(id, sc::kPieceBytes)); // the page was asked for exactly that piece of that object
+    CHECK(os.page_calls == 2);
+}
+
+TEST_CASE("keyed pieces: a piece ends its chunk wherever it stands in the page, and the floor after it is the object's id",
+          "[certificates_discover][pieces][keyed]") {
+    const PieceBytes small = corpus::synthetic_cert(PieceBytes{});
+    const std::string small_id = id_of_bytes(small);
+    {
+        // a small certificate before the piece: it is delivered whole, the piece ends the chunk, and the position names the floor
+        OsStore os;
+        const PieceBytes big = grown_cert_beside(5u << 20, small_id, /*after=*/true);
+        os.objects = {big, small};
+        const std::string id = id_of_bytes(big);
+        const cd::Chunk c = os.reader()("", 256, 8u << 20);
+        REQUIRE(c.items.size() == 2);
+        CHECK_FALSE(c.items[0].pieced());
+        CHECK(c.items[0].id == small_id);
+        CHECK(c.items[1].pieced());
+        CHECK(c.items[1].position_before == small_id);
+        CHECK(c.end_position == small_id + piece_at(sc::kPieceBytes, id));
+        CHECK_FALSE(c.finished);
+    }
+    {
+        // a small certificate after the last piece: it is read from the floor
+        OsStore os;
+        const PieceBytes big = grown_cert_beside(5u << 20, small_id, /*after=*/false);
+        os.objects = {big, small};
+        const std::string id = id_of_bytes(big);
+        const auto read = os.reader();
+        const cd::Chunk last = read(piece_at(sc::kPieceBytes, id), 256, 8u << 20);
+        REQUIRE(last.items.size() == 1);
+        CHECK(last.items[0].last_piece());
+        CHECK_FALSE(last.finished); // the small certificate is still above the floor
+        CHECK(last.end_position == id);
+        const cd::Chunk rest = read(last.end_position, 256, 8u << 20);
+        REQUIRE(rest.items.size() == 1);
+        CHECK(rest.items[0].id == small_id);
+        CHECK(rest.finished);
+    }
+}
+
+TEST_CASE("keyed pieces: copies of one object are delivered one after the other, each by its own pieces",
+          "[certificates_discover][pieces][keyed]") {
+    OsStore os;
+    os.objects = {grown_cert(5u << 20), grown_cert(5u << 20)}; // two copies of one certificate
+    const std::string id = id_of_bytes(os.objects[0]);
+    const auto read = os.reader();
+    const std::size_t piece = sc::kPieceBytes;
+
+    const cd::Chunk a = read("", 256, 8u << 20);
+    REQUIRE(a.items.size() == 1);
+    CHECK(a.items[0].occ.discriminator == "0");
+    CHECK(a.end_position == piece_at(piece, id));
+    const cd::Chunk b = read(a.end_position, 256, 8u << 20);
+    REQUIRE(b.items.size() == 1);
+    CHECK(b.items[0].last_piece());
+    CHECK(b.end_position == "#1@" + id + "/2"); // the next copy of the run
+    CHECK_FALSE(b.finished);
+    const cd::Chunk c = read(b.end_position, 256, 8u << 20);
+    REQUIRE(c.items.size() == 1);
+    CHECK(c.items[0].occ.discriminator == "1");
+    CHECK(c.items[0].piece_offset == 0);
+    CHECK(c.items[0].position_before == "#1@" + id + "/2");
+    CHECK(c.end_position == "#1@" + id + "/2" + piece_at(piece, id));
+    const cd::Chunk d = read(c.end_position, 256, 8u << 20);
+    REQUIRE(d.items.size() == 1);
+    CHECK(d.items[0].occ.discriminator == "1");
+    CHECK(d.items[0].piece_offset == piece);
+    CHECK(d.items[0].position_before == c.end_position);
+    CHECK(d.items[0].last_piece());
+    CHECK(d.end_position == id);
+    CHECK(d.finished);
+
+    // three copies are held by no page: the run is the existing duplicate_run_over_page, never a loop
+    OsStore three;
+    three.objects = {os.objects[0], os.objects[0], os.objects[0]};
+    const cd::Chunk none = three.reader()("", 256, 8u << 20);
+    CHECK_FALSE(none.ok);
+    CHECK(none.failure.reason == "duplicate_run_over_page");
+}
+
+TEST_CASE("keyed pieces: a store that changed since the last piece is delivered from its first piece, with one gap and one page call",
+          "[certificates_discover][pieces][keyed]") {
+    const PieceBytes was = grown_cert(5u << 20, 0x41);
+    const PieceBytes now = grown_cert(5u << 20, 0x42);
+    const std::string was_id = id_of_bytes(was);
+    {
+        // the object the position names is gone and another is in the store
+        OsStore os;
+        os.objects = {now};
+        const cd::Chunk c = os.reader()(piece_at(sc::kPieceBytes, was_id), 256, 8u << 20);
+        REQUIRE(c.ok);
+        REQUIRE(c.items.size() == 1);
+        CHECK(c.items[0].id == id_of_bytes(now));
+        CHECK(c.items[0].piece_offset == 0); // never bytes of one object under the offset of another
+        CHECK(c.items[0].bytes.size() == sc::kPieceBytes);
+        REQUIRE(c.gaps.size() == 1);
+        CHECK(c.gaps[0].state == cd::CoverageState::partial);
+        CHECK(c.gaps[0].reason == "store_changed_during_read");
+        CHECK(os.page_calls == 1);
+    }
+    {
+        // the store holds nothing of the kind: an empty, finished read that says the store changed
+        OsStore os;
+        os.objects = {corpus::synthetic_cert(PieceBytes{})};
+        const cd::Chunk c = os.reader()(piece_at(sc::kPieceBytes, was_id), 256, 8u << 20);
+        REQUIRE(c.ok);
+        REQUIRE(c.gaps.size() == 1);
+        CHECK(c.gaps[0].reason == "store_changed_during_read");
+        CHECK(os.page_calls == 1);
+    }
+    {
+        // the store is as it was: no gap
+        OsStore os;
+        os.objects = {was};
+        const cd::Chunk c = os.reader()(piece_at(sc::kPieceBytes, was_id), 256, 8u << 20);
+        REQUIRE(c.items.size() == 1);
+        CHECK(c.items[0].piece_offset == sc::kPieceBytes);
+        CHECK(c.gaps.empty());
+    }
+}
+
+TEST_CASE("keyed pieces: an object over 4 MiB whose opening is not a certificate is no item and an unreadable_file gap",
+          "[certificates_discover][pieces][keyed][gate]") {
+    const PieceBytes small = corpus::synthetic_cert(PieceBytes{});
+    OsStore os;
+    os.objects = {grown_key(5u << 20), small};
+    const auto read = os.reader();
+    const cd::Chunk c = read("", 256, 8u << 20);
+    REQUIRE(c.ok);
+    REQUIRE(c.items.size() == 1); // the small certificate, whatever the order the two sort in
+    CHECK(c.items[0].id == id_of_bytes(small));
+    CHECK_FALSE(c.items[0].pieced());
+    REQUIRE(c.gaps.size() == 1);
+    CHECK(c.gaps[0].state == cd::CoverageState::partial);
+    CHECK(c.gaps[0].reason == "unreadable_file");
+    CHECK(c.finished);
+    CHECK(os.page_calls == 1); // one read, the floor goes past the refused object
+    // the refused object is alone: an empty finished read with the gap
+    OsStore alone;
+    alone.objects = {grown_key(5u << 20)};
+    const cd::Chunk one = alone.reader()("", 256, 8u << 20);
+    CHECK(one.items.empty());
+    CHECK(one.finished);
+    REQUIRE(one.gaps.size() == 1);
+    CHECK(one.gaps[0].reason == "unreadable_file");
+}
+
+TEST_CASE("keyed pieces: an object of exactly 16 MiB is in pieces and one byte more is over_object_bound", "[certificates_discover][pieces][keyed]") {
+    OsStore at;
+    at.objects = {grown_cert(sc::kMaxPiecedObjectBytes)};
+    const cd::Chunk c = at.reader()("", 256, 8u << 20);
+    REQUIRE(c.items.size() == 1);
+    CHECK(c.items[0].pieced());
+    CHECK(c.items[0].der_len == sc::kMaxPiecedObjectBytes);
+    OsStore over;
+    over.objects = {grown_cert(sc::kMaxPiecedObjectBytes + 1)};
+    const cd::Chunk o = over.reader()("", 256, 8u << 20);
+    REQUIRE(o.items.size() == 1);
+    CHECK(o.items[0].over_object_bound);
+    CHECK_FALSE(o.items[0].pieced());
+    CHECK(o.items[0].bytes.size() == 0);
+}
+
+TEST_CASE("keyed pieces: a store with a 5 MiB certificate is read through small slices, byte for byte, and counted once",
+          "[certificates_discover][pieces][keyed]") {
+    OsStore os;
+    os.objects = {grown_cert(5u << 20), corpus::synthetic_cert(PieceBytes{}), grown_cert(1u << 20, 0x66)};
+    std::vector<cd::Source> plan = {os.source("win:Fake")};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, 3u << 20, 512u << 10), {}, 60);
+    REQUIRE(answers.size() > 3);
+    const std::string big_id = id_of_bytes(os.objects[0]);
+    const Assembled got = assembled(answers, big_id);
+    CHECK(got.bytes == as_text(os.objects[0]));
+    CHECK(got.contiguous);
+    CHECK(assembled(answers, id_of_bytes(os.objects[1])).bytes == as_text(os.objects[1]));
+    CHECK(assembled(answers, id_of_bytes(os.objects[2])).bytes == as_text(os.objects[2]));
+    CHECK(coverage_by_source(answers.back()).at("win:Fake")[1] == "complete");
+    std::size_t counted = 0;
+    for (const auto& a : answers)
+        if (const auto cov = coverage_by_source(a); cov.contains("win:Fake"))
+            counted += std::stoul(cov.at("win:Fake")[3].substr(std::string("objects=").size()));
+    CHECK(counted == 3); // each object once, however many slices its pieces fell in
+    CHECK(rows_of_kind(answers, "occ") == 3);
+    CHECK(answers.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 }

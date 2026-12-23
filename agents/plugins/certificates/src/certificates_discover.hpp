@@ -319,6 +319,12 @@ namespace detail {
     return std::nullopt;
 }
 
+/// `s` added to `v` unless a status of its state and reason is there.
+inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
+    if (std::ranges::none_of(v, [&](const SourceStatus& o) { return o.state == s.state && o.reason == s.reason; }))
+        v.push_back(std::move(s));
+}
+
 [[nodiscard]] inline std::array<unsigned char, 16> hash16(std::string_view text) {
     ::yuzu::shared::Sha256 h;
     h.update(text.data(), text.size());
@@ -422,6 +428,7 @@ struct KeyedItem {
     std::string id;
     yuzu::shared::SecretOctets der;
     std::uint64_t der_len = 0;
+    std::uint64_t piece_offset = 0; ///< where `der` starts in the object (Item::piece_offset)
     bool over_object_bound = false;
     std::uint32_t dup_index = 0; ///< among items of the same id, in the store's own order
     sc::Occurrence occ;
@@ -436,7 +443,11 @@ struct KeyedPage {
     std::vector<SourceStatus> gaps;
 };
 
-using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t max_items, std::size_t max_bytes)>;
+/// `piece_id` and `piece_offset` name the window of an object over the object bound that the read goes on from (empty and 0:
+/// none): the page copies the window at that offset for the object whose id it recomputes as `piece_id`, and the first window
+/// of any other.
+using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t max_items, std::size_t max_bytes,
+                                       const std::string& piece_id, std::size_t piece_offset)>;
 
 /// The reader of a keyed source over an OS page read. The position is the identity floor, with
 /// `#<k>@<run id>/<run length>` when the read resumes inside a run of identical certificates: the first k copies
@@ -445,16 +456,28 @@ using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t 
 /// only while the first run above the floor is still that run, at that length. A run deleted between two
 /// slices, or one that lost an earlier copy, is delivered again whole (a duplicate), never partly dropped: a
 /// count alone would erase the next certificate's first copies.
+///
+/// An object over the object bound that the page returns in pieces (one window of it per item) is delivered one piece per
+/// read: the piece is an item, and it ends the chunk. The position then ends `+<offset>@<id>`, the start of the window the next
+/// read asks the page for, and the page answers it only for the object it recomputes as that id. The first piece is delivered
+/// only when sc::oversize_ruling reads its opening as a certificate; an object it refuses is an `unreadable_file` gap and no
+/// item, and the read goes on past it. A page that does not answer the window asked (the store changed since the last piece)
+/// adds `store_changed_during_read` and delivers what it answered, from the first piece. After the last piece the position is the
+/// next copy of the run, or the object's id as the floor.
 [[nodiscard]] inline ReadFn keyed_reader(PageFn page) {
     return [page = std::move(page)](const std::string& position, std::size_t max_items, std::size_t max_bytes) {
         Chunk chunk;
-        std::string floor = position;
+        // the piece the position goes on from; a suffix that does not parse is read from the object's first piece
+        const auto split = detail::split_piece_suffix(position);
+        const std::string_view before_piece = split ? split->position : std::string_view(position).substr(0, position.rfind('+'));
+        const std::string asked_id(split ? split->id : std::string_view{});
+        const std::size_t asked_offset = split ? split->offset : 0;
+        std::string floor(before_piece);
         std::size_t drop = 0;
         std::string run_id;
         std::size_t run_len = 0;
-        if (const std::size_t hash = position.find('#'); hash != std::string::npos) {
-            floor = position.substr(0, hash);
-            const std::string_view rest = std::string_view(position).substr(hash + 1);
+        if (const std::size_t hash = floor.find('#'); hash != std::string::npos) {
+            const std::string_view rest = std::string_view(floor).substr(hash + 1);
             const std::size_t at = rest.find('@'), slash = rest.find('/');
             if (at != std::string_view::npos && slash != std::string_view::npos && at < slash) {
                 const auto k = sc::detail::parse_i64(rest.substr(0, at));
@@ -465,8 +488,9 @@ using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t 
                     run_len = static_cast<std::size_t>(*len);
                 }
             } // a position that does not parse drops nothing: the run is read again
+            floor.resize(hash);
         }
-        KeyedPage p = page(floor, max_items, max_bytes);
+        KeyedPage p = page(floor, max_items, max_bytes, asked_id, asked_offset);
         if (!p.ok) {
             chunk.ok = false;
             chunk.failure = std::move(p.failure);
@@ -493,6 +517,8 @@ using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t 
             chunk.failure = {CoverageState::partial, "duplicate_run_over_page"};
             return chunk;
         }
+        if (asked_offset != 0 && (p.items.empty() || p.items.front().id != asked_id || p.items.front().piece_offset != asked_offset))
+            detail::push_unique(chunk.gaps, {CoverageState::partial, "store_changed_during_read"});
         std::string run_floor = floor;
         for (std::size_t i = 0; i < p.items.size(); ++i) {
             KeyedItem& k = p.items[i];
@@ -502,12 +528,37 @@ using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t 
             item.id = k.id;
             item.bytes = std::move(k.der);
             item.der_len = k.der_len;
+            item.piece_offset = k.piece_offset;
             item.over_object_bound = k.over_object_bound;
             item.occ = std::move(k.occ);
             item.position_before = run_floor;
             if (k.dup_index != 0)
                 item.position_before += "#" + std::to_string(k.dup_index) + "@" + k.id + "/" + std::to_string(lengths[i]);
+            if (!item.pieced()) {
+                chunk.items.push_back(std::move(item));
+                continue;
+            }
+            const std::string copy_position = item.position_before; // where this copy of the object starts, before a piece
+            if (item.piece_offset != 0)
+                item.position_before += detail::piece_suffix(static_cast<std::size_t>(item.piece_offset), item.id);
+            else if (sc::oversize_ruling(item.kind, {item.bytes.data(), item.bytes.size()}, item.der_len) != sc::Oversize::pieces) {
+                // ADMISSION: nothing of an object over the bound leaves until its opening reads as a certificate
+                detail::push_unique(chunk.gaps, {CoverageState::partial, "unreadable_file"});
+                continue;
+            }
+            const bool last = item.last_piece();
+            const std::uint64_t next_offset = item.piece_offset + item.bytes.size();
+            const std::string id = item.id;
             chunk.items.push_back(std::move(item));
+            // a piece ends the chunk: the page's other items are read again from where the piece leaves the position
+            chunk.finished = last && i + 1 == p.items.size() && !p.more;
+            if (!last)
+                chunk.end_position = copy_position + detail::piece_suffix(static_cast<std::size_t>(next_offset), id);
+            else if (k.dup_index + 1 < lengths[i])
+                chunk.end_position = run_floor + "#" + std::to_string(k.dup_index + 1) + "@" + id + "/" + std::to_string(lengths[i]);
+            else
+                chunk.end_position = id;
+            return chunk;
         }
         chunk.finished = !p.more;
         chunk.end_position = p.items.empty() ? floor : p.items.back().id;
@@ -562,6 +613,7 @@ template <class OsItem>
     k.id = it.id;
     k.der.assign(it.der);
     k.der_len = it.der_len;
+    k.piece_offset = it.piece_offset;
     k.over_object_bound = it.over_object_bound;
     k.dup_index = it.dup_index;
     place_occurrence(k.occ, std::move(kind), std::move(source_id), store, store);
@@ -1191,11 +1243,6 @@ namespace detail {
     fsw::ListResult r;
     r.error = true;
     return r;
-}
-
-inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
-    if (std::ranges::none_of(v, [&](const SourceStatus& o) { return o.state == s.state && o.reason == s.reason; }))
-        v.push_back(std::move(s));
 }
 
 /// Why a ranged read of an image ended before it was whole; `none`: every read answered.
