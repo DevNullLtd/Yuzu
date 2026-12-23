@@ -24,7 +24,7 @@ Both are booleans: `1` or `true` turns them on, `0` or `false` leaves them off.
 
 Every action whose catalogue row changes a device (dispatch class Mutating or Destructive) is
 refused while four-eyes is enforcing, except three internal, server-only actions
-(`__guard__.push_rules`, `asset_tags.sync`, `__sync__.settings`). That is 49 actions an operator
+(`__guard__.push_rules`, `asset_tags.sync`, `__sync__.settings`). That is 50 actions an operator
 can reach today. Read-only actions are not affected.
 
 The refusal applies to every caller that passes the permission check: an administrator, an
