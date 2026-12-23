@@ -654,17 +654,17 @@ TEST_CASE("keychain page plan: identical certificates are one run, never split, 
 
 TEST_CASE("keychain field bound: a text is judged by its length, and one over the bound is refused before it is built",
           "[keychain][agent][cert_store]") {
-    using yuzu::agent::kMaxTrustConstraintBytes;
+    using yuzu::agent::kMaxKeychainPiecedPropBytes;
     using yuzu::agent::detail::fits_field_bound;
     CHECK(fits_field_bound(0));
-    CHECK(fits_field_bound(kMaxTrustConstraintBytes));
-    CHECK_FALSE(fits_field_bound(kMaxTrustConstraintBytes + 1));
+    CHECK(fits_field_bound(yuzu::agent::kMaxTrustConstraintBytes + 1)); // a long text is read whole
+    CHECK(fits_field_bound(kMaxKeychainPiecedPropBytes));
+    CHECK_FALSE(fits_field_bound(kMaxKeychainPiecedPropBytes + 1));
     CHECK_FALSE(fits_field_bound(std::numeric_limits<std::uint64_t>::max())); // a length no buffer could hold
 }
 
 TEST_CASE("keychain constraint text: a whole policy text is a pair, one over the bound marks the constraint cut and never reads as no policy",
           "[keychain][agent][cert_store]") {
-    using yuzu::agent::kMaxTrustConstraintBytes;
     using yuzu::agent::detail::add_constraint_text;
     using yuzu::agent::detail::FieldText;
     std::vector<std::pair<std::string, std::string>> kv;
@@ -676,7 +676,7 @@ TEST_CASE("keychain constraint text: a whole policy text is a pair, one over the
     REQUIRE(kv.size() == 1);
     CHECK(kv[0].first == "policy");
     CHECK(kv[0].second == "1.2.840.113635.100.1.3");
-    CHECK(add_constraint_text(kv, "policy_string", {FieldText::State::over_bound, "", kMaxTrustConstraintBytes + 1}));
+    CHECK(add_constraint_text(kv, "policy_string", {FieldText::State::over_bound, "", yuzu::agent::kMaxKeychainPiecedPropBytes + 1}));
     CHECK(kv.size() == 1); // the cut text is no pair: the flag is what says it was there
 }
 
@@ -838,13 +838,50 @@ TEST_CASE("a trust settings dictionary flattens to canonical text and an empty a
     // a text over the bound is cut at a pair boundary and says so
     bool cut = false;
     KV big;
-    for (int i = 0; i < 40; ++i)
-        big.emplace_back("k" + std::string(i < 10 ? "0" : "") + std::to_string(i), std::string(2000, 'v'));
+    for (int i = 0; i < 50; ++i)
+        big.emplace_back("k" + std::string(i < 10 ? "0" : "") + std::to_string(i), std::string(100000, 'v'));
     const std::string text = flatten_trust_constraint(big, &cut);
     CHECK(cut);
-    CHECK(text.size() <= yuzu::agent::kMaxTrustConstraintBytes);
+    CHECK(text.size() <= yuzu::agent::kMaxKeychainPiecedPropBytes);
     CHECK(text.starts_with("k00="));
     CHECK(text.back() == 'v');
+}
+
+TEST_CASE("keychain text rule: a text up to 64 KiB is always kept, a longer one while the certificate's long texts fit 4 MiB",
+          "[keychain][agent][cert_store]") {
+    using yuzu::agent::keychain_text_kept;
+    constexpr std::uint64_t kShort = yuzu::agent::kMaxTrustConstraintBytes;
+    constexpr std::uint64_t kCeiling = yuzu::agent::kMaxKeychainPiecedPropBytes;
+    CHECK(kCeiling == 4u * 1024 * 1024);
+    CHECK(keychain_text_kept(kShort, 0));
+    CHECK(keychain_text_kept(kShort, kCeiling));                // a short text spends nothing
+    CHECK(keychain_text_kept(kShort + 1, 0));                   // 64 KiB + 1
+    CHECK(keychain_text_kept(kCeiling, 0));                     // the whole ceiling in one text
+    CHECK_FALSE(keychain_text_kept(kCeiling + 1, 0));
+    CHECK(keychain_text_kept(kShort + 1, kCeiling - kShort - 1));
+    CHECK_FALSE(keychain_text_kept(kShort + 1, kCeiling - kShort));
+    CHECK_FALSE(keychain_text_kept(kShort + 1, kCeiling + 5));  // no subtraction wraps
+}
+
+TEST_CASE("keychain constraint texts: long ones are kept while they fit the ceiling together and the rest are left out, cut told",
+          "[keychain][agent][cert_store]") {
+    using yuzu::agent::detail::flatten_trust_settings;
+    using KV = std::vector<std::pair<std::string, std::string>>;
+    const auto dict = [](std::size_t n) { return KV{{"policy_string", std::string(n, 'x')}}; };
+    const std::size_t half = yuzu::agent::kMaxKeychainPiecedPropBytes / 2 - 100;
+    bool cut = false;
+    const auto fits = flatten_trust_settings({dict(half), dict(half)}, &cut);
+    CHECK(fits.size() == 2);
+    CHECK_FALSE(cut);
+    const auto over = flatten_trust_settings({dict(half), dict(half), dict(half), KV{{"result", "1"}}}, &cut);
+    REQUIRE(over.size() == 3); // the third long text is left out; the short one after it is kept
+    CHECK(over[2] == "result=1");
+    CHECK(cut);
+    // one long text of 64 KiB + a few bytes is whole and inline-sized texts spend nothing
+    cut = false;
+    const auto one = flatten_trust_settings({dict(yuzu::agent::kMaxTrustConstraintBytes), dict(yuzu::agent::kMaxTrustConstraintBytes)}, &cut);
+    CHECK(one.size() == 2);
+    CHECK_FALSE(cut);
 }
 
 #if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)

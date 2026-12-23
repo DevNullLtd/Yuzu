@@ -232,9 +232,22 @@ inline constexpr std::chrono::milliseconds kTrustSettingsDeadline{15000};
 
 /// The most certificates one page read looks at in a keychain or a trust domain; past it the read says so.
 inline constexpr std::size_t kMaxKeychainPageCerts = 20000;
-/// The most bytes one text read from a keychain is kept at (kMaxPropBytes of the row layer): a trust-constraint text is
-/// cut at it, and a label or policy text over it is refused whole.
+/// The most bytes one text read from a keychain has inline in its row (kMaxPropBytes of the row layer); a longer text is
+/// a long property (keychain_text_kept), kept whole while the long texts of one certificate stay within
+/// kMaxKeychainPiecedPropBytes.
 inline constexpr std::size_t kMaxTrustConstraintBytes = 64u * 1024;
+/// The most the long texts (each over kMaxTrustConstraintBytes) of one certificate hold in total: the row layer's
+/// kMaxPiecedPropBytes, pinned by certificates_discover.hpp. A single text over it is refused whole with its length; a
+/// trust-constraint text is cut at it.
+inline constexpr std::size_t kMaxKeychainPiecedPropBytes = 4u * 1024 * 1024;
+
+/// Whether a text of `len` bytes is kept, when the long texts of the certificate already kept hold `long_kept` bytes: one
+/// of at most kMaxTrustConstraintBytes always; a longer one while it fits kMaxKeychainPiecedPropBytes with them. The row
+/// layer's prop_fit states the same rule, pinned by certificates_discover.hpp. Pure.
+[[nodiscard]] constexpr bool keychain_text_kept(std::uint64_t len, std::uint64_t long_kept) noexcept {
+    return len <= kMaxTrustConstraintBytes ||
+           (long_kept <= kMaxKeychainPiecedPropBytes && len <= kMaxKeychainPiecedPropBytes - long_kept);
+}
 /// The most keychains the search-list read names.
 inline constexpr std::size_t kMaxKeychainListPaths = 64;
 /// An object over this many bytes is returned as one window of it, or with its id and length and no bytes when it is also
@@ -274,7 +287,7 @@ struct KeychainItem {
     std::uint32_t dup_index = 0;        ///< among items of the same id in the keychain, in result order
     std::string label;                  ///< kSecAttrLabel, UTF-8; empty when over_bound
     std::uint64_t label_length = 0;     ///< the label's length in UTF-8 octets (0: no label)
-    bool label_over_bound = false;      ///< the label was over kMaxTrustConstraintBytes: refused whole, its length kept, no value
+    bool label_over_bound = false;      ///< the label was over kMaxKeychainPiecedPropBytes: refused whole, its length kept, no value
     std::optional<std::int64_t> created;  ///< kSecAttrCreationDate, Unix seconds
     std::optional<std::int64_t> modified; ///< kSecAttrModificationDate, Unix seconds
     KeychainKeyAssociation key_association = KeychainKeyAssociation::unknown;
@@ -316,7 +329,7 @@ struct TrustSettingsItem {
     /// text `trusted_for_all`.
     std::vector<std::string> constraints;
     bool settings_unreadable = false; ///< the settings of this certificate could not be copied
-    bool constraint_over_bound = false; ///< a constraint text was cut at kMaxTrustConstraintBytes
+    bool constraint_over_bound = false; ///< a constraint text was cut or left out past kMaxKeychainPiecedPropBytes
 };
 
 struct TrustSettingsRead {
@@ -463,7 +476,7 @@ template <class Item>
 /// Whether a text of `count` code units or bytes fits the field bound. A UTF-16 unit is at least one UTF-8 byte, so a
 /// string longer than the bound in units is over it in bytes: the length is judged before any buffer is built. Pure.
 [[nodiscard]] constexpr bool fits_field_bound(std::uint64_t count) noexcept {
-    return count <= kMaxTrustConstraintBytes;
+    return count <= kMaxKeychainPiecedPropBytes;
 }
 
 /// A text read from a CoreFoundation string: not a string at all, the whole UTF-8 text, or a text over the field bound,
@@ -514,14 +527,14 @@ struct ListCut {
 }
 
 /// One constraint dictionary as canonical text: its keys in alphabetical order, `key=value` joined by `;`,
-/// at most kMaxTrustConstraintBytes (cut at a pair boundary; `cut` says so).
+/// at most kMaxKeychainPiecedPropBytes (cut at a pair boundary; `cut` says so).
 [[nodiscard]] inline std::string flatten_trust_constraint(std::vector<std::pair<std::string, std::string>> kv,
                                                           bool* cut = nullptr) {
     std::ranges::sort(kv, [](const auto& a, const auto& b) { return a.first < b.first; });
     std::string out;
     for (const auto& [k, v] : kv) {
         const std::string pair = k + "=" + escape_trust_value(v);
-        if (out.size() + pair.size() + 1 > kMaxTrustConstraintBytes) {
+        if (out.size() + pair.size() + 1 > kMaxKeychainPiecedPropBytes) {
             if (cut)
                 *cut = true;
             break;
@@ -534,15 +547,26 @@ struct ListCut {
 }
 
 /// The constraint texts of one certificate's settings array: one per dictionary, an empty array is
-/// `trusted_for_all`.
+/// `trusted_for_all`. A text over kMaxTrustConstraintBytes is kept while the long texts kept hold at most
+/// kMaxKeychainPiecedPropBytes (keychain_text_kept); one that does not fit is left out and `cut` says so.
 [[nodiscard]] inline std::vector<std::string>
 flatten_trust_settings(const std::vector<std::vector<std::pair<std::string, std::string>>>& dictionaries,
                        bool* cut = nullptr) {
     if (dictionaries.empty())
         return {"trusted_for_all"};
     std::vector<std::string> out;
-    for (const auto& d : dictionaries)
-        out.push_back(flatten_trust_constraint(d, cut));
+    std::uint64_t long_kept = 0;
+    for (const auto& d : dictionaries) {
+        std::string text = flatten_trust_constraint(d, cut);
+        if (!keychain_text_kept(text.size(), long_kept)) {
+            if (cut)
+                *cut = true;
+            continue;
+        }
+        if (text.size() > kMaxTrustConstraintBytes)
+            long_kept += text.size();
+        out.push_back(std::move(text));
+    }
     return out;
 }
 
