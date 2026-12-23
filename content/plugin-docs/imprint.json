@@ -574,7 +574,7 @@
     {
       "grant": "None: it writes its own store in the agent data directory and, with `tags_enabled` on (the default), one extended attribute (`com.yuzu.imprint`) on each regular APFS file it hashes, through the descriptor the hash holds; it reads the local volumes' directories and files through no-follow opens",
       "if_refused": "`error|store_unavailable: <cause>` with status `UNAVAILABLE`; nothing is moved or recreated",
-      "measured": "`configure` 2026-12-13, `find` and `status` 2026-12-20, macOS arm64 build host, standard user (euid 501); the tag calls 2026-12-23, one Mac, APFS, debug build, standard user: a read 0.014 ms and a write 0.016 ms at the median; the baseline's reads, root and a network volume are not measured yet",
+      "measured": "`configure` 2026-12-13, `find` and `status` 2026-12-20, macOS arm64 build host, standard user (euid 501); the tag calls 2026-12-23, one Mac, APFS, debug build, standard user: a read 0.008 ms and a write 0.017 to 0.036 ms at the median; the baseline's reads, root and a network volume are not measured yet",
       "os": "macOS",
       "runs_as": "agent service account"
     },
