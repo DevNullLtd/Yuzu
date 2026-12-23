@@ -126,7 +126,7 @@ of four minutes.
 ### A request's own expiry
 
 An open breaker never extends a request's life and never makes a request send after its expiry. The
-sweep that ends unsent requests as `expired` does not depend on the breaker, so a request still
+sweep that ends requests as `expired` when they run out of life before they were delivered does not depend on the breaker, so a request still
 queued behind an open breaker when its expiry passes ends `expired` (24 hours by default,
 7 days at most). During a long outage the queue holds those requests and counts them toward the
 queue cap, as it does for requests waiting in `needs_resolution`, so new submits are refused with
@@ -237,7 +237,7 @@ closes.
 - **State is lost at a handover or restart.** See "Leadership and restarts": up to five more sends
   go to a vendor the previous leader knew was failing.
 - **A request can stay queued for its whole life behind an open breaker.** It then ends `expired`
-  without a send. See "A request's own expiry".
+  without a further send. See "A request's own expiry".
 - **No per-connection thresholds, no manual reset, no per-definition breaker.** The constants are
   fixed, and a pause, a resume or an edit does not reset the breaker.
 - **No read surface and no alert rule.** The gauge, the audit rows and the log are the ways to see a
