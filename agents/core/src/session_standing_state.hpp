@@ -795,4 +795,45 @@ struct View {
     return out;
 }
 
+// ── The one day-record writer's admission ────────────────────────────────────
+
+inline constexpr std::size_t kMaxUsersPerDay = 32; ///< users of one collector on one UTC day
+inline constexpr std::uint64_t kMaxUsageBytes = 16ull * 1024 * 1024; ///< every day record together
+
+/// One stored day record, by its parsed key and the byte size of its last successful write.
+struct UsageEntry {
+    UsageKey key;
+    std::size_t bytes{0};
+};
+using UsageIndex = std::map<std::string, UsageEntry>; ///< by store key
+
+/// What the one writer of a day record decides before it stores anything. A refusal changes nothing:
+/// the data is refused, never evicted to make room.
+enum class Admit { ok, record_cap, user_cap, store_full };
+
+/// Whether `new_bytes` may be stored under `key`. A write that does not grow the record is always
+/// admitted; otherwise the record must fit kMaxDayRecordBytes, a first record of a user must not be
+/// the 33rd of that collector and day, and the total (`total_bytes` is every usage key in the store,
+/// parsed or not) with this record at its new size must fit kMaxUsageBytes.
+[[nodiscard]] inline Admit admit_write(const UsageIndex& index, std::uint64_t total_bytes,
+                                       const UsageKey& key_parts, const std::string& key,
+                                       std::size_t new_bytes) {
+    const auto it = index.find(key);
+    const std::size_t old_bytes = it == index.end() ? 0 : it->second.bytes;
+    if (it != index.end() && new_bytes <= old_bytes)
+        return Admit::ok;
+    if (new_bytes > kMaxDayRecordBytes)
+        return Admit::record_cap;
+    if (it == index.end()) {
+        const auto users = std::ranges::count_if(index, [&key_parts](const auto& entry) {
+            return entry.second.key.name == key_parts.name && entry.second.key.day == key_parts.day;
+        });
+        if (static_cast<std::size_t>(users) >= kMaxUsersPerDay)
+            return Admit::user_cap;
+    }
+    if (total_bytes - old_bytes + new_bytes > kMaxUsageBytes)
+        return Admit::store_full;
+    return Admit::ok;
+}
+
 } // namespace yuzu::agent::standing

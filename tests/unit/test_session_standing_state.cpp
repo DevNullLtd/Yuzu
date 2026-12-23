@@ -662,3 +662,68 @@ TEST_CASE("render: the 4097th row caps the answer", "[session_bridge][standing]"
     CHECK(reply.lines.size() == standing::kMaxResultRows - 1);
     CHECK(reply.status == YUZU_RESULT_STATUS_OK);
 }
+
+// ── Write admission ──────────────────────────────────────────────────────────
+
+namespace {
+
+const std::string kName = "app_usage.foreground";
+
+std::string key_of(const std::string& day, const std::string& user) {
+    return standing::usage_key(kName, day, user);
+}
+
+void put(standing::UsageIndex& index, std::uint64_t& total, const std::string& day,
+         const std::string& user, std::size_t bytes) {
+    const auto key = key_of(day, user);
+    total = total - (index.contains(key) ? index.at(key).bytes : 0) + bytes;
+    index[key] = {*standing::parse_usage_key(key), bytes};
+}
+
+standing::Admit admit(const standing::UsageIndex& index, std::uint64_t total, const std::string& day,
+                      const std::string& user, std::size_t bytes) {
+    const auto key = key_of(day, user);
+    return standing::admit_write(index, total, *standing::parse_usage_key(key), key, bytes);
+}
+
+} // namespace
+
+TEST_CASE("admit_write: record cap, 33rd user of a day and total over 16 MiB each refused",
+          "[session_bridge][standing]") {
+    standing::UsageIndex index;
+    std::uint64_t total = 0;
+    CHECK(admit(index, total, "20270115", "uid:501", 1000) == standing::Admit::ok);
+    CHECK(admit(index, total, "20270115", "uid:501", standing::kMaxDayRecordBytes) == standing::Admit::ok);
+    CHECK(admit(index, total, "20270115", "uid:501", standing::kMaxDayRecordBytes + 1) ==
+          standing::Admit::record_cap);
+
+    for (std::size_t u = 0; u < standing::kMaxUsersPerDay; ++u)
+        put(index, total, "20270115", "uid:" + std::to_string(500 + u), 1000);
+    CHECK(admit(index, total, "20270115", "uid:999", 1000) == standing::Admit::user_cap);
+    // The 32 keep writing, another day is another count, and another collector is its own count.
+    CHECK(admit(index, total, "20270115", "uid:500", 2000) == standing::Admit::ok);
+    CHECK(admit(index, total, "20270116", "uid:999", 1000) == standing::Admit::ok);
+    const auto other = standing::usage_key("app_usage.other", "20270115", "uid:999");
+    CHECK(standing::admit_write(index, total, *standing::parse_usage_key(other), other, 1000) ==
+          standing::Admit::ok);
+}
+
+TEST_CASE("admit_write: a write at the cap edge admitted and the next refused; a shrinking write always admitted",
+          "[session_bridge][standing]") {
+    standing::UsageIndex index;
+    std::uint64_t total = 0;
+    put(index, total, "20270115", "uid:501", 1000);
+    // Bytes that are in the store but name nothing the index knows still count toward the total.
+    total += standing::kMaxUsageBytes - 1000 - 5000;
+    CHECK(admit(index, total, "20270115", "uid:501", 6000) == standing::Admit::ok); // total == cap
+    CHECK(admit(index, total, "20270115", "uid:501", 6001) == standing::Admit::store_full);
+    CHECK(admit(index, total, "20270115", "uid:502", 5000) == standing::Admit::ok);
+    CHECK(admit(index, total, "20270115", "uid:502", 5001) == standing::Admit::store_full);
+
+    // At the cap, a write that does not grow its record is still taken.
+    put(index, total, "20270115", "uid:501", 6000);
+    CHECK(total == standing::kMaxUsageBytes);
+    CHECK(admit(index, total, "20270115", "uid:501", 6000) == standing::Admit::ok);
+    CHECK(admit(index, total, "20270115", "uid:501", 10) == standing::Admit::ok);
+    CHECK(admit(index, total, "20270115", "uid:501", 6001) == standing::Admit::store_full);
+}
