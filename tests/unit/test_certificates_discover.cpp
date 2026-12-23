@@ -2445,17 +2445,32 @@ TEST_CASE("discover slices: an item whose sink throws mid-slice leaves every ite
     CHECK(yuzu::test::WipeProbe::every_record_zero());
 }
 
-TEST_CASE("discover file source: an object over the bound is reported with no bytes and its DER block is wiped",
+TEST_CASE("discover file source: an object over the ceiling is reported with no bytes and its DER block is wiped",
           "[certificates_discover][wipe]") {
     const yuzu::test::WipeProbe probe;
     const void* der_block = nullptr;
-    const std::size_t over = sc::kMaxObjectBytes + 1;
+    const std::size_t over = sc::kMaxPiecedObjectBytes + 1;
     const cd::FileRoot root = one_object_root(over, std::nullopt, der_block);
     const cd::Chunk chunk = cd::file_reader(root, one_file_leg("not read by the fake parser"))("", 256, 1u << 24);
     REQUIRE(chunk.items.size() == 1);
     CHECK(chunk.items[0].over_object_bound);
     CHECK(chunk.items[0].der_len == over);
     CHECK(chunk.items[0].bytes.empty()); // an over-bound object's bytes are never handed on
+    REQUIRE(der_block != nullptr);
+    CHECK(yuzu::test::WipeProbe::wiped_once(der_block, over));
+    CHECK(yuzu::test::WipeProbe::every_record_zero());
+}
+
+TEST_CASE("discover file source: an object over 4 MiB whose opening is not a certificate gives no item and its blocks are wiped",
+          "[certificates_discover][wipe][pieces]") {
+    const yuzu::test::WipeProbe probe;
+    const void* der_block = nullptr;
+    const std::size_t over = sc::kMaxObjectBytes + 1;
+    const cd::FileRoot root = one_object_root(over, std::nullopt, der_block);
+    const cd::Chunk chunk = cd::file_reader(root, one_file_leg("not read by the fake parser"))("", 256, 1u << 24);
+    CHECK(chunk.items.empty()); // the admission refused it: nothing of it leaves
+    REQUIRE(chunk.gaps.size() == 1);
+    CHECK(chunk.gaps[0].reason == "unreadable_file");
     REQUIRE(der_block != nullptr);
     CHECK(yuzu::test::WipeProbe::wiped_once(der_block, over));
     CHECK(yuzu::test::WipeProbe::every_record_zero());

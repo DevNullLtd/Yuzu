@@ -1676,6 +1676,9 @@ private:
             std::string path;
             ParsedFile parsed;
             std::optional<rd::FileStamp> stamp;
+            /// The file's bytes, kept only when an object of it is a PEM body over the object bound (never held whole): the
+            /// piece of it a read delivers is decoded from this text.
+            yuzu::shared::SecretBytes text;
         };
         std::optional<Found> found;
         // Files the name alone decides (a path too long for a row, a format recognised and never read) are gaps and nothing
@@ -1691,6 +1694,7 @@ private:
         std::size_t read_done = 0; ///< files this call read to the end, whatever they gave
         bool first_found = true;   ///< the next file that gives something is the one a position's skip is about
         bool file_restarted = false;
+        std::string inside_end; ///< where the read ends inside the last file it delivered (after a piece of an object); empty: it does not
         std::optional<Chunk::GiveUp> file_give_up; ///< the position after the file whose stamp moved, and its path
         // What ends the walk at a candidate and not between two: a read the stop cut, a read the content reader did not
         // answer, a file that gives a gap when items are already held (it is the first of the next read), and the candidate
@@ -1969,6 +1973,8 @@ private:
                 for (auto& g : f.parsed.gaps)
                     parsed.gaps.push_back(std::move(g));
                 f.parsed = std::move(parsed);
+                if (std::ranges::any_of(f.parsed.objects, [](const FileObject& o) { return o.over_bound.has_value(); }))
+                    f.text = std::move(read.bytes);
             }
             if (f.parsed.objects.empty() && f.parsed.gaps.empty())
                 return false; // not a certificate file: nothing to report
@@ -2014,7 +2020,9 @@ private:
         };
         // The items and the gaps of one file read to the end. The skip of the position goes to the first file that gives
         // anything: its stamp and its count of objects must be the ones the position was made at, else it is read from
-        // its start.
+        // its start. An object over the object bound is delivered one piece of it at a time (the position's piece for the
+        // object the skip names): the piece is an item and ends the chunk, whose end position is the next piece or the next
+        // object of the file (`inside_end`).
         const auto deliver = [&](Found& f, std::size_t index) {
             for (auto& g : f.parsed.gaps) { // each gap of a file names the file
                 if (g.at.empty())
@@ -2022,25 +2030,67 @@ private:
                 held_gaps.push_back(std::move(g));
             }
             std::size_t skip = 0;
+            std::size_t piece = 0;
             if (std::exchange(first_found, false)) {
                 skip = resume->skip;
-                if (skip != 0 && (!resume->stamp || !f.stamp || *resume->stamp != *f.stamp ||
-                                  resume->count != f.parsed.objects.size())) {
+                piece = resume->piece;
+                if ((skip != 0 || piece != 0) && (!resume->stamp || !f.stamp || *resume->stamp != *f.stamp ||
+                                                  resume->count != f.parsed.objects.size())) {
                     file_restarted = true; // the file, or what it gives, changed since a block of it was delivered: from its start
                     file_give_up = Chunk::GiveUp{detail::encode_file_pos({resume->pos, 0, std::nullopt, 0, 0, index + 1, guard_of(f.path)}), f.path};
+                    if (piece != 0) // the pieces already delivered are of a file that is not this one: never silent
+                        held_gaps.push_back({CoverageState::partial, "changed", f.path});
                     skip = 0;
+                    piece = 0;
                 }
             }
             const std::string guard = guard_before(index);
+            const auto position_at = [&](std::size_t k, std::size_t at_piece) {
+                detail::FilePos at{resume->pos};
+                at.passed = index;
+                at.guard = guard;
+                if (k != 0 || at_piece != 0) {
+                    at.skip = k;
+                    at.stamp = f.stamp;
+                    at.count = f.parsed.objects.size();
+                }
+                at.piece = at_piece;
+                return detail::encode_file_pos(at);
+            };
             for (std::size_t k = skip; k < f.parsed.objects.size(); ++k) {
                 FileObject& o = f.parsed.objects[k];
+                const std::uint64_t total = o.over_bound ? o.over_bound->octets : o.der.size();
+                const bool over = total > sc::kMaxObjectBytes;
+                // a piece needs the stamp of the file it was read from to name it; an object over the ceiling is not pieced
+                const bool pieces = over && total <= sc::kMaxPiecedObjectBytes && f.stamp.has_value();
+                const std::size_t offset = pieces ? std::exchange(piece, 0) : 0;
                 Item item;
                 item.id = o.over_bound ? o.over_bound->id : sc::object_id(o.der.view());
                 item.kind = o.kind;
-                item.der_len = o.over_bound ? o.over_bound->octets : o.der.size();
-                item.over_object_bound = o.over_bound.has_value() || o.der.size() > sc::kMaxObjectBytes;
-                if (!item.over_object_bound)
+                item.der_len = total;
+                item.over_object_bound = over && !pieces;
+                item.piece_offset = offset;
+                if (pieces) {
+                    if (o.over_bound) {
+                        auto window = sc::decode_pem_window(f.text.view(), o.over_bound->body_from, o.over_bound->body_to, offset,
+                                                            sc::kPieceBytes);
+                        if (!window) { // the text no longer reads as the body its id was taken from
+                            held_gaps.push_back({CoverageState::partial, "unreadable_file", f.path});
+                            continue;
+                        }
+                        item.bytes = std::move(*window);
+                    } else {
+                        const auto whole = o.der.view();
+                        item.bytes.assign(whole.subspan(offset, (std::min)(sc::kPieceBytes, whole.size() - offset)));
+                    }
+                    // ADMISSION: nothing of an object over the bound leaves until its opening reads as the kind it is read as
+                    if (offset == 0 && sc::oversize_ruling(item.kind, {item.bytes.data(), item.bytes.size()}, total) != sc::Oversize::pieces) {
+                        held_gaps.push_back({CoverageState::partial, "unreadable_file", f.path});
+                        continue;
+                    }
+                } else if (!item.over_object_bound) {
                     item.bytes = std::move(o.der);
+                }
                 held_bytes += item.bytes.size();
                 place_occurrence(item.occ, root.kind, root.id, root.store_id, f.path);
                 item.occ.user = root.user;
@@ -2061,16 +2111,17 @@ private:
                 }
                 for (auto& pr : key_answer(o.key_association)) // a file says nothing about a key unless its container does
                     item.occ.props.push_back(std::move(pr));
-                detail::FilePos at{resume->pos};
-                at.passed = index;
-                at.guard = guard;
-                if (k != 0) {
-                    at.skip = k;
-                    at.stamp = f.stamp;
-                    at.count = f.parsed.objects.size();
-                }
-                item.position_before = detail::encode_file_pos(at);
+                item.position_before = position_at(k, offset);
+                const std::uint64_t delivered_to = offset + item.bytes.size();
                 held_items.push_back(std::move(item));
+                if (pieces) { // a piece ends the chunk: the next read goes on from the next piece or the next object
+                    walk_ends = true;
+                    if (delivered_to < total)
+                        inside_end = position_at(k, static_cast<std::size_t>(delivered_to));
+                    else if (k + 1 < f.parsed.objects.size())
+                        inside_end = position_at(k + 1, 0);
+                    break;
+                }
             }
         };
         const auto visit = [&](const std::string& dir, const fsw::DirEntry& entry, std::uint64_t) {
@@ -2131,7 +2182,12 @@ private:
             }
             Found f = std::move(*found);
             found.reset();
-            if (!f.parsed.gaps.empty() && !held_items.empty()) // the next read starts with it, and its gap goes out with its own objects
+            // the next read starts with it: its gap goes out with its own objects, and an object over the bound (a piece ends a
+            // chunk) is a chunk of its own
+            if (!held_items.empty() &&
+                (!f.parsed.gaps.empty() || std::ranges::any_of(f.parsed.objects, [](const FileObject& o) {
+                     return (o.over_bound ? o.over_bound->octets : o.der.size()) > sc::kMaxObjectBytes;
+                 })))
                 return stop_at(End::deferred);
             ++read_done;
             deliver(f, index); // its position names the candidate before it by its guard
@@ -2272,17 +2328,27 @@ private:
             chunk.give_up = give_up_for();
         if (replaced->depth()) { // the positions built before a listing found the replacement name the walk's earlier base
             const fsr::Position base = replaced->base();
-            for (Item& item : held_items)
-                if (auto at = detail::decode_file_pos(item.position_before)) {
+            const auto rebase = [&](std::string& position) {
+                if (auto at = detail::decode_file_pos(position)) {
                     at->pos = base;
-                    item.position_before = detail::encode_file_pos(*at);
+                    position = detail::encode_file_pos(*at);
                 }
+            };
+            for (Item& item : held_items)
+                rebase(item.position_before);
+            if (!inside_end.empty())
+                rebase(inside_end);
         }
         chunk.items = std::move(held_items);
         for (SourceStatus& g : held_gaps)
             chunk.gaps.push_back(std::move(g));
         switch (end) {
         case End::natural:
+            if (!inside_end.empty()) { // the read ended inside a file, after a piece of one of its objects
+                chunk.end_position = std::move(inside_end);
+                chunk.finished = false;
+                break;
+            }
             chunk.end_position = detail::encode_file_pos({res.position, 0, std::nullopt});
             chunk.finished = res.stop == fsw::Stop::complete;
             chunk.interrupted = !chunk.finished && stop_seen;

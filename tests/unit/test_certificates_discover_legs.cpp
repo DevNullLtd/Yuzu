@@ -584,6 +584,318 @@ TEST_CASE("discover file leg: a record-capped DER certificate file is delivered,
     CHECK(cap_bytes > 0);
 }
 
+// ---- an object over 4 MiB in a file is delivered in pieces ----
+
+namespace {
+
+/// A certificate of exactly `target` bytes: one unknown extension grown to fit.
+std::string grown_cert_of(std::size_t target) {
+    std::size_t n = target - 400;
+    for (int i = 0; i < 8; ++i) {
+        const corpus::Bytes b = corpus::synthetic_cert(
+            corpus::tlv(0x30, corpus::cat({corpus::oid_of({0x55, 0x1D, 0x63}), corpus::tlv(0x04, corpus::Bytes(n, 0x5a))})));
+        if (b.size() == target)
+            return std::string(b.begin(), b.end());
+        n = n + target - b.size();
+    }
+    FAIL("no extension size gives the certificate size");
+    return {};
+}
+
+/// A key (a PKCS#8 shape) of `target` bytes: an opening that does not read as a certificate.
+std::string grown_key_of(std::size_t target) {
+    const corpus::Bytes k = corpus::tlv(0x30, corpus::cat({corpus::tlv(0x02, corpus::Bytes{0}),
+                                                            corpus::tlv(0x30, corpus::oid_of({0x2B, 0x65, 0x70})),
+                                                            corpus::tlv(0x04, corpus::Bytes(target - 40, 0x33))}));
+    return std::string(k.begin(), k.end());
+}
+
+/// A file reader over the real leg that counts the reads of a file from its start (one read of a file is one such call)
+/// and the most item bytes one chunk held.
+struct Spied {
+    cd::ReadFn read;
+    std::shared_ptr<std::size_t> file_reads = std::make_shared<std::size_t>(0);
+    std::shared_ptr<std::size_t> widest_chunk = std::make_shared<std::size_t>(0);
+};
+
+Spied spied_reader(const fs::path& root) {
+    cd::FileLeg leg = real_leg();
+    Spied out;
+    leg.read_chunk = [inner = std::move(leg.read_chunk), reads = out.file_reads](const std::string& path, std::uint64_t offset,
+                                                                                std::size_t max_bytes) {
+        if (offset == 0)
+            ++*reads;
+        return inner(path, offset, max_bytes);
+    };
+    out.read = [inner = cd::file_reader(root_of(root), std::move(leg)), widest = out.widest_chunk](
+                   const std::string& position, std::size_t max_items, std::size_t max_bytes) {
+        cd::Chunk c = inner(position, max_items, max_bytes);
+        std::size_t bytes = 0;
+        for (const auto& i : c.items)
+            bytes += i.bytes.size();
+        *widest = (std::max)(*widest, bytes);
+        return c;
+    };
+    return out;
+}
+
+/// The bytes of the pieces of `id`, in the order walked, and whether their offsets are the ones a walk of pieces gives.
+struct Assembly {
+    std::string bytes;
+    std::size_t pieces = 0;
+    bool offsets_in_order = true;
+    std::uint64_t total = 0;
+};
+
+Assembly assembly_of(const Walked& walked, const std::string& id) {
+    Assembly a;
+    for (const auto& item : walked.items) {
+        if (item.id != id)
+            continue;
+        a.offsets_in_order = a.offsets_in_order && item.piece_offset == a.bytes.size();
+        a.bytes.append(reinterpret_cast<const char*>(item.bytes.data()), item.bytes.size());
+        a.total = item.der_len;
+        ++a.pieces;
+    }
+    return a;
+}
+
+std::size_t items_of(const Walked& walked, const std::string& id) {
+    return static_cast<std::size_t>(std::ranges::count_if(walked.items, [&](const cd::Item& i) { return i.id == id; }));
+}
+
+bool has_gap(const std::vector<cd::SourceStatus>& gaps, std::string_view reason, std::string_view at) {
+    return std::ranges::any_of(gaps, [&](const cd::SourceStatus& g) { return g.reason.view() == reason && g.at == at; });
+}
+
+} // namespace
+
+TEST_CASE("discover file leg: a DER certificate file over 4 MiB is delivered in pieces, one read of the file for each",
+          "[certificates_discover_legs][pieces]") {
+    const std::string whole = grown_cert_of(5u << 20);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    write_file(root / "big.der", whole);
+    const std::string id = object_id_of(whole);
+
+    const Spied spy = spied_reader(root);
+    const Walked walked = walk_all(spy.read);
+    REQUIRE(walked.failures.empty());
+    const Assembly a = assembly_of(walked, id);
+    REQUIRE(walked.items.size() == 2);
+    CHECK(a.pieces == 2);
+    CHECK(a.offsets_in_order);
+    CHECK(a.total == whole.size());
+    CHECK(a.bytes == whole);
+    CHECK(walked.items[0].piece_offset == 0);
+    CHECK(walked.items[1].piece_offset == sc::kPieceBytes);
+    for (const auto& item : walked.items) {
+        CHECK(item.pieced());
+        CHECK(item.bytes.size() <= sc::kPieceBytes);
+    }
+    CHECK(walked.items[1].last_piece());
+    CHECK_FALSE(walked.items[0].last_piece());
+    CHECK(walked.gaps.empty());
+    CHECK(*spy.file_reads == 2);                    // the file is read from its start once for each piece, never for the walk after the last
+    CHECK(*spy.widest_chunk <= cd::kChunkBytes);    // and a piece is a chunk of its own
+    CHECK(*spy.widest_chunk == sc::kPieceBytes);
+}
+
+TEST_CASE("discover file leg: the same position twice gives the same piece", "[certificates_discover_legs][pieces]") {
+    const std::string whole = grown_cert_of(5u << 20);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    write_file(root / "big.der", whole);
+    const auto read = cd::file_reader(root_of(root), real_leg());
+    const cd::Chunk first = read("", 256, 1u << 24);
+    REQUIRE(first.ok);
+    REQUIRE(first.items.size() == 1);
+    REQUIRE_FALSE(first.finished);
+    const cd::Chunk once = read(first.end_position, 256, 1u << 24);
+    const cd::Chunk twice = read(first.end_position, 256, 1u << 24);
+    REQUIRE(once.items.size() == 1);
+    REQUIRE(twice.items.size() == 1);
+    CHECK(once.items[0].piece_offset == sc::kPieceBytes);
+    CHECK(twice.items[0].piece_offset == once.items[0].piece_offset);
+    CHECK(twice.items[0].bytes == once.items[0].bytes);
+    CHECK(twice.end_position == once.end_position);
+    CHECK(once.items[0].position_before == first.end_position); // the piece names the place it was read from
+}
+
+TEST_CASE("discover file leg: an oversize PEM block among others is delivered in pieces between its whole neighbours",
+          "[certificates_discover_legs][pieces]") {
+    const std::string big = grown_cert_of(5u << 20);
+    const std::string a = raw_of(corpus::kEd25519Hex), b = raw_of(corpus::kEcCaHex);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    write_file(root / "a_before.pem", pem("CERTIFICATE", a));
+    write_file(root / "bundle.pem", pem("CERTIFICATE", a) + "text between\n" + pem("CERTIFICATE", big) + pem("CERTIFICATE", b));
+    write_file(root / "z_after.pem", pem("CERTIFICATE", b));
+
+    const Spied spy = spied_reader(root);
+    const Walked walked = walk_all(spy.read);
+    REQUIRE(walked.failures.empty());
+    CHECK(walked.gaps.empty());
+    const Assembly pieces = assembly_of(walked, object_id_of(big));
+    CHECK(pieces.pieces == 2);
+    CHECK(pieces.offsets_in_order);
+    CHECK(pieces.total == big.size());
+    CHECK(pieces.bytes == big); // decoded from the text, byte for byte
+    // each neighbour is delivered once from its own file, and once more where the bundle holds it
+    CHECK(items_of(walked, object_id_of(a)) == 2);
+    CHECK(items_of(walked, object_id_of(b)) == 2);
+    // the order of the walk: the file before, the bundle (block, the pieces, block), the file after
+    std::vector<std::string> order;
+    for (const auto& item : walked.items)
+        order.push_back(fs::path(item.occ.store_or_path).filename().string() + ":" + (item.id == object_id_of(big) ? "big" : item.id == object_id_of(a) ? "a" : "b") +
+                        (item.pieced() ? "@" + std::to_string(item.piece_offset) : ""));
+    const std::vector<std::string> expected = {"a_before.pem:a", "bundle.pem:a", "bundle.pem:big@0",
+                                               "bundle.pem:big@" + std::to_string(sc::kPieceBytes), "bundle.pem:b", "z_after.pem:b"};
+    CHECK(order == expected);
+    CHECK(*spy.widest_chunk <= cd::kChunkBytes);
+}
+
+TEST_CASE("discover file leg: a CERTIFICATE block over 4 MiB whose opening is a key gives no item and a gap, its neighbours are delivered",
+          "[certificates_discover_legs][pieces]") {
+    const std::string key = grown_key_of(5u << 20);
+    const std::string a = raw_of(corpus::kEd25519Hex), b = raw_of(corpus::kEcCaHex);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    const std::string path = (root / "bundle.pem").string();
+    write_file(root / "bundle.pem", pem("CERTIFICATE", a) + pem("CERTIFICATE", key) + pem("CERTIFICATE", b));
+
+    const Walked walked = walk_all(spied_reader(root).read);
+    REQUIRE(walked.failures.empty());
+    CHECK(items_of(walked, object_id_of(key)) == 0); // not a byte of it, not its identity
+    for (const auto& item : walked.items)
+        CHECK(item.bytes.size() < 4096);
+    CHECK(items_of(walked, object_id_of(a)) == 1);
+    CHECK(items_of(walked, object_id_of(b)) == 1);
+    CHECK(has_gap(walked.gaps, "unreadable_file", path));
+}
+
+TEST_CASE("discover file leg: a DER file over 4 MiB that is a key is no certificate file at all",
+          "[certificates_discover_legs][pieces]") {
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    write_file(root / "key.der", grown_key_of(5u << 20));
+    const Walked walked = walk_all(spied_reader(root).read);
+    CHECK(walked.items.empty());
+    CHECK(walked.gaps.empty());
+}
+
+TEST_CASE("discover file leg: a file rewritten between two pieces restarts from its start with a changed gap that names it",
+          "[certificates_discover_legs][pieces]") {
+    const std::string big = grown_cert_of(5u << 20);
+    const std::string a = raw_of(corpus::kEd25519Hex);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    const std::string path = (root / "bundle.pem").string();
+    write_file(root / "bundle.pem", pem("CERTIFICATE", a) + pem("CERTIFICATE", big));
+    const auto read = cd::file_reader(root_of(root), real_leg());
+    const cd::Chunk first = read("", 256, 1u << 24);
+    REQUIRE(first.ok);
+    REQUIRE(first.items.size() == 2); // the block before, then the first piece
+    REQUIRE(first.items[1].pieced());
+    CHECK(first.items[1].piece_offset == 0);
+    REQUIRE_FALSE(first.finished);
+
+    // control: the file as it was gives the second piece, and no gap
+    const cd::Chunk same = read(first.end_position, 256, 1u << 24);
+    REQUIRE(same.items.size() == 1);
+    CHECK(same.items[0].piece_offset == sc::kPieceBytes);
+    CHECK_FALSE(same.restarted);
+    CHECK(same.gaps.empty());
+
+    // the file is rewritten after the first piece was delivered: its stamp moved
+    write_file(root / "bundle.pem", pem("CERTIFICATE", a) + pem("CERTIFICATE", big) + "# touched\n");
+    const cd::Chunk after = read(first.end_position, 256, 1u << 24);
+    REQUIRE(after.ok);
+    CHECK(after.restarted);
+    CHECK(has_gap(after.gaps, "changed", path));
+    REQUIRE(after.items.size() == 2); // from the start of the file
+    CHECK(after.items[0].id == object_id_of(a));
+    CHECK(after.items[1].id == object_id_of(big));
+    CHECK(after.items[1].piece_offset == 0); // never the second piece of the file as it is now
+}
+
+TEST_CASE("discover file leg: a file that is a different size by the time its pieces are asked for is read from its start",
+          "[certificates_discover_legs][pieces]") {
+    // the same walk as above, with the count of objects (not the size of the file) the thing that moved
+    const std::string big = grown_cert_of(5u << 20);
+    const std::string a = raw_of(corpus::kEd25519Hex);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    const std::string path = (root / "bundle.pem").string();
+    write_file(root / "bundle.pem", pem("CERTIFICATE", big));
+    const auto read = cd::file_reader(root_of(root), real_leg());
+    const cd::Chunk first = read("", 256, 1u << 24);
+    REQUIRE(first.items.size() == 1);
+    // one more block after it, the file otherwise the same bytes: the position's count of objects no longer holds
+    write_file(root / "bundle.pem", pem("CERTIFICATE", big) + pem("CERTIFICATE", a));
+    const cd::Chunk after = read(first.end_position, 256, 1u << 24);
+    CHECK(after.restarted);
+    CHECK(has_gap(after.gaps, "changed", path));
+    REQUIRE_FALSE(after.items.empty());
+    CHECK(after.items[0].piece_offset == 0);
+}
+
+TEST_CASE("discover file leg: a DER file up to the 16 MiB window is pieced, one octet more is a walk_budget gap with nothing delivered",
+          "[certificates_discover_legs][pieces]") {
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    const std::string path = (root / "ceiling.der").string();
+    // one octet under the window: the read reaches the end of the file, so nothing about it is partial
+    const std::string under = grown_cert_of(sc::kMaxPiecedObjectBytes - 1);
+    write_file(root / "ceiling.der", under);
+    const Walked below = walk_all(spied_reader(root).read);
+    REQUIRE(below.failures.empty());
+    const Assembly most = assembly_of(below, object_id_of(under));
+    CHECK(most.pieces == 5); // 16 MiB less one octet, in pieces of 4080 KiB
+    CHECK(most.offsets_in_order);
+    CHECK(most.bytes == under);
+    CHECK(below.gaps.empty());
+
+    // exactly the window: the object is whole and pieced, but a read that spent its window has not seen the end of the file
+    const std::string ceiling = grown_cert_of(sc::kMaxPiecedObjectBytes);
+    write_file(root / "ceiling.der", ceiling);
+    const Walked at = walk_all(spied_reader(root).read);
+    REQUIRE(at.failures.empty());
+    const Assembly all = assembly_of(at, object_id_of(ceiling));
+    CHECK(all.pieces == 5);
+    CHECK(all.bytes == ceiling);
+    CHECK(has_gap(at.gaps, "walk_budget", path));
+
+    const std::string over = grown_cert_of(sc::kMaxPiecedObjectBytes + 1);
+    write_file(root / "ceiling.der", over);
+    const Walked past = walk_all(spied_reader(root).read);
+    CHECK(past.items.empty()); // the window ends inside the certificate: what was read is not one
+    CHECK(has_gap(past.gaps, "walk_budget", path));
+}
+
+TEST_CASE("discover file leg: a PEM block over 16 MiB is not pieced, its neighbours still are delivered",
+          "[certificates_discover_legs][pieces]") {
+    // the framing budget ends at 16 MiB of decoded octets: the block cuts the scan, the blocks before it are delivered
+    const std::string a = raw_of(corpus::kEd25519Hex);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    write_file(root / "bundle.pem", pem("CERTIFICATE", a) + pem("CERTIFICATE", std::string(sc::kMaxPiecedObjectBytes + 3, 'q')));
+    const Walked walked = walk_all(spied_reader(root).read);
+    REQUIRE(walked.failures.empty());
+    CHECK(items_of(walked, object_id_of(a)) == 1);
+    CHECK(walked.items.size() == 1);
+    CHECK_FALSE(walked.gaps.empty()); // partial: never a clean sweep
+}
+
 TEST_CASE("discover file leg: the POSIX leg's page listing is interrupted by the stop it is handed, and lists whole without one",
           "[certificates_discover_legs]") {
     yuzu::test::TempDir tmp("yuzu_test_certpagestop_");
