@@ -383,7 +383,14 @@ WALK_PRIVILEGE = re.compile(
 MAC_TAG_UNIT = "core/src/mac_file_tag.hpp"
 MAC_TAG_INCLUDER = "core/src/walk_read.cpp"
 MAC_TAG_INCLUDE = re.compile(r'[ \t]*[<"][^<>"\n]*\bmac_file_tag\.hpp[>"]')
-MAC_TAG_PREFILTER = re.compile(r"getxattr|setxattr|removexattr|mac_file_tag", re.I)  # the raw text is a superset of the code
+MAC_TAG_NEEDLES = ("xattr", "mac_file_tag")  # every call and the include name spell one: the raw text is a superset of the code
+
+
+def mac_tag_candidate(raw):
+    """Plain substring tests, because a regex over all of agents/ for each of the self-test's passes costs seconds."""
+    return any(needle in raw for needle in MAC_TAG_NEEDLES)
+
+
 MAC_TAG_CALLS = (
     ("fgetxattr", re.compile(r"\bfgetxattr\s*\(")),
     ("fsetxattr", re.compile(r"\bfsetxattr\s*\(")))
@@ -650,7 +657,7 @@ def mac_tag_problems(agents):
                      "ADR-3008)")
     includers = []
     for rel, raw in sorted(agents.items()):
-        if rel == MAC_TAG_UNIT or MAC_TAG_PREFILTER.search(raw) is None:
+        if rel == MAC_TAG_UNIT or not mac_tag_candidate(raw):
             continue
         if any(MAC_TAG_INCLUDE.match(raw, m.end()) for m in INCLUDE.finditer(blank(raw))):
             includers.append(rel)
