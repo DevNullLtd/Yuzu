@@ -29,6 +29,7 @@
 #include <yuzu/tls_policy.hpp> // #4722: shared TLS 1.2 cipher allow-list
 #include "bundled_content.hpp"
 #include "cert_reloader.hpp"
+#include "client_key_http.hpp" // #8307: resolved login client key (limiter + PBKDF2 budget)
 #include "file_utils.hpp"
 #include "grpc_tls_credentials.hpp"
 #include "web_utils.hpp"
@@ -1195,6 +1196,24 @@ public:
                                            "global_full"})
                     metrics_.counter("yuzu_auth_pbkdf2_budget_rejected_total",
                                      {{"route", route}, {"class", cls}, {"reason", reason}});
+        metrics_.describe("yuzu_auth_client_key_degraded_total",
+                          "Login-bucket requests whose client key is not a plain resolved client "
+                          "address (label reason: untrusted_source = a proxy is configured and "
+                          "the peer is not one, its header was ignored; no_claim / bad_claim = a "
+                          "trusted proxy sent no usable X-Forwarded-For entry, so the request is "
+                          "in the shared unattributed bucket; bad_peer = the peer is not an IP "
+                          "literal). Never labelled by the key itself",
+                          "counter");
+        for (const char* reason : {"untrusted_source", "no_claim", "bad_claim", "bad_peer"})
+            metrics_.counter("yuzu_auth_client_key_degraded_total", {{"reason", reason}});
+        metrics_.describe("yuzu_rate_limiter_overflow_total",
+                          "Requests from a NEW key that arrived while a per-address rate limiter "
+                          "held its maximum number of keys, so they shared ONE overflow bucket "
+                          "(label limiter: login or api). A sustained rate means a many-address "
+                          "flood on this replica. Never labelled by the key",
+                          "counter");
+        for (const char* limiter : {"login", "api"})
+            metrics_.counter("yuzu_rate_limiter_overflow_total", {{"limiter", limiter}});
         metrics_.describe("yuzu_auth_pbkdf2_budget_in_flight_peak",
                           "Peak password-hash (PBKDF2) slots in use since the previous periodic sweep",
                           "gauge");
@@ -11720,6 +11739,37 @@ public:
                         .set(static_cast<double>(stream_budget_->active_for_surface(
                             yuzu::server::detail::SseSurface::kLiveRead)));
                 }
+                // #8307: the limiters' key space is client-influenced, so drop buckets idle
+                // for 60 s. In its OWN try (a throwing gauge publish below must not starve it).
+                // Bounded: purge_stale() walks the map in short batches, releasing the limiter
+                // mutex between them, so no request waits behind a long scan. It runs on this
+                // thread before the revocation sweep, hence the batch bound.
+                // Each limiter has its OWN try, so a throw on the login limiter cannot skip the
+                // API limiter's purge.
+                for (const auto& [name, lim] :
+                     {std::pair<const char*, RateLimiter*>{"login", &login_rate_limiter_},
+                      std::pair<const char*, RateLimiter*>{"api", &api_rate_limiter_}}) {
+                    try {
+                        lim->purge_stale();
+                        const auto over = lim->take_overflow_count();
+                        if (over > 0) {
+                            metrics_.counter("yuzu_rate_limiter_overflow_total",
+                                             {{"limiter", name}})
+                                .increment(static_cast<double>(over));
+                            // At most one line per limiter per 15 s tick: the log is rate
+                            // limited by the sweep cadence itself.
+                            spdlog::warn("{} rate limiter is at its key cap ({}): {} request(s) "
+                                         "from new keys shared ONE overflow bucket in the last "
+                                         "tick (429 once it is spent). Likely a many-address "
+                                         "flood; this replica only.",
+                                         name, RateLimiter::kMaxBuckets, over);
+                        }
+                    } catch (const std::exception& e) {
+                        spdlog::warn("rate limiter sweep failed ({}): {}", name, e.what());
+                    } catch (...) {
+                        spdlog::warn("rate limiter sweep failed ({}): unknown exception", name);
+                    }
+                }
                 // #6079: two atomic flag reads. The flags flip only when a request-driven
                 // validation observes the fault (AuthDB::mfa_status, SessionStore::find).
                 // A throw here (an allocation failure in the labelled series) must not end
@@ -18486,6 +18536,22 @@ private:
         metrics_.gauge("yuzu_http_worker_pool_size").set(static_cast<double>(pool_max));
         // WP03 perf-F1: cap concurrent PBKDF2 (login / recovery-code / password-change proof)
         // work at a quarter of the worker pool so hashing can never pin every worker.
+        // #8307: ONE validated trusted-proxy config feeds both the pre-routing login limiter
+        // (client_key_cfg_) and the PBKDF2 budget keys (AuthRoutes). Applied BEFORE and outside
+        // the `auth_routes_` block, so the limiter honours the flags even if auth_routes_ were
+        // null. main.cpp validates earlier for a clean exit; embedders that build a Config
+        // directly are refused here (std::logic_error: run()'s startup catch treats it as a
+        // refusal to start), never silently left on the default.
+        {
+            auto tp = client_key::TrustedProxyConfig::make(cfg_.auth_trusted_proxy_cidrs,
+                                                           cfg_.auth_trusted_proxy_count);
+            if (!tp.has_value())
+                throw std::logic_error("Invalid login client-key configuration: " + tp.error());
+            client_key_cfg_ = *tp;
+            client_key::log_client_key_posture(client_key_cfg_);
+            if (auth_routes_)
+                auth_routes_->set_client_key_config(*tp);
+        }
         if (auth_routes_) {
             // One pure sizing function (pbkdf2_budget.hpp, unit-tested at real pool sizes) feeds
             // the setters, the gauges, the boot log and the boot warning.
@@ -19092,7 +19158,15 @@ private:
                        (req.method == "POST" && req.path.starts_with("/api/v1/users/") &&
                         req.path.ends_with("/password"));
             auto& limiter = is_login ? login_rate_limiter_ : api_rate_limiter_;
-            if (!limiter.allow(req.remote_addr)) {
+            // #8307: the LOGIN bucket is keyed on the resolved client (the same helper and
+            // config as AuthRoutes::acquire_pbkdf2, so the limiter and the PBKDF2 budget agree
+            // on who a client is); the API bucket is the TCP peer.
+            // ONE function (client_key_http.hpp) decides the key for both buckets, so the unit
+            // tests exercise exactly this glue: the resolved key for the LOGIN bucket, the pure
+            // /64 canonicaliser (no trust logic, no header) for the API bucket.
+            const auto limiter_key = client_key::limiter_key_for(req, is_login, client_key_cfg_);
+            client_key::count_degraded(metrics_, limiter_key.note);
+            if (!limiter.allow(limiter_key.key)) {
                 write_rate_limited_response(res);
                 return httplib::Server::HandlerResponse::Handled;
             }
@@ -29730,6 +29804,8 @@ private:
     // Rate limiting
     RateLimiter api_rate_limiter_;
     RateLimiter login_rate_limiter_;
+    // #8307: boot-validated trusted-proxy config for the login client key (default: none).
+    client_key::TrustedProxyConfig client_key_cfg_;
 
     // Per-principal quota cap (PR 4.4) — gates engine-classed sessions only
     // (stored principal_kind "engine" or an engine_token source), at the
