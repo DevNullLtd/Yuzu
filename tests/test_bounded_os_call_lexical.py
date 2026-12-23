@@ -120,7 +120,10 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (u) over agent-core's own open_descriptor_hash.hpp and open_descriptor_hash.cpp (not plugins): the production signature
       of hash_open_descriptor takes no std::function and no default argument (ADR-3008 D5), and both files exist, so the
       export cannot be moved out from under the gate. The call shapes of the descriptor hash's own TU are
-      gated in tests/test_open_descriptors_lexical.py.
+      gated in tests/test_open_descriptors_lexical.py;
+  (w) over agent-core's own win_wlan.hpp and win_wlan.cpp (not plugins): the production signatures of read_wlan_networks
+      and read_wlan_connections take no std::function and no default argument (ADR-3008 D5), and both files exist, so
+      the exports cannot be moved out from under the gate.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -338,6 +341,10 @@ DESCRIPTOR_HASH_SIGNATURE = re.compile(r"\bhash_open_descriptor\s*\([^)]*(std::f
 # std::function: the pattern ends the name at the open parenthesis, so it matches the production function only.
 PROFILE_LIST_UNIT = ("include/yuzu/agent/win_profile_list_read.hpp", "src/win_profile_list_read.cpp")
 PROFILE_LIST_SIGNATURE = re.compile(r"\bread_profile_list\s*\([^)]*(std::function|=)")
+# (w): agent-core's WLAN reads, relative to agents/core. read_wlan_for_test is the seam: the pattern ends the name at
+# the open parenthesis after `networks` or `connections`, so it matches the production functions only.
+WLAN_UNIT = ("include/yuzu/agent/win_wlan.hpp", "src/win_wlan.cpp")
+WLAN_SIGNATURE = re.compile(r"\bread_wlan_(?:networks|connections)\s*\([^)]*(std::function|=)")
 # (r): agent-core's action slot, relative to agents/core. A production function takes no std::function and no default.
 ACTION_SLOT_UNIT = ("include/yuzu/agent/action_slot.hpp", "src/action_slot.cpp")
 ACTION_SLOT_SIGNATURE = re.compile(r"\b(?:try_hold|acquire|release)_action_slot\s*\([^)]*(std::function|=)")
@@ -551,7 +558,7 @@ def keychain_problems(rel, code):
 
 def core_sources():
     core = ROOT / "agents" / "core"
-    return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *FILE_EA_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT,
+    return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *FILE_EA_UNIT, *PROFILE_LIST_UNIT, *WLAN_UNIT, *ACTION_SLOT_UNIT,
                         *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *WALK_TAG_FILES)}
 
 
@@ -644,8 +651,8 @@ def core_problems(core_srcs):
     list read's signature. (r): the action slot's signatures. (t): the driver's late-return hook. (u): the descriptor
     hash's signature."""
     found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
-             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT,
-                         *DESCRIPTOR_HASH_UNIT)
+             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *WLAN_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT,
+                         *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT)
              if rel not in core_srcs]
     found += file_ea_problems(core_srcs)
     for rel in sorted(core_srcs):
@@ -696,6 +703,10 @@ def core_problems(core_srcs):
         if rel in PROFILE_LIST_UNIT:
             for m in PROFILE_LIST_SIGNATURE.finditer(code):
                 found.append(f"{rel}: read_profile_list takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in WLAN_UNIT:
+            for m in WLAN_SIGNATURE.finditer(code):
+                found.append(f"{rel}: a WLAN read takes {m[1]!r}: an exported production function "
                              "takes no std::function and no default argument (ADR-3008 D5)")
         if rel in ACTION_SLOT_UNIT:
             for m in ACTION_SLOT_SIGNATURE.finditer(code):
@@ -1118,6 +1129,23 @@ class BoundedOsCall(unittest.TestCase):
                 self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
         # the seam may take a std::function: it is not the production function
         seam = "YUZU_EXPORT ProfileListRead read_profile_list_for_test(int d, const std::function<int()>& r);"
+        self.assertEqual(core_problems({**self.core, header: self.core[header] + "\n" + seam + "\n"}), [])
+        # a missing file is flagged
+        self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
+
+    def test_selftest_the_wlan_reads_take_no_default_or_function(self):
+        header, source = WLAN_UNIT
+        for rel, line, needle in (
+            (header, "YUZU_EXPORT WlanRead read_wlan_networks(std::function<WlanRead()> f);", "std::function"),
+            (header, "YUZU_EXPORT WlanRead read_wlan_connections(std::chrono::milliseconds d = 5s);", "'='"),
+            (source, "WlanRead read_wlan_networks(std::chrono::milliseconds d, int n = 1) { return {}; }", "'='"),
+        ):
+            with self.subTest(line=line):
+                got = core_problems({**self.core, rel: self.core[rel] + "\n" + line + "\n"})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
+        # the seam may take a std::function: it is not a production function
+        seam = "YUZU_EXPORT WlanRead read_wlan_for_test(int d, const std::function<WlanRead()>& r);"
         self.assertEqual(core_problems({**self.core, header: self.core[header] + "\n" + seam + "\n"}), [])
         # a missing file is flagged
         self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
