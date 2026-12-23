@@ -643,7 +643,7 @@ TEST_CASE("keychain page plan: a run of several whole certificates whose bytes a
     CHECK(plan_page({{"a", three_mib, 0}}, "", 10, 100, "", 0).selected.size() == 1);
 }
 
-TEST_CASE("keychain page tally: the values a copy adds are charged by the page rule, and a run that no longer fits ends the page",
+TEST_CASE("keychain page tally: the values a copy adds are charged by the page rule, and a run the page cannot hold ends the page",
           "[keychain][agent][cert_store][page_budget]") {
     using yuzu::agent::detail::PageTally;
     PageTally t(100);
