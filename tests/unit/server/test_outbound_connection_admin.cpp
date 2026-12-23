@@ -606,8 +606,10 @@ TEST_CASE("connection_projection: an oauth connection shows the scheme name and 
     CHECK(p["origin"] == "https://records.example.com:443");
     CHECK(p.size() == 6); // id, slug, paused, auth_scheme, origin, allowed_definitions
     const auto text = p.dump();
+    // The slug of oauth_spec() is "tokens", which is shown on purpose; a bare "token" needle would
+    // match it, so the token-endpoint key names are searched as "token_".
     for (const std::string needle : {"auth.example.com", "token-path-marker", "scope-marker",
-                                     "extra-value-marker", "token", "form"})
+                                     "extra-value-marker", "token_", "client_auth", "form"})
         CHECK(text.find(needle) == std::string::npos);
 }
 

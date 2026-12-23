@@ -385,9 +385,18 @@ TEST_CASE("T-TOK request: a credential the style cannot send is refused", "[outb
                 build(style, std::string(kMaxCredentialUserBytes + 1, 'a'), "s").has_value());
             CHECK_FALSE(
                 build(style, "id", std::string(kMaxCredentialSecretBytes + 1, 'a')).has_value());
+            // The Basic header (`Basic ` and the base64 of id, ':' and secret) is held to
+            // kMaxHeaderValueBytes: with the longest id (256 bytes) the longest secret is 2809
+            // bytes. Form has no header, so both fields may be at their own maximum.
+            const std::size_t longest_secret =
+                style == OAuthClientAuth::Basic ? 2809 : kMaxCredentialSecretBytes;
             CHECK(build(style, std::string(kMaxCredentialUserBytes, 'a'),
-                        std::string(kMaxCredentialSecretBytes, 'b'))
+                        std::string(longest_secret, 'b'))
                       .has_value());
+            if (style == OAuthClientAuth::Basic)
+                CHECK_FALSE(build(style, std::string(kMaxCredentialUserBytes, 'a'),
+                                  std::string(longest_secret + 1, 'b'))
+                                .has_value());
         }
     }
 }

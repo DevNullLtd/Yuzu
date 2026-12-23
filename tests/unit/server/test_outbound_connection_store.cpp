@@ -1063,7 +1063,8 @@ TEST_CASE("connection store[pg]: a failing query is an error and is counted",
     Fixture f;
     const auto id = f.create(spec_for(AuthScheme::BearerStatic));
     const auto snapshot = f.get(id);
-    f.sql("DROP TABLE outbound_connection_store.connection_definition;"
+    f.sql("DROP TABLE outbound_connection_store.connection_oauth;"
+          "DROP TABLE outbound_connection_store.connection_definition;"
           "DROP TABLE outbound_connection_store.connection");
     CHECK(error_of(f.store->get(id)) == Err::DbError);
     CHECK(error_of(f.store->list()) == Err::DbError);
