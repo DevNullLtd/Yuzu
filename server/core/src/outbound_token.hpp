@@ -324,9 +324,9 @@ public:
     /// A token for `snapshot` (a connection of scheme OAuth2ClientCredentials; any other scheme
     /// is a `Credential` fault `CredentialMismatch`). A fresh cached token is returned without
     /// opening the credential. Otherwise one caller opens the credential and calls the token
-    /// endpoint, and the others wait for its result. An exception from the open function or the
-    /// transport leaves the entry reset, wakes the waiters (who are given `Unavailable`) and
-    /// propagates to this caller.
+    /// endpoint, and the others wait for its result. An exception from the open function, the
+    /// transport or a metric update leaves the entry reset, wakes the waiters (who are given
+    /// `Unavailable`) and propagates to this caller.
     [[nodiscard]] std::expected<TokenLease, TokenFault> acquire(const Connection& snapshot);
 
     /// The resource refused the token of `generation` (a response that said the credential was not

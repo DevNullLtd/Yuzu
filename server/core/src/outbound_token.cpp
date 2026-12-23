@@ -296,8 +296,9 @@ struct OAuthTokenSource::Fetched {
     Clock::time_point fetched_at{};
 };
 
-/// Ends a fetch that left by an exception: the entry stops fetching, its waiters are woken and the
-/// next caller is told to wait kTokenWaitFault. `done()` disarms it.
+/// Ends a fetch that left by an exception, from the moment the entry is marked fetching (so also
+/// when a metric update before the call throws): the entry stops fetching, its waiters are woken
+/// and the next caller is told to wait kTokenWaitFault. `done()` disarms it.
 class OAuthTokenSource::FetchGuard {
 public:
     FetchGuard(OAuthTokenSource& source, std::unique_lock<std::mutex>& lock, std::int64_t id,
@@ -323,10 +324,12 @@ public:
                                           kTokenWaitFault, std::nullopt};
                 e.not_before = source_.now_() + kTokenWaitFault;
             }
-            source_.publish_locked();
             source_.cv_.notify_all();
+            source_.publish_locked();
         } catch (...) {
-            // A destructor must not throw; the waiters time out on their own.
+            // A destructor must not throw. The waiters are woken before the gauge is published,
+            // so a throwing publish does not leave them waiting; if the lock itself cannot be
+            // taken they time out on their own.
         }
     }
     void done() noexcept { done_ = true; }
@@ -556,10 +559,12 @@ std::expected<TokenLease, TokenFault> OAuthTokenSource::acquire(const Connection
         entry.fetching = true;
         entry.fetch_id = ++next_fetch_id_;
         const std::uint64_t fetch_id = entry.fetch_id;
+        // Armed before anything else can throw, so an exception from the metrics below resets
+        // the entry like one from the call.
+        FetchGuard guard{*this, lock, id, fetch_id};
         count(kCacheMetric, "result", "miss");
         publish_locked();
 
-        FetchGuard guard{*this, lock, id, fetch_id};
         lock.unlock();
         Fetched fetched = fetch(snapshot);
         lock.lock();
@@ -587,8 +592,8 @@ std::expected<TokenLease, TokenFault> OAuthTokenSource::acquire(const Connection
                 mine->not_before = {};
             }
             guard.done();
-            publish_locked();
             cv_.notify_all();
+            publish_locked();
             return TokenLease{std::move(copy), generation, fetched.note};
         }
 
@@ -611,8 +616,8 @@ std::expected<TokenLease, TokenFault> OAuthTokenSource::acquire(const Connection
             }
         }
         guard.done();
-        publish_locked();
         cv_.notify_all();
+        publish_locked();
         return std::unexpected(fault);
     }
 }

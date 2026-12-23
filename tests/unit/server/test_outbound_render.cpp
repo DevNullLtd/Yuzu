@@ -1094,8 +1094,14 @@ TEST_CASE("T12r render auth: checked, never applied", "[outbound_render]") {
         CHECK(r->auth.scheme == s);
         CHECK(r->auth.header_name.empty());
         CHECK(r->headers == HeaderList{{"X-Request-Id", "req-hello"}, {"Idempotency-Key", "kk"}});
-        CHECK(go_auth(s, "X-Vendor-Key").error() == Fault::BadAuthHeader);
-        CHECK(go_auth(s, "Authorization").error() == Fault::BadAuthHeader);
+        // A value result is an empty optional here, so it fails the check instead of reading
+        // `.error()` of a value.
+        const auto auth_fault = [&](std::string name) -> std::optional<Fault> {
+            const auto a = go_auth(s, std::move(name));
+            return a ? std::nullopt : std::optional<Fault>{a.error()};
+        };
+        CHECK(auth_fault("X-Vendor-Key") == Fault::BadAuthHeader);
+        CHECK(auth_fault("Authorization") == Fault::BadAuthHeader);
     }
     // A scheme outside the enum.
     CHECK(go_auth(AuthScheme::kCount, "").error() == Fault::Unimplemented);

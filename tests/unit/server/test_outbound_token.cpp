@@ -186,6 +186,7 @@ struct Rig {
     std::string client_id{kClientId};
     std::string client_secret{kClientSecret};
     std::optional<ConnectionError> open_error;
+    std::atomic<bool> open_throws{false};
     std::unique_ptr<OAuthTokenSource> source;
 
     explicit Rig(std::chrono::milliseconds wait_timeout = 15s) {
@@ -196,6 +197,8 @@ struct Rig {
             .transport = transport,
             .open = [this](const Connection&) -> std::expected<OpenedCredential, ConnectionError> {
                 ++opens;
+                if (open_throws)
+                    throw std::runtime_error("open blew up");
                 if (open_error)
                     return std::unexpected(*open_error);
                 return opened(client_id, client_secret);
@@ -1246,6 +1249,38 @@ TEST_CASE("T-TOK single-flight: an exception in the call resets the entry and wa
     rig.clock.advance(kTokenWaitFault);
     REQUIRE(rig.source->acquire(make_connection()).has_value());
     CHECK(rig.transport.calls == 2);
+}
+
+TEST_CASE("T-TOK single-flight: an exception before the call leaves the entry usable",
+          "[outbound_token]") {
+    // The open function runs after the entry is marked fetching and before the transport call, so
+    // an exception from it is the nearest test of a fetch that ends before the call. (The metrics
+    // registry has no seam that throws, so a throwing metric update is not driven here.)
+    Rig rig;
+    rig.open_throws = true;
+    bool threw = false;
+    try {
+        (void)rig.source->acquire(make_connection());
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+    CHECK(rig.transport.calls == 0);
+
+    // The entry is not left fetching: the next caller is told the short wait at once, without
+    // waiting for a fetch that is gone and without a call.
+    const auto early = rig.source->acquire(make_connection());
+    REQUIRE_FALSE(early.has_value());
+    CHECK(early.error().kind == TokenFaultKind::Unavailable);
+    CHECK(early.error().retry_in <= kTokenWaitFault);
+    CHECK(rig.opens == 1);
+
+    // Once the short wait is over, the next caller fetches.
+    rig.open_throws = false;
+    rig.clock.advance(kTokenWaitFault);
+    REQUIRE(rig.source->acquire(make_connection()).has_value());
+    CHECK(rig.transport.calls == 1);
+    CHECK(rig.opens == 2);
 }
 
 TEST_CASE("T-TOK single-flight: two connections fetch at the same time", "[outbound_token]") {
