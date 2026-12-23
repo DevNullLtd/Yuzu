@@ -117,7 +117,7 @@ TEST_CASE("cursor codec: a source cursor and a parked cursor round-trip through 
 TEST_CASE("cursor codec: another version, an unknown flag bit and a string over its bound are refused",
           "[certificates_discover]") {
     const std::string body = cd::encode_cursor_body(populated());
-    for (const unsigned char version : {0, 4, 5, 7, 255}) { // 5 is the previous body layout
+    for (const unsigned char version : {0, 4, 5, 7, 255}) { // each is not this build's version, 6
         std::string bad = body;
         bad[kVersionAt] = static_cast<char>(version);
         CHECK_FALSE(cd::decode_cursor_body(bad).has_value());
