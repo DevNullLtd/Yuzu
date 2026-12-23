@@ -6,7 +6,12 @@
 ## is a plain count. Default-ON: this reads Echo's own default-on usage
 ## fold; it requires no separate opt-in beyond Echo itself and
 ## `usage_enabled` (echo_config, default true).
-## Plugin: app_usage | Actions: summary, last_used, foreground
+## Plugin: app_usage | Actions: summary, last_used, foreground, foreground_switch
+##
+## `foreground` and `foreground_switch` do not read Echo: on Windows the agent
+## collects foreground time per signed-in user through its user-session
+## bridge, off until `foreground_switch` turns it on for one device (see
+## docs/adr/3020-per-session-foreground-application-time.md).
 ##
 ## Gated behind the Forensics securable (Administrator / approval-gated) —
 ## per-executable usage history is forensics-sensitive even with names
@@ -234,15 +239,20 @@ kind: InstructionDefinition
 metadata:
   id: crossplatform.app_usage.foreground
   displayName: App Foreground Time
-  version: 1.0.0
+  version: 2.0.0
   description: >
-    Reserved for a future foreground/focus-time and per-session
-    attribution capability. This source does not capture per-session
-    focus state on any platform today; every call reports
-    constrained|foreground_not_captured. Promoted here (rather than left
-    unimplemented) by the user-context-bridge roadmap, which will fill
-    this action in without a schema change once session-scope
-    attribution lands.
+    Reads the foreground time the agent collected, in seconds per application per
+    signed-in user per UTC day, application name only: no window title, document
+    name, URL or window text is ever read. Windows only, and only after
+    crossplatform.app_usage.foreground_switch has turned collection on for the
+    device; with collection off the answer is state|off|0 and nothing else. While
+    collection is on, one row per session reports whether that user's session is
+    being collected, and a day with a stretch that was not collected carries a gap
+    row naming why, so a missing stretch is never silent. Up to five minutes
+    before each stop are not counted and show as a gap. Rows are kept for
+    30 days after the end of their UTC day. The days parameter says how many
+    trailing days to return (1-31, default 1). Linux and macOS do not collect
+    foreground time and answer constrained|foreground_not_captured.
   tags: [forensics, usage, inventory]
 
 spec:
@@ -256,31 +266,150 @@ spec:
 
   parameters:
     type: object
-    properties: {}
+    properties:
+      days:
+        type: int32
+        displayName: Window (days)
+        description: >
+          Number of trailing UTC days to return, 1-31, counting today. Defaults
+          to 1. Any other value is refused with error|bad_param|days.
+        default: 1
+        validation:
+          minimum: 1
+          maximum: 31
 
   result:
-    # constrained|foreground_not_captured|<reason>
+    # state|on|<since_epoch_s>      collection is on (since when)
+    # state|off|0                   collection is off
+    # listing|too_many              the host reports more sessions than the agent can track
+    # listing|unavailable           the host's session list could not be read
+    # session|<session_id>|<status> one row per session while collection is on
+    # foreground|<day>|<user_key>|<application>|<seconds>
+    # unobserved|<day>|<user_key>|<reason>|<seconds>
+    # gap|<day>|<user_key>|<reason>|<seconds>
+    # constrained|foreground_not_captured|<detail>     Linux and macOS
     columns:
-      - name: status
+      - name: row
         type: string
-        description: 'Always "constrained" — this action never returns a success row. Values: constrained.'
-        example: constrained
+        description: >-
+          What the row is. state says whether collection is on, listing says the session list was too large or unreadable, session reports one signed-in session, foreground is time with a named application in front, unobserved is time with no application attributed, gap is time that was not collected, and constrained is the Linux and macOS answer. Values: state, listing, session, foreground, unobserved, gap, constrained, error.
+        example: "foreground"
         platforms: [windows, linux, darwin]
-      - name: reason
+      - name: day
         type: string
-        description: 'Always "foreground_not_captured". Values: foreground_not_captured.'
-        example: foreground_not_captured
-        platforms: [windows, linux, darwin]
-      - name: detail
+        description: >-
+          For foreground, unobserved and gap rows, the UTC day the seconds belong to. A state row carries on or off here, a listing row carries too_many or unavailable, and a session row carries the session id. Values: YYYY-MM-DD, on, off, too_many, unavailable, or a session id.
+        example: "2026-12-23"
+        platforms: [windows]
+      - name: user_key
         type: string
-        description: 'Free-text pointer to the roadmap item that will fill this action in. Values: human-readable text.'
-        example: "user-context-bridge roadmap (session-scope attribution)"
-        platforms: [windows, linux, darwin]
+        description: >-
+          Which signed-in user the row is about, as the account's security identifier (SID) on Windows; never the account name. A state row carries the epoch second collection was switched on (0 when off), and a session row carries that session's collection status. Values: SID, epoch seconds, or one of collecting, waiting, not_reachable, user_cap, store_full, store_failed.
+        example: "S-1-5-21-1000-1000-1000-1001"
+        platforms: [windows]
+      - name: subject
+        type: string
+        description: >-
+          On a foreground row, the application's executable name only (lower case, no path). On an unobserved row, why no application is attributed: no_foreground_window, secure_desktop, access_denied, process_gone, immersive_host_unresolved or subject_cap (the day's application limit was reached, or the name could not be carried). On a gap row, why the stretch was not collected: slice_lost (a collection slice was lost before it was stored), slice_refused (the agent refused a slice that did not validate), subject_cap, not_collected, or unreadable (the stored day could not be read). Values: executable name, or one of the reason tokens above.
+        example: "chrome.exe"
+        platforms: [windows]
+      - name: seconds
+        type: int64
+        description: >-
+          Whole seconds of foreground time, or of the gap, for that user and UTC day. Values: non-negative integer.
+        example: "5400"
+        platforms: [windows]
 
-  readablePayload: "Report current foreground application"
+  readablePayload: "Report foreground time for the last ${days} day(s)"
 
   gather:
     ttlSeconds: 300
+
+  approval:
+    mode: role-gated
+
+  permissions:
+    executeRoles: [endpoint-admin, security-admin]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 1.0.0
+    requiredPlugins: [app_usage]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: crossplatform.app_usage.foreground_switch
+  displayName: App Foreground Collection Switch
+  version: 1.0.0
+  description: >
+    Turns foreground-time collection on or off on one explicit device. Collection
+    is off until this action is sent with state=on; once on, the agent records
+    which application is in front for each signed-in user, application name only,
+    and keeps the totals per user per UTC day for 30 days (read them with
+    crossplatform.app_usage.foreground). Sending state=off stops collection and
+    leaves the stored rows to expire; up to five minutes before each stop are
+    not counted and show as a gap row. The switch survives an agent restart. It names
+    exactly one device, needs an administrator or an approval, and is recorded in
+    the audit trail. The reply carries the new state and whether it changed.
+    Linux and macOS do not collect foreground time, so there is nothing to switch.
+  tags: [forensics, usage, control]
+
+spec:
+  type: action
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: app_usage
+    action: foreground_switch
+    concurrency: per-device
+
+  parameters:
+    type: object
+    required: [state]
+    properties:
+      state:
+        type: string
+        displayName: State
+        description: >
+          on starts foreground-time collection and off stops it. Any other
+          value is refused with error|bad_param|state.
+        validation:
+          enum: ["on", "off"]
+
+  result:
+    # state|on|<since_epoch_s>
+    # state|off|0
+    # status|changed | status|unchanged
+    # constrained|foreground_not_captured|<detail>     Linux and macOS
+    columns:
+      - name: row
+        type: string
+        description: >-
+          Which part of the reply the row is: state is the collection state after the call, status says whether the call changed it, and constrained is the Linux and macOS answer. Values: state, status, constrained, error.
+        example: "state"
+        platforms: [windows, linux, darwin]
+      - name: state
+        type: string
+        description: >-
+          On the state row, whether collection is on or off after the call. On the status row, whether the call changed it. Values: on, off, changed, unchanged.
+        example: "on"
+        platforms: [windows]
+      - name: since
+        type: int64
+        description: >-
+          On the state row, the epoch second collection was switched on; 0 when it is off. Values: epoch seconds, or 0.
+        example: "1766448000"
+        platforms: [windows]
+
+  readablePayload: "Turn foreground-time collection ${state}"
+
+  gather:
+    ttlSeconds: 30
 
   approval:
     mode: role-gated
