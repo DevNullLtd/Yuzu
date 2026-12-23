@@ -9,7 +9,7 @@ look a record up or de-duplicate by key, so every ambiguous send waits for an op
 Background: [outbound connections](outbound-connections.md), [outbound requests](outbound-requests.md),
 [operator runbook](outbound-runbook.md). The pack is at `version` 3 and is written for registry
 version 5. It declares no `throttle` key, so no request budget is read from response headers; a
-`Retry-After` header on any answer is still read, and a throttle answer holds the connection's quota
+`Retry-After` header on any answer is read, and a throttle answer holds the connection's quota
 group ([`outbound-quota-groups.md`](outbound-quota-groups.md)). Any change to the pack's bytes (its digest) ends a request queued
 under the older bytes `dead`, reason `pack_changed`.
 

@@ -43,7 +43,7 @@ step 8 leaves no `attempt` row.
 | 7 | **Prepare and inject**: the transport request is built and the credential header added. The transport still vets every resolved address. |
 | 8 | **Claim room, then send intent**: first the claim must have room for a whole send (the send deadline, the transport's drain wait and a margin must all fit before the claim ends); if not, the request is held (`claim_too_short`): the claim is released to `retry_wait` and the throttled held row (`outbound.request.authorization_revoked`, result `held`) is written, but no `send_intent` audit row and no `attempt` row. Then the audit row `outbound.request.send_intent` is written first (if it cannot be stored, nothing is sent), then the `attempt` row. The insert checks the token, the claim's expiry and the epoch; zero rows means no send. |
 | 9 | **Pre-send recheck**: still leader, no stop request, and the claim still has room for a whole send, by the same arithmetic as the check before step 8 (the clock moves between the two). This is stricter than the spec, which only needs the claim to be live: a request that starts late is held, not sent. The narrow case where the room runs out only after the intent was written is not a hold: the `attempt` row exists, so the claim expires and the request ends `needs_resolution`. |
-| 10 | **Send** with a 30 second deadline. The unit reserved in step 4a is spent from here on, whatever happens. |
+| 10 | **Send** with a 30 second deadline. The unit reserved in step 4a counts as spent from here on; only a transport answer of not sent gives it back. |
 | 11 | **Wipe** the injected header value as soon as the send returns. The next attempt rebuilds and injects again from scratch. |
 | 12 | **Classify** the result and map it to a state and a wait (below). For a definite answer of a pack that declares budget headers they are read here; then the holds are applied: a throttle holds the quota group, a refused credential holds the connection (see "Quota groups" and "Spacing"). |
 | 13 | **Settle**: the new state, the attempt's result and `audit_owed` are written in one transaction. A settle that cannot run, or is stale, writes only the late result to the `attempt` row and counts `stale_settlements_total`; this includes a sender that knows it has lost leadership. |
@@ -109,7 +109,7 @@ in this release.
 | Rejected by the vendor | `dead` | `rejected_by_vendor` | none |
 | The vendor refused the credential (401) | `retry_wait` | `auth_failed` | 15 minutes, and the connection is held for the same time (see "Spacing"). A rotated or wrong credential is an operator's fix, so the request waits (its own expiry still bounds it) and the requests queued behind it are not all burned on one bad credential. |
 | The vendor asked to slow down (a throttled answer, or a Retry-After on a no-effect answer) | `retry_wait` | `throttled` | the larger of the backoff and the vendor's `Retry-After`; the quota group is held for that time. See "Backoff and Retry-After" and "Quota groups". |
-| A throttle whose stated wait is longer than the request's life, or a throttle after the request's own expiry | `dead` | `throttle_beyond_horizon` | none for the request. The quota group is still held for the vendor's stated wait, at most 72 hours, so the requests queued behind it respect it. |
+| A throttle whose stated wait is longer than the request's life, or a throttle after the request's own expiry | `dead` | `throttle_beyond_horizon` | none for the request. The quota group is still held, for the larger of the backoff and the vendor's stated wait, at most 72 hours, so the requests queued behind it respect it. |
 | Not sent (nothing reached the vendor), or a definite no-effect answer | `retry_wait` | `not_sent` or `no_effect` | backoff |
 | A read that failed | `retry_wait` | `read_failed` | backoff |
 | Ambiguous (a timeout or reset after bytes were written, a 5xx by default, an answer a rule marks ambiguous) | `needs_resolution` | `ambiguous_send` | none. Waits for an operator; never repeated. |
@@ -169,7 +169,7 @@ The sender keeps, in memory and per connection, when the last send ended and unt
 connection is held. A send waits at least 250 milliseconds after the previous send to the same
 connection, and the connection is held after a refused credential (15 minutes). A request that
 arrives at a connection that is still waiting is given back unsent (step 2a). A throttle answer
-holds the connection's quota group instead (next section).
+holds the connection's quota group (next section).
 
 This state is lost on a restart or a change of leader, and it is not shared between replicas. The
 database is the truth for what was sent; spacing only reduces load on a vendor. The table is
@@ -187,8 +187,8 @@ what the sender does with them).
 - **A throttle holds the group.** A throttled answer (or a Retry-After on a no-effect answer) holds
   every connection of the group for the wait the request gets: the larger of the backoff and the
   vendor's stated time. A hold only ever extends: a later answer asking for less changes nothing.
-  When the request itself ends (`throttle_beyond_horizon`) the group is still held for the stated
-  time, at most 72 hours. A refused credential does not hold the group; it holds the connection (see
+  When the request itself ends (`throttle_beyond_horizon`) the group is still held, for the
+  same wait, at most 72 hours. A refused credential does not hold the group; it holds the connection (see
   "Spacing").
 - **The claim leaves out held connections.** Before each claim the sender names the connections
   whose quota group a throttle answer holds, and the claim statement does not pick them (a
@@ -218,16 +218,20 @@ what the sender does with them).
 - **A reset header as a delay.** A throttled answer that carries no readable Retry-After, from a
   pack that declares a reset header, is treated as a Retry-After of that time: a time longer than the request's life (at most 72
   hours) ends the request `dead` with the reason `throttle_beyond_horizon`, and a shorter one is a
-  floor under the wait. The budget is taken as used up until then, at most 72 hours. The group is
-  held for the same time, at most 72 hours.
-- **Counters.** `yuzu_server_outbound_quota_group_holds_total` counts the throttle answers applied to
-  a group. No quota series carries a connection, group, pack or definition label.
+  floor under the wait. The group is held for the same time, at most 72 hours.
+- **A throttled answer and the budget.** A throttled answer from a pack that declares budget headers
+  and carries a readable reset header marks the budget used up until that reset, at most 72 hours,
+  whether or not the answer also carries a Retry-After and whatever remaining count it states.
+- **Counters.** `yuzu_server_outbound_quota_group_holds_total` counts the throttle answers that
+  called for a group hold, including one that changes nothing because it asks for less than the
+  current hold or because the table of holds is full. No quota series carries a connection, group, pack or definition label.
 
 The quota state is kept in memory on the leader. After a restart or a change of leader the first
 answers learn each window again, and a request can meet one more throttle answer before the group is
 held again. A vendor's reset time is read against the server's clock; a difference of a few seconds
-moves the end of a window by that much. A fault in the quota engine is logged and never changes how
-a request settles.
+moves the end of a window by that much. A fault in the quota engine after the send is logged and does
+not change how the request settles. A fault before the send (in admission or in noting the group)
+leaves the request unsent and held as an internal error.
 
 ## Circuit breaker
 
@@ -325,9 +329,9 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   the probes that class B and C need are not built, because the one pack in this release is class D.
   Resending after a lost reply on 404, 410 or 412 (a vendor that answers a repeat with those) is part
   of that later work. An operator resolves a `needs_resolution` request ([operator runbook](outbound-runbook.md)).
-- **A throttle holds a whole quota group for up to 72 hours.** The wait is the vendor's stated time,
-  so one throttle answer from the vendor delays every connection that shares the group; see "Quota
-  groups".
+- **A throttle holds a whole quota group for up to 72 hours.** The wait is the larger of the backoff and the
+  vendor's stated time, so one throttle answer from the vendor delays every connection that shares
+  the group; see "Quota groups".
 - **A refused credential holds the connection for 15 minutes.** A request that gets a 401 waits in
   `retry_wait` (its own expiry still bounds it) and the whole connection is held for the same time,
   so a wrong or rotated credential delays every request queued behind it until an operator fixes it
@@ -350,8 +354,9 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   left out. The sender learns a connection's group from an attempt it made since it started, so the
   first claim of a connection after a restart or a change of leader can still be given back once, and
   a connection moved to another group stays left out of claims until the hold of the group it was
-  last attempted in ends, at most 72 hours. The sender tracks at most 4096 connections in one
-  leader term and never drops one; a connection beyond that is never left out.
+  last attempted in ends, at most 72 hours. The sender's table of connections lives as long as
+  the sender (one per server process), holds at most 4096 connections and is never cleared or
+  evicted; a connection beyond that is never left out.
 - **Fairness inside a quota group is by age.** The claim is oldest first across the group's
   connections; no connection gets a share of its own.
 - **Transient causes end a request `dead`.** A changed pack digest, a definition the pack no longer

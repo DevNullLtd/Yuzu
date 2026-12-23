@@ -285,7 +285,7 @@ private:
 /// The quota group each connection last asked to send in, so the claim can leave out the
 /// connections whose group is held. Filled by the attempts, read before each claim. Memory only;
 /// bounded: at most `kMaxConnections` connections are tracked, and a connection not yet tracked
-/// when the table is full is never left out (its claims are given back as before). Thread-safe.
+/// when the table is full is never left out (its claims are given back). Thread-safe.
 class ConnectionGroups {
 public:
     static constexpr std::size_t kMaxConnections = 4096;
