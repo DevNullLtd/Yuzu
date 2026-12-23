@@ -1074,6 +1074,11 @@ spec:
         description: 'Where the name was read from. Values: smbios, /sys/class/dmi/id, sysctl. Status rows: the level (supported, constrained or unsupported).'
         example: "smbios"
         platforms: [windows, linux, darwin]
+      - name: reason
+        type: string
+        description: 'Status rows only: the reason token (an absent-source or failure token, or "-"). Data rows have no fourth cell.'
+        example: "-"
+        platforms: [windows, linux, darwin]
 
   readablePayload: "Model Name"
 

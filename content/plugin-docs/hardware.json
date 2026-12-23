@@ -662,7 +662,7 @@
     "gathered": true,
     "mutating": false
   },
-  "leg_hash": "cb4b99ebb77a",
+  "leg_hash": "af573d73ad55",
   "manifest_version": 1,
   "name": "hardware",
   "outputs": [
@@ -1310,6 +1310,18 @@
           ],
           "type": "string",
           "values": null
+        },
+        {
+          "description": "Status rows only: the reason token (an absent-source or failure token, or \"-\"). Data rows have no fourth cell.",
+          "example": "-",
+          "name": "reason",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
         }
       ],
       "definition_id": "device.hardware.model_name"
@@ -1827,7 +1839,7 @@
       "stamp": {
         "date": "2026-12-12",
         "host_class": "vm",
-        "leg_hash": "cb4b99ebb77a",
+        "leg_hash": "af573d73ad55",
         "os": "linux",
         "os_version": "Ubuntu 26.04.1 LTS x86_64",
         "privilege": "euid 65534 with CAP_DAC_READ_SEARCH (ambient); the system, chassis, baseboard, swap, machine_id, processors and memory blocks were captured on this VM, which exposes no DMI (so chassis and baseboard read linux:dmi:absent and the serial and table paths were not exercised); the manufacturer, model, bios, disks and drivers blocks were captured 2026-11-03 on bare metal as euid 1000; the drivers_inventory block was captured 2026-11-04 on a vm as euid 0; the machine-id hash and the swap device name are synthetic values; the model_name block was produced 2026-12-23 against a synthetic /sys/class/dmi/id directory (vendor Dell Inc., product Latitude 7440, version Not Specified), because the capture host exposes no DMI, so its product name differs from the model block; the processors clock cell was captured 2026-12-23 on the same host"
@@ -2068,7 +2080,7 @@
       "stamp": {
         "date": "2026-12-10",
         "host_class": "bare-metal",
-        "leg_hash": "cb4b99ebb77a",
+        "leg_hash": "af573d73ad55",
         "os": "macos",
         "os_version": "macOS 27.2.1 arm64",
         "privilege": "euid 501; serial and UUID replaced with synthetic values; the model_name block and the processors clock cell were captured 2026-12-23 as euid 501"
@@ -2320,7 +2332,7 @@
       "stamp": {
         "date": "2026-11-03",
         "host_class": "bare-metal",
-        "leg_hash": "cb4b99ebb77a",
+        "leg_hash": "af573d73ad55",
         "os": "windows",
         "os_version": "Windows 10.0.26200 x86_64",
         "privilege": "NT SERVICE virtual service account (not an administrator); serial numbers, UUID and machine-id hash replaced with synthetic values; the drivers_inventory block was captured 2026-11-04 as an interactive user (elevated) with the computer-device GUID and peripheral BLE addresses redacted; the disks block was captured 2026-11-27 under the same virtual service account, on a host with a different drive; the model_name block was captured 2026-12-23 as an administrator on a different host, so its product name differs from the model block"

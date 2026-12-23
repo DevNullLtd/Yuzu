@@ -185,13 +185,14 @@ Pipe-delimited rows, one per record via `write_output()`. Scalar actions (`manuf
 |---|---|---|---|---|---|
 | `model` | string | - | Windows, Linux, macOS | `Amd Am4 Gen3` | The system model or product name string, or "unknown" when the probe could not read one. Values: free text, or the sentinel "unknown". |
 
-**`device.hardware.model_name` — `row_kind|name|source`**
+**`device.hardware.model_name` — `row_kind|name|source|reason`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
 | `row_kind` | string | `status` `model_name` | Windows, Linux, macOS | `status` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), model_name (one per record read). |
 | `name` | string | - | Windows, Linux, macOS | `ThinkPad X1 Carbon Gen 11` | The sold model name, free text. Status rows: the action name. |
 | `source` | string | - | Windows, Linux, macOS | `smbios` | Where the name was read from. Values: smbios, /sys/class/dmi/id, sysctl. Status rows: the level (supported, constrained or unsupported). |
+| `reason` | string | - | Windows, Linux, macOS | `-` | Status rows only: the reason token (an absent-source or failure token, or "-"). Data rows have no fourth cell. |
 
 **`device.hardware.processors` — `index|model|cores|threads|clock_mhz|socket_designation|stepping`**
 
@@ -255,7 +256,7 @@ The provenance of a constrained `drivers_inventory` result is the same token lis
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-03 · NT SERVICE virtual service account (not an administrator); serial numbers, UUID and machine-id hash replaced with synthetic values; the drivers_inventory block was captured 2026-11-04 as an interactive user (elevated) with the computer-device GUID and peripheral BLE addresses redacted; the disks block was captured 2026-11-27 under the same virtual service account, on a host with a different drive; the model_name block was captured 2026-12-23 as an administrator on a different host, so its product name differs from the model block · leg-hash cb4b99ebb77a
+**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-03 · NT SERVICE virtual service account (not an administrator); serial numbers, UUID and machine-id hash replaced with synthetic values; the drivers_inventory block was captured 2026-11-04 as an interactive user (elevated) with the computer-device GUID and peripheral BLE addresses redacted; the disks block was captured 2026-11-27 under the same virtual service account, on a host with a different drive; the model_name block was captured 2026-12-23 as an administrator on a different host, so its product name differs from the model block · leg-hash af573d73ad55
 
 ```
 == action=manufacturer
@@ -347,7 +348,7 @@ machine_id|40ac51d528153ea3962cfd69f25d3a9d8c918da8e824fc223d5c96a1c1a2b51c|hmac
 [result_status] OK / FULL
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501; serial and UUID replaced with synthetic values; the model_name block and the processors clock cell were captured 2026-12-23 as euid 501 · leg-hash cb4b99ebb77a
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501; serial and UUID replaced with synthetic values; the model_name block and the processors clock cell were captured 2026-12-23 as euid 501 · leg-hash af573d73ad55
 
 ```
 == action=manufacturer
@@ -412,7 +413,7 @@ status|drivers_inventory|unsupported|macos:no_enumeration_api
 [result_status] UNAVAILABLE / PARTIAL / macos:no_enumeration_api
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-12 · euid 65534 with CAP_DAC_READ_SEARCH (ambient); the system, chassis, baseboard, swap, machine_id, processors and memory blocks were captured on this VM, which exposes no DMI (so chassis and baseboard read linux:dmi:absent and the serial and table paths were not exercised); the manufacturer, model, bios, disks and drivers blocks were captured 2026-11-03 on bare metal as euid 1000; the drivers_inventory block was captured 2026-11-04 on a vm as euid 0; the machine-id hash and the swap device name are synthetic values; the model_name block was produced 2026-12-23 against a synthetic /sys/class/dmi/id directory (vendor Dell Inc., product Latitude 7440, version Not Specified), because the capture host exposes no DMI, so its product name differs from the model block; the processors clock cell was captured 2026-12-23 on the same host · leg-hash cb4b99ebb77a
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-12 · euid 65534 with CAP_DAC_READ_SEARCH (ambient); the system, chassis, baseboard, swap, machine_id, processors and memory blocks were captured on this VM, which exposes no DMI (so chassis and baseboard read linux:dmi:absent and the serial and table paths were not exercised); the manufacturer, model, bios, disks and drivers blocks were captured 2026-11-03 on bare metal as euid 1000; the drivers_inventory block was captured 2026-11-04 on a vm as euid 0; the machine-id hash and the swap device name are synthetic values; the model_name block was produced 2026-12-23 against a synthetic /sys/class/dmi/id directory (vendor Dell Inc., product Latitude 7440, version Not Specified), because the capture host exposes no DMI, so its product name differs from the model block; the processors clock cell was captured 2026-12-23 on the same host · leg-hash af573d73ad55
 
 ```
 == action=manufacturer
