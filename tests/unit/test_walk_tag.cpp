@@ -13,8 +13,8 @@
  *  - confirm: a confirming hash that is accepted with another digest or another stamp fails the confirm table.
  *  - waits: an outer wait that drops the tag call's allowance (stamp read with a tag read) or the stamp read, tag
  *    write and confirming hash it covers (hash with a key) fails the wait table.
- *    The volume forms hold the per-OS rule over a WalkVolume: one that ignores the key or `read_tags`, or that
- *    makes a Linux volume wait for a tag call, fails the volume table.
+ *    The volume forms hold the per-OS rule over a WalkVolume: one that does not read the key or `read_tags`, or
+ *    that makes a Linux volume wait for a tag call, fails the volume table.
  *
  * TEST-EFFICIENCY JUSTIFICATION: pure value tests over a 50-byte tag; one HMAC per row.
  */
