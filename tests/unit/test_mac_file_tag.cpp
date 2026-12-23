@@ -561,7 +561,7 @@ TEST_CASE("mac file tag [real]: a tag round-trips and a foreign attribute beside
     REQUIRE(n == static_cast<ssize_t>(foreign_bytes.size()));
     CHECK(std::string(back.data(), static_cast<std::size_t>(n)) == foreign_bytes);
 
-    // the retry over the file as it is now sets nothing
+    // the retry over the file as it stands sets nothing
     const auto kept = mt::write_tag(ops, kValue, *ops.stamp(), nullptr, ops.now() + std::chrono::seconds{30});
     CHECK(kept.kind == WalkTagKind::kept);
 }

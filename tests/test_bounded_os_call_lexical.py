@@ -1500,7 +1500,7 @@ class BoundedOsCall(unittest.TestCase):
                     got = clean(**{rel: "void f() { " + call + " }\n"})
                     self.assertEqual(len(got), 1, got)
                     self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
-        # a second includer, in either spelling, and a walk that no longer includes it
+        # a second includer, in either spelling, and a walk that does not include it
         for rel in ("core/src/planted.cpp", "plugins/imprint/src/planted.cpp"):
             for include in ('#include "mac_file_tag.hpp"', "#  include <mac_file_tag.hpp>"):
                 with self.subTest(rel=rel, include=include):
