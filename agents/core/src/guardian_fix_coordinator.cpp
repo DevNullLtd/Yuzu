@@ -485,7 +485,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             stalled.fetch_sub(1);
         if (j.overdue)
             drop_stall_report(j);
-        // The deadline has already passed, so fire_due() will not look at this job again.
+        // Overdue: queued here at once; fire_due() retries it each tick if this fails.
         if (!j.overdue || j.recorded || !j.result.attempted)
             return;
         try {
@@ -493,7 +493,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             j.recorded = true;
             j.owes_alert = false;
             poke();
-        } catch (...) {} // not recorded: the pass records it when it ends
+        } catch (...) {} // not recorded: a later tick or the pass's end records it
     }
 
     void restate(const std::string& rule_id, std::uint64_t generation) noexcept {
@@ -1088,6 +1088,9 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             r.act_on_next_drift = false;
             r.waiting = false;
             r.wake_at.reset();
+            // An overdue write's drift still waiting to be queued is no longer true.
+            if (const auto it = jobs.find(r.job); it != jobs.end() && it->second.overdue)
+                it->second.owes_alert = false;
             supersede_stall(s.rule_id, s.generation, false);
             return;
         }
@@ -1098,10 +1101,14 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             r.dirty = true;
             if (s.would_report) {
                 const auto it = jobs.find(r.job);
-                if (it != jobs.end() && !it->second.overdue)
+                if (it != jobs.end() && !it->second.overdue) {
                     it->second.owes_alert = true;
-                else
+                } else {
                     alert_if_due(s);
+                    // Queued: an older drift still waiting on the job must not replace it.
+                    if (it != jobs.end())
+                        it->second.owes_alert = false;
+                }
             }
             note_held(s.rule_id, r);
             return;
@@ -1416,21 +1423,26 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         for (auto& [id, j] : jobs) {
             if (!j.overdue || j.recorded)
                 continue;
-            if (j.returned && j.result.attempted) {
-                // Back, but its pass is not: send what it did, not an unfixed drift.
-                queue_result(j, j.result);
-                j.recorded = true;
-                j.owes_alert = false;
-            } else if (j.owes_alert) {
-                queue_record(j.rule_id, j.generation, j.drift, j.detected_wall_ns);
-                j.owes_alert = false;
-            }
+            // One job's failure must not end the tick: the rules below still get their
+            // wake and report.
+            try {
+                if (j.returned && j.result.attempted) {
+                    // Back, but its pass is not: send what it did, not an unfixed drift.
+                    queue_result(j, j.result);
+                    j.recorded = true;
+                    j.owes_alert = false;
+                } else if (j.owes_alert) {
+                    queue_record(j.rule_id, j.generation, j.drift, j.detected_wall_ns);
+                    j.owes_alert = false;
+                }
+            } catch (...) {} // still owed: the next tick tries again
         }
         // After the drift records, so "errored" replaces them. A later verdict of the rule
         // replaces "errored" in turn; the stalled count stays until the call returns. Still
         // owed if it could not be queued, so the next tick tries again.
         for (auto& [id, j] : jobs) {
-            if (!j.stall_owed || j.returned)
+            // Not ahead of the job's own drift record, or that would replace "errored".
+            if (!j.stall_owed || j.returned || j.owes_alert)
                 continue;
             if (fail_stall.exchange(false))
                 throw std::bad_alloc{}; // test seam

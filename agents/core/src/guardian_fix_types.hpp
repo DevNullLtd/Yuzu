@@ -54,8 +54,8 @@ struct FixOutcome {
 };
 
 /// The pre-write reads of one fix pass. The evaluation that follows judges and reports
-/// each rule that wrote by what it read before its own write; every other rule of the key,
-/// and a generation armed since, by a live read.
+/// each rule whose first ask was admitted by what it read before its own write; every other
+/// rule of the key, and a generation armed since, by a live read.
 struct FixPreRead {
     struct Written {
         std::uint64_t generation{0};
@@ -66,7 +66,7 @@ struct FixPreRead {
     };
     std::map<std::string, Written> written; ///< by rule id
 
-    /// Null unless this generation of the rule wrote in this pass.
+    /// Null unless this generation of the rule was admitted to write in this pass.
     [[nodiscard]] const Written* of(const std::string& rule_id, std::uint64_t generation) const {
         const auto it = written.find(rule_id);
         return it != written.end() && it->second.generation == generation ? &it->second : nullptr;
@@ -81,8 +81,8 @@ struct FixObservation {
 
 /// Asked between the read and the write. False = do not write. An action that makes a
 /// further mutating call in the same apply() asks again immediately before it, with the same
-/// observation; a gate answers a repeat without side effects. A repeat narrows the window in
-/// which the rule can be withdrawn or edited, it cannot close it: no lock is held across the
+/// observation; a gate answers a repeat without side effects. A repeat narrows, but cannot
+/// close, the window in which a withdrawal or edit goes unnoticed: no lock is held across the
 /// call.
 using FixGate = std::function<bool(const FixObservation&)>;
 

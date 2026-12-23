@@ -9,6 +9,8 @@
 
 #include <spdlog/spdlog.h>
 
+#include <utility>
+
 #include <win_str.hpp> // shared yuzu::win wide<->UTF-8 helpers (#1681)
 
 // Auto-link advapi32 for the registry and service-control APIs.
@@ -190,26 +192,28 @@ FixOutcome apply_registry(const RegistrySparkParams& p, const RuleAssertion& a,
     const bool issued =
         writable && registry_support::expected_is_writable(a.value_type, a.expected_value);
     // The rule can be withdrawn or edited while the calls below run, so each further
-    // mutating call asks again first (same observation: a read can block). The window
+    // mutating call asks again first (with the same observation, because a new read can
+    // block). The window
     // between an ask and its call stays open, as it does for the first write.
     const auto still_wanted = [&] {
         return !may_write || may_write(seen);
     };
-    // With no value write issued this is no attempt, even if a key chain was already
-    // created; that chain is left in place and named in a warning, its only trace.
+    // A key chain already created is left in place and is a change: it is reported as a
+    // failed registry-create, recorded and charged like any attempt. With neither that nor
+    // a value write issued, this is no attempt.
     bool created = false;
     const auto withdrawn = [&] {
         if (created) {
             try {
                 spdlog::warn("Guardian: registry key created for rule '{}' and left without its "
-                             "value: the fix was no longer wanted",
+                             "value: the fix was not confirmed as still wanted",
                              yuzu::log_id_token(a.rule_id));
             } catch (...) {}
         }
-        out.attempted = issued;
-        out.action = issued ? "registry-write" : "";
+        out.attempted = issued || created;
+        out.action = created ? "registry-create" : issued ? "registry-write" : "";
         out.latency_us = micros_since(t0);
-        return out;
+        return std::move(out); // a copy could throw, and apply() would report it wrongly
     };
     if (writable)
         out.success = fix_actions::write_registry_value(held, a.value_name, a.value_type,

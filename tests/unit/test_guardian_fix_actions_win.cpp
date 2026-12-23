@@ -134,8 +134,9 @@ TEST_CASE("fix actions: the gate is asked again before each further mutating cal
     allow = 2; // withdrawn after the create: the key stays, no value is written
     const FixOutcome unwritten = actions->apply(key.spec(), rule, gate);
     CHECK(asked == 3);
-    CHECK_FALSE(unwritten.attempted);
-    CHECK(unwritten.action.empty());
+    CHECK(unwritten.attempted); // the created key is a change, so it is reported
+    CHECK_FALSE(unwritten.success);
+    CHECK(unwritten.action == "registry-create");
     CHECK(key.exists());
     CHECK(key.value() == L"<unread>");
 
@@ -176,6 +177,32 @@ TEST_CASE("fix actions: a failed first write stays an attempt when the retry is 
     CHECK_FALSE(out.success);
     CHECK(out.action == "registry-write");
     CHECK_FALSE(key.exists());
+}
+
+TEST_CASE("fix actions: a retry on a key that is still there asks before writing",
+          "[guardian][fix]") {
+    const auto actions = make_platform_fix_actions();
+    ScratchKey key;
+    REQUIRE(actions->apply(key.spec(), reg_rule("REG_SZ", "good")).success);
+    int asked = 0;
+    // The key is replaced under the held handle: the first write fails, the reopen works.
+    const FixGate gate = [&asked, &key](const FixObservation&) {
+        if (++asked > 1)
+            return false;
+        REQUIRE(RegDeleteKeyW(HKEY_CURRENT_USER, key.wide().c_str()) == ERROR_SUCCESS);
+        HKEY h = nullptr;
+        REQUIRE(RegCreateKeyExW(HKEY_CURRENT_USER, key.wide().c_str(), 0, nullptr,
+                                REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &h,
+                                nullptr) == ERROR_SUCCESS);
+        RegCloseKey(h);
+        return true;
+    };
+    const FixOutcome out = actions->apply(key.spec(), reg_rule("REG_SZ", "other"), gate);
+    CHECK(asked == 2);
+    CHECK(out.attempted);
+    CHECK_FALSE(out.success);
+    CHECK(out.action == "registry-write");
+    CHECK(key.value() == L"<unread>");
 }
 
 TEST_CASE("fix actions: a value longer than the first read buffer compares whole",
