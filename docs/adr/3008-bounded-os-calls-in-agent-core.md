@@ -686,6 +686,12 @@ cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is 
   `proc/uptime` and `SystemVersion.plist` reads are plain stream reads with no byte cap. A new fixed-path
   read of the same kind joins this entry only when the file belongs to the kernel or the base system and no
   path comes from a caller; any other path needs its own agent-core function (D1).
+- Two blocking calls of the `wifi` plugin that agent-core does not bound: the macOS `connected` read of
+  CoreWLAN (`wifi_corewlan.mm`: the interface, the association, the signal, the channel and
+  `noiseMeasurement`), which runs in process on the plugin's action thread with no deadline, and the connect of
+  its Linux D-Bus rung (`sd_bus_open_system`), which has libsystemd's own timeout and sits outside both the
+  rung's own 5 second method-call budget and the action's 45 second budget. The plugin README states both. Its
+  Windows WLAN calls are agent-core's `read_wlan_networks` and `read_wlan_connections`.
 - The frozen plugin-local `bounded_call` sites (the gate's table; a wrapper definition counts):
 
 | File under `agents/plugins/` | Sites |
