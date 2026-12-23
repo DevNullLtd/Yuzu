@@ -533,7 +533,10 @@ gate, and it is separate from the server's plugin kill switch (section 7).
   D10, D14). With it off the device tag key is never opened, no tag is read or written, and a file is hashed as
   it would be without tags; the one tag write that can finish after the switch is turned off is a set the
   operating system had already been handed. The switch changes nothing on Linux, where
-  no tag is written. Turning it off removes no tag already on a file (section 4, "The tag").
+  no tag is written. Turning it off removes no tag already on a file (section 4, "The tag"), and Imprint has no
+  action that removes one. On macOS the system's `xattr -d com.yuzu.imprint <file>` removes the tag and moves the
+  file's change time (measured once on one Mac, macOS 27.3.1, APFS, an ordinary user: it removed that attribute
+  only, left a foreign attribute beside it, and changed neither the size nor the modification time).
 
 ## 7. Configuration
 
@@ -701,7 +704,8 @@ state (`off` while `tags_enabled` is false, `pending` until the worker has tried
 `unsupported` (Linux), `timeout`, `busy` or `unavailable:<reason>`), and one `tags|<mount>|capable=<yes|unproven>|written=|hits=|misses=|refused=`
 row for each volume shown: `capable=yes` once a tag write has succeeded there, then the count of tags written, of
 tags a hash confirmed (a lead it matched, or a tag already right), of leads a hash refuted and of tag writes that
-set no tag (refused by the file or volume, failed, timed out or busy; section 4, "The tag"). While the switch
+set no tag (refused by the file or volume, failed, timed out or busy; section 4, "The tag"). No line is logged
+for a tag read or write, on either system: these counts are the record. While the switch
 is off the `coverage` row reads `partial` with `off=1`.
 
 # Part B. How it is built
