@@ -504,6 +504,25 @@ TEST_CASE("health heartbeat: rules_skipped and rules_rebuilt_unhealthy emit thei
     CHECK(none.empty()); // sparse: 0 is never published
 }
 
+TEST_CASE("health heartbeat: valve_forced_reapplies emits its own pinned key when non-zero "
+          "and nothing when zero (#10475)",
+          "[guardian][health][heartbeat][10475]") {
+    CHECK(std::string(kGuardianValveForcedReappliesTag) == "yuzu.guardian_valve_forced_reapplies");
+    std::map<std::string, std::string> one;
+    emit_guardian_health_heartbeat_tags(one, GuardianHealthStats{.valve_forced_reapplies = 9});
+    REQUIRE(one.size() == 1);
+    CHECK(one.at("yuzu.guardian_valve_forced_reapplies") == "9");
+    // Distinct values beside the other two volume counters: a swapped emitter line is a wrong value.
+    std::map<std::string, std::string> all;
+    emit_guardian_health_heartbeat_tags(
+        all, GuardianHealthStats{
+                 .rules_skipped = 3, .rules_rebuilt_unhealthy = 4, .valve_forced_reapplies = 5});
+    REQUIRE(all.size() == 3);
+    CHECK(all.at("yuzu.guardian_rules_skipped") == "3");
+    CHECK(all.at("yuzu.guardian_rules_rebuilt_unhealthy") == "4");
+    CHECK(all.at("yuzu.guardian_valve_forced_reapplies") == "5");
+}
+
 TEST_CASE("health heartbeat: the Spark fault trio is emitted including 0 when present and "
           "nothing for nullopt (#7658)",
           "[guardian][health][heartbeat][7658]") {
