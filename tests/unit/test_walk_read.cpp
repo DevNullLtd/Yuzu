@@ -33,6 +33,7 @@
 
 #include <yuzu/agent/walk_tag.hpp>
 
+#include <fcntl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
@@ -938,6 +939,9 @@ using yuzu::agent::WalkTagKind;
 constexpr const char* kSha256OfAbc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
 std::atomic<int> g_mac_reads;
+std::atomic<int> g_mac_phases;
+const std::filesystem::path* g_mac_file = nullptr;
+std::shared_ptr<std::atomic<bool>> g_mac_stop;
 
 /// One file of "abc" on the temp volume, and a tag key made in a directory beside it. The real cases SKIP,
 /// naming the filesystem, when the temp directory is not APFS: no case requires a volume.
@@ -1042,6 +1046,130 @@ TEST_CASE("walk read (macOS): a hash with no key leaves the file with no attribu
     const auto r = yuzu::agent::hash_walk_file(f.volume, f.path, {}, nullptr, 30s);
     REQUIRE(r.kind == WalkHashKind::ok);
     CHECK(r.tag == WalkTagKind::none);
+    CHECK(f.attribute().empty());
+}
+
+TEST_CASE("walk read (macOS): a file moved before the write answers changed and keeps no digest",
+          "[walk_read][mac_file_tag][agent]") {
+    using yuzu::agent::detail::WalkTagPhase;
+    YUZU_MAC_TAG_FIXTURE(f);
+    g_mac_file = &f.file;
+    const yuzu::test::ScopeExit unhook{[] { yuzu::agent::detail::set_walk_tag_hook_for_test(nullptr); }};
+
+    // bytes appended before the write: the stamp the hash returned is not the file's
+    yuzu::agent::detail::set_walk_tag_hook_for_test(+[](WalkTagPhase phase) {
+        if (phase == WalkTagPhase::before_write)
+            std::ofstream(*g_mac_file, std::ios::binary | std::ios::app) << "more";
+    });
+    const auto appended = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s);
+    CHECK(appended.kind == WalkHashKind::changed);
+    CHECK(appended.tag == WalkTagKind::changed);
+    CHECK(appended.hex.empty());
+    CHECK(f.attribute().empty());
+
+    // the modification time moved forward before the write, with the size unchanged
+    yuzu::agent::detail::set_walk_tag_hook_for_test(+[](WalkTagPhase phase) {
+        if (phase != WalkTagPhase::before_write)
+            return;
+        struct stat st {};
+        REQUIRE(::stat(g_mac_file->c_str(), &st) == 0);
+        struct timespec when[2] = {{0, UTIME_OMIT}, st.st_mtimespec};
+        when[1].tv_sec += 10;
+        REQUIRE(::utimensat(AT_FDCWD, g_mac_file->c_str(), when, 0) == 0);
+    });
+    const auto touched = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s);
+    CHECK(touched.kind == WalkHashKind::changed);
+    CHECK(touched.tag == WalkTagKind::changed);
+    CHECK(touched.hex.empty());
+    CHECK(f.attribute().empty());
+}
+
+TEST_CASE("walk read (macOS): bytes appended between the write and the confirming hash answer changed",
+          "[walk_read][mac_file_tag][agent]") {
+    using yuzu::agent::detail::WalkTagPhase;
+    YUZU_MAC_TAG_FIXTURE(f);
+    g_mac_file = &f.file;
+    yuzu::agent::detail::set_walk_tag_hook_for_test(+[](WalkTagPhase phase) {
+        if (phase == WalkTagPhase::before_confirm)
+            std::ofstream(*g_mac_file, std::ios::binary | std::ios::app) << "more";
+    });
+    const yuzu::test::ScopeExit unhook{[] { yuzu::agent::detail::set_walk_tag_hook_for_test(nullptr); }};
+    const auto r = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s);
+    CHECK(r.kind == WalkHashKind::changed);
+    CHECK(r.tag == WalkTagKind::changed);
+    CHECK(r.hex.empty());
+    CHECK(r.after == yuzu::shared::fs_read::FileStamp{}); // no stamp stands beside a digest that was dropped
+}
+
+TEST_CASE("walk read (macOS): a stop flag before the write leaves no attribute, and before the confirming hash "
+          "drops the digest and keeps the tag",
+          "[walk_read][mac_file_tag][agent]") {
+    using yuzu::agent::detail::WalkTagPhase;
+    YUZU_MAC_TAG_FIXTURE(f);
+    const int pass = mac_reads_of_one_pass(f);
+    const yuzu::test::ScopeExit unhook{[] {
+        yuzu::agent::detail::set_walk_tag_hook_for_test(nullptr);
+        yuzu::agent::detail::set_walk_file_read_hook_for_test(nullptr);
+    }};
+
+    g_mac_stop = std::make_shared<std::atomic<bool>>(false);
+    yuzu::agent::detail::set_walk_tag_hook_for_test(+[](WalkTagPhase phase) {
+        if (phase == WalkTagPhase::before_write)
+            *g_mac_stop = true;
+    });
+    const auto before_write = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, g_mac_stop, 30s);
+    CHECK(before_write.kind == WalkHashKind::interrupted);
+    CHECK(before_write.tag == WalkTagKind::interrupted);
+    CHECK(before_write.hex.empty());
+    CHECK(f.attribute().empty());
+
+    g_mac_stop = std::make_shared<std::atomic<bool>>(false);
+    yuzu::agent::detail::set_walk_tag_hook_for_test(+[](WalkTagPhase phase) {
+        if (phase == WalkTagPhase::before_confirm)
+            *g_mac_stop = true;
+    });
+    const auto before_confirm = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, g_mac_stop, 30s);
+    CHECK(before_confirm.kind == WalkHashKind::interrupted);
+    CHECK(before_confirm.tag == WalkTagKind::interrupted);
+    CHECK(before_confirm.hex.empty());
+    CHECK(f.attribute().size() == yuzu::shared::file_tag::kTagBytes); // the set landed
+
+    // the next hash finds the stored bytes equal, sets nothing, and reads one pass
+    yuzu::agent::detail::set_walk_tag_hook_for_test(nullptr);
+    g_mac_reads = 0;
+    yuzu::agent::detail::set_walk_file_read_hook_for_test(+[] { ++g_mac_reads; });
+    const auto next = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s);
+    REQUIRE(next.kind == WalkHashKind::ok);
+    CHECK(next.tag == WalkTagKind::kept);
+    CHECK(g_mac_reads.load() == pass);
+}
+
+TEST_CASE("walk read (macOS): an immutable file answers access_denied and its digest stands",
+          "[walk_read][mac_file_tag][agent]") {
+    YUZU_MAC_TAG_FIXTURE(f);
+    REQUIRE(::chflags(f.path.c_str(), UF_IMMUTABLE) == 0);
+    const yuzu::test::ScopeExit clear{[&f] { (void)::chflags(f.path.c_str(), 0); }};
+    const auto r = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s);
+    REQUIRE(r.kind == WalkHashKind::ok);
+    CHECK(r.tag == WalkTagKind::access_denied);
+    CHECK(r.hex == kSha256OfAbc);
+    CHECK(r.before == r.after); // the hash's own stamp: nothing was set
+    CHECK(f.attribute().empty());
+}
+
+TEST_CASE("walk read (macOS): a dataless file answers placeholder with no tag phase", "[walk_read][mac_file_tag][agent]") {
+    YUZU_MAC_TAG_FIXTURE(f);
+    g_mac_phases = 0;
+    yuzu::agent::detail::set_walk_tag_hook_for_test(+[](yuzu::agent::detail::WalkTagPhase) { ++g_mac_phases; });
+    yuzu::agent::detail::set_walk_dataless_file_for_test(true);
+    const yuzu::test::ScopeExit restore{[] {
+        yuzu::agent::detail::set_walk_dataless_file_for_test(false);
+        yuzu::agent::detail::set_walk_tag_hook_for_test(nullptr);
+    }};
+    const auto r = yuzu::agent::hash_walk_file(f.tagged(), f.path, {}, nullptr, 30s);
+    CHECK(r.kind == WalkHashKind::placeholder);
+    CHECK(r.tag == WalkTagKind::none);
+    CHECK(g_mac_phases.load() == 0);
     CHECK(f.attribute().empty());
 }
 
