@@ -503,6 +503,7 @@ agent_test_exe = executable(
     'unit/test_session_bridge_route.cpp',  # user-session bridge: pure declaration, routing, targeting and aggregation decisions
     'unit/test_session_bridge.cpp',        # user-session bridge: the daemon side over a scripted backend and pipe (no process, pipe or file)
     'unit/test_session_stream_state.cpp',  # user-session bridge: surveys, the pure reducer, budgets, admission, purge and rendering
+    'unit/test_session_standing_state.cpp',  # user-session bridge: standing collectors, the slice grammar, day records, markers, caps, plan and rendering (pure)
     'unit/test_session_helper.cpp',        # user-session bridge: the helper loop over an in-memory channel with the real fixture plugins
     'unit/test_session_bridge_win_rules.cpp',  # user-session bridge, Windows: SID and SDDL rules, pipe suffix and owner, service SID, session resolution (pure, every OS)
     'unit/test_session_bridge_mac_rules.cpp',  # user-session bridge, macOS: uid key, session resolution, peer requirement, XPC message and reply classes, launchctl trigger plan, provenance (pure, every OS)
