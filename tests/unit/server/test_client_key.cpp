@@ -33,6 +33,12 @@ struct RateLimiterTestAccess {
         std::lock_guard lock(l.mu_);
         return l.purge_cursor_;
     }
+    /// Before any insert: let chains grow without a rehash, so a few buckets hold every key.
+    static void crowd(RateLimiter& l) {
+        std::lock_guard lock(l.mu_);
+        l.buckets_.max_load_factor(1e9F);
+        l.buckets_.rehash(1);
+    }
     static std::size_t buckets(RateLimiter& l) {
         std::lock_guard lock(l.mu_);
         return l.buckets_.bucket_count();
@@ -194,7 +200,7 @@ TEST_CASE("client key: boot validation", "[client_key][8307]") {
     CHECK_FALSE(TrustedProxyConfig::make(V{"::ffff:0.0.0.0/96"}, 1).has_value()); // maps to /0
     // Malformed entries are refused (not silently dropped).
     for (const char* bad : {"", "10.0.0.0/33", "10.0.0.0/", "10.0.0.0/x", "2001:db8::/129",
-                            "nope", "10.0.0/24", "10.0.0.0/24/1"})
+                            "nope", "10.0.0/24", "10.0.0.0/24/1", "10.0.0.0/08", "2001:db8::/048"})
         CHECK_FALSE(TrustedProxyConfig::make(V{bad}, 1).has_value());
     // A bare address is an exact match.
     const auto exact = proxies({"10.0.0.1"}, 1);
@@ -612,6 +618,28 @@ TEST_CASE("rate limiter: one purge batch over a sparse map is bounded by buckets
     CHECK_FALSE(RateLimiterTestAccess::batch(limiter)); // restarted from the cursor, not finished
     // Zero entries were visited, so ONLY the bucket cap stopped this batch.
     CHECK(RateLimiterTestAccess::cursor(limiter) == RateLimiter::kPurgeBucketWalk);
+}
+
+TEST_CASE("rate limiter: a crowded bucket is finished in one batch and the pass still ends",
+          "[client_key][8307][rate_limiter]") {
+    FakeClock clk;
+    RateLimiter limiter(5, RateLimiter::kMaxBuckets, clk.fn());
+    RateLimiterTestAccess::crowd(limiter); // a handful of buckets, each far past kPurgeBatch
+    constexpr std::size_t kKeys = 16 * RateLimiter::kPurgeBatch;
+    for (std::size_t i = 0; i < kKeys; ++i)
+        (void)limiter.allow("old" + std::to_string(i));
+    REQUIRE(RateLimiterTestAccess::buckets(limiter) <= 8);
+    clk.advance(std::chrono::seconds(120));
+
+    // One batch takes a whole bucket, so it can pass kPurgeBatch; it never stops inside one.
+    CHECK_FALSE(RateLimiterTestAccess::batch(limiter));
+    CHECK(RateLimiterTestAccess::cursor(limiter) >= 1);
+    CHECK(kKeys - limiter.bucket_count() > RateLimiter::kPurgeBatch);
+    int guard = 0;
+    while (!RateLimiterTestAccess::batch(limiter) && ++guard < 16) {
+    }
+    REQUIRE(guard < 16);
+    CHECK(limiter.bucket_count() == 0);
 }
 
 TEST_CASE("rate limiter: request threads make progress DURING a sweep pass, and nothing is lost",

@@ -1475,12 +1475,6 @@ int main(int argc, char* argv[]) {
         std::cerr << "Invalid login client-key configuration: " << tp.error() << "\n";
         return EXIT_FAILURE;
     } else if (tp->enabled()) {
-        for (const auto& wide : tp->wide_ranges())
-            spdlog::warn("--auth-trusted-proxy-cidr '{}' is wider than /16 (IPv4) or /48 (IPv6): "
-                         "every host in it is trusted to choose its own login rate-limit and "
-                         "password-hash key through X-Forwarded-For. Name the proxy addresses "
-                         "(or a narrow range) instead.",
-                         wide);
         spdlog::info("Login client key: {} trusted proxy range(s), proxy count {}: a peer inside "
                      "one is keyed on its X-Forwarded-For entry {} place(s) from the right; any "
                      "other peer on its own address (IPv6 on its /64). Audit source_ip stays the "

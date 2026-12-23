@@ -4,8 +4,8 @@
 ///
 /// The ONE pure resolver for "which client is this login request from" (#8307 part A).
 ///
-/// The WP03 login budget and the pre-routing login limiter used to key on the TCP peer
-/// (`req.remote_addr`). Behind a reverse proxy, load balancer or NAT that is ONE key for every
+/// The key for the WP03 login budget and the pre-routing login limiter is not the raw TCP peer
+/// (`req.remote_addr`): behind a reverse proxy, load balancer or NAT that is ONE key for every
 /// user (so one break-glass slot for the whole population), and an IPv6 client owns a whole /64
 /// of free keys. This unit decides the key. Pure: no httplib, no I/O, no clock, never throws on
 /// input (boot validation returns an error string instead).
@@ -21,8 +21,9 @@
 ///     called "hops": the gateway's `trusted_hops` is 0-based (0 = the last entry), and the same
 ///     word with a different origin is a footgun for operators who set both. A count larger
 ///     than the real proxy count lets a client choose the entry.
-///   - An unusable claim from a trusted peer (no header, too few entries, an empty or
-///     non-address entry, a trailing comma) is the single `kUnattributed` bucket. It is NEVER
+///   - An unusable claim from a trusted peer (no header, too few entries, or a SELECTED entry
+///     that is empty or not a bare address) is the single `kUnattributed` bucket. A trailing
+///     comma adds an empty entry, which counts as one place. The bucket is NEVER
 ///     the proxy's own address: that would vouch for the proxy as the client.
 ///
 /// The result is a CANONICAL parsed address, never header text: IPv4-mapped IPv6 collapses to
@@ -351,7 +352,8 @@ public:
             if (auto slash = s.find('/'); slash != std::string_view::npos) {
                 addr = s.substr(0, slash);
                 std::string_view p = s.substr(slash + 1);
-                if (p.empty() || p.size() > 3)
+                // A leading zero is refused, as it is in an IPv4 octet.
+                if (p.empty() || p.size() > 3 || (p.size() > 1 && p.front() == '0'))
                     return std::unexpected("--auth-trusted-proxy-cidr '" + raw + "' is not valid");
                 int v = 0;
                 for (char ch : p) {

@@ -18548,6 +18548,7 @@ private:
             if (!tp.has_value())
                 throw std::logic_error("Invalid login client-key configuration: " + tp.error());
             client_key_cfg_ = *tp;
+            client_key::log_wide_trusted_ranges(client_key_cfg_);
             if (auth_routes_)
                 auth_routes_->set_client_key_config(*tp);
         }

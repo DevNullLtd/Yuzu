@@ -14,6 +14,7 @@ peer.
      otherwise uses `canonical_peer_key(req.remote_addr)`; the probe bucket (health_routes.hpp)
      uses the same canonicaliser. Neither bucket ever reads the header.
   4. `resolve_login_client_key(` is called from exactly auth_routes.cpp and client_key_http.hpp.
+  5. server.cpp logs the wide-range boot WARN for the configuration it installs.
 A SELFTEST applies each mutation (delete the assignment, drop the is_login guard, revert the API
 bucket to the raw peer, drop `req` from an acquire call, ...) to an in-memory copy and requires the
 check to fail. Not proof: the unit tests drive the behaviour.
@@ -78,6 +79,9 @@ def check(files):
     if re.search(r"limiter\.allow\(\s*req\.remote_addr", s):
         errs.append("server.cpp must never key the limiter on req.remote_addr directly")
 
+    if not re.search(r"client_key::log_wide_trusted_ranges\(\s*client_key_cfg_\s*\)", s):
+        errs.append("server.cpp must log the wide trusted-range warning for client_key_cfg_")
+
     body = re.search(r"limiter_key_for\([^)]*\)\s*\{(.*?)\n\}", h, flags=re.S)
     b = body.group(1) if body else ""
     if not re.search(r"if\s*\(\s*is_login\s*\)\s*return\s+resolve_login_client_key\(\s*req\s*,\s*cfg\s*\)", re.sub(r"\s+", " ", b)):
@@ -121,6 +125,7 @@ def main():
         "overflow counter dropped": ("server.cpp", ".increment(static_cast<double>(over))", ".increment(0.0)"),
         "sweep purge dropped": ("server.cpp", "lim->purge_stale();", ""),
         "assignment deleted": ("server.cpp", "const auto limiter_key = client_key::limiter_key_for(req, is_login, client_key_cfg_);", ""),
+        "wide-range warning dropped": ("server.cpp", "client_key::log_wide_trusted_ranges(client_key_cfg_);", ""),
         "note not counted": ("server.cpp", "client_key::count_degraded(metrics_, limiter_key.note);", ""),
         "is_login guard dropped": ("client_key_http.hpp", "if (is_login)\n        return resolve_login_client_key(req, cfg);", "return resolve_login_client_key(req, cfg);"),
         "API bucket on the raw peer": ("client_key_http.hpp", "{canonical_peer_key(req.remote_addr), Note::kOk}", "{req.remote_addr, Note::kOk}"),

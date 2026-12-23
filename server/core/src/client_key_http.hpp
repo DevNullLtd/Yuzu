@@ -18,6 +18,7 @@
 #include <yuzu/metrics.hpp>
 
 #include <httplib.h>
+#include <spdlog/spdlog.h>
 
 #include <string>
 
@@ -53,6 +54,17 @@ namespace yuzu::server::client_key {
     if (is_login)
         return resolve_login_client_key(req, cfg);
     return {canonical_peer_key(req.remote_addr), Note::kOk};
+}
+
+/// The boot WARN for each trusted range wider than /16 (IPv4) or /48 (IPv6). Called where the
+/// server installs the configuration, so a `Config` built without `main.cpp` warns too.
+inline void log_wide_trusted_ranges(const TrustedProxyConfig& cfg) {
+    for (const auto& wide : cfg.wide_ranges())
+        spdlog::warn("--auth-trusted-proxy-cidr '{}' is wider than /16 (IPv4) or /48 (IPv6): "
+                     "every host in it is trusted to choose its own login rate-limit and "
+                     "password-hash key through X-Forwarded-For. Name the proxy addresses "
+                     "(or a narrow range) instead.",
+                     wide);
 }
 
 /// Count a degraded outcome in `yuzu_auth_client_key_degraded_total{reason}` (closed label set,

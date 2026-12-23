@@ -48,8 +48,12 @@ public:
     /// heap-allocates), so roughly 150 MB per limiter and about 300 MB for the login and API
     /// limiters together at the ceiling.
     static constexpr std::size_t kMaxBuckets = std::size_t{1} << 20;
-    /// Per mutex hold, a purge batch visits at most this many entries AND walks at most
-    /// `kPurgeBucketWalk` buckets (the second bound matters for a sparse map).
+    /// Per mutex hold, a purge batch starts no new bucket once it has visited `kPurgeBatch`
+    /// entries or walked `kPurgeBucketWalk` buckets (the second bound matters for a sparse map).
+    /// The bucket it is in is always finished, so a batch visits under `kPurgeBatch` plus the
+    /// length of one bucket: about one entry normally, but `std::hash` is not keyed, so keys
+    /// chosen to collide would lengthen that hold. Stopping inside a bucket would re-walk its
+    /// live entries on every batch and the pass might never end.
     static constexpr std::size_t kPurgeBatch = 4096;
     static constexpr std::size_t kPurgeBucketWalk = 4096;
     /// Pause between sweep batches so request threads can take the (unfair) mutex.
