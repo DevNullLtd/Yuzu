@@ -780,7 +780,9 @@ TEST_CASE("negative: no app_usage plugin source mentions Echo's raw process-even
     const fs::path repo_root = fs::path{YUZU_TEST_FIXTURE_DIR} / ".." / ".." / "..";
     for (const char* rel :
         {"agents/plugins/app_usage/src/app_usage_parsers.hpp",
-         "agents/plugins/app_usage/src/app_usage_plugin.cpp"}) {
+         "agents/plugins/app_usage/src/app_usage_plugin.cpp",
+         "agents/plugins/app_usage/src/app_usage_foreground.hpp",
+         "agents/plugins/app_usage/src/app_usage_foreground_win.cpp"}) {
         const fs::path p = repo_root / rel;
         REQUIRE(fs::exists(p));
         const auto text = read_whole_file(p);

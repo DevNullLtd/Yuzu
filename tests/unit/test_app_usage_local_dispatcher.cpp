@@ -32,6 +32,9 @@
 #include "app_usage_parsers.hpp"
 #include "app_usage_test_seed.hpp"
 #include "local_dispatcher.hpp"
+#ifdef _WIN32
+#include "session_bridge.hpp" // set_session_router: no bridge is wired for these calls
+#endif
 #include "test_helpers.hpp"
 #include "test_getenv.hpp"
 #include <utf8_path.hpp>
@@ -168,7 +171,7 @@ TEST_CASE("app_usage plugin: ABI4 descriptors declare all three OS legs for ever
         return;
     }
 
-    REQUIRE(plugin->descriptor->action_descriptor_count == 3);
+    REQUIRE(plugin->descriptor->action_descriptor_count == 4);
     REQUIRE(plugin->descriptor->action_descriptors != nullptr);
 
     for (std::size_t i = 0; i < plugin->descriptor->action_descriptor_count; ++i) {
@@ -229,8 +232,7 @@ TEST_CASE("app_usage plugin: summary — real echo.db if present, else an explic
         CHECK(rows[i].rfind("usage|", 0) == 0);
 }
 
-TEST_CASE("app_usage plugin: foreground is always constrained, rc 0 -- a permanent "
-         "by-design degraded outcome, never a hard failure",
+TEST_CASE("app_usage plugin: foreground and foreground_switch answer by where the collector runs",
           "[app_usage][actions]") {
     auto plugin = load_app_usage_plugin();
     if (!plugin) {
@@ -238,19 +240,33 @@ TEST_CASE("app_usage plugin: foreground is always constrained, rc 0 -- a permane
         return;
     }
 
+#ifdef _WIN32
+    // The collector is declared for Windows: the daemon serves both actions through the user-session
+    // bridge and never runs them here, so with no bridge wired they are not reachable.
+    yuzu::agent::set_session_router(nullptr);
+#endif
     yuzu::agent::LocalDispatcher dispatcher;
-    auto result = dispatcher.run(plugin->descriptor, "foreground");
-
-    // rc must be 0: agent.cpp derives the wire CommandResponse status purely
-    // from rc (0=SUCCESS, nonzero=FAILURE), independent of this typed status
-    // — a nonzero rc here would record this documented "always constrained"
-    // outcome as a hard failure in the executions history.
-    CHECK(result.rc == 0);
-    CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
-
-    const auto rows = captured_rows(result.captured);
-    REQUIRE(rows.size() == 1);
-    CHECK(rows.front().rfind("constrained|foreground_not_captured|", 0) == 0);
+    for (const char* action : {"foreground", "foreground_switch"}) {
+        INFO("action: " << action);
+        auto result = dispatcher.run(plugin->descriptor, action);
+        const auto rows = captured_rows(result.captured);
+        REQUIRE(rows.size() == 1);
+#ifdef _WIN32
+        CHECK(result.rc == 1);
+        CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+        CHECK(result.result_provenance == "bridge:no_backend");
+        CHECK(rows.front() == "status|not_reachable");
+#else
+        // Elsewhere the collector is not declared, so both actions run in the agent and are a
+        // permanent, by-design degraded outcome: rc must be 0 because agent.cpp derives the wire
+        // CommandResponse status purely from rc (0=SUCCESS, nonzero=FAILURE), independent of this
+        // typed status -- a nonzero rc would record the documented "always constrained" outcome as
+        // a hard failure in the executions history.
+        CHECK(result.rc == 0);
+        CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(rows.front().rfind("constrained|foreground_not_captured|", 0) == 0);
+#endif
+    }
 }
 
 // ───────────────────── P6: StandalonePluginContext-seeded production path ──

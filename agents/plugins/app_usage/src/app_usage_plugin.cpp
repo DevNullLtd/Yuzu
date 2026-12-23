@@ -18,9 +18,15 @@
  *                  (`constrained|usage_feeder_disabled`/`usage_feeder_errored`)
  *                  when Echo's own fold is not actually advancing — see
  *                  do_last_used_on's usage_feeder_enabled check.
- *   "foreground" — always CONSTRAINED, rc 0: per-session focus-time
- *                  attribution is not captured by this source (see
- *                  app_usage_parsers.hpp and app_usage.yaml).
+ *   "foreground" — Windows: the foreground seconds per application, per user
+ *                  and UTC day, that the foreground collector stored. The
+ *                  agent daemon serves it through the user-session bridge and
+ *                  never runs it here (ADR-3003, ADR-3020). Every other OS:
+ *                  always CONSTRAINED, rc 0, since focus-time attribution is
+ *                  not captured there (see app_usage.yaml).
+ *   "foreground_switch" — Windows: `state=on|off`, the one switch of the
+ *                  foreground collector, also served by the bridge. Every
+ *                  other OS: the same constant CONSTRAINED answer.
  *
  * SEAM DECISION (see this package's spec): CommandContext (the type
  * execute() receives) has no get_config — only PluginContext (init()'s
@@ -64,6 +70,13 @@
 
 #ifdef _WIN32
 #include <win_echo_db_owner_probe.hpp> // the owner / hard-link test Echo applies before it opens
+#endif
+
+#ifdef _WIN32
+namespace yuzu::app_usage {
+/// app_usage_foreground_win.cpp: one slice of the foreground collector, in the user's session.
+int collect_foreground_slice(YuzuStreamContext* stream) noexcept;
+} // namespace yuzu::app_usage
 #endif
 
 namespace {
@@ -312,6 +325,16 @@ bool report_if_gated(yuzu::CommandContext& ctx, const UsageSourceCheck& check,
     return false;
 }
 
+/// One slice of the foreground collector, run by the helper in the user's session.
+int foreground_collect(YuzuPluginContext*, YuzuStreamContext* stream, const YuzuParam*, size_t) {
+#ifdef _WIN32
+    return yuzu::app_usage::collect_foreground_slice(stream);
+#else
+    (void)stream;
+    return YUZU_COLLECT_DECLINED; // declared for Windows only: the host never runs it elsewhere
+#endif
+}
+
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "summary",
@@ -353,7 +376,27 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_CONSTRAINED, 1, "not captured",
          "foreground/focus time and per-session attribution are not captured; promoted by the "
          "user-context-bridge roadmap without a schema change"},
+    },    {
+        /* .action      = */ "foreground_switch",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1, "not captured",
+         "foreground/focus time is not collected on this OS, so there is nothing to switch"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1, "not captured",
+         "foreground/focus time is not collected on this OS, so there is nothing to switch"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_CONSTRAINED, 1, "not captured",
+         "foreground/focus time is not collected on this OS, so there is nothing to switch"},
     },
+};
+
+// ── Session bridge declarations (ABI v5, ADR-3020) ──────────────────────────
+//
+// The foreground collector is a standing collector: no session action names it, `foreground` reads
+// what it stored and `foreground_switch` turns it on and off. Declared for Windows only, so on every
+// other OS the two actions run here, in the agent, and answer the constant constrained row.
+const YuzuSessionCollector kSessionCollectors[] = {
+    {"foreground", YUZU_SESSION_OS_WINDOWS, &foreground_collect, "foreground", "foreground_switch"},
 };
 
 } // namespace
@@ -368,7 +411,8 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"summary", "last_used", "foreground", nullptr};
+        static const char* acts[] = {"summary", "last_used", "foreground", "foreground_switch",
+                                     nullptr};
         return acts;
     }
 
@@ -377,6 +421,13 @@ public:
     }
     size_t action_descriptor_count() const noexcept override {
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
+    }
+
+    const YuzuSessionCollector* session_collectors() const noexcept override {
+        return kSessionCollectors;
+    }
+    size_t session_collector_count() const noexcept override {
+        return sizeof(kSessionCollectors) / sizeof(kSessionCollectors[0]);
     }
 
     yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
@@ -392,7 +443,7 @@ public:
             return do_summary(ctx, params);
         if (action == "last_used")
             return do_last_used(ctx, params);
-        if (action == "foreground")
+        if (action == "foreground" || action == "foreground_switch")
             return do_foreground(ctx);
 
         ctx.write_output(std::string{"unknown action: "} + std::string{action});
