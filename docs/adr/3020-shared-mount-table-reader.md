@@ -12,7 +12,7 @@ deciders: >-
 effective: >-
   Binding on merge for every change that reads the host's mount table or judges a path against it.
   Nothing in the product changes on merge beyond what the pull request states; the code under
-  Migration debt stays as it is until the work that moves it lands.
+  Migration debt is as it is until the work that moves it lands.
 scope: >-
   agent: how the mount table is read, what a consumer may do with it, how a path is judged against it,
   and what a reader that cannot have the table answers.
@@ -45,7 +45,9 @@ list that only shrinks.
 
 - **The table** (`read_mount_table(keep, max_kept)`): the entries a consumer keeps, each with its mount
   point, filesystem type and source; an overlay's entry also keeps its super options (the layers it rests
-  on).
+  on): the root overlay's always, any other overlay's while the table's overlay options total at most
+  `kMaxOverlayOptionBytes` (8 MiB), and past that bound an overlay is kept without options, so a layer on it is
+  unjudged, never local.
 - **The strict network form** (`read_strict_network_mounts(max_total)`): the network mounts, or no answer
   at all. It is the form for a consumer that refuses on doubt.
 - **The visibility form** (`read_proc_visibility(proc_fd, max_total)`): whether `/proc` hides other
@@ -111,7 +113,8 @@ before it opens anything, and `ioc` answers that refusal as `network_or_device`.
 
 `tests/test_mount_guard_sibling_pin_lexical.py` scans `agents/` outside `agents/shared`, `server/`,
 `sdk/` and `common/` for a direct mount-table read (`/proc/mounts`, `/proc/self/mounts`,
-`/proc/self/mountinfo`, `getmntinfo`, `getmntinfo_r_np`, `getfsstat`). A file with such a read must be on
+`/proc/self/mountinfo`, `getmntinfo`, `getmntinfo_r_np`, `getmntinfo64`, `getfsstat`, `setmntent`, `getmntent`, `/etc/mtab`, and a bare
+`mountinfo` open argument). A file with such a read must be on
 a frozen list with the exact count per token. A count above the frozen one fails, and so does a count
 below it, so the list only shrinks. The scan is lexical: a path assembled at run time is not seen.
 
@@ -124,7 +127,7 @@ below it, so the list only shrinks. The scan is lexical: a path assembled at run
 | `imprint` volumes (agent core's `read_walk_mounts`) | table | no volume plan is built; a refused line leaves a partial plan and no volume is reported detached |
 | `files` search, `components` | table or network list; the path test is not D6's (Migration debt) | no candidate opened; token and `CONSTRAINED` where the plugin answers one |
 | `runtimes` (Linux), `middleware`, `remote_access_audit` | network list, matcher of D6 (`remote_access_audit` takes the macOS call on macOS) | no candidate opened; token and `CONSTRAINED` where the plugin answers one |
-| `runtimes` (macOS) | `read_macos_network_mounts`, matcher of D6 | token and `CONSTRAINED`; the walk still runs (Migration debt) |
+| `runtimes` (macOS) | `read_macos_network_mounts`, matcher of D6 | token and `CONSTRAINED`; the walk runs (Migration debt) |
 | `pkg_inventory` (macOS) | `read_macos_network_mounts`, matcher of D6 | no home is opened; token and `CONSTRAINED` |
 | `virtualization` runtime posture | network list, matcher of D6 | the plugin's own refusal row |
 | `disk_actions` volumes (Linux) | table, bounded as D3 | `UNAVAILABLE` |
@@ -169,7 +172,7 @@ never added for new code.
 | Decision | Shipped behaviour that does not meet it | Where |
 |---|---|---|
 | D1, D8 | A direct read of `/proc/mounts`, `/proc/self/mountinfo`, `getmntinfo_r_np` or `getfsstat` with its own bounds and parse. | `agents/core/src/dex_linux_collector.cpp`, `agents/plugins/echo/src/echo_mapdrive_collector.cpp`, `echo_removable_collector.cpp`, `echo_removable_diskarb.mm`, `agents/plugins/files/src/files_actions.cpp`, `agents/plugins/filesystem_posture/src/filesystem_posture_linux.cpp`, `agents/plugins/process_introspect/src/process_introspect_linux.cpp`, `agents/plugins/vuln_scan/src/config_checks.hpp` |
-| D4, invariant 2 | A walk that still opens candidate paths when the mount table cannot be read. | `agents/plugins/runtimes/src/runtimes_macos_parsers.hpp` |
+| D4, invariant 2 | A walk that opens candidate paths when the mount table cannot be read. | `agents/plugins/runtimes/src/runtimes_macos_parsers.hpp` |
 | D6, invariant 4 | A path judged against the mounts by a matcher other than the one of D6. | `agents/shared/local_path_policy.hpp`, `agents/shared/fs_walk_posix.hpp`, `agents/core/src/file_content_write.cpp`, `agents/plugins/files/src/files_actions.cpp`, `agents/plugins/files/src/file_search_request.hpp` |
 | D6, invariant 4 | A path judged against the mounts by a matcher of the plugin's own. | `agents/plugins/components/src/component_fs_posix.cpp` |
 | D7 | A default-constructed `PosixFs` with no run-start mounts. | `agents/plugins/processes/src/processes_plugin.cpp`, `agents/core/src/open_descriptor_hash.cpp` |
