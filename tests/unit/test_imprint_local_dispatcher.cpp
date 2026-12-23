@@ -147,8 +147,8 @@ void exclude_host_roots(const fs::path& store) {
     REQUIRE((*db)->update_settings(change).has_value());
 }
 
-/// The same list with the switch off, before the plugin loads: the worker then reads its settings and nothing else, so
-/// no walk runs and no excluded root is ever recorded as reached.
+/// The same list with the switch off, before the plugin loads: the worker then reads the store and its settings and
+/// walks nothing, so no excluded root is ever recorded as reached.
 void exclude_host_roots_switched_off(const fs::path& store) {
     auto db = ImprintDb::open(store);
     REQUIRE(db.has_value());
