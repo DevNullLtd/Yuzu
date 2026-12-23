@@ -211,6 +211,8 @@ json replace_body(const Connection& c) {
               {"revision", c.revision}};
     if (!c.spec.api_key_header.empty())
         body["api_key_header"] = c.spec.api_key_header;
+    if (!c.spec.quota_group.empty())
+        body["quota_group"] = c.spec.quota_group;
     return body;
 }
 
@@ -709,6 +711,73 @@ TEST_CASE(
         INFO(row.line());
         CHECK(row.target_id == "invalid-id");
     }
+}
+
+TEST_CASE("outbound connection routes[pg]: the quota group is written, read and audited",
+          "[pg][outbound_connection_routes]") {
+    Harness h;
+    h.start();
+
+    auto with_group = create_body("grouped");
+    with_group["quota_group"] = "vendor_a";
+    const auto made = h.call("POST", kBase, with_group.dump());
+    INFO(made->body);
+    REQUIRE(made->status == 201);
+    const auto id = json::parse(made->body)["data"]["id"].get<std::int64_t>();
+    CHECK(json::parse(made->body)["data"]["quota_group"] == "vendor_a");
+    CHECK(h.stored(id).spec.quota_group == "vendor_a");
+    CHECK(h.audit.back().detail.find(" quota_group=vendor_a") != std::string::npos);
+    CHECK(json::parse(h.get("/" + std::to_string(id))->body)["data"]["quota_group"] == "vendor_a");
+    CHECK(json::parse(h.get()->body)["data"]["connections"][0]["quota_group"] == "vendor_a");
+
+    // A connection created without the key is alone, and the view says so.
+    const auto alone = h.create(create_body("alone"));
+    CHECK(h.stored(alone).spec.quota_group.empty());
+    CHECK(json::parse(h.get("/" + std::to_string(alone))->body)["data"]["quota_group"] == "");
+
+    // Only the group changes: no credential is asked for or sealed again, the revision moves.
+    auto change = replace_body(h.stored(id));
+    change["quota_group"] = "vendor_b";
+    const auto put = h.call("PUT", path_of(id), change.dump());
+    INFO(put->body);
+    REQUIRE(put->status == 200);
+    CHECK(json::parse(put->body)["data"]["quota_group"] == "vendor_b");
+    CHECK(json::parse(put->body)["data"]["revision"] == 2);
+    CHECK(h.audit.back().detail.find("credential=kept") != std::string::npos);
+    CHECK(h.audit.back().detail.find(" quota_group=vendor_b") != std::string::npos);
+
+    // A replace without the key clears it.
+    auto cleared = replace_body(h.stored(id));
+    cleared.erase("quota_group");
+    REQUIRE(h.call("PUT", path_of(id), cleared.dump())->status == 200);
+    CHECK(h.stored(id).spec.quota_group.empty());
+
+    // A refused group is a 400 that names the field, writes one denied row and changes nothing.
+    for (const char* bad : {"Vendor", "1a", "a b", "a:b", "c:1"}) {
+        INFO(bad);
+        h.audit.clear();
+        auto body = replace_body(h.stored(id));
+        body["quota_group"] = bad;
+        const auto refused = h.call("PUT", path_of(id), body.dump());
+        CHECK(refused->status == 400);
+        CHECK(message_of(*refused).find("quota_group") != std::string::npos);
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(h.audit[0].detail.find("reason=bad_quota_group") != std::string::npos);
+        CHECK(h.stored(id).spec.quota_group.empty());
+    }
+    h.audit.clear();
+    auto too_long = replace_body(h.stored(id));
+    too_long["quota_group"] = std::string(65, 'a');
+    CHECK(h.call("PUT", path_of(id), too_long.dump())->status == 400);
+    auto not_text = replace_body(h.stored(id));
+    not_text["quota_group"] = 7;
+    CHECK(h.call("PUT", path_of(id), not_text.dump())->status == 400);
+    auto bad_create = create_body("refused");
+    bad_create["quota_group"] = "Not Allowed";
+    CHECK(h.call("POST", kBase, bad_create.dump())->status == 400);
+    CHECK(h.count() == 2);
+    CHECK(h.stored(id).spec.quota_group.empty());
 }
 
 TEST_CASE("outbound connection routes[pg]: replace keeps the credential or demands it",

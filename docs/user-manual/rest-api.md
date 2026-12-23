@@ -14748,6 +14748,7 @@ MFA step-up.
     "path_prefix": "/v1",
     "auth_scheme": "bearer_static",
     "api_key_header": "",
+    "quota_group": "",
     "has_credential": true,
     "paused": false,
     "revision": 1,

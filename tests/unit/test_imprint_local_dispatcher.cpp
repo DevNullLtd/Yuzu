@@ -1138,6 +1138,30 @@ TEST_CASE("imprint plugin: a lookup made while the index is paused is released b
     CHECK(unverified.find("|not_running|more=") != std::string::npos);
 }
 
+TEST_CASE("imprint plugin: a lookup after shutdown is refused with the trailer alone and one after a second load is answered",
+          "[imprint][lifecycle][find]") {
+    Running r;
+    r.seed_roots = false;
+    exclude_host_roots(r.store());
+    seed_hashed_file(r.store(), "vol/find", "report.pdf", "07");
+    r.start();
+    r.stop();
+    // the load ended with its store and its queue owner: a lookup finds neither and reads nothing
+    const auto stopped = r.find(repeated_digest("07"), nullptr, "1");
+    CHECK(stopped.rc == 1);
+    CHECK(stopped.result_provenance == "imprint:store_unavailable");
+    const auto stopped_rows = captured_rows(stopped.captured);
+    REQUIRE(stopped_rows.size() == 1);
+    CHECK(stopped_rows[0].rfind("find|failed|store_unavailable|", 0) == 0);
+    r.start(); // the new load takes a queue of its own: a lookup made to it is not answered store_unavailable
+    const auto result = r.find(repeated_digest("07"), nullptr, "1");
+    CHECK(result.rc == 0);
+    const auto rows = captured_rows(result.captured);
+    REQUIRE_FALSE(rows.empty());
+    CHECK(rows.front().rfind("match|" + repeated_digest("07") + "|vol/find/report.pdf|", 0) == 0);
+    CHECK(rows.back().rfind("find|ok|-|digests=1|matches=1|", 0) == 0);
+}
+
 TEST_CASE("imprint plugin: find refuses a rehash value it cannot read with the trailer alone", "[imprint][actions][find]") {
     Running r;
     r.start();

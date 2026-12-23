@@ -35,6 +35,7 @@ constexpr int kMcpTerminalUnavailable = -32014;  // parked result forced-expired
                                                  // fetch by execution_id (bridge sweep, 2f PR 3)
 constexpr int kMcpShuttingDown = -32015;  // registry refused mint(): ServerImpl::stop() is
                                           // draining sessions (#3042) → HTTP 503
+constexpr int kMcpRateLimited = -32016;   // a gate refused for rate (#10831)            → HTTP 429
 
 // ── Request ───────────────────────────────────────────────────────────────
 

@@ -14,6 +14,7 @@
 #include <chrono>
 #include <future>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -545,6 +546,26 @@ TEST_CASE("FormRun: may_create is false once settled, so a late create block mak
     CHECK_FALSE(run.may_create());
     (void)run.settle(answered(FormEnd::submitted)); // nothing un-settles it
     CHECK_FALSE(run.may_create());
+}
+
+TEST_CASE("limit_verdict: text within the limit fits, over it is refused with its cut, and a check that throws refuses",
+          "[interaction][form_model]") {
+    SECTION("within the limit accepts") {
+        const auto verdict = limit_verdict([] { return std::string{"hello"}; }, 5);
+        CHECK(verdict.fits);
+        CHECK_FALSE(verdict.cut.has_value());
+    }
+    SECTION("over the limit refuses and names the cut") {
+        const auto verdict = limit_verdict([] { return std::string{"hello"}; }, 3);
+        CHECK_FALSE(verdict.fits);
+        REQUIRE(verdict.cut.has_value());
+        CHECK(*verdict.cut == "hel");
+    }
+    SECTION("a throwing converter refuses with no replacement") {
+        const auto verdict = limit_verdict([]() -> std::string { throw std::runtime_error{"boom"}; }, 5);
+        CHECK_FALSE(verdict.fits);
+        CHECK_FALSE(verdict.cut.has_value());
+    }
 }
 
 TEST_CASE("cut_to_utf16_units cuts on a character boundary and never keeps half a supplementary character",

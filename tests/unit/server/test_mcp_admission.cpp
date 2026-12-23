@@ -488,6 +488,31 @@ TEST_CASE("mcp admission: an unauthenticated request keeps the resolver's own 40
     }
 }
 
+TEST_CASE("mcp admission: the resolver's 401 is a JSON-RPC error: POST echoes the request id, "
+          "GET and DELETE answer a null id",
+          "[mcp][a5][authz][4309]") {
+    for (const char* verb : {"POST", "GET", "DELETE"}) {
+        CAPTURE(verb);
+        RoutesHarness h;
+        h.wire();
+        h.resolved.reset();
+        // GET and DELETE carry the same JSON-RPC body: the id is read on POST only.
+        auto res = h.send(verb, "unauth", kToolsCallBody);
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 401);
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body.at("jsonrpc") == "2.0");
+        CHECK(body.at("error").at("code") == -32003);
+        CHECK(body.at("error").at("message") == "unauthorized");
+        CHECK_FALSE(body.at("error").at("data").at("correlation_id").get<std::string>().empty());
+        if (std::string{verb} == "POST")
+            CHECK(body.at("id") == 7);
+        else
+            CHECK(body.at("id").is_null());
+        CHECK(h.audits.empty());
+    }
+}
+
 TEST_CASE("mcp admission: a tiered session is admitted through the real routes and writes no "
           "admission audit or counter",
           "[mcp][a5][authz][4309]") {

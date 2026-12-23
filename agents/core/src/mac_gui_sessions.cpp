@@ -63,6 +63,27 @@ bool read_row(CFDictionaryRef row, GuiSession& out) {
            cf_bool(row, CFSTR("kCGSessionLoginDoneKey"), out.login_done);
 }
 
+/// The `SessionInfo` rows, every key of every row present and of its type, at most kMaxGuiRows of them.
+/// Anything else is "unknown" (not well formed, no rows). The status is the driver's to stamp.
+GuiSessionsRead parse_rows(CFArrayRef rows) {
+    GuiSessionsRead out;
+    const CFIndex count = CFArrayGetCount(rows);
+    if (count < 0 || static_cast<std::size_t>(count) > kMaxGuiRows)
+        return out;
+    for (CFIndex i = 0; i < count; ++i) {
+        const void* item = CFArrayGetValueAtIndex(rows, i);
+        GuiSession session;
+        if (item == nullptr || CFGetTypeID(item) != CFDictionaryGetTypeID() ||
+            !read_row(static_cast<CFDictionaryRef>(item), session)) {
+            out.sessions.clear();
+            return out;
+        }
+        out.sessions.push_back(std::move(session));
+    }
+    out.well_formed = true;
+    return out;
+}
+
 GuiSessionsRead read_raw() {
     GuiSessionsRead out;
     ScopedCFRef<SCDynamicStoreRef> store{
@@ -81,22 +102,7 @@ GuiSessionsRead read_raw() {
     const void* info = CFDictionaryGetValue(static_cast<CFDictionaryRef>(value.get()), CFSTR("SessionInfo"));
     if (info == nullptr || CFGetTypeID(info) != CFArrayGetTypeID())
         return out;
-    const auto rows = static_cast<CFArrayRef>(info);
-    const CFIndex count = CFArrayGetCount(rows);
-    if (count < 0 || static_cast<std::size_t>(count) > kMaxGuiRows)
-        return out;
-    for (CFIndex i = 0; i < count; ++i) {
-        const void* item = CFArrayGetValueAtIndex(rows, i);
-        GuiSession session;
-        if (item == nullptr || CFGetTypeID(item) != CFDictionaryGetTypeID() ||
-            !read_row(static_cast<CFDictionaryRef>(item), session)) {
-            out.sessions.clear();
-            return out;
-        }
-        out.sessions.push_back(std::move(session));
-    }
-    out.well_formed = true;
-    return out;
+    return parse_rows(static_cast<CFArrayRef>(info));
 }
 
 #endif // __APPLE__
@@ -112,6 +118,17 @@ GuiSessionsRead read_gui_sessions(std::chrono::milliseconds deadline) {
 #else
     (void)deadline;
     return GuiSessionsRead{}; // status Rejected: this OS has no such sessions
+#endif
+}
+
+GuiSessionsRead parse_gui_sessions_for_test(const void* cf_array) {
+#if defined(__APPLE__)
+    if (cf_array == nullptr || CFGetTypeID(cf_array) != CFArrayGetTypeID())
+        return GuiSessionsRead{};
+    return parse_rows(static_cast<CFArrayRef>(cf_array));
+#else
+    (void)cf_array;
+    return GuiSessionsRead{};
 #endif
 }
 

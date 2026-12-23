@@ -511,7 +511,7 @@ TEST_CASE("mcp hardware twins: Read is admitted at every MCP tier", "[mcp][hardw
 
 // ───────────────────────── the single gate ─────────────────────────────────────
 
-TEST_CASE("mcp hardware twins: a fleet-read refusal is the gate's own body, and the handler audits nothing",
+TEST_CASE("mcp hardware twins: a fleet-read refusal is answered as JSON-RPC with the gate's message, and the handler audits nothing",
           "[mcp][hardware][security]") {
     Twin t;
     t.allow_fleet_read = false;
@@ -527,7 +527,10 @@ TEST_CASE("mcp hardware twins: a fleet-read refusal is the gate's own body, and 
                               .dump());
         REQUIRE(res);
         CHECK(res->status == 403);
-        CHECK(res->body == R"({"error":"forbidden"})");
+        const json refusal = json::parse(res->body);
+        CHECK(refusal["error"]["code"] == mcp::kPermissionDenied);
+        CHECK(refusal["error"]["message"] == "forbidden");
+        CHECK(refusal["id"] == 3);
         CHECK(t.domain_rows.empty());
         CHECK(t.generic_rows.empty());
         CHECK(t.roster_calls == 0);
@@ -4445,7 +4448,7 @@ TEST_CASE("mcp list_device_removals: a scope-confined caller gets a terminal -32
     CHECK(lost["error"]["data"]["audit_persisted"] == false);
 }
 
-TEST_CASE("mcp list_device_removals: a fleet-read refusal is the gate's own body, and the handler audits nothing",
+TEST_CASE("mcp list_device_removals: a fleet-read refusal is answered as JSON-RPC with the gate's message, and the handler audits nothing",
           "[mcp][hardware][removals][security]") {
     Twin t;
     seed_removals(t, 1);
@@ -4454,7 +4457,10 @@ TEST_CASE("mcp list_device_removals: a fleet-read refusal is the gate's own body
     auto res = t.post(json{{"jsonrpc", "2.0"}, {"method", "tools/call"}, {"id", 3}, {"params", params}}.dump());
     REQUIRE(res);
     CHECK(res->status == 403);
-    CHECK(res->body == R"({"error":"forbidden"})");
+    const json refusal = json::parse(res->body);
+    CHECK(refusal["error"]["code"] == mcp::kPermissionDenied);
+    CHECK(refusal["error"]["message"] == "forbidden");
+    CHECK(refusal["id"] == 3);
     CHECK(t.domain_rows.empty());
     CHECK(t.generic_rows.empty());
     CHECK(t.removals_store.reads == 0);
