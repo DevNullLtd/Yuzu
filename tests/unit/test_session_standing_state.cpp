@@ -131,3 +131,106 @@ TEST_CASE("staged slice: 62 rows accepted, 63 refused; total over 302000 ms refu
     CHECK(standing::acceptable(staged({"foreground|a.exe|300000", "foreground|b.exe|2000"})));
     CHECK_FALSE(standing::acceptable(staged({"foreground|a.exe|300000", "foreground|b.exe|2001"})));
 }
+
+// ── The day record ───────────────────────────────────────────────────────────
+
+namespace {
+
+standing::StagedSlice slice_of(std::initializer_list<std::string_view> rows) {
+    return staged(rows);
+}
+
+} // namespace
+
+TEST_CASE("day record: fold is additive; 257th subject goes to gap subject_cap",
+          "[session_bridge][standing]") {
+    standing::DayRecord rec;
+    standing::fold_slice(rec, slice_of({"foreground|a.exe|1000", "foreground|b.exe|2000"}));
+    standing::fold_slice(rec, slice_of({"foreground|a.exe|500"}));
+    CHECK(rec.ms.at("foreground|a.exe") == 1500);
+    CHECK(rec.ms.at("foreground|b.exe") == 2000);
+
+    standing::DayRecord full;
+    for (std::size_t i = 0; i < standing::kMaxSubjectsPerUserDay; ++i)
+        standing::fold_slice(full, slice_of({"foreground|app" + std::to_string(i) + "|1"}));
+    REQUIRE(full.ms.size() == standing::kMaxSubjectsPerUserDay);
+    standing::fold_slice(full, slice_of({"foreground|one_too_many|7"}));
+    CHECK(full.ms.size() == standing::kMaxSubjectsPerUserDay);
+    CHECK(full.gaps.at("subject_cap") == 7);
+    // A subject already there keeps adding at the cap.
+    standing::fold_slice(full, slice_of({"foreground|app0|9"}));
+    CHECK(full.ms.at("foreground|app0") == 10);
+}
+
+TEST_CASE("day record: sums saturate at one day", "[session_bridge][standing]") {
+    standing::DayRecord rec;
+    rec.ms["foreground|a.exe"] = standing::kDayMs - 10;
+    standing::fold_slice(rec, slice_of({"foreground|a.exe|300000"}));
+    CHECK(rec.ms.at("foreground|a.exe") == standing::kDayMs);
+    standing::add_gap(rec, standing::GapReason::slice_lost, standing::kDayMs);
+    standing::add_gap(rec, standing::GapReason::slice_lost, standing::kDayMs);
+    CHECK(rec.gaps.at("slice_lost") == standing::kDayMs);
+}
+
+TEST_CASE("day record: strict JSON, each malformed form unreadable, over the byte cap unreadable",
+          "[session_bridge][standing]") {
+    standing::DayRecord rec;
+    standing::fold_slice(rec, slice_of({"foreground|a\\|b.exe|1000", "unobserved|secure_desktop|5"}));
+    standing::add_gap(rec, standing::GapReason::not_collected, 12000);
+    rec.open[3] = 1'800'000'000;
+    const auto json = standing::day_record_to_json(rec);
+    const auto back = standing::day_record_from_json(json);
+    REQUIRE(back);
+    CHECK(*back == rec);
+
+    for (const std::string bad : {
+             "", "[]", "{}", "null", "{\"v\":2,\"ms\":{},\"gaps\":{},\"open\":{}}",
+             "{\"v\":1,\"ms\":[],\"gaps\":{},\"open\":{}}",
+             "{\"v\":1,\"ms\":{},\"gaps\":{},\"open\":{},\"x\":1}",
+             "{\"v\":1,\"ms\":{\"nopipe\":1},\"gaps\":{},\"open\":{}}",
+             "{\"v\":1,\"ms\":{\"foreground|a\":-1},\"gaps\":{},\"open\":{}}",
+             "{\"v\":1,\"ms\":{\"foreground|a\":86400001},\"gaps\":{},\"open\":{}}",
+             "{\"v\":1,\"ms\":{\"foreground|a\":1.5},\"gaps\":{},\"open\":{}}",
+             "{\"v\":1,\"ms\":{},\"gaps\":{\"made_up\":1},\"open\":{}}",
+             "{\"v\":1,\"ms\":{},\"gaps\":{},\"open\":{\"x\":1}}",
+             "{\"v\":1,\"ms\":{},\"gaps\":{},\"open\":{\"007\":1}}",
+             "{\"v\":1,\"ms\":{},\"gaps\":{},\"open\":{\"3\":-1}}"})
+        CHECK_FALSE(standing::day_record_from_json(bad));
+
+    // Over the byte cap, though every value is fine.
+    CHECK_FALSE(standing::day_record_from_json(
+        std::string(standing::kMaxDayRecordBytes, ' ') + json));
+}
+
+TEST_CASE("day record: 256 largest subjects plus every gap and 32 markers serialise under the cap and read back",
+          "[session_bridge][standing]") {
+    standing::DayRecord rec;
+    for (std::size_t i = 0; i < standing::kMaxSubjectsPerUserDay; ++i) {
+        // 128 bytes of quote, the character that doubles in JSON; the index makes each unique.
+        std::string subject(standing::kMaxSubjectBytes, '"');
+        const std::string n = std::to_string(i);
+        subject.replace(0, n.size(), n);
+        rec.ms[std::string(standing::kMaxKeyBytes, 'k') + "|" + subject] = standing::kDayMs;
+    }
+    for (const auto r : {standing::GapReason::slice_lost, standing::GapReason::slice_refused,
+                         standing::GapReason::subject_cap, standing::GapReason::not_collected})
+        rec.gaps[std::string{standing::name_of(r)}] = standing::kDayMs;
+    for (std::uint32_t id = 4'000'000'000u; rec.open.size() < standing::kMaxOpenPerRecord; ++id)
+        rec.open[id] = 1'800'000'000;
+    const auto json = standing::day_record_to_json(rec);
+    CHECK(json.size() <= standing::kMaxDayRecordBytes);
+    const auto back = standing::day_record_from_json(json);
+    REQUIRE(back);
+    CHECK(*back == rec);
+}
+
+TEST_CASE("day record: more entries than a cap is unreadable", "[session_bridge][standing]") {
+    standing::DayRecord rec;
+    for (std::size_t i = 0; i <= standing::kMaxSubjectsPerUserDay; ++i)
+        rec.ms["k|s" + std::to_string(i)] = 1;
+    CHECK_FALSE(standing::day_record_from_json(standing::day_record_to_json(rec)));
+    standing::DayRecord open;
+    for (std::uint32_t id = 1; id <= standing::kMaxOpenPerRecord + 1; ++id)
+        open.open[id] = 1;
+    CHECK_FALSE(standing::day_record_from_json(standing::day_record_to_json(open)));
+}

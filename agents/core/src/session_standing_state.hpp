@@ -14,9 +14,14 @@
 
 #include <session_bridge_wire.hpp>
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -131,6 +136,153 @@ inline void stage_frame(StagedSlice& slice, const wire::SanitizedRows& frame) {
 /// collector that covers its slice always emits one).
 [[nodiscard]] inline bool acceptable(const StagedSlice& slice) noexcept {
     return !slice.poisoned && !slice.rows.empty();
+}
+
+// ── The day record ───────────────────────────────────────────────────────────
+
+/// What the day record is bounded by. The writer that stores one (the bridge's day-record writer)
+/// admits nothing past these; refused, never evicted.
+inline constexpr std::size_t kMaxSubjectsPerUserDay = 256;
+inline constexpr std::size_t kMaxOpenPerRecord = 32; ///< the session limit: one slice a session
+inline constexpr std::size_t kMaxDayRecordBytes = 96 * 1024;
+inline constexpr std::uint64_t kDayMs = 86'400'000; ///< a sum never passes one UTC day
+inline constexpr int kDayRecordVersion = 1;
+/// The latest time a stored record may carry (9999-12-31T23:59:59Z), as the survey record's own.
+inline constexpr std::int64_t kMaxStoredTime = 253402300799;
+
+/// Why time of a signed-in session is not in the rows. A closed set: the reader names no other.
+enum class GapReason { slice_lost, slice_refused, subject_cap, not_collected };
+inline constexpr std::array<std::string_view, 4> kGapReasonNames{"slice_lost", "slice_refused",
+                                                                   "subject_cap", "not_collected"};
+
+[[nodiscard]] constexpr std::string_view name_of(GapReason r) noexcept {
+    return kGapReasonNames[static_cast<std::size_t>(r)];
+}
+
+/// One user's time on one UTC day for one collector. `ms` is keyed "<key>|<subject>".
+struct DayRecord {
+    std::map<std::string, std::uint64_t> ms;
+    std::map<std::string, std::uint64_t> gaps; ///< GapReason name to milliseconds
+    /// Slices that started and are not settled: session id to the second the slice started.
+    std::map<std::uint32_t, std::int64_t> open;
+
+    bool operator==(const DayRecord&) const = default;
+};
+
+/// The most one entry adds to a record's JSON: key and subject at twice their size (a quote or a
+/// pipe's escape doubles a byte; the rows reach a record only through stage_frame, so they are
+/// well-formed UTF-8), the quotes, the colon, up to eight digits and the comma.
+inline constexpr std::size_t kMaxEntryJsonBytes = 2 * (kMaxKeyBytes + 1 + kMaxSubjectBytes) + 13;
+/// What the gaps, the markers and the envelope can add: five names of at most 13 bytes with their
+/// digits, 32 markers of at most 20 bytes, and the fixed text.
+inline constexpr std::size_t kRecordReserveBytes = 4 * 32 + kMaxOpenPerRecord * 20 + 64;
+/// A fold can never write a record the reader would refuse: 256 largest subjects fit.
+static_assert(kMaxSubjectsPerUserDay * kMaxEntryJsonBytes + kRecordReserveBytes <=
+              kMaxDayRecordBytes);
+
+[[nodiscard]] constexpr std::uint64_t sat_add(std::uint64_t a, std::uint64_t b) noexcept {
+    return (std::min)(a + b, kDayMs); // both are at most kDayMs: no overflow
+}
+
+/// Add a slice's rows. A subject the record has not seen, past kMaxSubjectsPerUserDay, goes to the
+/// gap subject_cap instead: the time is kept as a gap, never dropped and never evicting a subject.
+inline void fold_slice(DayRecord& rec, const StagedSlice& slice) {
+    for (const auto& row : slice.rows) {
+        const std::string name = row.key + "|" + row.subject;
+        auto it = rec.ms.find(name);
+        if (it == rec.ms.end() && rec.ms.size() >= kMaxSubjectsPerUserDay) {
+            auto& gap = rec.gaps[std::string{name_of(GapReason::subject_cap)}];
+            gap = sat_add(gap, row.ms);
+            continue;
+        }
+        if (it == rec.ms.end())
+            it = rec.ms.emplace(name, 0).first;
+        it->second = sat_add(it->second, row.ms);
+    }
+}
+
+inline void add_gap(DayRecord& rec, GapReason reason, std::uint64_t ms) {
+    auto& gap = rec.gaps[std::string{name_of(reason)}];
+    gap = sat_add(gap, (std::min)(ms, kDayMs));
+}
+
+[[nodiscard]] inline std::string day_record_to_json(const DayRecord& rec) {
+    using nlohmann::json;
+    json j;
+    j["v"] = kDayRecordVersion;
+    j["ms"] = json::object();
+    for (const auto& [name, ms] : rec.ms)
+        j["ms"][name] = ms;
+    j["gaps"] = json::object();
+    for (const auto& [reason, ms] : rec.gaps)
+        j["gaps"][reason] = ms;
+    j["open"] = json::object();
+    for (const auto& [session, start] : rec.open)
+        j["open"][std::to_string(session)] = start;
+    // `replace`: no byte a helper sent can make the writer throw.
+    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+namespace detail {
+
+[[nodiscard]] inline bool entry_name_ok(std::string_view name) noexcept {
+    const std::size_t bar = name.find('|');
+    return bar != std::string_view::npos && bar >= 1 && bar <= kMaxKeyBytes &&
+           name.size() - bar - 1 >= 1 && name.size() - bar - 1 <= kMaxSubjectBytes;
+}
+
+[[nodiscard]] inline bool gap_name_ok(std::string_view name) noexcept {
+    return std::ranges::find(kGapReasonNames, name) != kGapReasonNames.end();
+}
+
+[[nodiscard]] inline std::optional<std::uint32_t> session_id_of(std::string_view s) noexcept {
+    std::uint32_t id = 0;
+    const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), id);
+    if (s.empty() || ec != std::errc{} || end != s.data() + s.size() || (s.size() > 1 && s[0] == '0'))
+        return std::nullopt;
+    return id;
+}
+
+} // namespace detail
+
+/// Strict read. Nothing but the exact shape is accepted: an unknown version, a wrong type, an
+/// unknown gap name, a value past a bound, more entries than a cap or a text over
+/// kMaxDayRecordBytes is unreadable, never repaired.
+[[nodiscard]] inline std::optional<DayRecord> day_record_from_json(std::string_view text) {
+    using nlohmann::json;
+    if (text.size() > kMaxDayRecordBytes)
+        return std::nullopt;
+    const json j = json::parse(text, nullptr, false);
+    if (!j.is_object() || j.size() != 4 || !j.contains("v") || !j["v"].is_number_integer() ||
+        j["v"].get<int>() != kDayRecordVersion)
+        return std::nullopt;
+    const auto count_ok = [&j](const char* field, std::size_t max) {
+        return j.contains(field) && j[field].is_object() && j[field].size() <= max;
+    };
+    if (!count_ok("ms", kMaxSubjectsPerUserDay) || !count_ok("gaps", kGapReasonNames.size()) ||
+        !count_ok("open", kMaxOpenPerRecord))
+        return std::nullopt;
+    DayRecord rec;
+    for (const auto& [name, v] : j["ms"].items()) {
+        if (!detail::entry_name_ok(name) || !v.is_number_unsigned() ||
+            v.get<std::uint64_t>() > kDayMs)
+            return std::nullopt;
+        rec.ms.emplace(name, v.get<std::uint64_t>());
+    }
+    for (const auto& [name, v] : j["gaps"].items()) {
+        if (!detail::gap_name_ok(name) || !v.is_number_unsigned() ||
+            v.get<std::uint64_t>() > kDayMs)
+            return std::nullopt;
+        rec.gaps.emplace(name, v.get<std::uint64_t>());
+    }
+    for (const auto& [name, v] : j["open"].items()) {
+        const auto id = detail::session_id_of(name);
+        if (!id || !v.is_number_integer() || v.get<std::int64_t>() < 0 ||
+            v.get<std::int64_t>() > kMaxStoredTime)
+            return std::nullopt;
+        rec.open.emplace(*id, v.get<std::int64_t>());
+    }
+    return rec;
 }
 
 } // namespace yuzu::agent::standing
