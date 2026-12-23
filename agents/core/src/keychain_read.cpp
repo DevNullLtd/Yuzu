@@ -478,7 +478,10 @@ KeychainPage keychain_page_raw(const std::string& keychain_path, const std::stri
         return page;
 
     const KeyHashes key_hashes = private_key_hashes(keychain.get());
+    detail::PageTally tally(max_bytes);
     for (std::size_t n = 0; n < plan.selected.size(); ++n) {
+        if (plan.dup[n] == 0)
+            tally.next_run(page.items.size());
         const CFTypeRef item = items[plan.selected[n]];
         const CFTypeRef cert = cert_of(item);
         KeychainItem out;
@@ -497,6 +500,11 @@ KeychainPage keychain_page_raw(const std::string& keychain_path, const std::stri
             const std::string public_hash = cfdata_hex(CFDictionaryGetValue(dict, kSecAttrPublicKeyHash));
             out.key_association = detail::key_association_of(key_hashes.answer, !public_hash.empty(),
                                                              key_hashes.hashes.contains(public_hash));
+        }
+        if (!tally.add(detail::keychain_item_bytes(out))) { // the page does not hold this run with its values: it ends before it
+            page.items.erase(page.items.begin() + static_cast<std::ptrdiff_t>(tally.run_from()), page.items.end());
+            page.more = true;
+            break;
         }
         page.items.push_back(std::move(out));
     }
@@ -583,7 +591,10 @@ TrustSettingsRead trust_settings_raw(TrustDomain domain, const std::string& floo
     }
     const detail::PagePlan plan = detail::plan_page(std::move(candidates), floor_id, max_items, max_bytes, piece_id, piece_offset);
     out.more = plan.more;
+    detail::PageTally tally(max_bytes);
     for (std::size_t n = 0; n < plan.selected.size(); ++n) {
+        if (plan.dup[n] == 0)
+            tally.next_run(out.items.size());
         const CFTypeRef cert = CFArrayGetValueAtIndex(certs.get(), static_cast<CFIndex>(plan.selected[n]));
         TrustSettingsItem item;
         if (!take_second_copy(item, cert, plan.dup[n], piece_id, piece_offset)) {
@@ -604,6 +615,11 @@ TrustSettingsRead trust_settings_raw(TrustDomain domain, const std::string& floo
                     dictionaries.push_back(constraint_pairs(static_cast<CFDictionaryRef>(d), item.constraint_over_bound));
             }
             item.constraints = detail::flatten_trust_settings(dictionaries, &item.constraint_over_bound);
+        }
+        if (!tally.add(detail::trust_item_bytes(item))) { // the page does not hold this run with its values: it ends before it
+            out.items.erase(out.items.begin() + static_cast<std::ptrdiff_t>(tally.run_from()), out.items.end());
+            out.more = true;
+            break;
         }
         out.items.push_back(std::move(item));
     }

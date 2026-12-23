@@ -630,6 +630,67 @@ TEST_CASE("keychain page plan: windows are what a run weighs, and a run of sever
     CHECK(cut.more);
 }
 
+TEST_CASE("keychain page plan: a run of several whole certificates whose bytes are over the page is held by no page, the first included",
+          "[keychain][agent][cert_store][page_budget]") {
+    const std::uint64_t three_mib = 3u << 20; // each within the object bound: one window is the whole certificate
+    const auto fits = plan_page({{"a", three_mib, 0}, {"a", three_mib, 1}}, "", 10, 8u << 20, "", 0);
+    CHECK(fits.selected.size() == 2); // 6 MiB under 8 MiB
+    CHECK_FALSE(fits.more);
+    const auto none = plan_page({{"a", three_mib, 0}, {"a", three_mib, 1}, {"a", three_mib, 2}}, "", 10, 8u << 20, "", 0);
+    CHECK(none.selected.empty()); // 9 MiB over 8 MiB: an empty page that says there is more, as for a run of pieced ones
+    CHECK(none.more);
+    // one of them is a page of its own however small the cap
+    CHECK(plan_page({{"a", three_mib, 0}}, "", 10, 100, "", 0).selected.size() == 1);
+}
+
+TEST_CASE("keychain page tally: the values a copy adds are charged by the page rule, and a run that no longer fits ends the page",
+          "[keychain][agent][cert_store][page_budget]") {
+    using yuzu::agent::detail::PageTally;
+    PageTally t(100);
+    t.next_run(0);
+    CHECK(t.add(50)); // the first item of the page is held whatever it weighs
+    CHECK(t.run_from() == 0);
+    t.next_run(1);
+    CHECK(t.run_from() == 1);
+    CHECK(t.add(40)); // 90 of 100
+    CHECK_FALSE(t.add(20)); // the second of the run takes the page to 110: the run is not held, the caller drops from run_from
+    // a first run of several that does not fit is held by no page
+    PageTally u(100);
+    u.next_run(0);
+    CHECK(u.add(90));
+    CHECK_FALSE(u.add(20));
+    // the first item alone may be over the budget, and nothing after it fits
+    PageTally w(100);
+    w.next_run(0);
+    CHECK(w.add(1u << 20));
+    w.next_run(1);
+    CHECK_FALSE(w.add(0));
+    // a run that exactly fills the page is held
+    PageTally x(100);
+    x.next_run(0);
+    CHECK(x.add(60));
+    x.next_run(1);
+    CHECK(x.add(25));
+    CHECK(x.add(15));
+}
+
+TEST_CASE("keychain item bytes: a page is charged the window and every value the item carries",
+          "[keychain][agent][cert_store][page_budget]") {
+    using yuzu::agent::KeychainItem;
+    using yuzu::agent::TrustSettingsItem;
+    KeychainItem k;
+    k.der.assign(1000, 0x30);
+    k.label.assign(5000, 'l');
+    CHECK(yuzu::agent::detail::keychain_item_bytes(k) == 6000);
+    k.label_over_bound = true; // a label refused whole carries no value and costs none
+    k.label.clear();
+    CHECK(yuzu::agent::detail::keychain_item_bytes(k) == 1000);
+    TrustSettingsItem t;
+    t.der.assign(1000, 0x30);
+    t.constraints = {"result=1", std::string(70000, 'c'), "trusted_for_all"};
+    CHECK(yuzu::agent::detail::trust_item_bytes(t) == 1000 + 8 + 70000 + 15);
+}
+
 TEST_CASE("keychain page plan: identical certificates are one run, never split, and a run over the page is reported",
           "[keychain][agent][cert_store]") {
     const auto c = candidates_of({"b", "a", "a", "c", "a"});

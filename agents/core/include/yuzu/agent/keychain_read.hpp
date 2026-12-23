@@ -76,6 +76,7 @@
 
 #include <bounded_wait.hpp> // yuzu::shared::bounded_call_ex (agents/shared) -- detail::bounded_keychain_call below is built on it
 #include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/agent/cert_page_budget.hpp>
 #include <yuzu/plugin.h> // YUZU_EXPORT
 
 namespace yuzu::agent {
@@ -343,7 +344,9 @@ struct TrustSettingsRead {
 };
 
 /// One page of `keychain_path`'s certificates (attributes included) with ids above `floor_id` (empty: from
-/// the start), at most `max_items` and, past the first, about `max_bytes` of DER. `max_items` of 0 reads one.
+/// the start), at most `max_items` and, past the first, about `max_bytes` of certificate windows and labels (the one page
+/// rule, cert_page_budget.hpp: whole runs of one id, the page's memory `max_bytes` and one certificate's place beyond it,
+/// a label never cut to fit). `max_items` of 0 reads one.
 /// `piece_id` and `piece_offset` name the window of a certificate over kMaxKeychainObjectBytes that the caller goes on
 /// from: the window at `piece_offset` is copied only for a certificate whose RECOMPUTED id is `piece_id`, and the window at
 /// offset 0 for any other (empty and 0: none). Off macOS, or without the Security framework: Completed with keychain
@@ -357,8 +360,8 @@ YUZU_EXPORT KeychainPage read_keychain_page_bounded(const std::string& keychain_
 YUZU_EXPORT KeychainList read_keychain_search_list_bounded(std::chrono::milliseconds deadline);
 
 /// One page of the certificates that carry trust settings in `domain`, each with its constraints: at most
-/// `max_items` and, past the first, about `max_bytes` of DER (the same page rule as the keychain page, and the same
-/// `piece_id` and `piece_offset`).
+/// `max_items` and, past the first, about `max_bytes` of certificate windows and constraint texts (the same page rule as
+/// the keychain page, and the same `piece_id` and `piece_offset`).
 YUZU_EXPORT TrustSettingsRead read_trust_settings_page_bounded(TrustDomain domain, const std::string& floor_id,
                                                                std::size_t max_items, std::size_t max_bytes,
                                                                const std::string& piece_id, std::size_t piece_offset,
@@ -385,10 +388,11 @@ struct PageCandidate {
 /// The page of a snapshot: the indexes (into the candidates' `index`) of the certificates above `floor_id`
 /// in id order, whole runs of equal ids only, at most `max_items` of them and, past the first run, about
 /// `max_bytes`. `dup[i]` is the position of selected[i] in its run. `more` is set when a candidate above the
-/// floor was left for the next page. A run longer than `max_items`, or of several certificates over
-/// kMaxKeychainObjectBytes whose windows alone are over `max_bytes`, yields an empty page with `more` set (the caller
-/// reports duplicate_run_over_page). A run is counted by the bytes its items carry: the window of a certificate over
-/// kMaxKeychainObjectBytes, at `piece_offset` for the id `piece_id` and at 0 for any other. Pure.
+/// floor was left for the next page. A run longer than `max_items`, or of several certificates whose windows alone are
+/// over `max_bytes` (the one page rule, cert_page_budget.hpp), yields an empty page with `more` set (the caller reports
+/// duplicate_run_over_page). A run is counted by the bytes its items carry as windows: the whole of a certificate up to
+/// kMaxKeychainObjectBytes, the window of one over it at `piece_offset` for the id `piece_id` and at 0 for any other; the
+/// copy adds the values (PageTally). Pure.
 struct PagePlan {
     std::vector<std::size_t> selected;
     std::vector<std::uint32_t> dup;
@@ -407,7 +411,7 @@ struct PagePlan {
     std::size_t at = 0;
     while (at < candidates.size() && candidates[at].id <= floor_id)
         ++at;
-    std::size_t bytes = 0;
+    PageHold planned;
     while (at < candidates.size()) {
         std::size_t end = at, run_bytes = 0;
         const std::size_t window_asked = candidates[at].id == piece_id ? piece_offset : 0;
@@ -416,8 +420,7 @@ struct PagePlan {
             ++end;
         }
         const std::size_t run = end - at;
-        const bool several_pieced = run > 1 && candidates[at].der_len > kMaxKeychainObjectBytes;
-        if (plan.selected.size() + run > max_items || ((!plan.selected.empty() || several_pieced) && bytes + run_bytes > max_bytes)) {
+        if (plan.selected.size() + run > max_items || !page_run_held(planned, run, run_bytes, max_bytes)) {
             plan.more = true;
             break;
         }
@@ -425,10 +428,60 @@ struct PagePlan {
             plan.selected.push_back(candidates[k].index);
             plan.dup.push_back(static_cast<std::uint32_t>(k - at));
         }
-        bytes += run_bytes;
+        planned.items += run;
+        planned.bytes += run_bytes;
         at = end;
     }
     return plan;
+}
+
+/// The tally of a page copied in id order, one item at a time: the runs it holds and the run being copied. The plan chose
+/// the page by the windows alone; the copy adds every value an item carries (a label, a constraint text), so the page is
+/// charged what it holds by the same rule (page_run_held). `add` says whether the page still holds the open run: when it
+/// does not, the caller drops the run's items (from `run_from`) and ends the page with `more` set. A run only grows, so a
+/// run not held after an item is not held after the next. Pure.
+class PageTally {
+public:
+    explicit PageTally(std::uint64_t budget) noexcept : budget_(budget) {}
+
+    /// The next certificate's run begins: the open run is held. `items_so_far` is the page's item count, where the run starts.
+    void next_run(std::size_t items_so_far) noexcept {
+        held_.items += run_items_;
+        held_.bytes += run_bytes_;
+        run_items_ = 0;
+        run_bytes_ = 0;
+        run_from_ = items_so_far;
+    }
+
+    /// One more item of `bytes` in the open run; whether the page holds the run as it is.
+    [[nodiscard]] bool add(std::uint64_t bytes) noexcept {
+        ++run_items_;
+        run_bytes_ += bytes;
+        return page_run_held(held_, run_items_, run_bytes_, budget_);
+    }
+
+    /// Where the open run starts among the page's items.
+    [[nodiscard]] std::size_t run_from() const noexcept { return run_from_; }
+
+private:
+    std::uint64_t budget_;
+    PageHold held_;
+    std::size_t run_items_ = 0;
+    std::uint64_t run_bytes_ = 0;
+    std::size_t run_from_ = 0;
+};
+
+/// The bytes a keychain item charges its page: its window and its label. Pure.
+[[nodiscard]] inline std::uint64_t keychain_item_bytes(const KeychainItem& item) noexcept {
+    return item.der.size() + item.label.size();
+}
+
+/// The bytes a trust-settings item charges its page: its window and every constraint text. Pure.
+[[nodiscard]] inline std::uint64_t trust_item_bytes(const TrustSettingsItem& item) noexcept {
+    std::uint64_t n = item.der.size();
+    for (const std::string& text : item.constraints)
+        n += text.size();
+    return n;
 }
 
 /// A selected certificate's second copy of its DER, filled into its item (KeychainItem or TrustSettingsItem). `bytes` is
