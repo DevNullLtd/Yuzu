@@ -698,7 +698,7 @@ TEST_CASE("a whole list of 4,096 certificates is read once however many slices i
         sc::Budget budget = sc::production_budget(sc::Budget::StopFn{});
         const sc::PemScan scan = sc::scan_pem(pem, budget);
         REQUIRE_FALSE(scan.cut);
-        cd::pem_list_chunk(chunk, scan, position, {"user", "fake:whole", "/pem/list", "someone"});
+        cd::pem_list_chunk(chunk, scan, pem, position, {"user", "fake:whole", "/pem/list", "someone"});
         return chunk;
     };
     std::vector<cd::Source> plan = {src};

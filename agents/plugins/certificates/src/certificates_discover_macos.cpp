@@ -126,7 +126,7 @@ Source login_source(const PlatformCtx& ctx) {
         if (scan.cut)
             chunk.gaps.push_back(budget_gap(budget));
         // the position names an index and the occurrence there: a list that shifted between two slices is found by id
-        pem_list_chunk(chunk, scan, position, {"user", "mac:login", lk.path, lk.user});
+        pem_list_chunk(chunk, scan, lk.pem, position, {"user", "mac:login", lk.path, lk.user});
         return chunk;
     };
     return s;

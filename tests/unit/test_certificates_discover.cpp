@@ -1960,7 +1960,7 @@ cd::Chunk pem_list_from(const std::vector<std::string>& ders, std::string_view p
     sc::Budget budget = sc::production_budget([] { return false; });
     const sc::PemScan scan = sc::scan_pem(text, budget);
     cd::Chunk chunk;
-    cd::pem_list_chunk(chunk, scan, position, {"user", "mac:login", "/Users/u/login.keychain-db", "u"});
+    cd::pem_list_chunk(chunk, scan, text, position, {"user", "mac:login", "/Users/u/login.keychain-db", "u"});
     return chunk;
 }
 
@@ -5804,4 +5804,125 @@ TEST_CASE("keyed pieces: a store with a 5 MiB certificate is read through small 
     CHECK(counted == 3); // each object once, however many slices its pieces fell in
     CHECK(rows_of_kind(answers, "occ") == 3);
     CHECK(answers.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+// ---- a PEM list delivers a block over 4 MiB in pieces ----
+
+namespace {
+
+/// A CERTIFICATE block of `der`, its body wrapped at 64 columns.
+std::string pem_block(const PieceBytes& der) {
+    const std::string body = yuzu::shared::base64_encode(as_text(der));
+    std::string out = "-----BEGIN CERTIFICATE-----\n";
+    for (std::size_t i = 0; i < body.size(); i += 64)
+        out += body.substr(i, 64) + "\n";
+    return out + "-----END CERTIFICATE-----\n";
+}
+
+struct PemList {
+    std::string text;
+    sc::PemScan scan;
+    explicit PemList(const std::vector<PieceBytes>& ders) {
+        for (const auto& d : ders)
+            text += pem_block(d);
+        sc::Budget budget = sc::production_budget([] { return false; });
+        scan = sc::scan_pem(text, budget);
+    }
+    cd::Chunk read(std::string_view position) const {
+        cd::Chunk chunk;
+        cd::pem_list_chunk(chunk, scan, text, position, {"user", "mac:login", "/Users/u/login.keychain-db", "u"});
+        return chunk;
+    }
+};
+
+} // namespace
+
+TEST_CASE("pem list pieces: a block over 4 MiB is one piece a read, its position names the next, and its neighbours are whole",
+          "[certificates_discover][pieces][list]") {
+    const PieceBytes a = corpus::synthetic_cert(PieceBytes{});
+    const PieceBytes big = grown_cert(5u << 20);
+    const PieceBytes b = grown_cert(300u << 10, 0x31);
+    const PemList list({a, big, b});
+    REQUIRE(list.scan.blocks.size() == 3);
+    REQUIRE(list.scan.blocks[1].oversize.has_value());
+    const std::string id = id_of_bytes(big);
+
+    const cd::Chunk first = list.read("");
+    REQUIRE(first.items.size() == 2); // A whole, then the first piece, which ends the chunk
+    CHECK_FALSE(first.items[0].pieced());
+    CHECK(first.items[0].bytes.size() == a.size());
+    CHECK(first.items[1].pieced());
+    CHECK(first.items[1].id == id);
+    CHECK(first.items[1].piece_offset == 0);
+    CHECK(first.items[1].bytes.size() == sc::kPieceBytes);
+    CHECK(first.items[1].der_len == big.size());
+    CHECK(std::equal(first.items[1].bytes.data(), first.items[1].bytes.data() + sc::kPieceBytes, big.begin()));
+    CHECK_FALSE(first.finished);
+    const std::string block_position = first.items[1].position_before;
+    CHECK(first.end_position == block_position + piece_at(sc::kPieceBytes, id));
+
+    const cd::Chunk second = list.read(first.end_position);
+    REQUIRE(second.items.size() == 1);
+    CHECK(second.items[0].piece_offset == sc::kPieceBytes);
+    CHECK(second.items[0].position_before == first.end_position);
+    CHECK(second.items[0].last_piece());
+    CHECK(second.items[0].bytes.size() == big.size() - sc::kPieceBytes);
+    CHECK(std::equal(second.items[0].bytes.data(), second.items[0].bytes.data() + second.items[0].bytes.size(),
+                     big.begin() + static_cast<std::ptrdiff_t>(sc::kPieceBytes)));
+    CHECK_FALSE(second.finished);
+    const cd::Chunk rest = list.read(second.end_position);
+    REQUIRE(rest.items.size() == 1);
+    CHECK(rest.items[0].id == id_of_bytes(b));
+    CHECK(rest.finished);
+    CHECK(first.gaps.empty());
+}
+
+TEST_CASE("pem list pieces: a block whose body is not a certificate is a gap and no bytes, and the blocks around it are read",
+          "[certificates_discover][pieces][list][gate]") {
+    const PieceBytes a = corpus::synthetic_cert(PieceBytes{});
+    const PemList list({a, grown_key(5u << 20), grown_cert(300u << 10, 0x31)});
+    REQUIRE(list.scan.blocks.size() == 3);
+    const cd::Chunk c = list.read("");
+    REQUIRE(c.items.size() == 2); // the two certificates; the key is no item
+    CHECK(c.items[0].id == id_of_bytes(a));
+    CHECK_FALSE(c.items[1].pieced());
+    REQUIRE(c.gaps.size() == 1);
+    CHECK(c.gaps[0].reason == "unreadable_file");
+    CHECK(c.finished);
+    for (const auto& it : c.items)
+        CHECK(it.der_len <= sc::kMaxObjectBytes);
+}
+
+TEST_CASE("pem list pieces: a piece asked of an object that is not at the place is read from its first piece, with a gap",
+          "[certificates_discover][pieces][list]") {
+    const PieceBytes big = grown_cert(5u << 20, 0x41);
+    const PieceBytes other = grown_cert(5u << 20, 0x42);
+    const PemList list({other});
+    const std::string was = id_of_bytes(big);
+    const cd::Chunk c = list.read("0@" + std::string(64, 'f') + piece_at(sc::kPieceBytes, was));
+    REQUIRE(c.items.size() == 1);
+    CHECK(c.items[0].id == id_of_bytes(other));
+    CHECK(c.items[0].piece_offset == 0);
+    REQUIRE(c.gaps.size() == 1);
+    CHECK(c.gaps[0].reason == "store_changed_during_read");
+    // the same position naming the object that is there is its second piece
+    const std::string now = id_of_bytes(other);
+    const std::string occ = sc::occ_id(now, c.items[0].occ);
+    const cd::Chunk d = list.read("0@" + occ + piece_at(sc::kPieceBytes, now));
+    REQUIRE(d.items.size() == 1);
+    CHECK(d.items[0].piece_offset == sc::kPieceBytes);
+    CHECK(d.gaps.empty());
+}
+
+TEST_CASE("pem list pieces: a block of exactly 16 MiB is in pieces, one byte more is cut by the scan's budget",
+          "[certificates_discover][pieces][list]") {
+    const PemList at({grown_cert(sc::kMaxPiecedObjectBytes)});
+    const cd::Chunk c = at.read("");
+    REQUIRE(c.items.size() == 1);
+    CHECK(c.items[0].pieced());
+    CHECK(c.items[0].der_len == sc::kMaxPiecedObjectBytes);
+    CHECK_FALSE(at.scan.cut);
+    const PemList over({grown_cert(sc::kMaxPiecedObjectBytes + 1)});
+    CHECK(over.scan.cut); // no block is framed: the shell reports the budget's reason
+    CHECK(over.read("").items.empty());
 }

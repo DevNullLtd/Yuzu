@@ -685,10 +685,18 @@ struct ListPlace {
     std::string user;
 };
 
-/// The items of a list of PEM blocks (`scan`, in the source's order) from `position` on, appended to `chunk`: a block
+/// The items of a list of PEM blocks (`scan` of `text`, in the source's order) from `position` on, appended to `chunk`: a block
 /// that frames no object is a gap, and the others are items whose position is `indexed_position` of their occurrence
 /// id. Equal objects are told apart by their ordinal among the equal ones, which another object's removal does not move.
-inline void pem_list_chunk(Chunk& chunk, const sc::PemScan& scan, std::string_view position, const ListPlace& at) {
+///
+/// A block whose body decodes to more than the object bound and at most sc::kMaxPiecedObjectBytes is delivered in pieces:
+/// one piece (a window decoded from `text`) is an item and ends the chunk, and the position names the next piece
+/// (`<index>@<occurrence id>+<offset>@<object id>`) or, after the last, the next block. The first piece is delivered only
+/// when sc::oversize_ruling reads its opening as a certificate, else the block is an `unreadable_file` gap; a piece offset in
+/// the position is taken only for the block whose object id it names (else the first piece, and a `store_changed_during_read`
+/// gap). A block over the ceiling is not framed: the scan's own budget (the window of one container) cuts it.
+inline void pem_list_chunk(Chunk& chunk, const sc::PemScan& scan, std::string_view text, std::string_view position,
+                           const ListPlace& at) {
     struct Block {
         const sc::PemBlock* block;
         std::string id;
@@ -718,23 +726,54 @@ inline void pem_list_chunk(Chunk& chunk, const sc::PemScan& scan, std::string_vi
     std::vector<std::string> occs;
     for (const Block& b : blocks)
         occs.push_back(b.occ);
-    for (std::size_t index = indexed_resume(position, occs); index < blocks.size(); ++index) {
+    // the piece the position goes on from; a suffix that does not parse is read from the block's first piece
+    const auto split = detail::split_piece_suffix(position);
+    const std::string_view before_piece = split ? split->position : position.substr(0, position.rfind('+'));
+    const std::size_t first = indexed_resume(before_piece, occs);
+    for (std::size_t index = first; index < blocks.size(); ++index) {
         Block& b = blocks[index];
         Item item;
         item.id = b.id;
-        item.over_object_bound = b.block->oversize.has_value();
-        if (b.block->der) {
-            item.bytes.assign(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(b.block->der->data()),
-                                                             b.block->der->size()));
-            item.der_len = item.bytes.size();
-        } else {
-            item.der_len = b.block->oversize->octets; // never held: named by its id and length
-        }
         item.occ = std::move(b.place);
         for (auto& p : key_answer("unknown")) // the PEM output carries no key information
             item.occ.props.push_back(std::move(p));
         item.position_before = indexed_position(index, b.occ);
+        if (b.block->der) {
+            item.bytes.assign(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(b.block->der->data()),
+                                                             b.block->der->size()));
+            item.der_len = item.bytes.size();
+            chunk.items.push_back(std::move(item));
+            continue;
+        }
+        const sc::PemOversize& body = *b.block->oversize;
+        item.der_len = body.octets; // never held whole: its pieces are decoded from `text` one at a time
+        // the offset the position asks for applies to the block it names, at the place the position resumed
+        const bool asked = split && split->offset != 0 && index == first;
+        if (asked && split->id != b.id)
+            detail::push_unique(chunk.gaps, {CoverageState::partial, "store_changed_during_read"});
+        const std::uint64_t offset = asked && split->id == b.id ? split->offset : 0;
+        auto window = sc::decode_pem_window(text, body.body_from, body.body_to, offset, sc::kPieceBytes);
+        if (!window || (offset == 0 && sc::oversize_ruling(item.kind, *window, body.octets) != sc::Oversize::pieces)) {
+            // ADMISSION: nothing of a block over the bound leaves until its opening reads as a certificate
+            detail::push_unique(chunk.gaps, {CoverageState::partial, "unreadable_file"});
+            continue;
+        }
+        item.bytes = std::move(*window);
+        item.piece_offset = offset;
+        if (offset != 0)
+            item.position_before += detail::piece_suffix(static_cast<std::size_t>(offset), b.id);
+        const bool last = item.last_piece();
+        const std::uint64_t next_offset = item.piece_offset + item.bytes.size();
         chunk.items.push_back(std::move(item));
+        // a piece ends the chunk: the next read is the next piece, or the block after the object
+        if (!last) {
+            chunk.finished = false;
+            chunk.end_position = indexed_position(index, b.occ) + detail::piece_suffix(static_cast<std::size_t>(next_offset), b.id);
+        } else if (index + 1 < blocks.size()) {
+            chunk.finished = false;
+            chunk.end_position = indexed_position(index + 1, blocks[index + 1].occ);
+        }
+        return;
     }
 }
 
