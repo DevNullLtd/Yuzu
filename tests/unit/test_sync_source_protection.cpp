@@ -864,7 +864,7 @@ struct SchedRig {
     std::map<std::string, std::string> kv;
     std::unique_ptr<SyncScheduler> sched;
 
-    SchedRig() {
+    explicit SchedRig(ProtectionPlugins plugins = {&kFakeAv, &kFakeBl}) {
         reset_protection_fakes();
         sched = std::make_unique<SyncScheduler>(
             "agent-1",
@@ -886,7 +886,7 @@ struct SchedRig {
                 rpcs.push_back(std::move(rpc));
                 return std::vector<std::string>{};
             });
-        sched->add_source(rig.source());
+        sched->add_source(rig.source(plugins));
     }
     std::string key(const char* field) const { return SyncScheduler::kv_key("protection", field); }
     // A live agent wakes at least every kMaxTickSeconds.
@@ -949,4 +949,20 @@ TEST_CASE("protection scheduler: a forced cycle records no skip on its own tick"
     CHECK(r.rpcs.size() == 1);
     CHECK(r.kv.at(r.key("skip_streak")) == "1");
     CHECK(r.kv.at(r.key("last_skip")) == "antivirus.products:timed_out");
+}
+
+TEST_CASE("protection scheduler: a host with neither plugin sends its status-only report and records no skip",
+          "[sync][protection][skip]") {
+    SchedRig r({nullptr, nullptr});
+    r.sched->tick(kStart);
+    r.walk(kStart, kStart + kTwoDays, 1);
+    REQUIRE(r.rpcs.size() == 1);
+    for (const char* section : {"av_product", "av_status", "encryption"})
+        CHECK(r.rpcs[0].blob.find(std::string("st\x1f") + section +
+                                  "\x1f" "unavailable\x1f" "agent:plugin_not_loaded\x1e") !=
+              std::string::npos);
+    CHECK(r.kv.at(r.key("last_hash")) == r.rpcs[0].hash);
+    CHECK(r.kv.at(r.key("skip_streak")) == "0");
+    CHECK(r.kv.at(r.key("last_skip")).empty());
+    CHECK(r.rig.calls.limits.empty());
 }
