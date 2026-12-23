@@ -262,8 +262,10 @@ public:
 
 private:
     /// Sets the oldest-due-age gauge. Only `pending` and `retry_wait` requests whose
-    /// next_attempt_at has passed and whose expires_at has not count: a held connection's or a
-    /// paused connection's requests are dated in the future, and an expired one is not work.
+    /// next_attempt_at has passed and whose expires_at has not count: a paused connection's
+    /// requests and a request given back after a throttle or a refused credential are dated in
+    /// the future, and an expired one is not work. The queued requests of a connection held by a
+    /// quota group hold keep their due time and are counted.
     void refresh_due_gauge() const;
 
     pg::PgPool& pool_;
