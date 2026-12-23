@@ -34152,7 +34152,7 @@ namespace {
 
 /// One W10 stage: what is injected, and what establishment must then own. `handles_missing` is
 /// the number of kernel handles the chain's end state lacks against a complete chain (the keys
-/// never opened or closed again, each node's own event since #9604, the shared chain event, the
+/// never opened or closed again, each node's own event, the shared chain event, the
 /// chain wait), measured against a reference establishment of the same key in the same process.
 struct W10Stage {
     const char* tag;
@@ -39360,8 +39360,12 @@ TEST_CASE("Registry held check (real mechanism): a periodic check due with an ev
             std::lock_guard lk(gate.mu);
             gate.open = false;
         }
+        const auto launched0 = h.counters().verify_launched;
         h.apply(ctl(kInterval));
         REQUIRE(eventually([&] { return gate.parked.load() > parked0; }, kDeafBound));
+        // The parked check's own launch is counted at publish, which can trail the worker reaching
+        // the gate: wait for it, so the baseline below already includes it.
+        REQUIRE(eventually([&] { return h.counters().verify_launched > launched0; }, kDeafBound));
         const auto c0 = h.counters();
         REQUIRE(rig.make("A\\B\\sib" + std::to_string(i)));
         REQUIRE(
@@ -39375,8 +39379,9 @@ TEST_CASE("Registry held check (real mechanism): a periodic check due with an ev
         REQUIRE(eventually(
             [&] { return h.counters().chain_held_launched > c0.chain_held_launched; }, kDeafBound));
         // The periodic check of this interval was launched before the held check, not replaced. The
-        // counter is read after the held launch was seen, so a launch order of periodic first shows
-        // in it whatever the poll interval.
+        // baseline c0 already counts the parked check, so a further launch is the check of the next
+        // interval, which is due and launched when the gate opens; a build that stages the held
+        // check first launches no periodic check before it.
         CHECK(h.counters().verify_launched >= c0.verify_launched + 1);
         h.apply(ctl(3600s));
         REQUIRE(quiesced(h));

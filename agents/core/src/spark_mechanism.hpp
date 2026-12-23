@@ -565,10 +565,12 @@ make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
 /// alone (1 on dev 553604cdec, the merge of PR #10632, for a healthy watch, 7 for an Ancestor-mode
 /// watch) and 7.6 with Handle Manipulation also on (per check about 1 open (4656), 3.8 closes
 /// (4658) and 2.8 duplicate-handle records (4690), and no 4663; 8.6 on dev 553604cdec for a healthy
-/// watch, 38.6 for an Ancestor-mode watch). A periodic check of this build duplicates nothing: a
-/// healthy one measured 0 and 4.0 (same rig, 3 runs). A check of a watch whose chain is partial
-/// that repaired it wrote 6 (38.6 with Handle Manipulation) and an event verification of the chain
-/// 7 (41.3), because both reinstall the chain. A periodic check repairs a partial chain at every
+/// watch, 38.6 for an Ancestor-mode watch). No code of this build duplicates the held handle: a
+/// healthy periodic check measured 0 and 4.0, of which about one record per check is a
+/// duplicate-handle record (4690) not attributed to a cause (same rig, 3 runs). A check of a watch
+/// whose chain is partial that repaired it wrote 6 (38.6 with Handle Manipulation) and an event
+/// verification of the chain 7.2 (41.3) (both on the code of PR #10845, not repeated on this
+/// build), because both reinstall the chain. A periodic check repairs a partial chain at every
 /// check for a transient, stale or install-failed cause, and for a permanent cause only while the
 /// watch's warning is unclaimed, so once, and for a chain whose armed nodes have no wait at every
 /// check whatever its cause; measured on the same box in one run of 46 s: 6 records at that check

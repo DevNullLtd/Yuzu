@@ -158,15 +158,17 @@ struct Config {
     // on dev 553604cdec, the merge of PR #10632, for a healthy watch, 7 for an Ancestor-mode
     // watch) and 7.6 with Handle Manipulation also on (per check about 1 open (4656), 3.8
     // closes (4658) and 2.8 duplicate-handle records (4690), and no 4663; 8.6 on dev
-    // 553604cdec for a healthy watch, 38.6 for an Ancestor-mode watch). A periodic check of this
-    // build duplicates nothing: a healthy one measured 0 and 4.0 (the audit rig of
-    // docs/spark-rebuild-baselines/9604-h1-held-check-audit-run.md, 3 runs). A check of a watch
+    // 553604cdec for a healthy watch, 38.6 for an Ancestor-mode watch). No code of this build
+    // duplicates the held handle: a healthy periodic check measured 0 and 4.0, of which about one
+    // record per check is a duplicate-handle record (4690) not attributed to a cause (the audit rig
+    // of docs/spark-rebuild-baselines/9604-h1-held-check-audit-run.md, 3 runs). A check of a watch
     // whose chain is partial that repaired it wrote 6 (38.6 with Handle Manipulation) and an event
-    // verification of the chain 7 (41.3), because both reinstall the chain. A moved shelter or an
-    // appeared target re-establishes the watch, and a check that faults the watch is followed by a
-    // retry that re-establishes it; both write events (by construction from the code, not
-    // measured). Real fleet SACLs, many keys and boot-time bursts are not covered; those events can
-    // evict older ones. With the check ON, three checks in a row that cannot decide fault the watch
+    // verification of the chain 7.2 (41.3) (both on the code of PR #10845, not repeated on this
+    // build), because both reinstall the chain. A moved shelter or an appeared target
+    // re-establishes the watch, and a check that faults the watch is followed by a retry that
+    // re-establishes it; both write events (by construction from the code, not measured). Real
+    // fleet SACLs, many keys and boot-time bursts are not covered; those events can evict older
+    // ones. With the check ON, three checks in a row that cannot decide fault the watch
     // ("registry watch unverifiable"), and each establishment, re-arm and retry of a non-root
     // Target watch whose first name read succeeds also opens the key a second time to confirm its
     // name (derived from the per-operation measurement of an open, name read and close, not
@@ -184,10 +186,10 @@ struct Config {
     // refused, absent or unreadable, a registration error that is not a resource error, a path too
     // deep) only while the watch's warning is unclaimed, so once, and a chain whose armed nodes
     // have no wait is repaired at every check whatever its cause. Measured on one box in one run of
-    // 46 s: 6 records at that check (repair count inferred) and 0 at every later one with Registry
-    // auditing alone, 38.6 then 7.6 with Handle Manipulation also on, the later figures equal to a
-    // healthy watch's; the every-check cases are by construction from the code, not measured. After
-    // that one repair a periodic check does not retry a permanent partial chain: loosening the
+    // 46 s on the repair-once build 562f88d685: 6 records at that check (repair count inferred) and
+    // 0 at every later one with Registry auditing alone, 38.6 then 7.6 with Handle Manipulation
+    // also on; the every-check cases are by construction from the code, not measured. After that
+    // one repair a periodic check does not retry a permanent partial chain: loosening the
     // ancestor's ACL is noticed only by an event verification, a fire of the watched key, the retry
     // after a fault, a move of the shelter, a fresh watch (the rule pushed again) or an agent
     // restart. The chain adds up to one event verification per watch per 5 s whatever
@@ -200,15 +202,15 @@ struct Config {
     // 0 Security-log records in the one case measured (60 of 60, with Registry auditing alone and
     // with Handle Manipulation also on; a debug build, one box, three runs, a Notify-only audit
     // rule on a scratch hive root, so other audited rights are not covered). The Security-log
-    // cost of opens by path on audited keys (figures measured on dev 7f125aabfa or earlier) is
-    // measured for an event verification of the chain, a repair attempt of a partial chain, a fire
-    // re-arm (8 records per launch with Registry auditing alone, about 44 with Handle Manipulation
-    // also on) and a shelter-fire re-arm (7 and about 36); not measured for establishment, retry, a
-    // moved shelter that a check finds, or an appeared target. The chain has no switch of its own
-    // (0 turns it off together with the check). Leave it at 0 where SACLs audit object access.
-    // Rollback: unset or 0 and restart the agent, nothing persists. A value of 1..4 is raised to 5
-    // s; the CLI refuses a negative or a value above 86400. Windows only: accepted and ignored on
-    // Linux and macOS, where there is no Registry mechanism. Operator text:
+    // cost of opens by path on audited keys (figures measured on dev 553604cdec and on the code of
+    // PR #10845) is measured for an event verification of the chain, a repair attempt of a partial
+    // chain, a fire re-arm (8 records per launch with Registry auditing alone, about 44 with Handle
+    // Manipulation also on) and a shelter-fire re-arm (7 and about 36); not measured for
+    // establishment, retry, a moved shelter that a check finds, or an appeared target. The chain
+    // has no switch of its own (0 turns it off together with the check). Leave it at 0 where SACLs
+    // audit object access. Rollback: unset or 0 and restart the agent, nothing persists. A value
+    // of 1..4 is raised to 5 s; the CLI refuses a negative or a value above 86400. Windows only:
+    // accepted and ignored on Linux and macOS, where there is no Registry mechanism. Operator text:
     // docs/user-manual/guaranteed-state.md.
     int spark_registry_path_verify_interval_s{0};
 

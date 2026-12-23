@@ -36,7 +36,7 @@ Both DLLs were built in the one H1 checkout, one after the other (`meson compile
 debug buildtype, `-Ddebug=false -Dcpp_args=-Z7`); the code diff between the two commits is
 `agents/core/src` (`agent.cpp`, `main.cpp`, `spark_mechanism.hpp`, `spark_registry.cpp`,
 `spark_registry_chain.hpp`, `spark_registry_verdict.hpp`) and one README line. The probe source is
-the one used for the earlier record plus five counter lines, compiled only into B1
+the one used for `9604-registry-verify-audit-run.md` plus five counter lines, compiled only into B1
 (`-DPROBE_HELD`): `chain_held_launched`, `chain_held_same`, `chain_held_fallthrough`,
 `chain_held_no_fired_node`, `chain_event_path_launched`.
 
@@ -72,7 +72,7 @@ order swapped on the second repeat.
   no Security record in the window at all, under either policy. The same probe pid had 360 records
   in establishment before the window and 80 in teardown after it, in the same file, so the
   collection saw the pid; A1 had 2,476 records in the same window under R2 (4656: 480, 4658: 1,028,
-  4663: 420, 4690: 548). A1 already carries the H2 change, so it matches the H2 build's figures in the earlier record for
+  4663: 420, 4690: 548). A1 is dev 7f125aabfa (PR #10845); `9604-registry-verify-audit-run.md` shows 7.00 / 41.27 for that code for
   the same cell (7.00 and 41.27 per verification).
 - **`periodic-healthy`:** no code path of the held check runs here (no held launch in B1). Under R2
   the B1 figure is lower than A1's; the 4690 (handle duplicate) records fell from 168 to 60 over the
@@ -86,7 +86,7 @@ order swapped on the second repeat.
 ## Not covered
 
 - Cells not re-run: `periodic-ancestor`, `periodic-partial`, `fire`, `shelter-fire` and `rootheld`.
-  Their figures in `9604-registry-verify-audit-run.md` predate the held check and stay as they were.
+  Their figures in `9604-registry-verify-audit-run.md` were measured on dev 553604cdec and on the PR #10845 branch and are not repeated on B1.
 - A held check that falls through (a differing name, an unreadable name, no fired node) runs the
   by-path check afterwards and costs what that costs; `unnamed-event` contains a few such cases,
   but no cell was built to measure it.

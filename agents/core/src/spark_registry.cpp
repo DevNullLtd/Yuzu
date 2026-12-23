@@ -179,8 +179,9 @@
  *     so 60 checks per cell; a record is a Security-log record 4656, 4658, 4663 or 4690
  *     that names the probe's own process as ProcessId, SourceProcessId or TargetProcessId):
  *     records per verification, with Registry auditing alone / with Handle Manipulation also
- *     on, on dev 553604cdec (the merge of PR #10632) then on the code of PR #10845 (dev
- * 7f125aabfa). Periodic check of a healthy complete-chain watch: 1.00 / 8.60 then 0.00 / 7.60. Of
+ *     on, on dev 553604cdec (the merge of PR #10632) then on the code of PR #10845 (the
+ * healthy-watch and event-verification cells on dev 7f125aabfa, the other cells on its branch head
+ * f7d10f8aff). Periodic check of a healthy complete-chain watch: 1.00 / 8.60 then 0.00 / 7.60. Of
  * an Ancestor-mode watch (target absent, holding the nearest existing ancestor): 7.00 / 38.60 then
  * 0.00 / 7.60. Of a watch whose chain is partial (a denied ancestor), a periodic check that repairs
  * the chain: 7.00 / 39.60 then 6.00 / 38.60 (on dev 553604cdec every check of a partial
@@ -188,47 +189,46 @@
  * partial chain at every check for a transient cause (budget, exhausted, no_wait) and for a stale
  * or install_failed chain, and for a permanent cause only while the watch's warn is unclaimed
  * (periodic_wants_chain), so once, at the first check, and for a chain whose armed nodes have no
- * wait (wait_missing) at every check whatever its cause. Measured on the same box (one run, 46 s
- * observed): 6 records at that check (repair count inferred) and 0 at every later check with
- * Registry auditing alone, 38.6 and then 7.6 with Handle Manipulation also on, the later figures
- * equal to a healthy watch's; the every-check cases are by construction from the code, not
- * measured. CONSEQUENCE: after that one repair a periodic check does not retry a permanent partial
- * chain: loosening the ancestor's ACL is noticed only by an event verification, a fire of the
- * watched key, the retry after a fault, a move of the shelter, a fresh watch (the rule pushed
- * again) or an agent restart (see docs/user-manual/guaranteed-state.md, which also states the
- * hold-off corner). Event verification of the chain under sibling churn (all 60 resolved "same" and
- * reinstalled the chain at depth 8): 8.00 / 42.27 then 7.00 / 41.27, which saves exactly the one
- * record of arming the target; the other 7 are the chain reinstall. The 7.60 of a healthy periodic
- * check is 456 records over 60 checks: 60 opens (4656), 228 closes (4658), 168 duplicate-handle
- * records (4690) and no object-access record (4663), so the second build writes exactly one 4663
- * less per check, and with Handle Manipulation on the open, the close and the duplicate of the held
- * handle still write records. This build duplicates the held handle in no verification, by-path
- * ones included; a healthy periodic check of it measured 0 and 4.0 (the audit-run record, 3 runs),
- * and the other by-path verifications are NOT measured on it. A check that finds a moved shelter or
- * an appeared target re-establishes the watch, and a check that faults the watch is followed by a
- * retry that re-establishes it; both write events (by construction from the code, not measured).
- * An event verification answered on the held handles opens nothing and registers the fired nodes
- * again: it wrote 0 records in the one case measured (60 of 60; the audit-run record). NOT
- * measured: the other cases of the held check (the by-path verification that follows when it
- * cannot answer), the fall-through rate of event verification, real fleet SACLs
- * (other rights), many keys, checks that start together after a boot, the second confirming open
- * below, and a release build. A repair attempt of a partial chain and every BY-PATH event
- * verification still register on the chain nodes (an event verification answered on the held
- * handles opens nothing: see the chain paragraph), and a verdict that moves the shelter opens a
- * second time, in the re-arm it stages, which registers on the new shelter and arms the chain
- * again. With the check ON, every establishment, re-arm and retry of a non-root Target watch (not
- *     a verification) whose first name read succeeds also opens the key by path a second time
- *     for the commit-capture confirmation (no event with Registry auditing alone, about four
- *     with Handle Manipulation also on: DERIVED from the 2026-12-13 per-operation measurement
- *     of an open, name read and close, and still not measured on this code for the confirming
- *     read itself; the same per-operation derivation put a whole periodic check at about four
- *     with Handle Manipulation, and a periodic check then measured 7.60 on dev 7f125aabfa (it also
- * duplicated the held handle), so about four is a derivation, not an estimate of the measured
- * cost). With the check OFF (the default) the only addition of the name check is ONE NtQueryKey per
- * establishment or re-arm on the handle the probe already holds (a peer measured no audit event for
- * a name query): no second open, no duplicate, no warn. The interval is seeded once, at
- * construction, by make_registry_mechanism()'s path_verify argument (zero = off), which production
- * fills from
+ * wait (wait_missing) at every check whatever its cause. Measured on the same box on the
+ * repair-once build 562f88d685 (one run, 46 s observed): 6 records at that check (repair count
+ * inferred) and 0 at every later check with Registry auditing alone, 38.6 and then 7.6 with Handle
+ * Manipulation also on; the every-check cases are by construction from the code, not measured.
+ * CONSEQUENCE: after that one repair a periodic check does not retry a permanent partial chain:
+ * loosening the ancestor's ACL is noticed only by an event verification, a fire of the watched key,
+ * the retry after a fault, a move of the shelter, a fresh watch (the rule pushed again) or an agent
+ * restart (see docs/user-manual/guaranteed-state.md, which also states the hold-off corner). Event
+ * verification of the chain under sibling churn (all 60 resolved "same" and reinstalled the chain
+ * at depth 8): 8.00 / 42.27 then 7.00 / 41.27, which saves exactly the one record of arming the
+ * target; the other 7 are the chain reinstall. The 7.60 of a healthy periodic check is 456 records
+ * over 60 checks: 60 opens (4656), 228 closes (4658), 168 duplicate-handle records (4690) and no
+ * object-access record (4663), so the second build writes exactly one 4663 less per check, and with
+ * Handle Manipulation on the open, the close and the duplicate of the held handle still write
+ * records. This build duplicates the held handle in no verification, by-path ones included; a
+ * healthy periodic check of it measured 0 and 4.0 (the audit-run record, 3 runs), and the other
+ * by-path verifications are NOT measured on it. A check that finds a moved shelter or an appeared
+ * target re-establishes the watch, and a check that faults the watch is followed by a retry that
+ * re-establishes it; both write events (by construction from the code, not measured). An event
+ * verification answered on the held handles opens nothing and registers the fired nodes again: it
+ * wrote 0 records in the one case measured (60 of 60; the audit-run record). NOT measured: the
+ * other cases of the held check (the by-path verification that follows when it cannot answer), the
+ * fall-through rate of event verification, real fleet SACLs (other rights), many keys, checks that
+ * start together after a boot, the second confirming open below, and a release build. A repair
+ * attempt of a partial chain and every BY-PATH event verification still register on the chain nodes
+ * (an event verification answered on the held handles opens nothing: see the chain paragraph), and
+ * a verdict that moves the shelter opens a second time, in the re-arm it stages, which registers on
+ * the new shelter and arms the chain again. With the check ON, every establishment, re-arm and
+ * retry of a non-root Target watch (not a verification) whose first name read succeeds also opens
+ * the key by path a second time for the commit-capture confirmation (no event with Registry
+ * auditing alone, about four with Handle Manipulation also on: DERIVED from the 2026-12-13
+ * per-operation measurement of an open, name read and close, and still not measured on this code
+ * for the confirming read itself; the same per-operation derivation put a whole periodic check at
+ * about four with Handle Manipulation, and a periodic check then measured 7.60 on dev 7f125aabfa
+ * (it also duplicated the held handle), so about four is a derivation, not an estimate of the
+ * measured cost). With the check OFF (the default) the only addition of the name check is ONE
+ * NtQueryKey per establishment or re-arm on the handle the probe already holds (a peer measured no
+ * audit event for a name query): no second open, no duplicate, no warn. The interval is seeded
+ * once, at construction, by make_registry_mechanism()'s path_verify argument (zero = off), which
+ * production fills from
  *     --spark-registry-path-verify-interval via clamp_registry_path_verify().
  *     A watch whose notify handle has been renamed away from its registered path
  *     is therefore NOT detected unless the operator opted in. This file does not

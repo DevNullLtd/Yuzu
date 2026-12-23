@@ -27,7 +27,7 @@ are listed below so a copy handed over later can be checked against this note.
 | Box | the Windows test box, Windows 11 (build 10.0.26100.2605 is taken from `9604-registry-verify-audit-run.md`, the same box; this run's logs do not print it) |
 | Commit | `ac1b2dcbf2` (H1 `fix/9604-held-verify`, `0d4342a007` fixes on the merge `5c331c8564` of dev `7f125aabfa`) |
 | Lock window | 2026-12-22 15:45:54Z to 16:19:31Z; CH-2 rerun 16:22:37Z to 16:23:00Z |
-| Compile | full `meson compile`, rc 0, 180 s, 808 warnings. In the files this change touched they are the `main.cpp` pair `getenv` C4996 and `log_quietly` C4505, and `spark_mechanism.hpp(470)` C4100 (`incarnation`, unreferenced parameter, 13 translation units); all three predate the change (the last since 2026-09-18) |
+| Compile | full `meson compile`, rc 0, 180 s, 808 warnings. In the files this change touched they are the `main.cpp` pair `getenv` C4996 and `log_quietly` C4505, and `spark_mechanism.hpp(470)` C4100 (`incarnation`, unreferenced parameter, 13 translation units); all three are in files this change touched but did not introduce (the last since 2026-09-18) |
 
 ## Results
 
