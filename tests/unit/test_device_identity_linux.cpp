@@ -150,15 +150,34 @@ TEST_CASE("parse_sssd_conf_domain: only the sections `[sssd] domains=` lists are
     // an AD section that sssd does not start is no join
     CHECK(parse_sssd_conf_domain("[sssd]\ndomains = ipa.example\n[domain/ipa.example]\nid_provider = ipa\n"
                                  "[domain/old.corp]\nid_provider = ad\n") == std::nullopt);
-    // the listed section is the AD one; separators are commas and/or blanks
+    // the listed section is the AD one; names are separated by commas (blanks around a name are dropped)
     CHECK(parse_sssd_conf_domain("[sssd]\ndomains = ipa.example, corp.test\n"
                                  "[domain/ipa.example]\nid_provider = ipa\n"
                                  "[domain/corp.test]\nid_provider = ad\n"
                                  "[domain/old.corp]\nid_provider = ad\n") == "corp.test");
-    CHECK(parse_sssd_conf_domain("[sssd]\ndomains = a.test\tb.test\n[domain/b.test]\nid_provider = ad\n") ==
+    // blanks do not separate names (sssd splits on commas only): "a.test b.test" is one name
+    CHECK(parse_sssd_conf_domain("[sssd]\ndomains = a.test b.test\n[domain/b.test]\nid_provider = ad\n") ==
+          std::nullopt);
+    CHECK(parse_sssd_conf_domain("[sssd]\ndomains = a.test ,\tb.test\n[domain/b.test]\nid_provider = ad\n") ==
           "b.test");
     // an empty list enables nothing
     CHECK(parse_sssd_conf_domain("[sssd]\ndomains =\n[domain/a.test]\nid_provider = ad\n") == std::nullopt);
+}
+
+TEST_CASE("parse_sssd_conf_domain: a section's own `enabled` overrides `[sssd] domains=`",
+          "[device_identity][linux][parser]") {
+    // enabled = false: never considered, even when listed
+    CHECK(parse_sssd_conf_domain("[sssd]\ndomains = corp.test\n"
+                                 "[domain/corp.test]\nid_provider = ad\nenabled = false\n") == std::nullopt);
+    // enabled = true: always considered, even when `domains=` lists others
+    CHECK(parse_sssd_conf_domain("[sssd]\ndomains = ldap.test\n"
+                                 "[domain/corp.test]\nid_provider = ad\nenabled = true\n") == "corp.test");
+    // enabled = true with no `domains=` line, and the value is case-insensitive
+    CHECK(parse_sssd_conf_domain("[domain/corp.test]\nid_provider = ad\nenabled = TRUE\n") == "corp.test");
+    CHECK(parse_sssd_conf_domain("[domain/corp.test]\nid_provider = ad\nenabled = False\n") == std::nullopt);
+    // an unset or unrecognised value leaves `domains=` to decide
+    CHECK(parse_sssd_conf_domain("[sssd]\ndomains = corp.test\n"
+                                 "[domain/corp.test]\nid_provider = ad\nenabled = maybe\n") == "corp.test");
 }
 
 TEST_CASE("linux_domain_rows: InfoPipe names the domain", "[device_identity][linux][ladder]") {
