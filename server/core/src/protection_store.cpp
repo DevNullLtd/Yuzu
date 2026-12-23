@@ -219,9 +219,10 @@ bool ProtectionStore::replace_report(std::string_view agent_id, std::string_view
     const std::string hash{content_hash};
 
     const bool ok = pool_.with_txn_for(kIngestAcquireTimeout, [&](PGconn* c) -> bool {
-        // Serialise concurrent replaces, touches and the decommission delete for THIS agent
-        // (the app_usage precedent). Blocking on purpose, bounded by the pool's lock timeout;
-        // the key is salted so another store's same-agent work never contends.
+        // Serialise concurrent replaces and the decommission delete for THIS agent (the app_usage
+        // precedent). Blocking on purpose, bounded by the pool's lock timeout; the key is salted
+        // so another store's same-agent work never contends. A hash-only touch takes no lock: it
+        // is one statement that waits on a replace's row lock (touch_if_current).
         if (pg::exec_params(
                 c, "SELECT pg_advisory_xact_lock(hashtextextended('protection:' || $1, 0))",
                 Params{id})
