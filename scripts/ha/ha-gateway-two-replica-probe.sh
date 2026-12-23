@@ -27,7 +27,7 @@
 #                                    (#5648; needs --upstream pair; pauses server-2 with `docker pause`)
 #   ha-gateway-two-replica-probe.sh chaos ch3 [--trials N=5] [--inside N=3] [--bursts N=3] [--burst-size K=6]
 #                                    [--wait SECS=45] [--gap SECS=70]   (#9696; needs --upstream pair)
-#   ha-gateway-two-replica-probe.sh chaos cooldown [--trials N=6] [--wait SECS=45]
+#   ha-gateway-two-replica-probe.sh chaos cooldown [--trials N=16] [--wait SECS=45] [--gaps "5 20 35 50"]
 #   ha-gateway-two-replica-probe.sh chaos degraded-read [--windows N=6] [--window SECS=40] [--gap SECS=70]
 #   ha-gateway-two-replica-probe.sh chaos back-to-back [--gaps "20 45 75"] [--rounds N=3]   (#9696; each needs --upstream pair)
 #   ha-gateway-two-replica-probe.sh scale N | status | holders | restore | down
@@ -1101,6 +1101,7 @@ chaos_cooldown() {
     say "chaos cooldown: $trials trial(s), nominal gaps '$gaps' -> $out"
     local t=0 ga gap v0 v1 rc e1 fired_first=0 void=0 n_short_fire=0 n_short_hold=0 n_long_fire=0 n_long_hold=0 n_short_void=0 n_long_void=0 m s
     read -r -a ga <<< "$gaps"
+    local base; base="$(chaos_rows_on "$ip")"; [ "$base" -ge 3 ] || die "chaos cooldown: $g1 holds fewer than 3 live rows"; base=$((base - 1))   # a row count that means the whole gateway is registered again, not just the first few ids
     local last_end=$((SECONDS - 70)); : > "$out/trials.csv"; echo "trial,nominal_gap,measured_gap,first_fired,second_outcome" >> "$out/trials.csv"
     while [ "$t" -lt "$trials" ]; do
         gap="${ga[$((t % ${#ga[@]}))]}"; t=$((t + 1))
@@ -1115,7 +1116,9 @@ chaos_cooldown() {
         fired_first=$((fired_first + 1))
         s=$SECONDS; until chaos_replay_idle "$g1"; do [ $((SECONDS - s)) -lt 60 ] || break; sleep 1; done
         e1=$SECONDS; last_end=$e1
-        wait_for "gateway-1's rows to come back" 90 test "$(chaos_rows_on "$ip")" -ge 3 || break
+        s=$SECONDS; until [ "$(chaos_rows_on "$ip")" -ge "$base" ]; do [ $((SECONDS - s)) -lt 240 ] || break; sleep 1; done
+        echo "trial $t: nominal gap ${gap}s: rows back ${rows_back_s:=$((SECONDS - e1))}s after the replay ended (target >= $base rows)" >> "$out/restore.txt"; unset rows_back_s
+        [ "$(chaos_rows_on "$ip")" -ge "$base" ] || { fail "trial $t: gateway-1 rows not back 240s after the first full replay ended"; break; }
         [ $((SECONDS - e1)) -lt "$gap" ] && sleep $((gap - (SECONDS - e1)))
         v1="$(gw_trigger "$g1" server_lost_state)"; [ "$v1" != unreadable ] || { fail "trial $t: counter unreadable"; break; }
         chaos_drop_all_routes "$ip" >/dev/null || { fail "trial $t: the second drop failed"; break; }
@@ -1124,7 +1127,7 @@ chaos_cooldown() {
         while [ $((SECONDS - s)) -lt $((wait_s + 15)) ]; do
             v0="$(gw_trigger "$g1" server_lost_state)"; [ "$v0" != unreadable ] || { fail "trial $t: counter unreadable"; break 2; }
             if [ "$v0" -gt "$v1" ]; then m_out=fire; seen=$SECONDS; break; fi
-            if [ "$(chaos_rows_on "$ip")" -ge 3 ]; then m_out=hold; seen=$SECONDS; break; fi
+            if [ "$(chaos_rows_on "$ip")" -ge "$base" ]; then m_out=hold; seen=$SECONDS; break; fi
             sleep 1
         done
         if [ -z "$m_out" ]; then echo "$t,$gap,na,1,void_second_not_resolved" >> "$out/trials.csv"; note "trial $t: void: the second drop was not resolved in time"; if [ "$gap" -lt 35 ]; then n_short_void=$((n_short_void + 1)); else n_long_void=$((n_long_void + 1)); fi; last_end=$SECONDS; continue; fi
@@ -1132,7 +1135,7 @@ chaos_cooldown() {
         note "trial $t: nominal gap ${gap}s, measured gap ${m}s -> second replay: $m_out"
         if [ "$m_out" = fire ]; then
             s=$SECONDS; until chaos_replay_idle "$g1"; do [ $((SECONDS - s)) -lt 60 ] || break; sleep 1; done; last_end=$SECONDS
-            wait_for "gateway-1's rows to come back" 90 test "$(chaos_rows_on "$ip")" -ge 3 || break
+            wait_for "gateway-1's rows to come back" 90 test "$(chaos_rows_on "$ip")" -ge "$base" || break
         fi
         if [ "$m" -lt 60 ]; then [ "$m_out" = fire ] && n_short_fire=$((n_short_fire + 1)) || n_short_hold=$((n_short_hold + 1))
         else [ "$m_out" = fire ] && n_long_fire=$((n_long_fire + 1)) || n_long_hold=$((n_long_hold + 1)); fi
