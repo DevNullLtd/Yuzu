@@ -1491,7 +1491,7 @@ TEST_CASE("discover windows mapping: a store context with a key provider answers
     with_key.props.push_back(friendly);
     wcs_ns::CertStoreProp over;
     over.id = 4000;
-    over.real_len = 70000;
+    over.real_len = static_cast<std::uint32_t>(wcs_ns::kMaxCertPiecedPropBytes + 1);
     over.over_bound = true;
     over.bytes = {0x41, 0x42, 0x43}; // a reader hands over no value for an over-bound property; if one arrived, it must not be copied
     with_key.props.push_back(over);
@@ -1533,7 +1533,8 @@ TEST_CASE("discover windows mapping: a store context with a key provider answers
     REQUIRE(prop_of(occ, "win.prop.4000") != nullptr);
     CHECK(prop_of(occ, "win.prop.4000")->over_bound); // the driver turns this into a partial source
     CHECK(prop_of(occ, "win.prop.4000")->value.empty()); // an over-bound property carries its real length, never a value
-    CHECK(prop_of(occ, "win.prop.4000")->len == 70000);
+    CHECK(prop_of(occ, "win.prop.4000")->len == wcs_ns::kMaxCertPiecedPropBytes + 1);
+    CHECK_FALSE(prop_of(occ, "win.prop.4000")->pieced);
     // no key provider information: none, and no provider rows
     sc::Occurrence plain;
     win::live_props(store_item_of(der, false), plain);
@@ -1541,6 +1542,118 @@ TEST_CASE("discover windows mapping: a store context with a key provider answers
     CHECK(prop_of(plain, "key.association")->value == "none");
     CHECK(prop_of(plain, "key.provider") == nullptr);
     CHECK(prop_of(plain, "win.key_prov.provider") == nullptr);
+}
+
+namespace {
+
+/// A store property of `n` octets that the reader copied (a long one is copied raw up to the certificate's ceiling).
+wcs_ns::CertStoreProp store_prop(std::uint32_t id, std::size_t n, std::uint8_t fill = 0x5a) {
+    wcs_ns::CertStoreProp p;
+    p.id = id;
+    p.real_len = static_cast<std::uint32_t>(n);
+    p.bytes.assign(n, fill);
+    return p;
+}
+
+/// UTF-16LE of `n` copies of one BMP character.
+std::vector<std::uint8_t> utf16le_of(char16_t c, std::size_t n) {
+    std::vector<std::uint8_t> out;
+    out.reserve(n * 2);
+    for (std::size_t i = 0; i < n; ++i) {
+        out.push_back(static_cast<std::uint8_t>(c & 0xFF));
+        out.push_back(static_cast<std::uint8_t>(c >> 8));
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("discover windows mapping: a property of 64 KiB is hex and one octet more is kept whole as raw octets",
+          "[certificates_discover_legs][windows_blob][props]") {
+    auto item = store_item_of(raw_of(corpus::kEd25519Hex), false);
+    item.props.push_back(store_prop(4010, sc::kMaxPropBytes));
+    item.props.push_back(store_prop(4011, sc::kMaxPropBytes + 1));
+    sc::Occurrence occ;
+    win::live_props(item, occ);
+    const auto* at = prop_of(occ, "win.prop.4010");
+    REQUIRE(at != nullptr);
+    std::string hex_of_fill;
+    for (std::size_t i = 0; i < sc::kMaxPropBytes; ++i)
+        hex_of_fill += "5a";
+    CHECK((!at->over_bound && !at->pieced && at->len == sc::kMaxPropBytes && at->value == hex_of_fill));
+    const auto* over = prop_of(occ, "win.prop.4011");
+    REQUIRE(over != nullptr);
+    CHECK((over->over_bound && over->pieced && over->len == sc::kMaxPropBytes + 1));
+    CHECK((over->value == std::string(sc::kMaxPropBytes + 1, '\x5a'))); // the raw octets, not hex
+}
+
+TEST_CASE("discover windows mapping: the long properties of one certificate are kept up to 4 MiB in total",
+          "[certificates_discover_legs][windows_blob][props]") {
+    auto item = store_item_of(raw_of(corpus::kEd25519Hex), false);
+    const std::size_t third = 3u * 1024 * 1024;
+    item.props.push_back(store_prop(4020, third));
+    item.props.push_back(store_prop(4021, sc::kMaxPiecedPropBytes - third));      // fills the ceiling exactly
+    item.props.push_back(store_prop(4022, sc::kMaxPropBytes + 1));                 // nothing is left
+    item.props.push_back(store_prop(4023, 12));                                    // a short value spends nothing
+    sc::Occurrence occ;
+    win::live_props(item, occ);
+    CHECK(prop_of(occ, "win.prop.4020")->pieced);
+    CHECK(prop_of(occ, "win.prop.4021")->pieced);
+    const auto* refused = prop_of(occ, "win.prop.4022");
+    REQUIRE(refused != nullptr);
+    CHECK((refused->over_bound && !refused->pieced && refused->value.empty() && refused->len == sc::kMaxPropBytes + 1));
+    CHECK((!prop_of(occ, "win.prop.4023")->over_bound && prop_of(occ, "win.prop.4023")->value.size() == 24));
+}
+
+TEST_CASE("discover windows mapping: a friendly name is ruled on its UTF-8 text, not on its UTF-16 bytes",
+          "[certificates_discover_legs][windows_blob][props]") {
+    auto item = store_item_of(raw_of(corpus::kEd25519Hex), false);
+    wcs_ns::CertStoreProp ascii; // 80000 UTF-16 bytes, 40000 text bytes: inline text
+    ascii.id = 11;
+    ascii.bytes = utf16le_of(u'a', 40000);
+    ascii.real_len = static_cast<std::uint32_t>(ascii.bytes.size());
+    item.props.push_back(ascii);
+    wcs_ns::CertStoreProp cjk; // 80000 UTF-16 bytes, 120000 text bytes: over 64 KiB, kept whole
+    cjk.id = 13;
+    cjk.bytes = utf16le_of(u'\u4e2d', 40000);
+    cjk.real_len = static_cast<std::uint32_t>(cjk.bytes.size());
+    item.props.push_back(cjk);
+    sc::Occurrence occ;
+    win::live_props(item, occ);
+    const auto* name = prop_of(occ, "win.friendly_name");
+    REQUIRE(name != nullptr);
+    CHECK((!name->over_bound && !name->pieced && name->len == 40000 && name->value == std::string(40000, 'a')));
+    const auto* description = prop_of(occ, "win.description");
+    REQUIRE(description != nullptr);
+    CHECK((description->over_bound && description->pieced && description->len == 120000));
+    CHECK((description->value.size() == 120000 && description->value.substr(0, 3) == "\xe4\xb8\xad"));
+}
+
+TEST_CASE("discover windows mapping: a friendly name whose text is past the ceiling keeps its length and no value",
+          "[certificates_discover_legs][windows_blob][props]") {
+    auto item = store_item_of(raw_of(corpus::kEd25519Hex), false);
+    wcs_ns::CertStoreProp big; // 4,000,000 UTF-16 bytes read whole by the reader, 6,000,000 bytes of text
+    big.id = 11;
+    big.bytes = utf16le_of(u'\u4e2d', 2000000);
+    big.real_len = static_cast<std::uint32_t>(big.bytes.size());
+    REQUIRE(big.bytes.size() <= wcs_ns::kMaxCertPiecedPropBytes);
+    item.props.push_back(big);
+    sc::Occurrence occ;
+    win::live_props(item, occ);
+    const auto* name = prop_of(occ, "win.friendly_name");
+    REQUIRE(name != nullptr);
+    CHECK((name->over_bound && !name->pieced && name->value.empty() && name->len == 6000000));
+}
+
+TEST_CASE("discover windows mapping: the reader's copy rule and the row layer's property rule agree",
+          "[certificates_discover_legs][windows_blob][props]") {
+    const std::uint64_t sizes[] = {0, 1, sc::kMaxPropBytes, sc::kMaxPropBytes + 1, 1u << 20, 3u << 20, sc::kMaxPiecedPropBytes - 1,
+                                   sc::kMaxPiecedPropBytes, sc::kMaxPiecedPropBytes + 1};
+    for (const std::uint64_t kept : sizes)
+        for (const std::uint64_t cb : sizes) {
+            INFO("cb " << cb << " kept " << kept);
+            CHECK((wcs_ns::cert_prop_copied(cb, kept) == (sc::prop_fit(cb, kept) != sc::PropFit::over_bound)));
+        }
 }
 
 TEST_CASE("discover windows mapping: a store's identity columns by location", "[certificates_discover_legs][windows_blob]") {
