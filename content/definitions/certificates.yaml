@@ -1009,7 +1009,11 @@ metadata:
     card-verifiable certificates (cvc) in DER; a trust list or timestamp token that carries certificates
     yields them as x509 objects too. A file under a relatives' extension (crl, csr, req, p10, stl, tsr, tst, ocsp, cvcert, cvc)
     that holds none of these is partial with unreadable_file (over_object_bound when it is over 4 MiB; a
-    revocation list over 4 MiB and up to 16 MiB is delivered in pieces). A
+    revocation list over 4 MiB and up to 16 MiB is delivered in pieces). A certificate over 4 MiB and up to
+    16 MiB is delivered in pieces too, each piece a bytes-row chunk of its own at its absolute offset, and a
+    property over 64 KiB (a PKCS#12 friendly name or a JWK kid, for one) is returned whole as propbytes rows
+    while the long properties of one place total at most 4 MiB; any other object over 4 MiB is
+    over_object_bound. A
     certificate request is reported with its decoded data points and without bytes rows, because its
     attributes can hold a challenge password in clear text; its object id is the SHA-256 of the whole
     request, attributes included, and a value of it over 4,096 bytes is written as a dash with the note
@@ -1415,7 +1419,10 @@ metadata:
     certificate requests and attribute certificates in PEM or DER; certificate trust lists, OCSP responses,
     timestamp tokens and card-verifiable certificates in DER), and a file under a relatives' extension that holds none of these is partial with unreadable_file
     (over_object_bound when it is over 4 MiB; a revocation list over 4 MiB and up to 16 MiB is delivered in
-    pieces). A certificate request is reported with its decoded data
+    pieces). A certificate over 4 MiB and up to 16 MiB is delivered in pieces too, each piece a bytes-row chunk
+    of its own at its absolute offset, and a property over 64 KiB (a PKCS#12 friendly name or a JWK kid, for one)
+    is returned whole as propbytes rows while the long properties of one place total at most 4 MiB; any other
+    object over 4 MiB is over_object_bound. A certificate request is reported with its decoded data
     points and without bytes rows, because its attributes can hold a challenge password in clear text; its
     object id is the SHA-256 of the whole request, attributes included, and a value of it over 4,096 bytes is
     written as a dash and the notes column of its cert row says so. A key comment, an
