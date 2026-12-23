@@ -553,11 +553,12 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
         o.kind = shc::Kind::jwk;
         o.offset.reset();
         o.index = index++;
-        const auto add = [&o](std::string_view name, std::string_view value, std::size_t over) {
-            if (over != 0) // over the bound: the row says so and carries no byte (ADR-3010 D7)
+        std::uint64_t kept = 0; // bytes of the long values of this key kept so far
+        const auto add = [&o, &kept](std::string_view name, std::string_view value, std::size_t over) {
+            if (over != 0) // over the ceiling: the row says so and carries no byte (ADR-3010 D7)
                 o.props.push_back({std::string(name), shc::FieldType::text, {}, over, true});
             else if (!value.empty())
-                o.props.push_back(keystore::text_prop(std::string(name), value));
+                o.props.push_back(shc::fitted_prop(std::string(name), shc::FieldType::text, value, kept));
         };
         add(kJwkKidKey, key.kid, key.kid_over);
         add(kJwkUseKey, key.use, key.use_over);
