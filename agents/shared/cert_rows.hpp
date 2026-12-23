@@ -563,6 +563,31 @@ struct TrailerCounts {
     return row;
 }
 
+// ---- an object over kMaxObjectBytes ----
+
+/// What a source may do with an object over kMaxObjectBytes, ruled before a byte of it leaves the device.
+enum class Oversize : std::uint8_t {
+    pieces,     ///< delivered in pieces of kPieceBytes
+    over_bound, ///< not delivered: the object bound stands for it (`over_object_bound`, `walk_budget` for a file)
+    refused,    ///< it is not what it was offered as (a key, a foreign DER): no row, no byte, `unreadable_file`
+};
+
+/// The one ruling on an object over kMaxObjectBytes. `head` is the object's first bytes (its first piece) and `total` its
+/// whole length. An object over kMaxPiecedObjectBytes, one within kMaxObjectBytes (it is not pieced) and every kind but a
+/// certificate and a revocation list is `over_bound`: a request never has bytes written, at any size. A certificate or
+/// a list is `pieces` when its opening reads as one (x509_head_admits, crl_head_admits) and `refused` when it does not.
+/// A kind is never taken from a name or a label alone: the caller offers the kind it expects and the opening must agree.
+[[nodiscard]] inline Oversize oversize_ruling(Kind kind, std::span<const unsigned char> head, std::uint64_t total) {
+    if (total <= kMaxObjectBytes || total > kMaxPiecedObjectBytes)
+        return Oversize::over_bound;
+    const auto size = static_cast<std::size_t>(total);
+    switch (kind) {
+    case Kind::x509: return x509_head_admits(head, size) ? Oversize::pieces : Oversize::refused;
+    case Kind::crl: return crl_head_admits(head, size) ? Oversize::pieces : Oversize::refused;
+    default: return Oversize::over_bound;
+    }
+}
+
 /// The part of an object one group delivers when the object is over kMaxObjectBytes: `bytes` are `size` bytes that start at
 /// `offset` of an object of `total` bytes (a piece, `offset` a multiple of kPieceBytes).
 struct Window {

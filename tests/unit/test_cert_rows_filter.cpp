@@ -1261,3 +1261,90 @@ TEST_CASE("cert_rows: an object of exactly 4 MiB is one group, one byte more is 
     for (const auto& r : wa.rows)
         CHECK(r.size() <= cert::kMaxRowBytes);
 }
+
+namespace {
+
+using corpus::cat;
+using corpus::oid_of;
+using corpus::tlv;
+
+Bytes octets_of(std::size_t n) {
+    return Bytes(n, 0x5a);
+}
+
+/// An object built with `make(n)` that is exactly `target` bytes long (n is the size of the one grown element).
+template <class Make>
+Bytes grown_to(std::size_t target, Make make) {
+    std::size_t n = target - 400;
+    for (int i = 0; i < 8; ++i) {
+        Bytes b = make(n);
+        if (b.size() == target)
+            return b;
+        n = n + target - b.size();
+    }
+    FAIL("no element size gives the object size");
+    return {};
+}
+
+Bytes grown_certificate(std::size_t target) {
+    return grown_to(target, [](std::size_t n) {
+        return corpus::synthetic_cert(tlv(0x30, cat({oid_of({0x55, 0x1D, 0x63}), tlv(0x04, octets_of(n))})));
+    });
+}
+
+Bytes grown_list(std::size_t target) {
+    const Bytes alg = tlv(0x30, oid_of({0x2B, 0x65, 0x70}));
+    const Bytes name = tlv(0x30, tlv(0x31, corpus::cn_attr()));
+    const Bytes time = tlv(0x17, Bytes{'2', '6', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z'});
+    return grown_to(target, [&](std::size_t n) {
+        return tlv(0x30, cat({tlv(0x30, cat({tlv(0x02, Bytes{1}), alg, name, time, tlv(0x30, octets_of(n))})), alg,
+                              tlv(0x03, cat({Bytes{0}, Bytes(8, 0x22)}))}));
+    });
+}
+
+std::span<const unsigned char> first_piece(const Bytes& b) {
+    return std::span<const unsigned char>(b).first((std::min)(cert::kPieceBytes, b.size()));
+}
+
+} // namespace
+
+TEST_CASE("cert_rows: an object over 4 MiB is ruled pieces only when its opening reads as the kind it is offered as",
+          "[cert_rows][pieces]") {
+    const Bytes certificate = grown_certificate(5u << 20);
+    const Bytes list = grown_list(5u << 20);
+    REQUIRE(certificate.size() == 5u << 20);
+    REQUIRE(list.size() == 5u << 20);
+    CHECK(cert::oversize_ruling(cert::Kind::x509, first_piece(certificate), certificate.size()) == cert::Oversize::pieces);
+    CHECK(cert::oversize_ruling(cert::Kind::crl, first_piece(list), list.size()) == cert::Oversize::pieces);
+    // the other way round, and a length that is not the object's: the opening does not read as the kind
+    CHECK(cert::oversize_ruling(cert::Kind::crl, first_piece(certificate), certificate.size()) == cert::Oversize::refused);
+    CHECK(cert::oversize_ruling(cert::Kind::x509, first_piece(list), list.size()) == cert::Oversize::refused);
+    CHECK(cert::oversize_ruling(cert::Kind::x509, first_piece(certificate), certificate.size() - 1) == cert::Oversize::refused);
+    // a key under the name of a certificate
+    const Bytes key = tlv(0x30, cat({tlv(0x02, Bytes{0}), tlv(0x30, oid_of({0x2B, 0x65, 0x70})), tlv(0x04, octets_of(5u << 20))}));
+    CHECK(cert::oversize_ruling(cert::Kind::x509, first_piece(key), key.size()) == cert::Oversize::refused);
+    CHECK(cert::oversize_ruling(cert::Kind::crl, first_piece(key), key.size()) == cert::Oversize::refused);
+    // every other kind keeps the bound, however its opening reads: a request never has bytes written
+    for (const auto kind : {cert::Kind::csr, cert::Kind::attr_cert, cert::Kind::ocsp_response, cert::Kind::ctl,
+                            cert::Kind::timestamp_token, cert::Kind::cvc, cert::Kind::ssh_cert, cert::Kind::ssh_key,
+                            cert::Kind::openpgp, cert::Kind::jwk}) {
+        INFO(cert::kind_name(kind));
+        CHECK(cert::oversize_ruling(kind, first_piece(certificate), certificate.size()) == cert::Oversize::over_bound);
+        CHECK(cert::oversize_ruling(kind, first_piece(list), list.size()) == cert::Oversize::over_bound);
+    }
+}
+
+TEST_CASE("cert_rows: the ceiling of an object in pieces is exactly 16 MiB", "[cert_rows][pieces]") {
+    const Bytes at = grown_certificate(cert::kMaxPiecedObjectBytes);
+    REQUIRE(at.size() == cert::kMaxPiecedObjectBytes);
+    CHECK(cert::oversize_ruling(cert::Kind::x509, first_piece(at), at.size()) == cert::Oversize::pieces);
+    CHECK(cert::oversize_ruling(cert::Kind::x509, first_piece(at), at.size() + 1) == cert::Oversize::over_bound);
+    const Bytes list = grown_list(cert::kMaxPiecedObjectBytes);
+    CHECK(cert::oversize_ruling(cert::Kind::crl, first_piece(list), list.size()) == cert::Oversize::pieces);
+    CHECK(cert::oversize_ruling(cert::Kind::crl, first_piece(list), list.size() + 1) == cert::Oversize::over_bound);
+    // the bound below: an object that is not over 4 MiB is never pieced
+    const Bytes within = grown_certificate(cert::kMaxObjectBytes);
+    CHECK(cert::oversize_ruling(cert::Kind::x509, first_piece(within), within.size()) == cert::Oversize::over_bound);
+    const Bytes over = grown_certificate(cert::kMaxObjectBytes + 1);
+    CHECK(cert::oversize_ruling(cert::Kind::x509, first_piece(over), over.size()) == cert::Oversize::pieces);
+}
