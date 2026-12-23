@@ -170,7 +170,7 @@ CORE_MUTANTS = [
         ('"<span class=\\"pill " + std::string{cls}',
          '"<span style=\\"x\\" class=\\"pill " + std::string{cls}')]),
     ("r26-inline-handler", RENDER, [
-        ('type="button" data-ob-action="', 'type="button" onclick="x()" data-ob-action="')]),
+        ('type="button" data-ob-action="', 'type="button" onclick="go" data-ob-action="')]),
     ("r27-action-url-written", RENDER, [
         ('type="button" data-ob-action="',
          'type="button" hx-post="/api/x" data-ob-action="')]),
