@@ -28,8 +28,9 @@ store tests.
      or the claim lock; the step floor and the implausibility bound are one day, never the window;
      the minimum plausible reading is 2000-01-01; the reading is Postgres `now()` in SQL; no pass
      sets an optional hook, a cutoff alignment or a lock wait (the trigger replaces the hook); the
-     file calls the helper; kPruneDrainPasses is 12; and no file of the retention or the store
-     names a process clock.
+     file calls the helper; kPruneDrainPasses is 240, kPruneDrainBudget five minutes and
+     kPayloadOverdueAfter 31 days; and no file of the retention or the store names a process
+     clock.
   3. The two expressions. kPrunableAtSql and kPayloadDroppableAtSql (outbound_request_store.hpp)
      each list exactly the five terminal states and equal the pinned texts below (the first also
      excludes both owed audit flags, the second only a payload already dropped). Each migration
@@ -45,7 +46,13 @@ store tests.
      `YUZU_ASSERT_BACKGROUND_JOB("outbound_request_store.run_retention_prune")`, behind a
      `stop_requested_` check, in the order payload, request, tombstone; no other file under
      server/core/src calls them; and the instance is reset after the preflight thread is joined and
-     before the request store.
+     before the request store. Each of the three drains is one `for` loop whose condition holds, in
+     this order, `drain < kPruneDrainPasses`, `!stop_requested_.load(...)` and
+     `!outbound::drain_budget_spent(std::chrono::steady_clock::now() - <start>)`, with <start> the
+     `const auto` of `std::chrono::steady_clock::now()` set just before that loop; its body breaks
+     on a result other than its own cap (kPayloadDropCapPerPass, kRowPruneCapPerPass,
+     kTombstonePruneCapPerPass). drain_budget_spent compares the elapsed time with
+     kPruneDrainBudget. The clock is read in server.cpp only: no retention or store file names one.
   6. The key lookup that answers from the tombstone is ONE statement: no string literal reads
      dedup_tombstone without also reading `request` and holding `UNION ALL`, and one does. Two
      statements would let a prune that commits between them hide the key.
@@ -82,7 +89,13 @@ PAYLOAD_WINDOW_MS = 30 * DAY_MS
 ROW_WINDOW_MS = 180 * DAY_MS
 TOMBSTONE_WINDOW_MS = 30 * DAY_MS
 MIN_PLAUSIBLE_MS = 946_684_800_000  # 2000-01-01T00:00:00Z
-DRAIN_PASSES = 12
+DRAIN_PASSES = 240
+DRAIN_BUDGET_MS = 5 * 60_000
+PAYLOAD_OVERDUE_MS = 31 * DAY_MS
+# The cap each pass's drain loop compares its result with, by the pass it calls.
+DRAIN_CAPS = {"run_payload_pass": "kPayloadDropCapPerPass",
+              "run_request_pass": "kRowPruneCapPerPass",
+              "run_tombstone_pass": "kTombstonePruneCapPerPass"}
 TERMINAL_STATES = {"delivered", "dead", "cancelled", "expired", "abandoned"}
 # The pinned texts of kPrunableAtSql and kPayloadDroppableAtSql (whitespace is ignored in the
 # comparison).
@@ -784,6 +797,76 @@ def server_block(toks):
     return dict(assert_idx=a, scope=(scope_open, scope_close), header=s, lam=lam)
 
 
+def _drain_loop_problems(toks, call):
+    """Findings for the `for` loop that holds the pass call at toks[call]."""
+    name = base(toks[call].text)
+    who = f"server.cpp: the drain of {name}()"
+    body = enclosing_open(toks, call)
+    if not body or toks[body - 1].text != ")":
+        return [f"{who} is not the body of a for loop"]
+    depth, k = 0, body - 1
+    while k >= 0:
+        if toks[k].text == ")":
+            depth += 1
+        elif toks[k].text == "(":
+            depth -= 1
+            if depth == 0:
+                break
+        k -= 1
+    if k < 1 or toks[k - 1].text != "for":
+        return [f"{who} is not the body of a for loop"]
+    f = k - 1
+    header = toks[k + 1:body - 1]
+    ids = [base(t.text) for t in header if t.kind == "id"]
+    found = []
+    if "kPruneDrainPasses" not in ids:
+        found.append(f"{who} is not bounded by kPruneDrainPasses")
+    if "stop_requested_" not in ids or ("kPruneDrainPasses" in ids
+                                         and ids.index("stop_requested_")
+                                         < ids.index("kPruneDrainPasses")):
+        found.append(f"{who} has no stop_requested_ check after the statement count")
+    spent = [i for i, t in enumerate(header)
+             if t.kind == "id" and base(t.text) == "drain_budget_spent"
+             and i + 1 < len(header) and header[i + 1].text == "(" and i and header[i - 1].text == "!"]
+    # The start is a `const auto <name> = std::chrono::steady_clock::now();` just before the loop.
+    start = None
+    if (f >= 6 and toks[f - 1].text == ";" and toks[f - 2].text == ")" and toks[f - 3].text == "("
+            and toks[f - 4].kind == "id" and toks[f - 4].text.split("::")[-2:] == ["steady_clock", "now"]
+            and toks[f - 5].text == "=" and toks[f - 6].kind == "id"):
+        start = toks[f - 6].text
+    if len(spent) != 1:
+        found.append(f"{who} has no `!drain_budget_spent(...)` condition")
+    else:
+        close = match_close(header, spent[0] + 1)
+        args = header[spent[0] + 2:close]
+        clock = any(t.kind == "id" and t.text.split("::")[-2:] == ["steady_clock", "now"]
+                    for t in args)
+        if not clock or start is None or not any(t.kind == "id" and t.text == start for t in args):
+            found.append(f"{who} does not pass drain_budget_spent the time since the "
+                         "steady_clock reading taken just before the loop")
+        if "stop_requested_" in ids and ids.index("drain_budget_spent") < ids.index(
+                "stop_requested_"):
+            found.append(f"{who} checks the budget before the stop request")
+    close_body = match_close(toks, body)
+    inner = toks[body:close_body]
+    if not any(t.kind == "id" and t.text == "break" for t in inner) or not any(
+            t.kind == "id" and base(t.text) == DRAIN_CAPS[name] for t in inner):
+        found.append(f"{who} does not break on a result other than {DRAIN_CAPS[name]}")
+    return found
+
+
+def _drain_budget_problems(toks):
+    body = function_body(toks, "drain_budget_spent")
+    if body is None:
+        return [f"{RETENTION_HPP}: no drain_budget_spent() function"]
+    inner = toks[body[0]:body[1]]
+    if not (any(t.kind == "id" and base(t.text) == "kPruneDrainBudget" for t in inner)
+            and any(t.text == ">=" for t in inner)):
+        return [f"{RETENTION_HPP}: drain_budget_spent() does not compare the elapsed time "
+                ">= kPruneDrainBudget"]
+    return []
+
+
 def server_problems(server_toks, other_srcs):
     found = []
     block = server_block(server_toks)
@@ -811,6 +894,9 @@ def server_problems(server_toks, other_srcs):
             elif not any(server_toks[k].text == "stop_requested_"
                          for k in range(block["header"], c)):
                 found.append(f"server.cpp: {n}() is not behind a stop_requested_ check")
+    for c in calls:
+        if base(server_toks[c].text) in DRAIN_CAPS:
+            found += _drain_loop_problems(server_toks, c)
     joins = member_call(server_toks, "preflight_runner_thread_", "join")
     resets = member_call(server_toks, "outbound_request_retention_", "reset")
     stores = member_call(server_toks, "outbound_request_store_", "reset")
@@ -820,6 +906,27 @@ def server_problems(server_toks, other_srcs):
     for rel, toks in sorted(other_srcs.items()):
         if call_indices(toks, PASS_NAMES):
             found.append(f"{rel}: calls a retention pass; only server.cpp's job block may")
+    return found
+
+
+def _overdue_problems(store_toks):
+    """The overdue gauge's count is built from the live payload expression (the index's own text)
+    and bound with kPayloadOverdueAfterMs."""
+    body = function_body(store_toks, "payload_overdue_count_sql")
+    if body is None:
+        return [f"{STORE_CPP}: no payload_overdue_count_sql() function"]
+    inner = store_toks[body[0]:body[1]]
+    text = nospace("".join(t.text for t in inner if t.kind == "str"))
+    found = []
+    if not any(t.kind == "id" and base(t.text) == DROPPABLE for t in inner):
+        found.append(f"{STORE_CPP}: payload_overdue_count_sql() does not use {DROPPABLE}")
+    for need in ("ISNOTNULL", "<(EXTRACT(EPOCHFROMnow())*1000)::bigint-$1::bigint",
+                 "octet_length(variables)>0"):
+        if need not in text:
+            found.append(f"{STORE_CPP}: payload_overdue_count_sql() lacks `{need}`")
+    if sum(1 for t in store_toks if t.kind == "id" and base(t.text) == "kPayloadOverdueAfterMs") != 1:
+        found.append(f"{STORE_CPP}: the overdue count is not bound with kPayloadOverdueAfterMs "
+                     "exactly once")
     return found
 
 
@@ -876,11 +983,15 @@ def problems(srcs):
     found += spec_problems(toks(RETENTION_CPP), values)
     if not call_indices(toks(RETENTION_CPP), {"run_clock_guarded_prune"}):
         found.append(f"{RETENTION_CPP}: does not call pg::run_clock_guarded_prune")
-    try:
-        if values.named_int("kPruneDrainPasses") != DRAIN_PASSES:
-            found.append(f"{RETENTION_HPP}: kPruneDrainPasses is not {DRAIN_PASSES}")
-    except ValueError:
-        found.append(f"{RETENTION_HPP}: no kPruneDrainPasses constant")
+    for name, want in (("kPruneDrainPasses", DRAIN_PASSES), ("kPruneDrainBudget", DRAIN_BUDGET_MS),
+                       ("kPayloadOverdueAfter", PAYLOAD_OVERDUE_MS)):
+        try:
+            if values.named_int(name) != want:
+                found.append(f"{RETENTION_HPP}: {name} is not {want}")
+        except ValueError:
+            found.append(f"{RETENTION_HPP}: no {name} constant")
+    found += _drain_budget_problems(toks(RETENTION_HPP))
+    found += _overdue_problems(toks(STORE_CPP))
     for rel in RETENTION_FILES + (STORE_HPP, STORE_CPP):
         for t in toks(rel):
             if t.kind == "id" and PROCESS_CLOCKS & set(t.text.split("::")):
@@ -972,6 +1083,17 @@ std::string migration_v4_sql() {
            droppable + ") IS NOT NULL;";
     return sql;
 }
+std::string payload_overdue_count_sql() {
+    const std::string expr{kPayloadDroppableAtSql};
+    return "SELECT count(*) FROM outbound_request_store.request"
+           " WHERE (" + expr +
+           ") IS NOT NULL AND (" + expr +
+           ") < (EXTRACT(EPOCH FROM now()) * 1000)::bigint - $1::bigint AND "
+           "octet_length(variables) > 0";
+}
+void refresh() {
+    run(payload_overdue_count_sql(), std::to_string(kPayloadOverdueAfterMs));
+}
 constexpr const char* kKeyLookupSql =
     "SELECT id, state, payload_digest FROM ("
     "SELECT 0 AS source, id::text AS id, state, encode(payload_digest, 'hex') AS payload_digest "
@@ -991,6 +1113,7 @@ namespace yuzu::server::outbound {
 inline constexpr std::chrono::milliseconds kPayloadRetention{std::chrono::hours{24 * 30}};
 inline constexpr std::chrono::milliseconds kRowRetention{std::chrono::hours{24 * 180}};
 inline constexpr std::chrono::milliseconds kTombstoneRetention{std::chrono::hours{24 * 30}};
+inline constexpr std::chrono::milliseconds kPayloadOverdueAfter{std::chrono::hours{24 * 31}};
 inline constexpr std::int64_t kPayloadRetentionMs = kPayloadRetention.count();
 inline constexpr std::int64_t kRowRetentionMs = kRowRetention.count();
 inline constexpr std::int64_t kTombstoneRetentionMs = kTombstoneRetention.count();
@@ -999,7 +1122,11 @@ static_assert(kRowRetention >= kPayloadRetention);
 inline constexpr std::int64_t kPayloadDropCapPerPass = 1000;
 inline constexpr std::int64_t kRowPruneCapPerPass = 1000;
 inline constexpr std::int64_t kTombstonePruneCapPerPass = 5000;
-inline constexpr int kPruneDrainPasses = 12;
+inline constexpr int kPruneDrainPasses = 240;
+inline constexpr std::chrono::milliseconds kPruneDrainBudget{std::chrono::minutes{5}};
+[[nodiscard]] constexpr bool drain_budget_spent(std::chrono::nanoseconds elapsed) noexcept {
+    return elapsed >= kPruneDrainBudget;
+}
 class OutboundRequestRetention {
 public:
     int run_payload_pass();
@@ -1101,19 +1228,31 @@ class ServerImpl {
                 tick % kEveryNTicks == 1) {
                 try {
                     YUZU_ASSERT_BACKGROUND_JOB("outbound_request_store.run_retention_prune");
+                    const auto payload_drain_start = std::chrono::steady_clock::now();
                     for (int d = 0; d < outbound::kPruneDrainPasses &&
-                                    !stop_requested_.load(std::memory_order_acquire); ++d) {
-                        if (outbound_request_retention_->run_payload_pass() <= 0)
+                                    !stop_requested_.load(std::memory_order_acquire) &&
+                                    !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
+                                                                  payload_drain_start);
+                         ++d) {
+                        if (outbound_request_retention_->run_payload_pass() != outbound::kPayloadDropCapPerPass)
                             break;
                     }
+                    const auto request_drain_start = std::chrono::steady_clock::now();
                     for (int d = 0; d < outbound::kPruneDrainPasses &&
-                                    !stop_requested_.load(std::memory_order_acquire); ++d) {
-                        if (outbound_request_retention_->run_request_pass() <= 0)
+                                    !stop_requested_.load(std::memory_order_acquire) &&
+                                    !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
+                                                                  request_drain_start);
+                         ++d) {
+                        if (outbound_request_retention_->run_request_pass() != outbound::kRowPruneCapPerPass)
                             break;
                     }
+                    const auto tombstone_drain_start = std::chrono::steady_clock::now();
                     for (int d = 0; d < outbound::kPruneDrainPasses &&
-                                    !stop_requested_.load(std::memory_order_acquire); ++d) {
-                        if (outbound_request_retention_->run_tombstone_pass() <= 0)
+                                    !stop_requested_.load(std::memory_order_acquire) &&
+                                    !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
+                                                                  tombstone_drain_start);
+                         ++d) {
+                        if (outbound_request_retention_->run_tombstone_pass() != outbound::kTombstonePruneCapPerPass)
                             break;
                     }
                 } catch (const std::exception& e) {
@@ -1298,7 +1437,12 @@ class SelfTest(unittest.TestCase):
         self.check(rc, "kImplausibilityBoundMs = 86'400'000", "kImplausibilityBoundMs = 7 * 86'400'000")
         self.check(rc, "kBigStepFloorMs = 86'400'000", "kBigStepFloorMs = 2'592'000'000")
         self.check(rc, "kMinPlausibleReadingMs = 946'684'800'000", "kMinPlausibleReadingMs = 0")
-        self.check(rh, "kPruneDrainPasses = 12", "kPruneDrainPasses = 120")
+        self.check(rh, "kPruneDrainPasses = 240", "kPruneDrainPasses = 12")
+        self.check(rh, "kPruneDrainPasses = 240", "kPruneDrainPasses = 2400")
+        self.check(rh, "kPruneDrainBudget{std::chrono::minutes{5}}",
+                   "kPruneDrainBudget{std::chrono::hours{5}}")
+        self.check(rh, "kPayloadOverdueAfter{std::chrono::hours{24 * 31}}",
+                   "kPayloadOverdueAfter{std::chrono::hours{24 * 30}}")
 
     def test_each_pass_alone_is_pinned(self):
         for fn in ("payload_spec", "request_spec", "tombstone_spec"):
@@ -1538,17 +1682,66 @@ class SelfTest(unittest.TestCase):
         m = dict(self.good)  # every stop check gone
         m[ss] = GOOD_SERVER_CPP.replace("!stop_requested_.load(std::memory_order_acquire)", "true")
         self.assertTrue(problems(m))
-        m[ss] = GOOD_SERVER_CPP.replace(  # only the loop checks gone: the gate still stands
-            "&&\n                                    !stop_requested_.load(std::memory_order_acquire); ++d)",
-            "; ++d)")
-        self.assertEqual(problems(m), [])
+        m[ss] = GOOD_SERVER_CPP.replace(  # the loops' own stop checks gone: the loop shape is pinned
+            "!stop_requested_.load(std::memory_order_acquire) &&\n"
+            "                                    !outbound::drain_budget_spent",
+            "!outbound::drain_budget_spent")
+        self.assertTrue(problems(m))
         self.check(ss, "} catch (const std::exception& e) {",
                    "} catch (const std::exception& e) {\n outbound_request_retention_->run_request_pass();")
         self.check(ss, "} catch (const std::exception& e) {",
                    "} catch (const std::exception& e) {\n outbound_request_retention_->run_payload_pass();")
-        self.check(ss, "outbound_request_retention_->run_tombstone_pass() <= 0", "true")
-        self.check(ss, "outbound_request_retention_->run_payload_pass() <= 0", "true")
+        self.check(ss, "outbound_request_retention_->run_tombstone_pass() != outbound::kTombstonePruneCapPerPass",
+                   "true")
+        self.check(ss, "outbound_request_retention_->run_payload_pass() != outbound::kPayloadDropCapPerPass",
+                   "true")
         self.check(ss, "preflight_runner_thread_ = std::thread(", "other_thread_ = std::thread(")
+
+    # 5 (the drain loops)
+    def test_each_drain_loop_is_pinned(self):
+        ss = SERVER_CPP
+        for name, cap in (("payload", "kPayloadDropCapPerPass"), ("request", "kRowPruneCapPerPass"),
+                          ("tombstone", "kTombstonePruneCapPerPass")):
+            start = f"{name}_drain_start"
+            budget = (f"&&\n                                    !outbound::drain_budget_spent("
+                      f"std::chrono::steady_clock::now() -\n"
+                      f"                                                                  {start})")
+            self.assertEqual(GOOD_SERVER_CPP.count(budget), 1, name)
+            self.check(ss, budget, "")  # the budget check removed
+            self.check(ss, budget, "&& true")
+            self.check(ss, "std::chrono::steady_clock::now() -\n"
+                       f"                                                                  {start}",
+                       f"std::chrono::nanoseconds{{0}} - {start}")  # no clock read in the test
+            self.check(ss, f"const auto {start} = std::chrono::steady_clock::now();",
+                       f"const auto {start} = 0;")  # a start that is not a clock reading
+            self.check(ss, f"const auto {start} = std::chrono::steady_clock::now();", "")
+            self.check(ss, f"run_{name}_pass() != outbound::{cap}", f"run_{name}_pass() <= 0")
+            self.check(ss, f"run_{name}_pass() != outbound::{cap}", f"run_{name}_pass() != 1000")
+        # the budget before the stop request
+        m = dict(self.good)
+        m[ss] = GOOD_SERVER_CPP.replace(
+            "!stop_requested_.load(std::memory_order_acquire) &&\n"
+            "                                    !outbound::drain_budget_spent(std::chrono::steady_clock::now() -\n"
+            "                                                                  payload_drain_start)",
+            "!outbound::drain_budget_spent(std::chrono::steady_clock::now() -\n"
+            "                                                                  payload_drain_start) &&\n"
+            "                                    !stop_requested_.load(std::memory_order_acquire)")
+        self.assertNotEqual(m[ss], GOOD_SERVER_CPP)
+        self.assertTrue(problems(m))
+        m[ss] = GOOD_SERVER_CPP.replace("d < outbound::kPruneDrainPasses &&", "d < 1000 &&", 1)
+        self.assertTrue(problems(m))
+
+    def test_the_budget_test_and_the_overdue_count(self):
+        rh = RETENTION_HPP
+        self.check(rh, "return elapsed >= kPruneDrainBudget;", "return false;")
+        self.check(rh, "return elapsed >= kPruneDrainBudget;", "return elapsed >= std::chrono::hours{5};")
+        sc = STORE_CPP
+        self.check(sc, "octet_length(variables) > 0", "true")
+        self.check(sc, "octet_length(variables) > 0", "octet_length(variables) >= 0")
+        self.check(sc, ") IS NOT NULL AND (", ") AND (")
+        self.check(sc, "const std::string expr{kPayloadDroppableAtSql};", 'const std::string expr{"state = 1"};')
+        self.check(sc, "std::to_string(kPayloadOverdueAfterMs)", "std::to_string(0)")
+        self.check(sc, "- $1::bigint", "- 0::bigint")
 
     def test_the_drain_order(self):
         ss = SERVER_CPP

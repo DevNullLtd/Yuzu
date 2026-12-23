@@ -226,6 +226,8 @@ the detail: `GET /api/v1/outbound/requests?state=<state>` (or `list_outbound_req
 | `YuzuOutboundCredentialRefused` | warning | a credential was refused or could not be opened in the last 30 minutes | [A credential was refused](#a-credential-was-refused) |
 | `YuzuOutboundRetentionPassFailed` | warning | a retention pass ended `error` in the last hour | [Retention is not deleting](#retention-is-not-deleting) |
 | `YuzuOutboundRetentionDeclined` | info | a retention pass was declined by the clock guard or for want of a clock reading in the last 24 hours | [Retention is not deleting](#retention-is-not-deleting) |
+| `YuzuOutboundRetentionPayloadsOverdue` | warning | ended requests still hold their variable values more than 31 days after they ended, for 6 hours | [Variable values are overdue](#variable-values-are-overdue) |
+| `YuzuOutboundRetentionLockHeld` | warning | passes of one target ended `lock_held` at least five times in 6 hours, summed over replicas (with one blocked replica, nearly every hourly pass of that target on it) | [Retention is waiting on a locked row](#retention-is-waiting-on-a-locked-row) |
 
 The counters behind the alerts that count events are created at 0 at start-up. An event in the
 first scrape interval after a restart is therefore not seen by them; the alerts that read a gauge
@@ -364,20 +366,90 @@ when it began.
   ended requests; `request`, which deletes ended requests; `tombstone`, which deletes dedup records)
   ended `error` (it rolled back and nothing was changed), or the clock guard declined it
   (`declined_clock`, or `declined_bootstrap` when there was no stored clock reading yet). A declined
-  pass changes nothing and the next identical pass runs; a repeated decline means the clock readings
-  look wrong.
+  pass changes nothing and the next identical pass runs. A decline is expected after a first pass
+  with no stored clock reading, and on a quiet table: when no request has ended for 30 days, every
+  request that still holds its variable values is already due, so the `payload` pass declines once
+  (`wipe`) and the next hour's pass runs. A decline that repeats hour after hour, or one with the
+  reason `bad_state`, means the clock readings look wrong (see Read).
 - **Read.** `yuzu_server_outbound_retention_passes_total{target,result}`,
   `yuzu_server_outbound_retention_deleted_total{target}`,
   `yuzu_server_outbound_retention_payloads_dropped_total`,
   `yuzu_server_outbound_retention_declines_total{target,reason}` and
   `yuzu_server_outbound_tombstones`; the server log of the replica that counted it, which names the
-  pass and the reason of each decline. A `reason` of `bad_state` means the stored clock reading was
-  ahead of the database clock or unusable (the clock stepped back); `wipe` and `no_anchor` are the
-  expected declines after a quiet table or a first pass.
+  pass and the reason of each decline. The `reason` tells what the guard saw:
+  - `no_anchor`: no stored clock reading yet. Expected on a first pass.
+  - `wipe`: every dated row was due at once, as after a quiet table. Expected once, then the next
+    pass runs.
+  - `step`: a day or more passed since the previous pass while rows were due. Expected after the
+    server was stopped for a day or more.
+  - `bad_state`: the stored clock reading was ahead of the database clock or unusable (the clock
+    stepped back).
+- **A forward jump of the database clock.** A `step` decline followed by a `wipe` decline in the
+  next hour, with no server stop before them, is the signature of the database host's clock
+  jumping forward by about the window or more. The pass after those two acts on the new time: the
+  `payload` pass removes the variable values of requests that are not yet 30 days old by their
+  real age, and that cannot be undone (the `request` and `tombstone` passes delete likewise). If
+  you see this pair and the host clock is wrong, fix the clock, or stop the server replicas, before
+  the next pass; restore from a backup taken before the jump if values were already removed. A
+  `step` decline after the server was stopped for a day or more is expected.
 - **Do.** For `error`, read the log for the cause (a lock wait is counted as `lock_held`, not as
-  `error`). For a decline, check the server's clock and the time since the last pass. Until
-  retention runs again, ended requests stay in the table and keep their variable values; that costs
-  storage and keeps personal values longer, not queue capacity.
+  `error`; see [Retention is waiting on a locked row](#retention-is-waiting-on-a-locked-row)). For a
+  decline, check the database host's clock and the time since the last pass. Until retention runs
+  again, ended requests stay in the table and keep their variable values; that costs storage and
+  keeps personal values longer, not queue capacity.
+- **If the server will not start with a schema refusal.** The server checks the request store at
+  start and refuses to start, naming the cause in the log, when the `payload_dropped_at` column is
+  missing, the check `request_payload_drop_needs_end` is missing or not validated, the index
+  `request_payload_drop_idx` is missing, invalid or not partial, or one of the earlier objects of the
+  store (the dedup record table, its trigger, the cascade, the retention index) is missing. Nothing is
+  changed for you. Restore the database from a backup, or recreate the named object with the
+  definition migration 4 gives it (the migration text is in the source,
+  `server/core/src/outbound_request_store.cpp`), then start the server again. Do not start an older
+  build against this database (see [upgrading](user-manual/upgrading.md)).
+
+### Variable values are overdue
+
+`YuzuOutboundRetentionPayloadsOverdue`.
+
+- **Meaning.** The gauge `yuzu_server_outbound_retention_payloads_overdue` counts ended requests
+  that still hold variable values more than 31 days after they ended: the 30-day window plus one day
+  for the hourly pass to reach them. In a healthy deployment it is 0. The alert fires when it has
+  been above 0 for 6 hours. The values are kept longer than promised, and nothing else is wrong with
+  the requests. The gauge is read from the database, so every replica reports the same figure.
+- **Read.** The `payload` series of `yuzu_server_outbound_retention_passes_total{target,result}` and
+  of `yuzu_server_outbound_retention_declines_total{target,reason}`, and
+  `yuzu_server_outbound_retention_payloads_dropped_total`, on every replica; the server log. If
+  `payloads_dropped_total` is rising and the gauge is falling, a backlog is draining and needs no
+  action (for example after the server was stopped for days). If passes end `error`, `lock_held` or
+  a repeated decline, go to the section for that result. If no replica is running at all, nothing
+  removes values.
+- **Do.** Fix the cause the series name. A pass drains up to 240 statements of 1,000 requests each
+  hour, in at most 5 minutes (checked between statements, so a statement that has started is not
+  cut short). That is a design bound, not a measurement. The paced sender completes at most about
+  57,600 requests an hour by sending (at most 4 workers, each connection paced at 250 ms between
+  sends), but requests also end without a send (expiry by the sender's housekeeping pass, at most
+  20 requests per pass, denial and operator cancel), so the bound does not cover every way a
+  request ends. If values fall behind for any reason (a slow database, a failing pass, a high rate
+  of ended requests), the overdue gauge and this alert are the signal.
+
+### Retention is waiting on a locked row
+
+`YuzuOutboundRetentionLockHeld`.
+
+- **Meaning.** A retention pass ended `lock_held`: a statement of the pass waited for a row lock
+  that another transaction held, ran out the pool's lock wait, and the pass rolled back whole. The
+  `payload` pass selects its batch with `FOR UPDATE SKIP LOCKED`, so a request row that another
+  transaction holds is skipped and taken on a later pass; a locked request row does not produce
+  this result for that pass. The `request` and `tombstone` passes have no such skip and wait on a
+  locked row. One occasional `lock_held`, for example while another
+  replica's pass overlaps, is not an alarm: the alert fires only when passes of one target end `lock_held` at least five times in 6 hours. A drain ends at its first failed pass, so one replica records at most one such result an hour for a target. The rule sums over replicas, so that per-hour reasoning holds per replica: with one blocked replica, five in 6 hours means nearly every hourly pass of that target on it is blocked for the same reason, and with several blocked replicas the alert fires sooner (for example two replicas blocked three times each in 6 hours).
+- **Read.** `yuzu_server_outbound_retention_passes_total{target,result="lock_held"}` by `target`;
+  the server log line of the replica that counted it, which names the stage and how long the lock
+  was held. In the database, `pg_stat_activity` and `pg_locks` show the transaction holding the
+  lock (look for a session idle in transaction on the `request` table).
+- **Do.** End or fix the session that holds the lock (an operator's open transaction, a long
+  report or a stuck migration job). The next hourly pass then runs. Until it does, the pass that
+  was blocked changes nothing, and values and requests stay in the table.
 
 ## What the audit trail records
 

@@ -21563,19 +21563,25 @@ private:
                 // days after it ended, the row and its attempt records are deleted 180 days after
                 // it ended, then its dedup tombstone is deleted 30 days after the row went.
                 // Hourly, on its own tick constant, in that order (payload, request, tombstone).
-                // Each drain repeats a pass that changed a full cap, at most kPruneDrainPasses
-                // times; any other result (under the cap, a decline, an error) ends it until the
-                // next hour. ReplicaSafe, no leader_gate call: the guard's
+                // Each drain repeats a pass that changed a full cap and ends at the first of: a
+                // result that is not a full cap (under the cap, a decline, an error), a stop
+                // request, kPruneDrainPasses statements, or kPruneDrainBudget spent, counted on a
+                // steady clock from the drain's own first statement. What a drain leaves is
+                // taken on the next hour. ReplicaSafe, no leader_gate call: the guard's
                 // advisory lock lets one replica win a tick. stop() joins this thread before it
-                // resets the retention object, and a stop request ends a drain.
+                // resets the retention object.
                 constexpr int kOutboundRetentionPruneEveryNTicks = 60; // ~1h at 60s/tick
                 if (outbound_request_retention_ &&
                     !stop_requested_.load(std::memory_order_acquire) &&
                     tick % kOutboundRetentionPruneEveryNTicks == 1) {
                     try {
                         YUZU_ASSERT_BACKGROUND_JOB("outbound_request_store.run_retention_prune");
-                        for (int drain = 0; drain < outbound::kPruneDrainPasses &&
-                                            !stop_requested_.load(std::memory_order_acquire);
+                        const auto payload_drain_start = std::chrono::steady_clock::now();
+                        for (int drain = 0;
+                             drain < outbound::kPruneDrainPasses &&
+                             !stop_requested_.load(std::memory_order_acquire) &&
+                             !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
+                                                           payload_drain_start);
                              ++drain) {
                             const int dropped = outbound_request_retention_->run_payload_pass();
                             if (dropped < 0)
@@ -21584,8 +21590,12 @@ private:
                             if (dropped != outbound::kPayloadDropCapPerPass)
                                 break;
                         }
-                        for (int drain = 0; drain < outbound::kPruneDrainPasses &&
-                                            !stop_requested_.load(std::memory_order_acquire);
+                        const auto request_drain_start = std::chrono::steady_clock::now();
+                        for (int drain = 0;
+                             drain < outbound::kPruneDrainPasses &&
+                             !stop_requested_.load(std::memory_order_acquire) &&
+                             !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
+                                                           request_drain_start);
                              ++drain) {
                             const int pruned = outbound_request_retention_->run_request_pass();
                             if (pruned < 0)
@@ -21594,8 +21604,12 @@ private:
                             if (pruned != outbound::kRowPruneCapPerPass)
                                 break;
                         }
-                        for (int drain = 0; drain < outbound::kPruneDrainPasses &&
-                                            !stop_requested_.load(std::memory_order_acquire);
+                        const auto tombstone_drain_start = std::chrono::steady_clock::now();
+                        for (int drain = 0;
+                             drain < outbound::kPruneDrainPasses &&
+                             !stop_requested_.load(std::memory_order_acquire) &&
+                             !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
+                                                           tombstone_drain_start);
                              ++drain) {
                             const int pruned = outbound_request_retention_->run_tombstone_pass();
                             if (pruned < 0)

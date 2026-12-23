@@ -283,10 +283,25 @@ are never changed or deleted.
   ([clock-guarded retention](clock-guarded-retention.md), which records the part-by-part decisions in
   its adoption register), each with its own stored clock reading. Each pass takes a database advisory
   lock first, so one replica runs it at a time, and reads the database clock in the statement; no
-  server clock value is used. A pass changes at most 1,000 requests (removing values or deleting) or
-  deletes at most 5,000 dedup records. Each hour a replica runs up to 12 passes of each kind in a row
-  and stops at the first one that changes fewer than that cap, so a backlog drains over several
-  hours. A pass that finds an implausible clock declines and changes nothing (see below).
+  server clock value is used. A statement changes at most 1,000 requests (removing values or
+  deleting) or deletes at most 5,000 dedup records. Each hour a replica runs the statements of each
+  kind in a row until one changes fewer than that cap, the server is stopping, 240 statements have
+  run, or 5 minutes have passed since the first statement of that pass (checked between
+  statements, so a statement that has started is not cut short). A backlog the bounds do not cover
+  drains over later hours. A pass that finds an implausible clock declines and changes nothing (see
+  below).
+- **The ceiling, as a design statement.** Each hour a pass changes at most 240 statements of 1,000
+  requests (240,000 requests), or fewer when the 5 minute budget is spent first; this holds for each
+  of the two request passes. The sender completes at most about 57,600 requests an hour by sending
+  (at most 4 sender workers, each connection paced at 250 ms between sends); that is the paced
+  sender's reachable maximum only. A request also ends without a send, by expiry in the sender's
+  housekeeping pass (at most 20 requests per pass), by denial, or by operator cancel, and the
+  figure does not bound those, so the ceiling is not a bound on every way a request ends. This is
+  arithmetic from the constants, not a measurement. The gauge
+  `yuzu_server_outbound_retention_payloads_overdue` is the signal if values fall behind for any
+  reason, such as a slow database, a failing pass or a high rate of ended requests: it counts ended requests that still hold their variable values more
+  than 31 days after they ended, and the sample alert `YuzuOutboundRetentionPayloadsOverdue` reads
+  it (see the [runbook](outbound-runbook.md#variable-values-are-overdue)).
 - **A first or quiet pass can decline.** The guard declines a pass, with one warning in the log
   naming the pass and the reason, when it has no stored clock reading and rows are already old enough
   to change, when a day or more has passed since the previous pass and rows are due (a server that
@@ -331,8 +346,12 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   shared clock guard's design for every store that uses it. Keep the database host's clock
   synchronised, and treat a `declined_clock` warning as a prompt to check that clock before the
   next hourly pass.
-- **Backups and logs outlive the delete.** A deleted row remains in database backups and in the
-  write-ahead log until those expire; the deployment's backup policy applies.
+- **Backups and logs outlive the delete.** A deleted row, and the variable values of a request
+  whose values were removed, remain in database backups and in the write-ahead log until those
+  expire, and PostgreSQL keeps the earlier version of an updated row until vacuum reclaims it; the
+  deployment's backup policy applies.
+- **There is no earlier delete.** No route or tool deletes a single request before its 180 days
+  have passed; the windows are fixed in the build.
 - **A caller key is stored in the clear**, on the request and then on its dedup record. A caller key
   must not carry personal data.
 - **Attempt records go with the request,** 180 days after it ended. The audit store keeps the `outbound.request.*` audit rows on
@@ -403,9 +422,9 @@ connection, pack or definition): `yuzu_server_outbound_requests_total{state}`,
 `yuzu_server_outbound_oldest_due_age_seconds` (seconds the oldest due, unexpired `pending` or
 `retry_wait` request has waited, 0 when none; it is how a sender that is not claiming shows) and the counter
 `yuzu_server_outbound_operator_actions_total{action,result}`. The queue depth gauges and the three gauges above
-are read again every 30 seconds on each replica, and so are the depth gauges of the five ended states
-(see Known limits). A read of the store that fails (`get`,
-`list_by_state`, `count_queue`) is counted in
+are read again every 30 seconds on each replica, and so are the depth gauges of the five ended
+states (see Known limits) and the gauge `yuzu_server_outbound_retention_payloads_overdue` (below). A
+read of the store that fails (`get`, `list_by_state`, `count_queue`) is counted in
 `yuzu_server_outbound_request_read_degrade_total{reason}` (`store_not_open`, `pool_acquire_timeout`
 or `query_error`, pre-seeded at 0). `/health` and `/readyz` report the store as
 `outbound_request_store`.
@@ -423,6 +442,11 @@ series are created at 0 at start-up.
 - `yuzu_server_outbound_retention_deleted_total{target}`: rows deleted.
 - `yuzu_server_outbound_retention_payloads_dropped_total`: requests whose variable values were
   removed.
+- `yuzu_server_outbound_retention_payloads_overdue`: a gauge of ended requests that still hold
+  their variable values more than 31 days after they ended (the 30-day window plus one day of
+  slack), read about every 30 seconds on each replica from the database and created at 0. A healthy
+  deployment reads 0; a value that stays above 0 means the `payload` pass is behind or failing (see
+  the runbook).
 - `yuzu_server_outbound_retention_declines_total{target,reason}`: passes the clock guard declined, by
   `reason`: `no_anchor` (no stored clock reading yet), `wipe` (every dated row was due), `step` (a day
   or more since the previous pass) or `bad_state` (the stored reading was ahead of the database clock

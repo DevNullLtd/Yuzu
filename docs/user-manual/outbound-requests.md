@@ -83,7 +83,11 @@ written to the audit row.
   `yuzu_server_outbound_needs_resolution` and
   `yuzu_server_outbound_needs_resolution_oldest_age_seconds` (see [metrics](metrics.md)), and the
   retention series `yuzu_server_outbound_retention_passes_total{target,result}`,
-  `yuzu_server_outbound_retention_deleted_total{target}` and `yuzu_server_outbound_tombstones`.
+  `yuzu_server_outbound_retention_deleted_total{target}`,
+  `yuzu_server_outbound_retention_payloads_dropped_total`,
+  `yuzu_server_outbound_retention_declines_total{target,reason}`, `yuzu_server_outbound_tombstones`
+  and the gauge `yuzu_server_outbound_retention_payloads_overdue` (ended requests that still hold
+  their variable values more than 31 days after they ended; 0 when retention keeps up).
 - The audit actions `outbound.request.submit`, `outbound.request.cancel` and `outbound.request.resolve` are written for each submit, cancel and resolve (see [audit log](audit-log.md)).
 - A read shows `audit_pending`: the audit row for the latest finished attempt is not yet confirmed.
   It is advisory, not a delivery state.
@@ -126,7 +130,10 @@ leader and are dropped by a restart or a change of leader. The
 
 A request keeps its variable values in Postgres in clear text until they are removed. A request that
 has ended (delivered, dead, cancelled, expired or abandoned) loses its variable values 30 days after
-it ended. Its other fields (its state, outcome, reason, vendor reference, submitter, token id, caller
+it ended, at the first successful hourly pass after day 30 that reaches it. A declined pass, a failed pass,
+a backlog above one hour's cap, or a request another transaction holds at that moment (the pass skips it and takes it on a later one) can make the removal later; the gauge `yuzu_server_outbound_retention_payloads_overdue`
+and the alert `YuzuOutboundRetentionPayloadsOverdue` (a sample rule) show it when it is more than a
+day late. Its other fields (its state, outcome, reason, vendor reference, submitter, token id, caller
 key, connection, definition and payload digest) and its attempt records are kept until the request is
 deleted, 180 days after it ended. A request whose variable values were removed cannot be sent again.
 A request that has not ended is never changed or deleted, however old. For a request submitted with
@@ -137,12 +144,18 @@ A request id stays readable until the request is deleted and then answers not fo
 210 days after the request ended the same caller key is free again; the hourly pass, a declined pass
 or a backlog can make it later.
 
-Deleted rows remain in database backups and write-ahead log until those expire, so your backup policy
-applies. A caller key is stored in the clear; do not put personal data in one. Credentials are never
+Removed values and deleted rows remain in database backups and write-ahead log until those expire,
+and PostgreSQL keeps the earlier version of an updated row until vacuum reclaims it, so your backup
+policy applies. No route or tool deletes a single request before its 180 days have passed. A caller key is stored in the clear; do not put personal data in one. Credentials are never
 stored in a request. Reads never return the variables.
 
 Three passes run every hour on every replica: one removes variable values, one deletes requests and
-one deletes dedup records. When a pass has no stored clock reading, or after the server was stopped
+one deletes dedup records. Each pass handles up to 1,000 requests (5,000 dedup records) at a time, up
+to 240 times an hour or 5 minutes, whichever comes first. The sender completes at most about
+57,600 requests an hour by sending (a design figure from its worker count and pacing, not a
+measurement), but requests also end without a send (expiry, denial, operator cancel), so the limit
+is not a bound on every way a request ends. If values fall behind for any reason, the overdue gauge
+and its alert are the signal. When a pass has no stored clock reading, or after the server was stopped
 for a day or more with requests then due, the first pass can decline with a warning in the log and
 change nothing; the next pass runs, or the one after it when every ended request (one whose audit
 row is written) is already old enough to change. There is nothing to configure and no switch.

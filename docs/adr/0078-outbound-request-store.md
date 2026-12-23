@@ -127,8 +127,9 @@ request is kept in the `dedup_tombstone` table.
    records, through the shared clock-guarded prune helper, hourly on every replica, in that order
    (the helper takes a transaction-scoped advisory lock and reads the Postgres clock in the
    statement). Each has its own stored clock reading, fact set and advisory lock, so a decline in one
-   never marks another. The seven parts and the caps (1,000, 1,000 and 5,000 rows a pass, at most 12
-   passes an hour) are decided and recorded in the adoption register of
+   never marks another. The seven parts and the caps (1,000, 1,000 and 5,000 rows a statement; each hour a pass runs
+   statements until one changes fewer rows than its cap, the server is stopping, 240 statements have
+   run or 5 minutes have passed since its first statement) are decided and recorded in the adoption register of
    `docs/clock-guarded-retention.md`; a missing stored clock reading declines the first pass that finds
    rows due, and the next pass drains (or the one after it when every dated row is due).
 6. **Counters.** `yuzu_server_outbound_retention_passes_total{target,result}` (`target` gains
@@ -162,6 +163,6 @@ request is kept in the `dedup_tombstone` table.
    deleted requests.
 
 Accepted limits: the identity fields and the payload digest stay on a request for 180 days after it
-ended, 150 days longer than its variable values; a request id is readable for 180 days; deleted rows remain in database backups and write-ahead log until those expire; a caller
+ended, 150 days longer than its variable values; a request id is readable for 180 days; removed values and deleted rows remain in database backups and write-ahead log until those expire, and PostgreSQL keeps the earlier version of an updated row until vacuum reclaims it; a caller
 key is stored in the clear on the request and then on its record, so a caller key must not carry
 personal data; a request whose audit row stays owed is not deleted.

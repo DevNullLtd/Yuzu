@@ -6,9 +6,10 @@ from it and the queue gauge refresh.
 
 Each mutant is one patch (or a few, on different files) applied to a COPY of the server sources in
 a fresh temporary directory. The sources under test (the retention and the store, and the shared
-clock-guard helper) and the two test files (the retention cases and the request store cases) are
-compiled with the compile commands of an existing build directory, the runner's own main, and
-linked against that build's libraries; only those objects come from the copy. The real files are
+clock-guard helper) and the three test files (the retention cases, the request store cases and
+the helper's cases) are compiled with the compile commands of an existing build directory, the
+runner's own main, and linked against that build's libraries; only those objects come from the
+copy. The real files are
 only ever read: their SHA-256 is checked before and after.
 
   * The unmodified copy (baseline) must pass, run at least one case and skip none.
@@ -80,7 +81,8 @@ SOURCES = tuple(f"{SRC}/{n}.cpp" for n in ("outbound_request_retention", "outbou
                                            "pg/pg_retention_guard"))
 TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(
     f"tests/unit/server/{n}.cpp" for n in ("test_outbound_request_retention",
-                                           "test_outbound_request_store"))
+                                           "test_outbound_request_store",
+                                           "test_pg_retention_guard"))
 
 RET_HPP, RET_CPP = "outbound_request_retention.hpp", "outbound_request_retention.cpp"
 STORE_HPP, STORE_CPP = "outbound_request_store.hpp", "outbound_request_store.cpp"
@@ -150,6 +152,24 @@ def edit_sql_const(name, edit):
             raise ValueError(f"the edit of {name} changed nothing")
         return text[:value[0].pos] + 'R"MUT(' + new + ')MUT"' + text[value[-1].end:]
     return fn
+
+
+def drop_literal(literal, replacement='""'):
+    """Replace the one string literal token whose text is exactly `literal` with the C++ text
+    `replacement` (an empty literal by default). Comments are not tokens, so a comment that holds
+    the same words is not an anchor."""
+    def fn(text):
+        hits = [t for t in G.tokenize(text) if t.kind == "str" and t.text == literal]
+        if len(hits) != 1:
+            raise ValueError(f"anchor found {len(hits)} times: {literal!r}")
+        return text[:hits[0].pos] + replacement + text[hits[0].end:]
+    return fn
+
+
+def remove_budget_check(name):
+    """The `&& !outbound::drain_budget_spent(... <name>_drain_start)` term of one drain loop."""
+    return sub_once(r"\s*&&\s*!\s*outbound::drain_budget_spent\(\s*std::chrono::steady_clock::now\(\)"
+                    r"\s*-\s*" + name + r"_drain_start\s*\)", "")
 
 
 def _spec_field(text, target, field):
@@ -405,10 +425,10 @@ MUTANTS = [
         ((GUARD_CPP,), replace_once('update_mode ? "UPDATE "', 'false ? "UPDATE "'), True)]),
     # 42 update mode drops the LIMIT (the delete keeps it)
     ("42-helper-update-mode-drops-the-limit", [
-        ((GUARD_CPP,), replace_once(
-            '" < $1::bigint LIMIT $2::integer) RETURNING 1")',
-            '(update_mode ? " < $1::bigint AND $2::integer > 0) RETURNING 1" : '
-            '" < $1::bigint LIMIT $2::integer) RETURNING 1"))'), True)]),
+        ((GUARD_CPP,), drop_literal(
+            " < $1::bigint LIMIT $2::integer",
+            '(update_mode ? " < $1::bigint AND $2::integer > 0" : '
+            '" < $1::bigint LIMIT $2::integer")'), True)]),
     # 43 update mode runs the statement on a pass the anomaly check declined
     ("43-helper-update-mode-runs-on-a-declined-pass", [
         ((GUARD_CPP,), sub_once(r"declined = true;\s*return true;[^\n]*",
@@ -429,6 +449,30 @@ MUTANTS = [
     # 53 enqueue refreshes every state again (the full count of the whole table per write)
     ("53-enqueue-refreshes-every-state", [
         ((STORE_CPP,), sub_once(ENQUEUE_REFRESH, r"\1refresh_depth_gauges();"), True)]),
+
+    # --- the drain bound, the row lock and the overdue gauge ---
+    # 70 the drain ceiling back at 12 statements
+    ("70-drain-ceiling-back-to-12", [((RET_HPP, RET_CPP), set_const("kPruneDrainPasses", "12"), True)]),
+    # 71 the budget is never spent
+    ("71-drain-budget-never-spent", [
+        ((RET_HPP,), replace_once("return elapsed >= kPruneDrainBudget;", "return false;"), True)]),
+    # 72 the update-mode capped subselect no longer skips a row another transaction holds
+    ("72-helper-update-mode-without-skip-locked", [
+        ((GUARD_CPP,), drop_literal(" FOR UPDATE SKIP LOCKED"), True)]),
+    # 73 the overdue count takes every ended row past the window start (no threshold)
+    ("73a-overdue-without-the-threshold", [
+        ((STORE_CPP,), replace_once("- $1::bigint AND", "- 0::bigint AND"), True)]),
+    # 73b the overdue count takes a row whose variables are already empty
+    ("73b-overdue-counts-empty-variables", [
+        ((STORE_CPP,), replace_once('"octet_length(variables) > 0"', '"true"'), True)]),
+    # 73c the overdue count takes the threshold from the payload window (30 days, not 31)
+    ("73c-overdue-threshold-is-the-window", [
+        ((RET_HPP,), set_const("kPayloadOverdueAfter", "std::chrono::hours{24 * 30}"), True),
+        ((RET_HPP,), neutralise_assert("kPayloadOverdueAfter"), True)]),
+    # 73d the overdue gauge is never refreshed
+    ("73d-overdue-gauge-not-refreshed", [
+        ((STORE_CPP,), replace_once("    refresh_payload_overdue_gauge();\n    const auto counts = count_queue();",
+                                    "    const auto counts = count_queue();"), True)]),
 ]
 
 # Judged by the retention gate on patched text. (name, [(file, patch)]).
@@ -493,6 +537,16 @@ LEXICAL_MUTANTS = [
     ("68-migration-4-without-the-check", [
         (G.STORE_CPP, replace_once('"(payload_dropped_at IS NULL OR state IN "',
                                    '"(state IN "'))]),
+
+    # 19f-h the budget check removed from one drain loop
+    ("19f-payload-drain-without-the-budget", [(G.SERVER_CPP, remove_budget_check("payload"))]),
+    ("19g-request-drain-without-the-budget", [(G.SERVER_CPP, remove_budget_check("request"))]),
+    ("19h-tombstone-drain-without-the-budget", [(G.SERVER_CPP, remove_budget_check("tombstone"))]),
+    # 19i the drain ceiling back at 12 (70 as text)
+    ("19i-drain-ceiling-back-to-12", [(G.RETENTION_HPP, set_const("kPruneDrainPasses", "12"))]),
+    # 19j the budget test made inert (71 as text)
+    ("19j-drain-budget-test-inert", [
+        (G.RETENTION_HPP, replace_once("return elapsed >= kPruneDrainBudget;", "return false;"))]),
 ]
 
 

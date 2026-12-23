@@ -10716,3 +10716,52 @@ groups:
             reading was not trusted or the pass has no anchor yet. Check the host and database
             clocks if it repeats.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundRetentionPayloadsOverdue
+        # Ended requests that still hold their values more than a day past the 30 day payload
+        # window (31 days in all). The payload drop runs hourly and stops each tick at a cap,
+        # so this is the signal that it is not keeping up or is not running: a stalled or failing
+        # pass, a clock decline that does not clear, or requests ending faster than the drain
+        # ceiling (240 statements of 1,000 rows, or 5 minutes, per pass per hour). The value is a database count that every replica reads on its 30 second
+        # gauge refresh, so the largest value per job is used. Six hours of a non-zero count
+        # rides over the one hourly tick that was lost to a failed or declined pass.
+        expr: |
+          max by (job) (yuzu_server_outbound_retention_payloads_overdue) > 0
+        for: 6h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbound requests hold their values past the retention window ({{ $labels.job }})"
+          description: >-
+            {{ $value | printf "%.0f" }} ended outbound requests still hold their variable values
+            more than 31 days after they ended, and there has been at least one for 6 hours. The
+            drop runs hourly. Read the retention pass results (YuzuOutboundRetentionPassFailed,
+            YuzuOutboundRetentionDeclined, YuzuOutboundRetentionLockHeld) and the server log
+            first; if every pass succeeds, the backlog is larger than one tick's drain and the
+            runbook says what to do.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundRetentionLockHeld
+        # A retention pass waited on a database lock for longer than its bound and gave up
+        # (result="lock_held"): another session holds a lock on the table. The pass is rolled
+        # back whole and retried on the next hourly tick, so one occurrence is routine and a
+        # second replica overlapping the first does not count here at all (that is
+        # result="skipped_lock", which is not read). A drain ends at its first failed pass, so
+        # one replica records at most one such result an hour for a target. The rule sums over
+        # replicas, so the per-hour reasoning holds per replica: with one blocked replica, at
+        # least five in six hours means nearly every hourly pass of that target on it is failing
+        # for the same reason, and with several blocked replicas the rule fires sooner (two
+        # replicas blocked three times each in six hours also fire it).
+        expr: |
+          sum by (job, target) (increase(yuzu_server_outbound_retention_passes_total{result="lock_held"}[6h])) >= 5
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbound retention is blocked by a held database lock ({{ $labels.job }}, {{ $labels.target }})"
+          description: >-
+            The outbound retention pass for {{ $labels.target }} was blocked by a held database
+            lock at least five times in the last six hours, counted across all replicas (one
+            replica records at most one such pass an hour), and those passes pruned nothing. A single blocked pass is routine and is not reported. Find the session that
+            holds the lock (the server log names the stage that was blocked) and end it.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"

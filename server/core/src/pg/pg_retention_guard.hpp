@@ -107,20 +107,38 @@
 ///
 /// OPTIONAL update mode (`update_set_sql`, a VERB option, not a third statement slot). When
 /// non-empty, the ONE capped statement is `UPDATE <target> SET <update_set_sql> WHERE ctid IN
-/// (SELECT ctid FROM <target> WHERE <ts_column> < $1 LIMIT $2) RETURNING 1` in place of the capped
-/// DELETE. Everything before the statement (the advisory lock, the anchor, the probes, the anomaly
-/// decision, the cap) and after it (`after_delete_sql`) is the same code path, in the same order,
-/// as for the delete: a declined, lock-skipped or nothing-expired pass runs no capped statement, a
-/// failure of the statement or of the hook undoes the whole pass (`error=true`), and `$1` of the
-/// hook is still the cutoff. `ClockGuardedPruneOutcome::deleted` then counts the rows the statement
-/// changed. CONTRACT: the SET must leave the row with a `ts_column` value that is NULL or not
-/// below the cutoff (a `ts_column` that is a CASE expression returning NULL once the row is
-/// changed, as the outbound request store's payload drop does). A SET that leaves the value
-/// below the cutoff makes the next pass select the same rows again, for ever; the helper cannot
-/// check this and the caller must test it. The statement runs under the advisory lock like the
-/// delete, and its WHERE names the rows by `ctid`, so a row another transaction rewrote after the
-/// subselect read it is meant to be left as that transaction wrote it (a rewritten row has a new
-/// `ctid`); a test pins this. Empty (the default) leaves every other call site as it was.
+/// (SELECT ctid FROM <target> WHERE <ts_column> < $1 LIMIT $2 FOR UPDATE SKIP LOCKED) RETURNING 1`
+/// in place of the capped DELETE. Everything before the statement (the advisory lock, the anchor,
+/// the probes, the anomaly decision, the cap) and after it (`after_delete_sql`) is the same code
+/// path, in the same order, as for the delete: a declined, lock-skipped or nothing-expired pass
+/// runs no capped statement, a failure of the statement or of the hook undoes the whole pass
+/// (`error=true`), and `$1` of the hook is still the cutoff. `ClockGuardedPruneOutcome::deleted`
+/// then counts the rows the statement changed. CONTRACT: the SET must leave the row with a
+/// `ts_column` value that is NULL or not below the cutoff (a `ts_column` that is a CASE expression
+/// returning NULL once the row is changed, as the outbound request store's payload drop does). A
+/// SET that leaves the value below the cutoff makes the next pass select the same rows again, for
+/// ever; the helper cannot check this and the caller must test it. The statement runs under the
+/// advisory lock like the delete.
+///
+/// SKIP LOCKED (update mode only; the delete statement is unchanged for every other adopter). The
+/// update rewrites rows that the application also writes (a request row is updated by the sender
+/// as it is delivered), so a row another transaction holds must not hold the whole pass behind it
+/// for the lock wait, hour after hour. The subselect therefore takes `FOR UPDATE SKIP LOCKED`: a
+/// row another transaction holds is skipped this pass and taken on a later one, and the pass
+/// still changes every other due row up to the cap. The selected set is an inconsistent view by
+/// design, which is the documented behaviour of SKIP LOCKED: the batch can be smaller than the
+/// number of due rows even though more are due, and which rows are skipped depends on what is
+/// locked at that instant. That is acceptable here because the statement is a bounded, repeated
+/// drain: a skipped row stays due and is selected on a later pass, nothing depends on one pass
+/// seeing every due row, and the cap already means a pass is allowed to leave due rows behind.
+/// The statement's WHERE names rows by `ctid` and the subselect locks the rows it returns, so a
+/// row another transaction rewrote and committed after this statement's snapshot is meant to be
+/// left as that transaction wrote it under READ COMMITTED (a design intent from the PostgreSQL
+/// documentation; no test covers that commit-between-snapshot-and-lock case). Two tests cover a
+/// row another transaction holds open: the held row is left, the others change, and the held row
+/// is taken once the holder ends or, for a row being rewritten, is left as written once the
+/// holder commits. Empty (the default) leaves every other call site
+/// as it was.
 
 #include "pg_pool.hpp"
 

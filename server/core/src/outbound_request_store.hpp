@@ -93,6 +93,17 @@ inline constexpr const char* kPayloadDroppableAtSql =
     "AND payload_dropped_at IS NULL "
     "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
 
+/// The count behind the gauge yuzu_server_outbound_retention_payloads_overdue: ended requests whose
+/// variables are still held (kPayloadDroppableAtSql is not NULL), not already empty, and that ended
+/// more than `$1` milliseconds ago (the caller binds kPayloadOverdueAfterMs). The two tests on the
+/// expression are the same text as migration 4's index predicate and a range on it, which is built to
+/// let the planner use `request_payload_drop_idx` and read only the rows past the threshold; the
+/// test on the length of `variables` is a filter on those rows. A test asserts only that the
+/// index is usable for this statement (its name appears in the plan with sequential scans
+/// disabled, on a small table); the plan on a large table is design, not observed. One bigint
+/// comes back.
+[[nodiscard]] std::string payload_overdue_count_sql();
+
 class OutboundRequestStore {
 public:
     template <class T> using Result = std::expected<T, RequestError>;
@@ -227,7 +238,12 @@ public:
                                                         std::chrono::seconds min_age) const;
 
     /// Re-reads the queue counts and sets the depth gauges of all nine states and the byte gauge,
-    /// then the resolution gauges (refresh_resolution_gauges). The periodic refresh
+    /// then the resolution gauges (refresh_resolution_gauges), and sets the overdue-payload gauge
+    /// yuzu_server_outbound_retention_payloads_overdue (ended requests that still hold their
+    /// variables more than kPayloadOverdueAfter after they ended; each read is separate, and a
+    /// read that fails leaves its own gauge as it was: a store that is not open or a pool that
+    /// times out counts the read-degrade counter and logs nothing, and a query error counts it and
+    /// logs a warning). The periodic refresh
     /// (refresh_liveness_gauges) and the retention pass call it, the pass after it has deleted
     /// rows, because the gauges of the ended states fall then. The writes of this store do not:
     /// they refresh only the queued states (see refresh_queued_gauges), so the gauge of an ended
@@ -304,6 +320,11 @@ private:
     /// the future, and an expired one is not work. The queued requests of a connection held by a
     /// quota group hold keep their due time and are counted.
     void refresh_due_gauge() const;
+
+    /// Sets yuzu_server_outbound_retention_payloads_overdue from payload_overdue_count_sql. A read
+    /// that fails keeps the old value. Called by refresh_depth_gauges only: the writes of this
+    /// store do not count the ended rows. No-op without set_metrics.
+    void refresh_payload_overdue_gauge() const;
 
     pg::PgPool& pool_;
     yuzu::MetricsRegistry* metrics_{nullptr};

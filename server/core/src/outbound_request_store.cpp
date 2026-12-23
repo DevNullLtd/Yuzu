@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "leader_elector.hpp"
+#include "outbound_request_retention.hpp"
 #include "pg/pg_array.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_migration_runner.hpp"
@@ -54,6 +55,7 @@ constexpr const char* kNeedsResolutionMetric = "yuzu_server_outbound_needs_resol
 constexpr const char* kNeedsResolutionAgeMetric =
     "yuzu_server_outbound_needs_resolution_oldest_age_seconds";
 constexpr const char* kOldestDueAgeMetric = "yuzu_server_outbound_oldest_due_age_seconds";
+constexpr const char* kPayloadsOverdueMetric = "yuzu_server_outbound_retention_payloads_overdue";
 constexpr const char* kDegradeMetric = "yuzu_server_outbound_request_read_degrade_total";
 constexpr const char* kReasonStoreNotOpen = "store_not_open";
 constexpr const char* kReasonPoolTimeout = "pool_acquire_timeout";
@@ -701,11 +703,27 @@ void OutboundRequestStore::set_metrics(yuzu::MetricsRegistry* metrics) {
                        "time (0 when none is due)",
                        "gauge");
     metrics_->gauge(kOldestDueAgeMetric);
+    metrics_->describe(kPayloadsOverdueMetric,
+                       "Ended outbound requests whose variables are still held more than 31 days "
+                       "after they ended (0 when none)",
+                       "gauge");
+    metrics_->gauge(kPayloadsOverdueMetric);
+}
+
+std::string payload_overdue_count_sql() {
+    const std::string expr{kPayloadDroppableAtSql};
+    return "SELECT count(*) FROM outbound_request_store.request WHERE (" + expr +
+           ") IS NOT NULL AND (" + expr +
+           ") < (EXTRACT(EPOCH FROM now()) * 1000)::bigint - $1::bigint AND "
+           "octet_length(variables) > 0";
 }
 
 void OutboundRequestStore::refresh_depth_gauges() const {
     if (!metrics_)
         return;
+    // The overdue gauge is read whether or not the queue counts were: one failed read leaves only
+    // its own gauges as they were.
+    refresh_payload_overdue_gauge();
     const auto counts = count_queue();
     if (!counts)
         return;
@@ -716,6 +734,32 @@ void OutboundRequestStore::refresh_depth_gauges() const {
             .set(static_cast<double>(counts->by_state[i]));
     metrics_->gauge(kBytesMetric).set(static_cast<double>(counts->queued_bytes));
     refresh_resolution_gauges();
+}
+
+void OutboundRequestStore::refresh_payload_overdue_gauge() const {
+    if (!metrics_)
+        return;
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return;
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return;
+    }
+    const std::string sql = payload_overdue_count_sql();
+    const pg::PgResult res = pg::exec_params(
+        lease.get(), sql.c_str(), std::vector<std::string>{std::to_string(kPayloadOverdueAfterMs)});
+    const auto count = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1
+                           ? int_at(res, 0, 0)
+                           : std::nullopt;
+    if (!count) {
+        spdlog::warn("outbound_request_store: {}", failure(res, "overdue payload count failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return;
+    }
+    metrics_->gauge(kPayloadsOverdueMetric).set(static_cast<double>(*count));
 }
 
 void OutboundRequestStore::refresh_queued_gauges() const {

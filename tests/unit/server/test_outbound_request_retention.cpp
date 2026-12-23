@@ -27,6 +27,7 @@
 #include <libpq-fe.h>
 #include <yuzu/metrics.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -50,6 +51,7 @@ constexpr const char* kDeleted = "yuzu_server_outbound_retention_deleted_total";
 constexpr const char* kPayloadsDropped = "yuzu_server_outbound_retention_payloads_dropped_total";
 constexpr const char* kDeclines = "yuzu_server_outbound_retention_declines_total";
 constexpr const char* kTombstones = "yuzu_server_outbound_tombstones";
+constexpr const char* kPayloadsOverdue = "yuzu_server_outbound_retention_payloads_overdue";
 constexpr const char* kDepth = "yuzu_server_outbound_queue_depth";
 constexpr std::int64_t kDayMs = 86'400'000;
 
@@ -340,11 +342,30 @@ TEST_CASE("retention: the windows and caps are the documented ones", "[outbound_
     STATIC_REQUIRE(kPayloadDropCapPerPass == 1000);
     STATIC_REQUIRE(kRowPruneCapPerPass == 1000);
     STATIC_REQUIRE(kTombstonePruneCapPerPass == 5000);
-    STATIC_REQUIRE(kPruneDrainPasses == 12);
+    STATIC_REQUIRE(kPruneDrainPasses == 240);
+    STATIC_REQUIRE(kPruneDrainBudget == std::chrono::minutes{5});
+    STATIC_REQUIRE(kPayloadOverdueAfter == std::chrono::hours{24 * 31});
+    STATIC_REQUIRE(kPayloadOverdueAfterMs == 31 * kDayMs);
     // The payload goes no later than the row.
     STATIC_REQUIRE(kRowRetention >= kPayloadRetention);
     // A key is answered from its tombstone for as long as a receiver may still dedup it.
     STATIC_REQUIRE(kTombstoneRetention >= kMaxDedupWindow);
+}
+
+TEST_CASE("retention: a drain is out of budget at five minutes and not before",
+          "[outbound_retention]") {
+    using std::chrono::minutes;
+    using std::chrono::nanoseconds;
+    CHECK_FALSE(drain_budget_spent(nanoseconds{0}));
+    CHECK_FALSE(drain_budget_spent(minutes{4}));
+    CHECK_FALSE(drain_budget_spent(minutes{5} - nanoseconds{1}));
+    CHECK(drain_budget_spent(minutes{5}));
+    CHECK(drain_budget_spent(minutes{60}));
+    // The count of statements and the budget are two bounds. This pins that 240 statements of the
+    // payload cap reach at least 230,400 rows an hour, which is 4 times 4 workers at 4 sends a
+    // second each over an hour: the figure the count is sized from, not a bound on every way a
+    // request ends.
+    STATIC_REQUIRE(kPruneDrainPasses * kPayloadDropCapPerPass >= 4 * (4 * 4 * 3600));
 }
 
 TEST_CASE("retention: every guard outcome maps to one result label", "[outbound_retention]") {
@@ -878,6 +899,129 @@ TEST_CASE("payload retention[pg]: the payload index serves the guard's probe",
     const std::string probe = "SELECT EXISTS(SELECT 1 FROM outbound_request_store.request WHERE " +
                               std::string{kPayloadDroppableAtSql} + " < 1000)";
     PgResult plan{PQexec(conn.get(), ("EXPLAIN " + probe).c_str())};
+    REQUIRE(plan.ok());
+    std::string text;
+    for (int i = 0; i < PQntuples(plan.get()); ++i)
+        text += std::string{PQgetvalue(plan.get(), i, 0)} + "\n";
+    INFO(text);
+    CHECK(text.find("request_payload_drop_idx") != std::string::npos);
+}
+
+TEST_CASE("payload retention[pg]: a backlog above 12,000 rows drains within the drain bound",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    // More than 12,000 rows (12 statements of the cap) and not a multiple of the cap, so the
+    // drain runs past 12 statements and the last statement is a partial one that ends it.
+    const int backlog = static_cast<int>(kPayloadDropCapPerPass) * 12 + 500;
+    add_bulk_requests(f, backlog, 31, "backlog");
+    add(f, {.age_days = 1, .key = "k-recent"});
+    f.settle("payload");
+
+    // The drain loop of the server, with its stops: a result below the cap, kPruneDrainPasses
+    // statements, or the budget (the loop itself is pinned in server.cpp by the lexical gate).
+    int statements = 0;
+    int dropped_total = 0;
+    const auto start = std::chrono::steady_clock::now();
+    for (int drain = 0;
+         drain < kPruneDrainPasses && !drain_budget_spent(std::chrono::steady_clock::now() - start);
+         ++drain) {
+        const int dropped = f.retention->run_payload_pass();
+        ++statements;
+        REQUIRE(dropped >= 0);
+        dropped_total += dropped;
+        if (dropped != kPayloadDropCapPerPass)
+            break;
+    }
+    CHECK(statements == 13);
+    CHECK(dropped_total == backlog);
+    CHECK(f.requests("payload_dropped_at IS NULL AND updated_at < now() - interval '20 days'") ==
+          "0");
+    CHECK(f.requests("payload_dropped_at IS NOT NULL") == std::to_string(backlog));
+    CHECK(f.payloads_dropped_total() == static_cast<double>(backlog));
+}
+
+TEST_CASE("payload retention[pg]: a row another transaction holds is left, the pass drops the rest",
+          "[pg][outbound_request][outbound_retention][skip-locked]") {
+    Fixture f;
+    const std::string held = add(f, {.age_days = 40, .key = "k-held"});
+    add(f, {.age_days = 40, .key = "k-b"});
+    add(f, {.age_days = 40, .key = "k-c"});
+    add(f, {.age_days = 1, .key = "k-recent"});
+    f.settle("payload");
+
+    // A second pool whose connections give up a lock wait after 1.5 s, so that a pass that waited
+    // for the held row would fail here instead of waiting out the default.
+    PgPool short_wait{{.conninfo = f.dsn(), .size = 2, .lock_timeout_ms = 1500}};
+    REQUIRE(short_wait.valid());
+    OutboundRequestRetention other{short_wait, *f.store};
+
+    PgConn holder{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    PgResult begin{PQexec(holder.get(), "BEGIN")};
+    REQUIRE(begin.ok());
+    PgResult lock{PQexec(
+        holder.get(),
+        ("SELECT id FROM outbound_request_store.request WHERE id = '" + held + "' FOR UPDATE")
+            .c_str())};
+    REQUIRE(lock.ok());
+
+    CHECK(other.run_payload_pass() == 2);
+    CHECK(f.requests("payload_dropped_at IS NOT NULL") == "2");
+    CHECK(f.requests("id = '" + held +
+                     "' AND payload_dropped_at IS NULL AND "
+                     "convert_from(variables, 'UTF8') = 'variables-text'") == "1");
+
+    PgResult done{PQexec(holder.get(), "COMMIT")};
+    REQUIRE(done.ok());
+    // The held row is taken by a later pass.
+    CHECK(other.run_payload_pass() == 1);
+    CHECK(f.requests("id = '" + held + "' AND payload_dropped_at IS NOT NULL") == "1");
+}
+
+TEST_CASE("payload retention[pg]: the overdue gauge counts only ended requests that still hold "
+          "their variables past 31 days",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    CHECK(f.metrics.gauge(kPayloadsOverdue).value() == 0);
+    add(f, {.age_days = 40, .key = "k-over-40"});
+    add(f, {.age_days = 32, .key = "k-over-32"});
+    add(f, {.state = "dead", .age_days = 100, .key = "k-over-dead"});
+    // None of these counts: payload already dropped, variables already empty, inside the window,
+    // past the window but inside the day of slack, and not ended at any age.
+    add(f, {.age_days = 40, .key = "k-dropped", .payload_dropped = true});
+    add(f, {.age_days = 40, .key = "k-empty", .variables = ""});
+    add(f, {.age_days = 20, .key = "k-inside"});
+    add(f, {.age_days = 30, .key = "k-slack"});
+    add(f, {.state = "pending", .age_days = 400, .key = "k-pending"});
+    add(f, {.state = "needs_resolution", .age_days = 400, .key = "k-resolve"});
+
+    f.store->refresh_depth_gauges();
+    CHECK(f.metrics.gauge(kPayloadsOverdue).value() == 3);
+
+    // The payload pass drops them and the next refresh sees none.
+    f.settle("payload");
+    // The three overdue rows, the empty one (stamped, it has nothing to drop) and the 30 day row.
+    CHECK(f.retention->run_payload_pass() == 5);
+    f.store->refresh_depth_gauges();
+    CHECK(f.metrics.gauge(kPayloadsOverdue).value() == 0);
+}
+
+TEST_CASE("payload retention[pg]: the payload index serves the overdue count",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    add_bulk_requests(f, 50, 40, "overdue-idx");
+    PgConn conn{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult off{PQexec(conn.get(), "SET enable_seqscan = off")};
+    REQUIRE(off.ok());
+    // The statement the gauge runs, with its one parameter put in as a literal.
+    std::string sql = payload_overdue_count_sql();
+    const std::string param = "$1";
+    const auto at = sql.find(param);
+    REQUIRE(at != std::string::npos);
+    sql.replace(at, param.size(), std::to_string(kPayloadOverdueAfterMs));
+    CHECK(sql.find("$") == std::string::npos);
+    PgResult plan{PQexec(conn.get(), ("EXPLAIN " + sql).c_str())};
     REQUIRE(plan.ok());
     std::string text;
     for (int i = 0; i < PQntuples(plan.get()); ++i)

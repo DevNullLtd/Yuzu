@@ -1261,22 +1261,42 @@ struct UpdateRowHolder {
     PgPool::Lease lease;
 };
 
-// How many sessions are waiting on a lock inside this scratch table's UPDATE.
-std::int64_t updates_waiting_on_a_lock(PgPool& pool) {
-    std::int64_t n = 0;
-    pool.with_txn_for(2000ms, [&](PGconn* c) {
-        PgResult r = yuzu::server::pg::exec_params(
-            c,
-            "SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() "
-            "AND wait_event_type = 'Lock' AND query LIKE 'UPDATE rg_test.u SET%'",
-            std::vector<std::string>{});
-        if (r.status() != PGRES_TUPLES_OK)
-            return false;
-        n = std::stoll(PQgetvalue(r.get(), 0, 0));
-        return true;
-    });
-    return n;
-}
+// A session that holds `FOR UPDATE` on one `rg_test.u` row until it commits or rolls back (the
+// row lock a concurrent writer takes, without changing the row).
+struct RowLockHolder {
+    RowLockHolder(PgPool& pool, std::int64_t id) : lease(pool.acquire()) {
+        REQUIRE(lease);
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "BEGIN", std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+        REQUIRE(yuzu::server::pg::exec_params(
+                    lease.get(), "SELECT id FROM rg_test.u WHERE id = $1::bigint FOR UPDATE",
+                    std::vector<std::string>{std::to_string(id)})
+                    .status() == PGRES_TUPLES_OK);
+    }
+    void end(const char* verb) {
+        if (lease)
+            (void)yuzu::server::pg::exec_params(lease.get(), verb, std::vector<std::string>{});
+    }
+    PgPool::Lease lease;
+};
+
+// A session that holds a table-level SHARE lock on `rg_test.u` until it commits or rolls back:
+// it blocks an UPDATE or DELETE on the table, but not a plain read and not a row-locking read.
+struct TableShareHolder {
+    explicit TableShareHolder(PgPool& pool) : lease(pool.acquire()) {
+        REQUIRE(lease);
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "BEGIN", std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "LOCK TABLE rg_test.u IN SHARE MODE",
+                                              std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+    }
+    void end(const char* verb) {
+        if (lease)
+            (void)yuzu::server::pg::exec_params(lease.get(), verb, std::vector<std::string>{});
+    }
+    PgPool::Lease lease;
+};
 
 constexpr const char* kHookDroppedCountSql =
     "INSERT INTO rg_test.every_log (tag, n) VALUES ('hook', "
@@ -1465,20 +1485,22 @@ TEST_CASE("retention guard update mode: a SET that violates a constraint fails t
 }
 
 // Kills: a failure of the capped update that is not named as such (an operator reading the
-// warning must be told which statement waited), and one that leaves the pass half done.
+// warning must be told which statement waited), and one that leaves the pass half done. The
+// wait is on a table-level lock: a row another session holds is skipped in update mode (the
+// tests below), so only a lock on the table itself can still make the update wait.
 TEST_CASE(
     "retention guard update mode: a lock wait inside the update names the capped update stage",
     "[pg][store][retention-guard][update-mode][lock-held]") {
     YUZU_REQUIRE_PG_DB(db);
     PgPool pool{{.conninfo = db.dsn(), .size = 4, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
     setup_update_schema(pool);
-    const auto expired = seed_u(pool, 3, 3'600'000);
+    seed_u(pool, 3, 3'600'000);
     seed_u(pool, 1, 0);
 
     auto s = update_spec(60'000, 100, MissingAnchorPolicy::Proceed);
     s.lock_timeout_ms = 300;
     {
-        UpdateRowHolder holder{pool, expired.front(), "payload = payload"};
+        TableShareHolder holder{pool};
         const auto r = run_clock_guarded_prune(pool, s, 2000ms);
         CHECK(r.error);
         CHECK(r.lock_held);
@@ -1486,50 +1508,125 @@ TEST_CASE(
         CHECK(r.deleted == 0);
         holder.end("ROLLBACK");
     }
-    CHECK(count_u_intact(pool) ==
-          4); // the rows the pass could change before the wait were rolled back too
+    CHECK(count_u_intact(pool) == 4); // nothing the failed pass did stayed
     const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
     CHECK_FALSE(r2.error);
     CHECK(r2.deleted == 3);
     CHECK(count_u_changed(pool) == 3);
 }
 
-// A row another transaction rewrites between the capped subselect and the UPDATE is left as
-// that transaction wrote it: the UPDATE names rows by ctid and a rewritten row has a new ctid. Here
-// the other transaction makes the row recent, so changing it would be a wrong outcome. The wait is
-// observed in pg_stat_activity, not slept for. Kills: an update that overwrites a row after waiting
-// for another transaction's rewrite of it.
-TEST_CASE("retention guard update mode: a row rewritten by a concurrent transaction is not changed",
-          "[pg][store][retention-guard][update-mode]") {
+// A row another session holds `FOR UPDATE` on is skipped this pass and changed by a later one: the
+// pass makes progress instead of waiting on it. The lock wait bound is set so that a pass that
+// did wait fails the test (error, lock_held) instead of hanging. Kills: an update-mode subselect
+// without SKIP LOCKED (the pass waits on the held row and fails), a skipped row that is changed
+// anyway or lost for good, and a skipped row that counts against the cap.
+TEST_CASE("retention guard update mode: a row another session holds is skipped, then taken once "
+          "it is released",
+          "[pg][store][retention-guard][update-mode][skip-locked]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    setup_update_schema(pool);
+    const auto expired = seed_u(pool, 3, 3'600'000);
+    seed_u(pool, 1, 0);
+    const std::int64_t held = expired.front();
+    const std::string held_id = std::to_string(held);
+    auto s = update_spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.lock_timeout_ms = 1500;
+
+    SECTION("the other due rows change and the held one is left") {
+        {
+            RowLockHolder holder{pool, held};
+            const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+            CHECK_FALSE(r.error);
+            CHECK_FALSE(r.lock_held);
+            CHECK_FALSE(r.skipped_lock);
+            CHECK(r.deleted == 2); // the two rows nobody holds
+            CHECK(count_u_changed(pool) == 2);
+            CHECK(count_u(pool, "id = " + held_id + " AND dropped_at IS NULL AND payload = 'v'") ==
+                  1);
+            CHECK(count_u(pool) == 4);
+            holder.end("ROLLBACK");
+        }
+        const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK_FALSE(r2.error);
+        CHECK(r2.deleted == 1); // the row that was held, taken on the later pass
+        CHECK(count_u_changed(pool) == 3);
+        CHECK(count_u(pool, "id = " + held_id + " AND dropped_at = 1 AND payload = ''") == 1);
+        CHECK(count_u(pool) == 4);
+    }
+    SECTION("a skipped row does not use up the cap") {
+        s.cap_per_pass = 2;
+        RowLockHolder holder{pool, held};
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK_FALSE(r.error);
+        CHECK(r.deleted == 2); // the cap's worth, taken from the rows that are not held
+        CHECK(count_u(pool, "id = " + held_id + " AND dropped_at IS NULL") == 1);
+        holder.end("ROLLBACK");
+    }
+}
+
+// A row another transaction is rewriting is skipped while that transaction is open, and left as
+// that transaction wrote it once it commits: here the other transaction makes the row recent, so
+// changing it would be a wrong outcome. Kills: an update that overwrites a row another
+// transaction rewrote, and one that waits for it.
+TEST_CASE("retention guard update mode: a row being rewritten by a concurrent transaction is not "
+          "changed",
+          "[pg][store][retention-guard][update-mode][skip-locked]") {
     YUZU_REQUIRE_PG_DB(db);
     PgPool pool{{.conninfo = db.dsn(), .size = 4, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
     setup_update_schema(pool);
     const auto expired = seed_u(pool, 3, 3'600'000);
     seed_u(pool, 1, 0);
     const std::int64_t rewritten = expired.front();
-    const auto s = update_spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    auto s = update_spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.lock_timeout_ms = 1500;
 
-    UpdateRowHolder holder{pool, rewritten, "ts = " + std::to_string(db_now_ms(pool))};
-    yuzu::server::pg::ClockGuardedPruneOutcome outcome;
-    std::thread runner([&] { outcome = run_clock_guarded_prune(pool, s, 2000ms); });
-    bool waiting = false;
-    for (int i = 0; i < 500 && !waiting; ++i) {
-        waiting = updates_waiting_on_a_lock(pool) > 0;
-        if (!waiting)
-            std::this_thread::sleep_for(10ms);
+    {
+        UpdateRowHolder holder{pool, rewritten, "ts = " + std::to_string(db_now_ms(pool))};
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK_FALSE(r.error);
+        CHECK(r.deleted == 2); // the two rows nobody rewrote
+        holder.end("COMMIT");
     }
-    holder.end("COMMIT"); // always end the holder, so the runner can be joined whatever happened
-    runner.join();
-    REQUIRE(waiting); // the pass really waited on the other transaction's row lock
-
-    CHECK_FALSE(outcome.error);
-    CHECK(outcome.deleted == 2); // the two rows nobody rewrote
+    const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r2.error);
+    CHECK(r2.deleted == 0); // the rewritten row is now recent, so it is not due
     CHECK(count_u_changed(pool) == 2);
     CHECK(count_u(pool, "id = " + std::to_string(rewritten) +
                             " AND dropped_at IS NULL AND payload = 'v'") == 1);
     CHECK(count_u(pool, "id = " + std::to_string(rewritten) + " AND ts > " +
                             std::to_string(db_now_ms(pool) - 60'000)) ==
           1); // the other transaction's write stands
+}
+
+// The delete statement does not skip a held row: SKIP LOCKED is update mode only, so every other
+// adopter's delete is as it always was. A row held by another session makes the delete wait; here
+// that wait runs out the pass's lock bound and the pass fails with nothing deleted. Kills: a
+// SKIP LOCKED (or any row-lock clause) leaking into the delete statement.
+TEST_CASE("retention guard delete mode: a row another session holds still blocks the delete",
+          "[pg][store][retention-guard][update-mode][skip-locked][lock-held]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    setup_update_schema(pool);
+    const auto expired = seed_u(pool, 3, 3'600'000);
+    seed_u(pool, 1, 0);
+    auto s = update_spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.update_set_sql = {}; // delete mode
+    s.lock_timeout_ms = 300;
+    {
+        RowLockHolder holder{pool, expired.front()};
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK(r.error);
+        CHECK(r.lock_held);
+        CHECK(r.lock_held_stage == "capped delete");
+        CHECK(r.deleted == 0);
+        CHECK(count_u(pool) == 4); // the delete rolled back whole: no row, held or not, was taken
+        holder.end("ROLLBACK");
+    }
+    const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r2.error);
+    CHECK(r2.deleted == 3);
+    CHECK(count_u(pool) == 1);
 }
 
 // Kills: a hook that runs before the update (it must see the changed rows), more than once,
