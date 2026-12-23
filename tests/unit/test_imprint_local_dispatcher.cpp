@@ -7,8 +7,8 @@
  * Unguarded TU on all three platforms; only the plugin's file extension is #if'd. No test sleeps:
  * the store is observed through a second connection after each call returns. A case that waits
  * on the loaded plugin's worker polls through `yuzu::test::spin_until`, a shutdown is bounded by
- * `must_return_within`, and the bare `MaintenanceWorker` case waits on futures (liveness only, a
- * bound and no timing property).
+ * `must_return_within` or a future, and the bare `MaintenanceWorker` case waits on futures
+ * (liveness only, a bound and no timing property).
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -143,6 +143,17 @@ void exclude_host_roots(const fs::path& store) {
     auto db = ImprintDb::open(store);
     REQUIRE(db.has_value());
     SettingsChange change;
+    change.excluded_dirs = host_roots();
+    REQUIRE((*db)->update_settings(change).has_value());
+}
+
+/// The same list with the switch off, before the plugin loads: the worker then reads its settings and nothing else, so
+/// no walk runs and no excluded root is ever recorded as reached.
+void exclude_host_roots_switched_off(const fs::path& store) {
+    auto db = ImprintDb::open(store);
+    REQUIRE(db.has_value());
+    SettingsChange change;
+    change.enabled = false;
     change.excluded_dirs = host_roots();
     REQUIRE((*db)->update_settings(change).has_value());
 }
@@ -612,16 +623,9 @@ TEST_CASE("imprint plugin: a configure stalled in its free-space probe ends when
 
     Running r;
     r.seed_roots = false;
-    {
-        // The switch is off before the plugin loads, so the worker reads nothing and the probe below is the only
-        // bounded read the hook can meet.
-        auto db = ImprintDb::open(r.store());
-        REQUIRE(db.has_value());
-        SettingsChange change;
-        change.enabled = false;
-        change.excluded_dirs = host_roots();
-        REQUIRE((*db)->update_settings(change).has_value());
-    }
+    // The switch is off before the plugin loads, so the worker reads nothing and the probe below is the only bounded
+    // read the hook can meet.
+    exclude_host_roots_switched_off(r.store());
     r.start();
     bool released = false;
     const auto open_gate = [&] {
@@ -1048,16 +1052,9 @@ TEST_CASE("imprint plugin: status answers the state, the store and the volumes w
 TEST_CASE("imprint plugin: status names each excluded directory no walk has reached", "[imprint][actions][status]") {
     Running r;
     r.seed_roots = false;
-    {
-        // The switch is off before the plugin loads, so no walk runs. A walk records each excluded root it meets and
-        // status then counts that root as reached, so with the switch on this case raced the worker's first sync.
-        auto db = ImprintDb::open(r.store());
-        REQUIRE(db.has_value());
-        SettingsChange change;
-        change.enabled = false;
-        change.excluded_dirs = host_roots();
-        REQUIRE((*db)->update_settings(change).has_value());
-    }
+    // The switch is off before the plugin loads, so no walk runs. A walk records each excluded root it meets and status
+    // then counts that root as reached, so with the switch on this case raced the worker's first sync.
+    exclude_host_roots_switched_off(r.store());
     r.start();
     const auto rows = captured_rows(r.status().captured);
     const auto roots = host_roots();
@@ -1092,7 +1089,8 @@ TEST_CASE("imprint plugin: status while the switch is off reads partial and says
     INFO("first answer's note: " << note_of(first_rows));
     check_switch_rows(first, first_rows);
     // `baseline|<note>` is what the worker's latest step found, and `configure` only wakes the worker, so the note
-    // reads `off` once the woken step has run: until then it can still read `starting` or `running`.
+    // reads `off` once the woken step has run: until then it can still read `starting` or `running`. The bound
+    // outlasts one tick interval, so a woken step that fails is followed by the next tick's step, not a flake.
     Result last = first;
     auto last_rows = first_rows;
     const bool off = yuzu::test::spin_until(
@@ -1101,7 +1099,7 @@ TEST_CASE("imprint plugin: status while the switch is off reads partial and says
             last_rows = captured_rows(last.captured);
             return std::ranges::any_of(last_rows, [](const std::string& row) { return row == "baseline|off"; });
         },
-        std::chrono::seconds{30});
+        kTickInterval + std::chrono::seconds{30});
     INFO("last answer's note: " << note_of(last_rows));
     CHECK(off);
     check_switch_rows(last, last_rows);
