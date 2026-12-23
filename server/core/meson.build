@@ -988,6 +988,7 @@ yuzu_server_core_lib = static_library(
     'src/certificate_inventory_store.cpp',      # slice-2 PR 2a-2a
     'src/certificate_inventory_ingestion.cpp',  # slice-2 PR 2a-2a
     'src/app_usage_ingestion.cpp',       # Wave 7b PR7b.2
+    'src/protection_ingestion.cpp',      # protection daily-sync source: trust-boundary parser
     'src/app_usage_read_model.cpp',      # Wave 7b PR7b.2 (Rule 1 shared builder)
     'src/device_ci_ingestion.cpp',
     'src/device_inventory_store.cpp',

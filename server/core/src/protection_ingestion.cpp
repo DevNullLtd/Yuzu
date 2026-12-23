@@ -1,0 +1,197 @@
+#include "protection_ingestion.hpp"
+
+#include "sha256_hex.hpp"
+#include "utf8_sanitize.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <set>
+#include <utility>
+
+namespace yuzu::server {
+
+namespace {
+
+constexpr char kUnit = '\x1f';
+constexpr char kRecord = '\x1e';
+
+constexpr std::array<std::string_view, 6> kLevels = {"ok",          "constrained", "unsupported",
+                                                     "unavailable", "permission_denied",
+                                                     "disabled"};
+constexpr std::array<std::string_view, 4> kProductStates = {"enabled", "disabled", "snoozed",
+                                                            "unknown"};
+constexpr std::array<std::string_view, 3> kRealtimeStates = {"enabled", "disabled", "unknown"};
+constexpr std::array<std::string_view, 6> kEncryptionStates = {
+    "encrypted", "decrypted", "encrypting", "decrypting", "paused", "unknown"};
+
+template <std::size_t N>
+bool in(const std::array<std::string_view, N>& vocabulary, std::string_view v) {
+    return std::ranges::find(vocabulary, v) != vocabulary.end();
+}
+
+bool alnum(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+// The same grammars as agents/shared/protection_row_schema.hpp.
+bool volume_ok(std::string_view v) {
+    if (v.size() == 2 && v[1] == ':' && alnum(v[0]) && !(v[0] >= '0' && v[0] <= '9'))
+        return true;
+    if (v.empty() || v.size() > kProtectionMaxVolumeBytes || !alnum(v[0]))
+        return false;
+    return std::ranges::all_of(v, [](char c) { return alnum(c) || c == '.' || c == '_' || c == '-'; });
+}
+
+bool method_ok(std::string_view v) {
+    if (v.empty() || v.size() > kProtectionMaxMethodBytes || !alnum(v[0]))
+        return false;
+    return std::ranges::all_of(
+        v, [](char c) { return alnum(c) || c == ' ' || c == '.' || c == '_' || c == '+' || c == '-'; });
+}
+
+bool reason_ok(std::string_view v) {
+    if (v.empty() || v.size() > kProtectionMaxReasonBytes)
+        return false;
+    return std::ranges::all_of(v, [](char c) {
+        return alnum(c) || c == '_' || c == '.' || c == ':' || c == '=' || c == ',' || c == '-';
+    });
+}
+
+bool digits(std::string_view s) {
+    return std::ranges::all_of(s, [](char c) { return c >= '0' && c <= '9'; });
+}
+
+bool date_ok(std::string_view v) {
+    if (v.size() != 10 || v[4] != '-' || v[7] != '-' || !digits(v.substr(0, 4)) ||
+        !digits(v.substr(5, 2)) || !digits(v.substr(8, 2)))
+        return false;
+    int y = 0;
+    unsigned m = 0;
+    unsigned d = 0;
+    std::from_chars(v.data(), v.data() + 4, y);
+    std::from_chars(v.data() + 5, v.data() + 7, m);
+    std::from_chars(v.data() + 8, v.data() + 10, d);
+    using namespace std::chrono;
+    return y >= 1970 && year_month_day{year{y}, month{m}, day{d}}.ok();
+}
+
+// A product name: scrubbed to valid UTF-8 first (U+FFFD is three bytes, so the scrub can grow the
+// field), then cut on a codepoint boundary, then stripped of the framing bytes.
+std::string clamp_name(std::string_view raw) {
+    std::string f = sanitize_utf8_strict(raw);
+    if (f.size() > kProtectionMaxNameBytes) {
+        std::size_t end = kProtectionMaxNameBytes;
+        while (end > 0 && (static_cast<unsigned char>(f[end]) & 0xC0) == 0x80)
+            --end;
+        f.resize(end);
+    }
+    std::erase_if(f, [](char c) { return c == kUnit || c == kRecord || c == '\0'; });
+    return f;
+}
+
+std::vector<std::string_view> fields_of(std::string_view rec) {
+    std::vector<std::string_view> out;
+    std::size_t p = 0;
+    for (;;) {
+        const std::size_t e = rec.find(kUnit, p);
+        out.push_back(rec.substr(p, e == std::string_view::npos ? e : e - p));
+        if (e == std::string_view::npos)
+            return out;
+        p = e + 1;
+    }
+}
+
+} // namespace
+
+std::string protection_raw_hash(std::string_view blob) {
+    return sha256_hex(blob).value_or(std::string{});
+}
+
+std::expected<ProtectionReport, std::string> parse_protection_blob(std::string_view blob) {
+    const auto refuse = [](const char* token) {
+        return std::unexpected<std::string>{token};
+    };
+    if (blob.size() > kProtectionMaxBlobBytes)
+        return refuse("blob_cap");
+
+    std::vector<std::string_view> records;
+    for (std::size_t p = 0; p < blob.size();) {
+        const std::size_t e = blob.find(kRecord, p);
+        const std::string_view rec = blob.substr(p, e == std::string_view::npos ? e : e - p);
+        if (rec.empty())
+            return refuse("empty_record");
+        records.push_back(rec);
+        if (records.size() > kProtectionMaxRecords)
+            return refuse("record_cap");
+        if (e == std::string_view::npos)
+            break;
+        p = e + 1;
+    }
+
+    if (records.empty())
+        return refuse("bad_cfg");
+    const auto cfg = fields_of(records[0]);
+    if (cfg.size() != 3 || cfg[0] != "cfg" || cfg[1] != "schema")
+        return refuse("bad_cfg");
+    if (cfg[2] != "1")
+        return refuse("bad_version");
+
+    ProtectionReport out;
+    std::size_t section = 0; // sections whose status record has been read
+    std::set<std::string> seen;
+    for (std::size_t i = 1; i < records.size(); ++i) {
+        const auto f = fields_of(records[i]);
+        if (f[0] == "st") {
+            if (f.size() != 4)
+                return refuse("bad_status");
+            if (section >= kProtectionSectionNames.size() || f[1] != kProtectionSectionNames[section])
+                return refuse("status_order");
+            if (!in(kLevels, f[2]))
+                return refuse("bad_level");
+            if (!reason_ok(f[3]))
+                return refuse("bad_reason");
+            out.sections[section] = {std::string(f[2]), f[3] == "-" ? std::string{} : std::string(f[3])};
+            ++section;
+            seen.clear();
+            continue;
+        }
+        // A row belongs to the section whose status record was read last.
+        if (section == 0 || f[0] != kProtectionSectionNames[section - 1])
+            return refuse("bad_row");
+        if (out.sections[section - 1].level != "ok")
+            return refuse("rows_under_non_ok");
+        if (section == 1) { // av_product|<name>|<state>
+            if (f.size() != 3 || !in(kProductStates, f[2]))
+                return refuse("bad_row");
+            std::string name = clamp_name(f[1]);
+            if (name.empty())
+                return refuse("bad_row");
+            if (!seen.insert(name).second)
+                return refuse("duplicate_row");
+            if (out.av_products.size() >= kProtectionMaxAvProducts)
+                return refuse("row_cap");
+            out.av_products.push_back({std::move(name), std::string(f[2])});
+        } else if (section == 2) { // av_status|<realtime>|<date or ->
+            if (f.size() != 3 || !in(kRealtimeStates, f[1]) || (f[2] != "-" && !date_ok(f[2])))
+                return refuse("bad_row");
+            if (out.av_status)
+                return refuse("duplicate_row");
+            out.av_status = ProtectionAvStatus{std::string(f[1]),
+                                               f[2] == "-" ? std::string{} : std::string(f[2])};
+        } else { // encryption|<volume>|<state>|<method>
+            if (f.size() != 4 || !volume_ok(f[1]) || !in(kEncryptionStates, f[2]) || !method_ok(f[3]))
+                return refuse("bad_row");
+            if (!seen.insert(std::string(f[1])).second)
+                return refuse("duplicate_row");
+            if (out.volumes.size() >= kProtectionMaxVolumes)
+                return refuse("row_cap");
+            out.volumes.push_back({std::string(f[1]), std::string(f[2]), std::string(f[3])});
+        }
+    }
+    if (section != kProtectionSectionNames.size())
+        return refuse("status_order");
+    return out;
+}
+
+} // namespace yuzu::server
