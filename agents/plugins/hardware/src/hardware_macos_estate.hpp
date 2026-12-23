@@ -31,12 +31,15 @@ namespace yuzu::hardware::estate {
 
 /// The nominal clock in MHz from `hw.cpufrequency` (Hz). Apple silicon has no such sysctl, so an
 /// absent value, one under 1 MHz and one past the sanity bound (`kSaneMaxMhz`, shared with the Linux
-/// leg) are all nullopt: unknown, never a made-up number.
+/// leg) are all nullopt: unknown, never a made-up number. A clock is rounded to the nearest MHz, as
+/// the figure shown to operators always was.
 [[nodiscard]] inline std::optional<std::uint32_t> cpu_mhz_from_hz(std::optional<std::uint64_t> hz) {
     if (!hz)
         return std::nullopt;
-    const std::uint64_t mhz = *hz / 1'000'000;
-    if (mhz == 0 || mhz > kSaneMaxMhz)
+    if (*hz < 1'000'000)
+        return std::nullopt;
+    const std::uint64_t mhz = *hz / 1'000'000 + (*hz % 1'000'000 >= 500'000 ? 1 : 0);
+    if (mhz > kSaneMaxMhz)
         return std::nullopt;
     return static_cast<std::uint32_t>(mhz);
 }

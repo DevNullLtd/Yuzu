@@ -119,6 +119,13 @@ TEST_CASE("macos cpu_mhz_from_hz: absent, whole MHz and the sanity bound", "[har
     CHECK(cpu_mhz_from_hz(2'600'000'000ULL) == 2600u);
     CHECK_FALSE(cpu_mhz_from_hz(0).has_value());
     CHECK_FALSE(cpu_mhz_from_hz(999'999).has_value()); // under 1 MHz is not a clock
+    // rounds to the nearest MHz: half and above goes up, below half stays
+    CHECK(cpu_mhz_from_hz(2'999'999'999ULL) == 3000u);
+    CHECK(cpu_mhz_from_hz(2'999'500'000ULL) == 3000u);
+    CHECK(cpu_mhz_from_hz(2'999'499'999ULL) == 2999u);
+    CHECK(cpu_mhz_from_hz(1'000'000ULL) == 1u);
+    CHECK(cpu_mhz_from_hz(100'000'499'999ULL) == 100'000u);
+    CHECK_FALSE(cpu_mhz_from_hz(100'000'500'000ULL).has_value()); // rounds past the bound
     CHECK(cpu_mhz_from_hz(100'000ULL * 1'000'000) == 100'000u);
     CHECK_FALSE(cpu_mhz_from_hz(100'001ULL * 1'000'000).has_value());
 }
