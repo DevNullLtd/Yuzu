@@ -1,0 +1,1 @@
+- Guardian (Spark path, dormant until the flip): a File rule's default drift debounce is now 72 s (was about 12 min), the same as Registry and Service, so a persistently drifted File rule reports on every 10 minute sweep instead of every second one. An explicit `event_debounce_ms` and the live legacy guards are unchanged (#10542, #10544).
