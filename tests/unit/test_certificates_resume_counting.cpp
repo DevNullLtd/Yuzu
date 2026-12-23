@@ -21,6 +21,7 @@
 #include <certificates_discover.hpp>
 #include <protocols_action.hpp>
 
+#include "cert_corpus_fixtures.hpp"
 #include "certificates_counting_fakes.hpp"
 
 #include <algorithm>
@@ -39,6 +40,7 @@ namespace cc = yuzu::test::certcount;
 namespace sc = yuzu::shared::cert;
 namespace st = yuzu::shared::sealed_token;
 namespace fsw = yuzu::shared::fs_walk;
+namespace corpus = yuzu::test::certcorpus;
 
 namespace {
 
@@ -1175,4 +1177,188 @@ TEST_CASE("a protocols replay the slice clock cannot finish ends the source part
         CHECK(config.collections == 3);
         CHECK(source_coverage(fits, config.id).contains("|complete|"));
     }
+}
+
+// ---- an object over 4 MiB in pieces: a replayed cursor, the carry and the memory bound ----
+
+namespace {
+
+/// A certificate of exactly `target` bytes: one unknown extension grown to fit.
+std::string grown_cert_der(std::size_t target) {
+    std::size_t n = target - 400;
+    for (int i = 0; i < 8; ++i) {
+        const corpus::Bytes b = corpus::synthetic_cert(
+            corpus::tlv(0x30, corpus::cat({corpus::oid_of({0x55, 0x1D, 0x63}), corpus::tlv(0x04, corpus::Bytes(n, 0x5a))})));
+        if (b.size() == target)
+            return std::string(b.begin(), b.end());
+        n = n + target - b.size();
+    }
+    FAIL("no extension size gives the certificate size");
+    return {};
+}
+
+std::string pem_of_der(const std::string& der) {
+    const std::string b64 = yuzu::shared::base64_encode(der);
+    std::string out = "-----BEGIN CERTIFICATE-----\n";
+    for (std::size_t i = 0; i < b64.size(); i += 64)
+        out += b64.substr(i, 64) + "\n";
+    return out + "-----END CERTIFICATE-----\n";
+}
+
+/// A file source over one PEM file holding a 5 MiB certificate, that records the most item bytes it ever handed over and the
+/// most one chunk held.
+struct PiecedFile {
+    cc::CountingFs tree;
+    std::string der = grown_cert_der(5u << 20);
+    std::size_t widest_item = 0;
+    std::size_t widest_chunk = 0;
+
+    PiecedFile() { tree.add("/r/big.pem", pem_of_der(der)); }
+    PiecedFile(const PiecedFile&) = delete;
+    PiecedFile& operator=(const PiecedFile&) = delete;
+
+    std::vector<cd::Source> plan() {
+        cd::Source s;
+        s.id = "test:/r";
+        s.kind = "file";
+        const cd::ReadFn inner = cd::file_reader(cc::counting_root("/r"), tree.leg());
+        s.read = [this, inner](const std::string& position, std::size_t items, std::size_t bytes) {
+            cd::Chunk c = inner(position, items, bytes);
+            std::size_t held = 0;
+            for (const cd::Item& i : c.items) {
+                widest_item = (std::max)(widest_item, i.bytes.size());
+                held += i.bytes.size();
+            }
+            widest_chunk = (std::max)(widest_chunk, held);
+            return c;
+        };
+        return {std::move(s)};
+    }
+
+    [[nodiscard]] std::string id() const { return sc::object_id({reinterpret_cast<const unsigned char*>(der.data()), der.size()}); }
+};
+
+constexpr std::size_t kPieceSlice = 600u << 10; ///< a slice that ends inside a piece
+constexpr std::size_t kPieceTail = 100u << 10;
+
+/// The bytes the `bytes` rows of `slices` hold for `id`, with the offsets they began at, in the order written.
+struct RowBytes {
+    std::string bytes;
+    std::vector<std::size_t> offsets;
+    bool contiguous = true;
+};
+
+RowBytes bytes_rows(const std::vector<cc::SliceRows>& slices, const std::string& id) {
+    RowBytes out;
+    for (const cc::SliceRows& rows : slices)
+        for (const std::string& r : rows)
+            if (r.starts_with("bytes|")) {
+                const auto c = cc::columns(r);
+                if (c[1] != id)
+                    continue;
+                const std::size_t offset = std::stoull(c[2]);
+                out.contiguous = out.contiguous && offset == out.bytes.size();
+                out.offsets.push_back(offset);
+                const auto raw = yuzu::shared::base64_decode(c[4]);
+                REQUIRE(raw.has_value());
+                out.bytes += *raw;
+            }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("a replayed cursor of a pieced object gives the same rows at the same offset, whichever piece the slice stood in",
+          "[certificates_resume][pieces]") {
+    PiecedFile f;
+    std::vector<cd::Source> plan = f.plan();
+    std::vector<cc::SliceRows> rows;
+    std::vector<std::string> cursors;
+    std::string cursor;
+    for (std::size_t n = 0; n < 200; ++n) {
+        cc::OneSlice slice = cc::run_one_slice(plan, nullptr, cursor, kPieceSlice, kPieceTail);
+        rows.push_back(std::move(slice.rows));
+        cursor = slice.cursor;
+        if (cursor.empty())
+            break;
+        cursors.push_back(cursor);
+    }
+    REQUIRE(cursors.size() > 8); // the slices end inside the pieces
+    REQUIRE(rows.size() == cursors.size() + 1);
+    const RowBytes got = bytes_rows(rows, f.id());
+    CHECK(got.contiguous);
+    CHECK((got.bytes == f.der));
+    CHECK(got.offsets.size() == (f.der.size() + sc::kBytesChunkRaw - 1) / sc::kBytesChunkRaw);
+    // the cursor of every slice, asked for twice, resumes at the row the slice after it began with
+    for (std::size_t i = 0; i < cursors.size(); ++i) {
+        INFO("cursor " << i);
+        const cc::OneSlice once = cc::run_one_slice(plan, nullptr, cursors[i], kPieceSlice, kPieceTail);
+        const cc::OneSlice twice = cc::run_one_slice(plan, nullptr, cursors[i], kPieceSlice, kPieceTail);
+        CHECK(once.rows == twice.rows);
+        CHECK(once.rows == rows[i + 1]);
+        CHECK(once.cursor == twice.cursor);
+        CHECK(once.status == twice.status);
+    }
+    // a piece is never over the piece bound and a chunk never over the chunk bound
+    CHECK(f.widest_item == sc::kPieceBytes);
+    CHECK(f.widest_chunk <= cd::kChunkBytes);
+}
+
+TEST_CASE("the carry holds a piece: the slices of a pieced object read the file once for each piece, and are scan-equal to those that read it again",
+          "[certificates_resume][pieces][carry]") {
+    PiecedFile f;
+    std::vector<cd::Source> plan = f.plan();
+    cc::CountingCarry carry;
+    const cc::SlicesRun kept = cc::run_slices(plan, &carry, kPieceSlice, kPieceTail);
+    REQUIRE(kept.slices.size() > 8);
+    CHECK(carry.hits > 0);
+    const std::size_t reads_kept = f.tree.reads_of("/r/big.pem");
+    f.tree.reads.clear();
+    const cc::SlicesRun again = cc::run_slices(plan, nullptr, kPieceSlice, kPieceTail);
+    CHECK(again.slices.size() == kept.slices.size());
+    CHECK(f.tree.reads_of("/r/big.pem") > reads_kept); // without the carry every slice reads the file again
+    CHECK(cc::scan_equal(slices_of(kept), slices_of(again)));
+    const RowBytes got = bytes_rows(kept.slices, f.id());
+    CHECK(got.contiguous);
+    CHECK((got.bytes == f.der));
+}
+
+TEST_CASE("a busy answer in the middle of a pieced object keeps the carry under the cursor it was asked with",
+          "[certificates_resume][pieces][carry][busy]") {
+    PiecedFile f;
+    std::vector<cd::Source> plan = f.plan();
+    cc::CountingCarry carry;
+    const cc::OneSlice first = cc::run_one_slice(plan, &carry, {}, kPieceSlice, kPieceTail);
+    REQUIRE_FALSE(first.cursor.empty());
+    REQUIRE(carry.holds()); // the slice ended inside the piece and kept it under the cursor it answered with
+    const std::size_t reads = f.tree.reads_of("/r/big.pem");
+    const std::size_t hits = carry.hits;
+
+    SECTION("the device's load cut the slice before it moved") {
+        const cc::OneSlice busy = cc::run_one_slice(plan, &carry, first.cursor, kPieceSlice, kPieceTail, [](cd::SliceEnv& env) {
+            env.stop = [] { return true; };
+            env.yield_reason = [] { return std::string_view("cpu"); };
+        });
+        CHECK(busy.status == "busy");
+        CHECK(busy.cursor == first.cursor);
+    }
+    SECTION("a plan that holds a source whose read did not answer") {
+        cd::Source missed;
+        missed.id = "fake:zz-missed";
+        missed.kind = "file";
+        missed.unanswered = "deadline_exceeded";
+        std::vector<cd::Source> changed = plan;
+        changed.push_back(std::move(missed));
+        const cc::OneSlice busy = cc::run_one_slice(changed, &carry, first.cursor, kPieceSlice, kPieceTail);
+        CHECK(busy.status == "busy");
+        CHECK(busy.cursor == first.cursor);
+    }
+    CHECK(f.tree.reads_of("/r/big.pem") == reads); // the busy call read nothing
+    CHECK(carry.hits == hits + 1);                 // it was served the piece and kept it again
+    REQUIRE(carry.holds());
+    const cc::OneSlice retry = cc::run_one_slice(plan, &carry, first.cursor, kPieceSlice, kPieceTail);
+    CHECK(retry.status == "ok");
+    CHECK(carry.hits == hits + 2);
+    CHECK(f.tree.reads_of("/r/big.pem") == reads); // the retry was served from the carry
+    CHECK(std::ranges::any_of(retry.rows, [](const std::string& r) { return r.starts_with("bytes|"); }));
 }
