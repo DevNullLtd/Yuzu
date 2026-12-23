@@ -727,3 +727,15 @@ TEST_CASE("admit_write: a write at the cap edge admitted and the next refused; a
     CHECK(admit(index, total, "20270115", "uid:501", 10) == standing::Admit::ok);
     CHECK(admit(index, total, "20270115", "uid:501", 6001) == standing::Admit::store_full);
 }
+
+TEST_CASE("held folds: 64 at most, a run that already holds one replaces it", "[session_bridge][standing]") {
+    standing::Held held;
+    for (std::uint32_t i = 0; i < standing::kMaxHeldFolds; ++i) {
+        const standing::RunKey key{"a.b", i};
+        REQUIRE(standing::can_hold(held, key));
+        held[key] = {1, 0};
+    }
+    CHECK_FALSE(standing::can_hold(held, {"a.b", 64})); // the 65th is dropped and counted
+    CHECK_FALSE(standing::can_hold(held, {"c.d", 0}));  // one table for every collector
+    CHECK(standing::can_hold(held, {"a.b", 5}));        // its own entry is replaced, not added
+}

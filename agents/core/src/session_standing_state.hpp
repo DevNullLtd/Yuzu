@@ -530,6 +530,9 @@ struct RunState {
     std::int64_t next_attempt_at{0};  ///< wall second a new slice may start
 };
 
+/// Folds held at once. One more is dropped and counted; its marker stays, so it reads as slice_lost.
+inline constexpr std::size_t kMaxHeldFolds = 64;
+
 /// A fold the store did not take: held and tried again on the survey backoff schedule.
 struct HeldFold {
     std::uint32_t attempts{0};
@@ -563,6 +566,11 @@ using Runs = std::map<RunKey, RunState>;
 using Held = std::map<RunKey, HeldFold>;
 /// The last write result of each run (kept apart so a run that ended can still show it).
 using Writes = std::map<RunKey, WriteResult>;
+
+/// A fold may be held when its run already has one (it replaces it) or the table has room.
+[[nodiscard]] inline bool can_hold(const Held& held, const RunKey& key) {
+    return held.contains(key) || held.size() < kMaxHeldFolds;
+}
 
 struct SessionRow {
     RunKey run;

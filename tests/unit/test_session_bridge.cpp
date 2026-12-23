@@ -3486,3 +3486,103 @@ TEST_CASE("standing: at the 16 MiB edge the slice that does not fit is refused, 
     for (const auto& [key, body] : seed)
         CHECK(h.stored(key) == std::optional<std::string>{body}); // nothing was evicted
 }
+
+// ── Standing collectors: a fold the store did not take ───────────────────────
+
+namespace {
+/// Refuses the day-record writes a test says to: the next `failures`, or all of them.
+struct UsageWrites {
+    std::atomic<int> failures{0};
+    std::atomic<bool> always{false};
+    std::atomic<int> failed{0};
+    void attach(yuzu::test::FakeJournalStore& store) {
+        store.on_set = [this](std::string_view plugin, std::string_view key) -> std::optional<bool> {
+            if (!is_usage_write(plugin, key))
+                return std::nullopt;
+            if (always || failures.load() > 0) {
+                if (!always)
+                    --failures;
+                ++failed;
+                return false;
+            }
+            return std::nullopt;
+        };
+    }
+};
+} // namespace
+
+TEST_CASE("standing: a fold the store refuses is held, tried again on the backoff, and stored once",
+          "[session_bridge][standing]") {
+    UsageWrites writes;
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) { writes.attach(store); }};
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto first = run_of(pipe, 0);
+    writes.failures = 2;
+    advance(300s);
+    send_slice(pipe, first, {"foreground|notepad.exe|250000"});
+    REQUIRE(yuzu::test::spin_until([&] { return writes.failed >= 1; }, kHang));
+    advance(5s); // the first retry: refused again
+    h.bridge->poke();
+    REQUIRE(yuzu::test::spin_until([&] { return writes.failed >= 2; }, kHang));
+    CHECK(stream_starts_sent(*h.backend) == 1); // no second slice while the first is held
+    CHECK(stored_day(h, key)->ms.empty());
+
+    advance(15s); // the second retry lands
+    h.bridge->poke();
+    REQUIRE(wait_stream_starts(pipe, 2));
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->ms.size() == 1 && rec->open.size() == 1;
+    }));
+    const auto rec = stored_day(h, key);
+    CHECK(rec->ms == std::map<std::string, std::uint64_t>{{"foreground|notepad.exe", 250000}}); // once
+    CHECK(rec->gaps.at("not_collected") == 20'000); // from the slice's end to the next start
+}
+
+TEST_CASE("standing: stop() tries a held fold once more", "[session_bridge][standing]") {
+    UsageWrites writes;
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) { writes.attach(store); }};
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto first = run_of(pipe, 0);
+    writes.always = true;
+    advance(300s);
+    send_slice(pipe, first, {"foreground|notepad.exe|250000"});
+    REQUIRE(yuzu::test::spin_until([&] { return writes.failed >= 1; }, kHang));
+    writes.always = false; // the store is back by the time the bridge stops
+    h.bridge.reset();
+    const auto rec = stored_day(h, key);
+    REQUIRE(rec);
+    CHECK(rec->ms == std::map<std::string, std::uint64_t>{{"foreground|notepad.exe", 250000}});
+    CHECK(rec->open.empty());
+}
+
+TEST_CASE("standing: a fold still held when the bridge goes leaves its marker, read as lost by the next bridge",
+          "[session_bridge][standing]") {
+    UsageWrites writes;
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) { writes.attach(store); }};
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto first = run_of(pipe, 0);
+    writes.always = true;
+    advance(300s);
+    send_slice(pipe, first, {"foreground|notepad.exe|250000"});
+    REQUIRE(yuzu::test::spin_until([&] { return writes.failed >= 1; }, kHang));
+    h.bridge.reset(); // the stop's last try fails too
+    const auto left = stored_day(h, key);
+    REQUIRE(left);
+    CHECK(left->ms.empty());
+    CHECK(left->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'000}});
+
+    writes.always = false;
+    h.restart();
+    REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
+    const auto next = stored_day(h, key);
+    REQUIRE(next);
+    CHECK(next->gaps.at("slice_lost") == 300'000); // the slice nobody settled, in full
+    CHECK(next->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'300}});
+}

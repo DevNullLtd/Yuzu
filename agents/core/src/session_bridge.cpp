@@ -201,6 +201,12 @@ struct LiveSlice {
 /// How a standing slice is settled in its day record.
 enum class Settle { folded, refused, lost };
 
+/// A fold the store did not take, kept whole until it can be written.
+struct HeldSlice {
+    LiveSlice slice;
+    std::int64_t ended_w{0};
+};
+
 /// The plugin, collector and descriptor a standing collector's name stands for.
 struct StandingCollector {
     std::string plugin;
@@ -419,6 +425,7 @@ struct SessionBridge::Impl {
     // The wall second up to which a session's time has been accounted for (a slice's rows or a gap),
     // kept per run while the collector is on and the session is among the targets.
     std::map<standing::RunKey, std::int64_t> standing_covered;
+    std::map<standing::RunKey, HeldSlice> standing_held_slices; // the slices behind `standing_held`
     standing::UsageIndex usage_index;      // the day records by store key, parsed
     std::uint64_t usage_bytes{0};          // every usage key in the store, parsed or not
     std::size_t usage_unparsed{0};         // usage keys that name nothing: kept, counted, never deleted
@@ -483,6 +490,9 @@ struct SessionBridge::Impl {
     bool start_standing(const standing::RunKey& key, bool helper_down);
     standing::WriteResult settle_standing_locked(const LiveSlice& slice, Settle how, std::int64_t ended_w);
     void end_standing_slice_locked(LiveSlice slice, std::int32_t rc, bool disconnect, std::int64_t ended_w);
+    bool try_held_fold_locked(const standing::RunKey& key);
+    void retry_standing_folds_locked(std::int64_t now_w);
+    void flush_standing_folds_locked();
     void fail_standing_start_locked(const standing::RunKey& key, std::int64_t now_w);
     void unmark_locked(const std::string& record_key, std::uint32_t session_id);
     std::optional<StandingCollector> find_standing_collector(std::string_view name) const;
@@ -1670,6 +1680,7 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
 
     retry_claims_locked(now_w, now_s, next);
     retry_commits_locked(now_w, next);
+    retry_standing_folds_locked(now_w);
     if (halted.load())
         return;
     if (!index.empty() && now_s >= next_purge) {
@@ -1889,7 +1900,20 @@ void SessionBridge::Impl::end_standing_slice_locked(LiveSlice slice, std::int32_
     standing_writes[slice.key] = written;
     if (written == standing::WriteResult::ok)
         standing_covered[slice.key] = ended_w;
-    if (how == Settle::folded && written == standing::WriteResult::ok &&
+    // Rows the store did not take are kept and tried again; no new slice starts for the session
+    // meanwhile. A refused or lost slice that cannot be settled leaves its marker, which reads as a
+    // gap, and one more than the table holds is dropped and counted the same way.
+    bool held = false;
+    if (how == Settle::folded && written == standing::WriteResult::store_failed) {
+        if (const standing::RunKey key = slice.key; standing::can_hold(standing_held, key)) {
+            standing_held[key] = {1, ended_w + stream::backoff_seconds(1)};
+            standing_held_slices[key] = {std::move(slice), ended_w};
+            held = true;
+        } else {
+            count(BridgeEvent::admission_refused);
+        }
+    }
+    if (how == Settle::folded && (written == standing::WriteResult::ok || held) &&
         !standing::ended_early(run.slice_end_w, ended_w)) {
         run.attempts = 0;
         run.next_attempt_at = 0;
@@ -1897,6 +1921,46 @@ void SessionBridge::Impl::end_standing_slice_locked(LiveSlice slice, std::int32_
     }
     ++run.attempts;
     run.next_attempt_at = standing::next_attempt_at(run.attempts, ended_w);
+}
+
+/// Try one held fold. True when it is done with: it landed (the wait since the slice ended then shows
+/// as not_collected at the next start), or a cap refused it and it is dropped with its marker left.
+bool SessionBridge::Impl::try_held_fold_locked(const standing::RunKey& key) {
+    const auto held = standing_held_slices.find(key);
+    if (held != standing_held_slices.end()) {
+        const auto written = settle_standing_locked(held->second.slice, Settle::folded, held->second.ended_w);
+        standing_writes[key] = written;
+        if (written == standing::WriteResult::store_failed)
+            return false;
+        if (written == standing::WriteResult::ok)
+            standing_covered[key] = held->second.ended_w;
+        standing_held_slices.erase(held);
+    }
+    standing_held.erase(key);
+    return true;
+}
+
+/// The held folds that are due, each tried once; a failure waits on the survey backoff schedule.
+void SessionBridge::Impl::retry_standing_folds_locked(std::int64_t now_w) {
+    std::vector<standing::RunKey> due;
+    for (const auto& [key, held] : standing_held)
+        if (stream::attempt_due(held.next_attempt_at, now_w))
+            due.push_back(key);
+    for (const auto& key : due)
+        if (!try_held_fold_locked(key)) {
+            auto& held = standing_held[key];
+            ++held.attempts;
+            held.next_attempt_at = standing::next_attempt_at(held.attempts, now_w);
+        }
+}
+
+/// Every held fold once more, due or not: the stop's last try.
+void SessionBridge::Impl::flush_standing_folds_locked() {
+    std::vector<standing::RunKey> all;
+    for (const auto& [key, held] : standing_held)
+        all.push_back(key);
+    for (const auto& key : all)
+        (void)try_held_fold_locked(key);
 }
 
 /// Start one slice of a standing collector in one session. The slice is marked in its day record
@@ -1937,6 +2001,11 @@ bool SessionBridge::Impl::start_standing(const standing::RunKey& key, bool helpe
             if (slice.key.collector == key.collector && slice.user_key == target.user_key &&
                 slice.day == day)
                 live.insert(slice.key.session_id);
+        // A fold still waiting for the store is not a lost slice: its marker is its own to clear.
+        for (const auto& [held_key, held] : standing_held_slices)
+            if (held_key.collector == key.collector && held.slice.user_key == target.user_key &&
+                held.slice.day == day)
+                live.insert(held_key.session_id);
         standing::DayRecord rec;
         if (auto stored = read_day_record_locked(record_key))
             rec = std::move(*stored);
@@ -2440,6 +2509,7 @@ void SessionBridge::stop() noexcept {
         // the shutdown deadline, and a hard exit skips every later try.
         try {
             impl_->flush_commits_locked(impl_->env.wall());
+            impl_->flush_standing_folds_locked();
         } catch (...) { // NOLINT(bugprone-empty-catch) -- a lost write is what a crash would have cost
         }
     }
@@ -2462,6 +2532,11 @@ void SessionBridge::stop() noexcept {
     try {
         const std::lock_guard lock(impl_->smu);
         impl_->flush_commits_locked(impl_->env.wall());
+        impl_->flush_standing_folds_locked();
+        if (!impl_->standing_held.empty())
+            spdlog::error("session bridge: {} standing slice(s) were not stored and are lost: the "
+                          "store was still failing at the stop",
+                          impl_->standing_held.size());
         std::size_t held = 0;
         std::string surveys;
         for (const auto& [id, o] : impl_->open) {
