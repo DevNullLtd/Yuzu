@@ -6597,3 +6597,160 @@ TEST_CASE("scan budget: a slice served from the carry spends no derivation work"
     const DerivingRun dropped = run_deriving_slices(again, tree);
     CHECK(again.admitted > kOnce); // the control: a slice that reads the batch again derives again
 }
+
+// ---- a revocation list over 4 MiB is delivered in pieces ----
+
+namespace {
+
+/// A certificate revocation list of exactly `target` bytes: a signature grown to fit.
+std::string big_crl(std::size_t target) {
+    std::size_t n = target - 200;
+    for (int i = 0; i < 8; ++i) {
+        rv::CrlParts parts;
+        parts.sig = rv::bit_string(rv::Bytes(n, 0x22));
+        const std::string out = str_of(rv::crl(parts));
+        if (out.size() == target)
+            return out;
+        n = n + target - out.size();
+    }
+    FAIL("no signature size gives the list size");
+    return {};
+}
+
+/// A key (a PKCS#8 shape) of `target` bytes: an opening that is no list and no request.
+std::string big_key(std::size_t target) {
+    return str_of(corpus::tlv(0x30, corpus::cat({corpus::tlv(0x02, corpus::Bytes{0}),
+                                                  corpus::tlv(0x30, corpus::oid_of({0x2B, 0x65, 0x70})),
+                                                  corpus::tlv(0x04, corpus::Bytes(target - 40, 0x33))})));
+}
+
+struct PiecesOf {
+    std::string bytes;
+    std::size_t pieces = 0;
+    bool in_order = true;
+    std::uint64_t total = 0;
+    std::set<sc::Kind> kinds;
+};
+
+PiecesOf pieces_of(const Walked& w, const std::string& id) {
+    PiecesOf out;
+    for (const cd::Item& item : w.items) {
+        if (item.id != id)
+            continue;
+        out.in_order = out.in_order && item.piece_offset == out.bytes.size();
+        out.bytes.append(reinterpret_cast<const char*>(item.bytes.data()), item.bytes.size());
+        out.total = item.der_len;
+        out.kinds.insert(item.kind);
+        ++out.pieces;
+    }
+    return out;
+}
+
+bool same_text(const std::string& a, const std::string& b) { // a failed compare of megabytes is never printed
+    return a == b;
+}
+
+} // namespace
+
+TEST_CASE("scan relatives: a revocation list over 4 MiB in a DER file is delivered in pieces, under any name its opening agrees with",
+          "[certificates_scan][relatives][pieces]") {
+    const std::string list = big_crl(5u << 20);
+    REQUIRE(list.size() > sc::kMaxObjectBytes);
+    const std::string id = sc::object_id({reinterpret_cast<const unsigned char*>(list.data()), list.size()});
+    for (const char* name : {"big.crl", "list.der"}) {
+        INFO(name);
+        FakeTree tree;
+        tree.files[std::string("/r/") + name] = list;
+        const Walked w = scan_walk(tree);
+        const PiecesOf got = pieces_of(w, id);
+        CHECK(got.pieces == 2);
+        CHECK(got.in_order);
+        CHECK(got.total == list.size());
+        CHECK(same_text(got.bytes, list));
+        CHECK(got.kinds == std::set<sc::Kind>{sc::Kind::crl});
+        CHECK(w.gaps.empty());
+        for (const cd::Item& item : w.items) {
+            CHECK(item.pieced());
+            CHECK(item.bytes.size() <= sc::kPieceBytes);
+        }
+    }
+}
+
+TEST_CASE("scan relatives: a DER file over 4 MiB whose opening is no revocation list keeps the object bound, under every name",
+          "[certificates_scan][relatives][pieces]") {
+    const std::string key = big_key(5u << 20);
+    // a request over 4 MiB: never pieced, at any size
+    rq::CsrParts parts;
+    parts.signature = rq::bit_string(5u << 20);
+    const std::string request = str_of(rq::csr(parts));
+    REQUIRE(request.size() > sc::kMaxObjectBytes);
+    for (const auto& [name, bytes] : {std::pair<const char*, const std::string&>{"big.crl", key}, {"big.csr", key}, {"big.csr", request},
+                                      {"big.der", request}, {"big.der", key}}) {
+        INFO(name);
+        FakeTree tree;
+        tree.files[std::string("/r/") + name] = bytes;
+        const Walked w = scan_walk(tree);
+        CHECK(w.items.empty()); // not a byte of it, not its identity
+        if (std::string_view(name).ends_with(".der"))
+            continue;       // an extension that names no relative: the gap of a file no reader claims
+        CHECK(has_gap(w, "partial", "over_object_bound"));
+    }
+}
+
+TEST_CASE("scan relatives: a list of exactly 16 MiB is in pieces, a byte more is no object", "[certificates_scan][relatives][pieces]") {
+    const std::string at = big_crl(sc::kMaxPiecedObjectBytes);
+    FakeTree tree;
+    tree.files["/r/big.crl"] = at;
+    const Walked w = scan_walk(tree);
+    const PiecesOf got = pieces_of(w, sc::object_id({reinterpret_cast<const unsigned char*>(at.data()), at.size()}));
+    CHECK(got.pieces == 5);
+    CHECK(got.in_order);
+    CHECK(same_text(got.bytes, at));
+    const std::string over = big_crl(sc::kMaxPiecedObjectBytes + 1);
+    FakeTree past;
+    past.files["/r/big.crl"] = over;
+    const Walked cut = scan_walk(past);
+    CHECK(cut.items.empty()); // the read stops at the window: what it held is a list cut short
+    CHECK(has_gap(cut, "partial", "walk_budget"));
+}
+
+TEST_CASE("scan relatives: an X509 CRL block over 4 MiB among others is delivered in pieces, whole blocks around it",
+          "[certificates_scan][relatives][pieces]") {
+    const std::string list = big_crl(5u << 20);
+    const std::string leaf = raw_of(corpus::kRsaLeafHex);
+    const std::string id = sc::object_id({reinterpret_cast<const unsigned char*>(list.data()), list.size()});
+    FakeTree tree;
+    tree.files["/r/bundle.pem"] = pem_of(leaf) + pem_labelled("X509 CRL", list);
+    const Walked w = scan_walk(tree);
+    const PiecesOf got = pieces_of(w, id);
+    CHECK(got.pieces == 2);
+    CHECK(got.in_order);
+    CHECK(got.total == list.size());
+    CHECK(same_text(got.bytes, list));
+    CHECK(got.kinds == std::set<sc::Kind>{sc::Kind::crl});
+    CHECK(w.gaps.empty());
+    CHECK(std::ranges::count_if(w.items, [&](const cd::Item& i) { return i.kind == sc::Kind::x509 && !i.pieced(); }) == 1);
+    for (const cd::Item& item : w.items)
+        if (item.pieced())
+            CHECK(item.occ.props.end() != std::ranges::find_if(item.occ.props, [](const sc::Prop& p) { return p.key == "container.format"; }));
+}
+
+TEST_CASE("scan relatives: a block over 4 MiB that is a request, a key under a list's label, or another label gives no item and a gap",
+          "[certificates_scan][relatives][pieces]") {
+    const std::string leaf = raw_of(corpus::kRsaLeafHex);
+    rq::CsrParts parts;
+    parts.signature = rq::bit_string(5u << 20);
+    const std::string request = str_of(rq::csr(parts));
+    const std::string key = big_key(5u << 20);
+    for (const auto& [label, bytes] : {std::pair<const char*, const std::string&>{"CERTIFICATE REQUEST", request},
+                                       {"NEW CERTIFICATE REQUEST", request}, {"X509 CRL", key}}) {
+        INFO(label);
+        FakeTree tree;
+        tree.files["/r/bundle.pem"] = pem_of(leaf) + pem_labelled(label, bytes);
+        const Walked w = scan_walk(tree);
+        REQUIRE(w.items.size() == 1); // the certificate before it, whole
+        CHECK(w.items[0].kind == sc::Kind::x509);
+        CHECK_FALSE(w.items[0].pieced());
+        CHECK(has_gap(w, "partial", "unreadable_file"));
+    }
+}
