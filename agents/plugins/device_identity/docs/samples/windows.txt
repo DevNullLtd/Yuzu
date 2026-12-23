@@ -1,4 +1,4 @@
-captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash fdf67a9b8831
+captured: windows Microsoft Windows NT 10.0.26300.0 x64 · bare-metal · 2026-12-23 · SYSTEM · leg-hash pending
 == action=device_name
 device_name|DESKTOP-04DNSIG
 [result_status] UNDECLARED / UNKNOWN / 
@@ -12,3 +12,6 @@ joined|false
 ou|N/A
 [result_status] UNDECLARED / UNKNOWN / 
 
+== action=site
+site|N/A
+[result_status] UNDECLARED / UNKNOWN / 
