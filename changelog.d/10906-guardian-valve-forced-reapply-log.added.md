@@ -1,1 +1,1 @@
-- Spark only (not live while `prefer_spark` is off): the agent now logs `Guardian: retry-suppression valve forced a Reapply (cause=age|count, ...)` each time the wedge retry-suppression valve makes a push a full Reapply (#10475).
+- Spark only (not live while `prefer_spark` is off): the agent logs `Guardian: retry-suppression valve forced a Reapply (cause=age|count, ...)` each time the wedge retry-suppression valve makes a push a full Reapply (#10475).
