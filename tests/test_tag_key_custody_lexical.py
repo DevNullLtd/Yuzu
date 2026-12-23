@@ -11,7 +11,9 @@ not caught. Checks:
      header (its declaration, so no inline body reads it);
   2. logging: every spdlog call in the key's files is a bare string literal from a frozen set (no format
      arguments at all, so no value can reach a log line), and no other output channel (printf family,
-     std::cout/cerr/clog, syslog, os_log, NSLog, OutputDebugString) appears in them;
+     std::cout/cerr/clog, syslog, os_log, NSLog, OutputDebugString) appears in them; each frozen line occurs
+     once in tag_key_store.cpp, `tag key created` inside open_or_create and `tag key rotated` inside rotate,
+     so a first boot and a rotation each log their own line;
   3. privileges: no backup semantics flag, privilege adjustment, token open or privilege name in any of the
      key's files, so the documented "enables no privilege" holds. The gate reads the key's own files only: the
      shared opener (agents/shared/win_no_reparse_open.hpp) is not one of them, and it passes the backup
@@ -65,7 +67,9 @@ ALLOWED_DATA = {"yuzu::shared::SecretArray<32> key_", "std::uint8_t generation_"
 ALLOWED_FRIENDS = {"friend struct TagKeyOpener"}
 SPECIFIERS = re.compile(r"\[\[nodiscard\]\]|\bstatic\b|\bconstexpr\b|\binline\b|\bexplicit\b|\bYUZU_EXPORT\b")
 
-FROZEN_LOG = {("warn", "tag key created")}
+FROZEN_LOG = {("warn", "tag key created"), ("warn", "tag key rotated")}
+# The one function each frozen line is logged in (check_log_homes).
+LOG_HOME = {("warn", "tag key created"): "open_or_create", ("warn", "tag key rotated"): "rotate"}
 LOG_SITE = re.compile(r"\bspdlog\s*::\s*\w+")
 LOG_CALL = re.compile(r'\bspdlog\s*::\s*(\w+)\s*\(\s*"((?:[^"\\]|\\.)*)"\s*\)')
 OTHER_OUTPUT = re.compile(
@@ -186,6 +190,48 @@ def check_logging(name: str, src: str):
             errs.append(f"{name}: spdlog::{level}({text!r}) is not in the frozen set")
     for m in OTHER_OUTPUT.finditer(lexh.code_only(src)):
         errs.append(f"{name}: output channel {m.group(0)!r}")
+    return errs
+
+
+def function_body(code: str, name: str):
+    """The text between the braces of `static TagKeyOpen <name>(...) {...}`, or None."""
+    m = re.search(r"\bstatic\s+TagKeyOpen\s+" + re.escape(name) + r"\s*\(", code)
+    if not m:
+        return None
+    depth, i = 0, m.end() - 1
+    while i < len(code):  # the parameter list
+        depth += code[i] == "("
+        depth -= code[i] == ")"
+        i += 1
+        if depth == 0:
+            break
+    open_at = code.find("{", i)
+    if open_at < 0:
+        return None
+    depth = 0
+    for j in range(open_at, len(code)):
+        depth += code[j] == "{"
+        depth -= code[j] == "}"
+        if depth == 0:
+            return code[open_at + 1:j]
+    return None
+
+
+def check_log_homes(name: str, src: str):
+    """Check 2, second half: each frozen line is logged once in the file, and in its own function."""
+    code = lexh.live_text(src)
+    errs = []
+    for (level, text), fn in LOG_HOME.items():
+        call = re.compile(r"\bspdlog\s*::\s*" + level + r"\s*\(\s*\"" + re.escape(text) + r"\"\s*\)")
+        body = function_body(code, fn)
+        if body is None:
+            errs.append(f"{name}: no function {fn}: its log line cannot be placed")
+        elif len(call.findall(body)) != 1:
+            errs.append(f"{name}: spdlog::{level}({text!r}) occurs {len(call.findall(body))} times in {fn}, "
+                        "not once")
+        if len(call.findall(code)) != 1:
+            errs.append(f"{name}: spdlog::{level}({text!r}) occurs {len(call.findall(code))} times in the "
+                        f"file, not once (it belongs to {fn} alone)")
     return errs
 
 
@@ -317,6 +363,33 @@ def self_check():
     expect("std::cerr", check_logging("c", "void f() { std::cerr << 1; }"), True)
     expect("a dead branch", check_logging("c", '#if 0\nspdlog::info("x {}", 1);\n#endif\n' + log_clean), False)
 
+    log_rotated = 'void f() { spdlog::warn("tag key rotated"); }\n'
+    expect("both frozen lines", check_logging("c", log_clean + log_rotated), False)
+    homes = (
+        "struct Opener {\n"
+        "  static TagKeyOpen open_or_create(const std::filesystem::path& d, const TagKeyOps& ops) {\n"
+        '    if (created) spdlog::warn("tag key created");\n    return build(l, created);\n  }\n'
+        "  static TagKeyOpen rotate(const std::filesystem::path& d, const TagKeyOps& ops) {\n"
+        '    spdlog::warn("tag key rotated");\n    return build(l, true);\n  }\n'
+        "};\n")
+    created_line = 'spdlog::warn("tag key created");'
+    rotated_line = 'spdlog::warn("tag key rotated");'
+    expect("each line in its own function", check_log_homes("c", homes), False)
+    expect("a call in a comment is not a site",
+           check_log_homes("c", homes.replace("return build(l, true);", "// spdlog::warn(\"tag key rotated\");\n return build(l, true);")),
+           False)
+    expect("rotate logs the created line", check_log_homes("c", homes.replace(rotated_line, created_line)), True)
+    expect("both lines in rotate", check_log_homes("c", homes.replace(rotated_line, created_line + " " + rotated_line)
+                                                   .replace("if (created) " + created_line, "")), True)
+    expect("swapped", check_log_homes("c", homes.replace(created_line, "@@").replace(rotated_line, created_line)
+                                      .replace("@@", rotated_line)), True)
+    expect("the created line twice", check_log_homes("c", homes.replace(
+        "return build(l, created);", created_line + " return build(l, created);")), True)
+    expect("the rotated line twice", check_log_homes("c", homes.replace(
+        "return build(l, true);", rotated_line + " return build(l, true);")), True)
+    expect("no rotated line", check_log_homes("c", homes.replace(rotated_line, "")), True)
+    expect("no rotate function", check_log_homes("c", homes.replace("TagKeyOpen rotate(", "TagKeyOpen replace(")), True)
+
     for bad in ("FILE_FLAG_BACKUP_SEMANTICS", "AdjustTokenPrivileges(h, FALSE, &t, 0, 0, 0)", "OpenProcessToken(a, b, &c)",
                 "LookupPrivilegeValueW(0, SE_BACKUP_NAME, &l)", "const wchar_t* n = L\"SeBackupPrivilege\"",
                 "auto n = \"SeRestorePrivilege\"", "SE_TAKE_OWNERSHIP_NAME", "OpenThreadToken(a, b, c, &d)"):
@@ -393,6 +466,7 @@ def main() -> int:
     errs += check_accessors(HEADER, read(HEADER))
     errs += check_enum(HEADER, read(HEADER))
     errs += check_create_protection(WINDOWS_TU, read(WINDOWS_TU))
+    errs += check_log_homes(COMMON_TU, read(COMMON_TU))
     for rel in KEY_FILES:
         errs += check_logging(rel, read(rel))
         errs += check_privileges(rel, read(rel))
