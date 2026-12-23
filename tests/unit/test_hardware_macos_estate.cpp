@@ -393,4 +393,10 @@ TEST_CASE("macos model_name: the identifier with source sysctl; an empty read is
     CHECK(empty.outcome == Outcome::constrained);
     CHECK(empty.token == "macos:sysctl_hw_model:unread");
     CHECK(empty.rows.empty());
+
+    // a read that returned only filler succeeded: unavailable, and not the unread token
+    const auto filler = model_name_report_macos("Default string");
+    CHECK(filler.outcome == Outcome::unavailable);
+    CHECK(filler.token == "macos:sysctl_hw_model:placeholder");
+    CHECK(filler.rows.empty());
 }

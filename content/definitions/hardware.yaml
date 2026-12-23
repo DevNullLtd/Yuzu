@@ -1037,7 +1037,8 @@ metadata:
     section is unavailable (smbios:model_name_absent or
     linux:dmi:model_name_absent); a missing /sys/class/dmi/id is unavailable
     (linux:dmi:absent); an unread hw.model is constrained
-    (macos:sysctl_hw_model:unread). It is separate from device.hardware.model,
+    (macos:sysctl_hw_model:unread) and a placeholder hw.model is unavailable
+    (macos:sysctl_hw_model:placeholder). It is separate from device.hardware.model,
     which the daily device-record sync reads.
   tags: [hardware, inventory, model]
 

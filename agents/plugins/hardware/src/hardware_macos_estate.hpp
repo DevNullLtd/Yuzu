@@ -76,12 +76,12 @@ namespace yuzu::hardware::estate {
 // -- model_name ---------------------------------------------------------------------------------
 
 /// model_name|<hw.model>|sysctl. `model` is the raw sysctl string ("MacBookPro18,3"); an empty read
-/// is constrained, never a row with an empty name.
+/// is constrained, never a row with an empty name; a read that returned only filler is unavailable
+/// with its own token, because the read succeeded.
 [[nodiscard]] inline Report model_name_report_macos(std::string_view model) {
-    constexpr std::string_view kUnread = "macos:sysctl_hw_model:unread";
     if (model.empty())
-        return Report::failure(Outcome::constrained, std::string{kUnread});
-    return model_name_report(clean_identity(model), kSourceSysctl, kUnread);
+        return Report::failure(Outcome::constrained, "macos:sysctl_hw_model:unread");
+    return model_name_report(clean_identity(model), kSourceSysctl, "macos:sysctl_hw_model:placeholder");
 }
 
 // -- swap ---------------------------------------------------------------------------------------
