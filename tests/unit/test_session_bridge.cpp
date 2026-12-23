@@ -3765,6 +3765,8 @@ TEST_CASE("standing: the switch is deleted before the collector's run is cancell
     REQUIRE(h.stored(kTickKey));
     REQUIRE(h.tick_off().rc == 0);
     REQUIRE(wait_cancel(pipe, run));
+    // The frame is recorded before the pipe's hook runs, so the hook's answer is awaited by itself.
+    REQUIRE(yuzu::test::spin_until([&] { return keyed.load() != -1; }, kHang));
     CHECK(keyed == 0);
 }
 
