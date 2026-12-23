@@ -6129,3 +6129,151 @@ TEST_CASE("file pieces: a directory replaced between two pieces of a file is rea
     CHECK(gap_rows(after, "changed", "/r/a/x") == 0);
     CHECK(outs.back().answer.trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
 }
+
+// ---- a property over 64 KiB is delivered whole in propbytes rows ----
+
+namespace {
+
+/// A source of one small certificate whose occurrence holds `props`, delivered in one read.
+cd::Source prop_source(std::vector<sc::Prop> props, const std::string& id = "m") {
+    cd::Source s;
+    s.id = id;
+    s.kind = "machine";
+    s.read = [props = std::move(props)](const std::string& position, std::size_t, std::size_t) {
+        cd::Chunk c;
+        c.finished = true;
+        if (!position.empty())
+            return c;
+        const PieceBytes der = corpus::synthetic_cert(PieceBytes{});
+        cd::Item it;
+        it.id = sc::object_id(der);
+        it.kind = sc::Kind::x509;
+        it.der_len = der.size();
+        it.bytes.assign(der);
+        it.occ.source_kind = "machine";
+        it.occ.source_id = "fake";
+        it.occ.store_id = "Fake\\Store";
+        it.occ.store_or_path = "Fake\\Store";
+        it.occ.discriminator = "0";
+        it.occ.props = props;
+        c.items.push_back(std::move(it));
+        return c;
+    };
+    return s;
+}
+
+/// The raw value of property `key` the propbytes rows of some answers hold, with whether they are in order and name one total.
+struct LongProp {
+    std::string value;
+    bool contiguous = true;
+    std::set<std::string> totals;
+    std::size_t rows = 0;
+};
+
+LongProp long_prop_of(const std::vector<Answer>& answers, const std::string& key) {
+    LongProp out;
+    for (const auto& a : answers)
+        for (const auto& r : a.rows)
+            if (r.starts_with("propbytes|")) {
+                const auto c = col(r);
+                if (c[3] != key)
+                    continue;
+                ++out.rows;
+                out.contiguous = out.contiguous && std::stoull(c[4]) == out.value.size();
+                out.totals.insert(c[5]);
+                const auto raw = yuzu::shared::base64_decode(c[6]);
+                REQUIRE(raw.has_value());
+                out.value += *raw;
+            }
+    return out;
+}
+
+std::string bytes_pattern(std::size_t n) {
+    std::string out(n, '\0');
+    for (std::size_t i = 0; i < n; ++i)
+        out[i] = static_cast<char>(i * 7 + (i >> 8));
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("long property: 100 KiB is delivered byte for byte across slices, once, and the source says nothing about a bound",
+          "[certificates_discover][props][pieces]") {
+    const std::string value = bytes_pattern(100u * 1024);
+    std::vector<cd::Source> plan = {prop_source({{"win.prop.7", sc::FieldType::bytes, value, value.size(), true, true}})};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, 120u << 10, 20u << 10), {}, 20);
+    REQUIRE(answers.size() > 1); // the rows of the occurrence are on more than one slice
+    const LongProp got = long_prop_of(answers, "win.prop.7");
+    CHECK((got.value == value));
+    CHECK(got.contiguous);
+    CHECK(got.rows == 3);
+    CHECK(got.totals == std::set<std::string>{std::to_string(value.size())});
+    CHECK(rows_of_kind(answers, "occ") == 1);
+    for (const auto& a : answers)
+        for (const auto& r : a.rows)
+            CHECK(r.find("prop_over_bound") == std::string::npos);
+    CHECK(answers.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+}
+
+TEST_CASE("long property: at the ceiling it is whole, one octet over it is a prop row with no value and a partial source",
+          "[certificates_discover][props][pieces]") {
+    const auto run_one = [](sc::Prop prop) {
+        std::vector<cd::Source> plan = {prop_source({std::move(prop)})};
+        const auto req = request_of();
+        return run_all(env_for(req, &plan, sc::kSliceBytes, sc::kTailReserve), {}, 20);
+    };
+    const std::string whole = bytes_pattern(sc::kMaxPiecedPropBytes);
+    const auto at = run_one({"win.prop.8", sc::FieldType::bytes, whole, whole.size(), true, true});
+    CHECK(long_prop_of(at, "win.prop.8").rows == sc::kMaxPiecedPropBytes / sc::kBytesChunkRaw + 1);
+    CHECK((long_prop_of(at, "win.prop.8").value == whole));
+    CHECK(at.back().trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));
+    const auto over = run_one({"win.prop.8", sc::FieldType::bytes, "", sc::kMaxPiecedPropBytes + 1, true, false});
+    CHECK(long_prop_of(over, "win.prop.8").rows == 0);
+    CHECK(over.back().trailer().find("|coverage=partial|") != std::string::npos);
+    CHECK(coverage_by_source(over.back()).at("m")[2].find("prop_over_bound") != std::string::npos);
+    bool note = false;
+    for (const auto& a : over)
+        for (const auto& r : a.rows)
+            note = note || r.find("prop_over_bound:win.prop.8") != std::string::npos;
+    CHECK(note);
+}
+
+TEST_CASE("long property: a carried item is charged for its raw value, and a carried run delivers it whole",
+          "[certificates_discover][props][carry]") {
+    const std::string value = bytes_pattern(100u * 1024);
+    cd::Item probe;
+    probe.occ.props.push_back({"win.prop.7", sc::FieldType::bytes, value, value.size(), true, true});
+    CHECK(cd::carry_charge(probe) >= value.size());
+    cd::Item bare;
+    bare.occ.props.push_back({"win.prop.7", sc::FieldType::bytes, "", value.size(), true, false});
+    CHECK(cd::carry_charge(bare) < value.size()); // an over-bound property holds no value to carry
+    // text rows fill the slice behind the item, so the item is carried to the slice that goes on
+    cd::Source s;
+    s.id = "m";
+    s.kind = "machine";
+    s.unit = "rows";
+    const cd::Source inner = prop_source({{"win.prop.7", sc::FieldType::bytes, value, value.size(), true, true}});
+    s.read = [inner](const std::string& position, std::size_t items, std::size_t bytes) {
+        if (!position.empty())
+            return inner.read(position, items, bytes);
+        cd::Chunk c = inner.read(position, items, bytes);
+        for (std::size_t i = 0; i < 6; ++i) {
+            cd::Item it;
+            it.row = "text|" + std::to_string(i) + "|" + std::string(40u << 10, 'x');
+            it.position_before = "t" + std::to_string(i);
+            c.items.insert(c.items.begin() + static_cast<std::ptrdiff_t>(i), std::move(it));
+        }
+        return c;
+    };
+    std::vector<cd::Source> plan = {s};
+    const auto req = request_of();
+    cc::CountingCarry carry;
+    auto env = env_for(req, &plan, 300u << 10, 150u << 10);
+    env.carry = &carry;
+    const auto answers = run_all(env, {}, 40);
+    CHECK(carry.hits > 0);
+    const LongProp got = long_prop_of(answers, "win.prop.7");
+    CHECK((got.value == value));
+    CHECK(got.contiguous);
+}

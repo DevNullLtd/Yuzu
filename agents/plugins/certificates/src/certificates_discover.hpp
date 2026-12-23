@@ -2763,9 +2763,10 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
     const SliceEnv& env = s.env;
     const Request& req = *env.request;
     try {
-        if (std::ranges::any_of(item.occ.props, [](const sc::Prop& p) { return p.over_bound; })) {
-            // a property over its bound is a prop row with no value: the source is partial
-            // whichever shell produced it (before any predicate, so a filter never hides it)
+        if (std::ranges::any_of(item.occ.props, [](const sc::Prop& p) { return p.over_bound && !p.pieced; })) {
+            // a property past the occurrence's ceiling is a prop row with no value: the source is partial
+            // whichever shell produced it (before any predicate, so a filter never hides it). A property over 64 KiB that
+            // was read whole is written as propbytes rows and says nothing
             run.tally.add(CoverageState::partial, "prop_over_bound");
         }
         sc::ObjectRecord rec;
