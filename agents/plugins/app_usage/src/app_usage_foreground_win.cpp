@@ -273,7 +273,7 @@ int collect(YuzuStreamContext* stream) {
             return YUZU_COLLECT_RETRY;
     }
 
-    const auto totals = timeline.close((std::min)(unbiased_ms(), end));
+    const auto totals = timeline.finish((std::min)(unbiased_ms(), end));
     if (totals.empty())
         return YUZU_COLLECT_RETRY; // a slice that covered no time has nothing to fold
     yuzu::StreamContext out{stream};

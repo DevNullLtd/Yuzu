@@ -108,13 +108,13 @@ struct Total {
 // ── The timeline of one slice ────────────────────────────────────────────────
 
 /// Credits the time between foreground changes to the subject that held the foreground. The first
-/// change() starts the slice; close() ends it and hands back one total per subject that held any
+/// change() starts the slice; finish() ends it and hands back one total per subject that held any
 /// time, in the order each first held the foreground.
 ///
 /// Bounds, so the daemon never refuses a slice this class built: a slice never credits more than
 /// kSliceMaxMs; it never holds more than kSliceSubjects applications and kUnobservedCount reasons,
 /// which is kSliceRowsMax rows; the credited times add up to the time between the first change() and
-/// the (clamped) close(), never more. A time that goes backwards credits nothing and moves nothing.
+/// the (clamped) finish(), never more. A time that goes backwards credits nothing and moves nothing.
 class Timeline {
 public:
     /// At `t_ms` (a monotonic millisecond count) the foreground became `next`. The time since the
@@ -131,7 +131,7 @@ public:
     }
 
     /// The slice ended at `t_ms`. Returns the totals and leaves the timeline empty for the next slice.
-    [[nodiscard]] std::vector<Total> close(std::uint64_t t_ms) {
+    [[nodiscard]] std::vector<Total> finish(std::uint64_t t_ms) {
         std::vector<Total> out;
         if (started_) {
             credit_until(t_ms);

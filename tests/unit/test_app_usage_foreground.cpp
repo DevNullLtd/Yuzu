@@ -78,7 +78,7 @@ TEST_CASE("foreground: a timeline credits the time between changes", "[app_usage
 
     SECTION("one subject holds the whole slice") {
         timeline.change(kStart, application("a.exe"));
-        const auto totals = timeline.close(kStart + 300'000);
+        const auto totals = timeline.finish(kStart + 300'000);
         REQUIRE(totals.size() == 1);
         CHECK(totals[0].subject == application("a.exe"));
         CHECK(totals[0].ms == 300'000);
@@ -89,7 +89,7 @@ TEST_CASE("foreground: a timeline credits the time between changes", "[app_usage
         timeline.change(kStart + 4'000, application("a.exe"));
         timeline.change(kStart + 4'500, unobserved(Unobserved::secure_desktop));
         timeline.change(kStart + 5'000, application("b.exe"));
-        const auto totals = timeline.close(kStart + 10'000);
+        const auto totals = timeline.finish(kStart + 10'000);
         REQUIRE(totals.size() == 3);
         CHECK(totals[0].subject == application("a.exe"));
         CHECK(totals[0].ms == 1'000 + 500);
@@ -103,7 +103,7 @@ TEST_CASE("foreground: a timeline credits the time between changes", "[app_usage
         timeline.change(kStart, application("a.exe"));
         timeline.change(kStart, application("flash.exe"));
         timeline.change(kStart, application("b.exe"));
-        const auto totals = timeline.close(kStart + 2'000);
+        const auto totals = timeline.finish(kStart + 2'000);
         REQUIRE(totals.size() == 1);
         CHECK(totals[0].subject == application("b.exe"));
         CHECK(totals[0].ms == 2'000);
@@ -112,40 +112,40 @@ TEST_CASE("foreground: a timeline credits the time between changes", "[app_usage
         timeline.change(kStart + 5'000, application("a.exe"));
         timeline.change(kStart + 7'000, application("b.exe"));
         timeline.change(kStart + 1'000, application("c.exe")); // earlier than the last change
-        const auto totals = timeline.close(kStart + 9'000);
+        const auto totals = timeline.finish(kStart + 9'000);
         CHECK(ms_of(totals, application("a.exe")) == 2'000);
         CHECK(ms_of(totals, application("b.exe")) == 0); // c held the foreground from the last change
         CHECK(ms_of(totals, application("c.exe")) == 2'000);
         CHECK(sum(totals) == 4'000);
     }
-    SECTION("a close before the last change credits nothing more") {
+    SECTION("a finish before the last change credits nothing more") {
         timeline.change(kStart, application("a.exe"));
         timeline.change(kStart + 3'000, application("b.exe"));
-        const auto totals = timeline.close(kStart + 1'000);
+        const auto totals = timeline.finish(kStart + 1'000);
         REQUIRE(totals.size() == 1);
         CHECK(totals[0].subject == application("a.exe"));
         CHECK(totals[0].ms == 3'000);
     }
-    SECTION("a slice never credits more than its length, however late it is closed") {
+    SECTION("a slice never credits more than its length, however late it is finished") {
         timeline.change(kStart, application("a.exe"));
-        const auto totals = timeline.close(kStart + 10 * 300'000);
+        const auto totals = timeline.finish(kStart + 10 * 300'000);
         CHECK(sum(totals) == kSliceMaxMs);
     }
     SECTION("a change past the slice length credits the slice's end and nothing after it") {
         timeline.change(kStart, application("a.exe"));
         timeline.change(kStart + 400'000, application("b.exe"));
-        const auto totals = timeline.close(kStart + 500'000);
+        const auto totals = timeline.finish(kStart + 500'000);
         CHECK(ms_of(totals, application("a.exe")) == kSliceMaxMs);
         CHECK(ms_of(totals, application("b.exe")) == 0);
     }
-    SECTION("closing a slice that never started gives nothing") {
-        CHECK(timeline.close(kStart).empty());
+    SECTION("finishing a slice that never started gives nothing") {
+        CHECK(timeline.finish(kStart).empty());
     }
-    SECTION("a closed timeline starts again from nothing") {
+    SECTION("a finished timeline starts again from nothing") {
         timeline.change(kStart, application("a.exe"));
-        (void)timeline.close(kStart + 1'000);
+        (void)timeline.finish(kStart + 1'000);
         timeline.change(kStart + 50'000, application("b.exe"));
-        const auto totals = timeline.close(kStart + 52'000);
+        const auto totals = timeline.finish(kStart + 52'000);
         REQUIRE(totals.size() == 1);
         CHECK(totals[0].subject == application("b.exe"));
         CHECK(totals[0].ms == 2'000);
@@ -166,7 +166,7 @@ TEST_CASE("foreground: a slice has room for 56 applications and every reason, an
         t += 700;
         timeline.change(t, app(57)); // the 58th, and a second one past the limit
         t += 300;
-        const auto totals = timeline.close(t);
+        const auto totals = timeline.finish(t);
         CHECK(totals.size() == 57); // 56 applications and subject_cap
         CHECK(ms_of(totals, app(55)) == 100);
         CHECK(ms_of(totals, app(56)) == 0);
@@ -183,7 +183,7 @@ TEST_CASE("foreground: a slice has room for 56 applications and every reason, an
         t += 500;
         timeline.change(t, app(3)); // held, so named again
         t += 400;
-        const auto totals = timeline.close(t);
+        const auto totals = timeline.finish(t);
         CHECK(ms_of(totals, app(3)) == 100 + 400);
         CHECK(ms_of(totals, unobserved(Unobserved::subject_cap)) == 500);
     }
@@ -198,7 +198,7 @@ TEST_CASE("foreground: a slice has room for 56 applications and every reason, an
         t += 100;
         timeline.change(t, app(56));
         t += 100;
-        const auto totals = timeline.close(t);
+        const auto totals = timeline.finish(t);
         CHECK(ms_of(totals, app(56)) == 0);
         CHECK(ms_of(totals, unobserved(Unobserved::subject_cap)) == 200);
     }
@@ -214,7 +214,7 @@ TEST_CASE("foreground: a slice has room for 56 applications and every reason, an
         // a 57th application after every reason is in: it goes to subject_cap, which has its row
         timeline.change(t, app(56));
         t += 1000;
-        const auto totals = timeline.close(t);
+        const auto totals = timeline.finish(t);
         CHECK(totals.size() == kSliceRowsMax);
         CHECK(totals.size() == 62);
         CHECK(sum(totals) == t - kStart);
@@ -229,7 +229,7 @@ TEST_CASE("foreground: a slice has room for 56 applications and every reason, an
             timeline.change(t, app(i));
             t += 10;
         }
-        const auto totals = timeline.close(t);
+        const auto totals = timeline.finish(t);
         CHECK(totals.size() == 62);
         for (int i = 0; i < 56; ++i)
             CHECK(ms_of(totals, app(i)) == 10);
@@ -381,7 +381,7 @@ TEST_CASE("foreground: a full slice passes the daemon's checks", "[app_usage][fo
         timeline.change(t, unobserved(static_cast<Unobserved>(i)));
         t += (i + 1 == kUnobservedCount) ? 7'200 : 4'800;
     }
-    const auto totals = timeline.close(t);
+    const auto totals = timeline.finish(t);
     REQUIRE(totals.size() == kSliceRowsMax);
     REQUIRE(sum(totals) == 300'000);
 
