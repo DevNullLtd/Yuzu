@@ -3,11 +3,11 @@
 <!-- BEGIN GENERATED: plugin-doc-gen header -->
 | | |
 |---|---|
-| **What it does** | Reports hardware inventory: manufacturer, model, BIOS, CPU, memory, disks, drivers, chassis, baseboard, swap, machine id |
+| **What it does** | Reports hardware inventory: manufacturer, model, BIOS, CPU, memory, disks, drivers, chassis, baseboard, swap, machine id, model name |
 | **Version** | 1.0.0 |
 | **Kind** | Collector · read-only · gathered (device.hardware.manufacturer, device.hardware.model, device.hardware.bios, device.hardware.processors, device.hardware.memory, device.hardware.disks, device.hardware.drivers, device.hardware.system) |
 | **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
-| **Actions** | `baseboard` (definition `device.hardware.baseboard`) · `bios` (definition `device.hardware.bios`) · `chassis` (definition `device.hardware.chassis`) · `disks` (definition `device.hardware.disks`) · `drivers` (definition `device.hardware.drivers`) · `drivers_inventory` (definition `device.hardware.drivers_inventory`) · `machine_id` (definition `device.hardware.machine_id`) · `manufacturer` (definition `device.hardware.manufacturer`) · `memory` (definition `device.hardware.memory`) · `model` (definition `device.hardware.model`) · `processors` (definition `device.hardware.processors`) · `swap` (definition `device.hardware.swap`) · `system` (definition `device.hardware.system`) |
+| **Actions** | `baseboard` (definition `device.hardware.baseboard`) · `bios` (definition `device.hardware.bios`) · `chassis` (definition `device.hardware.chassis`) · `disks` (definition `device.hardware.disks`) · `drivers` (definition `device.hardware.drivers`) · `drivers_inventory` (definition `device.hardware.drivers_inventory`) · `machine_id` (definition `device.hardware.machine_id`) · `manufacturer` (definition `device.hardware.manufacturer`) · `memory` (definition `device.hardware.memory`) · `model` (definition `device.hardware.model`) · `model_name` (definition `device.hardware.model_name`) · `processors` (definition `device.hardware.processors`) · `swap` (definition `device.hardware.swap`) · `system` (definition `device.hardware.system`) |
 | **Security** | securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None |
 | **Roles** | execute: endpoint-admin, endpoint-operator · author: content-author |
 <!-- END GENERATED -->
@@ -45,6 +45,7 @@ flowchart LR
 | `manufacturer` | ✅ supported · rung 1 · WMI Win32_ComputerSystem.Manufacturer | ✅ supported · rung 1 · sysctlbyname(hw.manufacturer) | ✅ supported · rung 1 · /sys/class/dmi/id/sys_vendor |
 | `memory` | ✅ supported · rung 1 · WMI Win32_PhysicalMemory | 🟡 constrained · rung 2 · sysctlbyname(hw.memsize) + run_bounded_subprocess(system_profiler SPMemoryDataType -json) | 🟡 constrained · rung 2 · SMBIOS type 17 from /sys/firmware/dmi/tables/DMI or the start-up snapshot; else run_bounded_subprocess(dmidecode -t memory) |
 | `model` | ✅ supported · rung 1 · WMI Win32_ComputerSystem.Model | ✅ supported · rung 1 · sysctlbyname(hw.model) | ✅ supported · rung 1 · /sys/class/dmi/id/product_name |
+| `model_name` | ✅ supported · rung 1 · GetSystemFirmwareTable('RSMB') SMBIOS type 1 via the shared SMBIOS walker | ✅ supported · rung 1 · sysctlbyname(hw.model) | ✅ supported · rung 1 · /sys/class/dmi/id/{sys_vendor,product_name,product_version} |
 | `processors` | ✅ supported · rung 1 · WMI Win32_Processor | ✅ supported · rung 1 · sysctlbyname(machdep.cpu.*, hw.*cpu*, hw.packages) | ✅ supported · rung 1 · /proc/cpuinfo + cpufreq base_frequency/cpuinfo_max_freq (nominal clock) + SMBIOS type 4 (socket designation) |
 | `swap` | ✅ supported · rung 1 · WMI Win32_PageFileUsage + Win32_PageFileSetting | ✅ supported · rung 1 · sysctlbyname(vm.swapusage) | ✅ supported · rung 1 · /proc/swaps |
 | `system` | ✅ supported · rung 1 · WMI Win32_BIOS.SerialNumber + Win32_ComputerSystemProduct.UUID | ✅ supported · rung 1 · IOServiceGetMatchingService(IOPlatformExpertDevice) + IORegistryEntryCreateCFProperty(kIOPlatformSerialNumberKey/kIOPlatformUUIDKey) | ✅ supported · rung 1 · /sys/class/dmi/id/product_serial + product_uuid |
@@ -184,6 +185,14 @@ Pipe-delimited rows, one per record via `write_output()`. Scalar actions (`manuf
 |---|---|---|---|---|---|
 | `model` | string | - | Windows, Linux, macOS | `Amd Am4 Gen3` | The system model or product name string, or "unknown" when the probe could not read one. Values: free text, or the sentinel "unknown". |
 
+**`device.hardware.model_name` — `row_kind|name|source`**
+
+| Field | Type | Values | Available | Example | Description |
+|---|---|---|---|---|---|
+| `row_kind` | string | `status` `model_name` | Windows, Linux, macOS | `status` | Row shape discriminator (the wire row's leading tag). Values: status (exactly one per result, always first), model_name (one per record read). |
+| `name` | string | - | Windows, Linux, macOS | `ThinkPad X1 Carbon Gen 11` | The sold model name, free text. Status rows: the action name. |
+| `source` | string | - | Windows, Linux, macOS | `smbios` | Where the name was read from. Values: smbios, /sys/class/dmi/id, sysctl. Status rows: the level (supported, constrained or unsupported). |
+
 **`device.hardware.processors` — `index|model|cores|threads|clock_mhz|socket_designation|stepping`**
 
 | Field | Type | Values | Available | Example | Description |
@@ -192,7 +201,7 @@ Pipe-delimited rows, one per record via `write_output()`. Scalar actions (`manuf
 | `model` | string | - | Windows, Linux, macOS | `AMD Ryzen 9 5900X 12-Core Processor` | CPU brand/model string, or "unknown" when no CPU rows were found. Values: free text, or the sentinel "unknown". |
 | `cores` | int32 | - | Windows, Linux, macOS | `12` | Physical core count for this socket. Values: integer. |
 | `threads` | int32 | - | Windows, Linux, macOS | `24` | Logical thread count for this socket. Values: integer. |
-| `clock_mhz` | int32 | - | Windows, Linux, macOS | `4200` | Nominal clock speed in MHz; 0 when the OS exposes no frequency (e.g. Apple Silicon has no hw.cpufrequency). Linux never reads the live "cpu MHz" sample, which moves with load: it takes the "@ 2.60GHz" figure in the CPU model name, else the cpufreq base_frequency, else the cpufreq cpuinfo_max_freq, else 0, so the figure is the same on every run of an unchanged host. Values: integer, or 0 when unreadable. |
+| `clock_mhz` | string | - | Windows, Linux, macOS | `4200` | Nominal clock speed as a whole number of MHz; "-" when the OS exposes no frequency (e.g. Apple Silicon has no hw.cpufrequency). Linux never reads the live "cpu MHz" sample, which moves with load: it takes the "@ 2.60GHz" figure in the CPU model name, else the cpufreq base_frequency, else the cpufreq cpuinfo_max_freq, else "-", so the figure is the same on every run of an unchanged host. Values: a whole number of MHz, or "-" when unreadable. |
 | `socket_designation` | string | - | Windows, Linux, macOS | `FP8` | Socket label as the firmware names it (e.g. "U3E1", "CPU 1"); "-" when the firmware reports filler or nothing, and on macOS (no leg reads it). Windows reads Win32_Processor.SocketDesignation. Linux reads the SMBIOS processor structures (the live table, else the start-up snapshot) and pairs them with the packages by order; "-" for every package when the table is unreadable, or the number of populated sockets differs from the number of packages. Values: free text, or "-". |
 | `stepping` | string | - | Windows, Linux, macOS | `10` | CPU stepping as a decimal number; "-" when it cannot be read, and on macOS (no leg reads it). Windows derives it from the low nibble of CPUID EAX in Win32_Processor.ProcessorId on x86/x64, and falls back to the class Stepping value elsewhere; Linux reads the "stepping" line of /proc/cpuinfo, which non-x86 kernels do not print. Values: a decimal number, or "-". |
 
@@ -246,7 +255,7 @@ The provenance of a constrained `drivers_inventory` result is the same token lis
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-03 · NT SERVICE virtual service account (not an administrator); serial numbers, UUID and machine-id hash replaced with synthetic values; the drivers_inventory block was captured 2026-11-04 as an interactive user (elevated) with the computer-device GUID and peripheral BLE addresses redacted; the disks block was captured 2026-11-27 under the same virtual service account, on a host with a different drive · leg-hash 675dea358c90
+**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-03 · NT SERVICE virtual service account (not an administrator); serial numbers, UUID and machine-id hash replaced with synthetic values; the drivers_inventory block was captured 2026-11-04 as an interactive user (elevated) with the computer-device GUID and peripheral BLE addresses redacted; the disks block was captured 2026-11-27 under the same virtual service account, on a host with a different drive; the model_name block was captured 2026-12-23 as an administrator on a different host, so its product name differs from the model block · leg-hash cb4b99ebb77a
 
 ```
 == action=manufacturer
@@ -256,6 +265,11 @@ manufacturer|Micro Computer (HK) Tech Limited
 == action=model
 model|AI Series
 [result_status] UNDECLARED / UNKNOWN
+
+== action=model_name
+status|model_name|supported|-
+model_name|EliteMini Series|smbios
+[result_status] OK / FULL
 
 == action=bios
 bios_vendor|American Megatrends International, LLC.
@@ -333,7 +347,7 @@ machine_id|40ac51d528153ea3962cfd69f25d3a9d8c918da8e824fc223d5c96a1c1a2b51c|hmac
 [result_status] OK / FULL
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501; serial and UUID replaced with synthetic values · leg-hash 675dea358c90
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501; serial and UUID replaced with synthetic values; the model_name block and the processors clock cell were captured 2026-12-23 as euid 501 · leg-hash cb4b99ebb77a
 
 ```
 == action=manufacturer
@@ -344,6 +358,11 @@ manufacturer|Apple Inc.
 model|Mac16,10
 [result_status] UNDECLARED / UNKNOWN
 
+== action=model_name
+status|model_name|supported|-
+model_name|Mac16,10|sysctl
+[result_status] OK / FULL
+
 == action=bios
 bios_vendor|Apple
 bios_version|20457.41.3
@@ -351,7 +370,7 @@ bios_date|N/A
 [result_status] UNDECLARED / UNKNOWN
 
 == action=processors
-cpu|0|Apple M4|10|10|0|-|-
+cpu|0|Apple M4|10|10|-|-|-
 [result_status] UNDECLARED / UNKNOWN
 
 == action=memory
@@ -393,7 +412,7 @@ status|drivers_inventory|unsupported|macos:no_enumeration_api
 [result_status] UNAVAILABLE / PARTIAL / macos:no_enumeration_api
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-12 · euid 65534 with CAP_DAC_READ_SEARCH (ambient); the system, chassis, baseboard, swap, machine_id, processors and memory blocks were captured on this VM, which exposes no DMI (so chassis and baseboard read linux:dmi:absent and the serial and table paths were not exercised); the manufacturer, model, bios, disks and drivers blocks were captured 2026-11-03 on bare metal as euid 1000; the drivers_inventory block was captured 2026-11-04 on a vm as euid 0; the machine-id hash and the swap device name are synthetic values · leg-hash 675dea358c90
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-12 · euid 65534 with CAP_DAC_READ_SEARCH (ambient); the system, chassis, baseboard, swap, machine_id, processors and memory blocks were captured on this VM, which exposes no DMI (so chassis and baseboard read linux:dmi:absent and the serial and table paths were not exercised); the manufacturer, model, bios, disks and drivers blocks were captured 2026-11-03 on bare metal as euid 1000; the drivers_inventory block was captured 2026-11-04 on a vm as euid 0; the machine-id hash and the swap device name are synthetic values; the model_name block was produced 2026-12-23 against a synthetic /sys/class/dmi/id directory (vendor Dell Inc., product Latitude 7440, version Not Specified), because the capture host exposes no DMI, so its product name differs from the model block; the processors clock cell was captured 2026-12-23 on the same host · leg-hash cb4b99ebb77a
 
 ```
 == action=manufacturer
@@ -404,6 +423,11 @@ manufacturer|CORSAIR
 model|CORSAIR AI WORKSTATION 300
 [result_status] UNDECLARED / UNKNOWN
 
+== action=model_name
+status|model_name|supported|-
+model_name|Latitude 7440|/sys/class/dmi/id
+[result_status] OK / FULL
+
 == action=bios
 bios_vendor|American Megatrends International, LLC.
 bios_version|AXB35-02 3.07
@@ -411,7 +435,7 @@ bios_date|10/16/2025
 [result_status] UNDECLARED / UNKNOWN
 
 == action=processors
-cpu|0|AMD Ryzen 9 PRO 8945HS w/ Radeon 780M Graphics|8|16|0|-|2
+cpu|0|AMD Ryzen 9 PRO 8945HS w/ Radeon 780M Graphics|8|16|-|-|2
 [result_status] UNDECLARED / UNKNOWN
 
 == action=memory
@@ -496,5 +520,6 @@ driver_inv|tun|-|-|kernel|module|-|-|-|-
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_b.hpp`
 - Tests: `tests/test_hardware_definition.py` · `tests/unit/server/test_hardware_actions_model.cpp` · `tests/unit/server/test_hardware_actions_routes.cpp` · `tests/unit/server/test_hardware_ci_read_cap_pg.cpp` · `tests/unit/server/test_hardware_list_model.cpp` · `tests/unit/server/test_hardware_routes.cpp` · `tests/unit/server/test_hardware_sync_routes.cpp` · `tests/unit/server/test_hardware_ui.cpp` · `tests/unit/test_hardware_device_identity_posix_actions.cpp` · `tests/unit/test_hardware_disks_macos.cpp` · `tests/unit/test_hardware_disks_win.cpp` · `tests/unit/test_hardware_drivers_inventory.cpp` · `tests/unit/test_hardware_estate_parsers.cpp` · `tests/unit/test_hardware_linux_estate.cpp` · `tests/unit/test_hardware_linux_parsers.cpp` · `tests/unit/test_hardware_local_dispatcher.cpp` · `tests/unit/test_hardware_macos_bios.cpp` · `tests/unit/test_hardware_macos_estate.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
+- Changelog: `changelog.d/10248-hardware-cpu-counts-and-clock-bounds.fixed.md` · `changelog.d/2026-12-22-hardware-model-name-cpu-clock.changed.md`
 <!-- END GENERATED -->
 
