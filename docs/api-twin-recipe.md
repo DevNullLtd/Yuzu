@@ -415,7 +415,7 @@ so the record is not a single point of truth: keep the two in step. (A confined 
    in `tests/unit/server/test_mcp_dispatch_coverage.cpp`, and a new `mcp_tool*.hpp` sets
    `kToolHeaderFiles` there, in the same change. The seam-closure CI gate
    (`scripts/ci/check-seam-closure.py`, "MCP registry lane") additionally include-closure-checks every
-   `mcp_tools_*.cpp`, the three shared `mcp_tool*.hpp` headers and the seven store-free `*_types.hpp`
+   `mcp_tools_*.cpp`, the three shared `mcp_tool*.hpp` headers and the nine store-free `*_types.hpp`
    headers against its store-header patterns, pins the file count (`MCP_REGISTRY_EXPECTED_TU_COUNT`, with
    `EXPECTED_MCP_REGISTRY_TU_COUNT` and `EXPECTED_MCP_REGISTRY_CPPS` in its self-test — and
    `MCP_REGISTRY_HEADERS` / `MCP_REGISTRY_TYPES_HEADERS` for a new shared or types header — which also
