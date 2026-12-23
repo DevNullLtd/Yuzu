@@ -4009,7 +4009,7 @@ TEST_CASE("standing purge: a clock that stepped ahead is declined, then goes ahe
         return h.stored("standing_retention") &&
                stream::meta_from_json(*h.stored("standing_retention")).anchor_s == 1'800'000'000;
     }));
-    advance(std::chrono::hours{21 * 24}); // the record is now past retention, by a step of 21 days
+    advance(std::chrono::hours{21 * 24}); // a step of 21 days takes the record past retention
     h.bridge->poke();
     REQUIRE(yuzu::test::spin_until([&] { return h.events("purge_declined") >= 1; }, kHang));
     CHECK(h.stored(seeded_key(day_back(10))));
