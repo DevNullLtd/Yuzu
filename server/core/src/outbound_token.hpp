@@ -327,10 +327,12 @@ public:
     /// endpoint, and the others wait for its result. An exception thrown before the result is
     /// handed to the waiters (from the open function, the transport, the clock, a metric update or
     /// an allocation) gives the entry, if it still belongs to this fetch, an `Unavailable` fault
-    /// with a wait of `kTokenWaitFault`, wakes the waiters and propagates to this caller. Once the
-    /// result is handed over the waiters are woken and the cached token gauge is published; an
-    /// exception from that publish propagates to this caller, who is given no lease or fault, and
-    /// the entry keeps the result, which the waiters read once the lock is released.
+    /// with a wait of `kTokenWaitFault`, wakes the waiters and propagates to this caller. If the
+    /// lock cannot be taken again, or the clock throws during that reset, the waiters are not woken
+    /// and are given `Unavailable` when their wait ends. Once the result is handed over the
+    /// waiters are woken and the cached token gauge is published; an exception from that publish
+    /// propagates to this caller, who is given no lease or fault, and the entry keeps the result,
+    /// which the waiters read once the lock is released.
     [[nodiscard]] std::expected<TokenLease, TokenFault> acquire(const Connection& snapshot);
 
     /// The resource refused the token of `generation` (a response that said the credential was not
