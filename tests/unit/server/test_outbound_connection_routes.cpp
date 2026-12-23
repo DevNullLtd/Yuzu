@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <expected>
 #include <shared_mutex>
 #include <memory>
 #include <mutex>
@@ -973,5 +974,225 @@ TEST_CASE("outbound connection routes[pg]: T-LEAK no credential in a reply, audi
         CHECK(replies.find(needle) == std::string::npos);
         CHECK(audit.find(needle) == std::string::npos);
         CHECK(logs.text().find(needle) == std::string::npos);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GET /api/v1/outbound/connections/health: no store and no Postgres. The report comes from a fake
+// HealthFn, so only the route's own gates, answers and headers are under test.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+/// Two connections, one of each shape the route has to carry: a held one on a known circuit and a
+/// paused one with nothing queued.
+HealthReport sample_health_report() {
+    HealthReport report;
+    report.circuit_known = true;
+    ConnectionHealth held;
+    held.id = 1;
+    held.slug = "records";
+    held.origin = "https://records.example.com:443";
+    held.auth_scheme = "basic";
+    held.queue.pending = 2;
+    held.queue.needs_resolution = 3;
+    held.circuit.known = true;
+    held.circuit.state = CircuitState::Closed;
+    held.health = Health::NeedsResolution;
+    ConnectionHealth paused;
+    paused.id = 2;
+    paused.slug = "other";
+    paused.origin = "https://other.example.com:8443";
+    paused.auth_scheme = "none";
+    paused.paused = true;
+    paused.circuit.known = true;
+    paused.circuit.state = CircuitState::Closed;
+    paused.health = Health::Paused;
+    report.connections = {held, paused};
+    return report;
+}
+
+struct HealthHarness {
+    bool authenticated{true};
+    bool wire_auth{true};
+    bool wire_health{true};
+    std::string mcp_tier;
+    std::optional<std::string> denied_securable; // perm_fn refuses this securable
+    std::vector<std::string> calls;              // "auth", then each "Securable:Operation"
+    int health_calls{0};
+    std::optional<ConnectionError> health_error;
+    std::vector<AuditRow> audit;
+    HealthReport report{sample_health_report()};
+
+    OutboundConnectionRoutes routes;
+    TestRouteSink sink; // after the route owner
+
+    void start() {
+        OutboundConnectionRoutes::Deps deps;
+        if (wire_auth) {
+            deps.auth_fn = [this](const httplib::Request&,
+                                  httplib::Response& res) -> std::optional<auth::Session> {
+                calls.push_back("auth");
+                if (!authenticated) {
+                    res.status = 401;
+                    return std::nullopt;
+                }
+                auth::Session s;
+                s.username = "alice";
+                s.role = auth::Role::admin;
+                s.mcp_tier = mcp_tier;
+                return s;
+            };
+            deps.perm_fn = [this](const httplib::Request&, httplib::Response& res,
+                                  const std::string& type, const std::string& op) {
+                calls.push_back(type + ":" + op);
+                if (denied_securable && *denied_securable == type) {
+                    res.status = 403;
+                    res.set_content(R"({"error":{"code":403,"message":"no"}})", "application/json");
+                    return false;
+                }
+                return true;
+            };
+        }
+        deps.audit_fn = [this](const httplib::Request&, const std::string& action,
+                               const std::string& result, const std::string& type,
+                               const std::string& id, const std::string& detail) {
+            audit.push_back({action, result, type, id, detail});
+            return true;
+        };
+        if (wire_health) {
+            deps.health_fn = [this]() -> std::expected<HealthReport, ConnectionError> {
+                ++health_calls;
+                if (health_error)
+                    return std::unexpected(*health_error);
+                return report;
+            };
+        }
+        routes.register_routes(sink, std::move(deps));
+    }
+
+    std::unique_ptr<httplib::Response> get(const std::string& path = "/health") {
+        auto res = sink.dispatch("GET", kBase + path, {});
+        REQUIRE(res);
+        return res;
+    }
+};
+
+const std::vector<std::string> kHealthGates{"auth", "OutboundConnection:Read",
+                                            "OutboundRequest:Read"};
+
+} // namespace
+
+TEST_CASE("outbound connection health route: both reads, in order, then the closure",
+          "[outbound_connection_routes][outbound_connection_health]") {
+    HealthHarness h;
+    h.start();
+    const auto res = h.get();
+    INFO(res->body);
+    REQUIRE(res->status == 200);
+    CHECK(h.calls == kHealthGates);
+    CHECK(h.health_calls == 1);
+    CHECK(res->get_header_value("Cache-Control") == "no-store, private");
+    CHECK(h.audit.empty()); // a read writes no audit row
+    const auto body = json::parse(res->body);
+    CHECK(body["meta"]["api_version"] == "v1");
+    // The REST body is the shared view, so the REST route, the MCP tool and the panel cannot
+    // disagree.
+    CHECK(body["data"] == health_json(h.report));
+    REQUIRE(body["data"]["connections"].is_array());
+    CHECK(body["data"]["connections"].size() == 2);
+    CHECK(body["data"]["connections"][0]["auth_scheme"] == "basic");
+    CHECK(body["data"]["connections"][1]["auth_scheme"] == "none");
+}
+
+TEST_CASE("outbound connection health route: a refusal at either gate reads nothing",
+          "[outbound_connection_routes][outbound_connection_health]") {
+    SECTION("unauthenticated") {
+        HealthHarness h;
+        h.authenticated = false;
+        h.start();
+        CHECK(h.get()->status == 401);
+        CHECK(h.calls == std::vector<std::string>{"auth"});
+        CHECK(h.health_calls == 0);
+    }
+    SECTION("no OutboundConnection:Read: the request read is not even asked") {
+        HealthHarness h;
+        h.denied_securable = "OutboundConnection";
+        h.start();
+        CHECK(h.get()->status == 403);
+        CHECK(h.calls == std::vector<std::string>{"auth", "OutboundConnection:Read"});
+        CHECK(h.health_calls == 0);
+    }
+    SECTION("no OutboundRequest:Read: the counts cover every submitter, so it refuses") {
+        HealthHarness h;
+        h.denied_securable = "OutboundRequest";
+        h.start();
+        const auto res = h.get();
+        CHECK(res->status == 403);
+        CHECK(h.calls == kHealthGates);
+        CHECK(h.health_calls == 0);
+        CHECK(res->body.find("connections") == std::string::npos);
+    }
+}
+
+TEST_CASE("outbound connection health route: an unwired gate or closure, or a failed read, is 503",
+          "[outbound_connection_routes][outbound_connection_health]") {
+    SECTION("no auth or permission gate") {
+        HealthHarness h;
+        h.wire_auth = false;
+        h.start();
+        CHECK(h.get()->status == 503);
+        CHECK(h.health_calls == 0);
+    }
+    SECTION("no health closure") {
+        HealthHarness h;
+        h.wire_health = false;
+        h.start();
+        const auto res = h.get();
+        CHECK(res->status == 503);
+        CHECK(h.calls == kHealthGates); // refused after the gates, never before
+        CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+    }
+    SECTION("a read that fails fails the whole answer") {
+        HealthHarness h;
+        h.health_error = ConnectionError::DbError;
+        h.start();
+        const auto res = h.get();
+        CHECK(res->status == 503);
+        CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+        CHECK(res->body.find("\"connections\"") == std::string::npos);
+        CHECK(h.audit.empty());
+    }
+}
+
+TEST_CASE("outbound connection health route: an MCP-tier session may read, like the other reads",
+          "[outbound_connection_routes][outbound_connection_health]") {
+    HealthHarness h;
+    h.mcp_tier = "readonly";
+    h.start();
+    CHECK(h.get()->status == 200);
+    CHECK(h.health_calls == 1);
+}
+
+TEST_CASE("outbound connection health route: the literal segment is not an id",
+          "[outbound_connection_routes][outbound_connection_health]") {
+    HealthHarness h;
+    h.start();
+    CHECK(h.get("/health")->status == 200);
+    CHECK(h.health_calls == 1);
+    // A numeric segment still goes to the connection read, which has no store here.
+    CHECK(h.get("/1")->status == 503);
+    CHECK(h.health_calls == 1);
+}
+
+TEST_CASE("outbound connection health route: the reply names no credential, key or path prefix",
+          "[outbound_connection_routes][outbound_connection_health]") {
+    HealthHarness h;
+    h.start();
+    const auto res = h.get();
+    REQUIRE(res->status == 200);
+    for (const char* word : {"credential", "secret", "path_prefix", "api_key", "has_credential"}) {
+        INFO(word);
+        CHECK(res->body.find(word) == std::string::npos);
     }
 }

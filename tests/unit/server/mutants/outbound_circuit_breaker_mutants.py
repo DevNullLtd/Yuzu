@@ -126,6 +126,10 @@ APPEND_NEWER = ("        if (epoch > epoch_) {\n"
 APPEND_OLDER = ("        if (epoch < epoch_)\n"
                 "            return t; // a late worker of an older term: lists nothing\n")
 
+# snapshot
+SNAP_EPOCH = ("    if (epoch != epoch_)\n"
+              "        return rows;\n")
+
 # name, property pinned, expect ("run"), target ("hpp" | "cpp"), [(old, new), ...]
 MUTANTS = [
     # ---- what counts: breaker_signal
@@ -303,6 +307,34 @@ MUTANTS = [
     ("57-metrics-help-not-ascii", "metrics", "run", "cpp", [
         ("Outbound send results counted by the circuit breaker, by signal",
          "Outbound send results counted by the circuit breaker — by signal")]),
+    # ---- snapshot (read only)
+    ("60-snapshot-epoch-not-compared", "snapshot", "run", "cpp", [(SNAP_EPOCH, "")]),
+    ("61-snapshot-newer-reader-answered", "snapshot", "run", "cpp", [
+        (SNAP_EPOCH, "    if (epoch < epoch_)\n        return rows;\n")]),
+    ("62-snapshot-older-reader-answered", "snapshot", "run", "cpp", [
+        (SNAP_EPOCH, "    if (epoch > epoch_)\n        return rows;\n")]),
+    ("63-snapshot-retry-in-floors", "snapshot", "run", "cpp", [
+        ("std::chrono::ceil<std::chrono::seconds>(entry.open_until - now)",
+         "std::chrono::floor<std::chrono::seconds>(entry.open_until - now)")]),
+    ("64-snapshot-retry-in-rounds", "snapshot", "run", "cpp", [
+        ("std::chrono::ceil<std::chrono::seconds>(entry.open_until - now)",
+         "std::chrono::round<std::chrono::seconds>(entry.open_until - now)")]),
+    ("65-snapshot-retry-in-not-clamped", "snapshot", "run", "cpp", [
+        ("if (entry.state == CircuitState::Open && entry.open_until > now)\n"
+         "            row.retry_in",
+         "if (entry.state == CircuitState::Open)\n"
+         "            row.retry_in")]),
+    ("66-snapshot-state-always-closed", "snapshot", "run", "cpp", [
+        ("row.state = entry.state;", "row.state = CircuitState::Closed;")]),
+    ("67-snapshot-failures-dropped", "snapshot", "run", "cpp", [
+        ("        row.failures = entry.failures;\n        row.trips", "        row.trips")]),
+    ("68-snapshot-trips-dropped", "snapshot", "run", "cpp", [
+        ("        row.trips = entry.trips;\n", "")]),
+    ("69-snapshot-closed-runs-omitted", "snapshot", "run", "cpp", [
+        ("        rows.push_back(row);\n",
+         "        if (entry.state != CircuitState::Closed)\n            rows.push_back(row);\n")]),
+    ("70-snapshot-unordered", "snapshot", "run", "cpp", [
+        ("    std::ranges::sort(rows, {}, &CircuitSnapshotRow::connection_id);\n", "")]),
 ]
 
 # Mutants of the sender wiring: (name, property, "gate", target, [(old, new), ...]) with target

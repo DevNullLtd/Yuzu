@@ -128,3 +128,31 @@ it uses, register the credential column or initialise the secret codec. `/health
 the same audit event and counter as the other secret stores
 (`yuzu_server_secret_decrypt_failures_total{store="outbound_connection_store"}`); in this release
 only a KEK re-wrap processes these values.
+
+## Health and the panel
+
+The per-connection health read (`GET /api/v1/outbound/connections/health`, the MCP tool
+`list_outbound_connection_health` and the Integrations page's Outbound connections panel) is built by
+one function from three sources, so the three surfaces cannot disagree: the connection list, the
+queue counts and the circuit breaker's snapshot.
+
+- **Queue counts.** One grouped read of the queued states (`pending`, `sending`, `retry_wait`,
+  `needs_resolution`) per connection, bounded by the global queue cap. The row types `QueueDepth` and
+  `ConnectionQueueCounts` are declared in `outbound_request_types.hpp`. A connection with no queued
+  request has four zeros; a count row for a connection that is not in the list is ignored; a count
+  that cannot be read fails the whole read (`503`), so no connection shows a zero it did not read.
+- **Circuit.** The breaker's `snapshot(epoch, now)` lists the tracked connections: their state, their
+  failure count and the seconds until a test. The breaker lives in the leader's memory (see
+  [the circuit breaker](outbound-circuit-breaker.md#leadership-and-restarts)), so the server reads it
+  only on the replica that holds leadership, with that replica's epoch; a snapshot for any other
+  epoch is empty. The snapshot is not `noexcept`: the server calls it inside a try block, and a throw
+  is answered as an unavailable circuit, never as a closed one.
+- **Health word.** The first that applies of `paused`, `circuit_open`, `circuit_half_open` and
+  `needs_resolution` (at least one request is held), else `ok`. When the replica is not the leader the
+  circuit is **unavailable** and the word is `unknown`, unless an earlier rule applied: a pause and a
+  held request are stored facts and are right on every replica. `ok` is never reported without a
+  circuit that was read.
+
+The origin shown is scheme, host and port only. The authentication scheme's name is shown; no
+credential, key reference, header name or path prefix is. The panel itself is described in the
+[user manual](user-manual/outbound-connections.md#panel).

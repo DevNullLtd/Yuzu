@@ -2,7 +2,9 @@
 
 An outbound connection is one HTTPS destination the server may send requests to, with the
 authentication it uses and the request definitions that may be sent through it. **Requests are submitted
-separately** ([outbound requests](outbound-requests.md)). This page covers administering connections. There is no dashboard page. For a ServiceNow
+separately** ([outbound requests](outbound-requests.md)). This page covers administering connections. The Integrations page of the dashboard has an
+[Outbound connections panel](#panel) that shows each connection's queue and circuit breaker and the
+requests held for an operator. For a ServiceNow
 connection (host, authentication and which definitions to allow), see
 [the ServiceNow pack](../outbound-servicenow-pack.md).
 
@@ -13,9 +15,12 @@ role may be granted it, and there is no further administrator check.
 
 | Operation | Allows |
 |---|---|
-| `Read` | list and read connections (REST and MCP). With RBAC disabled this read needs an administrator session |
+| `Read` | list and read connections, and read their health (REST and MCP). With RBAC disabled this read needs an administrator session |
 | `Write` | create, replace, pause, resume |
 | `Delete` | delete |
+
+The health read and the panel also need `OutboundRequest:Read`, because the queue counts cover every
+submitter's requests; it too is held by `Administrator` by default.
 
 A `Write` holder cannot read a stored credential, and cannot move one to another destination without
 supplying it again. A `Write` holder can widen the allowed definitions of a connection that already
@@ -35,6 +40,7 @@ Base path `/api/v1/outbound/connections`. Errors use the standard A4 envelope; r
 |---|---|
 | `GET /api/v1/outbound/connections` | list all (at most 1000, not paged) |
 | `GET /api/v1/outbound/connections/{id}` | one connection |
+| `GET /api/v1/outbound/connections/health` | the health of every connection (see [Health](#health)) |
 | `POST /api/v1/outbound/connections` | create (`201`, `Location`) |
 | `PUT /api/v1/outbound/connections/{id}` | replace |
 | `DELETE /api/v1/outbound/connections/{id}` | delete |
@@ -134,12 +140,88 @@ later; a sender must judge every address again when it sends.
 | `411` / `413` | no declared body length / body over 96 KiB |
 | `503` | store unavailable or failed, a KEK operation running during a credential write, the audit log unavailable, or too many host lookups in progress; retry. After a failed store write, read the connection to see whether it was applied |
 
+### Health
+
+`GET /api/v1/outbound/connections/health` answers, for every connection, its `id`, `slug`, `origin`,
+`auth_scheme` (the scheme's name only), `paused`, `quota_group`, the queue depth (`pending`, `sending`,
+`retry_wait`, `needs_resolution` and their `total`), its circuit (`state`, `failures`,
+`retry_in_seconds`) and one `health` word, with the list's `total` and `circuit_known`. It needs
+`OutboundConnection:Read` and `OutboundRequest:Read`, writes no audit row and is a snapshot of the
+moment it is read. The panel, this route and the MCP tool read the same figures.
+
+`health` is the first that applies of `paused`, `circuit_open`, `circuit_half_open` and
+`needs_resolution` (a request is held), else `ok`. **The circuit state is the leader replica's.** The
+circuit breaker lives in the memory of the replica that is the leader and nothing is stored, so on any
+other replica `circuit_known` is `false`, every `circuit` is `{"state": "unavailable"}` and `health` is
+`unknown`, unless the connection is paused or holds a request, which are stored facts and are right on
+every replica. A figure that cannot be read (the connection list or the counts) fails the whole read
+with `503` rather than show a zero it did not read. The origin carries no path prefix; no credential,
+key reference or header value is returned. How the figures are built is in
+[outbound-connections.md](../outbound-connections.md#health-and-the-panel).
+
+## Panel
+
+The Integrations page has an **Outbound connections** section. It needs an administrator session and
+both `OutboundConnection:Read` and `OutboundRequest:Read`; without them the fragment is refused. It
+loads when the page opens, on **Refresh** and after each action, and never on a timer: **it is a
+snapshot when loaded**, so Refresh before you act on a figure.
+
+**Connections.** One row per connection: its slug and origin (scheme, host and port), the
+authentication scheme's name (never a credential or a header value), its quota group, a state, the
+four queue counts (pending, sending, retry wait, needs resolution) and a **Pause** or **Resume**
+button. The state shows **Paused** when the connection is paused, and beside it the circuit:
+**Circuit closed** (with "N recent failures" when a failure run is going), **Circuit half-open**, or
+**Circuit open** with the seconds until the next test. A connection with held requests shows a
+"N held" badge.
+
+**The circuit is the leader's.** The circuit breaker lives in the memory of the leader replica. When
+the page is served by a replica that is not the leader, the state reads **Not available on this
+replica** and the health is unknown, never a closed circuit; the leader replica shows it. A paused connection and its held requests are still shown on every replica. After a
+change of leader the new leader starts with every circuit closed (see
+[the circuit breaker](../outbound-circuit-breaker.md#leadership-and-restarts)).
+
+**Held requests.** The requests waiting in `needs_resolution`, oldest first, at most 100 (a note says
+when more exist; list them with `GET /api/v1/outbound/requests?state=needs_resolution`). Each row
+shows its connection, pack and definition, request id, attempt number, the fixed reason, how long it
+has waited and a **Resolve** button. The vendor's reference, the submitter, the caller key and the
+variables are never shown. A read that fails shows a box that says it is not an empty list; the other
+table still loads.
+
+**Actions.** Each button is a call from the browser to the REST route of the same name, so the
+route's own permission, MFA step-up, same-site check and audit rows all apply; the panel adds no
+write route and writes no audit row of its own.
+
+- **Pause** and **Resume** ask for confirmation, then call `POST
+  /api/v1/outbound/connections/{id}/pause` or `.../resume` (`OutboundConnection:Write`).
+- **Resolve** opens a dialog with the three actions of [the runbook](../outbound-runbook.md): check the
+  vendor first, because Yuzu cannot verify your answer. **Delivered** records that the vendor applied
+  the request (an optional vendor reference goes with it). **Abandon** ends it without sending.
+  **Send again** queues it for another attempt and **can create a duplicate**: the dialog sends
+  `confirm_duplicate_risk` only after you choose "I accept the risk of a duplicate: Yes". The call
+  names the attempt number the screen shows, so a request that has moved on since the page loaded is
+  refused (`attempt_mismatch`) and the dialog shows the server's sentence (`OutboundRequest:Write`).
+- **MFA step-up.** Pause, resume and resolve need a fresh second factor like every write on these
+  routes. An account with an enrolled factor is asked for its code in a dialog and the action is
+  then sent once. An account that signed in through an OpenID provider is sent to its provider and
+  must repeat the action afterwards. A session that cannot be asked for a second factor (a SAML
+  session) is refused with the server's own message. An account with no factor enrolled passes, as
+  over REST.
+- **Same-site.** A cookie-session write must be same-site, as for every write on these routes.
+- **A custom role** that holds a `Read` but not the matching `Write` still sees the buttons and the
+  route answers `403` when one is pressed.
+- **An outcome left open.** When a reply does not say whether the change was made (no answer, `404`,
+  `409` or a server error), the panel says so, refreshes the list once and does not send the action a
+  second time. A reply that carries `Sec-Audit-Failed` is reported as "the change was made, but its
+  audit record could not be saved".
+
 ## MCP
 
-`list_outbound_connections` and `get_outbound_connection` only. Each returns `id`, `slug`,
+`list_outbound_connections`, `get_outbound_connection` and `list_outbound_connection_health` only. Each returns `id`, `slug`,
 `paused`, `auth_scheme`, `origin` (scheme, host and port), `quota_group` and `allowed_definitions`.
 No path prefix,
-header name, `has_credential` or credential. MCP has no tool that creates, changes, pauses or deletes
+header name, `has_credential` or credential. `list_outbound_connection_health` takes no arguments and
+answers the same body as the health route (needs `OutboundConnection:Read` and `OutboundRequest:Read`;
+the circuit is the leader's and reads `unavailable` on another replica). MCP has no tool that creates, changes, pauses or deletes
 a connection (recorded in the ADR-1005 exception ledger).
 
 ## Audit
@@ -161,6 +243,8 @@ call writes its `mcp.<tool>` row.
 - Public HTTPS destinations only; no private-network approval and no proxy.
 - The host check at write time is advisory, as above.
 - No MCP create or replace, and API tokens skip MFA.
+- The circuit state in the health read and the panel is the leader's, a snapshot of the moment it is
+  read; another replica shows it as unavailable. See [Panel](#panel).
 - No test call. Requests are submitted through [outbound requests](outbound-requests.md).
 - **The plaintext credential stays in memory after a write.** A create or replace body arrives as
   the HTTP library's request buffer, which the server does not wipe, and the JSON parser may have

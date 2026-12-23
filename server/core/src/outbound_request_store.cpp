@@ -895,6 +895,68 @@ OutboundRequestStore::Result<QueueCounts> OutboundRequestStore::count_queue() co
     return counts;
 }
 
+OutboundRequestStore::Result<std::vector<ConnectionQueueCounts>>
+OutboundRequestStore::count_by_connection() const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    const pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT connection_id, state, count(*) FROM outbound_request_store.request WHERE state "
+        "IN ('pending','sending','retry_wait','needs_resolution') GROUP BY connection_id, state",
+        std::vector<std::string>{});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "per-connection count failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    std::vector<ConnectionQueueCounts> out;
+    for (int row = 0; row < PQntuples(res.get()); ++row) {
+        const auto connection = int_at(res, row, 0);
+        const auto state = state_from_name(text_at(res, row, 1));
+        const auto n = int_at(res, row, 2);
+        if (!connection || !state || !n || *n < 0) {
+            spdlog::error("outbound_request_store: the per-connection count answered an "
+                          "unexpected row");
+            count_degrade(metrics_, kReasonQueryError);
+            return std::unexpected(Error::DbError);
+        }
+        auto at = std::ranges::find(out, *connection, &ConnectionQueueCounts::connection_id);
+        if (at == out.end()) {
+            out.push_back(ConnectionQueueCounts{*connection, {}});
+            at = out.end() - 1;
+        }
+        QueueDepth& depth = at->depth;
+        switch (*state) {
+        case RequestState::Pending:
+            depth.pending = *n;
+            break;
+        case RequestState::Sending:
+            depth.sending = *n;
+            break;
+        case RequestState::RetryWait:
+            depth.retry_wait = *n;
+            break;
+        case RequestState::NeedsResolution:
+            depth.needs_resolution = *n;
+            break;
+        default:
+            spdlog::error("outbound_request_store: the per-connection count answered a state it "
+                          "did not ask for");
+            count_degrade(metrics_, kReasonQueryError);
+            return std::unexpected(Error::DbError);
+        }
+    }
+    std::ranges::sort(out, {}, &ConnectionQueueCounts::connection_id);
+    return out;
+}
+
 OutboundRequestStore::Result<std::vector<std::string>>
 OutboundRequestStore::expire_due(std::size_t limit) {
     if (!open_)
