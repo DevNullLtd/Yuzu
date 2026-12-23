@@ -91,7 +91,12 @@ struct SliceRow {
     const std::string_view key = fields[0];
     const std::string_view subject = fields[1];
     const std::string_view value = fields[2];
-    if (key.empty() || key.size() > kMaxKeyBytes || !wire::helper_row_key_allowed(line) ||
+    // `listing` is the key render() writes for a failed listing: a daemon key, so a helper may not
+    // send it, whatever its case (the wire rule reserves the other daemon keys).
+    const bool daemon_key = std::ranges::equal(key, std::string_view{"listing"}, [](char a, char b) {
+        return (a >= 'A' && a <= 'Z' ? static_cast<char>(a - 'A' + 'a') : a) == b;
+    });
+    if (key.empty() || key.size() > kMaxKeyBytes || daemon_key || !wire::helper_row_key_allowed(line) ||
         std::ranges::any_of(key, [](char c) { return c == '\\'; }))
         return std::nullopt;
     if (subject.empty() || subject.size() > kMaxSubjectBytes ||

@@ -49,10 +49,10 @@ TEST_CASE("slice row: bare pipe refused, escaped pipe kept in the subject",
     CHECK_FALSE(standing::parse_slice_row("foreground|abc\\|1500"));
 }
 
-TEST_CASE("slice row: reserved keys state, user, session, stream_id, expires_at, gap, trail refused",
+TEST_CASE("slice row: reserved keys state, user, session, stream_id, expires_at, gap, trail and the daemon's listing refused",
           "[session_bridge][standing]") {
     for (const char* key : {"state", "user", "session", "stream_id", "expires_at", "gap", "trail",
-                            "STATE", "Gap"})
+                            "listing", "STATE", "Gap", "Listing"})
         CHECK_FALSE(standing::parse_slice_row(std::string{key} + "|x|1"));
     CHECK(standing::parse_slice_row("unobserved|x|1"));
     // A key that is not printable ASCII, or that holds a backslash, is refused.
