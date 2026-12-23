@@ -5,17 +5,20 @@
 // the unit tests run on every host; no file I/O, no subprocess, no OS header.
 //
 // Linux: SSSD active-domain classification (sssd.conf + conf.d merged view) and the
-// IPA default.conf realm check. macOS: `profiles status -type enrollment`.
+// IPA default.conf realm check. macOS: `profiles status -type enrollment`. Windows: the
+// bounded registry reads (Entra tenant, MDM enrolment) and the join-status classifier.
 // device_identity
 // owns the domain / OU / joined rows and they are never re-emitted here.
 //
 // The `status|posture|...` row is NOT built here; the legs' report_posture owns it.
 
 #include <ini_parse.hpp>
+#include <yuzu/agent/win_registry_read.hpp>
 #include <yuzu/string_utils.hpp>
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
@@ -271,6 +274,166 @@ inline ProfilesEnrollment parse_profiles_status(std::string_view text) {
 }
 
 // ---------------------------------------------------------------------------
+// Windows registry reads (pure over the bounded reader's result)
+// ---------------------------------------------------------------------------
+
+/// Why a value or child key could not be read: `refused` is an access denial (never
+/// absence); otherwise `cause` is the token tail (win32_<n>, bad_value, too_many).
+struct Fault {
+    bool refused = false;
+    std::string cause;
+};
+
+namespace detail {
+
+constexpr std::uint32_t kRegSz = 1, kRegExpandSz = 2, kRegDword = 4, kRegQword = 11;
+
+/// One requested value of one child: the reader reports a failed value on RegValue.win_error
+/// while the root result stays clean, so every caller goes through this classifier.
+struct ValueRead {
+    enum class State { value, absent, refused, failed } state = State::failed;
+    std::string text;
+    std::uint64_t number = 0;
+    std::string cause; ///< failed only
+};
+
+inline ValueRead read_value(const yuzu::agent::win::RegKeyValues& k, std::string_view name,
+                            bool numeric) {
+    using S = ValueRead::State;
+    ValueRead out;
+    const auto it = std::ranges::find_if(k.values, [&](const auto& v) { return v.name == name; });
+    if (it == k.values.end()) { // the total cap ended the walk before this child's values
+        out.cause = "too_many";
+        return out;
+    }
+    if (!it->present) {
+        if (it->win_error == 2)
+            out.state = S::absent;
+        else if (it->win_error == 5)
+            out.state = S::refused;
+        else
+            out.cause = "win32_" + std::to_string(it->win_error);
+        return out;
+    }
+    if (it->win_error != 0) {
+        out.cause = "win32_" + std::to_string(it->win_error);
+        return out;
+    }
+    const bool text_type = it->type == kRegSz || it->type == kRegExpandSz;
+    const bool num_type = it->type == kRegDword || it->type == kRegQword;
+    if (numeric ? !num_type : !text_type) {
+        out.cause = "bad_value";
+        return out;
+    }
+    out.state = S::value;
+    out.text = it->text;
+    out.number = it->number;
+    return out;
+}
+
+/// A child that could not be opened: 2 or 3 is a key deleted since it was listed (silent),
+/// 5 refused, any other code failed. Returns true when the child's values are usable.
+inline bool child_usable(const yuzu::agent::win::RegKeyValues& k, bool& undetermined,
+                         std::vector<Fault>& faults) {
+    if (k.win_error == 0)
+        return true;
+    if (k.win_error == 2 || k.win_error == 3)
+        return false;
+    undetermined = true;
+    faults.push_back(k.win_error == 5 ? Fault{true, {}}
+                                      : Fault{false, "win32_" + std::to_string(k.win_error)});
+    return false;
+}
+
+inline void note_fault(const ValueRead& v, bool& undetermined, std::vector<Fault>& faults) {
+    undetermined = true;
+    faults.push_back({v.state == ValueRead::State::refused, v.cause});
+}
+
+/// Children in key-name order.
+inline std::vector<const yuzu::agent::win::RegKeyValues*>
+sorted_children(const yuzu::agent::win::RegRead& r) {
+    std::vector<const yuzu::agent::win::RegKeyValues*> out;
+    for (const auto& k : r.keys)
+        out.push_back(&k);
+    std::ranges::sort(out, {}, &yuzu::agent::win::RegKeyValues::child);
+    return out;
+}
+
+} // namespace detail
+
+struct CloudJoin {
+    std::vector<std::string> tenants; ///< sorted, de-duplicated, non-empty
+    bool undetermined = false;        ///< a child or its TenantId was refused or failed
+    std::vector<Fault> faults;
+};
+
+/// HKLM ...\CloudDomainJoin\JoinInfo, each child, value TenantId. A child whose TenantId is
+/// absent or empty is not a join record.
+inline CloudJoin parse_cloud_join(const yuzu::agent::win::RegRead& r) {
+    using S = detail::ValueRead::State;
+    CloudJoin out;
+    std::set<std::string> tenants;
+    for (const auto* k : detail::sorted_children(r)) {
+        if (!detail::child_usable(*k, out.undetermined, out.faults))
+            continue;
+        const auto v = detail::read_value(*k, "TenantId", false);
+        if (v.state == S::value && !v.text.empty())
+            tenants.insert(v.text);
+        else if (v.state == S::refused || v.state == S::failed)
+            detail::note_fault(v, out.undetermined, out.faults);
+    }
+    out.tenants.assign(tenants.begin(), tenants.end());
+    return out;
+}
+
+struct Enrolments {
+    std::vector<std::string> enrolled; ///< one provider host per enrolled child, key-name order
+    bool undetermined = false;         ///< a child, its URL or its state was refused or failed
+    std::vector<Fault> faults;
+};
+
+/// HKLM SOFTWARE\Microsoft\Enrollments, each child, values DiscoveryServiceFullURL and
+/// EnrollmentState. An enrolment is a child with a non-empty discovery URL and a state that is
+/// absent or 1; the OS-internal children without a URL are not enrolments.
+inline Enrolments parse_enrollments(const yuzu::agent::win::RegRead& r) {
+    using S = detail::ValueRead::State;
+    Enrolments out;
+    for (const auto* k : detail::sorted_children(r)) {
+        if (!detail::child_usable(*k, out.undetermined, out.faults))
+            continue;
+        const auto url = detail::read_value(*k, "DiscoveryServiceFullURL", false);
+        if (url.state == S::refused || url.state == S::failed) {
+            detail::note_fault(url, out.undetermined, out.faults);
+            continue;
+        }
+        if (url.state == S::absent || url.text.empty())
+            continue;
+        const auto st = detail::read_value(*k, "EnrollmentState", true);
+        if (st.state == S::refused || st.state == S::failed)
+            detail::note_fault(st, out.undetermined, out.faults);
+        else if (st.state == S::absent || st.number == 1)
+            out.enrolled.push_back(detail::url_host(url.text));
+    }
+    return out;
+}
+
+/// Entra join answer: unknown when a read was refused or failed.
+enum class Entra { yes, no, unknown };
+
+/// NETSETUP_JOIN_STATUS (0 unknown, 1 unjoined, 2 workgroup, 3 domain) with the Entra answer.
+/// An unknown Entra answer never reads as a plane that depends on it.
+inline Plane classify_windows(std::uint32_t join_status, Entra entra) {
+    if (entra == Entra::unknown || join_status == 0 || join_status > 3)
+        return Plane::unknown;
+    if (join_status == 3)
+        return entra == Entra::yes ? Plane::hybrid : Plane::ad;
+    if (entra == Entra::yes)
+        return Plane::aad;
+    return join_status == 2 ? Plane::workgroup : Plane::none;
+}
+
+// ---------------------------------------------------------------------------
 // Row formatters (DATA rows only; no status row)
 // ---------------------------------------------------------------------------
 
@@ -308,6 +471,16 @@ inline std::vector<std::string> macos_rows(const ProfilesEnrollment& p) {
             posture_row("mdm_enrolled", detail::bool_token(p.mdm_enrolled)),
             posture_row("mdm_provider", detail::or_dash(p.mdm_server_host)),
             posture_row("tenant_id", "-")};
+}
+
+/// [plane, mdm_enrolled|-, mdm_provider|-, tenant_id|-]. `mdm_enrolled` is `-` when undetermined.
+inline std::vector<std::string> windows_rows(Plane plane, std::optional<bool> mdm_enrolled,
+                                             const std::string& provider,
+                                             const std::string& tenant) {
+    return {posture_row("plane", plane_token(plane)),
+            posture_row("mdm_enrolled", detail::bool_token(mdm_enrolled)),
+            posture_row("mdm_provider", detail::or_dash(provider)),
+            posture_row("tenant_id", detail::or_dash(tenant))};
 }
 
 } // namespace yuzu::mgmt_posture

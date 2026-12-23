@@ -21,7 +21,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       cut read, its return on a refused session listing, and the tool budget's deadline, settlement
       and end-of-run status on the per-account tools; the status device_identity, network_config and os_info
       forward; the cause filesystem_posture puts on its VSS marks; and disk_actions' volumes leg,
-      which hands read_volumes' answer to its portable half;
+      which hands read_volumes' answer to its portable half; and mgmt_posture's Windows leg, which
+      hands the bounded join and registry answers to its portable decision;
   (e) no `.detach(`: a thread detached by plugin code can outlive the plugin;
   (f) no spelling of `read_package_files` or `read_host_packages`
       (agents/core/include/yuzu/agent/pkgdb_read.hpp): neither reader has a wall-clock bound of its
@@ -267,6 +268,11 @@ WIRED = (
     ("disk_actions/src/disk_actions_win.cpp",
      r"\breport_volumes\s*\(\s*ctx\s*,\s*yuzu::agent::win::read_volumes\s*\(",
      r"\s*yuzu::agent::win::kVolumesDeadline\s*\)\s*\)\s*;", 1),
+    # The mgmt_posture Windows leg binds the bounded join and registry reads and hands them to its portable decision.
+    ("mgmt_posture/src/mgmt_posture_win.cpp",
+     r"\byuzu::agent::win::read_join_info\s*\(\s*yuzu::agent::win::kJoinInfoDeadline\s*\)",
+     r"[\s\S]*?\byuzu::agent::win::read_hklm_values\s*\(\s*req\s*,\s*yuzu::agent::win::kRegistryReadDeadline\s*\)"
+     r"[\s\S]*?\breport_posture\s*\(\s*ctx\s*,\s*posture_windows\s*\(\s*os\s*\)\s*\)\s*;", 1),
     # The certificates shells read the ProfileList and the HKEY_USERS names in one bounded call, and a call that did not
     # answer ends the read before any other field of it is used: `discover` as one failing source, `scan` as a cause
     # on the facts, which the one profile judgement turns into the coverage of every root.
@@ -904,6 +910,7 @@ class BoundedOsCall(unittest.TestCase):
         osinfo = "os_info/src/os_info_plugin.cpp"
         hardening = "system_hardening/src/system_hardening_win.cpp"
         disks = "disk_actions/src/disk_actions_win.cpp"
+        mgmt = "mgmt_posture/src/mgmt_posture_win.cpp"
         certs_discover = "certificates/src/certificates_discover_win.cpp"
         certs_discover_hpp = "certificates/src/certificates_discover.hpp"
         certs_scan = "certificates/src/certificates_scan_win.cpp"
@@ -933,6 +940,10 @@ class BoundedOsCall(unittest.TestCase):
             (hardening, r"trace::build_trace_report\(read\)", "trace::build_trace_report(other)", 1),
             (disks, r"yuzu::agent::win::read_volumes\(", "yuzu::agent::win::read_other(", 1),
             (disks, r"yuzu::agent::win::kVolumesDeadline", "std::chrono::seconds{0}", 1),
+            (mgmt, r"posture_windows\(os\)", "posture_windows(other)", 1),
+            (mgmt, r"yuzu::agent::win::kJoinInfoDeadline", "std::chrono::seconds{0}", 1),
+            (mgmt, r"yuzu::agent::win::kRegistryReadDeadline", "std::chrono::seconds{0}", 1),
+            (mgmt, r"yuzu::agent::win::read_hklm_values\(", "yuzu::agent::win::read_other(", 1),
             (certs_discover, r"if \(const auto gap = bounded_gap\(listing\.status\)\) \{", "if (false) {", 1),
             (certs_discover, r"(?s)(bounded_gap\(listing\.status\)\) \{.*?)return plan;", r"\1", 1),
             (certs_scan, r"out\.profiles\.cause = gap->reason\.str\(\);", "", 1),

@@ -133,6 +133,7 @@ GuardianHealthStats all_nonzero_stats() {
     s.ack_maint_exceptions = 19;           // #5404
     s.rules_skipped = 21;                  // #7658
     s.rules_rebuilt_unhealthy = 22;        // #7658
+    s.valve_forced_reapplies = 24;         // #10475
     return s;
 }
 
@@ -185,6 +186,7 @@ TEST_CASE("guardian health: agent emit keys bind exactly to the server table",
         {"yuzu.guardian_ack_maint_exceptions", "19"},          // #5404
         {"yuzu.guardian_rules_skipped", "21"},                 // #7658
         {"yuzu.guardian_rules_rebuilt_unhealthy", "22"},       // #7658
+        {"yuzu.guardian_valve_forced_reapplies", "24"},        // #10475
     };
     // Per-key, NOT `CHECK(tags == expected)` - see the guardian-journal pin test's
     // comment for why a whole-map compare hides which key drifted.
@@ -704,7 +706,7 @@ TEST_CASE("guardian volume rows: own 2^53-1 bound, digits-only, never clamped; o
     CHECK_FALSE(parse_guardian_health_count("12345678901").has_value());
 }
 
-TEST_CASE("guardian volume rows: only the last two SUM rows are volume, and the sum saturates",
+TEST_CASE("guardian volume rows: only the last three SUM rows are volume, and the sum saturates",
           "[guardian][health][fleet][spark_fault]") {
     std::size_t volume_rows = 0;
     for (std::size_t i = 0; i < detail::kNGuardianHealthMetrics; ++i) {
@@ -713,7 +715,8 @@ TEST_CASE("guardian volume rows: only the last two SUM rows are volume, and the 
         ++volume_rows;
         const std::string_view tag{detail::kGuardianHealthMetrics[i].tag};
         CHECK((tag == "yuzu.guardian_rules_skipped" ||
-               tag == "yuzu.guardian_rules_rebuilt_unhealthy"));
+               tag == "yuzu.guardian_rules_rebuilt_unhealthy" ||
+               tag == "yuzu.guardian_valve_forced_reapplies"));
     }
     CHECK(volume_rows == detail::kNGuardianHealthVolumeRows);
     CHECK(detail::add_guardian_health_volume(1.0, 2.0) == 3.0);

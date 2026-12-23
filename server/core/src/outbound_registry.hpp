@@ -26,8 +26,8 @@
 /// evaluator (outbound_outcome_rules.hpp) and the credential injector
 /// (outbound_credential_injection.hpp). The renderer acts on `EncoderPosition` and
 /// `BodyEncoding`, and checks the auth header name for `AuthScheme`; the injector acts on
-/// `AuthScheme`; the Retry-After reader acts on `ThrottleSource`; the evaluator acts on
-/// `RuleOutcome` and `ExtractionSource`.
+/// `AuthScheme`; the Retry-After reader acts on `ThrottleSource` and `ResetForm`; the evaluator
+/// acts on `RuleOutcome` and `ExtractionSource`.
 
 #include <array>
 #include <chrono>
@@ -45,7 +45,9 @@ namespace yuzu::server::outbound {
 /// kMaxRequestBodyBytes bounds. Version 3 (PR 1.1c-2) added kMaxResponseBodyBytes and
 /// kMaxExtractedBytes. Version 4 (PR 1.2) added the pack bounds, EvidenceSource and more reserved
 /// headers, and tightened what a definition may hold (see outbound_request_definition.hpp).
-inline constexpr std::uint32_t kOutboundRegistryVersion = 4;
+/// Version 5 includes the throttle declaration: ResetForm, ThrottleScope and the two bounds that
+/// follow kMaxEvidenceNoteBytes.
+inline constexpr std::uint32_t kOutboundRegistryVersion = 5;
 
 /// Whether a request may change the vendor's state.
 enum class Effect : std::uint8_t { Read, Mutation, kCount };
@@ -100,6 +102,16 @@ enum class ExtractionSource : std::uint8_t { JsonPointer, ResponseHeader, kCount
 
 /// Where a vendor's request to slow down is read from.
 enum class ThrottleSource : std::uint8_t { RetryAfter, kCount };
+
+/// How a pack's declared reset header states the end of a budget window:
+///   EpochSeconds: a Unix time in whole seconds.
+///   DeltaSeconds: whole seconds from now.
+///   HttpDate: one of the three HTTP date forms a Retry-After value may take.
+enum class ResetForm : std::uint8_t { EpochSeconds, DeltaSeconds, HttpDate, kCount };
+
+/// What a declared budget is kept for: the whole quota group, or each request definition within
+/// the group.
+enum class ThrottleScope : std::uint8_t { Group, Definition, kCount };
 
 /// The place in a request a variable lands; each position has its own encoder.
 enum class EncoderPosition : std::uint8_t {
@@ -165,6 +177,12 @@ template <class E, std::size_t N> struct NameTable {
 }
 [[nodiscard]] constexpr std::string_view name(ThrottleSource v) noexcept {
     return NameTable<ThrottleSource, 1>{{"retry_after"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(ResetForm v) noexcept {
+    return NameTable<ResetForm, 3>{{"epoch_seconds", "delta_seconds", "http_date"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(ThrottleScope v) noexcept {
+    return NameTable<ThrottleScope, 2>{{"group", "definition"}}(v);
 }
 [[nodiscard]] constexpr std::string_view name(EncoderPosition v) noexcept {
     return NameTable<EncoderPosition, 4>{
@@ -255,6 +273,12 @@ inline constexpr std::size_t kMaxHeaderValueParts = 16;
 inline constexpr std::size_t kMaxEvidenceReferenceBytes = 256;
 /// Longest evidence note, in bytes.
 inline constexpr std::size_t kMaxEvidenceNoteBytes = 1024;
+
+// Throttle declaration bounds (outbound_pack.hpp, outbound_retry_after.hpp).
+/// Longest response header name a pack's throttle declaration may name, in bytes.
+inline constexpr std::size_t kMaxThrottleHeaderNameBytes = 64;
+/// A declared limit or remaining count above this is held at it.
+inline constexpr std::int64_t kMaxBudgetCount = 1'000'000'000;
 
 // --- reserved headers --------------------------------------------------------------------------
 

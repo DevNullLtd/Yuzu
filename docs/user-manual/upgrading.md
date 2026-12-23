@@ -28,6 +28,14 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **What to do.** Treat a return code of 1 from `domain` or `ou` as no answer and run the command again once the directory is reachable; the daily sync tries again on its own schedule. Read `domain` on Linux as the directory domain, not the DNS domain.
 
+## ⚠️ Breaking: login rate limits and the password-hash budget key on the client; IPv6 clients in one /64 share them (#8307)
+
+With NO flag set, every IPv6 client inside one /64 shares ONE login rate-limit bucket, ONE per-source password-hash cap and ONE break-glass slot. The general API and health-probe rate limits also collapse an IPv6 address to its /64. The /64 is fixed and is not a flag. A site that hands a /64 to many users sees those users share the budgets.
+
+Behind a reverse proxy, load balancer or NAT the key is the proxy's address until you declare the proxy: set `--auth-trusted-proxy-cidr` (the proxy addresses) and `--auth-trusted-proxy-count` (the number of proxies in front of the server; 1 = the last `X-Forwarded-For` entry; not the gateway's 0-based `trusted_hops`). Then each client behind the proxy gets its own login bucket, per-source cap and break-glass slot. A trusted proxy's request with no usable client entry (a health check that sends no `X-Forwarded-For`, a port-suffixed or bracketed entry) shares ONE `unattributed` key, including ONE break-glass slot. Audit `source_ip` names the TCP peer. The flags are read at start and need a restart; each replica keys on its own flags.
+
+At the key cap the login limiter answers 429 to a break-glass login from an address not seen in the last 60 seconds, before its reserved lane is reached. During a flood of about 1,048,576 keys or more, new clients are denied almost entirely (per replica). The login and API limiters also hold at most 1,048,576 keys each; beyond that new clients share one overflow bucket per replica and are answered `429` once it is spent (near-total denial for new clients while a many-address flood lasts; clients active in the last 60 seconds are unaffected). New counters: `yuzu_auth_client_key_degraded_total{reason}` and `yuzu_rate_limiter_overflow_total{limiter}`. A flood from many distinct addresses can fill the unauthenticated login lane (#8307 stays open). See [Authentication](authentication.md) "The client key".
+
 ## Behaviour change: the four-eyes preview flag, a new database table, and two new ways a server refuses (#6498)
 
 This release adds `--four-eyes-mandatory` (`YUZU_FOUR_EYES_MANDATORY`), a preview flag that is **off by
@@ -149,7 +157,10 @@ The server now runs two extra background threads, on the leader only: the outbou
   counters `yuzu_server_outbound_credential_unavailable_total` and
   `yuzu_server_outbound_credential_binding_mismatch_total`, and from the delivery handling the
   retries by reason, throttles, throttles beyond the horizon, the in-flight gauge, the paced claims
-  and the reconciler's results (see [metrics](metrics.md)). There is no alert rule for them yet.
+  and the reconciler's results (see [metrics](metrics.md)). The sample rule file
+  `docs/prometheus/yuzu-alerts.yml` reads some of them: the `audit_owed` gauge, the two credential
+  counters and the `auth_failed` retries. The others have no alert rule. See
+  [Alerts and what to do](../outbound-runbook.md#alerts-and-what-to-do).
 - **Audit:** four new audit actions (`outbound.request.send_intent`, `outbound.request.outcome`,
   `outbound.request.authorization_revoked`, `outbound_connection.credential.binding_mismatch`) for a
   SIEM mapping. They are written once requests are submitted. See
@@ -202,13 +213,17 @@ ended. There is nothing to configure and no switch to turn the prune off. What t
   already old enough to delete. A
   server that was stopped for a day or more declines on restart in the same way, but only when
   requests are due.
-  This is expected and is not an alert.
+  This is expected and needs no action. A declined pass raises the information-level alert
+  `YuzuOutboundRetentionDeclined` when the sample rule file is loaded (see
+  [Alerts and what to do](../outbound-runbook.md#alerts-and-what-to-do)).
 - **Metrics:** new series, per replica and created at 0:
   `yuzu_server_outbound_retention_passes_total{target,result}`,
   `yuzu_server_outbound_retention_deleted_total{target}` and the gauge
   `yuzu_server_outbound_tombstones` (see [metrics](metrics.md)). The
-  `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall after a pass. There is no
-  alert rule for them yet.
+  `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall after a pass. The sample rule file
+  `docs/prometheus/yuzu-alerts.yml` has two rules that read the passes counter
+  (`YuzuOutboundRetentionPassFailed` and `YuzuOutboundRetentionDeclined`); the deleted counter and
+  the tombstones gauge have no alert rule.
 - **Background job:** a new hourly job, `outbound_request_store.run_retention_prune`, runs on every
   replica beside the other hourly prunes, under a database advisory lock, so one replica runs a pass
   at a time.
@@ -216,6 +231,31 @@ ended. There is nothing to configure and no switch to turn the prune off. What t
   your backup retention policy accordingly.
 
 See [outbound requests](../outbound-requests.md#retention).
+
+## Behaviour change: the outbound sender keeps a circuit breaker per connection
+
+The outbound sender keeps one circuit breaker per connection, in the memory of the leader. After
+five consecutive failed sends to one connection, each within five minutes of the one before, the
+sender stops claiming that connection's queued requests for 30 seconds (growing to at most 240
+seconds), then sends one request to test the vendor. A request left waiting is not marked as
+attempted and gets no `attempt` row. There is nothing to configure and no manual reset. See
+[outbound circuit breaker](../outbound-circuit-breaker.md).
+
+- **Metrics:** four metrics (nine series) are created at 0 on every replica:
+  `yuzu_server_outbound_circuit_transitions_total{to}`,
+  `yuzu_server_outbound_circuit_signals_total{signal}`,
+  `yuzu_server_outbound_circuit_deferred_total` and the gauge
+  `yuzu_server_outbound_circuit_connections{state}`. No label names a connection. There is no alert
+  rule for them (see [metrics](metrics.md)).
+- **Audit:** two audit actions, `outbound.request.circuit_opened` and
+  `outbound.request.circuit_closed`, for a SIEM mapping. They are written when a breaker opens, opens
+  again after a failed test, or closes, at most once per connection and action every five minutes
+  (see [audit log](audit-log.md)).
+- **Behaviour:** the queued requests of a connection whose breaker is open wait unsent; a request
+  that is still queued when its own expiry passes ends `expired`, and until then it holds a queue slot. A
+  throttle answer (429) does not count as a failure. The breaker starts closed on every restart and
+  every change of leader, so up to five more sends can go to a vendor that was already failing.
+- **Schema, flags and configuration:** none.
 
 ## ⚠️ Breaking: the files on the local disks are one plugin, `files`, and what it stores is read with `Response:Read` alone
 
@@ -9811,6 +9851,7 @@ Before upgrading any component:
     from the same checkout depth, and identify a release build by its release notes and commit hash.
   - See [Guaranteed State](guaranteed-state.md#sparkengine--the-next-generation-detection-engine-observe-only) and
     [Metrics](metrics.md#guardian-m1-health-stream-fleet-gauges).
+- [ ] **New Guardian valve-forced Reapply fleet sum (auto-on; one new fleet gauge on the server and one new agent heartbeat tag, #10475).** The server publishes `yuzu_fleet_guardian_valve_forced_reapplies` from the agent heartbeat tag `yuzu.guardian_valve_forced_reapplies`. Spark path only: it stays absent (not zero) while `prefer_spark` is off, and it appears once agents report the tag. It is a routine volume sum with no alert; see [Metrics](metrics.md#guardian-m1-health-stream-fleet-gauges).
 - [ ] **New Guardian Spark fault-counter fleet gauges (auto-on; seven new fleet gauge families on the server (five `{os}` families plus two sums), two server-health series (a counter and a gauge) and five new agent heartbeat tags, #7658):** on server upgrade, the server
   publishes `yuzu_fleet_agents_guardian_health_probe_failures{os}`, `yuzu_fleet_agents_guardian_sweep_snapshot_failures{os}`,
   `yuzu_fleet_agents_guardian_sweep_health_query_failures{os}`, `yuzu_fleet_agents_guardian_spark_fault_reporting{os}` and

@@ -20,6 +20,7 @@
 #include "pg/pg_raii.hpp"
 #include "test_execution_tracker_pg_helper.hpp"
 #include "source_scan.hpp" // #3834: wiring pin for the server.cpp seed call
+#include "test_principal_lock_gate.hpp" // yuzu::test::SqlFault, TargetReadTimeoutFault
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -8198,6 +8199,54 @@ TEST_CASE("ExecutionTracker targets: the page carries the run's own record of it
     REQUIRE(page.has_value());
     CHECK(page->population == "connected_only");
     CHECK(page->targets_incomplete);
+}
+
+TEST_CASE("ExecutionTracker targets: SQLSTATE 57014 names the statement time limit, every other "
+          "state a fault worth retrying",
+          "[execution_tracker][targets]") {
+    static_assert(execution_target_read_fault("57014") ==
+                  ExecutionTargetReadFault::kStatementTimeout);
+    static_assert(execution_target_read_fault("") == ExecutionTargetReadFault::kUnavailable);
+    static_assert(execution_target_read_fault("42P01") == ExecutionTargetReadFault::kUnavailable);
+    static_assert(execution_target_read_fault("08006") == ExecutionTargetReadFault::kUnavailable);
+    static_assert(execution_target_read_fault("55P03") == ExecutionTargetReadFault::kUnavailable);
+    SUCCEED();
+}
+
+TEST_CASE("ExecutionTracker targets: a read that raises 57014 says so, and a missing table is "
+          "unavailable",
+          "[pg][execution_tracker][targets]") {
+    yuzu::test::ExecutionTrackerPg bundle;
+    auto& t = *bundle;
+    const auto id = run_with_targets(t, {{"a", TargetDisposition::Offline}});
+    const std::vector<ExecutionScope> scopes{std::nullopt,
+                                             ExecutionScope{ExecutionListScope{"", {"a"}}}};
+
+    SECTION("the statement time limit, for an unconfined and a confined read") {
+        yuzu::test::TargetReadTimeoutFault fault(bundle.pool());
+        fault.arm();
+        for (const auto& scope : scopes) {
+            const auto page = t.get_targets_checked(id, {}, scope);
+            REQUIRE_FALSE(page.has_value());
+            CHECK(page.error() == ExecutionTargetReadFault::kStatementTimeout);
+        }
+        // The undo leaves the schema as it found it.
+        fault.repair();
+        const auto after = t.get_targets_checked(id, {}, std::nullopt);
+        REQUIRE(after.has_value());
+        CHECK(ids_of(*after) == std::vector<std::string>{"a"});
+    }
+    SECTION("the table moved aside is a fault worth retrying") {
+        yuzu::test::SqlFault gone(
+            bundle.pool(), "ALTER TABLE execution_tracker.execution_target RENAME TO target_hidden",
+            "ALTER TABLE execution_tracker.target_hidden RENAME TO execution_target");
+        gone.arm();
+        for (const auto& scope : scopes) {
+            const auto page = t.get_targets_checked(id, {}, scope);
+            REQUIRE_FALSE(page.has_value());
+            CHECK(page.error() == ExecutionTargetReadFault::kUnavailable);
+        }
+    }
 }
 
 TEST_CASE("ExecutionTracker targets: the filter vocabularies are the stored tokens",
