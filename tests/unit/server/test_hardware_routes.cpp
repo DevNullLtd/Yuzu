@@ -875,6 +875,9 @@ TEST_CASE("route: POST .../sync — protection is an accepted source and the ref
         CHECK(res->status == 202);
         CHECK(contains(res->body, R"("source":"protection")"));
         CHECK(h.sync_dispatch_calls == 1);
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0] == "inventory.sync.request|requested");
+        CHECK(h.audit_details[0] == "source=protection");
     }
     {
         HwHarness h;
