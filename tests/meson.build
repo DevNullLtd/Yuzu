@@ -5673,6 +5673,16 @@ test('plugin bounded OS call lexical gate (ADR-3008)',
   timeout: 30,
 )
 
+# ADR-3020: the app_usage foreground collector reads no window text or class name, sends no message
+# to another window, starts no thread of its own, and builds every row in one function. Lexical;
+# carries its own mutation self-test.
+test('app_usage foreground no-window-text lexical gate (ADR-3020)',
+  _python3_test,
+  args: [files('test_app_usage_no_window_text_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # ADR-3019 / ADR-3008: Imprint's own text has no directory walker, no process spawn, no detached
 # thread, exactly one std::thread (the worker's, which joins), and no file open but its store.
 # Lexical; carries its own mutation self-test.
