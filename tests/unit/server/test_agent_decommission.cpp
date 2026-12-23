@@ -12,7 +12,7 @@
 //     through the `add_store` seam with recording/throwing/failing fakes (no
 //     database needed);
 //   * a real-store fan-out ([pg][decommission][software_licensing]) — populate
-//     all ten stores (all born-on-PG), decommission one agent, and assert its
+//     all eleven stores (all born-on-PG), decommission one agent, and assert its
 //     rows are gone from EVERY store while a bystander survives, including the
 //     software_licensing, app_usage and offline_endpoint (#5682) stores.
 
@@ -33,6 +33,7 @@
 #include "app_usage_store.hpp"
 #include "certificate_inventory_store.hpp"
 #include "offline_endpoint_store.hpp"
+#include "protection_store.hpp"
 
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
@@ -259,17 +260,17 @@ TEST_CASE("AgentDecommission null-store constructor registers every store as Ski
     // The all-null construction (a deployment that configured no per-agent
     // stores) fans to nothing but still audits one line per store.
     AgentDecommission cascade{AgentDecommissionStores{}};
-    CHECK(cascade.target_count() == 10); // inventory + 5 typed projections + presence + certs +
+    CHECK(cascade.target_count() == 11); // inventory + 5 typed projections + presence + certs +
                                          // the Guardian census (guaranteed_state, #5675) +
-                                         // management-group memberships (#6352)
+                                         // protection state + management-group memberships (#6352)
 
     const auto result = cascade.decommission("agent-x");
     CHECK(result.deleted == 0);
     CHECK(result.failed == 0);
-    CHECK(result.skipped == 10);
+    CHECK(result.skipped == 11);
     // The membership store is registered LAST: its point-in-time removal runs after every store
     // that can fail earlier, and the audit row lists it last.
-    REQUIRE(result.stores.size() == 10);
+    REQUIRE(result.stores.size() == 11);
     CHECK(result.stores.back().store == "management_group_memberships");
     // The Decision-11 store is present in the audit even when unconfigured.
     const auto* sl = find_store(result, "software_licensing");
@@ -297,10 +298,11 @@ yuzu::test::PgTestTemplate decommission_tpl{"decommission", [](const std::string
     yuzu::server::AppUsageStore app_usage{pool};
     yuzu::server::OfflineEndpointStore offline_endpoint{pool};
     yuzu::server::CertificateInventoryStore certificate_inventory{pool};
+    yuzu::server::ProtectionStore protection{pool};
     yuzu::server::GuaranteedStateStore guaranteed_state{pool}; // #5675: the ninth store
     yuzu::server::ManagementGroupStore management_groups{pool}; // #6352: the tenth store
     if (!management_groups.is_open() || !guaranteed_state.is_open() ||
-        !certificate_inventory.is_open() || !inventory.is_open() ||
+        !certificate_inventory.is_open() || !protection.is_open() || !inventory.is_open() ||
         !software_inventory.is_open() || !app_perf_daily.is_open() || !device_inventory.is_open() ||
         !software_licensing.is_open() || !app_usage.is_open() || !offline_endpoint.is_open())
         throw std::runtime_error("decommission template: a store failed to migrate");
@@ -592,11 +594,13 @@ TEST_CASE("AgentDecommission erases an agent from every real store; a bystander 
     yuzu::server::AppUsageStore app_usage{pool};
     yuzu::server::OfflineEndpointStore offline_endpoint{pool};
     yuzu::server::CertificateInventoryStore certificate_inventory{pool};
+    yuzu::server::ProtectionStore protection{pool};
     yuzu::server::GuaranteedStateStore guaranteed_state{pool};
     yuzu::server::ManagementGroupStore management_groups{pool};
     REQUIRE(management_groups.is_open());
     REQUIRE(guaranteed_state.is_open());
     REQUIRE(certificate_inventory.is_open());
+    REQUIRE(protection.is_open());
     REQUIRE(software_inventory.is_open());
     REQUIRE(app_perf_daily.is_open());
     REQUIRE(device_inventory.is_open());
@@ -609,6 +613,14 @@ TEST_CASE("AgentDecommission erases an agent from every real store; a bystander 
     seed_agent("agent-bystander", inventory, software_inventory, app_perf_daily, device_inventory,
                software_licensing, app_usage, offline_endpoint);
     REQUIRE(presence_row_exists(offline_endpoint, "agent-del"));
+
+    // AM-12: a protection record for each agent (one product row each).
+    yuzu::server::ProtectionReport protection_report;
+    for (auto& sec : protection_report.sections)
+        sec.level = "ok";
+    protection_report.av_products = {{"Acme Guard", "enabled"}};
+    REQUIRE(protection.replace_report("agent-del", "h-del", protection_report));
+    REQUIRE(protection.replace_report("agent-bystander", "h-by", protection_report));
 
     // #5675: the Guardian census. An errored row for the target and a compliant one for the
     // bystander, on two rules, so the delete is proven agent-scoped and not rule-scoped.
@@ -634,13 +646,14 @@ TEST_CASE("AgentDecommission erases an agent from every real store; a bystander 
         .offline_endpoint = &offline_endpoint,
         .certificate_inventory = &certificate_inventory,
         .guaranteed_state = &guaranteed_state,
+        .protection = &protection,
         .management_group_memberships = &management_groups,
     }};
 
     const auto result = cascade.decommission("agent-del");
 
-    // One decommission call fanned to all ten stores, all Deleted.
-    CHECK(result.deleted == 10);
+    // One decommission call fanned to all eleven stores, all Deleted.
+    CHECK(result.deleted == 11);
     CHECK(result.skipped == 0);
     CHECK(result.failed == 0);
     CHECK(result.ok());
@@ -659,6 +672,9 @@ TEST_CASE("AgentDecommission erases an agent from every real store; a bystander 
     const auto* gs = find_store(result, "guaranteed_state");
     REQUIRE(gs != nullptr);
     CHECK(gs->outcome == DecommissionOutcome::Deleted); // the Guardian census store IS included
+    const auto* pr = find_store(result, "protection");
+    REQUIRE(pr != nullptr);
+    CHECK(pr->outcome == DecommissionOutcome::Deleted); // the protection store IS included
     const auto* mg = find_store(result, "management_group_memberships");
     REQUIRE(mg != nullptr);
     CHECK(mg->outcome == DecommissionOutcome::Deleted); // the membership store IS included
@@ -765,6 +781,14 @@ TEST_CASE("AgentDecommission erases an agent from every real store; a bystander 
     REQUIRE(usage_by.has_value());
     CHECK(usage_by->size() == 1);
 
+    // The protection record is gone for the target and untouched for the bystander.
+    const auto prot_del = protection.snapshot("agent-del");
+    REQUIRE_FALSE(prot_del.has_value());
+    CHECK(prot_del.error() == yuzu::server::ProtectionReadError::kNotFound);
+    const auto prot_by = protection.snapshot("agent-bystander");
+    REQUIRE(prot_by.has_value());
+    CHECK(prot_by->report.av_products.size() == 1);
+
     // The presence row (hostname included) is gone despite its live session_id;
     // the bystander's row survives.
     CHECK_FALSE(presence_row_exists(offline_endpoint, "agent-del"));
@@ -798,7 +822,7 @@ TEST_CASE("AgentDecommission over real stores skips an unconfigured store, still
 
     const auto result = cascade.decommission("agent-del");
     CHECK(result.deleted == 1);
-    CHECK(result.skipped == 9);
+    CHECK(result.skipped == 10);
     CHECK(result.failed == 0);
     CHECK(result.ok());
 
@@ -823,6 +847,7 @@ TEST_CASE("AgentDecommission reports a failing Guardian census delete as Failed,
     yuzu::server::AppUsageStore app_usage{pool};
     yuzu::server::OfflineEndpointStore offline_endpoint{pool};
     yuzu::server::CertificateInventoryStore certificate_inventory{pool};
+    yuzu::server::ProtectionStore protection{pool};
     yuzu::server::GuaranteedStateStore guaranteed_state{pool};
     yuzu::server::ManagementGroupStore management_groups{pool};
     REQUIRE(management_groups.is_open());
@@ -851,12 +876,13 @@ TEST_CASE("AgentDecommission reports a failing Guardian census delete as Failed,
         .offline_endpoint = &offline_endpoint,
         .certificate_inventory = &certificate_inventory,
         .guaranteed_state = &guaranteed_state,
+        .protection = &protection,
         .management_group_memberships = &management_groups,
     }};
 
     const auto result = cascade.decommission("agent-del");
     CHECK(result.failed == 1);
-    CHECK(result.deleted == 9);
+    CHECK(result.deleted == 10);
     CHECK_FALSE(result.ok());
     for (const auto& st : result.stores) {
         if (st.store == "guaranteed_state")
@@ -875,14 +901,14 @@ TEST_CASE("AgentDecommission reports a failing Guardian census delete as Failed,
                        "guaranteed_state_store.guardian_agent_rule_status");
     const auto retry = cascade.decommission("agent-del");
     CHECK(retry.ok());
-    CHECK(retry.deleted == 10);
+    CHECK(retry.deleted == 11);
     CHECK(guaranteed_state.agent_rule_statuses_for_agent("agent-del").value().empty());
     // The retry re-ran the device store's delete, which appended a second tombstone for the same
     // agent_id (harmless: the feed's consumers erase idempotently).
     CHECK(removal_rows(pool, "agent-del") == 2);
 }
 
-// #6352: a membership store whose DELETE fails is reported Failed (never Deleted), the other nine
+// #6352: a membership store whose DELETE fails is reported Failed (never Deleted), the other ten
 // stores still erase, the membership rows are still present, and the re-issue completes the
 // erasure.
 // The membership store is registered last, so this proves the Failed aggregation, not that the loop
@@ -901,6 +927,7 @@ TEST_CASE("AgentDecommission reports a failing membership delete as Failed, othe
     yuzu::server::AppUsageStore app_usage{pool};
     yuzu::server::OfflineEndpointStore offline_endpoint{pool};
     yuzu::server::CertificateInventoryStore certificate_inventory{pool};
+    yuzu::server::ProtectionStore protection{pool};
     yuzu::server::GuaranteedStateStore guaranteed_state{pool};
     yuzu::server::ManagementGroupStore management_groups{pool};
     REQUIRE(inventory.is_open());
@@ -927,12 +954,13 @@ TEST_CASE("AgentDecommission reports a failing membership delete as Failed, othe
         .offline_endpoint = &offline_endpoint,
         .certificate_inventory = &certificate_inventory,
         .guaranteed_state = &guaranteed_state,
+        .protection = &protection,
         .management_group_memberships = &management_groups,
     }};
 
     const auto result = cascade.decommission("agent-del");
     CHECK(result.failed == 1);
-    CHECK(result.deleted == 9);
+    CHECK(result.deleted == 10);
     CHECK_FALSE(result.ok());
     for (const auto& st : result.stores) {
         if (st.store == "management_group_memberships") {
@@ -951,7 +979,7 @@ TEST_CASE("AgentDecommission reports a failing membership delete as Failed, othe
                        "management_group_store.management_group_members");
     const auto retry = cascade.decommission("agent-del");
     CHECK(retry.ok());
-    CHECK(retry.deleted == 10);
+    CHECK(retry.deleted == 11);
     CHECK(management_groups.get_agent_groups("agent-del").value().empty());
     CHECK(sorted(management_groups.get_agent_groups("agent-bystander").value()) ==
           sorted(groups.bystander_groups));
@@ -1285,11 +1313,11 @@ TEST_CASE("decommission cascade: store list is pinned to the DELETE route's docu
     // is the cascade's registered-store count without needing a live store.
     AgentDecommission cascade{AgentDecommissionStores{}};
 
-    constexpr std::size_t kCascadeStoreCount = 10; // inventory, software_inventory,
+    constexpr std::size_t kCascadeStoreCount = 11; // inventory, software_inventory,
                                                    // app_perf_daily, device_inventory,
                                                    // software_licensing, app_usage,
                                                    // offline_endpoint, certificate_inventory,
-                                                   // guaranteed_state,
+                                                   // guaranteed_state, protection,
                                                    // management_group_memberships
     CHECK(cascade.target_count() == kCascadeStoreCount);
 

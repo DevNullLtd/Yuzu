@@ -34,7 +34,7 @@ SRC = ROOT / "server" / "core" / "src"
 _RAW_OPEN = re.compile(r'"([^ ()\\\t\v\f\n"]{0,16})\(')
 # A struct member of the shape `Type* name{nullptr};`.
 _FIELD = re.compile(r"\b\w+\s*\*\s*(\w+)\s*\{\s*nullptr\s*\}\s*;")
-_MIN_FIELDS = 10  # the tenth store (management_group_memberships, #6352) joined a nine-store cascade
+_MIN_FIELDS = 11  # the eleventh store (protection) joined the ten-store cascade
 
 
 def strip_comments(text: str) -> str:
@@ -181,6 +181,12 @@ class DecommissionWiring(unittest.TestCase):
                 "server.cpp", ".inventory = inventory_store_.get(),", ""),
             "a store is wired from a literal null": mutated(
                 "server.cpp", ".app_usage = app_usage_store_.get(),", ".app_usage = nullptr,"),
+            "the protection store is wired from a literal null": mutated(
+                "server.cpp", ".protection = protection_store_.get(),", ".protection = nullptr,"),
+            "the protection store is not wired": mutated(
+                "server.cpp", ".protection = protection_store_.get(),", ""),
+            "the protection store is not registered": mutated(
+                "agent_decommission.cpp", "stores.protection", "stores.inventory", count=-1),
             "a field the struct lacks is initialised": mutated(
                 "server.cpp", ".guaranteed_state = guaranteed_state_store_.get(),",
                 ".guaranteed_state = guaranteed_state_store_.get(), "
