@@ -30,6 +30,7 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
+constexpr std::uint32_t kSession = 100015; // the audit session id a test start targets
 constexpr auto kTestBound = 10s; // a wait that should return at once; expiry is a failure
 
 /// A worker thread that blocks in the call under test. The wake that must end the call is the test's;
@@ -230,16 +231,35 @@ TEST_CASE("PeerWaiters: a delivery for the waiting uid is returned; one for anot
           "[session_bridge][mac_state]") {
     int alive = 0;
     PeerWaiters<CountedPeer> waiters;
-    auto slot = waiters.expect(501);
+    auto slot = waiters.expect(501, kSession);
     REQUIRE(slot.has_value());
 
     CountedPeer other{&alive};
-    CHECK_FALSE(waiters.deliver(502, other)); // nobody expects 502
+    CHECK_FALSE(waiters.deliver(502, kSession, other)); // nobody expects 502
     CHECK(other.alive == &alive);             // and the peer is still the caller's
 
     CountedPeer mine{&alive};
-    CHECK(waiters.deliver(501, mine));
+    CHECK(waiters.deliver(501, kSession, mine));
     CHECK(mine.alive == nullptr); // moved to the slot
+    auto arrived = slot->wait(Clock::now() + kTestBound);
+    REQUIRE(arrived.has_value());
+    CHECK(arrived->alive == &alive);
+}
+
+TEST_CASE("PeerWaiters: a peer of the right user in another audit session is refused and the slot keeps waiting",
+          "[session_bridge][mac_state]") {
+    int alive = 0;
+    PeerWaiters<CountedPeer> waiters;
+    auto slot = waiters.expect(501, kSession);
+    REQUIRE(slot.has_value());
+
+    CountedPeer wrong{&alive};
+    CHECK_FALSE(waiters.deliver(501, kSession + 1, wrong)); // right user, another session
+    CHECK(wrong.alive == &alive);                           // still the caller's
+    CHECK_FALSE(slot->wait(Clock::now()).has_value());      // nothing arrived: still waiting
+
+    CountedPeer right{&alive};
+    CHECK(waiters.deliver(501, kSession, right)); // the right peer after a refused one
     auto arrived = slot->wait(Clock::now() + kTestBound);
     REQUIRE(arrived.has_value());
     CHECK(arrived->alive == &alive);
@@ -250,15 +270,15 @@ TEST_CASE("PeerWaiters: wait returns at the deadline when no peer comes, and the
     int alive = 0;
     PeerWaiters<CountedPeer> waiters;
     {
-        auto slot = waiters.expect(501);
+        auto slot = waiters.expect(501, kSession);
         REQUIRE(slot.has_value());
-        CHECK_FALSE(waiters.expect(501).has_value()); // two starts for one user
+        CHECK_FALSE(waiters.expect(501, kSession).has_value()); // two starts for one user
         CHECK_FALSE(slot->wait(Clock::now()).has_value());
     }
     CountedPeer late{&alive};
-    CHECK_FALSE(waiters.deliver(501, late)); // the slot went with its start
+    CHECK_FALSE(waiters.deliver(501, kSession, late)); // the slot went with its start
     CHECK(late.alive == &alive);
-    CHECK(waiters.expect(501).has_value()); // and the user may be expected again
+    CHECK(waiters.expect(501, kSession).has_value()); // and the user may be expected again
 }
 
 TEST_CASE("PeerWaiters: a peer that arrived and was never taken goes with its slot",
@@ -266,10 +286,10 @@ TEST_CASE("PeerWaiters: a peer that arrived and was never taken goes with its sl
     int alive = 0;
     PeerWaiters<CountedPeer> waiters;
     {
-        auto slot = waiters.expect(501);
+        auto slot = waiters.expect(501, kSession);
         REQUIRE(slot.has_value());
         CountedPeer arrived{&alive};
-        REQUIRE(waiters.deliver(501, arrived));
+        REQUIRE(waiters.deliver(501, kSession, arrived));
         CHECK(alive == 1);
     }
     CHECK(alive == 0);
@@ -279,7 +299,7 @@ TEST_CASE("PeerWaiters: a delivery from another thread releases a blocked wait",
           "[session_bridge][mac_state]") {
     int alive = 0;
     PeerWaiters<CountedPeer> waiters;
-    auto slot = waiters.expect(501);
+    auto slot = waiters.expect(501, kSession);
     REQUIRE(slot.has_value());
     std::promise<void> started;
     Blocked<bool> waiting{"PeerWaiters::Slot::wait woken by a delivery", [&] {
@@ -288,7 +308,7 @@ TEST_CASE("PeerWaiters: a delivery from another thread releases a blocked wait",
     }};
     started.get_future().wait();
     CountedPeer peer{&alive};
-    REQUIRE(waiters.deliver(501, peer));
+    REQUIRE(waiters.deliver(501, kSession, peer));
     CHECK(waiting.take());
 }
 

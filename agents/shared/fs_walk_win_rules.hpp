@@ -9,6 +9,7 @@
 
 #include <fs_walk.hpp>
 #include <file_search_position.hpp>
+#include <win_drive_letter.hpp>
 
 #include <yuzu/agent/confined_fs_rules.hpp> // Reason, ReparseDirs and the cloud tag family: one definition
 
@@ -53,14 +54,6 @@ inline constexpr std::uint32_t kErrorDirectory = 267;
 inline constexpr std::uint32_t kErrorObjectNotExternallyBacked = 342;
 inline constexpr std::uint32_t kErrorCloudFileProviderNotRunning = 362;
 
-namespace detail {
-
-[[nodiscard]] constexpr bool is_ascii_letter(char c) noexcept {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-}
-
-} // namespace detail
-
 // ---- the root label ----
 
 /// A label split into its volume (`C:` or `Volume{guid}`) and the components below it.
@@ -94,7 +87,7 @@ struct Label {
 /// The root of a volume as the OS opens it: `C:\` for a drive, `\\?\Volume{guid}\` for a volume GUID path.
 /// Empty for a string that is neither.
 [[nodiscard]] inline std::string volume_root_path(std::string_view volume) {
-    if (volume.size() == 2 && detail::is_ascii_letter(volume[0]) && volume[1] == ':')
+    if (volume.size() == 2 && yuzu::win::is_drive_letter(volume[0]) && volume[1] == ':')
         return std::string(volume) + "\\";
     if (volume.starts_with("Volume{") && volume.back() == '}')
         return "\\\\?\\" + std::string(volume) + "\\";

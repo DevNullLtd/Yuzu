@@ -106,7 +106,7 @@ TEST_CASE("survey state: a record survives its JSON, and a bad one is refused",
     rec.members[0].attempts = 2;
     rec.members[0].next_attempt_at = kNow + 45;
     stream::add_gap(rec.members[0], {kNow, kNow + 1, "retry"});
-    stream::add_trail(rec.members[0], "shown", "", kNow + 2);
+    stream::add_trail(rec.members[0], "requested", "", kNow + 2);
 
     const std::string json = stream::record_to_json(rec);
     const auto back = stream::record_from_json(json);
@@ -117,7 +117,7 @@ TEST_CASE("survey state: a record survives its JSON, and a bad one is refused",
     CHECK(back->members[0].user_key == kSidA);
     CHECK(back->members[0].rows == rec.members[0].rows);
     CHECK(back->members[0].gap_count == 1);
-    CHECK(back->members[0].trail.front().event == "shown");
+    CHECK(back->members[0].trail.front().event == "requested");
     CHECK(back->members[1].user_key.empty());
     CHECK(back->params == rec.params);
     CHECK(stream::record_to_json(*back) == json);
@@ -148,7 +148,7 @@ TEST_CASE("survey state: a record survives its JSON, and a bad one is refused",
             auto j = nlohmann::json::parse(stream::record_to_json([&] {
                 auto r = survey({pending("CORP\\jsmith", kSidA)});
                 stream::add_gap(r.members[0], {kNow, kNow + 1, "retry"});
-                stream::add_trail(r.members[0], "shown", "", kNow + 2);
+                stream::add_trail(r.members[0], "requested", "", kNow + 2);
                 return r;
             }()));
             change(j);
@@ -197,7 +197,7 @@ TEST_CASE("survey state: the budgets add up", "[session_bridge][stream_state]") 
         for (std::size_t g = 0; g < stream::kMaxGaps; ++g)
             m.gaps.push_back({kNow, kNow, "row_dropped"});
         for (std::size_t t = 0; t < stream::kTrailPerMember; ++t)
-            m.trail.push_back({"re_shown", "", kNow});
+            m.trail.push_back({"re_requested", "", kNow});
         rec.members.push_back(std::move(m));
     }
     CHECK(stream::record_to_json(rec).size() <= stream::kRecordMaxBytes);
@@ -372,10 +372,10 @@ TEST_CASE("survey state: a pending member is started when its user is there",
     }
     SECTION("sign-out then sign-in shows a pending member again, never an answered one") {
         const auto in = sessions_of({{4, "CORP\\jsmith", kSidA}});
-        stream::add_shown(rec.members[0], kNow + 1);
-        stream::add_shown(rec.members[0], kNow + 100);
-        CHECK(rec.members[0].trail[0].event == "shown");
-        CHECK(rec.members[0].trail[1].event == "re_shown");
+        stream::add_requested(rec.members[0], kNow + 1);
+        stream::add_requested(rec.members[0], kNow + 100);
+        CHECK(rec.members[0].trail[0].event == "requested");
+        CHECK(rec.members[0].trail[1].event == "re_requested");
         CHECK(stream::reconcile(rec, idle(rec), &in, kNow + 200).size() == 1);
         rec.members[0].state = stream::MemberState::answered;
         CHECK(stream::reconcile(rec, idle(rec), &in, kNow + 200).empty());
@@ -624,11 +624,11 @@ TEST_CASE("survey state: rows past a budget are dropped and the run says so",
 TEST_CASE("survey state: the delivery trail is bounded and never loses its first entry",
           "[session_bridge][stream_state][trail]") {
     stream::Member m;
-    stream::add_shown(m, 100);
+    stream::add_requested(m, 100);
     for (int i = 0; i < 40; ++i)
-        stream::add_shown(m, 200 + i);
+        stream::add_requested(m, 200 + i);
     REQUIRE(m.trail.size() == stream::kTrailPerMember);
-    CHECK(m.trail.front().event == "shown");
+    CHECK(m.trail.front().event == "requested");
     CHECK(m.trail.front().at == 100);
     CHECK(m.trail.back().at == 239);
     CHECK(m.trail_elided == 41 - stream::kTrailPerMember);
@@ -639,8 +639,18 @@ TEST_CASE("survey state: the delivery trail is bounded and never loses its first
         rec.members[0].account = "CORP\\jsmith";
         const auto reply = stream::render_result(rec, false, kNow);
         CHECK(has_line(reply, "trail|elided " + std::to_string(41 - stream::kTrailPerMember)));
-        CHECK(has_line(reply, "trail|shown " + stream::utc_text(100)));
-        CHECK(has_line(reply, "trail|re_shown " + stream::utc_text(239)));
+        CHECK(has_line(reply, "trail|requested " + stream::utc_text(100)));
+        CHECK(has_line(reply, "trail|re_requested " + stream::utc_text(239)));
+    }
+    SECTION("a member whose form never draws: requested, then closed at the window's end, and never shown") {
+        stream::Member n;
+        stream::add_requested(n, 1'700'000'000);
+        stream::add_trail(n, "closed", "window_end", 1'700'000'600);
+        auto rec = survey({n});
+        const auto reply = stream::render_result(rec, false, kNow);
+        CHECK(has_line(reply, "trail|requested 2023-11-14T22:13:20Z"));
+        CHECK(has_line(reply, "trail|closed window_end 2023-11-14T22:23:20Z"));
+        CHECK(std::ranges::none_of(reply.lines, [](const auto& l) { return l.find("shown") != std::string::npos; }));
     }
     SECTION("a closed entry names its reason") {
         stream::Member n;

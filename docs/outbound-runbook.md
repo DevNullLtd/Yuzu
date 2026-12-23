@@ -1,8 +1,9 @@
 # Outbound requests: operator runbook
 
 For the administrator who looks after the outbound queue. It says what each state means, what you
-can do about it, how to decide when a request is stuck in `needs_resolution`, and what that looks
-like for the one pack in this release (ServiceNow, which runs as guarantee class D).
+can do about it, how to decide when a request is stuck in `needs_resolution`, what that looks
+like for the one pack in this release (ServiceNow, which runs as guarantee class D), and what to
+do when one of the [outbound alerts](#alerts-and-what-to-do) fires.
 
 Background: [outbound requests](outbound-requests.md), [outbound sender](outbound-sender.md),
 [connections](outbound-connections.md), [the ServiceNow pack](outbound-servicenow-pack.md). The operator actions are
@@ -26,7 +27,7 @@ decision is yours, and the server asks you to confirm it each time.
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). Nothing moves this request on its own |
 | `delivered` | finished: sent, or marked delivered by an operator | none |
 | `dead` | finished: refused by the vendor or ended by a send-time check | none. To try again, submit a new request with a new caller key |
-| `expired` | finished unsent: it was not sent before its expiry | none. Submit again with a new caller key |
+| `expired` | finished undelivered: it ran out of life before it was delivered | none. Submit again with a new caller key |
 | `cancelled` | finished: an operator cancelled it before it was sent | none |
 | `abandoned` | finished: an operator decided it was not delivered and should not be sent again | none |
 
@@ -125,7 +126,7 @@ for an operator**; Yuzu never decides it for you.
 3. You read the request (see above). The attempt list shows one attempt, started at a time and not
    settled with a delivery.
 4. In ServiceNow, search for a record created at about that time. The most direct search is the
-   record's `correlation_id`, which holds the request id (expected, to confirm on the target
+   record's `correlation_id`, which holds the request id (seen on a ServiceNow developer
    instance); otherwise match the content to the request.
 5. Found: resolve as `delivered` with the record number as `external_ref`. Not found: if you are
    sure it did not arrive, resolve as `send_again` with `confirm_duplicate_risk: true`. If the
@@ -139,6 +140,175 @@ for an operator**; Yuzu never decides it for you.
 When a later release adds lookups for this pack (class C), a probe will answer step 4 for you. Until
 then it is manual.
 
+## Alerts and what to do
+
+These alerts are shipped in `docs/prometheus/yuzu-alerts.yml` (the group `yuzu-outbound`) and fire
+only when that rules file is loaded into Prometheus and an Alertmanager routes them; nothing in the
+repository does either for you. Without the rules file, the metrics in
+[metrics](user-manual/metrics.md) and the request list are the only signals. The thresholds are
+starting points: change them in your copy of the file if your traffic differs.
+
+A request that ends `dead` is not sent again: read it, decide, and submit a new request with a new
+caller key if it should still happen. Every alert is a count or a gauge over all replicas of one
+server job; none names a request, a connection or a submitter. Read the requests themselves for
+the detail: `GET /api/v1/outbound/requests?state=<state>` (or `list_outbound_requests`), then
+`GET /api/v1/outbound/requests/{id}`.
+
+| Alert | Severity | Fires when | Section |
+|---|---|---|---|
+| `YuzuOutboundRequestDead` | warning | a request ended `dead` in the last 15 minutes | [A request ended dead](#a-request-ended-dead) |
+| `YuzuOutboundRequestExpiredUnsent` | warning | a request ended `expired` in the last 15 minutes | [A request ended dead](#a-request-ended-dead) |
+| `YuzuOutboundNeedsResolution` | info | the number of requests in `needs_resolution` stayed between 1 and 99 for 30 minutes, and the oldest has not waited over 4 hours | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
+| `YuzuOutboundNeedsResolutionBacklog` | warning | 100 or more requests in `needs_resolution` for 10 minutes | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
+| `YuzuOutboundNeedsResolutionOverdue` | critical | the oldest `needs_resolution` request has waited over 4 hours (for 5 minutes) | [Requests waiting for an operator](#requests-waiting-for-an-operator) |
+| `YuzuOutboundQueueNearCap` | critical | more than 8,000 requests held (80 percent of the global cap of 10,000) on one replica for 10 minutes | [The queue is filling](#the-queue-is-filling) |
+| `YuzuOutboundSubmitsRefusedQueueFull` | warning | a submit was refused as `queue_full` in the last 10 minutes | [The queue is filling](#the-queue-is-filling) |
+| `YuzuOutboundSenderStalled` | critical | work has been due for over 5 minutes and nothing was claimed in 5 minutes (for 5 minutes) | [The sender is not claiming](#the-sender-is-not-claiming) |
+| `YuzuOutboundAuditOwed` | warning | the leader has owed an outcome audit row for 15 minutes | [The audit trail is behind](#the-audit-trail-is-behind) |
+| `YuzuOutboundCredentialRefused` | warning | a credential was refused or could not be opened in the last 30 minutes | [A credential was refused](#a-credential-was-refused) |
+| `YuzuOutboundRetentionPassFailed` | warning | a retention pass ended `error` in the last hour | [Retention is not deleting](#retention-is-not-deleting) |
+| `YuzuOutboundRetentionDeclined` | info | a retention pass was declined by the clock guard or for want of a clock reading in the last 24 hours | [Retention is not deleting](#retention-is-not-deleting) |
+
+The counters behind the alerts that count events are created at 0 at start-up. An event in the
+first scrape interval after a restart is therefore not seen by them; the alerts that read a gauge
+(the `needs_resolution` ones, the queue depth, the audit debt and the due age) do not have that gap.
+
+### A request ended dead
+
+`YuzuOutboundRequestDead` and `YuzuOutboundRequestExpiredUnsent`.
+
+- **Meaning.** A request ended `dead` (the vendor refused it, a throttle outlasted its life, its
+  pack or definition changed, or its submitter lost the right to send) or `expired` (it ran
+  out of life before it was delivered: it was never sent, or it was tried without effect and was
+  waiting for another try). Neither state is sent again and no other alert reports the request
+  itself: the action its submitter asked for did not happen through this request (if an operator
+  sent it again, an earlier attempt may have taken effect).
+- **Read.** `GET /api/v1/outbound/requests?state=dead` (or `state=expired`). The reason is on the
+  request. The alert does not split by reason; the request read is where the reason is. An `expired` request writes no audit row of its own when it
+  ends (see [What the audit trail records](#what-the-audit-trail-records)).
+- **Do.** Decide whether the action still matters. If it does, fix the cause (a refused
+  credential, a definition that is no longer allowed, a vendor that rejects the payload) and submit
+  a new request with a new caller key. A request that expired usually means the sender could not
+  send for its whole life: check [The sender is not claiming](#the-sender-is-not-claiming) and the
+  connection (paused, or held after a refused credential). Before you submit again, look at the
+  request's `generation` and `attempt_no`. If `generation` is above 1, an operator sent it again
+  earlier: an earlier attempt may have reached the vendor, so search the vendor for the record first
+  (see [How to decide: delivered or not
+  delivered](#how-to-decide-delivered-or-not-delivered)). The audit rows for the request id
+  (`outbound.request.resolve`, `outbound.request.outcome`) show the earlier attempts.
+- **Resolves** 15 minutes after the last such request. One alert covers a burst.
+
+The server also logs one warning, with the number of requests only, each time a pass ends requests
+as `expired`; it names no request, connection or vendor text. Use it with the request list to find
+when it began.
+
+### Requests waiting for an operator
+
+`YuzuOutboundNeedsResolution`, `YuzuOutboundNeedsResolutionBacklog` and
+`YuzuOutboundNeedsResolutionOverdue`.
+
+- **Meaning.** This is the designed behaviour for the one pack in this release (class D): an
+  ambiguous send waits for you (see [Why a request waits in
+  needs_resolution](#why-a-request-waits-in-needs_resolution)). The first alert tells you there is
+  work (1 to 99 waiting, and the oldest has not waited over 4 hours). The backlog alert replaces it at 100 or more and says many are waiting at once, which usually means the vendor was
+  failing or slow for a while. The overdue alert says the oldest has waited over 4 hours: a possible
+  duplicate or lost action is ageing, and the request holds queue capacity. While the oldest has waited over 4 hours, the first alert does not fire.
+- **Read.** `GET /api/v1/outbound/requests?state=needs_resolution`; the gauges
+  `yuzu_server_outbound_needs_resolution` and
+  `yuzu_server_outbound_needs_resolution_oldest_age_seconds`.
+- **Do.** Decide each request as in [How to decide: delivered or not
+  delivered](#how-to-decide-delivered-or-not-delivered). For a large backlog, check the vendor's
+  status first and search the vendor for each request's own record: the cause is often one outage, and the right answer is often the same for the
+  whole run of requests, but each one is still resolved by its own call.
+- Nothing resolves or expires these requests automatically.
+
+### The queue is filling
+
+`YuzuOutboundQueueNearCap` and `YuzuOutboundSubmitsRefusedQueueFull`.
+
+- **Meaning.** The queue holds at most 10,000 requests in the states `pending`, `sending`,
+  `retry_wait` and `needs_resolution`, and 2,500 per submitter, holding at most 64 MiB of rendered
+  body bytes. The near-cap alert fires above 8,000 requests on one replica's reading of the table.
+  The refused alert fires when any submit was refused as `queue_full` (the global request cap, one
+  submitter's cap, or the 64 MiB body-byte cap, which can be reached with fewer requests); the
+  submitter cap shows only in this counter, because no metric carries a submitter.
+- **Read.** `yuzu_server_outbound_queue_depth{state}`; `GET /api/v1/outbound/requests?state=...` for
+  the state that holds the most. Each replica refreshes the depth gauges every 30 seconds, so the
+  reading is at most that stale.
+- **Do.** A large `needs_resolution` count is the usual cause: decide each one (see above). Do not abandon
+  a request only to free queue space: an abandoned request is never sent, and waiting costs queue
+  capacity only.
+  A large `pending` or `retry_wait` count with a working sender means more is being submitted than
+  the sender can send (one request is in flight per connection, with a minimum interval between
+  sends); look at the submitter, or at a paused or credential-held connection. A refused submit is not queued: the submitter retries after the
+  `queue_full` answer's wait.
+
+### The sender is not claiming
+
+`YuzuOutboundSenderStalled`.
+
+- **Meaning.** Requests have been due for over 5 minutes and no request has been claimed in
+  5 minutes. A healthy sender claims within seconds, and a long backlog that drains slowly still
+  claims, so a backlog alone does not fire this. A missing leader, a stopped sender thread or a
+  store that cannot be written does. It can overlap `YuzuLeaderNoLeader`: that alert says why, this
+  one says the effect.
+- **Read first.** Is there a leader? `yuzu_server_leader_is_leader` (one replica should read 1) and
+  `YuzuLeaderNoLeader`; see [leader election metrics and
+  alerts](user-manual/server-admin.md#leader-election-metrics-and-alerts-ha-ws-11). Then the
+  gauge `yuzu_server_outbound_oldest_due_age_seconds` (seconds the oldest due, unexpired
+  `pending` or `retry_wait` request has waited, 0 when none) and the server log of the leader.
+- **Do.** Restore leadership or the store first. The sender then claims again by itself; a
+  request whose life ran out meanwhile ends `expired` (see above). A due request is not counted while its connection is paused or
+  held after a throttle or a refused credential (it is dated in the future), so a paused connection
+  does not raise this alert.
+
+### The audit trail is behind
+
+`YuzuOutboundAuditOwed`.
+
+- **Meaning.** A request's outcome audit row could not be stored and has been owed for 15
+  minutes, so the reconciler (which retries every 30 seconds) is failing: the audit store is
+  unavailable or refusing. The owed row does not cause a second send: a request whose settle
+  left it in `retry_wait` is retried as usual, and any other request is not sent again. The audit
+  trail is incomplete until the row is written.
+- **Read.** `yuzu_server_outbound_audit_owed`, read from the leader's replica only (the gauge is
+  written by the leader's sender and holds its last value on a replica that is no longer leader),
+  and `yuzu_server_outbound_audit_reconciled_total{result}`.
+- **Do.** Repair the audit store. The reconciler writes the owed rows on its next pass.
+
+### A credential was refused
+
+`YuzuOutboundCredentialRefused`.
+
+- **Meaning.** One of four things in the last 30 minutes: the vendor refused the credential (a
+  refused credential holds that connection for 15 minutes, and its requests wait in `retry_wait`),
+  a sealed credential could not be opened (its requests are tried again every minute until they
+  expire), no sealed value was stored for a scheme that needs one (its requests end `dead`), or a
+  sealed credential was sealed for a different destination than the connection now names. The
+  last is the one that can mean a tampered or mis-restored connection; its requests end `dead`.
+  The `credential_unavailable` counter counts both the unopened and the missing case.
+- **Read.** `yuzu_server_outbound_retries_total{reason="auth_failed"}`,
+  `yuzu_server_outbound_credential_unavailable_total` and
+  `yuzu_server_outbound_credential_binding_mismatch_total` tell which; the connection's own record
+  tells which connection.
+- **Do.** Correct the credential on the connection, or the destination it is bound to. Held
+  requests are sent again when the hold ends or the credential opens, unless they expire first.
+
+### Retention is not deleting
+
+`YuzuOutboundRetentionPassFailed` and `YuzuOutboundRetentionDeclined`.
+
+- **Meaning.** The retention pass that deletes ended requests and dedup records ended `error` (it
+  rolled back and nothing was deleted), or the clock guard declined it (`declined_clock`, or
+  `declined_bootstrap` when there was no stored clock reading yet). A declined pass deletes nothing
+  and the next identical pass deletes; a repeated decline means the clock readings look wrong.
+- **Read.** `yuzu_server_outbound_retention_passes_total{target,result}`,
+  `yuzu_server_outbound_retention_deleted_total{target}` and `yuzu_server_outbound_tombstones`; the
+  server log of the replica that counted it.
+- **Do.** For `error`, read the log for the cause (a lock wait is counted as `lock_held`, not as
+  `error`). For a decline, check the server's clock and the time since the last pass. Until
+  retention runs again, ended requests stay in the table; that costs storage, not queue capacity.
+
 ## What the audit trail records
 
 Each operator action writes an `attempted` audit row first; if that row cannot be stored, nothing
@@ -147,6 +317,11 @@ action, the request id, the generation, the state before and after, the attempt 
 operator. The free-text `note` you may add goes to the audit row only. The vendor reference is never
 written to the audit row (only whether one was given and its length). See the
 [audit log](user-manual/audit-log.md).
+
+Ending a request as `expired` writes no audit row of its own; the count is logged. What stays for an
+expired request is its record in the store, which is deleted 30 days after it ended (with its
+attempt records; a request whose audit row is still owed is kept until it is written), and the audit
+rows already written for it (its submit row, and the rows of any attempt that was made).
 
 ## Who to ask
 
