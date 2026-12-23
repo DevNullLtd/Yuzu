@@ -265,9 +265,16 @@ SyncSource make_protection_source(ProtectionPlugins plugins,
     SyncSource src;
     src.name = "protection";
     src.interval = std::chrono::hours{24};
+    // Three in-process dispatches, so a skipped cycle is retried on the scheduler's bounded
+    // backoff rather than after a full day. collect() and skip_reason() both run on the ticking
+    // thread; the scheduler reads the reason right after a collect that returned nothing.
+    src.skip_backoff = true;
+    auto last_skip = std::make_shared<std::string>();
+    src.skip_reason = [last_skip]() { return *last_skip; };
     src.collect = [plugins, workers = std::move(workers), enabled = std::move(enabled),
-                   runner = std::move(runner)]() -> std::optional<std::pair<std::string,
-                                                                          std::string>> {
+                   runner = std::move(runner), last_skip]() -> std::optional<std::pair<std::string,
+                                                                                    std::string>> {
+        last_skip->clear();
         struct Leg {
             const YuzuPluginDescriptor* descriptor;
             std::string_view plugin;
@@ -293,10 +300,30 @@ SyncSource make_protection_source(ProtectionPlugins plugins,
                     LocalDispatcher::kCaptureMaxBytes, runner);
                 // A call that did not answer, or whose own bounded read did not complete, leaves
                 // the section unknown: nothing is sent and the stored report stands.
-                if (call.outcome != CollectorCall::Outcome::completed ||
-                    carries_bounded_cause(call.result.result_provenance)) {
-                    spdlog::warn("sync: protection {}.{} did not answer — skipping this cycle",
-                                 leg.plugin, leg.action);
+                std::string_view outcome;
+                switch (call.outcome) {
+                case CollectorCall::Outcome::busy:
+                    outcome = "busy";
+                    break;
+                case CollectorCall::Outcome::rejected:
+                    outcome = "rejected";
+                    break;
+                case CollectorCall::Outcome::timed_out:
+                    outcome = "timed_out";
+                    break;
+                case CollectorCall::Outcome::not_loaded:
+                    outcome = "not_loaded";
+                    break;
+                case CollectorCall::Outcome::completed:
+                    if (carries_bounded_cause(call.result.result_provenance))
+                        outcome = "bounded";
+                    break;
+                }
+                if (!outcome.empty()) {
+                    *last_skip = std::string(leg.plugin) + '.' + std::string(leg.action) + ':' +
+                                 std::string(outcome);
+                    spdlog::warn("sync: protection {}.{} did not answer ({}) — skipping this cycle",
+                                 leg.plugin, leg.action, outcome);
                     return std::nullopt;
                 }
                 result = std::move(call.result);

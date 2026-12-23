@@ -34,6 +34,7 @@ using yuzu::agent::render_protection_blob;
 using yuzu::agent::kProtectionMaxBlobBytes;
 using yuzu::agent::kProtectionWorstCaseBlobBytes;
 using yuzu::agent::CollectorCallResult;
+using yuzu::agent::SyncScheduler;
 using yuzu::agent::CollectorEnabledSet;
 using yuzu::agent::CollectorRunner;
 using yuzu::agent::CollectorWorkers;
@@ -569,6 +570,7 @@ struct Scripted {
     YuzuResultStatus status{YUZU_RESULT_STATUS_OK};
     YuzuResultCompleteness completeness{YUZU_RESULT_COMPLETENESS_FULL};
     int rc{0};
+    std::string provenance;
 };
 std::map<std::string, Scripted> g_pa[2]; // 0 antivirus, 1 bitlocker, by action
 std::vector<std::string> g_pa_dispatched;
@@ -580,7 +582,8 @@ int pa_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam*, st
     if (it == g_pa[I].end())
         return 1;
     yuzu_ctx_write_output(ctx, it->second.text.c_str());
-    yuzu_ctx_set_result_status(ctx, it->second.status, it->second.completeness, "");
+    yuzu_ctx_set_result_status(ctx, it->second.status, it->second.completeness,
+                               it->second.provenance.c_str());
     return it->second.rc;
 }
 
@@ -741,4 +744,185 @@ TEST_CASE("protection collect: a plugin that answers outside the schema gives a 
     CHECK(got->first.find("st\x1f" "encryption\x1f" "unavailable\x1f" "agent:result_undeclared\x1e") !=
           std::string::npos);
     CHECK(got->first.find("encryption\x1f" "C:") == std::string::npos);
+}
+
+// ── a call that does not answer skips the cycle ─────────────────────────────
+
+TEST_CASE("protection collect: an unanswered call skips the cycle and names the call",
+          "[sync][protection][skip]") {
+    struct Case {
+        std::size_t call;
+        BoundedCallStatus status;
+        const char* reason;
+    };
+    for (const auto& c : {Case{1, BoundedCallStatus::TimedOut, "antivirus.products:timed_out"},
+                          Case{2, BoundedCallStatus::Rejected, "antivirus.status:rejected"},
+                          Case{3, BoundedCallStatus::TimedOut, "bitlocker.state:timed_out"}}) {
+        CAPTURE(c.call);
+        reset_protection_fakes();
+        Rig rig;
+        rig.calls.outcome[c.call] = c.status;
+        auto src = rig.source();
+        CHECK_FALSE(src.collect().has_value());
+        CHECK(src.skip_reason() == c.reason);
+        CHECK(src.skip_backoff);
+        CHECK(rig.calls.limits.size() == c.call); // no later call was made
+        CHECK(rig.workers->outstanding() == 0);
+        // The next cycle starts clean.
+        rig.calls.outcome.clear();
+        REQUIRE(src.collect().has_value());
+        CHECK(src.skip_reason().empty());
+    }
+}
+
+TEST_CASE("protection collect: a plugin busy on another dispatch reads busy; the other plugin is free",
+          "[sync][protection][skip]") {
+    reset_protection_fakes();
+    Rig rig;
+    auto src = rig.source();
+    {
+        auto held = CollectorWorkers::admit(rig.workers, "antivirus");
+        REQUIRE(static_cast<bool>(held));
+        CHECK_FALSE(src.collect().has_value());
+        CHECK(src.skip_reason() == "antivirus.products:busy");
+        CHECK(rig.calls.limits.empty()); // refused before any worker was asked for
+        auto other = CollectorWorkers::admit(rig.workers, "bitlocker");
+        CHECK(static_cast<bool>(other)); // bitlocker's flag is its own
+    }
+    {
+        auto held = CollectorWorkers::admit(rig.workers, "bitlocker");
+        REQUIRE(static_cast<bool>(held));
+        CHECK_FALSE(src.collect().has_value());
+        CHECK(src.skip_reason() == "bitlocker.state:busy");
+        CHECK(dispatched("products"));
+        CHECK(dispatched("status"));
+    }
+    CHECK(src.collect().has_value());
+}
+
+TEST_CASE("protection collect: a plugin read that did not complete skips the cycle",
+          "[sync][protection][skip]") {
+    reset_protection_fakes();
+    g_pa[1]["state"].provenance = "bitlocker:deadline_exceeded";
+    g_pa[1]["state"].status = YUZU_RESULT_STATUS_CONSTRAINED;
+    g_pa[1]["state"].completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+    Rig rig;
+    auto src = rig.source();
+    CHECK_FALSE(src.collect().has_value());
+    CHECK(src.skip_reason() == "bitlocker.state:bounded");
+}
+
+TEST_CASE("protection collect: the teardown barrier waits for a parked protection worker",
+          "[sync][protection][skip]") {
+    reset_protection_fakes();
+    Rig rig;
+    // A worker still inside the plugin holds its flag until it returns; the barrier counts it.
+    auto parked = CollectorWorkers::admit(rig.workers, "antivirus");
+    REQUIRE(static_cast<bool>(parked));
+    CHECK(rig.workers->outstanding() == 1);
+    CHECK_FALSE(yuzu::agent::drain_collector_workers(*rig.workers, std::chrono::milliseconds{0},
+                                                     [](std::size_t) {}));
+    parked = {};
+    CHECK(rig.workers->outstanding() == 0);
+    CHECK(yuzu::agent::drain_collector_workers(*rig.workers, std::chrono::milliseconds{0},
+                                               [](std::size_t) {}));
+}
+
+namespace {
+// A real SyncScheduler over the protection source, its sends and KV in memory.
+struct SchedRig {
+    Rig rig;
+    struct Rpc {
+        std::string hash;
+        std::string blob;
+    };
+    std::vector<Rpc> rpcs;
+    std::map<std::string, std::string> kv;
+    std::unique_ptr<SyncScheduler> sched;
+
+    SchedRig() {
+        reset_protection_fakes();
+        sched = std::make_unique<SyncScheduler>(
+            "agent-1",
+            [this](const std::string& k) {
+                const auto it = kv.find(k);
+                return it == kv.end() ? std::string{} : it->second;
+            },
+            [this](const std::string& k, const std::string& v) { kv[k] = v; },
+            [this](const std::vector<std::pair<std::string, std::string>>& hashes,
+                   const std::vector<std::pair<std::string, std::string>>& blobs)
+                -> std::optional<std::vector<std::string>> {
+                Rpc rpc;
+                for (const auto& [name, h] : hashes)
+                    if (name == "protection")
+                        rpc.hash = h;
+                for (const auto& [name, b] : blobs)
+                    if (name == "protection")
+                        rpc.blob = b;
+                rpcs.push_back(std::move(rpc));
+                return std::vector<std::string>{};
+            });
+        sched->add_source(rig.source());
+    }
+    std::string key(const char* field) const { return SyncScheduler::kv_key("protection", field); }
+    // A live agent wakes at least every kMaxTickSeconds.
+    std::int64_t walk(std::int64_t from, std::int64_t to, std::size_t want_rpcs) {
+        std::int64_t t = from;
+        while (t < to && rpcs.size() < want_rpcs) {
+            t = std::min(t + SyncScheduler::kMaxTickSeconds.count(), to);
+            sched->tick(t);
+        }
+        return t;
+    }
+};
+constexpr std::int64_t kStart = 1000;
+constexpr std::int64_t kTwoDays = 2 * 86400;
+} // namespace
+
+TEST_CASE("protection scheduler: a section that does not answer sends nothing and keeps the last hash",
+          "[sync][protection][skip]") {
+    SchedRig r;
+    r.sched->tick(kStart);
+    std::int64_t t = r.walk(kStart, kStart + kTwoDays, 1);
+    REQUIRE(r.rpcs.size() == 1);
+    REQUIRE_FALSE(r.rpcs[0].blob.empty());
+    const std::string h0 = r.rpcs[0].hash;
+    REQUIRE(r.kv.at(r.key("last_hash")) == h0);
+
+    // The next day's first call (the fourth in all) does not answer.
+    r.rig.calls.outcome[4] = BoundedCallStatus::TimedOut;
+    while (r.kv.at(r.key("skip_streak")) == "0" && t < kStart + 4 * 86400) {
+        t += SyncScheduler::kMaxTickSeconds.count();
+        r.sched->tick(t);
+    }
+    CHECK(r.rpcs.size() == 1);
+    CHECK(r.kv.at(r.key("last_hash")) == h0);
+    CHECK(r.kv.at(r.key("skip_streak")) == "1");
+    CHECK(r.kv.at(r.key("last_skip")) == "antivirus.products:timed_out");
+    // skip_backoff: the retry is one hour out, not a day.
+    CHECK(std::stoll(r.kv.at(r.key("next_fire"))) == t + SyncScheduler::kSkipRetryBase.count());
+}
+
+TEST_CASE("protection scheduler: a forced cycle records no skip on its own tick",
+          "[sync][protection][skip]") {
+    SchedRig r;
+    r.sched->tick(kStart);
+    std::int64_t t = r.walk(kStart, kStart + kTwoDays, 1);
+    REQUIRE(r.rpcs.size() == 1);
+
+    // The forced attempt is call 4 and the scheduled attempt after it is call 5; neither answers.
+    r.rig.calls.outcome[4] = BoundedCallStatus::TimedOut;
+    r.rig.calls.outcome[5] = BoundedCallStatus::TimedOut;
+    REQUIRE_FALSE(r.sched->request_now("protection", std::chrono::seconds{0}).empty());
+    t += 60;
+    r.sched->tick(t);
+    CHECK(r.rig.calls.limits.size() == 4);
+    CHECK(r.rpcs.size() == 1);
+    CHECK(r.kv.at(r.key("skip_streak")) == "0"); // no skip recorded by the forced pass
+    t += SyncScheduler::kMinTickSeconds.count();
+    r.sched->tick(t);
+    CHECK(r.rig.calls.limits.size() == 5);
+    CHECK(r.rpcs.size() == 1);
+    CHECK(r.kv.at(r.key("skip_streak")) == "1");
+    CHECK(r.kv.at(r.key("last_skip")) == "antivirus.products:timed_out");
 }
