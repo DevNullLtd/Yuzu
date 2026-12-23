@@ -12,6 +12,8 @@
 // Everything a helper sends is untrusted (routed row: user-session bridge, clause 2): a slice is
 // refused WHOLE, never truncated, on any row, frame or total that breaks a bound below.
 
+#include <yuzu/plugin.h>
+
 #include <session_bridge_wire.hpp>
 
 #include <nlohmann/json.hpp>
@@ -19,10 +21,13 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -283,6 +288,147 @@ namespace detail {
         rec.open.emplace(*id, v.get<std::int64_t>());
     }
     return rec;
+}
+
+// ── The switch, the store keys and the slice clock ───────────────────────────
+
+inline constexpr std::string_view kStandingPrefix = "standing/";
+inline constexpr std::string_view kUsagePrefix = "usage/";
+/// The purge anchor of the day records (the survey's own is "retention").
+inline constexpr std::string_view kRetentionAnchorKey = "standing_retention";
+inline constexpr std::size_t kMaxUserKeyBytes = 128;
+inline constexpr std::int64_t kSecondsPerDay = 86400;
+
+/// What the switch action was asked for.
+enum class Switch { on, off };
+
+/// The one parameter a switch takes: state=on or state=off, and nothing else. A missing, repeated
+/// or other parameter, or any other value, is nullopt.
+[[nodiscard]] inline std::optional<Switch> parse_switch(std::span<const YuzuParam> params) {
+    std::optional<Switch> state;
+    for (const auto& p : params) {
+        if (p.key == nullptr || std::string_view{p.key} != "state" || state)
+            return std::nullopt;
+        const std::string_view value{p.value ? p.value : ""};
+        if (value == "on")
+            state = Switch::on;
+        else if (value == "off")
+            state = Switch::off;
+        else
+            return std::nullopt;
+    }
+    return state;
+}
+
+/// The stored switch: present means on. Written as JSON {"since":<epoch seconds>}.
+struct Wanted {
+    std::int64_t since{0};
+};
+
+[[nodiscard]] inline std::string wanted_to_json(const Wanted& w) {
+    return nlohmann::json{{"v", 1}, {"since", w.since}}.dump();
+}
+
+[[nodiscard]] inline std::optional<Wanted> wanted_from_json(std::string_view text) {
+    const auto j = nlohmann::json::parse(text, nullptr, false);
+    if (!j.is_object() || j.size() != 2 || !j.contains("v") || !j["v"].is_number_integer() ||
+        j["v"].get<int>() != 1 || !j.contains("since") || !j["since"].is_number_integer())
+        return std::nullopt;
+    const auto since = j["since"].get<std::int64_t>();
+    if (since < 0 || since > kMaxStoredTime)
+        return std::nullopt;
+    return Wanted{since};
+}
+
+/// `<plugin>.<collector>`: both are identifiers, so the name has no slash.
+[[nodiscard]] inline std::string collector_name(std::string_view plugin,
+                                                std::string_view collector) {
+    return std::string{plugin} + "." + std::string{collector};
+}
+
+/// A user key the daemon proved (a SID or `uid:<n>`) and that may sit inside a store key: 1 to 128
+/// printable ASCII bytes with no slash, backslash or pipe.
+[[nodiscard]] inline bool valid_user_key(std::string_view key) noexcept {
+    return !key.empty() && key.size() <= kMaxUserKeyBytes &&
+           std::ranges::all_of(key, [](char c) {
+               const auto u = static_cast<unsigned char>(c);
+               return u >= 0x21 && u <= 0x7E && c != '/' && c != '\\' && c != '|';
+           });
+}
+
+/// `YYYYMMDD` of the UTC day a time falls in, clamped to 1970-01-01 .. 9999-12-31.
+[[nodiscard]] inline std::string day_of(std::int64_t epoch) {
+    using namespace std::chrono;
+    const sys_days day = floor<days>(sys_seconds{seconds{std::clamp<std::int64_t>(epoch, 0, kMaxStoredTime)}});
+    const year_month_day ymd{day};
+    return std::format("{:04}{:02}{:02}", static_cast<int>(ymd.year()),
+                       static_cast<unsigned>(ymd.month()), static_cast<unsigned>(ymd.day()));
+}
+
+/// The first second after the UTC day `day` (YYYYMMDD), or nullopt when `day` is not a date.
+[[nodiscard]] inline std::optional<std::int64_t> day_end_epoch(std::string_view day) {
+    using namespace std::chrono;
+    if (day.size() != 8 || !std::ranges::all_of(day, [](char c) { return c >= '0' && c <= '9'; }))
+        return std::nullopt;
+    const auto num = [&day](std::size_t at, std::size_t n) {
+        int v = 0;
+        for (std::size_t i = at; i < at + n; ++i)
+            v = v * 10 + (day[i] - '0');
+        return v;
+    };
+    const year_month_day ymd{year{num(0, 4)}, month{static_cast<unsigned>(num(4, 2))},
+                             std::chrono::day{static_cast<unsigned>(num(6, 2))}};
+    if (!ymd.ok() || num(0, 4) < 1970)
+        return std::nullopt;
+    return duration_cast<seconds>((sys_days{ymd} + days{1}).time_since_epoch()).count();
+}
+
+[[nodiscard]] inline std::string standing_key(std::string_view name) {
+    return std::string{kStandingPrefix} + std::string{name};
+}
+
+[[nodiscard]] inline std::string usage_key(std::string_view name, std::string_view day,
+                                           std::string_view user_key) {
+    return std::string{kUsagePrefix} + std::string{name} + "/" + std::string{day} + "/" +
+           std::string{user_key};
+}
+
+struct UsageKey {
+    std::string name; ///< `<plugin>.<collector>`
+    std::string day;  ///< YYYYMMDD
+    std::string user_key;
+};
+
+/// The parts of a usage key, or nullopt for a key that is not exactly `usage/<name>/<day>/<user>`
+/// with a real date and a valid user key. Such a key is kept and counted by the bridge, never deleted.
+[[nodiscard]] inline std::optional<UsageKey> parse_usage_key(std::string_view key) {
+    if (!key.starts_with(kUsagePrefix))
+        return std::nullopt;
+    key.remove_prefix(kUsagePrefix.size());
+    const std::size_t a = key.find('/');
+    const std::size_t b = a == std::string_view::npos ? a : key.find('/', a + 1);
+    if (b == std::string_view::npos)
+        return std::nullopt;
+    UsageKey out{std::string{key.substr(0, a)}, std::string{key.substr(a + 1, b - a - 1)},
+                 std::string{key.substr(b + 1)}};
+    const std::size_t dot = out.name.find('.');
+    if (dot == std::string::npos || dot == 0 || dot + 1 == out.name.size() ||
+        std::ranges::any_of(out.name, [](char c) {
+            return !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                     c == '_' || c == '.');
+        }) ||
+        out.name.find('.', dot + 1) != std::string::npos || !day_end_epoch(out.day) ||
+        !valid_user_key(out.user_key))
+        return std::nullopt;
+    return out;
+}
+
+/// When a slice that starts at `now` (daemon wall seconds) must end: kSliceSeconds later, or at the
+/// next UTC midnight when that is sooner. No exception: a slice never crosses midnight, so one
+/// started a second before it is a one-second slice and the rows it carries all belong to one day.
+[[nodiscard]] constexpr std::int64_t slice_end(std::int64_t now) noexcept {
+    const std::int64_t midnight = (now / kSecondsPerDay + 1) * kSecondsPerDay;
+    return (std::min)(now + kSliceSeconds, midnight);
 }
 
 } // namespace yuzu::agent::standing

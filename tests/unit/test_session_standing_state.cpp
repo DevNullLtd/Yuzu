@@ -234,3 +234,101 @@ TEST_CASE("day record: more entries than a cap is unreadable", "[session_bridge]
         open.open[id] = 1;
     CHECK_FALSE(standing::day_record_from_json(standing::day_record_to_json(open)));
 }
+
+// ── The switch, the keys and the slice clock ─────────────────────────────────
+
+namespace {
+
+std::optional<standing::Switch> switch_of(std::initializer_list<YuzuParam> params) {
+    const std::vector<YuzuParam> v{params};
+    return standing::parse_switch(v);
+}
+
+constexpr const char* kSid = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+constexpr std::int64_t kMidnight = 1'800'057'600; // a UTC midnight (2027-01-16T00:00:00Z)
+
+} // namespace
+
+TEST_CASE("switch param: only state=on and state=off", "[session_bridge][standing]") {
+    CHECK(switch_of({{"state", "on"}}) == standing::Switch::on);
+    CHECK(switch_of({{"state", "off"}}) == standing::Switch::off);
+    CHECK_FALSE(switch_of({}));
+    CHECK_FALSE(switch_of({{"state", "ON"}}));
+    CHECK_FALSE(switch_of({{"state", ""}}));
+    CHECK_FALSE(switch_of({{"state", nullptr}}));
+    CHECK_FALSE(switch_of({{"state", "on"}, {"state", "off"}}));
+    CHECK_FALSE(switch_of({{"state", "on"}, {"other", "1"}}));
+    CHECK_FALSE(switch_of({{"mode", "on"}}));
+}
+
+TEST_CASE("switch record: strict JSON", "[session_bridge][standing]") {
+    const auto w = standing::wanted_from_json(standing::wanted_to_json({1'800'000'000}));
+    REQUIRE(w);
+    CHECK(w->since == 1'800'000'000);
+    for (const std::string bad : {"", "{}", "[]", "{\"v\":2,\"since\":1}", "{\"v\":1}",
+                                  "{\"v\":1,\"since\":-1}", "{\"v\":1,\"since\":\"1\"}",
+                                  "{\"v\":1,\"since\":1,\"x\":1}",
+                                  "{\"v\":1,\"since\":253402300800}"})
+        CHECK_FALSE(standing::wanted_from_json(bad));
+}
+
+TEST_CASE("store keys round trip; hostile user keys refused", "[session_bridge][standing]") {
+    const auto name = standing::collector_name("app_usage", "foreground");
+    CHECK(name == "app_usage.foreground");
+    CHECK(standing::standing_key(name) == "standing/app_usage.foreground");
+    for (const char* user : {kSid, "uid:501"}) {
+        const auto key = standing::usage_key(name, "20261223", user);
+        const auto parts = standing::parse_usage_key(key);
+        REQUIRE(parts);
+        CHECK(parts->name == name);
+        CHECK(parts->day == "20261223");
+        CHECK(parts->user_key == user);
+    }
+    for (const std::string& bad : std::vector<std::string>{
+             "", "a/b", "a|b", "a\\b", "a b", std::string(129, 'a'), "a\nb", std::string("a\0b", 3)})
+        CHECK_FALSE(standing::valid_user_key(bad));
+    CHECK(standing::valid_user_key(std::string(128, 'a')));
+    // A key that is not exactly usage/<name>/<day>/<user> names nothing.
+    for (const char* bad : {"usage/", "usage/app_usage.foreground", "usage/app_usage.foreground/20261223",
+                            "usage/app_usage.foreground/20261223/", "usage/app_usage/20261223/u",
+                            "usage/a.b.c/20261223/u", "usage/app_usage.foreground/20261301/u",
+                            "usage/app_usage.foreground/2026122/u",
+                            "usage/app_usage.foreground/20261223/a/b", "stream/abc",
+                            "usage/app usage.foreground/20261223/u"})
+        CHECK_FALSE(standing::parse_usage_key(bad));
+}
+
+TEST_CASE("day_of and day_end_epoch: a UTC day, a leap day", "[session_bridge][standing]") {
+    CHECK(standing::day_of(0) == "19700101");
+    CHECK(standing::day_of(kMidnight - 1) == "20270115");
+    CHECK(standing::day_of(kMidnight) == "20270116");
+    CHECK(standing::day_of(-5) == "19700101");
+    CHECK(standing::day_end_epoch("20270115") == kMidnight);
+    CHECK(standing::day_end_epoch("19700101") == 86400);
+    // 2028-02-29 exists and 2027-02-29 does not.
+    const auto leap = standing::day_end_epoch("20280229");
+    REQUIRE(leap);
+    CHECK(standing::day_of(*leap) == "20280301");
+    CHECK(standing::day_of(*leap - 1) == "20280229");
+    CHECK_FALSE(standing::day_end_epoch("20270229"));
+    CHECK_FALSE(standing::day_end_epoch("19691231"));
+    CHECK_FALSE(standing::day_end_epoch("2027011"));
+    CHECK_FALSE(standing::day_end_epoch("2027011a"));
+}
+
+TEST_CASE("slice_end at midnight minus 301, 300, 299, 1 and 0 seconds", "[session_bridge][standing]") {
+    CHECK(standing::slice_end(kMidnight - 301) == kMidnight - 1);
+    CHECK(standing::slice_end(kMidnight - 300) == kMidnight);
+    CHECK(standing::slice_end(kMidnight - 299) == kMidnight);
+    CHECK(standing::slice_end(kMidnight - 1) == kMidnight);
+    // At midnight itself the slice runs the full 300 s into the new day.
+    CHECK(standing::slice_end(kMidnight) == kMidnight + 300);
+    CHECK(standing::slice_end(kMidnight + 5) == kMidnight + 305);
+    // No slice crosses midnight, and none is longer than 300 s or empty.
+    for (std::int64_t t = kMidnight - 400; t < kMidnight + 400; ++t) {
+        const auto end = standing::slice_end(t);
+        CHECK(end > t);
+        CHECK(end - t <= standing::kSliceSeconds);
+        CHECK(standing::day_of(end - 1) == standing::day_of(t));
+    }
+}
