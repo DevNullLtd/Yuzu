@@ -144,8 +144,10 @@ resolved by an operator.
 
 In the panel, the **Held requests** table of the Outbound connections section on the Integrations page
 lists each request waiting here, oldest first, with a **Resolve** button that opens the same three
-choices. The dialog asks for a fresh second factor like the REST call, **Send again** is allowed only
-after you choose "I accept the risk of a duplicate: Yes" in the same dialog, and the call names the
+choices. A resolve needs the same fresh second factor as the REST call (an account with an enrolled factor
+is asked for its code in the dialog; an OIDC account is sent to its provider; a SAML session is
+refused; an account with no factor enrolled passes), **Send again** is allowed only
+after you answer **Yes, I accept the risk** to the duplicate-risk question in the same dialog, and the call names the
 attempt the screen shows, so a request that has moved on since the page loaded is refused with
 `attempt_mismatch`: refresh and read it again. The panel is a snapshot when loaded.
 

@@ -296,8 +296,8 @@ TEST_CASE("panel render: a bidirectional control in a stored name prints as visi
     r.definition_id = rlo;
     const auto html = render_outbound_body(report_of({c}), held_of({r}), kNow);
     CHECK_THAT(html, ContainsSubstring("ab&lt;U+202E&gt;yz"));
-    // The attribute keeps the raw bytes (a value the browser sends back must not be altered); it
-    // is the only place the control character survives, so no text node prints it raw.
+    // The attribute keeps the raw bytes (the script reads it for a dialog title and a result
+    // message); it is the only place the control character survives, so no text node prints it raw.
     CHECK_THAT(html, ContainsSubstring("data-slug=\"" + rlo + "\""));
     CHECK(count_of(html, "\xE2\x80\xAE") == 1);
 }

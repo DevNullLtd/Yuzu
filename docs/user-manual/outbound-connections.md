@@ -163,8 +163,9 @@ key reference or header value is returned. How the figures are built is in
 
 The Integrations page has an **Outbound connections** section. It needs an administrator session and
 both `OutboundConnection:Read` and `OutboundRequest:Read`; without them the fragment is refused. It
-loads when the page opens, on **Refresh** and after each action, and never on a timer: **it is a
-snapshot when loaded**, so Refresh before you act on a figure.
+loads when the page opens and on **Refresh**, and it refreshes after an action that succeeded or
+whose outcome is left open (see below). It never refreshes on a timer: **it is a snapshot when
+loaded**, so Refresh before you act on a figure.
 
 **Connections.** One row per connection: its slug and origin (scheme, host and port), the
 authentication scheme's name (never a credential or a header value), its quota group, a state, the
@@ -200,7 +201,8 @@ write route and writes no audit row of its own.
   vendor first, because Yuzu cannot verify your answer. **Delivered** records that the vendor applied
   the request (an optional vendor reference goes with it). **Abandon** ends it without sending.
   **Send again** queues it for another attempt and **can create a duplicate**: the dialog sends
-  `confirm_duplicate_risk` only after you choose "I accept the risk of a duplicate: Yes". The call
+  `confirm_duplicate_risk` only after you answer **Yes, I accept the risk** to the duplicate-risk
+  question in the same dialog. The call
   names the attempt number the screen shows, so a request that has moved on since the page loaded is
   refused (`attempt_mismatch`) and the dialog shows the server's sentence (`OutboundRequest:Write`).
 - **MFA step-up.** Pause, resume and resolve need a fresh second factor like every write on these
@@ -210,21 +212,26 @@ write route and writes no audit row of its own.
   session) is refused with the server's own message. An account with no factor enrolled passes, as
   over REST.
 - **Same-site.** A cookie-session write must be same-site, as for every write on these routes.
-- **A custom role** that holds a `Read` but not the matching `Write` still sees the buttons and the
-  route answers `403` when one is pressed.
+- **A missing `Write`.** The panel shows the buttons to every account that can open it. When RBAC
+  enforcement is on and an administrator's roles hold the `Read` but not the matching `Write`
+  (`OutboundConnection:Write` for Pause and Resume, `OutboundRequest:Write` for Resolve), the route
+  answers `403` when the button is pressed.
 - **An outcome left open.** When a reply does not say whether the change was made (no answer, `404`,
   `409` or a server error), the panel says so, refreshes the list once and does not send the action a
-  second time. A reply that carries `Sec-Audit-Failed` is reported as "the change was made, but its
-  audit record could not be saved".
+  second time. A successful reply that carries `Sec-Audit-Failed` is reported as "The change was
+  made, but its audit record could not be saved." A `503` that carries it means the change was not
+  made (the first audit row could not be stored); the panel shows it as an outcome that is not
+  certain, with a refresh.
 
 ## MCP
 
-`list_outbound_connections`, `get_outbound_connection` and `list_outbound_connection_health` only. Each returns `id`, `slug`,
-`paused`, `auth_scheme`, `origin` (scheme, host and port), `quota_group` and `allowed_definitions`.
-No path prefix,
-header name, `has_credential` or credential. `list_outbound_connection_health` takes no arguments and
-answers the same body as the health route (needs `OutboundConnection:Read` and `OutboundRequest:Read`;
-the circuit is the leader's and reads `unavailable` on another replica). MCP has no tool that creates, changes, pauses or deletes
+`list_outbound_connections`, `get_outbound_connection` and `list_outbound_connection_health` only.
+The first two return `id`, `slug`, `paused`, `auth_scheme`, `origin` (scheme, host and port),
+`quota_group` and `allowed_definitions`. No path prefix, header name, `has_credential` or
+credential. `list_outbound_connection_health` takes no arguments and answers the same body as the
+health route: per connection the queue depth, the circuit and one health word (see
+[Health](#health)); it needs `OutboundConnection:Read` and `OutboundRequest:Read`, and the circuit is
+the leader's and reads `unavailable` on another replica. MCP has no tool that creates, changes, pauses or deletes
 a connection (recorded in the ADR-1005 exception ledger).
 
 ## Audit

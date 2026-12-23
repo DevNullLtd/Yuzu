@@ -157,8 +157,8 @@ database.
   leadership's epoch; a snapshot for any other epoch is empty. On a replica that does not believe it
   is the leader, the circuit is unavailable, not closed. The one window is between a lost lease and
   the replica's next leadership check: until that check notices the loss, the replica still answers
-  from its old table. The server supports one replica today, so no second replica can hold the
-  lease and the window has no reader.
+  from its old table. More than one server replica is not supported today (a second replica may be
+  enabled only after the safe-to-scale gate in the HA delivery matrix is met).
 
 ## Safety properties
 

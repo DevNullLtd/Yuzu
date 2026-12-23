@@ -147,8 +147,8 @@ queue counts and the circuit breaker's snapshot.
   only while this replica believes it holds leadership, with the leader epoch; a snapshot for any
   other epoch is empty. A replica that has just lost leadership still answers from its old table
   until its next leadership check notices the loss; more than one server replica is not supported
-  today, so no second replica can hold the lease. The snapshot is not `noexcept`: the server calls it inside a try block, and a throw
-  is answered as an unavailable circuit, never as a closed one.
+  today. The snapshot is not `noexcept`: the server calls it inside a try block, and a throw is
+  answered as an unavailable circuit, never as a closed one.
 - **Health word.** The first that applies of `paused`, `circuit_open`, `circuit_half_open` and
   `needs_resolution` (at least one request is held), else `ok`. When this replica does not believe it
   holds leadership the circuit is **unavailable** and the word is `unknown`, unless an earlier rule applied: a pause and a
