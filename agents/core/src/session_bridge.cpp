@@ -393,6 +393,9 @@ struct SessionBridge::Impl {
     standing::Held standing_held;
     standing::Writes standing_writes;
     std::vector<standing::SessionRow> standing_sessions; // what the last plan made of each session
+    standing::UsageIndex usage_index;      // the day records by store key, parsed
+    std::uint64_t usage_bytes{0};          // every usage key in the store, parsed or not
+    std::size_t usage_unparsed{0};         // usage keys that name nothing: kept, counted, never deleted
 
     SteadyTime now() const { return env.steady(); }
 
@@ -433,6 +436,8 @@ struct SessionBridge::Impl {
     RouteReply result(const RouteRequest& request);
     RouteReply cancel(const RouteRequest& request);
     RouteReply standing_switch(const RouteRequest& request, const YuzuSessionCollector& collector);
+    standing::WriteResult write_day_record_locked(const std::string& key, const standing::DayRecord& rec);
+    std::expected<standing::DayRecord, ReadError> read_day_record_locked(const std::string& key);
     bool delete_key_locked(const std::string& key);
     std::vector<std::string> replay_rows(std::string_view command_id, bool is_replay_stored);
 
@@ -1048,6 +1053,29 @@ bool SessionBridge::Impl::try_load_locked(std::int64_t now_w, SteadyTime now_s) 
     }
     standing_wanted = std::move(wanted);
     standing_unreadable = unreadable;
+
+    // The day records are sized, not read: only their keys and byte counts are needed to hold the caps.
+    const auto usage = store.list_keys_sized(kBridgeKvNamespace, standing::kUsagePrefix);
+    if (!usage) {
+        count(BridgeEvent::store_failed);
+        return false;
+    }
+    standing::UsageIndex days;
+    std::uint64_t total = 0;
+    std::size_t unparsed = 0;
+    for (const auto& k : *usage) {
+        total += k.bytes;
+        if (auto parts = standing::parse_usage_key(k.key))
+            days.insert_or_assign(k.key, standing::UsageEntry{std::move(*parts),
+                                                              static_cast<std::size_t>(k.bytes)});
+        else {
+            count(BridgeEvent::store_failed); // kept: the purge never deletes a key it cannot name
+            ++unparsed;
+        }
+    }
+    usage_index = std::move(days);
+    usage_bytes = total;
+    usage_unparsed = unparsed;
 
     const auto keys = store.list_keys_sized(kBridgeKvNamespace, kStreamPrefix);
     if (!keys) {
@@ -1855,6 +1883,57 @@ RouteReply SessionBridge::Impl::result(const RouteRequest& request) {
         }
     }
     return reply;
+}
+
+/// The ONE call that stores a day record, under smu. Every cap is decided here, before anything is
+/// written: a refusal changes nothing and counts admission_refused (or store_failed when the store
+/// did not take the write). A record the reader cannot read is never overwritten by the callers.
+standing::WriteResult SessionBridge::Impl::write_day_record_locked(const std::string& key,
+                                                                    const standing::DayRecord& rec) {
+    const auto parts = standing::parse_usage_key(key);
+    if (!parts) { // a key the bridge built always parses; one that does not is never written
+        count(BridgeEvent::store_failed);
+        return standing::WriteResult::store_failed;
+    }
+    const std::string json = standing::day_record_to_json(rec);
+    switch (standing::admit_write(usage_index, usage_bytes, *parts, key, json.size())) {
+    case standing::Admit::ok:
+        break;
+    case standing::Admit::user_cap:
+        count(BridgeEvent::admission_refused);
+        return standing::WriteResult::user_cap;
+    case standing::Admit::record_cap:
+    case standing::Admit::store_full:
+        count(BridgeEvent::admission_refused);
+        return standing::WriteResult::store_full;
+    }
+    if (!store.set(kBridgeKvNamespace, key, json)) {
+        count(BridgeEvent::store_failed);
+        return standing::WriteResult::store_failed;
+    }
+    const auto it = usage_index.find(key);
+    usage_bytes = usage_bytes - (it == usage_index.end() ? 0 : it->second.bytes) + json.size();
+    usage_index.insert_or_assign(key, standing::UsageEntry{*parts, json.size()});
+    return standing::WriteResult::ok;
+}
+
+/// A stored day record: `absent` when there is none, `failed` when the store could not be read or
+/// the record does not parse (it is kept as it is, and shown as unreadable by the read).
+std::expected<standing::DayRecord, ReadError>
+SessionBridge::Impl::read_day_record_locked(const std::string& key) {
+    const auto body = store.get_entry(kBridgeKvNamespace, key);
+    if (!body) {
+        count(BridgeEvent::store_failed);
+        return std::unexpected(ReadError::failed);
+    }
+    if (!*body)
+        return std::unexpected(ReadError::absent);
+    auto rec = standing::day_record_from_json(**body);
+    if (!rec) {
+        count(BridgeEvent::store_failed);
+        return std::unexpected(ReadError::failed);
+    }
+    return std::move(*rec);
 }
 
 /// A key deleted, or found not to be there. del_keys answers the count it deleted: zero is a failure
