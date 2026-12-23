@@ -175,6 +175,15 @@ struct RunRef {
     std::uint32_t generation{0};
 };
 
+/// What one attempt to start a collector in a session came to (send_stream_start).
+struct StartAttempt {
+    std::shared_ptr<Channel> channel; // set once a channel was had, whether or not the frame went
+    std::uint32_t run_id{0};
+    bool sent{false};
+    bool helper_failed{false};
+    bool abandoned{false}; // the caller's registration said not to go on; nothing was registered
+};
+
 struct ClaimRetry {
     std::string action;
     std::uint32_t attempts{1};
@@ -424,6 +433,11 @@ struct SessionBridge::Impl {
     void retry_commits_locked(std::int64_t now_w, SteadyTime& next);
     void step_streams(bool relist_now, SteadyTime& next);
     bool start_member(const std::string& stream_id, const stream::Action& action, bool helper_down);
+    StartAttempt send_stream_start(
+        const SessionTarget& target, const std::string& plugin, const std::string& collector,
+        std::int64_t expires_at, const std::vector<wire::KeyValue>& params,
+        const YuzuPluginDescriptor* descriptor, SteadyTime until,
+        const std::function<bool(const std::shared_ptr<Channel>&, std::uint32_t)>& register_run);
     void fail_start_locked(const std::string& stream_id, std::size_t member, std::string reason,
                            std::int64_t now_w);
     void close_overdue_runs(SteadyTime& next);
@@ -1393,71 +1407,42 @@ bool SessionBridge::Impl::start_member(const std::string& stream_id, const strea
     }
 
     const SteadyTime until = now() + kStartBound;
-    TargetReport report;
-    std::shared_ptr<Channel> channel;
-    std::uint32_t run_id = 0;
-    bool sent = false;
-    bool helper_failed = false;
-    // Whatever throws between the registration and the send leaves `sent` false, so the undo below
-    // runs: a member must never stay live with no collector behind it.
-    try {
-        channel = acquire(target, until, report);
-        helper_failed = !channel;
-        // A helper that did not load the plugin cannot run its collector: a failed start, and the
-        // fault is the plugin's (named in the warning at its HelloAck), not the session's.
-        if (channel && loaded_in(*channel, plugin)) {
-            run_id = allocate_id(*channel);
-            {
-                // Registered BEFORE the frame goes out: the helper's first row may beat us back.
-                const std::lock_guard lock(smu);
-                const auto it = open.find(stream_id);
-                bool alive = false;
-                if (it != open.end()) {
-                    const std::lock_guard channel_lock(channel->mu);
-                    alive = !channel->dead && !channel->idle_bye;
-                }
-                if (it == open.end() ||
-                    it->second.rec.members[action.member].state != stream::MemberState::pending ||
-                    !stream::is_open_for_start(it->second.rec, env.wall()) || !alive) {
-                    if (it != open.end() && !alive)
-                        fail_start_locked(stream_id, action.member, "start_failed", env.wall());
-                    return false; // cancelled, or the helper went, meanwhile
-                }
-                MemberRun& run = it->second.runs[action.member];
-                run.channel = channel;
-                run.run_id = run_id;
-                run.live = true;
-                run.cancel_sent = false;
-                run.stop_by.reset();
-                run.staged = stream::StagedRun{};
-                run.staged->generation = generation;
-                run.staged->started_at = env.wall();
-                by_run[{channel.get(), run_id}] = {stream_id, action.member, generation};
-            }
-            const std::unique_lock held(channel->send_mu, until - now());
-            if (held) {
-                // The snapshot is read and the frame sent under one hold of the send mutex.
-                wire::StreamStart start{plugin, collector, expires_at, params, {}};
-                const auto keys = session_declarations(descriptor).storage_keys;
-                // A read that fails starts nothing: do-not-disturb is never skipped on an error.
-                if (read_kv(plugin, keys, start.kv))
-                    if (const auto frame = wire::encode_frame({run_id, std::move(start)})) {
-                        const ChannelStatus status = channel->io->send(bytes_of(*frame), until);
-                        if (status == ChannelStatus::timeout)
-                            channel->io->close(); // a partly written frame leaves the pipe unusable
-                        sent = status == ChannelStatus::ok;
-                        helper_failed = !sent;
-                    }
-            } else {
-                helper_failed = true; // the pipe's send mutex was not free within the bound
-            }
+    const auto register_run = [&](const std::shared_ptr<Channel>& channel, std::uint32_t run_id) {
+        // Registered BEFORE the frame goes out: the helper's first row may beat us back.
+        const std::lock_guard lock(smu);
+        const auto it = open.find(stream_id);
+        bool alive = false;
+        if (it != open.end()) {
+            const std::lock_guard channel_lock(channel->mu);
+            alive = !channel->dead && !channel->idle_bye;
         }
-    } catch (...) {
-        sent = false;
-        spdlog::warn("session bridge: a collector could not be started in session {}",
-                     target.session_id);
-    }
-    if (sent)
+        if (it == open.end() ||
+            it->second.rec.members[action.member].state != stream::MemberState::pending ||
+            !stream::is_open_for_start(it->second.rec, env.wall()) || !alive) {
+            if (it != open.end() && !alive)
+                fail_start_locked(stream_id, action.member, "start_failed", env.wall());
+            return false; // cancelled, or the helper went, meanwhile
+        }
+        MemberRun& run = it->second.runs[action.member];
+        run.channel = channel;
+        run.run_id = run_id;
+        run.live = true;
+        run.cancel_sent = false;
+        run.stop_by.reset();
+        run.staged = stream::StagedRun{};
+        run.staged->generation = generation;
+        run.staged->started_at = env.wall();
+        by_run[{channel.get(), run_id}] = {stream_id, action.member, generation};
+        return true;
+    };
+    const StartAttempt attempt =
+        send_stream_start(target, plugin, collector, expires_at, params, descriptor, until, register_run);
+    if (attempt.abandoned)
+        return false;
+    const std::shared_ptr<Channel>& channel = attempt.channel;
+    const std::uint32_t run_id = attempt.run_id;
+    const bool helper_failed = attempt.helper_failed;
+    if (attempt.sent)
         return false;
     // Not started: undo the registration, record the gap, wait out the backoff.
     const std::lock_guard lock(smu);
@@ -1475,6 +1460,57 @@ bool SessionBridge::Impl::start_member(const std::string& stream_id, const strea
             fail_start_locked(stream_id, action.member, "start_failed", env.wall());
     }
     return helper_failed;
+}
+
+/// Acquire the target's channel and send one StreamStart for `collector`. `register_run` is called with
+/// the channel and the new run id BEFORE the frame goes out (the helper's first row may beat us
+/// back); it returns false to go no further. Nothing here ends a registration: the caller undoes
+/// its own when `sent` is false.
+StartAttempt SessionBridge::Impl::send_stream_start(
+    const SessionTarget& target, const std::string& plugin, const std::string& collector,
+    std::int64_t expires_at, const std::vector<wire::KeyValue>& params,
+    const YuzuPluginDescriptor* descriptor, SteadyTime until,
+    const std::function<bool(const std::shared_ptr<Channel>&, std::uint32_t)>& register_run) {
+    StartAttempt out;
+    TargetReport report;
+    // Whatever throws between the registration and the send leaves `sent` false, so the caller's undo
+    // runs: a run must never stay live with no collector behind it.
+    try {
+        out.channel = acquire(target, until, report);
+        out.helper_failed = !out.channel;
+        // A helper that did not load the plugin cannot run its collector: a failed start, and the
+        // fault is the plugin's (named in the warning at its HelloAck), not the session's.
+        if (out.channel && loaded_in(*out.channel, plugin)) {
+            const auto& channel = out.channel;
+            out.run_id = allocate_id(*channel);
+            if (!register_run(channel, out.run_id)) {
+                out.abandoned = true;
+                return out;
+            }
+            const std::unique_lock held(channel->send_mu, until - now());
+            if (held) {
+                // The snapshot is read and the frame sent under one hold of the send mutex.
+                wire::StreamStart start{plugin, collector, expires_at, params, {}};
+                const auto keys = session_declarations(descriptor).storage_keys;
+                // A read that fails starts nothing: do-not-disturb is never skipped on an error.
+                if (read_kv(plugin, keys, start.kv))
+                    if (const auto frame = wire::encode_frame({out.run_id, std::move(start)})) {
+                        const ChannelStatus status = channel->io->send(bytes_of(*frame), until);
+                        if (status == ChannelStatus::timeout)
+                            channel->io->close(); // a partly written frame leaves the pipe unusable
+                        out.sent = status == ChannelStatus::ok;
+                        out.helper_failed = !out.sent;
+                    }
+            } else {
+                out.helper_failed = true; // the pipe's send mutex was not free within the bound
+            }
+        }
+    } catch (...) {
+        out.sent = false;
+        spdlog::warn("session bridge: a collector could not be started in session {}",
+                     target.session_id);
+    }
+    return out;
 }
 
 /// One pass over everything the daemon itself has to do for surveys.
