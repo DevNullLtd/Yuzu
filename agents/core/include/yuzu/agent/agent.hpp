@@ -193,8 +193,12 @@ struct Config {
     // waits for the next verification that opens by path (the periodic check, a fall-through or a
     // fire). A rename away and back CAN be noticed through those
     // ancestors; a partial chain and a spent wait are not covered
-    // (docs/user-manual/guaranteed-state.md). The Security-log cost of those opens on audited keys
-    // (by path; the figures predate the held check) is measured for an event verification of the
+    // (docs/user-manual/guaranteed-state.md). An event verification the held check answered wrote
+    // 0 Security-log records in the one case measured (60 of 60, with Registry auditing alone and
+    // with Handle Manipulation also on; a debug build, one box, three runs, a Notify-only audit
+    // rule on a scratch hive root, so other audited rights are not covered). The Security-log
+    // cost of opens by path on audited keys (the figures predate the held check) is measured for
+    // an event verification of the
     // chain, a repair attempt of a partial chain, a fire re-arm (8 records per launch with Registry
     // auditing alone, about 44 with Handle Manipulation also on) and a shelter-fire re-arm (7 and
     // about 36); not measured for establishment, retry, a moved shelter that a check finds, or an

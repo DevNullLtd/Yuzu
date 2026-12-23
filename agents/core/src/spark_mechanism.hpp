@@ -564,7 +564,8 @@ make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
 /// Handle Manipulation also on (per check about 1 open (4656), 3.8 closes (4658) and 2.8
 /// duplicate-handle records (4690), and no 4663; 8.6 on the code before #9604 for a healthy watch,
 /// 38.6 for an Ancestor-mode watch). Those figures predate the held-check change, which removed
-/// the duplicate of the held handle, and are not re-measured. A check of a watch whose chain is
+/// the duplicate of the held handle; with it removed a healthy check measured 0 and 4.0 (same rig,
+/// 3 runs). A check of a watch whose chain is
 /// partial that repaired it
 /// wrote 6 (38.6 with Handle Manipulation) and an event verification of the chain 7 (41.3), because
 /// both reinstall the chain. A periodic check repairs a partial chain
