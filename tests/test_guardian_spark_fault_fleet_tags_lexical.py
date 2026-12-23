@@ -6,7 +6,8 @@ The agent exports six new Guardian tags. Three are the Spark runtime's should-st
 written by `emit_guardian_spark_fault_tags` (agents/core/src/guardian_health_heartbeat.hpp) from
 `GuardianSparkFaultStats`, including 0, only while the Spark path is live. Three are routine volume
 counters (`yuzu.guardian_rules_skipped`, `yuzu.guardian_rules_rebuilt_unhealthy`,
-`yuzu.guardian_valve_forced_reapplies`), rows of the SUM table. The server reads the three through `kGuardianSparkFaultMetrics` in
+`yuzu.guardian_valve_forced_reapplies`), rows of the SUM table.
+The server reads the three fault tags through `kGuardianSparkFaultMetrics` in
 server/core/src/guardian_health_fleet_tags.hpp as a COUNT OF AGENTS per `os`
 (`yuzu_fleet_agents_guardian_*{os}`, plus the two meta gauges `yuzu_fleet_agents_guardian_spark_fault_reporting{os}`
 and `yuzu_fleet_agents_guardian_spark_fault_tag_rejected{os}`).

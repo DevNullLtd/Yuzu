@@ -3015,8 +3015,9 @@ report any value.
 the trio, and it ships all three **including `0`**. A released agent ships nothing (`prefer_spark`
 is off in every release), and so does an agent whose Spark path failed to start (SparkFailed),
 one on the legacy path, and one that is restarting. None of those is "clean": each is not
-measured. The two volume counters below are incremented from the agent's per-rule reconcile step,
-which runs on a full push, a delta push and the re-arm of cached rules at agent start-up. All five
+measured. The first two volume counters below are incremented from the agent's per-rule reconcile step,
+which runs on a full push, a delta push and the re-arm of cached rules at agent start-up; the third
+(the valve counter, #10475) is incremented at the push decision. All six
 counters are cumulative since the agent process started.
 
 **What each agent contributes in a sweep**, for the `os` it reports. The agent writes the first

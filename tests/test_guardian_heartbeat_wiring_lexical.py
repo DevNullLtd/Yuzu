@@ -110,7 +110,7 @@ def problems(agent_src, header_src):
         out.append("the spark_fix_stats()/emitter call is no longer in its own try whose catch(...) calls "
                    "hb_guardian_contain(kHbGuardianSparkFix, ...) (g)")
     # (h) #10475: the claim-health / valve-counter call site. It is the ONLY production call of
-    # collect_guardian_spark_health_tags: deleting it drops the valve tag and the five older
+    # collect_guardian_spark_health_tags: deleting it drops the valve tag and the older
     # claim-health tags from every heartbeat with every unit test green.
     health = "collect_guardian_spark_health_tags("
     if len(re.findall(re.escape(health), t)) != 1:
