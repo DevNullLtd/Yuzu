@@ -648,19 +648,15 @@ private:
         return 0;
     }
 
+    /// The answer on an OS that does not collect foreground time (Linux and macOS): CONSTRAINED and
+    /// rc 0 for `foreground` and `foreground_switch` alike, so a dispatch records as a degraded
+    /// outcome and never as a failure (agent.cpp derives the wire status from rc alone). Windows
+    /// never reaches this: the session router answers both actions first.
     int do_foreground(yuzu::CommandContext& ctx) {
-        // Permanent, by-design degraded outcome — never a hard failure. Matches
-        // this file's own Disabled/Errored branches and repo convention
-        // (autoruns_plugin.cpp, power_health_plugin.cpp's do_battery): CONSTRAINED
-        // status + rc 0, so a dispatch of this action records as the documented
-        // "always constrained" outcome (content/definitions/app_usage.yaml) in the
-        // executions history, never a FAILURE (agent.cpp derives the wire status
-        // from rc alone, independent of this typed status).
         ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              "foreground/focus attribution not captured by this source");
-        ctx.write_output(
-            "constrained|foreground_not_captured|user-context-bridge roadmap (session-scope "
-            "attribution)");
+                              "foreground time is not collected on this OS");
+        ctx.write_output("constrained|foreground_not_captured|foreground time is not collected "
+                         "on this OS");
         return 0;
     }
 

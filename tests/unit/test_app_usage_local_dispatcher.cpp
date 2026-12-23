@@ -264,7 +264,9 @@ TEST_CASE("app_usage plugin: foreground and foreground_switch answer by where th
         // a hard failure in the executions history.
         CHECK(result.rc == 0);
         CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
-        CHECK(rows.front().rfind("constrained|foreground_not_captured|", 0) == 0);
+        CHECK(result.result_provenance == "foreground time is not collected on this OS");
+        CHECK(rows.front() ==
+              "constrained|foreground_not_captured|foreground time is not collected on this OS");
 #endif
     }
 }
