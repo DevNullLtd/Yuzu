@@ -3102,7 +3102,6 @@ TEST_CASE("standing: switching on lists the sessions at once, although a listing
     advance(10s);
     REQUIRE(h.tick_on().rc == 0);
     REQUIRE(yuzu::test::spin_until([&] { return lists > first; }, kHang));
-    CHECK(h.events("helper_started") == 0); // the slice start itself is a later step
 }
 
 TEST_CASE("standing: enabled before anybody signs in, then a poke looks again",
@@ -3140,4 +3139,157 @@ TEST_CASE("standing: a listing that fails is tried again at the next poke", "[se
     const int failed = lists;
     h.bridge->poke();
     REQUIRE(yuzu::test::spin_until([&] { return lists > failed; }, kHang));
+}
+
+// ── Standing collectors: starting a slice ────────────────────────────────────
+
+namespace {
+
+std::size_t stream_starts_sent(FakeBackend& backend) {
+    const std::lock_guard lock(backend.mu);
+    std::size_t n = 0;
+    for (const auto& pipe : backend.pipes)
+        n += count_sent(pipe, [](const auto& f) { return std::holds_alternative<wire::StreamStart>(f.body); });
+    return n;
+}
+
+bool is_usage_write(std::string_view plugin, std::string_view key) {
+    return plugin == "__bridge__" && key.starts_with("usage/");
+}
+
+std::string tick_day_key(const char* user_key, const char* day = "20270115") {
+    return standing::usage_key("survey_plugin.tick", day, user_key);
+}
+
+std::optional<standing::DayRecord> stored_day(Harness& h, const std::string& key) {
+    const auto text = h.stored(key);
+    return text ? standing::day_record_from_json(*text) : std::nullopt;
+}
+
+} // namespace
+
+TEST_CASE("standing: a slice is marked in its day record before it is sent, one per session",
+          "[session_bridge][standing]") {
+    struct Seen {
+        std::mutex mu;
+        FakeBackend* backend{nullptr};
+        std::vector<std::size_t> sent_at_marker; // StreamStart frames out when each marker landed
+    } seen;
+    Harness h{two_users(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  store.on_set = [&](std::string_view plugin, std::string_view key) -> std::optional<bool> {
+                      if (is_usage_write(plugin, key) && seen.backend != nullptr) {
+                          const std::size_t sent = stream_starts_sent(*seen.backend);
+                          const std::lock_guard lock(seen.mu);
+                          seen.sent_at_marker.push_back(sent);
+                      }
+                      return std::nullopt;
+                  };
+              }};
+    seen.backend = h.backend;
+    REQUIRE(h.tick_on().rc == 0);
+    for (std::size_t i = 0; i < 2; ++i)
+        REQUIRE(wait_stream_starts(h.backend->pipe(i), 1));
+
+    {
+        const std::lock_guard lock(seen.mu);
+        CHECK(seen.sent_at_marker == std::vector<std::size_t>{0, 1}); // each marker before its own start
+    }
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto starts = h.backend->pipe(i)->sent_of<wire::StreamStart>();
+        REQUIRE(starts.size() == 1);
+        CHECK(starts[0].second.plugin == "survey_plugin");
+        CHECK(starts[0].second.collector == "tick");
+        CHECK(starts[0].second.expires_at == 1'800'000'300); // the slice's own length
+    }
+    const auto a = stored_day(h, tick_day_key(kSidA));
+    const auto b = stored_day(h, tick_day_key(kSidB));
+    REQUIRE(a);
+    REQUIRE(b);
+    CHECK(a->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'000}});
+    CHECK(b->open == std::map<std::uint32_t, std::int64_t>{{2, 1'800'000'000}});
+    CHECK(a->gaps.empty()); // a session seen for the first time owes nothing before it
+}
+
+TEST_CASE("standing: a marker the store refuses sends nothing; the start is tried again on the backoff",
+          "[session_bridge][standing]") {
+    std::atomic<bool> refuse{true};
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  store.on_set = [&](std::string_view plugin, std::string_view key) -> std::optional<bool> {
+                      return is_usage_write(plugin, key) && refuse ? std::optional<bool>{false}
+                                                                   : std::nullopt;
+                  };
+              }};
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(yuzu::test::spin_until([&] { return h.events("store_failed") >= 1; }, kHang));
+    CHECK(h.backend->starts() == 0); // no helper, no frame
+    CHECK_FALSE(h.stored(tick_day_key(kSidA)));
+
+    refuse = false;
+    advance(5s);
+    h.bridge->poke();
+    REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
+    const auto rec = stored_day(h, tick_day_key(kSidA));
+    REQUIRE(rec);
+    CHECK(rec->open.size() == 1);
+    CHECK(rec->gaps.at("not_collected") == 5000); // the wait is a gap, not a hole
+}
+
+TEST_CASE("standing: a start that fails five times and then works records the whole wait as not_collected",
+          "[session_bridge][standing]") {
+    Harness h;
+    h.backend->start_error = "no helper";
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    // The failures wait 5, 15, 45, 135 and 300 s; the gap grows by each wait as the next start begins.
+    const std::int64_t waits[] = {5, 15, 45, 135};
+    std::uint64_t gap_ms = 0;
+    const auto settled = [&](std::uint64_t expect_ms) {
+        return h.watch.until([&] {
+            const auto rec = stored_day(h, key);
+            return rec && rec->open.empty() &&
+                   (expect_ms == 0 ? rec->gaps.empty() : rec->gaps.contains("not_collected") &&
+                                                             rec->gaps.at("not_collected") == expect_ms);
+        });
+    };
+    REQUIRE(settled(0)); // the first failure: the marker is taken back and nothing is owed yet
+    for (const std::int64_t wait : waits) {
+        gap_ms += static_cast<std::uint64_t>(wait) * 1000;
+        advance(std::chrono::seconds{wait});
+        h.bridge->poke();
+        REQUIRE(settled(gap_ms));
+    }
+    CHECK(h.backend->starts() == 5);
+    CHECK(stream_starts_sent(*h.backend) == 0); // never reached a helper
+
+    h.backend->start_error.reset();
+    advance(300s);
+    h.bridge->poke();
+    REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
+    const auto rec = stored_day(h, key);
+    REQUIRE(rec);
+    CHECK(rec->gaps.at("not_collected") == 500'000); // 5 + 15 + 45 + 135 + 300 s
+    CHECK(rec->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'500}});
+}
+
+TEST_CASE("standing: the 33rd user of a day is refused and the other 32 are untouched",
+          "[session_bridge][standing]") {
+    std::vector<std::pair<std::string, std::string>> others;
+    for (int i = 0; i < 32; ++i)
+        others.emplace_back(tick_day_key(("S-1-5-21-9-9-9-" + std::to_string(2000 + i)).c_str()),
+                            standing::day_record_to_json({{{"x|y", 7}}, {}, {}}));
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  for (const auto& [key, body] : others)
+                      REQUIRE(store.set(std::string{kBridgeKvNamespace}, key, body));
+              }};
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(yuzu::test::spin_until([&] { return h.events("admission_refused") >= 1; }, kHang));
+    CHECK(h.backend->starts() == 0);
+    CHECK_FALSE(h.stored(tick_day_key(kSidA)));
+    for (const auto& [key, body] : others)
+        CHECK(h.stored(key) == std::optional<std::string>{body});
+    // The next day is a new count: the user is admitted there.
+    advance(std::chrono::hours{16});
+    h.bridge->poke();
+    REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
+    CHECK(h.stored(tick_day_key(kSidA, "20270116")));
 }
