@@ -36,6 +36,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -501,6 +502,19 @@ struct ExecutionTargetPage {
     bool targets_incomplete{false};
 };
 
+/// Why `get_targets_checked` failed. `kStatementTimeout` is SQLSTATE 57014: the read ran past its
+/// statement time limit, so a retry usually fails identically until the cause clears. Everything
+/// else (store not open, pool timeout, a transaction or query failure) is `kUnavailable` and is
+/// worth retrying. The same rule `UnrepresentedPendingFault` states for the pending-backlog read.
+enum class ExecutionTargetReadFault { kUnavailable, kStatementTimeout };
+
+/// The fault a failed statement's SQLSTATE names; an empty or unknown state is `kUnavailable`.
+[[nodiscard]] constexpr ExecutionTargetReadFault
+execution_target_read_fault(std::string_view sqlstate) noexcept {
+    return sqlstate == "57014" ? ExecutionTargetReadFault::kStatementTimeout
+                               : ExecutionTargetReadFault::kUnavailable;
+}
+
 class ExecutionTracker {
 public:
     explicit ExecutionTracker(pg::PgPool& pool);
@@ -697,16 +711,17 @@ public:
     get_children_checked(const std::string& parent_id, const ExecutionScope& scope) const;
     /// One page of `execution_id`'s recorded target list, including devices dispatch never
     /// reached (offline, not_sent, withheld, quarantined): they have no `agent_exec_status` row, so
-    /// this reads `execution_target` directly. `nullopt` on a pool/query failure, never an empty
-    /// page. `scope` is REQUIRED, with no default and no unchecked twin: engaged, only rows of its
+    /// this reads `execution_target` directly. The fault (see `ExecutionTargetReadFault`) on a
+    /// pool/query failure, never an empty page. `scope` is REQUIRED, with no default and no
+    /// unchecked twin: engaged, only rows of its
     /// `visible_agents` are read (`agent_id = ANY(...)`, in SQL BEFORE the `LIMIT`, so a confined
     /// page is full of visible rows and `has_more` is about THEM); engaged-empty matches nothing.
     /// The caller decides admission to the run itself (`ExecutionTargetPage::visible_any` is the
     /// input for that); `scope.owner` is not consulted here. `visible_any` and the run's list
     /// fields come from a second statement in the same transaction as the page.
-    std::optional<ExecutionTargetPage> get_targets_checked(const std::string& execution_id,
-                                                           const ExecutionTargetQuery& q,
-                                                           const ExecutionScope& scope) const;
+    std::expected<ExecutionTargetPage, ExecutionTargetReadFault>
+    get_targets_checked(const std::string& execution_id, const ExecutionTargetQuery& q,
+                        const ExecutionScope& scope) const;
 
     // Mutation
     std::expected<std::string, std::string> create_execution(const Execution& exec);
