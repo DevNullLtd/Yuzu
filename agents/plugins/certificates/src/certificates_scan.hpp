@@ -39,7 +39,8 @@
 // `CERTIFICATE REQUEST`, `NEW CERTIFICATE REQUEST` or `ATTRIBUTE CERTIFICATE` (one object per block, beside the
 // certificate blocks, every other label counted and never decoded); a DER file is the first of the six decoders that
 // accepts its bytes structurally. A file with one of those extensions that no decoder accepts is `partial` with
-// `unreadable_file` (`over_object_bound` when it is over the object bound), never a clean answer.
+// `unreadable_file` (`over_object_bound` when it is over the object bound, a revocation list whose opening reads as one
+// excepted: it is delivered in pieces up to sc::kMaxPiecedObjectBytes), never a clean answer.
 //
 // KEY-DERIVATION WORK is bounded in total, not only per call (the read budget, cert_budget.hpp): the driver checks its
 // deadline between two reads and then runs the parser synchronously, so a planted file holding many derivations, each
