@@ -494,6 +494,7 @@ TEST_CASE("File default debounce on the Event path: a second drift 30 s after an
           "one at 73 s emits (ruling 118)",
           "[spark][eval][debounce]") {
     const auto a = default_assertion("file-change", "file-exists", {});
+    REQUIRE(a.debounce_ms == 72'000);
     const FileSnapshot gone{.exists = false};
     {
         RuleEvalState s;
@@ -505,7 +506,9 @@ TEST_CASE("File default debounce on the Event path: a second drift 30 s after an
         RuleEvalState s;
         REQUIRE(eval_file(a, read_known(gone), s, at_ms(0)).status == EvalStatus::Emit);
         REQUIRE(eval_file(a, read_known(gone), s, at_ms(71'999)).status == EvalStatus::Silent);
-        REQUIRE(eval_file(a, read_known(gone), s, at_ms(72'000)).status == EvalStatus::Emit);
+        const auto out = eval_file(a, read_known(gone), s, at_ms(72'000));
+        REQUIRE(out.status == EvalStatus::Emit);
+        CHECK(out.drift.collapsed_count == 1);
     }
     {
         RuleEvalState s;
