@@ -278,6 +278,13 @@ TEST_CASE("foreground: classify names the application, or says why it cannot",
     SECTION("an opened process whose image could not be read is access_denied") {
         CHECK(classify(facts_for("")) == unobserved(Unobserved::access_denied));
     }
+    SECTION("an image path that names no file is never an application called (unknown)") {
+        CHECK(classify(facts_for(R"(C:\Windows\)")) == unobserved(Unobserved::access_denied));
+        CHECK(classify(facts_for("   ")) == unobserved(Unobserved::access_denied));
+        auto f = facts_for(R"(C:\Windows\System32\ApplicationFrameHost.exe)");
+        f.child_image_path = R"(C:\Program Files\WindowsApps\Calc\)";
+        CHECK(classify(f) == unobserved(Unobserved::access_denied));
+    }
     SECTION("a Store-app frame host is named by its child, or is unresolved") {
         auto f = facts_for(R"(C:\Windows\System32\ApplicationFrameHost.exe)");
         CHECK(classify(f) == unobserved(Unobserved::immersive_host_unresolved));

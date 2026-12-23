@@ -198,6 +198,10 @@ struct ForegroundFacts {
 /// one of the window's children.
 inline constexpr std::string_view kImmersiveHost = "applicationframehost.exe";
 
+/// What normalise_exe_key answers for an image path that names no file (empty, or ending in a
+/// separator). It is a placeholder, never an application's name.
+inline constexpr std::string_view kUnknownKey = "(unknown)";
+
 /// True when a normalised name goes into a row as it stands: the escaped form (a pipe takes one more
 /// byte, a backslash and a line break keep their length) is at most the daemon's subject limit and
 /// holds no control byte. A slice with one row the daemon cannot read is refused WHOLE.
@@ -215,8 +219,8 @@ inline constexpr std::string_view kImmersiveHost = "applicationframehost.exe";
 }
 
 /// The subject a foreground observation is credited to. The order is the order of the facts: no
-/// input desktop of ours, no window, a process that could not be opened, a Store-app frame host, and
-/// last a name the row cannot carry.
+/// input desktop of ours, no window, a process that could not be opened, a Store-app frame host, an
+/// image path that names no file, and last a name the row cannot carry.
 [[nodiscard]] inline Subject classify(const ForegroundFacts& facts) {
     if (!facts.input_desktop_ours)
         return unobserved(Unobserved::secure_desktop);
@@ -233,6 +237,8 @@ inline constexpr std::string_view kImmersiveHost = "applicationframehost.exe";
         if (exe_key == kImmersiveHost)
             return unobserved(Unobserved::immersive_host_unresolved);
     }
+    if (exe_key == kUnknownKey) // no file named: no row under a made-up name (ADR-3020 D2)
+        return unobserved(Unobserved::access_denied);
     if (!fits_row(exe_key))
         return unobserved(Unobserved::subject_cap);
     return application(std::move(exe_key));
