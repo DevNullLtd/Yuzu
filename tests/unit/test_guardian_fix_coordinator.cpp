@@ -2915,10 +2915,14 @@ TEST_CASE("fix coordinator: a drift sent after the rule read compliant is follow
     FixSignal ok = drift(rig, "a");
     ok.verdict = ComplianceVerdict::Compliant;
     ok.would_report = false;
-    // The deadline passes and the compliant read lands in the same iteration.
+    rig.send(ok); // read compliant before the deadline passes
     rig.ms->fetch_add(10'000);
-    rig.send(ok);
-    REQUIRE(yuzu::test::spin_until([&] { return rig.port->record_count() == 1; }));
+    rig.co->wake_for_test();
+    // The restate follows the record, under a later lock: wait for it, not the record.
+    REQUIRE(yuzu::test::spin_until([&] {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        return !rig.port->restated.empty();
+    }));
     {
         std::lock_guard<std::mutex> lk{rig.port->mu};
         const auto& ev = rig.port->events;
@@ -2927,6 +2931,43 @@ TEST_CASE("fix coordinator: a drift sent after the rule read compliant is follow
         REQUIRE(at != ev.end());
         CHECK(std::any_of(at, ev.end(), [](const auto& e) { return e.first == 'r'; }));
     }
+    rig.actions->set_hold(false);
+    rig.rest();
+}
+
+TEST_CASE("fix coordinator: an owed drift that folds into a waiting record still restates",
+          "[guardian][fix]") {
+    Rig rig;
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = true; // records wait in the coordinator
+    }
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.rest();
+    rig.send(drift(rig, "a")); // inside the write spacing: a plain record waits
+    rig.advance(10s);
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
+    FixSignal ok = drift(rig, "a");
+    ok.verdict = ComplianceVerdict::Compliant;
+    ok.would_report = false;
+    rig.send(ok);
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.co->stalled_writes() == 1; }));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = false;
+    }
+    rig.ms->fetch_add(600'000); // past the wait after a refusal
+    rig.co->wake_for_test();
+    // The write is still out, so only the folded record can ask for the restate.
+    CHECK(yuzu::test::spin_until([&] {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        return !rig.port->restated.empty();
+    }));
     rig.actions->set_hold(false);
     rig.rest();
 }

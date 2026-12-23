@@ -903,6 +903,7 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                     r.drift = std::move(drift);
                     if (!recheck_key.empty())
                         r.recheck_key = std::move(recheck_key);
+                    r.restate = r.restate || restate_after;
                     supersede_stall(rule_id, generation, true);
                     return;
                 }
