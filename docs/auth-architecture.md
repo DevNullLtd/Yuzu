@@ -2109,6 +2109,37 @@ account policy)"* — this ships **both** halves.
   the password is never evaluated; wrong attempts are still audited
   (`auth.login_failed`) + per-IP rate-limited. Normal lockout still applies in
   standard mode.
+- **One login client key (#8307 part A).** `server/core/src/client_key.hpp` is the ONE
+  pure resolver (`resolve_client_key`; httplib glue in `client_key_http.hpp`) of "which
+  client is this login request". It keys three things and nothing else: the LOGIN bucket of
+  the pre-routing per-address rate limiter (`server.cpp`), and the per-source and
+  break-glass keys of `AuthRoutes::acquire_pbkdf2` (all four callers). The API and
+  health-probe rate-limit buckets do NOT use the trust-resolved key: they use the pure
+  `canonical_peer_key` (the same IPv6 /64 collapse of the TCP peer, no trust logic, the header
+  is never read), and every audit `source_ip` is the raw TCP peer (`req.remote_addr`). The result is a canonical parsed address only, never header text:
+  IPv4-mapped IPv6 collapses to IPv4, IPv6 is truncated to a fixed /64
+  (`kIpv6PrefixBits`, deliberately not a flag). Trust mirrors the gateway origin rules
+  (ADR-0074; `yuzu_grpc_origin.erl`): decided by WHO CONNECTED. With nothing configured
+  the header is never read. A peer inside a boot-time `--auth-trusted-proxy-cidr` list is
+  a trusted proxy and its key is the `X-Forwarded-For` entry `--auth-trusted-proxy-count`
+  places from the right (the NUMBER of proxies, 1 = the last entry; the gateway's
+  `trusted_hops` is 0-based, which is why this flag is not called `hops`); entries to
+  its left are never examined. A trusted peer's missing or short claim, or an empty or
+  non-IP selected entry, is the single `unattributed` bucket, NEVER the proxy's own address. A peer
+  outside the list is keyed on itself (counted `untrusted_source`) and its claim ignored.
+  Boot validation (`TrustedProxyConfig::make`, called in `main.cpp` and again in
+  `server.cpp`): the count and the CIDRs come together, no `0.0.0.0/0` or `::/0`, count at most 16 (a range wider than /16 or /48 is a boot WARN).
+  EXTEND the one resolver and the one helper; a third resolution site would let the
+  limiter and the PBKDF2 budget disagree about who a client is. The key for the limiter is
+  built by ONE function (`limiter_key_for`, `client_key_http.hpp`) that the unit tests call and
+  the lexical gate pins; the API and probe buckets use its pure `canonical_peer_key` (the /64
+  collapse, no trust logic, no header read). NOT closed: a flood from
+  many distinct keys fills the unauthenticated lane (#8307 remainder, and #8215).
+  The limiters' key space is client-influenced, so `RateLimiter::purge_stale()` runs from the
+  15 s sweep in short batches (the mutex is released between them), and each limiter is capped
+  at `kMaxBuckets` keys: an at-cap miss runs at most one batch per second, and a still-full
+  map serves a NEW key from one shared overflow bucket (never an unconditional refusal of every new key, never
+  a scan per miss). Counted in `yuzu_rate_limiter_overflow_total{limiter}`.
 - **The second-factor failure budget is NOT exempted for break-glass (WP03).** The
   lockout exemption above covers failed *passwords* only. Wrong TOTP/recovery codes
   count against the durable per-account MFA budget (`auth.users.mfa_failed_count` /
