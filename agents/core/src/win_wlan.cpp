@@ -27,9 +27,11 @@ namespace yuzu::agent::win {
 
 namespace {
 
-// Process-wide: one read in flight, shared by both reads. The test seam has its own, so a reader
-// that never returns never abandons this one. Never destroyed (bounded_run::new_slot).
-SingleFlightSlot& g_wlan_slot = bounded_run::new_slot();
+// Process-wide, one per function (ADR-3008 D2): a read that never returns abandons only its own
+// slot, so the other read keeps answering. The test seam has its own too. Never destroyed
+// (bounded_run::new_slot).
+SingleFlightSlot& g_wlan_networks_slot = bounded_run::new_slot();
+SingleFlightSlot& g_wlan_connections_slot = bounded_run::new_slot();
 SingleFlightSlot& g_wlan_test_slot = bounded_run::new_slot();
 
 #ifdef _WIN32
@@ -157,13 +159,13 @@ WlanRead read_raw(bool) {
 // The driver is instantiated here so every byte the detached thread runs is agent-core text.
 
 WlanRead read_wlan_networks(std::chrono::milliseconds deadline) {
-    return bounded_run::run_bounded_read<WlanRead>(g_wlan_slot, deadline, "wlan_networks",
-                                                   [] { return read_raw(false); });
+    return bounded_run::run_bounded_read<WlanRead>(
+        g_wlan_networks_slot, deadline, "wlan_networks", [] { return read_raw(false); });
 }
 
 WlanRead read_wlan_connections(std::chrono::milliseconds deadline) {
-    return bounded_run::run_bounded_read<WlanRead>(g_wlan_slot, deadline, "wlan_connections",
-                                                   [] { return read_raw(true); });
+    return bounded_run::run_bounded_read<WlanRead>(
+        g_wlan_connections_slot, deadline, "wlan_connections", [] { return read_raw(true); });
 }
 
 WlanRead read_wlan_for_test(std::chrono::milliseconds deadline,

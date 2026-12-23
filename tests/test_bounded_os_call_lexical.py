@@ -122,8 +122,9 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       export cannot be moved out from under the gate. The call shapes of the descriptor hash's own TU are
       gated in tests/test_open_descriptors_lexical.py;
   (w) over agent-core's own win_wlan.hpp and win_wlan.cpp (not plugins): the production signatures of read_wlan_networks
-      and read_wlan_connections take no std::function and no default argument (ADR-3008 D5), and both files exist, so
-      the exports cannot be moved out from under the gate.
+      and read_wlan_connections take no std::function and no default argument (ADR-3008 D5), and win_wlan.cpp answers
+      read_wlan_networks, read_wlan_connections and read_wlan_for_test each on its own slot (ADR-3008 D2: one slot per
+      function), and both files exist, so the exports cannot be moved out from under the gate.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -342,9 +343,12 @@ DESCRIPTOR_HASH_SIGNATURE = re.compile(r"\bhash_open_descriptor\s*\([^)]*(std::f
 PROFILE_LIST_UNIT = ("include/yuzu/agent/win_profile_list_read.hpp", "src/win_profile_list_read.cpp")
 PROFILE_LIST_SIGNATURE = re.compile(r"\bread_profile_list\s*\([^)]*(std::function|=)")
 # (w): agent-core's WLAN reads, relative to agents/core. read_wlan_for_test is the seam: the pattern ends the name at
-# the open parenthesis after `networks` or `connections`, so it matches the production functions only.
+# the open parenthesis after `networks` or `connections`, so it matches the production functions only. Each of the
+# three definitions hands the driver its own slot.
 WLAN_UNIT = ("include/yuzu/agent/win_wlan.hpp", "src/win_wlan.cpp")
 WLAN_SIGNATURE = re.compile(r"\bread_wlan_(?:networks|connections)\s*\([^)]*(std::function|=)")
+WLAN_SLOT = re.compile(r"\bWlanRead\s+(read_wlan_(?:networks|connections|for_test))\s*\([^{;]*\)\s*\{\s*"
+                       r"return\s+bounded_run::run_bounded_read\s*<\s*WlanRead\s*>\s*\(\s*(\w+)")
 # (r): agent-core's action slot, relative to agents/core. A production function takes no std::function and no default.
 ACTION_SLOT_UNIT = ("include/yuzu/agent/action_slot.hpp", "src/action_slot.cpp")
 ACTION_SLOT_SIGNATURE = re.compile(r"\b(?:try_hold|acquire|release)_action_slot\s*\([^)]*(std::function|=)")
@@ -708,6 +712,11 @@ def core_problems(core_srcs):
             for m in WLAN_SIGNATURE.finditer(code):
                 found.append(f"{rel}: a WLAN read takes {m[1]!r}: an exported production function "
                              "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel == WLAN_UNIT[1]:
+            slots = {m[1]: m[2] for m in WLAN_SLOT.finditer(code)}
+            if len(slots) != 3 or len(set(slots.values())) != 3:
+                found.append(f"{rel}: read_wlan_networks, read_wlan_connections and read_wlan_for_test do not each "
+                             f"hand the driver a slot of their own ({slots}): one slot per function (ADR-3008 D2)")
         if rel in ACTION_SLOT_UNIT:
             for m in ACTION_SLOT_SIGNATURE.finditer(code):
                 found.append(f"{rel}: the action slot takes {m[1]!r}: an exported production function "
@@ -1149,6 +1158,25 @@ class BoundedOsCall(unittest.TestCase):
         self.assertEqual(core_problems({**self.core, header: self.core[header] + "\n" + seam + "\n"}), [])
         # a missing file is flagged
         self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
+
+    def test_selftest_each_wlan_read_answers_on_its_own_slot(self):
+        source = WLAN_UNIT[1]
+        text = self.core[source]
+        for name, slot in (("read_wlan_networks", "g_wlan_networks_slot"),
+                           ("read_wlan_connections", "g_wlan_connections_slot"),
+                           ("read_wlan_for_test", "g_wlan_test_slot")):
+            for other in ("g_wlan_networks_slot", "g_wlan_connections_slot", "g_wlan_test_slot"):
+                if other == slot:
+                    continue
+                # the whole definition head, so the swap lands on this function's own call only
+                head = re.search(r"WlanRead\s+" + name + r"\s*\([^{;]*\)\s*\{\s*return\s+bounded_run::"
+                                 r"run_bounded_read<WlanRead>\(\s*" + slot, text)
+                self.assertIsNotNone(head, name)
+                shared = text[:head.end() - len(slot)] + other + text[head.end():]
+                with self.subTest(function=name, shares=other):
+                    got = core_problems({**self.core, source: shared})
+                    self.assertEqual(len(got), 1, got)
+                    self.assertTrue(got[0].startswith(source + ":") and "slot of their own" in got[0], got)
 
     def test_selftest_the_action_slot_takes_no_default_or_function(self):
         header, source = ACTION_SLOT_UNIT

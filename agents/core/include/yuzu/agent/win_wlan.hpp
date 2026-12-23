@@ -11,10 +11,11 @@
  * code must not live in a plugin the agent can unload (see bounded_single_flight.hpp). Plugins
  * call the exported functions only.
  *
- * One read is in flight process-wide, shared by both reads. A second caller waits for a healthy
- * read inside its own deadline; after a deadline hit, callers are answered Abandoned until the
- * blocked worker returns. Every other field of the result is meaningful only when
- * status == Completed. The result owns all of its data: nothing points into an OS buffer.
+ * Each read has its own process-wide slot, so one read in flight per function. A second caller of
+ * the same read waits for a healthy call inside its own deadline; after a deadline hit, callers of
+ * that read are answered Abandoned until the blocked worker returns, and the other read is
+ * unaffected. Every other field of the result is meaningful only when status == Completed. The
+ * result owns all of its data: nothing points into an OS buffer.
  */
 
 #include <array>
@@ -86,7 +87,7 @@ YUZU_EXPORT WlanRead read_wlan_networks(std::chrono::milliseconds deadline);
 YUZU_EXPORT WlanRead read_wlan_connections(std::chrono::milliseconds deadline);
 
 /// Test seam: same driver, injected reader, on its OWN process-wide slot (a reader that never
-/// returns never abandons the slot the real reads use). The reader must own everything it
+/// returns never abandons a slot the real reads use). The reader must own everything it
 /// touches. No default arguments (see keychain_read.hpp).
 YUZU_EXPORT WlanRead read_wlan_for_test(std::chrono::milliseconds deadline,
                                         const std::function<WlanRead()>& reader);
