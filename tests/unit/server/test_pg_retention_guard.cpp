@@ -1464,7 +1464,7 @@ TEST_CASE("retention guard update mode: a SET that violates a constraint fails t
     CHECK(count_u_changed(pool) == 3);
 }
 
-// H5b. Kills: a failure of the capped update that is not named as such (an operator reading the
+// Kills: a failure of the capped update that is not named as such (an operator reading the
 // warning must be told which statement waited), and one that leaves the pass half done.
 TEST_CASE(
     "retention guard update mode: a lock wait inside the update names the capped update stage",

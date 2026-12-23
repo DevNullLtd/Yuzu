@@ -157,7 +157,7 @@ request is kept in the `dedup_tombstone` table.
    refuses to open a schema without the column, the validated check or the index.
 9. **The queue gauges are split.** Keeping ended rows for 180 days makes a count over the whole table
    on every claim and settle more expensive, so the write paths read only the four queued states and
-   the queued bytes again (`refresh_queued_gauges`, served by the claim index). The depth gauges for
+   the queued bytes again (`refresh_queued_gauges`; the statement's predicate on the state matches the leading column of the claim index, so the claim index can serve it; no plan was measured). The depth gauges for
    the five ended states are read again about every 30 seconds and after a retention pass that
    deleted requests.
 

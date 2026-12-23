@@ -465,8 +465,8 @@ TEST_CASE("retention[pg]: every pass declines on each anomaly, changes nothing, 
     Fixture f;
     const Stage stage = GENERATE(Stage::Payload, Stage::Request, Stage::Tombstone);
     // A missing anchor; a stored reading ahead of the database clock (a backward step of the shared
-    // clock, which is the exit criterion), a negative one and an implausibly early one; a step
-    // of two days; and a table in which every datable row is due.
+    // clock), a negative one and an implausibly early one; a step of two days; and a table in
+    // which every datable row is due.
     const std::string kind =
         GENERATE(as<std::string>{}, "no_anchor", "future", "negative", "early", "step", "wipe");
     INFO("pass: " << stage_name(stage) << ", anomaly: " << kind);
