@@ -436,9 +436,10 @@ Who may do what through Yuzu:
   three read-only actions that report what is set for the signed-in person: `network_config.proxy`,
   `network_config.mapped_drives` and `printing.printer_connections`. Their rows name the person (`user|`).
   On a device where nobody is signed in they answer `status|not_reachable`. Other plugins are not built. ADR-3003 names the
-  macOS Wi-Fi scan and macOS location as possible users. The foreground-application usage plugin
-  needs a helper that stays running, which this on-demand design does not give, and needs its own
-  decision (#2744).
+  macOS Wi-Fi scan and macOS location as possible users. `app_usage` collects per-user foreground
+  time on Windows through a standing collector: the agent runs it in every signed-in session, one
+  slice of at most five minutes at a time, but only after an operator switches it on for one device
+  (`foreground_switch`); it is off otherwise (ADR-3020, section 6.1 of the guide).
 - **Windows needs two things the installer puts there:** the task and `yuzu-session-helper.exe`. Agent
   self-update replaces only `yuzu-agent.exe` and places neither, so an agent must run the runtime and
   plugins of its own release's installer or archive (#8934).
@@ -515,7 +516,7 @@ Known gaps, each tracked:
 | Issue | Gap |
 |---|---|
 | #8934 | Agent self-update places neither the task nor the helper; a Windows agent whose files come only from self-update answers `status\|not_reachable`. The same holds for the macOS helper and its LaunchAgent. |
-| #8935 | A standing collector (one that watches continuously) needs an operator enable and disable and kept agent state. Not built. |
+| #8935 | A standing collector (one that watches continuously) has its agent half: the switch, the slices and the kept day records, used by `app_usage`. The server half is not built: the plugin kill switch does not stop a device that is already switched on. |
 | #8936 | `interaction` results sit entirely behind the global `Forensics:Read`; there is no per-action or per-group read. |
 | #8937 | Forms ignore presentation mode, screen sharing and quiet hours. Only Do Not Disturb holds one back. |
 | #8938 | Titles, messages, questions and choices still pass through a command-line cleaner, so quotes and most other punctuation, and as the code stands any text that is not plain English letters, appear as underscores. |
