@@ -30,6 +30,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -92,6 +94,24 @@ ag::win::FileEaResult read_of(const ft::TagBytes& tag, const FileStamp& stamp) {
     r.stamp = stamp;
     return r;
 }
+
+/// A key whose MAC or whose verify throws: the walk's rules must answer `failed` for it and never let it out
+/// (the rules are noexcept, and a throw from the key is an answer, not a crash).
+struct ThrowingKey {
+    bool throw_mac = false;
+    bool throw_verify = false;
+    [[nodiscard]] std::uint8_t generation() const noexcept { return 0; }
+    [[nodiscard]] std::array<unsigned char, 16> mac(std::span<const std::byte>) const {
+        if (throw_mac)
+            throw std::runtime_error("mac");
+        return {};
+    }
+    [[nodiscard]] ag::TagMacCheck verify(std::span<const std::byte>, std::span<const unsigned char, 16>) const {
+        if (throw_verify)
+            throw std::runtime_error("verify");
+        return ag::TagMacCheck::authentic_needs_continuity;
+    }
+};
 
 ft::TagBytes sealed(const ag::TagKey& key, const FileStamp& stamp) {
     const auto tag = ag::seal_walk_tag(key, kHex, stamp);
@@ -351,4 +371,18 @@ TEST_CASE("walk tag: the outer wait of a stamp read and of a hash covers the cal
     // no key: the deadline and the stamp read before it; a key: the tag write and the confirming hash on top
     for (const auto& row : {HashRow{false, deadline + stamp_read}, HashRow{true, deadline + stamp_read + tag_call + deadline}})
         CHECK(ag::walk_hash_wait(deadline, row.has_key) == row.wait);
+}
+
+TEST_CASE("walk tag: a key whose MAC throws seals nothing and gives no lead", "[walk_tag][agent]") {
+    const auto stamp = stamp_of();
+    // A fake that does not throw seals and, with a verify that accepts, is a lead: the seam is the template.
+    CHECK(ag::seal_walk_tag(ThrowingKey{}, kHex, stamp).has_value());
+    CHECK_FALSE(ag::seal_walk_tag(ThrowingKey{.throw_mac = true}, kHex, stamp).has_value());
+
+    // The lead rule over a verify that throws is `failed` with no digest, never a throw.
+    const auto good = make_key(0, 1);
+    const auto tag = sealed(good, stamp);
+    const auto lead = ag::walk_tag_lead_of(read_of(tag, stamp), stamp, ThrowingKey{.throw_verify = true});
+    CHECK(lead.kind == WalkTagKind::failed);
+    CHECK(lead.hex.empty());
 }

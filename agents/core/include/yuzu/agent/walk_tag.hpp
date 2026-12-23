@@ -84,9 +84,11 @@ tag_binding_of(const yuzu::shared::fs_read::FileStamp& stamp) noexcept {
 }
 
 /// The tag for the file whose SHA-256 is `digest_hex` (64 lower-case hex digits), bound to `stamp`, under the
-/// key and its generation. Empty when the digest is not that, or when the key's MAC throws.
-[[nodiscard]] inline std::optional<yuzu::shared::file_tag::TagBytes>
-seal_walk_tag(const TagKey& key, std::string_view digest_hex, const yuzu::shared::fs_read::FileStamp& stamp) noexcept {
+/// key and its generation. Empty when the digest is not that, or when the key's MAC throws. `Key` is a TagKey in
+/// production; a test hands in a key whose MAC throws, to prove the seam answers empty and never lets it out.
+template <class Key>
+[[nodiscard]] std::optional<yuzu::shared::file_tag::TagBytes>
+seal_walk_tag(const Key& key, std::string_view digest_hex, const yuzu::shared::fs_read::FileStamp& stamp) noexcept {
     try {
         const auto digest = walk_tag_detail::digest_of_hex(digest_hex);
         if (!digest)
@@ -113,9 +115,9 @@ struct WalkTagLead {
 /// with `ok`, over the same stamp the walk holds (a file that moved between the two is `failed`), whose bytes
 /// are a tag for this binding and generation and whose MAC verifies under `key`. A file with no attribute is
 /// `absent`; a tag that does not open or verify is `mismatch`; any other answer, a throw included, is `failed`.
-[[nodiscard]] inline WalkTagLead walk_tag_lead_of(const win::FileEaResult& read,
-                                                  const yuzu::shared::fs_read::FileStamp& stamp,
-                                                  const TagKey& key) noexcept {
+template <class Key>
+[[nodiscard]] WalkTagLead walk_tag_lead_of(const win::FileEaResult& read, const yuzu::shared::fs_read::FileStamp& stamp,
+                                           const Key& key) noexcept {
     namespace ft = yuzu::shared::file_tag;
     try {
         if (read.status != BoundedStatus::Completed)
