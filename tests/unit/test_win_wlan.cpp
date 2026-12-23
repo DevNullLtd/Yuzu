@@ -2,9 +2,9 @@
  * test_win_wlan.cpp -- yuzu::agent::win::read_wlan_* (agent-core).
  *
  * The injected-reader cases run on every OS and use the seam's OWN slot, so a reader that blocks
- * never abandons the slot the real reads answer on: the last case holds the test slot and reads
- * the production one. Ordering comes from promises; anything an abandonable reader touches is
- * captured BY VALUE.
+ * never abandons a slot the real reads answer on: the last case (non-Windows builds, where the
+ * production reads answer from the stub) holds the test slot and reads both production slots.
+ * Ordering comes from promises; anything an abandonable reader touches is captured BY VALUE.
  *
  * TEST-EFFICIENCY JUSTIFICATION (runtime depends on a clock and thread creation): the deadline on
  * a detached worker is the property under test (one 200 ms wait). The production reads are
@@ -105,6 +105,8 @@ TEST_CASE("a never-returning WLAN reader times out, then Abandoned, then recover
     }));
 }
 
+#ifndef _WIN32 // on Windows the production reads call the WLAN service: the real-host run covers them
+
 TEST_CASE("a blocked test reader leaves the production reads answering", "[bounded_os_call][agent]") {
     std::promise<void> gate;
     bool gate_open = false;
@@ -126,10 +128,10 @@ TEST_CASE("a blocked test reader leaves the production reads answering", "[bound
     for (const auto& r : {read_wlan_networks(yuzu::agent::win::kWlanDeadline),
                           read_wlan_connections(yuzu::agent::win::kWlanDeadline)}) {
         REQUIRE(r.status == BoundedStatus::Completed);
-#ifndef _WIN32
         CHECK(r.open_error == 120);
         CHECK(r.interfaces.empty());
-#endif
     }
     release();
 }
+
+#endif // !_WIN32
