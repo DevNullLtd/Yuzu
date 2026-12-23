@@ -47,6 +47,7 @@ cd::CursorState populated() {
     c.stage = 2;
     c.sequence = 0x0102030405060708ULL;
     c.generation = 3;
+    c.kdf_spent = 7'654'321;
     c.prior_gaps = 5;
     c.prior_not_attempted = 2;
     c.source_counted = true;
@@ -77,6 +78,7 @@ void check_same(const cd::CursorState& a, const cd::CursorState& b) {
     CHECK(a.plan_set == b.plan_set);
     CHECK(a.sequence == b.sequence);
     CHECK(a.generation == b.generation);
+    CHECK(a.kdf_spent == b.kdf_spent);
     CHECK(a.prior_gaps == b.prior_gaps);
     CHECK(a.prior_not_attempted == b.prior_not_attempted);
     CHECK(a.source_counted == b.source_counted);
@@ -93,7 +95,7 @@ void check_same(const cd::CursorState& a, const cd::CursorState& b) {
 
 constexpr std::size_t kVersionAt = 0;
 constexpr std::size_t kFlagsAt = 2;
-constexpr std::size_t kKeyLenAt = 56; // the byte after the version, stage, flags, query, sequence, counts, both digests and stalls
+constexpr std::size_t kKeyLenAt = 60; // the byte after the version, stage, flags, query, sequence, generation, derivation work, counts, both digests and stalls
 
 } // namespace
 
@@ -102,7 +104,7 @@ TEST_CASE("cursor codec: a source cursor and a parked cursor round-trip through 
     for (const cd::CursorState& c : {populated(), parked()}) {
         const std::string body = cd::encode_cursor_body(c);
         REQUIRE_FALSE(body.empty());
-        CHECK(static_cast<unsigned char>(body[kVersionAt]) == 4);
+        CHECK(static_cast<unsigned char>(body[kVersionAt]) == 5);
         const auto back = cd::decode_cursor_body(body);
         REQUIRE(back.has_value());
         check_same(*back, c);
@@ -115,7 +117,7 @@ TEST_CASE("cursor codec: a source cursor and a parked cursor round-trip through 
 TEST_CASE("cursor codec: another version, an unknown flag bit and a string over its bound are refused",
           "[certificates_discover]") {
     const std::string body = cd::encode_cursor_body(populated());
-    for (const unsigned char version : {0, 3, 5, 255}) {
+    for (const unsigned char version : {0, 4, 6, 255}) {
         std::string bad = body;
         bad[kVersionAt] = static_cast<char>(version);
         CHECK_FALSE(cd::decode_cursor_body(bad).has_value());
@@ -141,6 +143,20 @@ TEST_CASE("cursor codec: another version, an unknown flag bit and a string over 
     REQUIRE_FALSE(cd::encode_cursor_body(c, wider).empty());
     CHECK_FALSE(cd::decode_cursor_body(cd::encode_cursor_body(c, wider)).has_value()); // over the reader's shape
     CHECK(cd::decode_cursor_body(cd::encode_cursor_body(c, wider), wider).has_value());
+}
+
+TEST_CASE("cursor codec: the scan's derivation work is held to the budget of a scan", "[certificates_discover]") {
+    cd::CursorState c = populated();
+    for (const std::uint32_t spent : {std::uint32_t{0}, std::uint32_t{1}, static_cast<std::uint32_t>(yuzu::shared::cert::kScanKdfBudget)}) {
+        c.kdf_spent = spent;
+        const auto back = cd::decode_cursor_body(cd::encode_cursor_body(c));
+        REQUIRE(back.has_value());
+        CHECK(back->kdf_spent == spent);
+    }
+    c.kdf_spent = static_cast<std::uint32_t>(yuzu::shared::cert::kScanKdfBudget) + 1;
+    CHECK_FALSE(cd::decode_cursor_body(cd::encode_cursor_body(c)).has_value());
+    c.kdf_spent = 0xFFFFFFFFu;
+    CHECK_FALSE(cd::decode_cursor_body(cd::encode_cursor_body(c)).has_value());
 }
 
 TEST_CASE("cursor codec: a length is checked against what the body holds before the bytes it names are taken",
@@ -242,17 +258,21 @@ TEST_CASE("cursor codec: each action seals under its own label, and the token of
     // the same state and key under four labels: the mac names no label, the sealed body differs by it
     const std::array<Action, 4> actions = {{
         {"discover", cd::CursorShape{},
-        "cd1.ZiEZ7fA23lczOWWz6XIwBMfVlU3KKy6xQybUgIOY/SKUQO85o4f6digD7rHVMHdvAovCkTvmW9QrrurlMr7uOYk7"
-        "R3nVQ+YJeWrySlBLKJzmeth1EicaCzwmGW2+qJBrszByEiEbRiWZRFikRks=.f4f6eda0f15bb3ca78be01a8283c6bea"},
+        "cd1.it2+Rpor5TihFm5YailJvzJSGIeUbqS8NVl8EKP4YINUtShC2Pgh606iW/S4Sx7WHFIoLym04FO2hQxs/uIKRe"
+        "DdN1gvsfN8pxgg3KYoh6CshGPcJkdxd3/3EBT2tld1QZ/xCBwz4VlZ8hKNtsq+E5OQ.0a7e9a3ba495a961aa9a1b2"
+        "c6bcfc5be"},
         {"scan", yuzu::certificates_scan::kScanCursor,
-        "cd1.e7T6ae35HaP8/A4LMPe89XnnLlQV4HVVDAQtbL6zb/2BCGwR+I/iAxLWOqM/cO5KyUWUorVL63AobHvSzAe+8kaS"
-        "FeV45nwq3bcYv23a3PeAXzmUb6bUWzIwigl+0T06R1ZouuS+zIKA4bzP7QM=.f4f6eda0f15bb3ca78be01a8283c6bea"},
+        "cd1.byv6nC2zFRqyPJV8nLRQwZLtu6TSKro+6ne/gv+wDW5X9/PdUKvXrQ/jOvL1oEUoOJKDGAdYmu3kG6gGwtsdWW"
+        "wHQhBuMXxKezJIKHTPq8iG3ntzFDMnzMa0vhDdqcQKIDKjc6NeWukZp2ojYA6UWUFZ.0a7e9a3ba495a961aa9a1b2"
+        "c6bcfc5be"},
         {"walk", yuzu::certificates_walk::kWalkCursor,
-        "cd1.6xhYhCVpkhM6Ib77dltWERBRXX3OwLKFD1x4/TRkEp8BSN+49oTGSL7Z98CN2RBRbprMULjqrSR7usnKhHd4nr7s"
-        "RLKTH864pQsBI0WM8fVQxqyG/QCd3w3s4sPZmSomVgGTxK2gO2XRHG8Ila4=.f4f6eda0f15bb3ca78be01a8283c6bea"},
+        "cd1.wQs6HPT02DoYbU3n8TlJMfvj5V5c704Ae36pyp6e0Sx/8r+yOpHXcluv9n5gLgw95nnM15BlP4mdvzcSqQxo7J"
+        "uK+po1DTBh9EKy1v4WQmInBZ9j4vb1QRH1pEfR+PdffX2yg7EVjex6o1D/Fo7OfG4z.0a7e9a3ba495a961aa9a1b2"
+        "c6bcfc5be"},
         {"protocols", cd::CursorShape{.label = yuzu::certificates_protocols::kProtocolsCursorLabel},
-        "cd1.UDnzGL9g2t66ETLZosHKly6jk+uV4NrTyLhsUHRmN3VW/XpNVBKB1MFQpBFviZvv/CH5MTA9yAbAsi3MB5HjvUQ4"
-        "bNnmdY525EyNCutKYivT0vf0cp6Jo+Rto1hQD4zngCyLfOE+Szuea4vXFsc=.f4f6eda0f15bb3ca78be01a8283c6bea"},
+        "cd1.vuSiJFuQtDh9/CiECWXI3D96ADxqJvkBzkb2GldvbiPf1zuXEAqjKnuFKW3lwuqw0B7VRSMBpYlhhZ51QtCxCD"
+        "VwRQ35gPMr1CZVkw5BmmhxVYeWf0gT3SnnP9EnET+FX5H8EqHnz2Gryqc/iU4nhbuB.0a7e9a3ba495a961aa9a1b2"
+        "c6bcfc5be"},
     }};
     for (std::size_t i = 0; i < actions.size(); ++i) {
         INFO(actions[i].name);
@@ -276,6 +296,7 @@ TEST_CASE("cursor codec: the fuzz corpus seeds are the tokens the harness key se
     first.stage = 1;
     first.sequence = 7;
     first.generation = 1;
+    first.kdf_spent = 1'234'567;
     first.prior_gaps = 2;
     first.prior_not_attempted = 1;
     first.key = "file:/home/user/.ssh";
@@ -294,12 +315,12 @@ TEST_CASE("cursor codec: the fuzz corpus seeds are the tokens the harness key se
     parked_stage.sequence = 9;
     const std::array<std::pair<cd::CursorState, std::string_view>, 2> seeds = {{
         {first,
-            "cd1.WmujQnbW8wR+LXRd2LBYDKYkp8DS0RUs1gnyCTzKvLBC2PmVV5WCVr/LOSEuQreCX7GLMGhKKT40AcwTpAJ4+e5f"
-            "idhQb4fNgIYtwkCgGvQYtRMyn1O6aFEJglS2S9omw4din8b4tljpDbamoZHkJ44IVJoD.841390c399eda595281e4b6"
-            "b3c4c87d5"},
+            "cd1.9uF4tpog9tzGno3z9vcs66hsmXLXnqI2Gu49MwxYRp1Tmgxrt0xL39m4DepGoiaOCTKKyaUl37oFn2MTz2Q5av"
+            "0XeXgTOTAkm/wDBQQ6qt843WO5mNzuqDh4m4bRL+QXOD2Pqv9YzQgBBC8jBqU/Ox1CRVq4GKsTbw==.f4a55893ceb"
+            "c0780fc3d35db5fb20eb9"},
         {parked_stage,
-            "cd1.WcpF05r+VvWuX2JfJ22ahSPdB+c+cpQaM+56WudS9oMVUnc2U8XbVuUcS6xyt5QNyhYd7YqnfhDJ5Le5RQzWbL8h"
-            "75Sn1LpsME2QF3iVSv5/.aca3eb7c8245a0dca340422962cc2c0a"},
+            "cd1.B5CLew1oxaRdhKR+0CgihH7G1SQyKJNTW97gZMlwPSM/WV2lkKFgb1YbsjDgr8aL/zHF5EpfQ3IMSXB9vvraes"
+            "AnVTPtzxQ8d1ejUX1MoYed1qYHSw==.c50b6a3bf64079d2c34ee319e3e75c5a"},
     }};
     for (const auto& [state, token] : seeds) {
         CHECK(cd::encode_cursor(state, fixed_key(0x5a)) == token);

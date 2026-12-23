@@ -1,0 +1,224 @@
+#pragma once
+
+/**
+ * walk_tag.hpp -- the pure rules of a walk's file tag (ADR-3019 D10): the binding a tag is sealed for, the seal,
+ * the lead a read tag gives, the closed outcome a tag write's answer maps to, and the rule that a hash taken
+ * after a tag was set confirms the first one. No OS call, no thread, no log: every host tests it, and the walk
+ * (walk_read.cpp) is the one caller. Internal to agent-core.
+ *
+ * A TAG NEVER CONFIRMS A DIGEST. A tag whose MAC verifies says the tag was made under this key for this file's
+ * volume, id, birth time, size and modification time. It is a lead that orders the hashing, and the digest the
+ * index stores always comes from a hash of that file. Every function here is noexcept: an exception from an
+ * allocation or from the key's MAC answers `failed`, never leaves.
+ */
+
+#include <yuzu/agent/tag_key_store.hpp>
+#include <yuzu/agent/walk_read.hpp>
+#include <yuzu/agent/win_file_ea.hpp>
+
+#include <file_tag_codec.hpp>
+#include <fs_read.hpp>
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace yuzu::agent {
+
+namespace walk_tag_detail {
+
+[[nodiscard]] inline std::optional<yuzu::shared::file_tag::Digest> digest_of_hex(std::string_view hex) noexcept {
+    namespace ft = yuzu::shared::file_tag;
+    if (hex.size() != 2 * ft::kDigestBytes)
+        return std::nullopt;
+    const auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9')
+            return c - '0';
+        if (c >= 'a' && c <= 'f')
+            return c - 'a' + 10;
+        return -1;
+    };
+    ft::Digest out{};
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        const int hi = nibble(hex[2 * i]);
+        const int lo = nibble(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0)
+            return std::nullopt;
+        out[i] = static_cast<unsigned char>(hi * 16 + lo);
+    }
+    return out;
+}
+
+[[nodiscard]] inline std::string hex_of(const yuzu::shared::file_tag::Digest& digest) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(2 * digest.size());
+    for (const unsigned char b : digest) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0xF]);
+    }
+    return out;
+}
+
+} // namespace walk_tag_detail
+
+/// What a tag is bound to, from the stamp a walk holds for the file: the volume serial (the stamp's `dev`, 64
+/// bits), the file id (the stamp's 64-bit index, little endian, in the 16 bytes the codec gives it), the
+/// incarnation (the birth time in seconds, 0 when the stamp has none), the size and the modification time.
+[[nodiscard]] inline yuzu::shared::file_tag::Binding
+tag_binding_of(const yuzu::shared::fs_read::FileStamp& stamp) noexcept {
+    yuzu::shared::file_tag::Binding out;
+    out.volume = stamp.dev;
+    for (std::size_t i = 0; i < 8; ++i)
+        out.file_id[i] = static_cast<unsigned char>((stamp.id >> (8 * i)) & 0xFFu);
+    out.incarnation = stamp.birth_s ? static_cast<std::uint64_t>(*stamp.birth_s) : 0;
+    out.size = stamp.size;
+    out.mtime_s = stamp.mtime_s;
+    out.mtime_ns = static_cast<std::uint32_t>(stamp.mtime_ns);
+    return out;
+}
+
+/// The tag for the file whose SHA-256 is `digest_hex` (64 lower-case hex digits), bound to `stamp`, under the
+/// key and its generation. Empty when the digest is not that, or when the key's MAC throws.
+[[nodiscard]] inline std::optional<yuzu::shared::file_tag::TagBytes>
+seal_walk_tag(const TagKey& key, std::string_view digest_hex, const yuzu::shared::fs_read::FileStamp& stamp) noexcept {
+    try {
+        const auto digest = walk_tag_detail::digest_of_hex(digest_hex);
+        if (!digest)
+            return std::nullopt;
+        const auto sealed = yuzu::shared::file_tag::seal(
+            key.generation(), *digest, tag_binding_of(stamp),
+            [&key](std::span<const std::byte> message) { return key.mac(message); });
+        if (!sealed)
+            return std::nullopt;
+        return *sealed;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+/// What a read of a file's tag gave: `kind` is lead, absent, mismatch or failed, and `hex` is the digest the tag
+/// carries only for `lead`.
+struct WalkTagLead {
+    WalkTagKind kind = WalkTagKind::failed;
+    std::string hex;
+};
+
+/// The lead a tag read gives for the file the walk holds `stamp` for. A lead only from a read that Completed
+/// with `ok`, over the same stamp the walk holds (a file that moved between the two is `failed`), whose bytes
+/// are a tag for this binding and generation and whose MAC verifies under `key`. A file with no attribute is
+/// `absent`; a tag that does not open or verify is `mismatch`; any other answer, a throw included, is `failed`.
+[[nodiscard]] inline WalkTagLead walk_tag_lead_of(const win::FileEaResult& read,
+                                                  const yuzu::shared::fs_read::FileStamp& stamp,
+                                                  const TagKey& key) noexcept {
+    namespace ft = yuzu::shared::file_tag;
+    try {
+        if (read.status != BoundedStatus::Completed)
+            return {};
+        if (read.outcome == win::FileEaOutcome::absent)
+            return {WalkTagKind::absent, {}};
+        if (read.outcome != win::FileEaOutcome::ok || !(read.stamp == stamp))
+            return {};
+        const auto opened = ft::open(read.value, tag_binding_of(stamp), key.generation(),
+                                     [&key](std::span<const std::byte> message, std::span<const unsigned char, 16> mac) {
+                                         return key.verify(message, mac) == TagMacCheck::authentic_needs_continuity;
+                                     });
+        if (!opened)
+            return {WalkTagKind::mismatch, {}};
+        return {WalkTagKind::lead, walk_tag_detail::hex_of(*opened)};
+    } catch (...) {
+        return {};
+    }
+}
+
+namespace walk_tag_detail {
+
+/// The outcome of a completed tag write: every FileEaOutcome has a row, so a new enumerator warns here.
+[[nodiscard]] inline WalkTagKind write_kind_of_outcome(win::FileEaOutcome outcome) noexcept {
+    switch (outcome) {
+    case win::FileEaOutcome::ok:
+        return WalkTagKind::written;
+    case win::FileEaOutcome::unchanged:
+        return WalkTagKind::kept;
+    case win::FileEaOutcome::changed:
+        return WalkTagKind::changed;
+    case win::FileEaOutcome::cancelled:
+        return WalkTagKind::interrupted;
+    case win::FileEaOutcome::timeout:
+        return WalkTagKind::timeout;
+    case win::FileEaOutcome::access_denied:
+        return WalkTagKind::access_denied;
+    case win::FileEaOutcome::read_only:
+        return WalkTagKind::read_only;
+    case win::FileEaOutcome::ea_limit:
+        return WalkTagKind::ea_limit;
+    case win::FileEaOutcome::unsupported:
+        return WalkTagKind::unsupported;
+    case win::FileEaOutcome::absent:
+    case win::FileEaOutcome::not_regular:
+    case win::FileEaOutcome::link:
+    case win::FileEaOutcome::placeholder:
+    case win::FileEaOutcome::truncated:
+    case win::FileEaOutcome::invalid_value:
+    case win::FileEaOutcome::sharing_violation:
+    case win::FileEaOutcome::reopen_failed:
+    case win::FileEaOutcome::query_failed:
+    case win::FileEaOutcome::set_failed:
+    case win::FileEaOutcome::unknown:
+        break;
+    }
+    return WalkTagKind::failed;
+}
+
+} // namespace walk_tag_detail
+
+/// The closed outcome of a tag write's answer. Every BoundedStatus and every FileEaOutcome has a row; a value
+/// this function does not know is `failed`.
+[[nodiscard]] inline WalkTagKind walk_tag_write_kind_of(const win::FileEaResult& r) noexcept {
+    switch (r.status) {
+    case BoundedStatus::Completed:
+        return walk_tag_detail::write_kind_of_outcome(r.outcome);
+    case BoundedStatus::TimedOut:
+        return WalkTagKind::timeout;
+    case BoundedStatus::Busy:
+    case BoundedStatus::Abandoned:
+    case BoundedStatus::Rejected:
+        return WalkTagKind::busy;
+    }
+    return WalkTagKind::failed;
+}
+
+/// How the hash taken again after a tag was set answers. It is `ok` only when that hash is `ok` and its digest
+/// is the first one and its stamp is the stamp the tag call returned: the file the first digest describes is
+/// the file the second hash read, and the stamp to record is that stamp. A confirming hash that did not finish
+/// answers its own kind; any other difference is `changed`.
+[[nodiscard]] inline WalkHashKind walk_confirm_kind_of(const std::string& first_hex,
+                                                       const yuzu::shared::fs_read::FileStamp& tag_stamp,
+                                                       WalkHashKind confirm_kind, const std::string& confirm_hex,
+                                                       const yuzu::shared::fs_read::FileStamp& confirm_stamp) noexcept {
+    if (confirm_kind != WalkHashKind::ok)
+        return confirm_kind;
+    return (confirm_hex == first_hex && confirm_stamp == tag_stamp) ? WalkHashKind::ok : WalkHashKind::changed;
+}
+
+/// The outer wait of a walk's stamp read (ADR-3008 D6: the outer wait covers the inner calls it makes): the walk's
+/// `deadline`, and with a tag read the tag call's own deadline on top.
+[[nodiscard]] constexpr std::chrono::milliseconds walk_stamp_wait(std::chrono::milliseconds deadline,
+                                                                   bool reads_tag) noexcept {
+    return deadline + (reads_tag ? win::kFileEaDeadline : std::chrono::milliseconds{0});
+}
+
+/// The outer wait of a walk's hash (ADR-3008 D6): the walk's `deadline`, the stamp read that comes first, and with a
+/// key the tag write and the confirming hash on top (the tag call's deadline and the walk's `deadline` again).
+[[nodiscard]] constexpr std::chrono::milliseconds walk_hash_wait(std::chrono::milliseconds deadline,
+                                                                  bool has_key) noexcept {
+    return deadline + kWalkStampDeadline +
+           (has_key ? win::kFileEaDeadline + deadline : std::chrono::milliseconds{0});
+}
+
+} // namespace yuzu::agent
