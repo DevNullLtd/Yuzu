@@ -332,3 +332,55 @@ TEST_CASE("slice_end at midnight minus 301, 300, 299, 1 and 0 seconds", "[sessio
         CHECK(standing::day_of(end - 1) == standing::day_of(t));
     }
 }
+
+// ── Unsettled-slice markers ──────────────────────────────────────────────────
+
+TEST_CASE("markers: mark then fold clears it; mark then lost records the elapsed time capped at the slice length",
+          "[session_bridge][standing]") {
+    const std::int64_t t = kMidnight - 7200;
+    standing::DayRecord rec;
+    REQUIRE(standing::mark_open(rec, 3, t));
+    CHECK(rec.open.at(3) == t);
+    standing::settle_folded(rec, 3, slice_of({"foreground|a.exe|1000"}));
+    CHECK(rec.open.empty());
+    CHECK(rec.ms.at("foreground|a.exe") == 1000);
+
+    REQUIRE(standing::mark_open(rec, 4, t));
+    standing::settle_lost(rec, 4, standing::GapReason::slice_lost, 42'000);
+    CHECK(rec.open.empty());
+    CHECK(rec.gaps.at("slice_lost") == 42'000);
+
+    // The loss never counts more than the slice itself could have covered.
+    REQUIRE(standing::mark_open(rec, 5, t));
+    standing::settle_lost(rec, 5, standing::GapReason::slice_refused, 9'000'000);
+    CHECK(rec.gaps.at("slice_refused") == 300'000);
+}
+
+TEST_CASE("markers: a stale marker becomes slice_lost of its slice length; a live one is left alone; a 33rd is refused",
+          "[session_bridge][standing]") {
+    standing::DayRecord rec;
+    REQUIRE(standing::mark_open(rec, 1, kMidnight - 7200));
+    REQUIRE(standing::mark_open(rec, 2, kMidnight - 1)); // a slice that may run one second only
+    REQUIRE(standing::mark_open(rec, 3, kMidnight - 600));
+    CHECK(standing::unsettled_ms(rec, {3}) == 301'000);
+    CHECK(rec.open.size() == 3); // reading it changes nothing
+    CHECK(standing::settle_stale(rec, {3}) == 2);
+    CHECK(rec.gaps.at("slice_lost") == 301'000);
+    CHECK(rec.open.size() == 1);
+    CHECK(rec.open.contains(3));
+
+    standing::DayRecord full;
+    for (std::uint32_t id = 1; id <= standing::kMaxOpenPerRecord; ++id)
+        REQUIRE(standing::mark_open(full, id, kMidnight - 7200));
+    CHECK_FALSE(standing::mark_open(full, 99, kMidnight - 7200));
+    CHECK(standing::mark_open(full, 5, kMidnight - 3600)); // the same session may mark again
+    CHECK(full.open.size() == standing::kMaxOpenPerRecord);
+}
+
+TEST_CASE("owed_ms: 0, 1 s, a day, a clock that went back", "[session_bridge][standing]") {
+    CHECK(standing::owed_ms(1000, 1000) == 0);
+    CHECK(standing::owed_ms(1000, 1001) == 1000);
+    CHECK(standing::owed_ms(1000, 1000 + 86400) == standing::kDayMs);
+    CHECK(standing::owed_ms(1000, 1000 + 5 * 86400) == standing::kDayMs);
+    CHECK(standing::owed_ms(1000, 900) == 0);
+}

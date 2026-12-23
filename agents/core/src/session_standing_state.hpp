@@ -27,6 +27,7 @@
 #include <format>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -429,6 +430,76 @@ struct UsageKey {
 [[nodiscard]] constexpr std::int64_t slice_end(std::int64_t now) noexcept {
     const std::int64_t midnight = (now / kSecondsPerDay + 1) * kSecondsPerDay;
     return (std::min)(now + kSliceSeconds, midnight);
+}
+
+// ── Unsettled-slice markers ──────────────────────────────────────────────────
+
+/// How long a slice that started at `start_s` is allowed to run, in milliseconds.
+[[nodiscard]] constexpr std::uint64_t slice_ms(std::int64_t start_s) noexcept {
+    return static_cast<std::uint64_t>(slice_end(start_s) - start_s) * 1000;
+}
+
+/// Write that a slice started, in the same record the slice will fold into. The marker is stored
+/// BEFORE the slice is sent, so a slice nobody settled (the agent was killed, a write was refused)
+/// still reads as a gap. False, and nothing written, when the record already holds a marker for
+/// another session at the limit.
+[[nodiscard]] inline bool mark_open(DayRecord& rec, std::uint32_t session_id, std::int64_t start_s) {
+    if (!rec.open.contains(session_id) && rec.open.size() >= kMaxOpenPerRecord)
+        return false;
+    rec.open[session_id] = start_s;
+    return true;
+}
+
+/// The slice came back whole: add its rows and clear its marker in the same record.
+inline void settle_folded(DayRecord& rec, std::uint32_t session_id, const StagedSlice& slice) {
+    fold_slice(rec, slice);
+    rec.open.erase(session_id);
+}
+
+/// The slice ended another way: its elapsed time, at most the slice's own length, becomes a gap and
+/// its marker is cleared in the same record.
+inline void settle_lost(DayRecord& rec, std::uint32_t session_id, GapReason reason,
+                        std::uint64_t elapsed_ms) {
+    const auto it = rec.open.find(session_id);
+    const std::uint64_t own = it != rec.open.end() ? slice_ms(it->second)
+                                                   : static_cast<std::uint64_t>(kSliceSeconds) * 1000;
+    add_gap(rec, reason, (std::min)(elapsed_ms, own));
+    rec.open.erase(session_id);
+}
+
+/// A marker whose session has no live run was never settled: its whole slice is a gap.
+[[nodiscard]] inline std::uint64_t unsettled_ms(const DayRecord& rec,
+                                                const std::set<std::uint32_t>& live_sessions) {
+    std::uint64_t ms = 0;
+    for (const auto& [session, start] : rec.open)
+        if (!live_sessions.contains(session))
+            ms = sat_add(ms, slice_ms(start));
+    return ms;
+}
+
+/// Turn every marker with no live run into gap slice_lost of its slice's length, and clear it.
+/// Returns how many were settled.
+inline std::size_t settle_stale(DayRecord& rec, const std::set<std::uint32_t>& live_sessions) {
+    std::size_t settled = 0;
+    for (auto it = rec.open.begin(); it != rec.open.end();) {
+        if (live_sessions.contains(it->first)) {
+            ++it;
+            continue;
+        }
+        add_gap(rec, GapReason::slice_lost, slice_ms(it->second));
+        it = rec.open.erase(it);
+        ++settled;
+    }
+    return settled;
+}
+
+/// Time a session was a target with no slice covering it: from the second the last slice's cover
+/// ended to now. Zero when the clock has not moved on or went back; at most one day.
+[[nodiscard]] constexpr std::uint64_t owed_ms(std::int64_t covered_until_s, std::int64_t now_s) noexcept {
+    if (now_s <= covered_until_s)
+        return 0;
+    const auto gap = static_cast<std::uint64_t>(now_s - covered_until_s);
+    return (std::min)(gap * 1000, kDayMs);
 }
 
 } // namespace yuzu::agent::standing
