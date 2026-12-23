@@ -72,8 +72,9 @@
 ///    behavior pinned by the pre-migration store's own doc comment).
 ///  - **`get_members_checked()`** is a degrade-distinguishable twin of the
 ///    plain `get_members()` for the ONE call site that writes a live-member
-///    read into a DURABLE enforced snapshot (the deploy handler,
-///    `guardian_routes.cpp`) — a lease timeout there must abort the deploy,
+///    read into a DURABLE enforced snapshot (`guardian::deploy_baseline`,
+///    `guardian_baseline_ops.cpp`, which writes it with `mark_deployed`): a
+///    lease timeout there must abort the deploy,
 ///    never persist `deployed_snapshot = "[]"` (a durable disarm). Every other
 ///    `get_members()` caller is render-only / deny-or-benign (dashboard
 ///    fragments, the "drifted from deployed" diff) and keeps the plain
@@ -119,8 +120,9 @@ struct Baseline {
     // JSON array of member rule_ids captured at the last deploy — the set the
     // fleet ACTUALLY enforces (see deployed_member_rule_ids()), distinct from the
     // live member set which may have been edited since (those draft edits enforce
-    // only after a Push-gated re-deploy rewrites this). Written by deploy_baseline
-    // (guardian_routes.cpp) as nlohmann::json(get_members_checked()).dump(); the
+    // only after a Push-gated re-deploy rewrites this). Written by mark_deployed, called from
+    // guardian::deploy_baseline (guardian_baseline_ops.cpp) with
+    // nlohmann::json(get_members_checked()).dump(); the
     // detail renderer diffs it against live members to flag "members changed —
     // re-deploy to apply" (baseline_members_drifted). Empty until first deploy.
     std::string deployed_snapshot;
@@ -245,8 +247,8 @@ public:
     // Degrade-distinguishable twin of get_members(): std::unexpected on a
     // store-not-open / lease-timeout / query-error degrade, never a silent
     // empty vector. The ONLY caller that may write this read's result into a
-    // DURABLE enforced state (deploy_baseline's deployed_snapshot write,
-    // guardian_routes.cpp) MUST use this, not get_members() — a degrade
+    // DURABLE enforced state (guardian::deploy_baseline's deployed_snapshot write,
+    // guardian_baseline_ops.cpp) MUST use this, not get_members(): a degrade
     // there must abort the deploy, never persist an empty snapshot (a
     // durable fleet-wide disarm of that Baseline).
     std::expected<std::vector<std::string>, std::string>

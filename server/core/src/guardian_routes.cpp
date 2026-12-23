@@ -13,6 +13,7 @@
 #include "baseline_store.hpp"
 #include "http_route_sink.hpp"
 #include "guardian_baseline_model.hpp" // shared drift rule + list summary
+#include "guardian_baseline_ops.hpp"   // the Baseline write sequences shared with the twins
 #include "guardian_baseline_store_map.hpp"
 #include "guardian_form_render.hpp"
 #include "guardian_model.hpp" // #4037 — shared per-guard census builder
@@ -1588,6 +1589,49 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
     res.set_content(html, "text/html; charset=utf-8");
 }
 
+namespace {
+
+// The dashboard form posts member Guards by NAME; the store keys membership on rule_id, so a name
+// is resolved to its rule_id through the Guard store. An unknown name (free-typed, not from the
+// datalist) is reported rather than silently dropped. With no open Guard store nothing is
+// resolved and the posted names are ignored.
+std::expected<std::vector<std::string>, std::string>
+resolve_posted_guard_names(const httplib::Request& req, GuaranteedStateStore* store) {
+    std::vector<std::string> member_ids;
+    if (!store || !store->is_open())
+        return member_ids;
+    std::unordered_map<std::string, std::string> name_to_id;
+    for (const auto& r : store->list_rules().value_or(std::vector<GuaranteedStateRuleRow>{}))
+        name_to_id.emplace(r.name, r.rule_id);
+    std::string unknown;
+    const size_t n = req.get_param_value_count("guards");
+    for (size_t i = 0; i < n; ++i) {
+        const std::string gname = req.get_param_value("guards", i);
+        if (gname.empty())
+            continue;
+        if (auto it = name_to_id.find(gname); it != name_to_id.end())
+            member_ids.push_back(it->second);
+        else
+            unknown += (unknown.empty() ? "" : ", ") + gname;
+    }
+    if (!unknown.empty())
+        return std::unexpected("Unknown Guard(s): " + unknown + ". Pick from the dropdown.");
+    return member_ids;
+}
+
+// The shared Baseline operations' dependencies for a dashboard action. The dashboard has no
+// attempt hook: its audit rows are written after the action, as they always were.
+guardian::BaselineOpsDeps dashboard_baseline_ops(BaselineStore* baselines, GuaranteedStateStore* guards,
+                                                 const GuardianRoutes::PushFn& push_fn) {
+    guardian::BaselineOpsDeps deps;
+    deps.baselines = baselines;
+    deps.guards = guards;
+    deps.push_fn = push_fn;
+    return deps;
+}
+
+} // namespace
+
 void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
                                                httplib::Response& res) {
     // Errors return 200 + the form re-rendered with an inline banner (htmx's
@@ -1605,60 +1649,46 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
                         "text/html; charset=utf-8");
     };
 
-    if (!baseline_store_ || !baseline_store_->is_open())
-        return fail("Baseline store unavailable.");
-
     auto get = [&](const std::string& k) -> std::string {
         return req.has_param(k) ? req.get_param_value(k) : std::string{};
     };
     const std::string name = get("name");
-    if (name.empty())
-        return fail("Name is required.");
 
-    // The create form's member chips carry friendly guard NAMES; the store keys
-    // membership on rule_id, so resolve name → rule_id via the Guard store. An
-    // unknown name (free-typed, not from the datalist) is reported rather than
-    // silently dropped.
-    std::vector<std::string> member_ids;
-    if (store_ && store_->is_open()) {
-        std::unordered_map<std::string, std::string> name_to_id;
-        for (const auto& r : store_->list_rules().value_or(std::vector<GuaranteedStateRuleRow>{}))
-            name_to_id.emplace(r.name, r.rule_id);
-        std::string unknown;
-        const size_t n = req.get_param_value_count("guards");
-        for (size_t i = 0; i < n; ++i) {
-            const std::string gname = req.get_param_value("guards", i);
-            if (gname.empty())
-                continue;
-            if (auto it = name_to_id.find(gname); it != name_to_id.end())
-                member_ids.push_back(it->second);
-            else
-                unknown += (unknown.empty() ? "" : ", ") + gname;
-        }
-        if (!unknown.empty())
-            return fail("Unknown Guard(s): " + unknown + ". Pick from the dropdown.");
-    }
-
-    Baseline b;
-    b.name = name;
-    b.description = get("description");
-    const auto session = auth_fn_(req, res);
-    if (!session)
+    // The order of the checks is the shared operation's: store, name, member names, then the
+    // acting session, then the writes.
+    auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_);
+    deps.resolve_members = [&] { return resolve_posted_guard_names(req, store_); };
+    // The session is resolved lazily, once the reads and checks are done; a gone credential means
+    // nothing is created (the gate has written its 401).
+    deps.actor_fn = [&]() -> std::optional<std::string> {
+        const auto session = auth_fn_(req, res);
+        if (!session)
+            return std::nullopt;
+        return session->username;
+    };
+    guardian::BaselineWriteInput input;
+    input.name = name;
+    input.description = get("description");
+    const auto op = guardian::create_baseline(deps, input);
+    switch (op.status) {
+    case guardian::BaselineOpStatus::Ok:
+        break;
+    case guardian::BaselineOpStatus::StoreUnavailable:
+    case guardian::BaselineOpStatus::Invalid:
+        return fail(op.error);
+    case guardian::BaselineOpStatus::ActorUnavailable:
         return; // as the Guard create: nothing is created
-    b.created_by = session->username;
-    b.updated_by = session->username;
-    auto created = baseline_store_->create_baseline(b);
-    if (!created)
-        return fail("Create failed: " + std::string(strip_conflict_prefix(created.error())));
-    const std::string id = *created;
-
-    if (!member_ids.empty())
-        if (auto r = baseline_store_->set_members(id, member_ids); !r)
-            return fail("Baseline created, but adding Guards failed: " + r.error());
+    case guardian::BaselineOpStatus::MembersFailedAfterWrite:
+        return fail("Baseline created, but adding Guards failed: " + op.error);
+    default: // Conflict / StoreFailure; the dashboard attaches no attempt hook
+        return fail("Create failed: " + std::string(strip_conflict_prefix(op.error)));
+    }
+    const std::string id = op.baseline_id;
+    const size_t member_count = op.member_count;
 
     (void)detail::emit_behavioral_audit(
         audit_fn_, req, res, "guaranteed_state.baseline.create", "success", "GuaranteedState", id,
-        name + " (members=" + std::to_string(member_ids.size()) + ", draft)");
+        name + " (members=" + std::to_string(member_count) + ", draft)");
 
     // Success: confirmation card in the modal + out-of-band refresh of the
     // baselines list + a toast (the dashboard's HX-Trigger convention).
@@ -1670,7 +1700,7 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
         "aria-label=\"Close\">&times;</button></div>"
         "<div class=\"gs-modal-body\"><div class=\"kv\">"
         "<div class=\"k\">Name</div><div>" + html_escape(name) + "</div>"
-        "<div class=\"k\">Member Guards</div><div>" + std::to_string(member_ids.size()) + "</div>"
+        "<div class=\"k\">Member Guards</div><div>" + std::to_string(member_count) + "</div>"
         "<div class=\"k\">Lifecycle</div><div>draft</div></div>"
         "<div class=\"mock-note\">Created as a draft. Assign it to management groups and deploy it "
         "from the Baseline's detail panel.</div></div>"
@@ -1693,91 +1723,62 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
                msg + "</div></div><div class=\"gs-modal-footer\"><button type=\"button\" "
                "class=\"btn btn-secondary\" onclick=\"guardianCloseModal()\">Close</button></div></div>";
     };
-    if (!baseline_store_ || !baseline_store_->is_open()) {
+    auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_);
+    // The acting session is resolved after the reads and before the write; a gone credential
+    // means nothing is deployed (the gate has written its 401).
+    deps.actor_fn = [&]() -> std::optional<std::string> {
+        const auto session = auth_fn_(req, res);
+        if (!session)
+            return std::nullopt;
+        return session->username;
+    };
+    const auto op = guardian::deploy_baseline(deps, baseline_id);
+    switch (op.status) {
+    case guardian::BaselineOpStatus::Ok:
+        break;
+    case guardian::BaselineOpStatus::StoreUnavailable:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "denied", "GuaranteedState", baseline_id,
                                             "baseline store unavailable");
         res.set_content(panel("Baseline store unavailable."), "text/html; charset=utf-8");
         return;
-    }
-    bool baseline_store_ok = true;
-    auto b = baseline_store_->get_baseline(baseline_id, &baseline_store_ok);
-    if (!b) {
-        // store_ok disambiguates a transient store fault from a genuine
-        // not-found (governance UP-3 finding) — a pool-lease timeout must
-        // not be misreported as "Baseline not found" and audit-logged
+    case guardian::BaselineOpStatus::ReadDegraded:
+        // A transient store fault is not a missing Baseline (governance UP-3 finding): a
+        // pool-lease timeout must not be misreported as "Baseline not found" and audit-logged
         // "denied" for a baseline that still exists.
-        if (!baseline_store_ok) {
-            (void)detail::emit_behavioral_audit(
-                audit_fn_, req, res, "guaranteed_state.baseline.deploy", "degraded",
-                "GuaranteedState", baseline_id, "baseline read degraded");
-            res.set_content(
-                panel("Deploy failed: baseline store degraded, could not read the baseline. Retry."),
-                "text/html; charset=utf-8");
-            return;
-        }
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+                                            "degraded", "GuaranteedState", baseline_id,
+                                            "baseline read degraded");
+        res.set_content(
+            panel("Deploy failed: baseline store degraded, could not read the baseline. Retry."),
+            "text/html; charset=utf-8");
+        return;
+    case guardian::BaselineOpStatus::NotFound:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "denied", "GuaranteedState", baseline_id,
                                             "no such baseline");
         res.set_content(panel("Baseline not found."), "text/html; charset=utf-8");
         return;
-    }
-
-    // Read the live member set via the degrade-DISTINGUISHABLE twin
-    // (get_members_checked, not the plain get_members()) — this read is about
-    // to be written into a DURABLE enforced snapshot below, so a pool-lease
-    // timeout or query error here MUST abort the deploy, never persist an
-    // empty "[]" snapshot (a durable fleet-wide disarm of this Baseline).
-    // ADR-0055 (baseline_store.hpp get_members_checked doc).
-    auto members_result = baseline_store_->get_members_checked(baseline_id);
-    if (!members_result) {
+    case guardian::BaselineOpStatus::MemberReadDegraded:
+        // The member set about to be snapshotted could not be read: abort rather than persist an
+        // empty enforced set (ADR-0055).
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "degraded", "GuaranteedState", baseline_id,
-                                            "member read degraded: " + members_result.error());
+                                            "member read degraded: " + op.error);
         res.set_content(panel("Deploy failed: baseline store degraded, could not read the "
                               "current member set. Retry."),
                         "text/html; charset=utf-8");
         return;
-    }
-
-    // Mark deployed (lifecycle + deploy stamps). Re-deploy just refreshes them. Only the
-    // deploy's own columns are written (BaselineStore::mark_deployed), never the whole row read
-    // above, so a name or description change made since that read is not written back.
-    // Snapshot exactly the member set being deployed. This is now the AUTHORITATIVE
-    // enforced set: BaselineStore::deployed_member_rule_ids() (the push/reconcile
-    // gate) reads this snapshot, NOT the live member set — so deploying is the only
-    // act (Push-gated) that changes what the fleet enforces. The detail/list
-    // renderers diff live members against this to flag "members changed since last
-    // deploy — Re-deploy to apply" (baseline_members_drifted); re-deploy refreshes
-    // it, clearing the flag and converging the fleet to the new set. Format: a JSON
-    // array of rule_id strings (parsed back in baseline_store.cpp).
-    const std::string deployed_snapshot = nlohmann::json(*members_result).dump();
-    const auto session = auth_fn_(req, res);
-    if (!session)
+    case guardian::BaselineOpStatus::ActorUnavailable:
         return; // 401 written: the gate's credential is gone, so nothing is deployed
-    if (auto r = baseline_store_->mark_deployed(baseline_id, deployed_snapshot, session->username);
-        !r) {
+    default: // StoreFailure; the dashboard attaches no attempt hook
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "failure", "GuaranteedState", baseline_id,
-                                            "update failed: " + r.error());
-        res.set_content(panel("Deploy failed: " + html_escape(r.error())),
-                        "text/html; charset=utf-8");
+                                            "update failed: " + op.error);
+        res.set_content(panel("Deploy failed: " + html_escape(op.error)), "text/html; charset=utf-8");
         return;
     }
-
-    // Deploy changes the desired guard set WITHOUT mutating any rule, so bump the
-    // policy generation explicitly — otherwise the heartbeat reconcile (which keys
-    // off the generation to detect a stale agent) would never fire for a deploy.
-    if (store_)
-        store_->bump_policy_generation();
-
-    // Converge the fleet to the new deployed-Baseline union. Empty scope = all
-    // agents (management-group targeting deferred); full_sync so agents rebuild to
-    // exactly the deployed set — a Guard dropped from every deployed Baseline is
-    // thereby removed. The push reads the freshly-bumped generation.
-    int pushed = -1;
-    if (push_fn_)
-        pushed = push_fn_(/*scope=*/"", /*full_sync=*/true);
+    const int pushed = op.push_result;
 
     // Gate 2 LOW2: -2 is "a store read degraded" (a rule, deployed-set, tag, property or
     // group-membership read; distinct from -1 "not wired / other push failure"). The
@@ -1791,8 +1792,8 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     (void)detail::emit_behavioral_audit(
         audit_fn_, req, res, "guaranteed_state.baseline.deploy", degraded ? "degraded" : "success",
         "GuaranteedState", baseline_id,
-        b->name + " deployed fleet-wide (" + deploy +
-            ", members=" + std::to_string(baseline_store_->member_count(baseline_id)) + ")");
+        op.name + " deployed fleet-wide (" + deploy +
+            ", members=" + std::to_string(op.member_count) + ")");
 
     if (degraded)
         res.set_header(
@@ -1828,56 +1829,49 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
                         "text/html; charset=utf-8");
     };
 
-    if (!baseline_store_ || !baseline_store_->is_open())
-        return fail("Baseline store unavailable.");
-    auto b = baseline_store_->get_baseline(baseline_id);
-    if (!b)
-        return fail("Baseline not found.");
-
     auto get = [&](const std::string& k) -> std::string {
         return req.has_param(k) ? req.get_param_value(k) : std::string{};
     };
     const std::string name = get("name");
-    if (name.empty())
-        return fail("Name is required.");
 
-    // Resolve posted member-guard NAMES → rule_ids (same as create).
-    std::vector<std::string> member_ids;
-    if (store_ && store_->is_open()) {
-        std::unordered_map<std::string, std::string> name_to_id;
-        for (const auto& r : store_->list_rules().value_or(std::vector<GuaranteedStateRuleRow>{}))
-            name_to_id.emplace(r.name, r.rule_id);
-        std::string unknown;
-        const size_t n = req.get_param_value_count("guards");
-        for (size_t i = 0; i < n; ++i) {
-            const std::string gname = req.get_param_value("guards", i);
-            if (gname.empty())
-                continue;
-            if (auto it = name_to_id.find(gname); it != name_to_id.end())
-                member_ids.push_back(it->second);
-            else
-                unknown += (unknown.empty() ? "" : ", ") + gname;
-        }
-        if (!unknown.empty())
-            return fail("Unknown Guard(s): " + unknown + ". Pick from the dropdown.");
+    // The shared operation reads the Baseline first, then checks the name, resolves the posted
+    // Guard names and resolves the acting session; it then writes the rename only (the name and
+    // the updater: lifecycle, the deploy stamps and the snapshot stay as they are, and the
+    // description is left alone because the form has no description field) and replaces the
+    // members (a form with no `guards` field clears them).
+    auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_);
+    deps.resolve_members = [&] { return resolve_posted_guard_names(req, store_); };
+    deps.actor_fn = [&]() -> std::optional<std::string> {
+        const auto session = auth_fn_(req, res);
+        if (!session)
+            return std::nullopt;
+        return session->username;
+    };
+    guardian::BaselineWriteInput input;
+    input.name = name;
+    const auto op = guardian::update_baseline(deps, baseline_id, input);
+    switch (op.status) {
+    case guardian::BaselineOpStatus::Ok:
+        break;
+    case guardian::BaselineOpStatus::StoreUnavailable:
+    case guardian::BaselineOpStatus::Invalid:
+        return fail(op.error);
+    case guardian::BaselineOpStatus::NotFound:
+    case guardian::BaselineOpStatus::ReadDegraded:
+        return fail("Baseline not found."); // the form does not tell a store fault from a miss
+    case guardian::BaselineOpStatus::ActorUnavailable:
+        return; // as the Guard create: nothing is saved
+    case guardian::BaselineOpStatus::MembersFailedAfterWrite:
+        return fail("Saved name, but updating Guards failed: " + op.error);
+    default: // Conflict / StoreFailure; the dashboard attaches no attempt hook
+        return fail("Save failed: " + std::string(strip_conflict_prefix(op.error)));
     }
 
-    // Rename only: BaselineStore::rename_baseline writes just the name and the updater, so
-    // lifecycle, the deploy stamps and the snapshot stay as they are, and the description is
-    // left alone (the form has no description field, so an absent value must not wipe it).
-    const auto session = auth_fn_(req, res);
-    if (!session)
-        return; // as the Guard create: nothing is saved
-    if (auto r = baseline_store_->rename_baseline(baseline_id, name, std::nullopt, session->username);
-        !r)
-        return fail("Save failed: " + std::string(strip_conflict_prefix(r.error())));
-    if (auto r = baseline_store_->set_members(baseline_id, member_ids); !r)
-        return fail("Saved name, but updating Guards failed: " + r.error());
-
-    const bool deployed = b->lifecycle == kBaselineDeployed;
+    const size_t member_count = op.member_count;
+    const bool deployed = op.was_deployed;
     (void)detail::emit_behavioral_audit(
         audit_fn_, req, res, "guaranteed_state.baseline.update", "success", "GuaranteedState",
-        baseline_id, name + " (members=" + std::to_string(member_ids.size()) + ")");
+        baseline_id, name + " (members=" + std::to_string(member_count) + ")");
 
     // Member edits to a DEPLOYED baseline only reach agents on the next Re-deploy
     // (no generation bump here — the deferred Q-A behaviour). Nudge the operator.
@@ -1904,41 +1898,36 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
                msg + "</div></div><div class=\"gs-modal-footer\"><button type=\"button\" "
                "class=\"btn btn-secondary\" onclick=\"guardianCloseModal()\">Close</button></div></div>";
     };
-    if (!baseline_store_ || !baseline_store_->is_open()) {
+    // No actor hook: delete never resolves the session here.
+    const auto op = guardian::delete_baseline(dashboard_baseline_ops(baseline_store_, store_, push_fn_),
+                                              baseline_id);
+    switch (op.status) {
+    case guardian::BaselineOpStatus::Ok:
+        break;
+    case guardian::BaselineOpStatus::StoreUnavailable:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
                                             "denied", "GuaranteedState", baseline_id,
                                             "baseline store unavailable");
         res.set_content(panel("Baseline store unavailable."), "text/html; charset=utf-8");
         return;
-    }
-    auto b = baseline_store_->get_baseline(baseline_id);
-    if (!b) {
+    case guardian::BaselineOpStatus::NotFound:
+    case guardian::BaselineOpStatus::ReadDegraded:
+        // The dashboard does not tell a store fault from a missing Baseline here.
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
                                             "denied", "GuaranteedState", baseline_id,
                                             "no such baseline");
         res.set_content(panel("Baseline not found."), "text/html; charset=utf-8");
         return;
-    }
-    const bool was_deployed = b->lifecycle == kBaselineDeployed;
-    const std::string nm = b->name;
-    if (auto r = baseline_store_->delete_baseline(baseline_id); !r) {
+    default: // StoreFailure; the dashboard attaches no attempt hook
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
                                             "failure", "GuaranteedState", baseline_id,
-                                            "delete failed: " + r.error());
-        res.set_content(panel("Delete failed: " + html_escape(r.error())), "text/html; charset=utf-8");
+                                            "delete failed: " + op.error);
+        res.set_content(panel("Delete failed: " + html_escape(op.error)), "text/html; charset=utf-8");
         return;
     }
-
-    // If it was deployed, converge the fleet: bump generation + fleet-wide full_sync
-    // so its Guards are torn down where no other deployed Baseline still delivers
-    // them (the union recomputes without this Baseline's members).
-    int pushed = -1;
-    if (was_deployed) {
-        if (store_)
-            store_->bump_policy_generation();
-        if (push_fn_)
-            pushed = push_fn_(/*scope=*/"", /*full_sync=*/true);
-    }
+    const bool was_deployed = op.was_deployed;
+    const std::string nm = op.name;
+    const int pushed = op.push_result;
     // -2 is "a store read degraded": the Baseline IS deleted and the generation bumped,
     // so reconcile converges once the store heals, but the audit row must not claim a
     // reconciled fleet (mirrors the deploy action above). -1 (push not wired or failed)

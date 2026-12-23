@@ -1,0 +1,816 @@
+/**
+ * test_guardian_baseline_ops.cpp - the shared Guardian Baseline write operations
+ * (server/core/src/guardian_baseline_ops.{hpp,cpp}).
+ *
+ * Two groups:
+ *   - [parse]: parse_baseline_write, pure, no Postgres. Its bounds and strictness.
+ *   - [pg]: create / update / deploy / delete against real Baseline and Guard stores, one case or
+ *     more per BaselineOpStatus, plus the order of the hooks (actor_fn, attempt_fn,
+ *     resolve_members) against the reads and the first write.
+ *
+ * The dashboard fragment's own behaviour is pinned by the [characterization] cases in
+ * test_guardian_routes.cpp; this file tests the operations directly.
+ */
+
+#include "baseline_store.hpp"
+#include "guardian_baseline_ops.hpp"
+#include "guaranteed_state_store.hpp"
+#include "pg/pg_pool.hpp"
+#include "pg/pg_raii.hpp"
+#include "store_errors.hpp"
+#include "../test_helpers.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <libpq-fe.h>
+
+#include <nlohmann/json.hpp>
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace yuzu::server;
+using namespace yuzu::server::guardian;
+using nlohmann::json;
+using Status = BaselineOpStatus;
+
+namespace {
+
+yuzu::test::PgTestTemplate guardianstate_tpl{
+    "guardianstate", [](const std::string& dsn) {
+        yuzu::server::pg::PgPool pool{{.conninfo = dsn, .size = 1}};
+        GuaranteedStateStore store{pool};
+        if (!store.is_open())
+            throw std::runtime_error("guardianstate template: store failed to migrate");
+    }};
+
+yuzu::test::PgTestTemplate baselinestore_tpl{
+    "baselinestore", [](const std::string& dsn) {
+        yuzu::server::pg::PgPool pool{{.conninfo = dsn, .size = 1}};
+        BaselineStore store{pool};
+        if (!store.is_open())
+            throw std::runtime_error("baselinestore template: store failed to migrate");
+    }};
+
+GuaranteedStateRuleRow make_rule(std::string rule_id, std::string name) {
+    GuaranteedStateRuleRow r;
+    r.rule_id = std::move(rule_id);
+    r.name = std::move(name);
+    r.yaml_source = "apiVersion: yuzu.io/v1alpha1\nkind: GuaranteedStateRule\n";
+    r.version = 1;
+    r.enabled = true;
+    r.enforcement_mode = "enforce";
+    r.severity = "high";
+    r.os_target = "windows";
+    r.created_at = "2026-06-05T12:00:00Z";
+    r.updated_at = "2026-06-05T12:00:00Z";
+    r.created_by = "alice";
+    r.updated_by = "alice";
+    return r;
+}
+
+struct OpsHarness {
+    std::optional<yuzu::test::PostgresTestDb> gs_db;
+    std::optional<yuzu::server::pg::PgPool> gs_pool;
+    std::optional<yuzu::test::PostgresTestDb> bl_db;
+    std::optional<yuzu::server::pg::PgPool> bl_pool;
+    std::unique_ptr<GuaranteedStateStore> guards;
+    std::unique_ptr<BaselineStore> baselines;
+
+    int mutations{0};
+    std::vector<std::string> events; // hook calls, in order
+    std::vector<std::pair<std::string, bool>> pushes;
+    int push_result{3};
+    std::optional<std::string> actor{"alice"};
+    bool attempt_ok{true};
+
+    OpsHarness() {
+        if (yuzu::test::pg_admin_dsn_env() == nullptr)
+            SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
+        gs_db.emplace(guardianstate_tpl);
+        REQUIRE(gs_db->available());
+        gs_pool.emplace(yuzu::server::pg::PgPool::Options{.conninfo = gs_db->dsn(), .size = 4});
+        REQUIRE(gs_pool->valid());
+        guards = std::make_unique<GuaranteedStateStore>(*gs_pool);
+        REQUIRE(guards->is_open());
+        bl_db.emplace(baselinestore_tpl);
+        REQUIRE(bl_db->available());
+        bl_pool.emplace(yuzu::server::pg::PgPool::Options{.conninfo = bl_db->dsn(), .size = 4});
+        REQUIRE(bl_pool->valid());
+        baselines = std::make_unique<BaselineStore>(*bl_pool);
+        REQUIRE(baselines->is_open());
+        baselines->set_on_baseline_mutation([this] { ++mutations; });
+    }
+
+    BaselineOpsDeps deps() {
+        BaselineOpsDeps d;
+        d.baselines = baselines.get();
+        d.guards = guards.get();
+        d.push_fn = [this](const std::string& scope, bool full_sync) {
+            events.push_back("push");
+            pushes.emplace_back(scope, full_sync);
+            return push_result;
+        };
+        d.actor_fn = [this]() -> std::optional<std::string> {
+            events.push_back("actor");
+            return actor;
+        };
+        d.attempt_fn = [this] {
+            events.push_back("attempt");
+            return attempt_ok;
+        };
+        return d;
+    }
+
+    void seed_guard(const std::string& id) {
+        REQUIRE(guards->create_rule(make_rule(id, "Guard " + id)));
+    }
+
+    std::string seed_baseline(const std::string& name,
+                              const std::vector<std::string>& members = {}) {
+        Baseline b;
+        b.name = name;
+        b.description = "seed";
+        b.created_by = "seeder";
+        b.updated_by = "seeder";
+        auto id = baselines->create_baseline(b);
+        REQUIRE(id.has_value());
+        if (!members.empty())
+            REQUIRE(baselines->set_members(*id, members).has_value());
+        mutations = 0;
+        return *id;
+    }
+
+    void bl_exec(const std::string& sql) {
+        yuzu::server::pg::PgConn conn{PQconnectdb(bl_db->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult r{PQexec(conn.get(), sql.c_str())};
+        REQUIRE(r.ok());
+    }
+
+    void refuse_baseline_writes(const std::string& event) {
+        bl_exec(
+            "CREATE FUNCTION baseline_store.yuzu_test_refuse() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN RAISE EXCEPTION 'yuzu_test_refused'; END $$");
+        bl_exec("CREATE TRIGGER yuzu_test_refuse_trg BEFORE " + event +
+                " ON baseline_store.baselines FOR EACH ROW EXECUTE FUNCTION "
+                "baseline_store.yuzu_test_refuse()");
+    }
+
+    std::uint64_t generation() {
+        auto g = guards->current_policy_generation();
+        REQUIRE(g.has_value());
+        return *g;
+    }
+};
+
+BaselineWriteInput named(std::string n) {
+    BaselineWriteInput in;
+    in.name = std::move(n);
+    return in;
+}
+
+} // namespace
+
+// ── parse_baseline_write (no Postgres) ──────────────────────────────────────────────────────────
+
+TEST_CASE("parse_baseline_write accepts a full create body", "[guardian_baseline_ops][parse]") {
+    auto r = parse_baseline_write(
+        json{{"name", "Core"}, {"description", "d"}, {"member_rule_ids", {"a.b", "c_d-1"}}},
+        BaselineWriteMode::Create);
+    REQUIRE(r.has_value());
+    CHECK(*r->name == "Core");
+    CHECK(*r->description == "d");
+    CHECK(*r->member_rule_ids == std::vector<std::string>{"a.b", "c_d-1"});
+}
+
+TEST_CASE("parse_baseline_write: create needs a name, update needs one of the three",
+          "[guardian_baseline_ops][parse]") {
+    CHECK_FALSE(parse_baseline_write(json::object(), BaselineWriteMode::Create).has_value());
+    CHECK_FALSE(
+        parse_baseline_write(json{{"description", "x"}}, BaselineWriteMode::Create).has_value());
+    CHECK_FALSE(parse_baseline_write(json::object(), BaselineWriteMode::Update).has_value());
+    CHECK(parse_baseline_write(json{{"description", ""}}, BaselineWriteMode::Update).has_value());
+    CHECK(parse_baseline_write(json{{"member_rule_ids", json::array()}}, BaselineWriteMode::Update)
+              .has_value());
+    CHECK(parse_baseline_write(json{{"name", "n"}}, BaselineWriteMode::Update).has_value());
+}
+
+TEST_CASE("parse_baseline_write is strict about fields and types",
+          "[guardian_baseline_ops][parse]") {
+    auto unknown = parse_baseline_write(json{{"name", "n"}, {"lifecycle", "deployed"}},
+                                        BaselineWriteMode::Create);
+    REQUIRE_FALSE(unknown.has_value());
+    CHECK(unknown.error() == "unknown field: lifecycle");
+    CHECK_FALSE(parse_baseline_write(json::array(), BaselineWriteMode::Create).has_value());
+    CHECK_FALSE(parse_baseline_write(json("x"), BaselineWriteMode::Create).has_value());
+    CHECK_FALSE(parse_baseline_write(json{{"name", 5}}, BaselineWriteMode::Create).has_value());
+    CHECK_FALSE(
+        parse_baseline_write(json{{"name", nullptr}}, BaselineWriteMode::Create).has_value());
+    CHECK_FALSE(
+        parse_baseline_write(json{{"name", "n"}, {"description", 1}}, BaselineWriteMode::Create)
+            .has_value());
+    CHECK_FALSE(parse_baseline_write(json{{"name", "n"}, {"member_rule_ids", "a"}},
+                                     BaselineWriteMode::Create)
+                    .has_value());
+    CHECK_FALSE(parse_baseline_write(json{{"name", "n"}, {"member_rule_ids", {1}}},
+                                     BaselineWriteMode::Create)
+                    .has_value());
+}
+
+TEST_CASE("parse_baseline_write echoes an unknown field name only in printable, bounded form",
+          "[guardian_baseline_ops][parse]") {
+    json body{{"name", "n"}};
+    body[std::string("bad\nkey") + std::string(100, 'x')] = 1;
+    auto r = parse_baseline_write(body, BaselineWriteMode::Create);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().find('\n') == std::string::npos);
+    CHECK(r.error().size() < 100);
+}
+
+TEST_CASE("parse_baseline_write: name bounds", "[guardian_baseline_ops][parse]") {
+    CHECK(parse_baseline_write(json{{"name", std::string(200, 'a')}}, BaselineWriteMode::Create)
+              .has_value());
+    CHECK_FALSE(
+        parse_baseline_write(json{{"name", std::string(201, 'a')}}, BaselineWriteMode::Create)
+            .has_value());
+    CHECK_FALSE(parse_baseline_write(json{{"name", ""}}, BaselineWriteMode::Create).has_value());
+    // Bytes, not characters: 101 two-byte characters is 202 bytes.
+    std::string two_byte;
+    for (int i = 0; i < 101; ++i)
+        two_byte += "\xC3\xA9";
+    CHECK_FALSE(
+        parse_baseline_write(json{{"name", two_byte}}, BaselineWriteMode::Create).has_value());
+    CHECK_FALSE(
+        parse_baseline_write(json{{"name", "a\tb"}}, BaselineWriteMode::Create).has_value());
+    CHECK_FALSE(
+        parse_baseline_write(json{{"name", std::string("a\0b", 3)}}, BaselineWriteMode::Create)
+            .has_value());
+    CHECK(parse_baseline_write(json{{"name", "a b"}}, BaselineWriteMode::Create).has_value());
+}
+
+TEST_CASE("parse_baseline_write: description bounds", "[guardian_baseline_ops][parse]") {
+    CHECK(parse_baseline_write(json{{"name", "n"}, {"description", std::string(2048, 'd')}},
+                               BaselineWriteMode::Create)
+              .has_value());
+    CHECK_FALSE(parse_baseline_write(json{{"name", "n"}, {"description", std::string(2049, 'd')}},
+                                     BaselineWriteMode::Create)
+                    .has_value());
+    CHECK(parse_baseline_write(json{{"name", "n"}, {"description", ""}}, BaselineWriteMode::Create)
+              .has_value());
+}
+
+TEST_CASE("parse_baseline_write: member id list bounds", "[guardian_baseline_ops][parse]") {
+    json ok = json::array();
+    for (int i = 0; i < 500; ++i)
+        ok.push_back("r" + std::to_string(i));
+    CHECK(parse_baseline_write(json{{"name", "n"}, {"member_rule_ids", ok}},
+                               BaselineWriteMode::Create)
+              .has_value());
+    ok.push_back("one-too-many");
+    CHECK_FALSE(parse_baseline_write(json{{"name", "n"}, {"member_rule_ids", ok}},
+                                     BaselineWriteMode::Create)
+                    .has_value());
+
+    CHECK(parse_baseline_write(json{{"name", "n"}, {"member_rule_ids", {std::string(256, 'a')}}},
+                               BaselineWriteMode::Create)
+              .has_value());
+    CHECK_FALSE(
+        parse_baseline_write(json{{"name", "n"}, {"member_rule_ids", {std::string(257, 'a')}}},
+                             BaselineWriteMode::Create)
+            .has_value());
+    for (const char* bad : {"", "a b", "a/b", "a;b", "a\n", "\xC3\xA9", "a,b"})
+        CHECK_FALSE(parse_baseline_write(json{{"name", "n"}, {"member_rule_ids", {bad}}},
+                                         BaselineWriteMode::Create)
+                        .has_value());
+}
+
+TEST_CASE("baseline_op_status_name gives each status its own token",
+          "[guardian_baseline_ops][parse]") {
+    std::vector<std::string_view> seen;
+    for (auto s :
+         {Status::Ok, Status::StoreUnavailable, Status::ReadDegraded, Status::MemberReadDegraded,
+          Status::NotFound, Status::Invalid, Status::Conflict, Status::StoreFailure,
+          Status::MembersFailedAfterWrite, Status::ActorUnavailable, Status::AuditRefused}) {
+        const auto n = baseline_op_status_name(s);
+        CHECK_FALSE(n.empty());
+        CHECK(n != "unknown");
+        for (auto o : seen)
+            CHECK(o != n);
+        seen.push_back(n);
+    }
+}
+
+// ── create ──────────────────────────────────────────────────────────────────────────────────────
+
+TEST_CASE("create_baseline writes a draft with members and stamps the actor",
+          "[pg][guardian_baseline_ops][create]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    h.seed_guard("g2");
+    auto in = named("Core");
+    in.description = "the core set";
+    in.member_rule_ids = std::vector<std::string>{"g2", "g1", "g1"};
+    const auto r = create_baseline(h.deps(), in);
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.baseline_id.size() == 12);
+    CHECK(r.name == "Core");
+    CHECK(r.member_count == 3); // handed to the store, duplicates included
+    CHECK(r.members_written);
+    const auto b = h.baselines->get_baseline(r.baseline_id);
+    REQUIRE(b.has_value());
+    CHECK(b->lifecycle == kBaselineDraft);
+    CHECK(b->description == "the core set");
+    CHECK(b->created_by == "alice");
+    CHECK(b->updated_by == "alice");
+    CHECK(h.baselines->get_members(r.baseline_id) == std::vector<std::string>{"g1", "g2"});
+    CHECK(h.mutations == 0); // a draft create is silent
+    CHECK(h.pushes.empty());
+    CHECK(h.events == std::vector<std::string>{"actor", "attempt"});
+}
+
+TEST_CASE("create_baseline with no members and no description",
+          "[pg][guardian_baseline_ops][create]") {
+    OpsHarness h;
+    const auto r = create_baseline(h.deps(), named("Bare"));
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.member_count == 0);
+    CHECK_FALSE(r.members_written);
+    CHECK(h.baselines->get_baseline(r.baseline_id)->description.empty());
+}
+
+TEST_CASE("create_baseline: StoreUnavailable for a null or closed Baseline store, before any hook",
+          "[pg][guardian_baseline_ops][create]") {
+    OpsHarness h;
+    auto d = h.deps();
+    d.baselines = nullptr;
+    auto r = create_baseline(d, named("X"));
+    CHECK(r.status == Status::StoreUnavailable);
+    CHECK(r.error == "Baseline store unavailable.");
+    CHECK(h.events.empty());
+}
+
+TEST_CASE("create_baseline: Invalid for a missing or empty name, before the actor is resolved",
+          "[pg][guardian_baseline_ops][create]") {
+    OpsHarness h;
+    auto r = create_baseline(h.deps(), BaselineWriteInput{});
+    CHECK(r.status == Status::Invalid);
+    CHECK(r.error == "Name is required.");
+    r = create_baseline(h.deps(), named(""));
+    CHECK(r.status == Status::Invalid);
+    CHECK(h.events.empty());
+    CHECK(h.baselines->list_baselines().empty());
+}
+
+TEST_CASE("create_baseline: member ids that name no Guard are Invalid and listed, nothing written",
+          "[pg][guardian_baseline_ops][create]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    auto in = named("Core");
+    in.member_rule_ids = std::vector<std::string>{"g1", "nope", "nope", "gone"};
+    const auto r = create_baseline(h.deps(), in);
+    CHECK(r.status == Status::Invalid);
+    CHECK(r.unknown_rule_ids == std::vector<std::string>{"nope", "gone"});
+    CHECK(r.error == "Unknown rule id(s): nope, gone");
+    CHECK(h.events.empty()); // checked before the actor and the attempt row
+    CHECK(h.baselines->list_baselines().empty());
+}
+
+TEST_CASE("create_baseline: member ids with no Guard store wired are StoreUnavailable",
+          "[pg][guardian_baseline_ops][create]") {
+    OpsHarness h;
+    auto d = h.deps();
+    d.guards = nullptr;
+    auto in = named("Core");
+    in.member_rule_ids = std::vector<std::string>{"g1"};
+    CHECK(create_baseline(d, in).status == Status::StoreUnavailable);
+    in.member_rule_ids = std::vector<std::string>{}; // an empty list needs no Guard read
+    CHECK(create_baseline(d, in).status == Status::Ok);
+}
+
+TEST_CASE("create_baseline: a degraded Guard list read is ReadDegraded, nothing written",
+          "[pg][guardian_baseline_ops][create]") {
+    OpsHarness h;
+    h.gs_db->drop_now();
+    auto in = named("Core");
+    in.member_rule_ids = std::vector<std::string>{"g1"};
+    const auto r = create_baseline(h.deps(), in);
+    CHECK(r.status == Status::ReadDegraded);
+    CHECK(h.baselines->list_baselines().empty());
+}
+
+TEST_CASE("create_baseline: a resolver supplies the members and its error is Invalid",
+          "[pg][guardian_baseline_ops][create]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    auto d = h.deps();
+    d.resolve_members = [&]() -> std::expected<std::vector<std::string>, std::string> {
+        h.events.push_back("resolve");
+        return std::vector<std::string>{"g1"};
+    };
+    auto in = named("Core");
+    in.member_rule_ids =
+        std::vector<std::string>{"ignored"}; // the resolver wins; no existence check
+    const auto r = create_baseline(d, in);
+    REQUIRE(r.status == Status::Ok);
+    CHECK(h.baselines->get_members(r.baseline_id) == std::vector<std::string>{"g1"});
+    CHECK(h.events == std::vector<std::string>{"resolve", "actor", "attempt"});
+
+    h.events.clear();
+    d.resolve_members = [&]() -> std::expected<std::vector<std::string>, std::string> {
+        return std::unexpected(std::string("pick from the list"));
+    };
+    const auto bad = create_baseline(d, named("Other"));
+    CHECK(bad.status == Status::Invalid);
+    CHECK(bad.error == "pick from the list");
+    CHECK(h.events.empty());
+}
+
+TEST_CASE("create_baseline: a name already taken is Conflict with the store's text",
+          "[pg][guardian_baseline_ops][create]") {
+    OpsHarness h;
+    h.seed_baseline("Taken");
+    const auto r = create_baseline(h.deps(), named("Taken"));
+    CHECK(r.status == Status::Conflict);
+    CHECK(is_conflict_error(r.error));
+    CHECK(h.baselines->list_baselines().size() == 1);
+}
+
+TEST_CASE("create_baseline: a refused write is StoreFailure",
+          "[pg][guardian_baseline_ops][create]") {
+    OpsHarness h;
+    h.refuse_baseline_writes("INSERT");
+    const auto r = create_baseline(h.deps(), named("X"));
+    CHECK(r.status == Status::StoreFailure);
+    CHECK(r.error.find("yuzu_test_refused") != std::string::npos);
+}
+
+TEST_CASE("create_baseline: members failing after the row is written leaves the row",
+          "[pg][guardian_baseline_ops][create]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    h.bl_exec("DROP TABLE baseline_store.baseline_rules");
+    auto in = named("Core");
+    in.member_rule_ids = std::vector<std::string>{"g1"};
+    const auto r = create_baseline(h.deps(), in);
+    CHECK(r.status == Status::MembersFailedAfterWrite);
+    CHECK_FALSE(r.error.empty());
+    CHECK_FALSE(r.baseline_id.empty());
+    CHECK(h.baselines->get_baseline(r.baseline_id).has_value());
+}
+
+TEST_CASE("create_baseline: hook order, actor then attempt, both before the first write",
+          "[pg][guardian_baseline_ops][create]") {
+    OpsHarness h;
+    // No principal: nothing written and the attempt row is not written either.
+    h.actor = std::nullopt;
+    auto r = create_baseline(h.deps(), named("A"));
+    CHECK(r.status == Status::ActorUnavailable);
+    CHECK(h.events == std::vector<std::string>{"actor"});
+    CHECK(h.baselines->list_baselines().empty());
+
+    // An empty actor hook is also no principal.
+    h.events.clear();
+    auto d = h.deps();
+    d.actor_fn = nullptr;
+    CHECK(create_baseline(d, named("A")).status == Status::ActorUnavailable);
+
+    // The attempt row is refused: nothing written.
+    h.actor = "alice";
+    h.attempt_ok = false;
+    h.events.clear();
+    r = create_baseline(h.deps(), named("A"));
+    CHECK(r.status == Status::AuditRefused);
+    CHECK(h.events == std::vector<std::string>{"actor", "attempt"});
+    CHECK(h.baselines->list_baselines().empty());
+
+    // No attempt hook at all (the dashboard): proceeds.
+    d = h.deps();
+    d.attempt_fn = nullptr;
+    CHECK(create_baseline(d, named("A")).status == Status::Ok);
+}
+
+// ── update ──────────────────────────────────────────────────────────────────────────────────────
+
+TEST_CASE(
+    "update_baseline renames and replaces members, leaving a deployed baseline's deploy state",
+    "[pg][guardian_baseline_ops][update]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    h.seed_guard("g2");
+    const auto id = h.seed_baseline("Old", {"g1"});
+    REQUIRE(h.baselines->mark_deployed(id, R"(["g1"])", "bob").has_value());
+    h.mutations = 0;
+    const auto before = *h.baselines->get_baseline(id);
+
+    auto in = named("New");
+    in.member_rule_ids = std::vector<std::string>{"g2"};
+    const auto r = update_baseline(h.deps(), id, in);
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.name == "New");
+    CHECK(r.was_deployed);
+    CHECK(r.member_count == 1);
+    CHECK(r.members_written);
+    const auto after = *h.baselines->get_baseline(id);
+    CHECK(after.name == "New");
+    CHECK(after.description == "seed"); // no description in the input
+    CHECK(after.lifecycle == kBaselineDeployed);
+    CHECK(after.deployed_snapshot == before.deployed_snapshot);
+    CHECK(after.deployed_by == "bob");
+    CHECK(after.deployed_at == before.deployed_at);
+    CHECK(after.updated_by == "alice");
+    CHECK(h.baselines->get_members(id) == std::vector<std::string>{"g2"});
+    CHECK(h.mutations == 1);
+    CHECK(h.pushes.empty()); // an update never pushes
+    CHECK(h.events == std::vector<std::string>{"actor", "attempt"});
+}
+
+TEST_CASE("update_baseline: absent fields leave the stored values",
+          "[pg][guardian_baseline_ops][update]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    const auto id = h.seed_baseline("Keep", {"g1"});
+
+    BaselineWriteInput in;
+    in.description = "new text";
+    auto r = update_baseline(h.deps(), id, in);
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.name == "Keep");
+    CHECK(r.member_count == 0);
+    CHECK_FALSE(r.members_written);
+    auto b = *h.baselines->get_baseline(id);
+    CHECK(b.name == "Keep");
+    CHECK(b.description == "new text");
+    CHECK(h.baselines->get_members(id) == std::vector<std::string>{"g1"});
+
+    // An empty list is a replacement (clears), distinct from an absent one.
+    BaselineWriteInput clear;
+    clear.member_rule_ids = std::vector<std::string>{};
+    r = update_baseline(h.deps(), id, clear);
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.members_written);
+    CHECK(h.baselines->get_members(id).empty());
+}
+
+TEST_CASE("update_baseline: statuses before any write", "[pg][guardian_baseline_ops][update]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("B");
+
+    auto d = h.deps();
+    d.baselines = nullptr;
+    CHECK(update_baseline(d, id, named("X")).status == Status::StoreUnavailable);
+
+    auto r = update_baseline(h.deps(), "000000000000", named("X"));
+    CHECK(r.status == Status::NotFound);
+
+    r = update_baseline(h.deps(), id, named(""));
+    CHECK(r.status == Status::Invalid);
+    CHECK(r.error == "Name is required.");
+
+    r = update_baseline(h.deps(), id, BaselineWriteInput{});
+    CHECK(r.status == Status::Invalid);
+
+    auto in = named("X");
+    in.member_rule_ids = std::vector<std::string>{"nope"};
+    r = update_baseline(h.deps(), id, in);
+    CHECK(r.status == Status::Invalid);
+    CHECK(r.unknown_rule_ids == std::vector<std::string>{"nope"});
+
+    CHECK(h.events.empty()); // none of them reached the hooks
+    CHECK(h.baselines->get_baseline(id)->name == "B");
+    CHECK(h.mutations == 0);
+}
+
+TEST_CASE("update_baseline: a degraded Baseline read is ReadDegraded, not NotFound",
+          "[pg][guardian_baseline_ops][update]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("B");
+    h.bl_db->drop_now();
+    CHECK(update_baseline(h.deps(), id, named("X")).status == Status::ReadDegraded);
+}
+
+TEST_CASE("update_baseline: a name taken is Conflict, a refused write is StoreFailure",
+          "[pg][guardian_baseline_ops][update]") {
+    OpsHarness h;
+    h.seed_baseline("Taken");
+    const auto id = h.seed_baseline("Mine");
+    auto r = update_baseline(h.deps(), id, named("Taken"));
+    CHECK(r.status == Status::Conflict);
+    CHECK(h.baselines->get_baseline(id)->name == "Mine");
+
+    h.refuse_baseline_writes("UPDATE");
+    r = update_baseline(h.deps(), id, named("Fresh"));
+    CHECK(r.status == Status::StoreFailure);
+    CHECK(r.error.find("yuzu_test_refused") != std::string::npos);
+}
+
+TEST_CASE("update_baseline: members failing after the rename keeps the rename",
+          "[pg][guardian_baseline_ops][update]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    const auto id = h.seed_baseline("Old");
+    h.bl_exec("DROP TABLE baseline_store.baseline_rules");
+    auto in = named("New");
+    in.member_rule_ids = std::vector<std::string>{"g1"};
+    const auto r = update_baseline(h.deps(), id, in);
+    CHECK(r.status == Status::MembersFailedAfterWrite);
+    CHECK(h.baselines->get_baseline(id)->name == "New");
+}
+
+TEST_CASE("update_baseline: actor and attempt hooks run after the reads and before the write",
+          "[pg][guardian_baseline_ops][update]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Old");
+    h.actor = std::nullopt;
+    CHECK(update_baseline(h.deps(), id, named("New")).status == Status::ActorUnavailable);
+    CHECK(h.baselines->get_baseline(id)->name == "Old");
+
+    h.actor = "alice";
+    h.attempt_ok = false;
+    h.events.clear();
+    CHECK(update_baseline(h.deps(), id, named("New")).status == Status::AuditRefused);
+    CHECK(h.events == std::vector<std::string>{"actor", "attempt"});
+    CHECK(h.baselines->get_baseline(id)->name == "Old");
+    CHECK(h.mutations == 0);
+}
+
+// ── deploy ──────────────────────────────────────────────────────────────────────────────────────
+
+TEST_CASE("deploy_baseline snapshots the members, marks deployed, bumps the generation and pushes",
+          "[pg][guardian_baseline_ops][deploy]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    h.seed_guard("g2");
+    const auto id = h.seed_baseline("Core", {"g2", "g1"});
+    const auto gen = h.generation();
+
+    const auto r = deploy_baseline(h.deps(), id);
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.name == "Core");
+    CHECK(r.push_result == 3);
+    CHECK(r.member_count == 2);
+    const auto b = *h.baselines->get_baseline(id);
+    CHECK(b.lifecycle == kBaselineDeployed);
+    CHECK(b.deployed_snapshot == R"(["g1","g2"])");
+    CHECK(b.deployed_by == "alice");
+    CHECK(b.description == "seed");
+    CHECK(h.generation() == gen + 1);
+    REQUIRE(h.pushes.size() == 1);
+    CHECK(h.pushes[0].first.empty());
+    CHECK(h.pushes[0].second);
+    CHECK(h.mutations == 1);
+    // The first write follows both hooks; the push follows the write.
+    CHECK(h.events == std::vector<std::string>{"actor", "attempt", "push"});
+}
+
+TEST_CASE("deploy_baseline: a push that did not run still deploys",
+          "[pg][guardian_baseline_ops][deploy]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Core");
+    auto d = h.deps();
+    d.push_fn = nullptr;
+    auto r = deploy_baseline(d, id);
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.push_result == -1);
+    CHECK(h.baselines->get_baseline(id)->deployed_snapshot == "[]"); // an empty set deploys
+
+    h.push_result = -2;
+    r = deploy_baseline(h.deps(), id);
+    CHECK(r.status == Status::Ok);
+    CHECK(r.push_result == -2);
+}
+
+TEST_CASE("deploy_baseline: statuses before any write", "[pg][guardian_baseline_ops][deploy]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Core");
+    const auto gen = h.generation();
+
+    auto d = h.deps();
+    d.baselines = nullptr;
+    CHECK(deploy_baseline(d, id).status == Status::StoreUnavailable);
+    CHECK(deploy_baseline(h.deps(), "000000000000").status == Status::NotFound);
+
+    h.bl_exec("DROP TABLE baseline_store.baseline_rules");
+    const auto r = deploy_baseline(h.deps(), id);
+    CHECK(r.status == Status::MemberReadDegraded);
+    CHECK_FALSE(r.error.empty());
+    CHECK(h.events.empty()); // the reads precede the hooks
+    CHECK(h.baselines->get_baseline(id)->lifecycle == kBaselineDraft);
+    CHECK(h.generation() == gen);
+    CHECK(h.pushes.empty());
+}
+
+TEST_CASE("deploy_baseline: a degraded Baseline read is ReadDegraded",
+          "[pg][guardian_baseline_ops][deploy]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Core");
+    h.bl_db->drop_now();
+    CHECK(deploy_baseline(h.deps(), id).status == Status::ReadDegraded);
+}
+
+TEST_CASE("deploy_baseline: no principal, a refused attempt row and a refused write leave nothing "
+          "deployed",
+          "[pg][guardian_baseline_ops][deploy]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Core");
+    const auto gen = h.generation();
+
+    h.actor = std::nullopt;
+    CHECK(deploy_baseline(h.deps(), id).status == Status::ActorUnavailable);
+    h.actor = "alice";
+    h.attempt_ok = false;
+    CHECK(deploy_baseline(h.deps(), id).status == Status::AuditRefused);
+    h.attempt_ok = true;
+    h.refuse_baseline_writes("UPDATE");
+    const auto r = deploy_baseline(h.deps(), id);
+    CHECK(r.status == Status::StoreFailure);
+    CHECK(r.error.find("yuzu_test_refused") != std::string::npos);
+
+    CHECK(h.baselines->get_baseline(id)->lifecycle == kBaselineDraft);
+    CHECK(h.generation() == gen); // a failed deploy does not bump
+    CHECK(h.pushes.empty());
+    CHECK(h.mutations == 0);
+}
+
+// ── delete ──────────────────────────────────────────────────────────────────────────────────────
+
+TEST_CASE("delete_baseline of a draft neither bumps the generation nor pushes",
+          "[pg][guardian_baseline_ops][delete]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Draft");
+    const auto gen = h.generation();
+    const auto r = delete_baseline(h.deps(), id);
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.name == "Draft");
+    CHECK_FALSE(r.was_deployed);
+    CHECK(r.push_result == -1);
+    CHECK_FALSE(h.baselines->get_baseline(id).has_value());
+    CHECK(h.generation() == gen);
+    CHECK(h.pushes.empty());
+    CHECK(h.mutations == 1);
+    // Delete has no actor: only the attempt hook runs.
+    CHECK(h.events == std::vector<std::string>{"attempt"});
+}
+
+TEST_CASE("delete_baseline of a deployed baseline converges the fleet",
+          "[pg][guardian_baseline_ops][delete]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Live");
+    REQUIRE(h.baselines->mark_deployed(id, "[]", "bob").has_value());
+    const auto gen = h.generation();
+    h.push_result = 2;
+    const auto r = delete_baseline(h.deps(), id);
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.was_deployed);
+    CHECK(r.push_result == 2);
+    CHECK(h.generation() == gen + 1);
+    REQUIRE(h.pushes.size() == 1);
+    CHECK(h.pushes[0].second);
+    CHECK(h.events == std::vector<std::string>{"attempt", "push"});
+
+    // No push wired: the delete still succeeds and reports no push.
+    const auto id2 = h.seed_baseline("Live2");
+    REQUIRE(h.baselines->mark_deployed(id2, "[]", "bob").has_value());
+    auto d = h.deps();
+    d.push_fn = nullptr;
+    d.guards = nullptr; // and no Guard store to bump
+    const auto r2 = delete_baseline(d, id2);
+    CHECK(r2.status == Status::Ok);
+    CHECK(r2.push_result == -1);
+}
+
+TEST_CASE("delete_baseline: statuses and a refused attempt row write nothing",
+          "[pg][guardian_baseline_ops][delete]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("B");
+
+    auto d = h.deps();
+    d.baselines = nullptr;
+    CHECK(delete_baseline(d, id).status == Status::StoreUnavailable);
+    CHECK(delete_baseline(h.deps(), "000000000000").status == Status::NotFound);
+
+    h.attempt_ok = false;
+    h.events.clear();
+    CHECK(delete_baseline(h.deps(), id).status == Status::AuditRefused);
+    CHECK(h.events == std::vector<std::string>{"attempt"});
+    CHECK(h.baselines->get_baseline(id).has_value());
+
+    h.attempt_ok = true;
+    h.refuse_baseline_writes("DELETE");
+    const auto r = delete_baseline(h.deps(), id);
+    CHECK(r.status == Status::StoreFailure);
+    CHECK(h.baselines->get_baseline(id).has_value());
+    CHECK(h.pushes.empty());
+}
+
+TEST_CASE("delete_baseline: a degraded Baseline read is ReadDegraded",
+          "[pg][guardian_baseline_ops][delete]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("B");
+    h.bl_db->drop_now();
+    CHECK(delete_baseline(h.deps(), id).status == Status::ReadDegraded);
+}

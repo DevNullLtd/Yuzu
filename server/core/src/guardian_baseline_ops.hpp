@@ -1,0 +1,93 @@
+#pragma once
+
+/// @file guardian_baseline_ops.hpp
+/// The store sequences of the four Guardian Baseline write actions (create, update, deploy,
+/// delete), shared by every surface that performs them. Core only: no httplib, no MCP.
+///
+/// What stays in each surface: its gates (authentication, permission, step-up, same-site), its
+/// audit emission and its rendering. What lives here: the order of the reads and writes against
+/// `BaselineStore` and `GuaranteedStateStore`, and the status each step maps to. The dashboard
+/// fragment (`guardian_routes.cpp`) calls these today; the REST and MCP twins call the same
+/// functions.
+///
+/// Hooks (all optional members of `BaselineOpsDeps`, built per request by the caller):
+///   - `actor_fn` is called lazily, once, at the point just before the first write, after every
+///     read and validation. An empty result is `ActorUnavailable` and nothing is written. The
+///     dashboard's closure runs its authentication function there, so a session that has gone
+///     away is noticed at the same moment as before. Delete never calls it. An empty `actor_fn`
+///     on create, update or deploy is `ActorUnavailable` too.
+///   - `attempt_fn` is called after `actor_fn` and before the first write. Returning false is
+///     `AuditRefused` and nothing is written. The dashboard leaves it empty; a twin passes the
+///     writer of its `attempted` audit row.
+///   - `resolve_members` supplies the member set for a create or an update, in place of
+///     `BaselineWriteInput::member_rule_ids`. It is called after the store and name checks. The
+///     dashboard uses it because its form posts Guard names that it resolves to rule ids itself;
+///     an `unexpected` text becomes `Invalid` with that text. When it is set, the input's own
+///     member list is ignored and the existence check below is skipped (the resolver already read
+///     the Guard list). When it is empty and the input has member ids, each id must name a Guard
+///     in `guards` or the operation is `Invalid` with `unknown_rule_ids` set.
+
+#include "guardian_baseline_ops_types.hpp"
+
+#include <nlohmann/json_fwd.hpp>
+
+#include <expected>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace yuzu::server {
+class BaselineStore;
+class GuaranteedStateStore;
+} // namespace yuzu::server
+
+namespace yuzu::server::guardian {
+
+struct BaselineOpsDeps {
+    /// Required. A null or closed store is `StoreUnavailable`.
+    BaselineStore* baselines{nullptr};
+    /// Used to check twin-supplied member ids and to bump the policy generation on a deploy or a
+    /// delete of a deployed Baseline. Null skips the bump, as the dashboard does today.
+    GuaranteedStateStore* guards{nullptr};
+    /// The fleet push (scope, full_sync) -> agent count, or negative on failure. Empty means "not
+    /// wired": a deploy or a delete of a deployed Baseline reports push_result -1.
+    std::function<int(const std::string& scope, bool full_sync)> push_fn;
+    std::function<std::optional<std::string>()> actor_fn;
+    std::function<bool()> attempt_fn;
+    std::function<std::expected<std::vector<std::string>, std::string>()> resolve_members;
+};
+
+/// Create a draft Baseline. The name is required and non-empty.
+BaselineOpResult create_baseline(const BaselineOpsDeps& deps, const BaselineWriteInput& input);
+
+/// Update a Baseline's name, description and members. Writes only the columns of the update
+/// (`BaselineStore::rename_baseline`), so a deployed Baseline keeps its snapshot, lifecycle and
+/// deploy stamps; changed members reach agents only after a deploy. An absent name keeps the
+/// stored name (the row read just before is written back as the name); an absent description
+/// keeps the stored description; an absent member list keeps the members. Input with no name,
+/// description or member list (and no resolver) is `Invalid`.
+BaselineOpResult update_baseline(const BaselineOpsDeps& deps, const std::string& baseline_id,
+                                 const BaselineWriteInput& input);
+
+/// Deploy a Baseline fleet-wide: snapshot the live members as the enforced set, mark it
+/// deployed, bump the policy generation and run a full-sync push. The push result is in
+/// `push_result`; a deploy whose push did not run or failed is still `Ok`.
+BaselineOpResult deploy_baseline(const BaselineOpsDeps& deps, const std::string& baseline_id);
+
+/// Delete a Baseline. When it was deployed, also bump the policy generation and run a full-sync
+/// push (`was_deployed`, `push_result`).
+BaselineOpResult delete_baseline(const BaselineOpsDeps& deps, const std::string& baseline_id);
+
+enum class BaselineWriteMode { Create, Update };
+
+/// Pure parse and bounds check of a twin request body. Strict: an unknown field is refused.
+/// Fields: `name` (string, 1..kBaselineNameMaxBytes bytes, no byte below 0x20), `description`
+/// (string, at most kBaselineDescriptionMaxBytes bytes), `member_rule_ids` (array of at most
+/// kBaselineMemberIdsMax strings, each [A-Za-z0-9._-]{1,kBaselineMemberIdMaxBytes}). Create
+/// requires `name`; update requires at least one of the three. The error is a plain sentence a
+/// surface can put in a 400 / invalid-params message. Does not touch any store.
+std::expected<BaselineWriteInput, std::string> parse_baseline_write(const nlohmann::json& body,
+                                                                    BaselineWriteMode mode);
+
+} // namespace yuzu::server::guardian
