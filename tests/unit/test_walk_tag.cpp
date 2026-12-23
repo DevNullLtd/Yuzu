@@ -743,3 +743,21 @@ TEST_CASE("walk tag leg: a binding whose volume differs from the write stamp's d
     CHECK(ag::walk_tag_lead_of(read, leg.first, binding, key).kind == WalkTagKind::lead);
     CHECK(ag::walk_tag_lead_of(read, leg.first, ag::tag_binding_of(leg.first), key).kind == WalkTagKind::mismatch);
 }
+
+TEST_CASE("walk tag: the confirming hash's allowance is zero past the outer wait's end and never more than the "
+          "deadline",
+          "[walk_tag][agent]") {
+    using std::chrono::milliseconds;
+    // nothing left (or past the end): no hash starts
+    static_assert(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{0}) == milliseconds{0});
+    static_assert(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{-1}) == milliseconds{0});
+    static_assert(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{-60000}) == milliseconds{0});
+    // less left than the deadline: what is left
+    static_assert(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{1}) == milliseconds{1});
+    static_assert(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{6999}) == milliseconds{6999});
+    // as much as or more than the deadline: the deadline
+    static_assert(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{7000}) == milliseconds{7000});
+    static_assert(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{60000}) == milliseconds{7000});
+    CHECK(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{3000}) == milliseconds{3000});
+    CHECK(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{0}) == milliseconds::zero());
+}

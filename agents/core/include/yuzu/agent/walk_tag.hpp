@@ -356,6 +356,17 @@ void run_walk_tag_leg(WalkHashRead& out, const Key& key, const yuzu::shared::fil
 /// The longest one tag attribute call (a read or a write) is given, on either system: one allowance.
 inline constexpr std::chrono::milliseconds kWalkTagCallDeadline = win::kFileEaDeadline;
 
+/// What the confirming hash may take, on a system whose leg runs it in the same worker as the tag write: the walk's
+/// `deadline`, and never more than what is `left` of the call's outer wait. Zero when nothing is left: no hash
+/// starts past the outer wait's end, so a worker whose tag call stalled frees the volume's hash slot as soon as the OS
+/// returns (ADR-3008 D2) and its answer is a `timeout` that drops the digest.
+[[nodiscard]] constexpr std::chrono::milliseconds walk_confirm_allowance(std::chrono::milliseconds deadline,
+                                                                         std::chrono::milliseconds left) noexcept {
+    if (left <= std::chrono::milliseconds::zero())
+        return std::chrono::milliseconds::zero();
+    return deadline < left ? deadline : left;
+}
+
 /// The outer wait of a walk's stamp read (ADR-3008 D6: the outer wait covers the inner calls it makes): the walk's
 /// `deadline`, and with a tag read the tag call's own deadline on top.
 [[nodiscard]] constexpr std::chrono::milliseconds walk_stamp_wait(std::chrono::milliseconds deadline,
