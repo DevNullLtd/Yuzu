@@ -182,6 +182,8 @@ TEST_CASE("list_networks_answer: the caps answer CONSTRAINED, the interface cap 
     const auto n = list_networks_answer(net_cut);
     CHECK(n.rows.size() == 1);
     REQUIRE(n.status.has_value());
+    CHECK(n.status->status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(n.status->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     CHECK(n.status->provenance == "wifi:wlan_network_cap");
 
     auto both = net_cut;
@@ -189,7 +191,23 @@ TEST_CASE("list_networks_answer: the caps answer CONSTRAINED, the interface cap 
     const auto b = list_networks_answer(both);
     REQUIRE(b.status.has_value());
     CHECK(b.status->status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(b.status->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     CHECK(b.status->provenance == "wifi:wlan_interface_cap");
+}
+
+TEST_CASE("list_networks_answer: a failed interface beside a cap names the failure",
+          "[wifi][win]") {
+    auto r = completed();
+    r.interfaces_truncated = true;
+    r.interfaces.push_back(failing_list(1168));
+    r.interfaces.push_back(listed({net("home", 80, 7)}));
+    r.interfaces.back().truncated = true;
+    const auto a = list_networks_answer(r);
+    CHECK(a.rows == Rows{"wifi|home|80|WPA2-PSK|Infrastructure|false"});
+    REQUIRE(a.status.has_value());
+    CHECK(a.status->status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(a.status->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(a.status->provenance == "wifi:wlan_get_available_network_list_failed");
 }
 
 TEST_CASE("list_networks_answer: an SSID holding a pipe or newline cannot shift a column",
@@ -305,6 +323,7 @@ TEST_CASE("connected_answer: a cut interface list with no connected interface is
                          "(more wireless interfaces than the read keeps)|0|none|none|-|-"});
     REQUIRE(a.status.has_value());
     CHECK(a.status->status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(a.status->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     CHECK(a.status->provenance == "wifi:wlan_interface_cap");
 
     // A connected interface found in the kept part is an observation; the cap is still stated.
@@ -312,7 +331,18 @@ TEST_CASE("connected_answer: a cut interface list with no connected interface is
     const auto b = connected_answer(r);
     CHECK(b.rows == Rows{"connected|home|80|WPA2-PSK|AA:BB:CC:0D:0E:0F|Intel AX200|6|-"});
     REQUIRE(b.status.has_value());
+    CHECK(b.status->status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(b.status->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     CHECK(b.status->provenance == "wifi:wlan_interface_cap");
+
+    // A failed query beside the cap names the failure: the failure outranks the cap.
+    r.interfaces.push_back(failed_connected_iface(5));
+    const auto c = connected_answer(r);
+    CHECK(c.rows == Rows{"connected|home|80|WPA2-PSK|AA:BB:CC:0D:0E:0F|Intel AX200|6|-"});
+    REQUIRE(c.status.has_value());
+    CHECK(c.status->status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(c.status->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(c.status->provenance == "wifi:wlan_query_interface_failed");
 }
 
 TEST_CASE("connected_answer: an SSID or adapter name holding a pipe or newline cannot shift a "
