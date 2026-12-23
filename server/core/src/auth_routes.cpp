@@ -253,7 +253,8 @@ std::string approval_gated_remediation(std::string_view securable_type, std::str
                                        const AuthRoutes::ApprovalGatedToolsFn& tools_for_pair) {
     // The three Guardian routes that admit an audit-only call without a ticket. A refused call on
     // one of them held an enforce rule, an audit rule outside the lists, an empty set (nothing to
-    // store) or a rule id a deployed Baseline still lists; there is no ticket flow on the
+    // store), an unarmable Baseline, an edit of a Baseline holding a non-admitted rule, a rule id a
+    // deployed Baseline still lists, or a principal without Read; there is no ticket flow on the
     // route for it. A failed store read is answered 503 before this text is reached.
     if (securable_type == "GuaranteedState" && guardian::is_audit_only_route(method, path))
         return "this call is approval-gated for the supervised MCP tier and this route has no "
@@ -261,7 +262,9 @@ std::string approval_gated_remediation(std::string_view securable_type, std::str
                "creates or stores is an audit-mode rule on an ordinary target, meaning a "
                "registry value, service or file path on the server's exact lists; this call held "
                "an enforce-mode rule, an audit rule whose target is not on those lists (or a file "
-               "hash), an empty set, or a new rule under an id a deployed Baseline still lists. "
+               "hash), an empty set, a Baseline with no enabled rule that can be armed, an edit of a "
+               "Baseline that holds a rule outside those terms, a new rule under an id a deployed "
+               "Baseline still lists, or it came from a principal without GuaranteedState:Read. "
                "Use audit-mode rules on ordinary targets or a credential without an MCP tier; a "
                "rule create or update (not the Baseline routes, which have no MCP twin) can "
                "instead use the MCP tools create_guardian_rule and update_guardian_rule "

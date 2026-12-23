@@ -78,6 +78,7 @@
 #include "app_usage_read_model.hpp"        // AppUsageModel, app_usage_json (Rule 1 shared builder)
 #include "app_usage_store.hpp"            // get_agent_app_usage (wave 7 PR7.2 projection)
 #include "rbac_store.hpp"                 // rbac_enforcement_in_effect (#1717 fail-closed SLE gate)
+#include "guardian_policy_write_lock.hpp"
 #include "guardian_rule_error.hpp" // guardian_rule_error_is_store_fault
 #include "mgmt_group_agent_known.hpp" // lookup_agent_known: the add-member `agent_known` audit flag, REST and MCP
 #include "mgmt_group_body_shape.hpp"      // update-body field set (REST PUT, MCP update)
@@ -23115,7 +23116,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 // `existing_rule` is the row `updated` was merged from: the store lands the write
                 // only while the stored rule still equals it (#8952 D-up-1, D-up-2); a stale read
                 // is a conflict answered below as invalid params, never a silent overwrite.
-                auto result = guaranteed_state_store->update_rule(updated, &existing_rule);
+                const auto result = [&] {
+                    const std::lock_guard lock(guardian::policy_write_mutex());
+                    return guaranteed_state_store->update_rule(updated, &existing_rule);
+                }();
                 if (!result) {
                     if (guardian_rule_error_is_store_fault(result.error())) {
                         spdlog::warn("guaranteed_state.rule.update store failure: {}",

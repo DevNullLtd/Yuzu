@@ -72,7 +72,7 @@
 /// `imprint.find` request names (`digests`), which say what the operator is hunting for. They are erased
 /// from the execution record (every create-before-dispatch site calls the redactor below) and
 /// refused in a schedule exactly like the secrets above; every approval's bound subject leaves them
-/// out too, at any depth (`redact_tool_args_for_ticket`, so a direct `execute_instruction`, a
+/// out too (except `create_result_set`, which binds a marker), at any depth (`redact_tool_args_for_ticket`, so a direct `execute_instruction`, a
 /// bundle step and a definition run alike; `approval_continuation.hpp`'s `ticket_subject` is the
 /// covered rows' own form of the same rule). They are deliberately NOT in
 /// `kRedactedInstructionParamKeys`: that list is the SECRET classification, and four other
@@ -250,8 +250,8 @@ namespace detail {
 /// mint, never fall back to the raw arguments. `*over_depth` (optional) is set when the cause is
 /// the caller's nesting (a request fault, not retryable) rather than a digest fault.
 ///
-/// An unretained key (`kUnretainedInstructionParamKeys`) is erased at any depth, so two calls that
-/// differ only in the resume token bind one subject and the token is never stored.
+/// An unretained key (`kUnretainedInstructionParamKeys`) is erased at any depth (`create_result_set`
+/// binds a marker of it instead), so two calls that differ only in the resume token bind one subject and the token is never stored.
 ///
 /// SCOPE OF THE REDACTION: keys are matched in the JSON structure. A secret embedded as text
 /// INSIDE a string value (a JSON or YAML document passed as one string argument) is NOT parsed:

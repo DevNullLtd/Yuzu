@@ -214,6 +214,9 @@ struct Harness {
     std::vector<AuditRecord> audit_log;
     /// Runs on every audit call before the row is stored: lets a test change state in the window
     /// between a handler's first look and its write (an `attempted` row is written right there).
+    std::function<void(const std::string& result)> on_audit;
+    /// Runs once on the next session look-up, then is cleared.
+    std::function<void()> on_auth;
     // `audit_ok=false` models an audit store that cannot persist (the row is lost and
     // the seam returns false); `audit_throws` models a sink that throws.
     bool audit_ok{true};
@@ -269,6 +272,8 @@ struct Harness {
         auto auth_fn = [this](const httplib::Request&,
                               httplib::Response&) -> std::optional<auth::Session> {
             ++auth_calls;
+            if (on_auth)
+                std::exchange(on_auth, {})();
             if (session_user.empty() || (auth_live_calls >= 0 && auth_calls > auth_live_calls))
                 return std::nullopt;
             auth::Session s;
@@ -315,6 +320,8 @@ struct Harness {
                                const std::string& result, const std::string&,
                                const std::string& target_id, const std::string& detail) -> bool {
             ++audit_attempts;
+            if (on_audit)
+                on_audit(result);
             if (audit_throws)
                 throw std::runtime_error("audit sink down");
             if (!audit_ok)
@@ -3289,4 +3296,94 @@ TEST_CASE("audit-only fragments: a caller without GuaranteedState:Read is not ad
         CHECK(res->status == 403);
     }
     CHECK(h.baselines->list_baselines().empty());
+}
+
+// ── the admission is judged again under the write lock ───────────────────────────────────────────
+// The `attempted` audit row is written between the admission and the write, so a hook there changes
+// the stores exactly in that window.
+
+TEST_CASE("audit-only fragments: a Guard that stops being audit-only after the admission is not "
+          "saved",
+          "[pg][guardian_routes][baseline][audit_only][security]") {
+    Harness h;
+    h.mirror_supervised_gate = true;
+    h.session_mcp_tier = "supervised";
+    h.seed_rule(make_audit_rule("a1", "AuditOne"));
+    h.seed_rule(make_audit_rule("a2", "AuditTwo", "SOFTWARE\\Policies\\Microsoft\\Windows Defender",
+                                "PUAProtection"));
+    h.seed_baseline("bl-ok", "BLOk", {"a1"});
+    h.on_audit = [&h](const std::string& result) {
+        if (result != "attempted")
+            return;
+        auto rule = h.store->get_rule("a2");
+        REQUIRE(rule);
+        REQUIRE(*rule);
+        const auto read = **rule;
+        (*rule)->enforcement_mode = "enforce";
+        REQUIRE(h.store->update_rule(**rule, &read));
+    };
+
+    auto create = h.sink.dispatch("POST", "/fragments/guardian/baselines", "name=BL2&guards=AuditTwo",
+                                  "application/x-www-form-urlencoded");
+    REQUIRE(create != nullptr);
+    CHECK(create->body.find("Baseline created") == std::string::npos);
+    CHECK(h.baselines->list_baselines().size() == 1);
+    CHECK(h.audit_count("guaranteed_state.baseline.create", "failure") == 1);
+}
+
+TEST_CASE("audit-only fragments: a member that becomes enforced after the admission is not dropped",
+          "[pg][guardian_routes][baseline][audit_only][security]") {
+    Harness h;
+    h.mirror_supervised_gate = true;
+    h.session_mcp_tier = "supervised";
+    h.seed_rule(make_audit_rule("a1", "AuditOne"));
+    h.seed_rule(make_audit_rule("e1", "EnforceOne", "SYSTEM\\CurrentControlSet\\Control\\Lsa",
+                                "RunAsPPL", "enforce"));
+    h.seed_baseline("bl-ok", "BLOk", {"a1"});
+    h.on_audit = [&h](const std::string& result) {
+        if (result == "attempted")
+            REQUIRE(h.baselines->set_members("bl-ok", {"a1", "e1"}));
+    };
+
+    auto edit = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-ok",
+                                "name=Renamed&guards=AuditOne", "application/x-www-form-urlencoded");
+    REQUIRE(edit != nullptr);
+    CHECK(h.baselines->get_baseline("bl-ok")->name == "BLOk");
+    CHECK(h.baselines->get_members("bl-ok").size() == 2);
+    CHECK(h.audit_count("guaranteed_state.baseline.update", "failure") == 1);
+}
+
+TEST_CASE("deploy_baseline keeps a rename saved while the deploy was running",
+          "[pg][guardian_routes][baseline][deploy]") {
+    Harness h;
+    h.seed_rule(make_audit_rule("a1", "AuditOne"));
+    h.seed_baseline("bl1", "Before", {"a1"});
+    // The deploy reads the session after it has read the Baseline and before it writes.
+    h.on_auth = [&h] {
+        REQUIRE(h.baselines->update_name_and_members("bl1", "After", "bob", {"a1"}));
+    };
+
+    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+                               "application/x-www-form-urlencoded");
+    REQUIRE(res != nullptr);
+    auto bl = h.baselines->get_baseline("bl1");
+    REQUIRE(bl);
+    CHECK(bl->lifecycle == kBaselineDeployed);
+    CHECK(bl->name == "After");
+}
+
+TEST_CASE("audit-only fragments: a caller without GuaranteedState:Read cannot edit either",
+          "[pg][guardian_routes][baseline][audit_only][security]") {
+    Harness h;
+    h.mirror_supervised_gate = true;
+    h.session_mcp_tier = "supervised";
+    h.seed_rule(make_audit_rule("a1", "AuditOne"));
+    h.seed_baseline("bl-ok", "BLOk", {"a1"});
+    h.denied.insert("GuaranteedState:Read");
+
+    auto edit = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl-ok",
+                                "name=Renamed&guards=AuditOne", "application/x-www-form-urlencoded");
+    REQUIRE(edit != nullptr);
+    CHECK(edit->status == 403);
+    CHECK(h.baselines->get_baseline("bl-ok")->name == "BLOk");
 }

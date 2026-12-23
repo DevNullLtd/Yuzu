@@ -14879,3 +14879,33 @@ TEST_CASE("REST gs.rules create: a supervised token cannot re-use a rule id a de
     REQUIRE(fresh);
     CHECK(fresh->status == 201);
 }
+
+TEST_CASE("REST gs.rules create: a deploy that lists the rule id after the admission is seen "
+          "before the write",
+          "[pg][rest][guaranteed_state][create][audit_only][security]") {
+    RestGsHarness h;
+    h.mirror_supervised_gate = true;
+    h.session_mcp_tier = "supervised";
+    REQUIRE(h.baseline_store != nullptr);
+    Baseline b;
+    b.baseline_id = "bl-late";
+    b.name = "bl-late";
+    REQUIRE(h.baseline_store->create_baseline(b));
+    // The `attempted` row is written between the admission and the write.
+    h.on_audit = [&](const std::string& result) {
+        if (result != "attempted")
+            return;
+        auto got = h.baseline_store->get_baseline("bl-late");
+        REQUIRE(got.has_value());
+        got->lifecycle = kBaselineDeployed;
+        got->deployed_snapshot = nlohmann::json(std::vector<std::string>{"r-late"}).dump();
+        REQUIRE(h.baseline_store->update_baseline(*got));
+    };
+
+    auto res = h.sink.Post("/api/v1/guaranteed-state/rules", audit_rule_body("r-late", "L").dump());
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    auto none = h.store->get_rule("r-late");
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+}

@@ -75,7 +75,8 @@ inline constexpr std::string_view kAdmissionMarker = "tier=supervised admission=
 /// must be admitted, and at least one must be enabled, deliverable and armable (an empty,
 /// all-dangling, all-disabled or unarmable set converges agents to no guards, which withdraws
 /// protection and so keeps its ticket). One definition for the
-/// rule-create and baseline create/edit sites, so they cannot disagree.
+/// Baseline create and edit sites; rule create judges its one rule with `judge_audit_only`, so the
+/// enabled-and-armable condition does not apply to it.
 [[nodiscard]] bool audit_set_admitted(std::span<const GuaranteedStateRuleRow> rules);
 
 /// Is this registry target on the allow-list? `hive`, `key` and `value_name` are the raw

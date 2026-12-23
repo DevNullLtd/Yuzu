@@ -3,6 +3,7 @@
 /// for the coordination/mock contract.
 
 #include "guardian_routes.hpp"
+#include "guardian_policy_write_lock.hpp"
 #include "guardian_audit_only.hpp" // the audit-only admission scope and predicate (supervised tier)
 #include "mcp_policy.hpp" // mcp::approval_gated_hint (render probes write no denial row)
 
@@ -1182,7 +1183,11 @@ void GuardianRoutes::apply_guard_change(const httplib::Request& req, httplib::Re
                                        "success", "GuaranteedState", rule_id, audit_detail))
         return fail("The audit record could not be written, so the change was not applied. "
                     "Try again.");
-    if (auto r = store_->update_rule(**rule, &read_rule); !r) {
+    if (auto r = [&] {
+            const std::lock_guard lock(guardian::policy_write_mutex());
+            return store_->update_rule(**rule, &read_rule);
+        }();
+        !r) {
         if (guardian_rule_error_is_store_fault(r.error())) {
             spdlog::warn("guaranteed_state.rule.update store failure: {}",
                          ::yuzu::log_key_token(r.error()));
@@ -1337,7 +1342,11 @@ void GuardianRoutes::update_guard_action(const httplib::Request& req, httplib::R
     if (!detail::emit_behavioral_audit(audit_fn_, req, res, kVerb, "success", "GuaranteedState",
                                        rule_id, updated.name))
         return audit_unavailable(res);
-    if (auto r = store_->update_rule(updated, &**found); !r) {
+    if (auto r = [&] {
+            const std::lock_guard lock(guardian::policy_write_mutex());
+            return store_->update_rule(updated, &**found);
+        }();
+        !r) {
         if (guardian_rule_error_is_store_fault(r.error())) {
             spdlog::warn("guaranteed_state.rule.update store failure: {}",
                          ::yuzu::log_key_token(r.error()));
@@ -1748,6 +1757,21 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
                                                 "GuaranteedState", target, "name=" + name);
         fail(msg);
     };
+    std::unique_lock write_lock(guardian::policy_write_mutex());
+    if (guardian::admitted_without_ticket()) {
+        // Judge the ids about to be stored again, under the write lock.
+        const auto rules = store_ && store_->is_open()
+                               ? std::optional(store_->list_rules())
+                               : std::nullopt;
+        const bool readable = rules && *rules;
+        if (!readable ||
+            !ids_admitted(**rules, {member_ids.begin(), member_ids.end()})) {
+            write_lock.unlock();
+            return fail_after_attempt(
+                "", readable ? "The Guards changed while saving. Try again."
+                             : "Create failed: the rule store is unavailable. Try again.");
+        }
+    }
     auto created = baseline_store_->create_baseline(b);
     if (!created)
         return fail_after_attempt(
@@ -1758,6 +1782,8 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
         if (auto r = baseline_store_->set_members(id, member_ids); !r)
             return fail_after_attempt(id,
                                       "Baseline created, but adding Guards failed: " + r.error());
+
+    write_lock.unlock(); // not held while the list fragments render
 
     (void)detail::emit_behavioral_audit(
         audit_fn_, req, res, "guaranteed_state.baseline.create", "success", "GuaranteedState", id,
@@ -1832,8 +1858,12 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     // timeout or query error here MUST abort the deploy, never persist an
     // empty "[]" snapshot (a durable fleet-wide disarm of this Baseline).
     // ADR-0055 (baseline_store.hpp get_members_checked doc).
+    // Held from the member read to the snapshot write, so a ticket-free edit lands wholly before
+    // or wholly after what is deployed.
+    std::unique_lock write_lock(guardian::policy_write_mutex());
     auto members_result = baseline_store_->get_members_checked(baseline_id);
     if (!members_result) {
+        write_lock.unlock();
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "degraded", "GuaranteedState", baseline_id,
                                             "member read degraded: " + members_result.error());
@@ -1860,7 +1890,9 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         return; // 401 written: the gate's credential is gone, so nothing is deployed
     b->deployed_by = session->username;
     b->updated_by = session->username;
-    if (auto r = baseline_store_->update_baseline(*b); !r) {
+    auto recorded = baseline_store_->record_deploy(*b);
+    write_lock.unlock(); // not held across the fan-out
+    if (auto r = std::move(recorded); !r) {
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "failure", "GuaranteedState", baseline_id,
                                             "update failed: " + r.error());
@@ -1984,11 +2016,30 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
                                                 "GuaranteedState", baseline_id, "name=" + name);
         fail(msg);
     };
+    std::unique_lock write_lock(guardian::policy_write_mutex());
+    if (guardian::admitted_without_ticket()) {
+        // Judge what is replaced and what is stored again, under the write lock.
+        const auto held = baseline_store_->get_members_checked(baseline_id);
+        const auto rules = store_ && store_->is_open()
+                               ? std::optional(store_->list_rules())
+                               : std::nullopt;
+        const bool readable = held && rules && *rules;
+        if (!readable ||
+            !ids_admitted(**rules, {member_ids.begin(), member_ids.end()}) ||
+            !guardian::rules_are_audit_only(guardian::filter_deployed_members(
+                **rules, {held->begin(), held->end()}))) {
+            write_lock.unlock();
+            return fail_after_attempt(
+                readable ? "The Baseline or its Guards changed while saving. Try again."
+                         : "Save failed: the store is unavailable. Try again.");
+        }
+    }
     // Name and members in one transaction: a failure leaves the Baseline as it was.
     if (auto r = baseline_store_->update_name_and_members(baseline_id, b->name, b->updated_by,
                                                           member_ids); !r)
         return fail_after_attempt("Save failed: " + std::string(strip_conflict_prefix(r.error())));
 
+    write_lock.unlock();
     const bool deployed = b->lifecycle == kBaselineDeployed;
     (void)detail::emit_behavioral_audit(
         audit_fn_, req, res, "guaranteed_state.baseline.update", "success", "GuaranteedState",

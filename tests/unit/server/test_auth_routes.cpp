@@ -3264,8 +3264,8 @@ TEST_CASE("LogCapture nested captures restore the outer logger and leave no regi
 
 
 // ── the audit-only admission at the REAL mirror (guardian_audit_only.hpp) ────────────────────────
-// A supervised token is ticketed on GuaranteedState:Write and :Push on a REST transport, except on
-// the five Guardian routes whose handler computed, before the gate, an audit-only fact. Both mirror
+// A supervised token is ticketed on GuaranteedState:Write and :Push on a REST transport, except for Write on
+// the three Guardian routes whose handler computed, before the gate, an audit-only fact. Both mirror
 // sites (require_tier_policy here, require_scoped_permission_outcome through the same predicate)
 // call ONE function; this pins the global one with exact outcomes.
 
