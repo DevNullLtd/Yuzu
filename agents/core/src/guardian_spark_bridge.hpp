@@ -212,6 +212,11 @@ spark_spec_from_rule(const yuzu::guardian::v1::GuaranteedStateRule& rule) {
 inline constexpr std::uint64_t kGuardianFileDriftDebounceMs =
     kGuardianRegistryLaneCadenceMs +
     guardian_jitter_span_ms(kGuardianRegistryLaneCadenceMs, kGuardianLaneJitterPct);
+static_assert(kGuardianFileDriftDebounceMs <
+                  kGuardianFileLaneCadenceMs -
+                      guardian_jitter_span_ms(kGuardianFileLaneCadenceMs, kGuardianLaneJitterPct),
+              "ruling 118: the File drift debounce must stay below the shortest File sweep "
+              "gap, or a persistently drifted File rule stops reporting on every sweep");
 
 /// Build the proto-free RuleAssertion the spark evaluators (guardian_rule_eval.hpp)
 /// compare live state against. Returns an error for: an unrecognized spark type

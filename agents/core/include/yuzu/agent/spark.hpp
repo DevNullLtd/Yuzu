@@ -60,9 +60,9 @@ enum class SparkType {
 /// design doc `guardian_convergence_scheduler.hpp`). Hoisted here, out of
 /// `ConvergenceScheduler::Config`'s struct defaults, so any OTHER site that needs to
 /// reason about a lane's sweep interval - `guardian_spark_bridge.hpp`'s per-type
-/// debounce default (#3388) is the first such site (Registry and Service only: File's
-/// default is no longer derived from its cadence, ruling 118) - single-sources them instead of
-/// risking a silently-drifted duplicate copy of the same tuning constants.
+/// debounce default (#3388) is the first such site. (File no longer derives its default
+/// from its cadence: ruling 118.) Single-sourcing them avoids a silently-drifted duplicate
+/// copy of the same tuning constants.
 inline constexpr std::uint64_t kGuardianServiceLaneCadenceMs = 60'000;
 inline constexpr std::uint64_t kGuardianRegistryLaneCadenceMs = 60'000;
 inline constexpr std::uint64_t kGuardianFileLaneCadenceMs = 600'000; ///< ~10 min (the 5-15 min band)

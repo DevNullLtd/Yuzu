@@ -12,8 +12,11 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
+#include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <string>
+#include <utility>
 
 using namespace yuzu::agent;
 
@@ -496,6 +499,13 @@ TEST_CASE("File default debounce on the Event path: a second drift 30 s after an
         RuleEvalState s;
         REQUIRE(eval_file(a, read_known(gone), s, at_ms(0)).status == EvalStatus::Emit);
         REQUIRE(eval_file(a, read_known(gone), s, at_ms(30'000)).status == EvalStatus::Silent);
+    }
+    {
+        // The window is strict: 71'999 ms folds, exactly 72'000 ms emits.
+        RuleEvalState s;
+        REQUIRE(eval_file(a, read_known(gone), s, at_ms(0)).status == EvalStatus::Emit);
+        REQUIRE(eval_file(a, read_known(gone), s, at_ms(71'999)).status == EvalStatus::Silent);
+        REQUIRE(eval_file(a, read_known(gone), s, at_ms(72'000)).status == EvalStatus::Emit);
     }
     {
         RuleEvalState s;
