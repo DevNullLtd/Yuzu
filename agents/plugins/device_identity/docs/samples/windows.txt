@@ -1,4 +1,4 @@
-captured: windows Microsoft Windows NT 10.0.26300.0 x64 · bare-metal · 2026-12-23 · SYSTEM · leg-hash pending
+captured: windows Microsoft Windows NT 10.0.26300.0 x64 · bare-metal · 2026-12-23 · SYSTEM · leg-hash c6ca58839480
 == action=device_name
 device_name|DESKTOP-04DNSIG
 [result_status] UNDECLARED / UNKNOWN / 

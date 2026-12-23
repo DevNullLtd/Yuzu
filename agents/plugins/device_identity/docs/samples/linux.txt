@@ -1,4 +1,4 @@
-captured: linux Ubuntu 26.04.1 LTS x86_64 · container · 2026-12-22 · euid 0 · leg-hash pending
+captured: linux Ubuntu 26.04.1 LTS x86_64 · container · 2026-12-22 · euid 0 · leg-hash c6ca58839480
 == action=device_name
 device_name|d7023653759f
 [result_status] UNDECLARED / UNKNOWN / 
