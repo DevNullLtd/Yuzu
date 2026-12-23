@@ -19,10 +19,10 @@
           "support": "supported"
         },
         "windows": {
-          "fallback": "not read yet: one unsupported status row, windows:planned",
-          "mechanism": "NetGetJoinInformation + HKLM\\\\SOFTWARE\\\\Microsoft\\\\Enrollments and CloudDomainJoin\\\\JoinInfo registry reads",
+          "fallback": "enrolment and tenant as recorded in the registry, not the live service state; an enrolment is a record with a discovery URL, a record without one is not counted; the enrolled-device rows are unit-tested from the documented key layout and have not been captured on an enrolled host; SCCM is the sccm plugin; the domain is device_identity.domain",
+          "mechanism": "NetGetJoinInformation (bounded, agent-core) + bounded registry reads of HKLM\\\\SOFTWARE\\\\Microsoft\\\\Enrollments and SYSTEM\\\\CurrentControlSet\\\\Control\\\\CloudDomainJoin\\\\JoinInfo",
           "rung": "1",
-          "support": "planned"
+          "support": "constrained"
         }
       }
     }
@@ -30,8 +30,8 @@
   "caveats": [
     "**Configuration, not live state.** Linux reports what the files say, not whether the join is healthy, and `plane|none` means no SSSD AD or IPA domain was found (winbind without SSSD, or `ldap`, `proxy` or `files` providers, also report `none`). Snippets are merged in byte order rather than SSSD's locale collation, and only `.conf` files are read (at most 32, 64 KiB each). A snippet SSSD would ignore is still read if the agent can open it, and a containerised agent reads the image's `/etc`, not the host's.",
     "**A Linux agent without `CAP_DAC_READ_SEARCH` sees `plane|unknown`.** The root-only `sssd.conf` is unreadable without the capability, so an agent that lacks it reports `PERMISSION_DENIED` and `unknown` on SSSD-managed hosts. The packaged unit grants the capability by default, so that is now the result for an operator opt-out, a dev install without it, or a manual launch (`docs/user-manual/upgrading.md`, \"Behaviour change: the packaged Linux agent can read root-only files\"). The grant was not measured for this plugin, and it lets every plugin in the agent read the file and any bind credential in it.",
-    "**Windows is a placeholder and part of the plane vocabulary is reserved.** The Windows leg reads nothing and reports one `unsupported` row, `windows:planned`; the join and enrolment reads (`NetGetJoinInformation`, the Enrollments and CloudDomainJoin registry keys) are declared but not implemented. The `workgroup`, `aad` and `hybrid` values of `plane` exist for that leg and are not emitted on any OS today.",
-    "**Narrow scope.** macOS reports MDM enrolment only: Jamf is not read, the DEP line is parsed but not reported, `plane` is `-`, and there is no UPN or e-mail field. `tenant_id` is reserved and always `-`.",
+    "**Windows: registry records, not live service state.** The leg reports what the Enrollments and CloudDomainJoin records say. The not-enrolled path was captured on a real host (a workgroup host with no CloudDomainJoin key and OS-internal Enrollments children that carry no discovery URL); the enrolled path and the Entra-joined path are unit-tested only, from the documented key layout. An enrolment is a record with a discovery URL: a real enrolment recorded without `DiscoveryServiceFullURL` reads `mdm_enrolled|false` (an under-count), and a record that is not an enrolment but carries a URL reads `true`. The leg is declared `CONSTRAINED` for that reason.",
+    "**Narrow scope.** macOS reports MDM enrolment only: Jamf is not read, the DEP line is parsed but not reported, `plane` is `-`, and there is no UPN or e-mail field. On Windows the domain name, OU and joined state are `device_identity`'s, and SCCM is the `sccm` plugin's.",
     "**Absent versus unknown.** `krb5_keytab|-` means presence could not be determined (a non-ENOENT `access()` failure, with a constrained token), not that the file is absent. The keytab is never opened."
   ],
   "definitions": [
@@ -40,7 +40,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Reports which management plane controls the device, as facts only. On Linux, the plane (none, ad, ipa or unknown) from the SSSD active domains in sssd.conf and conf.d and the IPA default.conf, plus whether /etc/krb5.keytab is present. On macOS, MDM enrolment and the MDM server host from the profiles tool. The Windows leg is planned and not yet read; the plane values workgroup, aad and hybrid and the tenant_id row are reserved for it. The configuration is reported as written, not the live join state, and a refused read is permission_denied, never not-joined. Domain, OU and joined state are device_identity's and are not repeated here. A leading status row states whether the read was complete.",
+      "description": "Reports which management plane controls the device, as facts only. On Linux, the plane (none, ad, ipa or unknown) from the SSSD active domains in sssd.conf and conf.d and the IPA default.conf, plus whether /etc/krb5.keytab is present. On macOS, MDM enrolment and the MDM server host from the profiles tool. On Windows, the plane (none, workgroup, ad, aad, hybrid or unknown) from the join status and the Entra tenant, MDM enrolment and provider host from the enrolment records, and the Entra tenant id. The configuration is reported as written, not the live join state, and a refused read is permission_denied, never not-joined. Domain, OU and joined state are device_identity's and are not repeated here. A leading status row states whether the read was complete.",
       "display_name": "Management Posture",
       "execute_roles": [
         "endpoint-admin",
@@ -58,14 +58,14 @@
     }
   ],
   "description": "Management-plane posture: which plane controls the device (facts only)",
-  "how_it_works": "`posture` reports which management plane controls the device, as facts only. It changes nothing, and the first row is always a `status` row saying whether the read was complete; the data rows follow. The AD domain, OU and joined rows belong to `device_identity` and are never repeated here.\n\nOn Linux it reads `/etc/sssd/sssd.conf` and the `/etc/sssd/conf.d/*.conf` snippets (main file first, then snippets in byte order, parsed once so the last value wins as in SSSD). The plane comes from the first active SSSD domain whose `id_provider` is `ad` or `ipa`; failing that, a `/etc/ipa/default.conf` with a realm means `ipa`, and otherwise the plane is `none`. A domain is active when it is listed in `[sssd] domains` and not `enabled = false`, or is marked `enabled = true` (with no `domains` key only an `enabled = true` domain counts, as `sssd.conf(5)` specifies). `/etc/krb5.keytab` is checked for presence only and is never opened. Every read separates present, absent and refused: a refused `sssd.conf` yields plane `unknown`, never \"not joined\".\n\nOn macOS it runs `/usr/bin/profiles status -type enrollment` through the bounded runner (a subprocess runner with a time and output limit: no shell, 5 second deadline, 16 lines) and reports MDM enrolment and the host of the MDM server. A nonzero exit, truncated or unrecognised output, or a runner failure (timeout, cancel, signal, line cap) is `CONSTRAINED` with no data rows; a tool that could not be started is `UNAVAILABLE` with no data rows. Windows answers with one placeholder row (see Caveats).\n\n### What you can decide with it\n\n| Question | Linux | macOS | Windows |\n|---|---|---|---|\n| Is the device enrolled in MDM? | No: `mdm_enrolled` is always `-`. | Yes: `mdm_enrolled` is `true` or `false`. | No answer. |\n| Which MDM server manages it? | No. | The host only, in `mdm_provider`, or `-` when `profiles` printed no MDM server line. | No answer. |\n| Is it joined to AD or FreeIPA? | Yes, from SSSD or FreeIPA client configuration: `plane` is `ad`, `ipa`, `none` or `unknown`. | No: `plane` is `-`; AD binding is `device_identity`'s `domain`. | No answer. |\n| Which cloud tenant? | No. | No. `tenant_id` is always `-`. | No answer. |\n\nOn Linux `plane` takes only the values `none`, `ad`, `ipa` and `unknown` today; macOS always writes `plane|-`. `workgroup`, `aad` and `hybrid` are in the vocabulary for the Windows leg and are never emitted. `plane|unknown` means a read was refused or failed, so the answer is not known; it never means \"not managed\". `plane|none` means no SSSD AD or IPA domain and no IPA realm were found in the files the agent could read; it does not prove the device is unmanaged (winbind without SSSD, or an `ldap` or `proxy` provider, also report `none`). `mdm_enrolled|false` means `profiles` reported no MDM enrolment; Jamf and other agents are not consulted.\n\nOn a Linux host the useful pairing is `posture` with `device_identity`: the latter reports the domain, and this plugin explains whether a root-only `sssd.conf` was readable at all. On Windows the plugin is not usable yet.\n\n### Diagrams\n\n#### How the Linux plane is decided\n\nA refusal and a failure are never reported as \"not joined\". Missing files are the only silent case: with no `sssd.conf`, no snippets and no IPA realm the plane is `none`. A `constrained` status can still carry a real plane, for example when only the keytab probe failed.\n\n#### macOS outcomes\n\nThe macOS leg has exactly three outcomes, and only the last one carries data rows. A `profiles` output that names only device enrolment (DEP) and no MDM line is not recognised and is reported as constrained.",
+  "how_it_works": "`posture` reports which management plane controls the device, as facts only. It changes nothing, and the first row is always a `status` row saying whether the read was complete; the data rows follow. The AD domain, OU and joined rows belong to `device_identity` and are never repeated here.\n\nOn Linux it reads `/etc/sssd/sssd.conf` and the `/etc/sssd/conf.d/*.conf` snippets (main file first, then snippets in byte order, parsed once so the last value wins as in SSSD). The plane comes from the first active SSSD domain whose `id_provider` is `ad` or `ipa`; failing that, a `/etc/ipa/default.conf` with a realm means `ipa`, and otherwise the plane is `none`. A domain is active when it is listed in `[sssd] domains` and not `enabled = false`, or is marked `enabled = true` (with no `domains` key only an `enabled = true` domain counts, as `sssd.conf(5)` specifies). `/etc/krb5.keytab` is checked for presence only and is never opened. Every read separates present, absent and refused: a refused `sssd.conf` yields plane `unknown`, never \"not joined\".\n\nOn macOS it runs `/usr/bin/profiles status -type enrollment` through the bounded runner (a subprocess runner with a time and output limit: no shell, 5 second deadline, 16 lines) and reports MDM enrolment and the host of the MDM server. A nonzero exit, truncated or unrecognised output, or a runner failure (timeout, cancel, signal, line cap) is `CONSTRAINED` with no data rows; a tool that could not be started is `UNAVAILABLE` with no data rows. On Windows it makes three reads through two bounded agent-core calls (a call with a deadline and a single in-flight slot): the join status (`NetGetJoinInformation`), the Entra tenant (`HKLM\\SYSTEM\\CurrentControlSet\\Control\\CloudDomainJoin\\JoinInfo`, value `TenantId` of each child) and the MDM enrolment records (`HKLM\\SOFTWARE\\Microsoft\\Enrollments`, values `DiscoveryServiceFullURL` and `EnrollmentState` of each child), the two registry reads going through the same bounded registry function, so the three reads are three bounded invocations of two agent-core functions and the two registry invocations share one slot. No other value under those keys is requested, so no user name or e-mail address is read. An enrolment is a child with a non-empty discovery URL and an `EnrollmentState` that is absent or `1`; the provider is the host of that URL. The plane follows the join status and the Entra answer: a domain with an Entra tenant is `hybrid`, a domain alone is `ad`, an Entra tenant on a host that is not domain-joined is `aad`, a workgroup is `workgroup`, an unjoined host is `none`. A refused or failed read at the key, a child or a value is a reason token, never \"not joined\" or \"not enrolled\". A positive that was read stands: an enrolment or a tenant found beside a refused or failed sibling still answers. Otherwise an incomplete read leaves its answer `-` (`mdm_enrolled|-`), and `plane` is `unknown` unless the join read and a determined Entra answer are both in hand; only an absent key, or a complete read that found nothing, answers no.\n\n### What you can decide with it\n\n| Question | Linux | macOS | Windows |\n|---|---|---|---|\n| Is the device enrolled in MDM? | No: `mdm_enrolled` is always `-`. | Yes: `mdm_enrolled` is `true` or `false`. | Yes: `true` when an enrolment record with a discovery URL was read, `false` when the records were read in full and none has one, `-` when none was read and a read was refused, failed or cut. |\n| Which MDM server manages it? | No. | The host only, in `mdm_provider`, or `-` when `profiles` printed no MDM server line. | The host of the discovery URL of the first enrolment, or `-`. |\n| Is it joined to AD or FreeIPA? | Yes, from SSSD or FreeIPA client configuration: `plane` is `ad`, `ipa`, `none` or `unknown`. | No: `plane` is `-`; AD binding is `device_identity`'s `domain`. | Yes: `plane` is `ad`, `hybrid`, `aad`, `workgroup`, `none` or `unknown`; the domain name is `device_identity`'s. |\n| Which cloud tenant? | No. | No. `tenant_id` is always `-`. | Yes: the first `TenantId` in sorted order, or `-`. |\n\nOn Linux `plane` takes only the values `none`, `ad`, `ipa` and `unknown`; macOS always writes `plane|-`; Windows writes `none`, `workgroup`, `ad`, `aad`, `hybrid` or `unknown`. `plane|unknown` means a read was refused or failed, so the answer is not known; it never means \"not managed\". `plane|none` means no SSSD AD or IPA domain and no IPA realm were found in the files the agent could read; it does not prove the device is unmanaged (winbind without SSSD, or an `ldap` or `proxy` provider, also report `none`). `mdm_enrolled|false` means `profiles` reported no MDM enrolment; Jamf and other agents are not consulted.\n\nOn a Linux host the useful pairing is `posture` with `device_identity`: the latter reports the domain, and this plugin explains whether a root-only `sssd.conf` was readable at all. On Windows the plane and tenant come from this plugin and the domain name from `device_identity`; SCCM is the `sccm` plugin's.\n\n### Diagrams\n\n#### How the Linux plane is decided\n\nA refusal and a failure are never reported as \"not joined\". Missing files are the only silent case: with no `sssd.conf`, no snippets and no IPA realm the plane is `none`. A `constrained` status can still carry a real plane, for example when only the keytab probe failed.\n\n#### macOS outcomes\n\nThe macOS leg has exactly three outcomes, and only the last one carries data rows. A `profiles` output that names only device enrolment (DEP) and no MDM line is not recognised and is reported as constrained.",
   "inputs": [],
   "kind": {
     "collector": true,
     "gathered": true,
     "mutating": false
   },
-  "leg_hash": "39319322f1b1",
+  "leg_hash": "7638e5e0957a",
   "manifest_version": 1,
   "name": "mgmt_posture",
   "outputs": [
@@ -91,7 +91,7 @@
           ]
         },
         {
-          "description": "status: the literal \"posture\". plane: none, workgroup, ad, aad, hybrid, ipa or unknown (unknown when a read was refused, or the SSSD or IPA configuration could not be read because of a failed read; \"-\" on macOS). mdm_enrolled: true, false or \"-\". mdm_provider: the MDM server host, or \"-\". tenant_id: always \"-\" today. krb5_keytab: present, absent, or \"-\" when presence could not be determined.",
+          "description": "status: the literal \"posture\". plane: none, workgroup, ad, aad, hybrid, ipa or unknown (unknown when a read was refused or failed; \"-\" on macOS). mdm_enrolled: true, false or \"-\" when it could not be determined. mdm_provider: the MDM server host, or \"-\". tenant_id: the Entra tenant id on Windows, or \"-\". krb5_keytab: present, absent, or \"-\" when presence could not be determined.",
           "example": "none",
           "name": "field_1",
           "platforms": [
@@ -103,7 +103,7 @@
           "values": null
         },
         {
-          "description": "status: supported, constrained, permission_denied or unsupported (Windows, a leg that threw, and a macOS tool that could not be started). Not used by the other kinds.",
+          "description": "status: supported, constrained, permission_denied or unsupported (a leg that threw, and a macOS tool that could not be started). Not used by the other kinds.",
           "example": "supported",
           "name": "field_2",
           "platforms": [
@@ -120,7 +120,7 @@
           ]
         },
         {
-          "description": "status: reason token(s) for a non-supported read, \"-\" when complete; tokens look like linux:mgmt_posture:sssd_conf:permission_denied, macos:mgmt_posture:profiles:exit_nonzero, subprocess_runner:deadline, windows:planned. Not used by the other kinds.",
+          "description": "status: reason token(s) for a non-supported read, \"-\" when complete; tokens look like linux:mgmt_posture:sssd_conf:permission_denied, macos:mgmt_posture:profiles:exit_nonzero, subprocess_runner:deadline, windows:mgmt_posture:enrollments:permission_denied, windows:mgmt_posture:join_info:deadline_exceeded. Not used by the other kinds.",
           "example": "-",
           "name": "field_3",
           "platforms": [
@@ -135,19 +135,19 @@
       "definition_id": "crossplatform.security.mgmt_posture"
     }
   ],
-  "outputs_note": "Every row is pipe-delimited; field 0 is the row kind and the first row is always `status|posture|<supported\\|constrained\\|permission_denied\\|unsupported>|<reason or ->`. The data kinds are `plane`, `mdm_enrolled`, `mdm_provider`, `tenant_id` and `krb5_keytab`, each `kind|value`; `-` is an absent value. Linux emits all five (`mdm_enrolled` and `mdm_provider` as `-`), macOS emits `plane|-` plus `mdm_enrolled`, `mdm_provider` and `tenant_id`, and neither reports a value for what the other measures. `tenant_id` is reserved and always `-` today. `plane` is `unknown` when a read was refused or the SSSD configuration could not be obtained because of a failed read. `krb5_keytab|-` means presence could not be determined (caveat 5). Free text is escaped for the server's pipe grammar (`safe_output_field`). `mgmt_posture` is not in the server's key/value plugin set, so rows are decoded as pipe-separated fields.",
+  "outputs_note": "Every row is pipe-delimited; field 0 is the row kind and the first row is always `status|posture|<supported\\|constrained\\|permission_denied\\|unsupported>|<reason or ->`. The data kinds are `plane`, `mdm_enrolled`, `mdm_provider`, `tenant_id` and `krb5_keytab`, each `kind|value`; `-` is an absent value. Linux emits all five (`mdm_enrolled` and `mdm_provider` as `-`), Windows emits `plane`, `mdm_enrolled`, `mdm_provider` and `tenant_id`, macOS emits `plane|-` plus `mdm_enrolled`, `mdm_provider` and `tenant_id`, and neither reports a value for what the other measures. `tenant_id` is the Entra tenant id on Windows and `-` elsewhere. `plane` is `unknown` when the join read or the Entra answer was not determined (a read was refused or failed). `mdm_enrolled` is `-` when the enrolment records could not be read in full and none was found enrolled. `krb5_keytab|-` means presence could not be determined (caveat 5). Free text is escaped for the server's pipe grammar (`safe_output_field`). `mgmt_posture` is not in the server's key/value plugin set, so rows are decoded as pipe-separated fields.",
   "platforms": {
     "linux": "constrained",
     "macos": "supported",
-    "windows": "planned"
+    "windows": "constrained"
   },
   "privileges": [
     {
-      "grant": "n/a",
-      "if_refused": "n/a - the placeholder reports `unsupported` with `windows:planned`",
-      "measured": "n/a",
+      "grant": "None for the join read; the Enrollments and CloudDomainJoin keys are read under `HKEY_LOCAL_MACHINE` with read access. Not measured for a non-elevated account",
+      "if_refused": "`PERMISSION_DENIED` / partial with `windows:mgmt_posture:<part>:permission_denied` (part `join_info`, `cloud_join` or `enrollments`) and the affected answer `-` or `unknown`; never reported as not joined or not enrolled",
+      "measured": "The not-enrolled path was captured on a real host; the enrolled path is unit-tested only (caveat 3)",
       "os": "Windows",
-      "runs_as": "n/a - the leg reads nothing (caveat 3)"
+      "runs_as": "agent service account (LocalSystem under the shipped service)"
     },
     {
       "grant": "None: `profiles status` reports enrolment to an unprivileged caller",
@@ -197,10 +197,16 @@
       "when": "Linux: `sssd.conf`, the `conf.d` directory or a snippet could not be read; plane is `unknown`"
     },
     {
-      "completeness": "unknown",
-      "provenance": "`windows:planned`",
-      "status": "`UNAVAILABLE`",
-      "when": "Windows: one `status|posture|unsupported|windows:planned` row (caveat 3)"
+      "completeness": "partial",
+      "provenance": "`windows:mgmt_posture:<part>:<cause>` with part `join_info`, `cloud_join` or `enrollments` and cause `deadline_exceeded`, `call_in_progress`, `abandoned_call_pending`, `too_many`, `bad_value`, `win32_<n>` or (join only) `nerr_<n>`",
+      "status": "`CONSTRAINED`",
+      "when": "Windows: a bounded call did not complete, a cap was hit, or a read failed for a reason other than refusal or absence; four data rows follow, with the affected answer `unknown` or `-`"
+    },
+    {
+      "completeness": "partial",
+      "provenance": "`windows:mgmt_posture:<part>:permission_denied` (each once; constrained tokens may follow, comma-joined)",
+      "status": "`PERMISSION_DENIED`",
+      "when": "Windows: a key, a child key or a value was refused; four data rows follow"
     },
     {
       "completeness": "unknown",
@@ -240,11 +246,11 @@
         }
       ],
       "stamp": {
-        "date": "2026-10-04",
-        "host_class": "container",
-        "leg_hash": "39319322f1b1",
+        "date": "2026-12-22",
+        "host_class": "vm",
+        "leg_hash": "7638e5e0957a",
         "os": "linux",
-        "os_version": "Debian GNU/Linux 13 (trixie) aarch64",
+        "os_version": "Ubuntu 26.04.1 LTS x86_64",
         "privilege": "euid 0"
       }
     },
@@ -272,12 +278,44 @@
         }
       ],
       "stamp": {
-        "date": "2026-10-04",
+        "date": "2026-12-22",
         "host_class": "bare-metal",
-        "leg_hash": "39319322f1b1",
+        "leg_hash": "7638e5e0957a",
         "os": "macos",
-        "os_version": "macOS 26.6.2 arm64",
-        "privilege": "euid 501 (jsmith)"
+        "os_version": "macOS 27.3.1 arm64",
+        "privilege": "euid 501"
+      }
+    },
+    "windows": {
+      "actions": [
+        {
+          "action": "posture",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 5,
+          "rows": [
+            "status|posture|supported|-",
+            "plane|workgroup",
+            "mdm_enrolled|false",
+            "mdm_provider|-",
+            "tenant_id|-"
+          ],
+          "truncated": false
+        }
+      ],
+      "stamp": {
+        "date": "2026-12-22",
+        "host_class": "bare-metal",
+        "leg_hash": "7638e5e0957a",
+        "os": "windows",
+        "os_version": "Windows 10.0.26300 x86_64",
+        "privilege": "LocalSystem (elevated)"
       }
     }
   },
@@ -320,7 +358,7 @@
   "where_the_data_goes": [
     "**Instruction result.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore, queryable at `/api/responses/{id}`. `posture` is also a gathered definition (`crossplatform.security.mgmt_posture`, 3600s TTL).",
     "**Not consumed by** daily-sync, Echo, DEX, or metrics.",
-    "**Sensitivity.** The MDM server host and the management plane are organisation-level facts; no person is named. The SSSD domain name that decides the plane is used internally and is never emitted. Only the host of the MDM server URL is kept (no path or query, which can carry a token). Key material is never read: the keytab is a presence check only.",
-    "**Siblings:** `device_identity` (owns the domain, OU and joined rows) and `local_security_policy` (local policy, not management plane)."
+    "**Sensitivity.** The MDM server host, the Entra tenant id and the management plane are organisation-level facts; no person is named, and the user name and e-mail values under the same registry keys are never requested. The SSSD domain name that decides the plane is used internally and is never emitted. Only the host of the MDM server URL is kept (no path or query, which can carry a token). Key material is never read: the keytab is a presence check only.",
+    "**Siblings:** `device_identity` (owns the domain, OU and joined rows), `sccm` (the Configuration Manager client) and `local_security_policy` (local policy, not management plane)."
   ]
 }

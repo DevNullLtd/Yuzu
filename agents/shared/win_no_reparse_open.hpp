@@ -52,9 +52,11 @@
 // on its own: the verified root handle, so a bare drive root can be listed. Its answer is `ok` or
 // `refused` only, and its CreateFileW has no deadline.
 //
-// The Windows body is `#ifdef _WIN32`; `drive_relative_name`, `is_drive_letter` and
-// `root_attributes_accepted` are pure and above the guard so every OS tests them.
+// The Windows body is `#ifdef _WIN32`; `drive_relative_name` and `root_attributes_accepted` are pure and above the
+// guard, and `is_drive_letter` is pure in win_drive_letter.hpp, so every OS tests them.
 #pragma once
+
+#include <win_drive_letter.hpp> // yuzu::win::is_drive_letter
 
 #include <cstddef>
 #include <cstdint>
@@ -62,11 +64,6 @@
 #include <string>
 
 namespace yuzu::win {
-
-/// An ASCII drive letter, `A` to `Z` or `a` to `z`: the one letter rule of this opener.
-[[nodiscard]] constexpr bool is_drive_letter(wchar_t c) noexcept {
-    return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
-}
 
 /// The check on the bare root's own handle: the attribute query succeeded, the handle is a directory
 /// (0x10, FILE_ATTRIBUTE_DIRECTORY) and not a reparse point (0x400, FILE_ATTRIBUTE_REPARSE_POINT).

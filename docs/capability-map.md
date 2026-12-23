@@ -1812,7 +1812,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 
 ### 42.3 Management-Plane Posture :white_check_mark: `T2` *(new row, v4.1)*
 
-`mgmt_posture` plugin `posture`: which management plane controls the device, as facts only — macOS MDM enrolment (supported) and Linux sssd/IPA/keytab (constrained); Windows planned (`Inventory:Read`). *(Evidence: `agents/plugins/mgmt_posture/README.md`.)*
+`mgmt_posture` plugin `posture`: which management plane controls the device, as facts only — macOS MDM enrolment (supported) and Linux sssd/IPA/keytab (constrained); Windows join status, Entra tenant and MDM enrolment records (constrained) (`Inventory:Read`). *(Evidence: `agents/plugins/mgmt_posture/README.md`.)*
 
 ### 42.4 Remote Desktop Control :white_check_mark: `T2` *(new row, v4.1)*
 
@@ -1923,7 +1923,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | tags | Y | Y | Y | Device Mgmt |
 | printing | Y | Y | Y | Device Mgmt |
 | update_source_trust | - | Y | - | Security |
-| mgmt_posture | - | 🟡 | Y | Security |
+| mgmt_posture | 🟡 | 🟡 | Y | Security |
 | remote_access_audit | - | 🟡 | Y | Security |
 | process_introspect | 🟡 | 🟡 | 🟡 | Security |
 | shares | Y | Y | Y | Network |

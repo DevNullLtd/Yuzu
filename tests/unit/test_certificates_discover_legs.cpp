@@ -360,7 +360,7 @@ TEST_CASE("discover file leg: an entry created below the resume point between tw
     write_file(root / "b.pem", pem("CERTIFICATE", a));
     write_file(root / "d.pem", pem("CERTIFICATE", b));
     const auto read = cd::file_reader(root_of(root), real_leg());
-    cd::Chunk first = read("", 256, 1u << 24);
+    cd::Chunk first = read("", 1, 1u << 24); // one file: the batch ends at the walker's own position after it
     REQUIRE(first.ok);
     REQUIRE(first.items.size() == 1);
     CHECK(fs::path(first.items[0].occ.store_or_path).filename() == "b.pem");
@@ -605,6 +605,78 @@ TEST_CASE("discover file leg: the POSIX leg's page listing is interrupted by the
         names.push_back(e.name);
     std::ranges::sort(names);
     CHECK(names == std::vector<std::string>{"a.pem", "b.pem", "c.pem"});
+}
+
+TEST_CASE("walk file leg: the held leg continues the directory pass a slice cut, and the reader counts the asks that moved it",
+          "[certificates_discover_legs][kept_pass]") {
+    // Real files, because this is the one proof that the held POSIX leg continues a kept directory pass and answers the new
+    // call's stop hook across the pass's own ask boundary, which a fake page listing cannot show (the fake-leg tests cover
+    // the driver's rules). 2,100 names: the pass asks its stop hook before the first name and then every 1,024 names, so a
+    // hook that turns true at the third ask cuts it after 2,048 names, and a call that continues the pass asks no more
+    // (names 2,049 to 2,100); fewer names do not reach the third ask. The directory is a yuzu_test_ TempDir, one small file
+    // for each name.
+    const std::string certificate = "-----BEGIN CERTIFICATE-----\nY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n";
+    yuzu::test::TempDir tmp("yuzu_test_certkeptpass_");
+    for (int i = 0; i < 2100; ++i)
+        write_file(tmp.path / "certs" / ("f" + std::to_string(10000 + i) + ".pem"), certificate);
+    const std::string root = fs::canonical(tmp.path / "certs").string();
+    cd::walk_held_leg().drop();
+    std::size_t page_asks = 0; // asks of the walker's hook that reached the pass, in the call being made
+    std::size_t cut_at = 3;
+    bool in_page = false;
+    cd::FileLeg leg = cd::make_held_posix_file_leg(root, {}, {}, [&] { return in_page && page_asks >= cut_at; });
+    REQUIRE(leg.keeps_pass); // the held leg continues the pass it was cut in
+    const auto page = leg.fs.list_page;
+    leg.fs.list_page = [&, page](const std::string& dir, const cd::fsw::ListFloor& floor, std::size_t cap,
+                                 const std::function<bool()>& stop) {
+        in_page = true;
+        const std::function<bool()> asked = [&] {
+            ++page_asks;
+            return stop && stop();
+        };
+        auto result = page(dir, floor, cap, asked);
+        in_page = false;
+        return result;
+    };
+    cd::FileRoot file_root;
+    file_root.id = "test:" + root;
+    file_root.kind = "file";
+    file_root.root = root;
+    file_root.store_id = root;
+    file_root.paged_dirs = true;
+    file_root.parse = [](const std::string& name, std::string_view bytes, sc::Budget& budget) { return cd::parse_cert_file(name, bytes, budget); };
+    const cd::Chunk first = cd::file_reader(file_root, leg)("", 256, 1u << 24);
+    CHECK(page_asks == 3);
+    REQUIRE(first.ok);
+    CHECK_FALSE(first.finished);
+    const auto at = cd::detail::decode_file_pos(first.end_position);
+    REQUIRE(at.has_value());
+    CHECK(at->passes == 1); // the pass moved: no try, the pass count is one
+    CHECK(at->tries == 0);
+    // the next call continues the kept pass: its hook is asked for names no earlier call asked at, here none
+    cut_at = 1'000'000;
+    page_asks = 0;
+    const cd::Chunk second = cd::file_reader(file_root, leg)(first.end_position, 256, 1u << 24);
+    CHECK(page_asks == 0); // a pass read again from its start would ask three times
+    REQUIRE(second.ok);
+    // the directory is read to its end: every file once, and no gap of a stall or a restart
+    std::size_t delivered = first.items.size() + second.items.size();
+    std::vector<cd::SourceStatus> gaps = first.gaps;
+    gaps.insert(gaps.end(), second.gaps.begin(), second.gaps.end());
+    bool finished = second.finished;
+    std::string position = second.end_position;
+    for (int reads = 0; !finished && reads < 20; ++reads) {
+        const cd::Chunk next = cd::file_reader(file_root, leg)(position, 256, 1u << 24);
+        REQUIRE(next.ok);
+        delivered += next.items.size();
+        gaps.insert(gaps.end(), next.gaps.begin(), next.gaps.end());
+        finished = next.finished;
+        position = next.end_position;
+    }
+    CHECK(finished);
+    CHECK(delivered == 2100);
+    CHECK(gaps.empty()); // no no_progress and no walk_budget
+    cd::walk_held_leg().drop();
 }
 
 TEST_CASE("walk file leg: a folded network mount of the unit is a mount the held leg never opens, one it was not given is a directory",
@@ -1621,6 +1693,101 @@ TEST_CASE("held leg: a call that does not own the slot never releases it, whatev
     }
     CHECK(r.alive());
     CHECK(r.held.holds());
+}
+
+TEST_CASE("kept carry: only an answer that may continue and carries a cursor leaves the carry for the next call",
+          "[certificates_discover_legs][held_leg][kept_carry]") {
+    for (const char* status : {"ok", "busy", "partial"}) {
+        CHECK(cd::leaves_carry_to_continue(status, true));
+        CHECK_FALSE(cd::leaves_carry_to_continue(status, false)); // an answer with no cursor: nothing to continue
+    }
+    CHECK_FALSE(cd::leaves_carry_to_continue("invalid", true));        // a refused cursor
+    CHECK_FALSE(cd::leaves_carry_to_continue("internal_error", true)); // a failed slice
+
+    using Holder = yuzu::shared::fs_walk::KeptLeg<int>;
+    Holder held{std::chrono::minutes(5)};
+    const Holder::Clock::time_point now = Holder::Clock::time_point{} + std::chrono::hours(1);
+    const auto fill = [&] { (void)held.take("key", now, [] { return 7; }); };
+
+    fill();
+    {
+        cd::KeptRelease<Holder> release(held, true);
+        release.settle(true);
+    }
+    CHECK(held.holds());
+    {
+        cd::KeptRelease<Holder> release(held, true);
+        release.settle(false);
+    }
+    CHECK_FALSE(held.holds());
+
+    fill();
+    try { // a slice that throws never settles
+        cd::KeptRelease<Holder> release(held, true);
+        throw std::runtime_error("slice");
+    } catch (const std::runtime_error&) {
+    }
+    CHECK_FALSE(held.holds());
+
+    fill();
+    {
+        cd::KeptRelease<Holder> release(held, false); // a call that does not own the slot touches nothing
+        release.settle(false);
+    }
+    CHECK(held.holds());
+    {
+        const cd::KeptRelease<Holder> release(held, true, true); // a call that starts anew drops it at construction
+        CHECK_FALSE(held.holds());
+    }
+}
+
+namespace {
+
+cd::CarriedChunk carried_of(std::size_t n, const std::string& end) {
+    cd::CarriedChunk c;
+    for (std::size_t i = 0; i < n; ++i) {
+        cd::Item item;
+        item.id = "i" + std::to_string(i);
+        item.position_before = "p" + std::to_string(i);
+        c.items.push_back(std::move(item));
+    }
+    c.end_position = end;
+    return c;
+}
+
+} // namespace
+
+TEST_CASE("kept carry: the holder hands a carry over once, under its own key only, and forgets it for any other key",
+          "[certificates_discover_legs][held_leg][kept_carry]") {
+    cd::CarryHolder held{cd::kWalkHeldIdleLimit};
+    cd::HeldCarry slot(held);
+    const std::string k1 = cd::carry_key("token-1");
+    const std::string k2 = cd::carry_key("token-2");
+
+    CHECK_FALSE(slot.take(k1).has_value()); // nothing kept
+    slot.keep(k1, carried_of(3, "end-1"));
+    auto taken = slot.take(k1);
+    REQUIRE(taken.has_value());
+    CHECK(taken->items.size() == 3);
+    CHECK(taken->end_position == "end-1");
+    CHECK_FALSE(slot.take(k1).has_value()); // handed over once
+
+    slot.keep(k1, carried_of(2, "end-2"));
+    CHECK_FALSE(slot.take(k2).has_value()); // another token finds nothing
+    CHECK_FALSE(slot.take(k1).has_value()); // and what was kept is gone
+
+    slot.keep(k1, carried_of(2, "first"));
+    slot.keep(k1, carried_of(4, "second")); // the same key again: the later carry is the one kept
+    taken = slot.take(k1);
+    REQUIRE(taken.has_value());
+    CHECK(taken->items.size() == 4);
+    CHECK(taken->end_position == "second");
+
+    slot.keep(k1, carried_of(1, "old"));
+    slot.keep(k2, carried_of(5, "new")); // a carry under another key replaces the held one
+    CHECK_FALSE(slot.take(k1).has_value());
+    slot.keep(k2, carried_of(5, "new"));
+    CHECK(slot.take(k2).has_value());
 }
 
 TEST_CASE("held leg: a plan under another key replaces the leg, and the first leg is closed by the time the second is built",
