@@ -1,7 +1,13 @@
 #include "protection_ingestion.hpp"
 
+#include "agent.pb.h"
+#include "protection_store.hpp"
 #include "sha256_hex.hpp"
 #include "utf8_sanitize.hpp"
+
+#include <yuzu/metrics.hpp>
+
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <charconv>
@@ -12,6 +18,12 @@
 namespace yuzu::server {
 
 namespace {
+
+namespace pb = ::yuzu::agent::v1;
+
+constexpr const char* kSource = "protection";
+// Report-level source-count cap, defence in depth like the sibling seams.
+constexpr int kMaxSources = 64;
 
 constexpr char kUnit = '\x1f';
 constexpr char kRecord = '\x1e';
@@ -192,6 +204,115 @@ std::expected<ProtectionReport, std::string> parse_protection_blob(std::string_v
     if (section != kProtectionSectionNames.size())
         return refuse("status_order");
     return out;
+}
+
+namespace {
+
+// A claimed hash is 64 lowercase hex digits; anything else cannot match a stored hash.
+bool claim_shape_ok(std::string_view h) {
+    return h.size() == 64 && std::ranges::all_of(h, [](char c) {
+               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+           });
+}
+
+} // namespace
+
+void ingest_protection_report(ProtectionStore& store, const std::string& agent_id,
+                              const pb::InventoryReport& report, pb::InventoryAck& ack,
+                              ::yuzu::MetricsRegistry* metrics) {
+    const auto emit = [&](const char* outcome) {
+        if (metrics)
+            metrics->counter("yuzu_inventory_ingest_total",
+                             {{"source", kSource}, {"outcome", outcome}})
+                .increment();
+    };
+    const auto observe = [&](const char* phase, std::chrono::steady_clock::time_point t0) {
+        if (metrics)
+            metrics
+                ->histogram("yuzu_inventory_ingest_duration_seconds",
+                            {{"source", kSource}, {"phase", phase}},
+                            yuzu::Histogram::seconds_buckets_60s())
+                .observe(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+                             .count());
+    };
+    if (agent_id.empty())
+        return;
+    if (report.content_hashes_size() > kMaxSources || report.plugin_data_size() > kMaxSources) {
+        spdlog::warn("protection: report from agent={} carries too many sources (hashes={}, "
+                     "blobs={}, cap={}) — skipping protection",
+                     agent_id, report.content_hashes_size(), report.plugin_data_size(),
+                     kMaxSources);
+        emit("rejected");
+        ack.add_need_full(kSource); // every drop path nacks, so the agent resends next cycle
+        return;
+    }
+    const auto hit = report.content_hashes().find(kSource);
+    if (hit == report.content_hashes().end())
+        return; // protection not due this cycle
+    const std::string& claimed_hash = hit->second;
+
+    const auto bit = report.plugin_data().find(kSource);
+    if (bit == report.plugin_data().end()) {
+        // Hash-only: one statement moves last_seen and the ok sections' confirmation if, and only
+        // if, the stored hash is the claim.
+        if (!claim_shape_ok(claimed_hash)) {
+            emit("need_full");
+            ack.add_need_full(kSource);
+            return;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const ProtectionTouch touch = store.touch_if_current(agent_id, claimed_hash);
+        observe("hash_only", t0);
+        switch (touch) {
+        case ProtectionTouch::touched:
+            emit("touched");
+            return;
+        case ProtectionTouch::no_match:
+            emit("need_full");
+            break;
+        case ProtectionTouch::degraded:
+            emit("error");
+            break;
+        }
+        ack.add_need_full(kSource);
+        return;
+    }
+
+    // Full payload.
+    const std::string& blob = bit->second;
+    if (blob.size() > kProtectionMaxBlobBytes) {
+        spdlog::warn("protection: oversized blob from agent={} ({} B > {} B) — dropping + nacking",
+                     agent_id, blob.size(), kProtectionMaxBlobBytes);
+        emit("dropped");
+        ack.add_need_full(kSource);
+        return;
+    }
+    // The raw-byte hash first: SHA-256 over exactly the received bytes, never the agent's claim.
+    const std::string raw_hash = protection_raw_hash(blob);
+    if (raw_hash.empty()) {
+        spdlog::warn("protection: SHA-256 digest failed for agent={} — nacking", agent_id);
+        emit("error");
+        ack.add_need_full(kSource);
+        return;
+    }
+    auto parsed = parse_protection_blob(blob);
+    if (!parsed) {
+        // The refusal is a closed token, never report content.
+        spdlog::warn("protection: report from agent={} refused ({}) — dropping + nacking",
+                     agent_id, parsed.error());
+        emit("dropped");
+        ack.add_need_full(kSource);
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = store.replace_report(agent_id, raw_hash, *parsed);
+    observe("full", t0);
+    if (!ok) {
+        emit("error"); // fail-soft: nack, the agent resends next cycle
+        ack.add_need_full(kSource);
+        return;
+    }
+    emit("stored");
 }
 
 } // namespace yuzu::server

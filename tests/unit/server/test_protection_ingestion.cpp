@@ -1,11 +1,24 @@
-// Protection report parser (ADR-0016): the trust boundary for the `protection` daily-sync source.
-// Pure: every report is a byte literal built here, nothing is read or waited on.
+// Protection report parser and ingest seam (ADR-0016): the trust boundary for the `protection`
+// daily-sync source. The parser cases are pure: every report is a byte literal built here, nothing
+// is read or waited on. The ingest cases run the seam over a real store (tag [pg]).
 
+#include "agent.pb.h"
+#include "pg/pg_exec.hpp"
+#include "pg/pg_pool.hpp"
 #include "protection_ingestion.hpp"
+#include "protection_store.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include "../test_helpers.hpp"
+
+#include <yuzu/metrics.hpp>
+
+#include <libpq-fe.h>
+
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -225,4 +238,245 @@ TEST_CASE("protection ingest: a product name is scrubbed to UTF-8 before the cla
     const auto over = parse_protection_blob(
         ok_report(rec({"av_product", std::string(129, 'n'), "enabled"}), "", ""));
     CHECK(over->av_products[0].name.size() == 128);
+}
+
+// ── The ingest seam over a real store ────────────────────────────────────────
+
+namespace {
+
+namespace agentpb = yuzu::agent::v1;
+namespace pg = yuzu::server::pg;
+using yuzu::server::pg::PgPool;
+using yuzu::server::ProtectionStore;
+
+yuzu::test::PgTestTemplate ing_tpl{"protingest", [](const std::string& dsn) {
+                                       PgPool pool{{.conninfo = dsn, .size = 1}};
+                                       ProtectionStore store{pool};
+                                       if (!store.is_open())
+                                           throw std::runtime_error(
+                                               "protingest template: store failed to migrate");
+                                   }};
+
+struct IngShared {
+    yuzu::test::PostgresTestDb db{ing_tpl};
+    std::optional<PgPool> pool;
+    IngShared() {
+        REQUIRE(db.available());
+        pool.emplace(PgPool::Options{.conninfo = db.dsn(), .size = 4});
+        REQUIRE(pool->valid());
+        db.keep_until_run_end([this]() noexcept { pool.reset(); });
+    }
+};
+IngShared& ing_shared() {
+    static IngShared s;
+    return s;
+}
+
+std::string scalar(PgPool& pool, const char* sql, std::vector<std::string> params = {}) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto res = pg::exec_params(lease.get(), sql, params);
+    REQUIRE(res.status() == PGRES_TUPLES_OK);
+    return PQntuples(res.get()) == 0 ? std::string{} : std::string{PQgetvalue(res.get(), 0, 0)};
+}
+
+void exec(PgPool& pool, const char* sql) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    REQUIRE(pg::exec_params(lease.get(), sql, std::vector<std::string>{}).status() ==
+            PGRES_COMMAND_OK);
+}
+
+#define ING_SHARED(store, pool)                                                                    \
+    if (yuzu::test::pg_admin_dsn_env() == nullptr) {                                               \
+        SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");                            \
+    }                                                                                              \
+    exec(*ing_shared().pool, "TRUNCATE protection_store.agent_state CASCADE");                     \
+    [[maybe_unused]] PgPool& pool = *ing_shared().pool;                                            \
+    ProtectionStore store{pool};                                                                   \
+    REQUIRE(store.is_open())
+
+std::string valid_blob(const std::string& product = "Acme Guard") {
+    return ok_report(rec({"av_product", product, "enabled"}),
+                     rec({"av_status", "enabled", "2026-12-01"}),
+                     rec({"encryption", "C:", "encrypted", "XtsAes256"}));
+}
+
+agentpb::InventoryReport full_payload(const std::string& claim, const std::string& blob) {
+    agentpb::InventoryReport r;
+    (*r.mutable_content_hashes())["protection"] = claim;
+    (*r.mutable_plugin_data())["protection"] = blob;
+    return r;
+}
+
+agentpb::InventoryReport hash_only(const std::string& claim) {
+    agentpb::InventoryReport r;
+    (*r.mutable_content_hashes())["protection"] = claim;
+    return r;
+}
+
+std::vector<std::string> need_full(const agentpb::InventoryAck& ack) {
+    return {ack.need_full().begin(), ack.need_full().end()};
+}
+
+double outcome(yuzu::MetricsRegistry& m, const char* o) {
+    return m.counter("yuzu_inventory_ingest_total", {{"source", "protection"}, {"outcome", o}})
+        .value();
+}
+
+std::string stored_hash(PgPool& pool) {
+    return scalar(pool, "SELECT content_hash FROM protection_store.agent_state "
+                        "WHERE agent_id = 'a1'");
+}
+
+void back_date(PgPool& pool) {
+    exec(pool, "UPDATE protection_store.agent_state SET last_seen = now() - interval '2 days'");
+    exec(pool, "UPDATE protection_store.section_status "
+               "SET confirmed_at = now() - interval '2 days'");
+}
+
+} // namespace
+
+TEST_CASE("ingest_protection_report: a full report stores the raw-byte hash, never the claim",
+          "[protection_ingest][pg]") {
+    ING_SHARED(store, pool);
+    yuzu::MetricsRegistry m;
+    const std::string blob = valid_blob();
+    agentpb::InventoryAck ack;
+    ingest_protection_report(store, "a1", full_payload("bogus-claim", blob), ack, &m);
+    CHECK(need_full(ack).empty());
+    CHECK(stored_hash(pool) == protection_raw_hash(blob));
+    CHECK(outcome(m, "stored") == 1);
+    CHECK(scalar(pool, "SELECT name || '=' || state FROM protection_store.av_product") ==
+          "Acme Guard=enabled");
+}
+
+TEST_CASE("ingest_protection_report: a hash-only report with the stored hash touches and keeps "
+          "the rows",
+          "[protection_ingest][pg]") {
+    ING_SHARED(store, pool);
+    yuzu::MetricsRegistry m;
+    const std::string blob = valid_blob();
+    const std::string hash = protection_raw_hash(blob);
+    agentpb::InventoryAck first;
+    ingest_protection_report(store, "a1", full_payload(hash, blob), first, &m);
+    back_date(pool);
+
+    agentpb::InventoryAck ack;
+    ingest_protection_report(store, "a1", hash_only(hash), ack, &m);
+    CHECK(need_full(ack).empty());
+    CHECK(outcome(m, "touched") == 1);
+    CHECK(scalar(pool, "SELECT last_seen > now() - interval '1 day' FROM "
+                       "protection_store.agent_state") == "t");
+    CHECK(scalar(pool, "SELECT min(confirmed_at) > now() - interval '1 day' FROM "
+                       "protection_store.section_status") == "t");
+    CHECK(scalar(pool, "SELECT count(*) FROM protection_store.av_product") == "1");
+}
+
+TEST_CASE("ingest_protection_report: a hash-only report that matches nothing asks for a full "
+          "resend and moves no timestamp",
+          "[protection_ingest][pg]") {
+    ING_SHARED(store, pool);
+    yuzu::MetricsRegistry m;
+    const std::string blob = valid_blob();
+    const std::string hash = protection_raw_hash(blob);
+
+    SECTION("no stored record") {
+        agentpb::InventoryAck ack;
+        ingest_protection_report(store, "a1", hash_only(hash), ack, &m);
+        CHECK(need_full(ack) == std::vector<std::string>{"protection"});
+        CHECK(outcome(m, "need_full") == 1);
+        CHECK(scalar(pool, "SELECT count(*) FROM protection_store.agent_state") == "0");
+    }
+    SECTION("a different hash, and a claim that is not a SHA-256") {
+        agentpb::InventoryAck first;
+        ingest_protection_report(store, "a1", full_payload(hash, blob), first, &m);
+        back_date(pool);
+        for (const std::string& claim : {protection_raw_hash("something else"), std::string("xyz"),
+                                        std::string(64, 'A'), std::string()}) {
+            agentpb::InventoryAck ack;
+            ingest_protection_report(store, "a1", hash_only(claim), ack, &m);
+            CHECK(need_full(ack) == std::vector<std::string>{"protection"});
+        }
+        CHECK(outcome(m, "need_full") == 4);
+        CHECK(scalar(pool, "SELECT last_seen < now() - interval '1 day' FROM "
+                           "protection_store.agent_state") == "t");
+        CHECK(scalar(pool, "SELECT max(confirmed_at) < now() - interval '1 day' FROM "
+                           "protection_store.section_status") == "t");
+    }
+}
+
+TEST_CASE("ingest_protection_report: a changed report replaces, a refused one leaves the stored "
+          "record and nacks",
+          "[protection_ingest][pg]") {
+    ING_SHARED(store, pool);
+    yuzu::MetricsRegistry m;
+    const std::string v1 = valid_blob("First");
+    agentpb::InventoryAck a1;
+    ingest_protection_report(store, "a1", full_payload("c", v1), a1, &m);
+    const std::string v2 = valid_blob("Second");
+    agentpb::InventoryAck a2;
+    ingest_protection_report(store, "a1", full_payload("c", v2), a2, &m);
+    CHECK(need_full(a2).empty());
+    CHECK(stored_hash(pool) == protection_raw_hash(v2));
+    CHECK(scalar(pool, "SELECT string_agg(name, ',') FROM protection_store.av_product") ==
+          "Second");
+
+    // Refused: a bad version, an over-cap blob, an out-of-vocabulary state.
+    const std::string bad_version = rec({"cfg", "schema", "9"}) + kEmptyReport.substr(kCfg.size());
+    const std::string bad_state = ok_report(rec({"av_product", "A", "running"}), "", "");
+    const std::string oversize(kProtectionMaxBlobBytes + 1, 'x');
+    for (const std::string& bad : {bad_version, bad_state, oversize}) {
+        agentpb::InventoryAck ack;
+        ingest_protection_report(store, "a1", full_payload("c", bad), ack, &m);
+        CHECK(need_full(ack) == std::vector<std::string>{"protection"});
+    }
+    CHECK(outcome(m, "dropped") == 3);
+    CHECK(stored_hash(pool) == protection_raw_hash(v2));
+    CHECK(scalar(pool, "SELECT string_agg(name, ',') FROM protection_store.av_product") ==
+          "Second");
+}
+
+TEST_CASE("ingest_protection_report: a report with too many sources is guarded",
+          "[protection_ingest][pg]") {
+    ING_SHARED(store, pool);
+    yuzu::MetricsRegistry m;
+    agentpb::InventoryReport r = full_payload("c", valid_blob());
+    for (int i = 0; i < 65; ++i)
+        (*r.mutable_content_hashes())["s" + std::to_string(i)] = "h";
+    agentpb::InventoryAck ack;
+    ingest_protection_report(store, "a1", r, ack, &m);
+    CHECK(need_full(ack) == std::vector<std::string>{"protection"});
+    CHECK(outcome(m, "rejected") == 1);
+    CHECK(scalar(pool, "SELECT count(*) FROM protection_store.agent_state") == "0");
+}
+
+TEST_CASE("ingest_protection_report: nothing happens for another source or an empty agent id",
+          "[protection_ingest][pg]") {
+    ING_SHARED(store, pool);
+    yuzu::MetricsRegistry m;
+    agentpb::InventoryReport other;
+    (*other.mutable_content_hashes())["app_usage"] = "h";
+    agentpb::InventoryAck ack;
+    ingest_protection_report(store, "a1", other, ack, &m);
+    ingest_protection_report(store, "", full_payload("c", valid_blob()), ack, &m);
+    CHECK(need_full(ack).empty());
+    CHECK(outcome(m, "stored") == 0);
+}
+
+TEST_CASE("ingest_protection_report: a degraded store is an error outcome and a nack",
+          "[protection_ingest][pg]") {
+    ING_SHARED(store, pool);
+    PgPool dead{{.conninfo = "host=/nonexistent port=1 dbname=none connect_timeout=1", .size = 1}};
+    ProtectionStore closed{dead};
+    REQUIRE_FALSE(closed.is_open());
+    yuzu::MetricsRegistry m;
+    const std::string blob = valid_blob();
+    agentpb::InventoryAck full_ack;
+    ingest_protection_report(closed, "a1", full_payload("c", blob), full_ack, &m);
+    agentpb::InventoryAck hash_ack;
+    ingest_protection_report(closed, "a1", hash_only(protection_raw_hash(blob)), hash_ack, &m);
+    CHECK(need_full(full_ack) == std::vector<std::string>{"protection"});
+    CHECK(need_full(hash_ack) == std::vector<std::string>{"protection"});
+    CHECK(outcome(m, "error") == 2);
 }

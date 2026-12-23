@@ -26,7 +26,18 @@
 #include <string_view>
 #include <vector>
 
+namespace yuzu::agent::v1 {
+class InventoryReport;
+class InventoryAck;
+} // namespace yuzu::agent::v1
+
+namespace yuzu {
+class MetricsRegistry;
+}
+
 namespace yuzu::server {
+
+class ProtectionStore;
 
 /// The report's three sections, in the order the blob carries them.
 inline constexpr std::array<std::string_view, 3> kProtectionSectionNames = {
@@ -92,5 +103,18 @@ parse_protection_blob(std::string_view blob);
 /// SHA-256 hex over the raw received bytes: THE content hash this source stores. Empty only when
 /// the digest provider fails.
 [[nodiscard]] std::string protection_raw_hash(std::string_view blob);
+
+/// Ingest the `protection` source of `report` for `agent_id` into `store`; appends to
+/// `ack.need_full` when the server needs a full resend (no stored record, a different hash, a
+/// refused or oversized report, a store error). Does NOT set `ack.received`. No-op when
+/// `agent_id` is empty or the source is not present. A hash-only report is one
+/// `touch_if_current`; a full report is size-checked, hashed over its raw bytes, parsed whole and
+/// replaced in one transaction, and a report that fails any step stores nothing.
+/// `metrics` (nullable) receives `yuzu_inventory_ingest_total{source="protection",outcome}` and
+/// `yuzu_inventory_ingest_duration_seconds{source="protection",phase}` per call.
+void ingest_protection_report(ProtectionStore& store, const std::string& agent_id,
+                              const ::yuzu::agent::v1::InventoryReport& report,
+                              ::yuzu::agent::v1::InventoryAck& ack,
+                              ::yuzu::MetricsRegistry* metrics = nullptr);
 
 } // namespace yuzu::server
