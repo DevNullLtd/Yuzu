@@ -1226,7 +1226,7 @@ public:
                           "gauge");
         metrics_.describe("yuzu_auth_pbkdf2_budget_break_glass_lane",
                           "Concurrent break-glass password attempts allowed (one per source "
-                          "address): min(4, cap/4)",
+                          "address): min(4, cap/4); reserved sources also use 2 slots outside it",
                           "gauge");
         metrics_.describe("yuzu_auth_pbkdf2_budget_capacity",
                           "Process-wide cap on concurrent password-hash (PBKDF2) work", "gauge");

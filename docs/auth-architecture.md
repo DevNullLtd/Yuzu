@@ -2146,11 +2146,11 @@ account policy)"* — this ships **both** halves.
   loopback; `ReservedSources` in `client_key.hpp`) gives such a source its own limiter instances
   (`admit_rate_limit` / `limiter_for`, `client_key_http.hpp`) and `kReservedLaneSlots` (2) PBKDF2
   slots outside the cap (`Pbkdf2Class::kReserved`, tried first by `acquire_pbkdf2` for the `login`
-  and `mfa_recovery` routes, falling back to the ordinary class). Standing invariants:
+  and sign-in `mfa_recovery` routes (not the authenticated step-up), falling back to the ordinary class). Standing invariants:
   (1) reservedness only ADDS capacity; it never skips authentication, lockout, MFA, the arm check
   or audit; (2) it is a property of the address the bucket is keyed on: the login bucket judges
-  the resolved client, the API and probe buckets judge the TCP peer and never read
-  `X-Forwarded-For`; (3) a trusted, reserved peer with no claim is keyed on the peer
+  the resolved client (a claimed loopback address counts only when the peer is loopback
+  too), the API and probe buckets judge the TCP peer and never read `X-Forwarded-For`; (3) a trusted, reserved peer with no claim is keyed on the peer
   (`no_claim_reserved_peer`, counted and WARNed), never reserved on `unattributed`; (4) the list
   is width-bounded (/16, /48; loopback excepted) and each reserved limiter is capped at
   `kReservedMaxBuckets`; (5) the lane does not depend on the submitted name, so it adds no name

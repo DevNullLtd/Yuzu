@@ -24,8 +24,8 @@
 ///     `max(1, main_cap/2)` (31), and at most `per_principal_cap` (3) per principal, so one
 ///     session holder cannot fill even that. The split with kUnauthenticated is fixed (no
 ///     borrowing), so neither class can fill the main share and starve /login or step-up.
-///   - kReserved (a login-route or MFA recovery-code hash from a reserved source, #10879) is a
-///     small EXTRA lane of kReservedLaneSlots outside C, with no per-source or per-principal
+///   - kReserved (a login-route or sign-in MFA recovery-code hash from a reserved
+///     source, #10879) is a small EXTRA lane of kReservedLaneSlots outside C, with no per-source or per-principal
 ///     sub-budget. The caller tries it first and falls back to the ordinary class when it is
 ///     full, so other sources filling every lane above cannot stop a reserved source hashing.
 ///     It does not count toward `in_flight()` or the peak.

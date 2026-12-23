@@ -310,7 +310,7 @@ Under `--auth-mode=sso-only` the sign-in gate runs FIRST, before any slot, and r
 A request from a reserved source:
 
 - is rate limited by its own login and API limiter instances, at the same `--login-rate-limit` and `--rate-limit`. Keys created by other addresses cannot fill their maps (65,536 keys each) or spend their overflow buckets;
-- may take one of **2 extra password-hash slots**, on top of the cap, for a `/login` or MFA recovery-code hash, and uses the ordinary lanes when both are busy.
+- may take one of **2 extra password-hash slots**, on top of the cap, for a `/login` or sign-in MFA recovery-code hash, and uses the ordinary lanes when both are busy.
 
 Nothing else changes: the password, the second factor, the lockout and failure budgets, the sso-only arm check and the audit rows apply as for any other address.
 

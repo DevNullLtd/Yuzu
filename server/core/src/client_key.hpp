@@ -32,7 +32,8 @@
 /// login work of everyone else fills a bound: they draw on their own rate-limiter instances and,
 /// for password hashing, on a small extra lane. It only ever ADDS capacity: it skips no
 /// authentication, lockout, MFA or audit. `Result::reserved` is the ONE predicate, and it is a
-/// property of the address the bucket is keyed on: the login bucket judges the resolved client,
+/// property of the address the bucket is keyed on: the login bucket judges the resolved client (a
+/// claimed loopback address counts only when the peer is loopback too),
 /// the API and probe buckets judge the TCP peer and never read a header. A trusted peer in the
 /// list that sends NO claim is keyed on itself (`Note::kNoClaimReservedPeer`), never reserved on
 /// the shared `unattributed` bucket.
