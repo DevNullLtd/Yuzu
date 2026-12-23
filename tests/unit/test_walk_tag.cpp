@@ -13,6 +13,8 @@
  *  - confirm: a confirming hash that is accepted with another digest or another stamp fails the confirm table.
  *  - waits: an outer wait that drops the tag call's allowance (stamp read with a tag read) or the stamp read, tag
  *    write and confirming hash it covers (hash with a key) fails the wait table.
+ *    The volume forms hold the per-OS rule over a WalkVolume: one that ignores the key or `read_tags`, or that
+ *    makes a Linux volume wait for a tag call, fails the volume table.
  *
  * TEST-EFFICIENCY JUSTIFICATION: pure value tests over a 50-byte tag; one HMAC per row.
  */
@@ -373,6 +375,40 @@ TEST_CASE("walk tag: the outer wait of a stamp read and of a hash covers the cal
     // no key: the deadline and the stamp read before it; a key: the tag write and the confirming hash on top
     for (const auto& row : {HashRow{false, deadline + stamp_read}, HashRow{true, deadline + stamp_read + tag_call + deadline}})
         CHECK(ag::walk_hash_wait(deadline, row.has_key) == row.wait);
+}
+
+TEST_CASE("walk tag: the outer wait of a volume holds the tag call's allowances where this build makes a tag call",
+          "[walk_tag][agent]") {
+    using std::chrono::milliseconds;
+    const milliseconds deadline{7000};
+    const milliseconds tag_call = ag::win::kFileEaDeadline;
+    const milliseconds stamp_read = ag::kWalkStampDeadline;
+#if defined(_WIN32) || defined(__APPLE__)
+    constexpr bool tags_here = true;
+#else
+    constexpr bool tags_here = false; // Linux keeps no key and makes no tag call, whatever the volume holds
+#endif
+    const auto key = std::make_shared<const ag::TagKey>(make_key(0, 1));
+    struct VolumeRow {
+        bool has_key;
+        bool read_tags;
+    };
+    // every volume a walk holds: with and without a key, with and without tag reads
+    for (const auto& row : {VolumeRow{false, false}, VolumeRow{false, true}, VolumeRow{true, false},
+                            VolumeRow{true, true}}) {
+        CAPTURE(row.has_key, row.read_tags);
+        ag::WalkVolume volume;
+        if (row.has_key)
+            volume.tag_key = key;
+        volume.read_tags = row.read_tags;
+        // a stamp read waits for the tag read only with a key and tag reads on; a hash waits for the tag write and
+        // the confirming hash with a key, whether or not tag reads are on
+        const milliseconds stamp = deadline + (tags_here && row.has_key && row.read_tags ? tag_call : milliseconds{0});
+        const milliseconds hash =
+            deadline + stamp_read + (tags_here && row.has_key ? tag_call + deadline : milliseconds{0});
+        CHECK(ag::walk_stamp_wait(volume, deadline) == stamp);
+        CHECK(ag::walk_hash_wait(volume, deadline) == hash);
+    }
 }
 
 TEST_CASE("walk tag: a key whose MAC throws seals nothing and gives no lead", "[walk_tag][agent]") {

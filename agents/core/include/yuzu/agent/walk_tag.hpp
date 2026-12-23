@@ -382,4 +382,31 @@ inline constexpr std::chrono::milliseconds kWalkTagCallDeadline = win::kFileEaDe
            (has_key ? kWalkTagCallDeadline + deadline : std::chrono::milliseconds{0});
 }
 
+/// The outer wait of the stamp read of `volume`'s files on this build: the rule of the bool form with the volume's
+/// own key and `read_tags` where the build reads a tag (Windows, macOS), and without a tag read where it makes no
+/// tag call whatever the volume holds (Linux). The walk takes its waits from here and never from the bool form, so
+/// the wait covers exactly the calls the volume makes.
+[[nodiscard]] inline std::chrono::milliseconds walk_stamp_wait(const WalkVolume& volume,
+                                                                std::chrono::milliseconds deadline) noexcept {
+#if defined(_WIN32) || defined(__APPLE__)
+    return walk_stamp_wait(deadline, volume.tag_key != nullptr && volume.read_tags);
+#else
+    (void)volume; // Linux keeps no key and makes no tag call
+    return walk_stamp_wait(deadline, false);
+#endif
+}
+
+/// The outer wait of the hash of `volume`'s files on this build: the rule of the bool form with whether the volume
+/// carries a key where the build writes a tag (Windows, macOS), and without a tag write where it makes no tag call
+/// (Linux).
+[[nodiscard]] inline std::chrono::milliseconds walk_hash_wait(const WalkVolume& volume,
+                                                               std::chrono::milliseconds deadline) noexcept {
+#if defined(_WIN32) || defined(__APPLE__)
+    return walk_hash_wait(deadline, volume.tag_key != nullptr);
+#else
+    (void)volume; // Linux keeps no key and makes no tag call
+    return walk_hash_wait(deadline, false);
+#endif
+}
+
 } // namespace yuzu::agent
