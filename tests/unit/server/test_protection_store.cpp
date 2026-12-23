@@ -87,9 +87,9 @@ ProtectionReport full_report() {
     ProtectionReport r;
     for (auto& s : r.sections)
         s.level = "ok";
-    r.av_products = {{"Defender", "enabled"}, {"Other AV", "snoozed"}};
+    r.av_products = {{"Acme Guard", "active"}, {"Zed AV", "snoozed"}};
     r.av_status = yuzu::server::ProtectionAvStatus{"enabled", "2026-12-01"};
-    r.volumes = {{"C:", "encrypted", "XtsAes256"}, {"D:", "decrypted", ""}};
+    r.volumes = {{"C:", "encrypted", "xts_aes_256"}, {"D:", "not_encrypted", ""}};
     return r;
 }
 
@@ -144,12 +144,12 @@ TEST_CASE("ProtectionStore: replace_report stores every column of every table",
     }
     CHECK(scalar(pool, "SELECT string_agg(name || '=' || state, ',' ORDER BY name) FROM "
                        "protection_store.av_product WHERE agent_id = 'a1'") ==
-          "Defender=enabled,Other AV=snoozed");
+          "Acme Guard=active,Zed AV=snoozed");
     CHECK(scalar(pool, "SELECT realtime || '/' || definitions_date::text FROM "
                        "protection_store.av_status WHERE agent_id = 'a1'") == "enabled/2026-12-01");
     CHECK(scalar(pool, "SELECT string_agg(volume || '=' || state || '=' || method, ',' "
                        "ORDER BY volume) FROM protection_store.encryption_volume "
-                       "WHERE agent_id = 'a1'") == "C:=encrypted=XtsAes256,D:=decrypted=");
+                       "WHERE agent_id = 'a1'") == "C:=encrypted=xts_aes_256,D:=not_encrypted=");
 }
 
 TEST_CASE("ProtectionStore: an unreported definitions date is NULL, not a default",
@@ -185,7 +185,7 @@ TEST_CASE("ProtectionStore: a section that was not read keeps its rows and its c
 
     ProtectionReport r;
     r.sections[0] = {"ok", ""};
-    r.av_products = {{"Only", "disabled"}};
+    r.av_products = {{"Only", "inactive"}};
     r.sections[1] = {"unavailable", "agent:no_status_row"};
     r.sections[2] = {"permission_denied", "plugin:denied"};
     REQUIRE(store.replace_report("a1", "h2", r));
@@ -312,9 +312,9 @@ TEST_CASE("ProtectionStore: snapshot round-trips every column", "[protection_sto
     CHECK(snap->report.sections[2].level == "constrained");
     CHECK(snap->report.sections[2].reason == "plugin:partial");
     REQUIRE(snap->report.av_products.size() == 2);
-    CHECK(snap->report.av_products[0].name == "Defender");
-    CHECK(snap->report.av_products[0].state == "enabled");
-    CHECK(snap->report.av_products[1].name == "Other AV");
+    CHECK(snap->report.av_products[0].name == "Acme Guard");
+    CHECK(snap->report.av_products[0].state == "active");
+    CHECK(snap->report.av_products[1].name == "Zed AV");
     CHECK(snap->report.av_products[1].state == "snoozed");
     REQUIRE(snap->report.av_status.has_value());
     CHECK(snap->report.av_status->realtime == "enabled");
@@ -323,7 +323,7 @@ TEST_CASE("ProtectionStore: snapshot round-trips every column", "[protection_sto
     REQUIRE(snap->report.volumes.size() == 2);
     CHECK(snap->report.volumes[0].volume == "C:");
     CHECK(snap->report.volumes[0].state == "encrypted");
-    CHECK(snap->report.volumes[0].method == "XtsAes256");
+    CHECK(snap->report.volumes[0].method == "xts_aes_256");
     CHECK(snap->report.volumes[1].volume == "D:");
     CHECK(snap->report.volumes[1].method.empty());
 }
