@@ -40,6 +40,12 @@
 #include <unistd.h>
 #endif
 
+#if defined(__linux__)
+#include <yuzu/agent/tag_key_store.hpp>
+
+#include <tag_key_format.hpp>
+#endif
+
 #if defined(_WIN32)
 #include <yuzu/agent/walk_tag.hpp>
 #include <yuzu/agent/win_file_ea.hpp>
@@ -271,6 +277,65 @@ TEST_CASE("walk read: a hash with no tag key makes no tag call and reads one pas
     REQUIRE(yuzu::agent::hash_walk_file(volume, path, {}, nullptr, 30s).kind == yuzu::agent::WalkHashKind::ok);
     CHECK(reads.load() == one_pass); // no second pass is ever made without a key
 }
+
+#if defined(__linux__)
+TEST_CASE("walk read (Linux): a hash on a volume handed a tag key makes no tag call and reads one pass",
+          "[walk_read][agent]") {
+    yuzu::test::TempDir tmp{"yuzu_test_walk_hash_linuxkey_"};
+    std::filesystem::create_directories(tmp.path);
+    const auto file = std::filesystem::canonical(tmp.path) / "abc";
+    std::ofstream(file, std::ios::binary) << "abc";
+    // Linux keeps no key, so one reaches a volume only through the test seam over an in-memory key file.
+    namespace tk = yuzu::shared::tag_key;
+    tk::Key raw{};
+    for (std::size_t i = 0; i < raw.size(); ++i)
+        raw[i] = static_cast<unsigned char>(i + 1);
+    const std::string payload(tk::encode_payload(0, raw).view());
+    yuzu::agent::TagKeyOps ops;
+    ops.check_volume = [](const std::filesystem::path&) { return yuzu::agent::TagKeyReason::none; };
+    ops.read_file = [&payload](const std::filesystem::path&) {
+        yuzu::agent::TagKeyFileRead out;
+        out.bytes.assign(payload);
+        return out;
+    };
+    ops.random = [](unsigned char*, std::size_t) { return false; };
+    ops.write_temp = [](const std::filesystem::path&, std::string_view) { return yuzu::agent::TagKeyTempWrite{}; };
+    ops.publish = [](const std::filesystem::path&, const std::filesystem::path&, bool) {
+        return yuzu::agent::TagKeyPublish::failed;
+    };
+    ops.remove_temp = [](const std::filesystem::path&) {};
+    auto opened = yuzu::agent::TagKey::open_or_create_for_test("fake-data-dir", ops);
+    REQUIRE(opened.key.has_value());
+    yuzu::agent::WalkVolume volume{};
+    volume.tag_key = std::make_shared<const yuzu::agent::TagKey>(std::move(*opened.key));
+    volume.read_tags = true;
+
+    static std::atomic<int> reads;
+    reads = 0;
+    static std::atomic<int> tag_phases;
+    tag_phases = 0;
+    yuzu::agent::detail::set_walk_file_read_hook_for_test(+[] { ++reads; });
+    yuzu::agent::detail::set_walk_tag_hook_for_test(+[](yuzu::agent::detail::WalkTagPhase) { ++tag_phases; });
+    const yuzu::test::ScopeExit unhook{[] {
+        yuzu::agent::detail::set_walk_file_read_hook_for_test(nullptr);
+        yuzu::agent::detail::set_walk_tag_hook_for_test(nullptr);
+    }};
+    const auto r = yuzu::agent::hash_walk_file(volume, file.string(), {}, nullptr, 30s);
+    REQUIRE(r.kind == yuzu::agent::WalkHashKind::ok);
+    CHECK(r.tag == yuzu::agent::WalkTagKind::none);
+    CHECK(tag_phases.load() == 0);
+    const int one_pass = reads.load();
+    CHECK(one_pass > 0);
+    reads = 0;
+    REQUIRE(yuzu::agent::hash_walk_file(volume, file.string(), {}, nullptr, 30s).kind ==
+            yuzu::agent::WalkHashKind::ok);
+    CHECK(reads.load() == one_pass);
+    const auto stamp = yuzu::agent::read_walk_stamp(volume, file.parent_path().string(), "abc", nullptr, 30s);
+    REQUIRE(stamp.kind == yuzu::agent::WalkStampKind::stamped);
+    CHECK(stamp.tag == yuzu::agent::WalkTagKind::none);
+    CHECK(stamp.lead.empty());
+}
+#endif
 
 TEST_CASE("walk read: a hash reads the device's load between its reads", "[walk_read][agent]") {
     yuzu::test::TempDir tmp{"yuzu_test_walk_read_"};
