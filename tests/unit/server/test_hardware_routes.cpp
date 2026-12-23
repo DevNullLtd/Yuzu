@@ -866,6 +866,26 @@ TEST_CASE("route: POST .../sync — bad source is a 400, denied+audited, never d
     REQUIRE(denied);
 }
 
+TEST_CASE("route: POST .../sync — protection is an accepted source and the refusal text names it",
+          "[hardware][route][rest]") {
+    {
+        HwHarness h;
+        auto res = h.sink.Post("/api/v1/hardware/agent-1/sync", R"({"source":"protection"})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(contains(res->body, R"("source":"protection")"));
+        CHECK(h.sync_dispatch_calls == 1);
+    }
+    {
+        HwHarness h;
+        auto res = h.sink.Post("/api/v1/hardware/agent-1/sync", R"({"source":"Protection"})");
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(contains(res->body, "software_licensing, protection, all"));
+        CHECK(h.sync_dispatch_calls == 0);
+    }
+}
+
 TEST_CASE("route: POST .../sync — non-string source is a 400, not an uncaught throw "
           "(governance Gate 4)",
           "[hardware][route][rest]") {
