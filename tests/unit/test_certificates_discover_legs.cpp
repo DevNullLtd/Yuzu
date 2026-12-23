@@ -1343,6 +1343,35 @@ TEST_CASE("discover links: links past the walker's bound are one more gap with n
     CHECK(chunk.gaps[0].at.empty());
 }
 
+TEST_CASE("discover p11-kit parser: a label over 64 KiB is kept whole, and the object's long values stop at the ceiling",
+          "[certificates_discover_legs][p11kit][props]") {
+    const std::string der = raw_of(corpus::kEd25519Hex);
+    const auto stanza = [&](const std::string& label, const std::string& server) {
+        return "[p11-kit-object-v1]\nlabel: \"" + label + "\"\nnss-server-distrust-after: \"" + server + "\"\n" +
+               pem("CERTIFICATE", der) + "\n";
+    };
+    const auto prop = [](const yuzu::certificates_p11kit::Object& o, std::string_view key) -> const sc::Prop* {
+        const auto it = std::ranges::find_if(o.props, [&](const sc::Prop& p) { return p.key == key; });
+        return it == o.props.end() ? nullptr : &*it;
+    };
+    // 64 KiB is inline; one octet more is kept whole as raw text
+    const std::string edge(sc::kMaxPropBytes, 'e'), over(sc::kMaxPropBytes + 1, 'o');
+    const auto at = yuzu::certificates_p11kit::parse(stanza(edge, "20240401000000Z"));
+    REQUIRE(at.objects.size() == 1);
+    CHECK((!prop(at.objects[0], "p11kit.label")->over_bound && prop(at.objects[0], "p11kit.label")->value == edge));
+    const auto past = yuzu::certificates_p11kit::parse(stanza(over, "20240401000000Z"));
+    REQUIRE(past.objects.size() == 1);
+    const sc::Prop* label = prop(past.objects[0], "p11kit.label");
+    CHECK((label->over_bound && label->pieced && label->len == over.size() && label->value == over));
+    // a second long value of the same object that no longer fits the ceiling keeps its length and no value
+    const std::string three(3u * 1024 * 1024, 't'), two(2u * 1024 * 1024, 'w');
+    const auto both = yuzu::certificates_p11kit::parse(stanza(three, two));
+    REQUIRE(both.objects.size() == 1);
+    CHECK(prop(both.objects[0], "p11kit.label")->pieced);
+    const sc::Prop* server = prop(both.objects[0], "p11kit.distrust_after.server");
+    CHECK((server->over_bound && !server->pieced && server->value.empty() && server->len == two.size()));
+}
+
 TEST_CASE("discover p11-kit parser: trust attributes, distrust-after times, and an object with no certificate",
           "[certificates_discover_legs]") {
     const std::string a = raw_of(corpus::kEd25519Hex), b = raw_of(corpus::kEcCaHex);
