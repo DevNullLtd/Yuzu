@@ -24,7 +24,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - **Linux `domain`.** The domain is the Active Directory domain the host is joined to, from sssd's InfoPipe, then `realm list`, then `/etc/sssd/sssd.conf`, each read only while the ones before named none; a domain that is not an Active Directory domain names no join. `/etc/resolv.conf` is never read. A source that read cleanly and named no domain answers `domain|N/A` and `joined|false`. A host where no source can be read, or where InfoPipe lists an Active Directory domain it cannot name and nothing else answers, writes no row and returns 1.
 - **The daily sync.** `domain` and `ou` are required: a return code of 1 from either skips that `device_ci` cycle and the stored record stays as it was.
 
-**Who is affected.** Scripts and automation that read `domain` or `ou` and expect a row, an `N/A` or a return code of 0 on a host where the directory cannot be reached; and anything that reads the Linux `domain` value as the host's DNS domain. Where the agent cannot read InfoPipe or `sssd.conf`, `realm list` is the source that answers.
+**Who is affected.** Scripts and automation that read `domain` or `ou` and expect a row, an `N/A` or a return code of 0 on a host where the directory cannot be reached; and anything that reads the Linux `domain` value as the host's DNS domain. Where the agent cannot read InfoPipe or `sssd.conf`, `realm list` is the source that answers. `/etc/sssd/conf.d` is not read, and when `[sssd] domains=` is present only the `[domain/NAME]` sections it lists count.
 
 **What to do.** Treat a return code of 1 from `domain` or `ou` as no answer and run the command again once the directory is reachable; the daily sync tries again on its own schedule. Read `domain` on Linux as the directory domain, not the DNS domain.
 
@@ -2698,6 +2698,8 @@ On the agent's main process `CapEff`, `CapPrm` and `CapBnd` read `00000000000800
    ```
 
 With both capabilities removed, serial and UUID read `unknown` again and the two plugins above return to their refusal answers. If your policy forbids ambient capabilities, or you want SELinux or AppArmor alone to decide what the agent can read, use choice 1 or 2.
+
+**Linux `domain` without the capability.** On a host that is not joined but has `sssd-common` installed (the RHEL family: `/etc/sssd` is mode 0700 `sssd:sssd`, or 0750 `root:sssd`), an agent without `CAP_DAC_READ_SEARCH` gets `EACCES`, not `ENOENT`, when it opens the `sssd.conf` that does not exist. The `device_identity` `domain` action reads that as unreadable and writes no row and returns 1, so the daily sync's required `domain` row is missing for that host. To get the row, grant the agent the capability the packaged unit grants (`AmbientCapabilities=CAP_DAC_READ_SEARCH`), or run the agent where `/etc/sssd/sssd.conf` is readable.
 
 **Existing capability drop-ins.** The unit sets a capability bounding set, so a drop-in of yours that adds a capability (for example `AmbientCapabilities=CAP_NET_BIND_SERVICE`) no longer gets it. On systemd 259 the agent still starts and the added capability is silently dropped (observed on a Linux host; other systemd versions are untested). Add the same capability to `CapabilityBoundingSet=` in that drop-in too (both settings add to the unit's values), restart the agent, and check `CapBnd` with the verify command.
 
