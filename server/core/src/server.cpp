@@ -18548,7 +18548,7 @@ private:
             if (!tp.has_value())
                 throw std::logic_error("Invalid login client-key configuration: " + tp.error());
             client_key_cfg_ = *tp;
-            client_key::log_wide_trusted_ranges(client_key_cfg_);
+            client_key::log_client_key_posture(client_key_cfg_);
             if (auth_routes_)
                 auth_routes_->set_client_key_config(*tp);
         }
@@ -19160,7 +19160,7 @@ private:
             auto& limiter = is_login ? login_rate_limiter_ : api_rate_limiter_;
             // #8307: the LOGIN bucket is keyed on the resolved client (the same helper and
             // config as AuthRoutes::acquire_pbkdf2, so the limiter and the PBKDF2 budget agree
-            // on who a client is); the API bucket stays the TCP peer.
+            // on who a client is); the API bucket is the TCP peer.
             // ONE function (client_key_http.hpp) decides the key for both buckets, so the unit
             // tests exercise exactly this glue: the resolved key for the LOGIN bucket, the pure
             // /64 canonicaliser (no trust logic, no header) for the API bucket.

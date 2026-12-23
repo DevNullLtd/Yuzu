@@ -468,8 +468,8 @@ struct Config {
     // #8307 part A: who the LOGIN limiter and the PBKDF2 budget treat as "the client". Default
     // (empty / 0): the TCP peer (IPv6 truncated to its /64). With proxies declared, a peer inside
     // one of the CIDRs is trusted and the client is the X-Forwarded-For entry
-    // `auth_trusted_proxy_count` places from the right. Both set or both unset (validated at boot, client_key.hpp). The API bucket and
-    // the audit source_ip are unaffected.
+    // `auth_trusted_proxy_count` places from the right. Both set or both unset (validated at
+    // boot, client_key.hpp). The API bucket and the audit source_ip are unaffected.
     std::vector<std::string> auth_trusted_proxy_cidrs;
     int auth_trusted_proxy_count{0};
 

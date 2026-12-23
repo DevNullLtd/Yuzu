@@ -4,8 +4,8 @@
 ///
 /// The ONE pure resolver for "which client is this login request from" (#8307 part A).
 ///
-/// The key for the WP03 login budget and the pre-routing login limiter is not the raw TCP peer
-/// (`req.remote_addr`): behind a reverse proxy, load balancer or NAT that is ONE key for every
+/// The key for the WP03 login budget and the pre-routing login limiter is resolved here, not
+/// taken raw from `req.remote_addr`: behind a reverse proxy, load balancer or NAT that is ONE key for every
 /// user (so one break-glass slot for the whole population), and an IPv6 client owns a whole /64
 /// of free keys. This unit decides the key. Pure: no httplib, no I/O, no clock, never throws on
 /// input (boot validation returns an error string instead).

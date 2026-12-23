@@ -2116,7 +2116,7 @@ account policy)"* — this ships **both** halves.
   break-glass keys of `AuthRoutes::acquire_pbkdf2` (all four callers). The API and
   health-probe rate-limit buckets do NOT use the trust-resolved key: they use the pure
   `canonical_peer_key` (the same IPv6 /64 collapse of the TCP peer, no trust logic, the header
-  is never read), and every audit `source_ip` stays the raw TCP peer (`req.remote_addr`). The result is a canonical parsed address only, never header text:
+  is never read), and every audit `source_ip` is the raw TCP peer (`req.remote_addr`). The result is a canonical parsed address only, never header text:
   IPv4-mapped IPv6 collapses to IPv4, IPv6 is truncated to a fixed /64
   (`kIpv6PrefixBits`, deliberately not a flag). Trust mirrors the gateway origin rules
   (ADR-0074; `yuzu_grpc_origin.erl`): decided by WHO CONNECTED. With nothing configured
@@ -2134,7 +2134,7 @@ account policy)"* — this ships **both** halves.
   built by ONE function (`limiter_key_for`, `client_key_http.hpp`) that the unit tests call and
   the lexical gate pins; the API and probe buckets use its pure `canonical_peer_key` (the /64
   collapse, no trust logic, no header read). NOT closed: a flood from
-  many distinct keys still fills the unauthenticated lane (#8307 remainder, and #8215).
+  many distinct keys fills the unauthenticated lane (#8307 remainder, and #8215).
   The limiters' key space is client-influenced, so `RateLimiter::purge_stale()` runs from the
   15 s sweep in short batches (the mutex is released between them), and each limiter is capped
   at `kMaxBuckets` keys: an at-cap miss runs at most one batch per second, and a still-full

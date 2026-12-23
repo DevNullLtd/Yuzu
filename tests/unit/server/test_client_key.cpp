@@ -259,7 +259,7 @@ TEST_CASE("break-glass lane: with no trusted proxy configured the second client 
     auto a = acquire_for(b, Pbkdf2Class::kBreakGlass, "10.0.0.1", "198.51.100.1", kNone);
     auto c = acquire_for(b, Pbkdf2Class::kBreakGlass, "10.0.0.1", "198.51.100.2", kNone);
     CHECK(a.ok());
-    CHECK_FALSE(c.ok()); // everyone behind the proxy shares one slot (the pre-#8307 behaviour)
+    CHECK_FALSE(c.ok()); // everyone behind the proxy shares one slot
     CHECK(c.refusal() == Pbkdf2Refusal::kPerSource);
 }
 
@@ -480,7 +480,7 @@ TEST_CASE("rate limiter at its key cap: no rescan per miss, one shared overflow 
     for (int i = 0; i < 4; ++i)
         CHECK(limiter.allow("k" + std::to_string(i)));
     REQUIRE(limiter.bucket_count() == 4);
-    // 100 NEW keys inside one interval: no purge batch at all (a scan per miss was the defect),
+    // 100 NEW keys inside one interval: no purge batch at all,
     // and they share ONE overflow bucket: its burst of 5 is admitted, the rest refused.
     int admitted = 0;
     for (int i = 0; i < 100; ++i)
@@ -624,11 +624,14 @@ TEST_CASE("rate limiter: a crowded bucket is finished in one batch and the pass 
           "[client_key][8307][rate_limiter]") {
     FakeClock clk;
     RateLimiter limiter(5, RateLimiter::kMaxBuckets, clk.fn());
-    RateLimiterTestAccess::crowd(limiter); // a handful of buckets, each far past kPurgeBatch
-    constexpr std::size_t kKeys = 16 * RateLimiter::kPurgeBatch;
+    RateLimiterTestAccess::crowd(limiter); // a handful of buckets, each past kPurgeBatch
+    // Sized from the library's bucket floor (MSVC keeps 8), so a bucket holds about two batches
+    // and the chains stay as short as that allows.
+    const std::size_t floor = std::max<std::size_t>(RateLimiterTestAccess::buckets(limiter), 2);
+    const std::size_t kKeys = 2 * floor * RateLimiter::kPurgeBatch;
     for (std::size_t i = 0; i < kKeys; ++i)
         (void)limiter.allow("old" + std::to_string(i));
-    REQUIRE(RateLimiterTestAccess::buckets(limiter) <= 8);
+    REQUIRE(RateLimiterTestAccess::buckets(limiter) <= floor);
     clk.advance(std::chrono::seconds(120));
 
     // One batch takes a whole bucket, so it can pass kPurgeBatch; it never stops inside one.
@@ -645,8 +648,8 @@ TEST_CASE("rate limiter: a crowded bucket is finished in one batch and the pass 
 TEST_CASE("rate limiter: request threads make progress DURING a sweep pass, and nothing is lost",
           "[client_key][8307][rate_limiter][concurrency]") {
     // The sweep runs its REAL production loop (including the pause between batches) with NO
-    // test-side yield: this is the starvation regression (an unfair std::mutex re-taken at once
-    // kept requests out for the whole pass). The stale keys are made stale with the injected
+    // test-side yield: this guards against starvation (an unfair std::mutex re-taken at once would
+    // keep requests out for the whole pass). The stale keys are made stale with the injected
     // clock; the request threads hammer other keys while the pass runs.
     FakeClock clk;
     RateLimiter limiter(1000, 1u << 20, clk.fn());

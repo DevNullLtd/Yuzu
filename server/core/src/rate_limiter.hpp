@@ -51,7 +51,7 @@ public:
     /// Per mutex hold, a purge batch starts no new bucket once it has visited `kPurgeBatch`
     /// entries or walked `kPurgeBucketWalk` buckets (the second bound matters for a sparse map).
     /// The bucket it is in is always finished, so a batch visits under `kPurgeBatch` plus the
-    /// length of one bucket: about one entry normally, but `std::hash` is not keyed, so keys
+    /// length of one bucket. A bucket normally holds about one entry, but `std::hash` is not keyed, so keys
     /// chosen to collide would lengthen that hold. Stopping inside a bucket would re-walk its
     /// live entries on every batch and the pass might never end.
     static constexpr std::size_t kPurgeBatch = 4096;

@@ -1468,22 +1468,12 @@ int main(int argc, char* argv[]) {
     }
 
     // #8307: the login client-key flags are validated at boot (both or neither; 0.0.0.0/0 and ::/0
-    // refused), and the resolved posture is logged so an operator can confirm it from the journal.
+    // refused). The server logs the resolved posture where it installs it, after the log sinks.
     if (auto tp = yuzu::server::client_key::TrustedProxyConfig::make(
             cfg.auth_trusted_proxy_cidrs, cfg.auth_trusted_proxy_count);
         !tp.has_value()) {
         std::cerr << "Invalid login client-key configuration: " << tp.error() << "\n";
         return EXIT_FAILURE;
-    } else if (tp->enabled()) {
-        spdlog::info("Login client key: {} trusted proxy range(s), proxy count {}: a peer inside "
-                     "one is keyed on its X-Forwarded-For entry {} place(s) from the right; any "
-                     "other peer on its own address (IPv6 on its /64). Audit source_ip stays the "
-                     "TCP peer; the API and probe rate limits never read the header.",
-                     tp->network_count(), tp->count(), tp->count());
-    } else {
-        spdlog::info("Login client key: no trusted proxy configured; every client is its TCP peer "
-                     "(IPv6 on its /64). Behind a proxy, load balancer or NAT all users share one "
-                     "key: set --auth-trusted-proxy-cidr and --auth-trusted-proxy-count.");
     }
 
 #ifdef _WIN32

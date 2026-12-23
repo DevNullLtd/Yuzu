@@ -14,7 +14,8 @@ peer.
      otherwise uses `canonical_peer_key(req.remote_addr)`; the probe bucket (health_routes.hpp)
      uses the same canonicaliser. Neither bucket ever reads the header.
   4. `resolve_login_client_key(` is called from exactly auth_routes.cpp and client_key_http.hpp.
-  5. server.cpp logs the wide-range boot WARN for the configuration it installs.
+  5. server.cpp logs the boot posture of the configuration it installs, and that helper
+     warns once per `wide_ranges()` entry.
 A SELFTEST applies each mutation (delete the assignment, drop the is_login guard, revert the API
 bucket to the raw peer, drop `req` from an acquire call, ...) to an in-memory copy and requires the
 check to fail. Not proof: the unit tests drive the behaviour.
@@ -79,8 +80,11 @@ def check(files):
     if re.search(r"limiter\.allow\(\s*req\.remote_addr", s):
         errs.append("server.cpp must never key the limiter on req.remote_addr directly")
 
-    if not re.search(r"client_key::log_wide_trusted_ranges\(\s*client_key_cfg_\s*\)", s):
-        errs.append("server.cpp must log the wide trusted-range warning for client_key_cfg_")
+    if not re.search(r"client_key::log_client_key_posture\(\s*client_key_cfg_\s*\)", s):
+        errs.append("server.cpp must log the client-key posture for client_key_cfg_")
+
+    if not re.search(r"log_client_key_posture\([^)]*\)\s*\{\s*for\s*\([^)]*cfg\.wide_ranges\(\)\)\s*spdlog::warn\(", h):
+        errs.append("log_client_key_posture must spdlog::warn once per cfg.wide_ranges() entry")
 
     body = re.search(r"limiter_key_for\([^)]*\)\s*\{(.*?)\n\}", h, flags=re.S)
     b = body.group(1) if body else ""
@@ -125,7 +129,8 @@ def main():
         "overflow counter dropped": ("server.cpp", ".increment(static_cast<double>(over))", ".increment(0.0)"),
         "sweep purge dropped": ("server.cpp", "lim->purge_stale();", ""),
         "assignment deleted": ("server.cpp", "const auto limiter_key = client_key::limiter_key_for(req, is_login, client_key_cfg_);", ""),
-        "wide-range warning dropped": ("server.cpp", "client_key::log_wide_trusted_ranges(client_key_cfg_);", ""),
+        "posture log dropped": ("server.cpp", "client_key::log_client_key_posture(client_key_cfg_);", ""),
+        "wide-range warning emptied": ("client_key_http.hpp", "cfg.wide_ranges()", "std::vector<std::string>{}"),
         "note not counted": ("server.cpp", "client_key::count_degraded(metrics_, limiter_key.note);", ""),
         "is_login guard dropped": ("client_key_http.hpp", "if (is_login)\n        return resolve_login_client_key(req, cfg);", "return resolve_login_client_key(req, cfg);"),
         "API bucket on the raw peer": ("client_key_http.hpp", "{canonical_peer_key(req.remote_addr), Note::kOk}", "{req.remote_addr, Note::kOk}"),
