@@ -108,7 +108,7 @@ struct AdvanceResult {
 /// The four-eyes refusal a deployment's mutating steps meet now, or `nullopt`. Both steps
 /// (`content_dist.stage`, `content_dist.execute_staged`) are asked; the first refusal wins.
 /// The ONE question `advance` and the read surfaces (REST, MCP, page) share.
-std::optional<yuzu::server::detail::DispatchDenialReason>
+[[nodiscard]] std::optional<yuzu::server::detail::DispatchDenialReason>
 four_eyes_hold(const yuzu::server::FourEyesRefusalFn& fn);
 
 /// Correlation ids. The `deployment-` prefix is skipped by
@@ -131,10 +131,10 @@ inline std::string exec_execution_id(const std::string& deployment_id) {
 /// the other). Safe to call concurrently / repeatedly: the store's guarded
 /// transitions + the execute CAS make every step idempotent at the
 /// state-machine level.
-AdvanceResult advance(const EngineDeps& deps, const std::string& deployment_id,
-                      const DeploymentConfig& cfg,
-                      const std::unordered_set<std::string>& authorized,
-                      const yuzu::server::DispatchCaller& caller);
+[[nodiscard]] AdvanceResult advance(const EngineDeps& deps, const std::string& deployment_id,
+                                    const DeploymentConfig& cfg,
+                                    const std::unordered_set<std::string>& authorized,
+                                    const yuzu::server::DispatchCaller& caller);
 
 } // namespace deployment
 } // namespace yuzu::server

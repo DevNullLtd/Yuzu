@@ -53,9 +53,10 @@ four_eyes_automation_refusal(const CommandCapabilityRegistry& registry, std::str
 }
 
 /// The seam an automation is given: server.cpp binds it to `four_eyes_automation_refusal` over
-/// its own registry and `four_eyes_mode()`. An UNSET seam answers `nullopt` (the automation behaves
-/// as before P2) and the chokepoint still refuses at send time, so an unwired seam loses the early,
-/// typed report, never the refusal itself.
+/// its own registry and `four_eyes_mode()`. An UNSET seam answers `nullopt`, so the automation's
+/// early check admits, and the chokepoint still refuses at send time: an unwired seam loses the
+/// early report, never the refusal itself. A refusal at the send is still settled as a four-eyes
+/// refusal wherever the automation reads it (the outbox delivery does, wired seam or not).
 using FourEyesRefusalFn = std::function<std::optional<detail::DispatchDenialReason>(
     const std::string& plugin, const std::string& action)>;
 
@@ -72,10 +73,20 @@ inline constexpr const char* kFourEyesAutomationRefusedMetric =
 inline constexpr std::string_view kFourEyesAutomations[] = {
     "schedule", "schedule_delivery", "policy_remediation", "policy_check", "deployment"};
 
+/// True when `automation` is one of `kFourEyesAutomations`: the label set is closed.
+[[nodiscard]] constexpr bool is_four_eyes_automation(std::string_view automation) {
+    for (const auto a : kFourEyesAutomations)
+        if (a == automation)
+            return true;
+    return false;
+}
+
+/// Adds one to the counter. A label outside `kFourEyesAutomations` is not counted, so a typo at a
+/// new call site can never mint a series the alert, the docs and the pre-seed do not know.
 inline void count_four_eyes_automation_refusal(yuzu::MetricsRegistry* metrics,
                                                std::string_view automation,
                                                detail::DispatchDenialReason reason) {
-    if (metrics == nullptr)
+    if (metrics == nullptr || !is_four_eyes_automation(automation))
         return;
     metrics
         ->counter(kFourEyesAutomationRefusedMetric,

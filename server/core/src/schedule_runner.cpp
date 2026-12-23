@@ -249,8 +249,8 @@ void ScheduleRunner::fire(const InstructionSchedule& s) {
                      "{}.{} needs a second person",
                      s.name, s.id, def.plugin, def.action);
         audit(s, "instruction.schedule_fired", "denied",
-              std::string(kFourEyesScheduleRefused) + " schedule_id=" + s.id +
-                  " plugin=" + def.plugin + " action=" + def.action);
+              std::string(kFourEyesScheduleRefused) + " reason=second_person_required" +
+                  " schedule_id=" + s.id + " plugin=" + def.plugin + " action=" + def.action);
         d_.schedule_engine->advance_schedule(s.id);
         return;
     }

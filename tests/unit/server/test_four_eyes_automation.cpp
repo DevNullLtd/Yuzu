@@ -129,3 +129,23 @@ TEST_CASE("count_four_eyes_automation_refusal: labels by automation and reason t
     CHECK(yuzu::server::kFourEyesAutomations[4] == "deployment");
     CHECK(yuzu::server::kFourEyesScheduleRefused == "four_eyes_schedule_refused");
 }
+
+TEST_CASE("count_four_eyes_automation_refusal: a label outside the closed set is never counted",
+          "[four_eyes][automation]") {
+    STATIC_REQUIRE(yuzu::server::is_four_eyes_automation("schedule"));
+    STATIC_REQUIRE_FALSE(yuzu::server::is_four_eyes_automation("schedules"));
+    yuzu::MetricsRegistry metrics;
+    yuzu::server::count_four_eyes_automation_refusal(&metrics, "schedules",
+                                                     Reason::SecondPersonRequired);
+    CHECK(metrics
+              .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                       {{"automation", "schedules"}, {"reason", "second_person_required"}})
+              .value() == 0.0);
+    for (const auto a : yuzu::server::kFourEyesAutomations) {
+        yuzu::server::count_four_eyes_automation_refusal(&metrics, a, Reason::SecondPersonRequired);
+        CHECK(metrics
+                  .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                           {{"automation", std::string(a)}, {"reason", "second_person_required"}})
+                  .value() == 1.0);
+    }
+}

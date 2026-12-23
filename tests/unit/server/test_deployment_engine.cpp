@@ -245,7 +245,7 @@ TEST_CASE("deployment engine drives stage→execute, skips out-of-scope, runs on
     const std::string exec_eid = exec_execution_id(id);
 
     // ── Tick 1: stage dispatched to the authorized pending devices; a3 skipped ──
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(step_of(store, id, "a1") == "staging");
     CHECK(step_of(store, id, "a2") == "staging");
     CHECK(step_of(store, id, "a3") == "skipped"); // re-authorization boundary
@@ -255,7 +255,7 @@ TEST_CASE("deployment engine drives stage→execute, skips out-of-scope, runs on
     // ── Tick 2: a1 stages OK → executes; a2 stage FAILS ──
     h.poll[stage_eid] = {{"a1", {1, "status|ok\nstaged_path|/p"}},
                          {"a2", {2, "error|hash mismatch"}}};
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(step_of(store, id, "a1") == "executing");
     CHECK(step_of(store, id, "a2") == "failed");
     CHECK(h.dispatch_count("execute_staged", "a1") == 1);
@@ -263,7 +263,7 @@ TEST_CASE("deployment engine drives stage→execute, skips out-of-scope, runs on
 
     // ── Tick 3: a1 execute returns exit 0 → succeeded; deployment completes ──
     h.poll[exec_eid] = {{"a1", {1, "status|ok\nexit_code|0"}}};
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(step_of(store, id, "a1") == "succeeded");
     auto dep = store.get_deployment(id);
     REQUIRE(dep);
@@ -273,8 +273,8 @@ TEST_CASE("deployment engine drives stage→execute, skips out-of-scope, runs on
     CHECK(dep->skipped == 1);
 
     // ── Execute-once: extra advances never re-dispatch the installer to a1 ──
-    advance(deps, id, cfg, authorized, test_caller());
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("execute_staged", "a1") == 1); // still exactly one
 }
 
@@ -305,7 +305,7 @@ TEST_CASE("deployment engine settles a claim to failed when the dispatch is refu
 
     // Tick 1: both devices are claimed, the dispatch is refused, and the rows
     // settle to terminal 'failed' — never left in 'staging'.
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1);
     CHECK(step_of(store, id, "a1") == "failed");
     CHECK(step_of(store, id, "a2") == "failed");
@@ -318,8 +318,8 @@ TEST_CASE("deployment engine settles a claim to failed when the dispatch is refu
     // Ticks 2-3: terminal rows are never re-claimed or re-dispatched — no
     // deny-livelock, and the deployment itself settles rather than running
     // forever.
-    advance(deps, id, cfg, authorized, test_caller());
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1); // still exactly one
     auto dep = store.get_deployment(id);
     REQUIRE(dep);
@@ -348,7 +348,7 @@ TEST_CASE("deployment engine retries after a transient containment-gate failure 
     // unreadable — a systemic, typically-transient condition, not a fact
     // about this device — so the claim must be UNDONE (back to 'pending'),
     // never settled to a permanent 'failed'.
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1);
     CHECK(step_of(store, id, "a1") == "pending");
 
@@ -356,7 +356,7 @@ TEST_CASE("deployment engine retries after a transient containment-gate failure 
     // dispatch, since the first was never actually delivered) and this
     // time reaches the agent.
     h.gate_unreadable = false;
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 2);
     CHECK(step_of(store, id, "a1") == "staging");
 }
@@ -379,11 +379,11 @@ TEST_CASE("deployment engine reverts the whole claim on os_gate_unreadable (#529
     Harness h{store};
     h.os_gate_unreadable = true;
     auto deps = h.deps();
-    advance(deps, id1, cfg, {"a1"}, test_caller());
+    (void)advance(deps, id1, cfg, {"a1"}, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1);
     CHECK(step_of(store, id1, "a1") == "pending");
     h.os_gate_unreadable = false;
-    advance(deps, id1, cfg, {"a1"}, test_caller());
+    (void)advance(deps, id1, cfg, {"a1"}, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 2);
     CHECK(step_of(store, id1, "a1") == "staging");
 
@@ -406,7 +406,7 @@ TEST_CASE("deployment engine fails a kill-switched device in a mixed batch inste
     Harness h2{store};
     h2.kill_switched_os_agents = {"b2"};
     auto deps2 = h2.deps();
-    advance(deps2, id2, cfg, {"b1", "b2"}, test_caller());
+    (void)advance(deps2, id2, cfg, {"b1", "b2"}, test_caller());
     CHECK(step_of(store, id2, "b1") == "staging");
     CHECK(step_of(store, id2, "b2") == "failed");
     for (const auto& d : store.get_devices(id2))
@@ -424,7 +424,7 @@ TEST_CASE("deployment engine fails a kill-switched device in a mixed batch inste
     Harness h3{store};
     h3.kill_switched_os_agents = {"c1", "c2"};
     auto deps3 = h3.deps();
-    advance(deps3, id3, cfg, {"c1", "c2"}, test_caller());
+    (void)advance(deps3, id3, cfg, {"c1", "c2"}, test_caller());
     CHECK(step_of(store, id3, "c1") == "failed");
     CHECK(step_of(store, id3, "c2") == "failed");
     for (const auto& d : store.get_devices(id3))
@@ -467,7 +467,7 @@ TEST_CASE("deployment engine retries after a transient GatewayRouteStore directo
     // read itself is unreadable and this device could not be routed — not a
     // permanent fact about this device — so the claim must be UNDONE (back
     // to 'pending'), never settled to a permanent 'failed'.
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1);
     CHECK(step_of(store, id, "a1") == "pending");
 
@@ -476,7 +476,7 @@ TEST_CASE("deployment engine retries after a transient GatewayRouteStore directo
     // and this time reaches the agent.
     h.route_unreadable = false;
     h.offline_agents.clear();
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 2);
     CHECK(step_of(store, id, "a1") == "staging");
 }
@@ -505,7 +505,7 @@ TEST_CASE("deployment engine reverts ONLY the route-degraded device in a MIXED "
     const std::unordered_set<std::string> authorized{"a1", "a2"};
 
     // Tick 1: both devices claimed + dispatched into 'staging'.
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(step_of(store, id, "a1") == "staging");
     CHECK(step_of(store, id, "a2") == "staging");
 
@@ -521,7 +521,7 @@ TEST_CASE("deployment engine reverts ONLY the route-degraded device in a MIXED "
                                       {"a2", {1, "status|ok\nstaged_path|/p"}}};
     h.route_unreadable = true;
     h.offline_agents = {"a2"};
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("execute_staged", "a1") == 1);
     CHECK(h.dispatch_count("execute_staged", "a2") == 1); // claimed + dispatched, in the SAME call
 
@@ -547,7 +547,7 @@ TEST_CASE("deployment engine reverts ONLY the route-degraded device in a MIXED "
     // delivered) — and, the directory read still being degraded, reverts to
     // 'staged' again for a further retry, symmetric with the single-device
     // case above.
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("execute_staged", "a1") == 1); // still exactly one
     CHECK(step_of(store, id, "a1") == "executing");
     CHECK(h.dispatch_count("execute_staged", "a2") == 2);
@@ -557,7 +557,7 @@ TEST_CASE("deployment engine reverts ONLY the route-degraded device in a MIXED "
     // this time reaches the agent, while a1 remains untouched throughout.
     h.route_unreadable = false;
     h.offline_agents.clear();
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("execute_staged", "a2") == 3);
     CHECK(step_of(store, id, "a2") == "executing");
     CHECK(h.dispatch_count("execute_staged", "a1") == 1); // still exactly one -- no double-execution
@@ -583,7 +583,7 @@ TEST_CASE("deployment engine fails a quarantined device in a mixed batch the sam
     DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
     const std::unordered_set<std::string> authorized{"a1", "a2"};
 
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(step_of(store, id, "a1") == "staging");
     CHECK(step_of(store, id, "a2") == "failed");
     for (const auto& d : store.get_devices(id))
@@ -610,7 +610,7 @@ TEST_CASE("deployment engine fails only the plugin-absent device in a mixed batc
     DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
     const std::unordered_set<std::string> authorized{"a1", "a2"};
 
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1);
     // a2 was NAMED withheld — settled straight to 'failed', not stuck.
     CHECK(step_of(store, id, "a2") == "failed");
@@ -626,7 +626,7 @@ TEST_CASE("deployment engine fails only the plugin-absent device in a mixed batc
     // deployment does NOT complete while a1 remains in 'staging', which is
     // exactly the wedge this fix closes for the WITHHELD row, without
     // fabricating a resolution for the genuinely in-flight one.
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1);
     CHECK(step_of(store, id, "a2") == "failed");  // still terminal, not re-touched
     for (const auto& d : store.get_devices(id))
@@ -658,7 +658,7 @@ TEST_CASE("deployment engine reverts (not fails) a device whose send simply fail
     DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
     const std::unordered_set<std::string> authorized{"a1", "a2", "a3"};
 
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1);
     CHECK(step_of(store, id, "a1") == "staging");   // reached — in flight, unchanged
     CHECK(step_of(store, id, "a3") == "failed");    // named-permanent — unchanged
@@ -675,7 +675,7 @@ TEST_CASE("deployment engine reverts (not fails) a device whose send simply fail
     // untouched (source-step-guarded: a1 is 'staging' not 'pending', a3 is
     // terminal).
     h.offline_agents.clear();
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1);   // still exactly once
     CHECK(h.dispatch_count("stage", "a2") == 2);   // reclaimed and redispatched
     CHECK(step_of(store, id, "a2") == "staging");
@@ -717,7 +717,7 @@ TEST_CASE("deployment engine skips (not fails, not wedges) a device dropped by "
     auto narrowed_caller = test_caller();
     narrowed_caller.exec_visible = authz::VisibleSet{std::unordered_set<std::string>{"a1"}};
 
-    advance(deps, id, cfg, authorized, narrowed_caller);
+    (void)advance(deps, id, cfg, authorized, narrowed_caller);
     CHECK(h.dispatch_count("stage", "a1") == 1);
     CHECK(h.dispatch_count("stage", "a2") == 1); // claimed and dispatched — just filtered inside
     CHECK(step_of(store, id, "a1") == "staging"); // reached — in flight, unchanged
@@ -732,9 +732,9 @@ TEST_CASE("deployment engine skips (not fails, not wedges) a device dropped by "
     // Tick 2: a1's stage response lands; deployment completes despite a2's
     // terminal 'skipped' row — it no longer blocks completion.
     h.poll[stage_execution_id(id)] = {{"a1", {1, "status|ok\nstaged_path|/p"}}};
-    advance(deps, id, cfg, authorized, narrowed_caller); // a1 staged → executing
+    (void)advance(deps, id, cfg, authorized, narrowed_caller); // a1 staged → executing
     h.poll[exec_execution_id(id)] = {{"a1", {2, "status|ok\nexit_code|0"}}};
-    advance(deps, id, cfg, authorized, narrowed_caller); // a1 executing → succeeded
+    (void)advance(deps, id, cfg, authorized, narrowed_caller); // a1 executing → succeeded
     CHECK(step_of(store, id, "a1") == "succeeded");
     CHECK(step_of(store, id, "a2") == "skipped"); // still untouched
     CHECK(store.get_deployment(id)->status == "complete");
@@ -755,11 +755,11 @@ TEST_CASE("deployment engine records a non-zero installer exit as failed",
     DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
     const std::unordered_set<std::string> authorized{"z1"};
 
-    advance(deps, id, cfg, authorized, test_caller()); // stage dispatched
+    (void)advance(deps, id, cfg, authorized, test_caller()); // stage dispatched
     h.poll[stage_execution_id(id)] = {{"z1", {1, "status|ok\nstaged_path|/p"}}};
-    advance(deps, id, cfg, authorized, test_caller()); // staged → executing
+    (void)advance(deps, id, cfg, authorized, test_caller()); // staged → executing
     h.poll[exec_execution_id(id)] = {{"z1", {2, "status|error\nexit_code|1603"}}};
-    advance(deps, id, cfg, authorized, test_caller()); // executing → failed
+    (void)advance(deps, id, cfg, authorized, test_caller()); // executing → failed
 
     auto devs = store.get_devices(id);
     REQUIRE(devs.size() == 1);
@@ -825,7 +825,7 @@ TEST_CASE("H1: advance() threads the caller it is given to dispatch_fn, never a 
     // not depend on that helper's own choices.
     const yuzu::server::DispatchCaller live_caller{.principal = "carol",
                                                     .principal_role = "PlatformEngineer"};
-    advance(deps, id, cfg, authorized, live_caller);
+    (void)advance(deps, id, cfg, authorized, live_caller);
 
     REQUIRE_FALSE(h.dispatch_callers.empty());
     const auto& reached = h.dispatch_callers.front();
@@ -871,7 +871,7 @@ TEST_CASE("#1398: advance() stamps GovernedPipeline provenance on every content_
     // chokepoint for this caller is the stamp advance() adds.
     const yuzu::server::DispatchCaller non_admin_caller{
         .principal = "dana", .principal_role = "PlatformEngineer", .principal_is_admin = false};
-    advance(deps, id, cfg, authorized, non_admin_caller);
+    (void)advance(deps, id, cfg, authorized, non_admin_caller);
 
     REQUIRE_FALSE(h.dispatch_callers.empty());
     const auto& reached = h.dispatch_callers.front();
@@ -951,8 +951,8 @@ TEST_CASE("deployment engine: four-eyes P2 holds the stage and execute claims, s
 
     // Resumed: the execute-once CAS claims each staged row once.
     answer.reset();
-    advance(deps, id, cfg, authorized, test_caller());
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("execute_staged", "a1") == 1);
     CHECK(h.dispatch_count("execute_staged", "a2") == 1);
 }
@@ -1052,7 +1052,7 @@ TEST_CASE("deployment engine: a four-eyes refusal at send time undoes the unsent
 
     // Stage goes out, then execute is refused at send time: back to staged, not failed.
     h.send_denial.reset();
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     h.poll[stage_execution_id(id)] = {{"a1", {1, "status|ok\nstaged_path|/p"}},
                                       {"a2", {1, "status|ok\nstaged_path|/p"}}};
     h.send_denial = Reason::SecondPersonRequired;

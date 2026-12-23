@@ -113,7 +113,7 @@ nlohmann::json deployment_detail_json(const DeploymentRow& d,
 /// sees, so after a visibility change this can report a hold until that page next polls, which
 /// with no page open is until one is opened or the run is deleted). A grid cut short of the
 /// run's `total` cannot show every row, so the hold is then asked anyway.
-std::optional<detail::DispatchDenialReason>
+[[nodiscard]] std::optional<detail::DispatchDenialReason>
 deployment_four_eyes_hold(const FourEyesRefusalFn& fn, const DeploymentRow& d,
                           const std::vector<DeploymentDeviceRow>& devices);
 

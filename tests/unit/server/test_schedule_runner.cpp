@@ -2444,7 +2444,9 @@ TEST_CASE("ScheduleRunner: four-eyes P2: a refused pair enqueues nothing, submit
     int refused_rows = 0;
     for (const auto& e : *rows)
         if (e.result == "denied" &&
-            e.detail.find(std::string(yuzu::server::kFourEyesScheduleRefused)) != std::string::npos)
+            e.detail.rfind(std::string(yuzu::server::kFourEyesScheduleRefused) +
+                               " reason=second_person_required schedule_id=",
+                           0) == 0)
             ++refused_rows;
     CHECK(refused_rows == 2);
 }

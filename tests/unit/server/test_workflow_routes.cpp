@@ -5069,6 +5069,38 @@ TEST_CASE("BR2-001 — a workflow step naming a Forensics instruction with exact
     CHECK(h.last_dispatch_agent_ids[0] == "agent-A");
 }
 
+TEST_CASE("legacy workflow execute (#6065 C5): a step whose instruction requires approval is "
+          "refused 403 with error.reason approval_required and a denied workflow.execute row",
+          "[pg][workflow][executions][execute][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    // The approval check runs only with an approval manager wired (rest-api.md).
+    ExecHarness h(pool, /*with_bus=*/true, /*budget=*/nullptr, /*wire_exec_visible=*/true,
+                  /*with_workflow_engine=*/true, /*wire_fleet_read_fn=*/true,
+                  /*with_product_pack_store=*/false, /*auth_override=*/{},
+                  /*fleet_read_override=*/{}, /*with_schedule_engine=*/false,
+                  /*schedule_api_override=*/{}, /*workflow_api_override=*/{},
+                  /*param_validators_override=*/{}, /*workflow_run_budget=*/{},
+                  /*referrers=*/{}, /*policy_store=*/nullptr,
+                  /*with_approval_manager=*/true);
+    make_mode_def(h, "def-C5", "always");
+    auto wf_id = h.make_workflow("wf-c5", "def-C5");
+    h.audit_calls.clear();
+
+    auto res = h.sink.Post("/api/workflows/" + wf_id + "/execute", R"({"agent_ids":["agent-A"]})");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(nlohmann::json::parse(res->body).at("error").value("reason", "") == "approval_required");
+    CHECK(h.dispatch_calls == 0);
+    const ExecHarness::AuditCall* row = nullptr;
+    for (const auto& c : h.audit_calls)
+        if (c.action == "workflow.execute")
+            row = &c;
+    REQUIRE(row != nullptr);
+    CHECK(row->result == "denied");
+    CHECK(row->detail == "reason=approval_required step=def-C5 action=test.list sent=none");
+}
+
 TEST_CASE("BR2-001 — a workflow step naming a Destructive instruction with 0 agent_ids is refused",
           "[pg][workflow][executions][execute][targeting][security]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);

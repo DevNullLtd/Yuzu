@@ -2797,14 +2797,22 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                         blocked = true; // unknown mode — fail closed
                     }
                     if (blocked) {
+                        // Audited and typed as the four-eyes refusal below is, so a refused run
+                        // leaves a row whichever check stopped it.
+                        audit_fn(
+                            req, "workflow.execute", "denied", "workflow", workflow_id,
+                            "reason=approval_required step=" + audit_token(step.instruction_id) +
+                                " action=" + audit_token(step_def.plugin) + "." +
+                                audit_token(step_def.action) + " sent=none");
                         res.status = 403;
                         res.set_content(
                             detail::a4_error(
-                                res, "workflow step '" + step.label +
-                                        "' references instruction '" + step.instruction_id +
-                                        "' which requires approval (mode: " +
-                                        step_def.approval_mode +
-                                        "). Submit each instruction individually for approval."),
+                                res,
+                                "workflow step '" + step.label + "' references instruction '" +
+                                    step.instruction_id +
+                                    "' which requires approval (mode: " + step_def.approval_mode +
+                                    "). Submit each instruction individually for approval.",
+                                {.reason = "approval_required"}),
                             "application/json");
                         return;
                     }

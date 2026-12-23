@@ -4584,6 +4584,60 @@ TEST_CASE("policy remediate (four-eyes P2, UP8-1): a refused fix that leaves a c
     CHECK(metrics.gauge(kUnwrittenGauge).value() == 1);
 }
 
+TEST_CASE("policy remediate (four-eyes P2, R8c-1): a refused fix whose blocked write fails in a "
+          "later chunk keeps the lost-write entry of a target an earlier chunk left alone",
+          "[pg][policy][evaluator][four_eyes][gauge]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    REQUIRE(h.is.delete_definition(f.check).has_value());
+    const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+    PolicyEvaluator ev(deps);
+
+    // Both agents' error verdicts (instruction_missing) are lost: two lost-write entries.
+    h.ps.set_chunk_fault_hook_for_test([](std::size_t, std::size_t) { return true; });
+    ev.evaluate_now(f.pid);
+    REQUIRE(metrics.gauge(kUnwrittenGauge).value() == 2);
+    h.ps.set_chunk_fault_hook_for_test(nullptr);
+    // Sorted, agentA and agentB come before every "zz-" id, so both are in chunk 0 and chunk 1
+    // holds only "zz-" ids (1002 ids: a second chunk at the store's chunk size).
+    std::vector<std::string> targets{"agentA", "agentB"};
+    for (int i = 0; i < 1000; ++i) {
+        const std::string id = "zz-" + std::to_string(1000 + i);
+        REQUIRE(h.mg.add_member(h.group_id, id).has_value()); // in the policy's scope
+        REQUIRE(h.ps.update_agent_status(f.pid, id, "non_compliant").has_value());
+        targets.push_back(id);
+    }
+    REQUIRE(h.ps.update_agent_status(f.pid, "agentA", "non_compliant").has_value());
+    REQUIRE(h.ps.update_agent_status(f.pid, "agentB", "non_compliant").has_value());
+    // agentA is claimed by another remediation, so chunk 0 leaves it alone.
+    auto claim = h.ps.claim_remediation(f.pid, {"agentA"}, 1800);
+    REQUIRE(claim);
+    REQUIRE(claim->ids.size() == 1);
+
+    PolicyEvaluator::RemediateCaller caller;
+    caller.visible = std::nullopt;
+    caller.authorize = [](const std::string&, const std::string&,
+                          const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        return std::nullopt;
+    };
+    h.ps.set_chunk_fault_hook_for_test([](std::size_t chunk, std::size_t) { return chunk == 1; });
+    auto rr = ev.remediate(f.pid, targets, caller);
+    h.ps.set_chunk_fault_hook_for_test(nullptr);
+    CHECK_FALSE(rr.ok);
+    CHECK(h.status_of(f.pid, "agentB") == "blocked");       // written in chunk 0
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant"); // left alone in chunk 0
+    // agentB's entry clears; agentA's lost verdict still stands, so its entry is kept; the 502
+    // ids of the failed chunk 1 are noted unwritten. Without the left-alone filter this reads 502.
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 503);
+}
+
 TEST_CASE("policy remediate (four-eyes P2): while enforcing, the fix takes no claim, sends nothing "
           "and writes blocked with fix_blocked_four_eyes; not enforcing it runs as before",
           "[pg][policy][evaluator][four_eyes]") {
@@ -4828,6 +4882,47 @@ TEST_CASE("policy evaluator (four-eyes P2, CA-M1): an unreadable four-eyes state
     mode = yuzu::server::FourEyesMode::NotEnforcing;
     REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
     CHECK(h.dispatch_calls == calls_before + 1);
+}
+
+TEST_CASE("policy evaluator (four-eyes P2, CA-M1, G8O-QE-2b): a scheduled check that changes a "
+          "device is refused or held by the leader tick as evaluate_now refuses or holds it",
+          "[pg][policy][evaluator][four_eyes]") {
+    for (const bool unknown : {false, true}) {
+        INFO((unknown ? "state unknown" : "enforcing"));
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        Harness h(pool);
+        h.capability_registry = &full_registry();
+        can_non_compliant(h, "tags");
+        const auto check = define_real_pair(h, "tags", "set");
+        const auto pid = author_snapshot(h, check, snapshot_of({{check, "tags", "set"}}));
+        yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::NotEnforcing;
+        yuzu::MetricsRegistry metrics;
+        auto deps = h.deps();
+        deps.metrics = &metrics;
+        deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+        PolicyEvaluator ev(deps);
+        make_non_compliant(h, ev, pid); // dispatches once, which seeds the interval
+        const int calls_before = h.dispatch_calls;
+
+        mode = unknown ? yuzu::server::FourEyesMode::StateUnknown
+                       : yuzu::server::FourEyesMode::Enforcing;
+        h.fake_now += 4000; // the default interval (3600 s) has elapsed: the policy is due
+        ev.tick(/*dispatch_due_allowed=*/true);
+
+        CHECK(h.dispatch_calls == calls_before); // the due check sent nothing
+        const std::string reason = unknown ? "four_eyes_state_unknown" : "second_person_required";
+        CHECK(metrics
+                  .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                           {{"automation", "policy_check"}, {"reason", reason}})
+                  .value() == 1.0);
+        if (unknown) {
+            CHECK(h.status_of(pid, "agentA") == "non_compliant"); // the last verdict stands
+            CHECK(h.status_of(pid, "agentB") == "non_compliant");
+        } else {
+            check_blocked(h, pid, "check", "check_blocked_four_eyes", "tags", "set");
+        }
+    }
 }
 
 TEST_CASE("policy evaluator (four-eyes P2, CA-M1): a repointed or snapshotless check that changes "

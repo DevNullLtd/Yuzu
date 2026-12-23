@@ -731,6 +731,20 @@ private:
 /// How a definition's current pair compares with the fragment's authorised-pair snapshot.
 enum class SnapshotState { Match, Mismatch, Missing };
 
+/// Counts a snapshot that is not a match, by phase. The ONE count both compare sites use
+/// (dispatch_instruction and refuse_fix_for_four_eyes), so the two can never count differently.
+void count_snapshot_state(yuzu::MetricsRegistry* metrics, SnapshotState state,
+                          std::string_view phase) {
+    if (metrics == nullptr || state == SnapshotState::Match)
+        return;
+    metrics
+        ->counter(state == SnapshotState::Mismatch
+                      ? "yuzu_server_policy_instruction_pair_mismatch_total"
+                      : "yuzu_server_policy_snapshot_missing_total",
+                  {{"phase", std::string(phase)}})
+        .increment();
+}
+
 /// The snapshot is `{"<id>":{"plugin":"p","action":"a"}}`, two fields never a joined string (both
 /// parts may contain '.', so "a.b"+"c" and "a"+"b.c" would collide). The compare is two string
 /// equalities. No snapshot at all (empty, or not an object) is `Missing`; a snapshot that has no
@@ -815,13 +829,7 @@ PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
     std::string approved_action;
     const auto snapshot_state = compare_snapshot(snapshot, instruction_id, def.plugin, def.action,
                                                  &approved_plugin, &approved_action);
-    if (d_.metrics && snapshot_state != SnapshotState::Match)
-        d_.metrics
-            ->counter(snapshot_state == SnapshotState::Mismatch
-                          ? "yuzu_server_policy_instruction_pair_mismatch_total"
-                          : "yuzu_server_policy_snapshot_missing_total",
-                      {{"phase", std::string(phase)}})
-            .increment();
+    count_snapshot_state(d_.metrics, snapshot_state, phase);
 
     // G01: the action approval requirement is applied HERE, before anything is minted or
     // sent. This is the only place `dispatch_fn` is reached, so one refusal covers the check,
@@ -1511,13 +1519,7 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
     std::string approved_action;
     const auto snapshot_state = compare_snapshot(snapshot, fix_instruction, def.plugin, def.action,
                                                  &approved_plugin, &approved_action);
-    if (d_.metrics && snapshot_state != SnapshotState::Match)
-        d_.metrics
-            ->counter(snapshot_state == SnapshotState::Mismatch
-                          ? "yuzu_server_policy_instruction_pair_mismatch_total"
-                          : "yuzu_server_policy_snapshot_missing_total",
-                      {{"phase", std::string(kFourEyesFixPhase)}})
-            .increment();
+    count_snapshot_state(d_.metrics, snapshot_state, kFourEyesFixPhase);
 
     RemediateResult out;
     out.four_eyes = *four_eyes;

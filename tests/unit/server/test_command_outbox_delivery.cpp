@@ -242,6 +242,18 @@ public:
         return PQntuples(r.get()) == 1 ? PQgetvalue(r.get(), 0, 0) : std::string("<absent>");
     }
 
+    /// The cause `mark_failed` stored on the row (its `note` column).
+    std::string raw_cause(const std::string& occ) {
+        yuzu::server::pg::PgConn conn{PQconnectdb(db_->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        const char* p = occ.c_str();
+        yuzu::server::pg::PgResult r{PQexecParams(
+            conn.get(), "SELECT note FROM command_outbox_store.outbox WHERE occurrence_id=$1", 1,
+            nullptr, &p, nullptr, nullptr, 0)};
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
+        return PQntuples(r.get()) == 1 ? PQgetvalue(r.get(), 0, 0) : std::string("<absent>");
+    }
+
 private:
     std::optional<yuzu::test::PostgresTestDb> db_;
     std::optional<yuzu::server::pg::PgPool> pool_;
@@ -2134,6 +2146,7 @@ TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2: a row enqueued BEFORE enforc
 
     CHECK(probe.calls == 0); // the approval_id never reaches a send
     CHECK(fx.raw_state("occ-4e") == "failed");
+    CHECK(fx.raw_cause("occ-4e") == "four_eyes_schedule_refused");
     CHECK(metrics
               .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
                        {{"automation", "schedule_delivery"}, {"reason", "second_person_required"}})
@@ -2144,7 +2157,8 @@ TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2: a row enqueued BEFORE enforc
     REQUIRE(rows.has_value());
     REQUIRE(rows->size() == 1);
     CHECK((*rows)[0].result == "denied");
-    CHECK((*rows)[0].detail.find("four_eyes_schedule_refused") != std::string::npos);
+    CHECK((*rows)[0].detail.find("four_eyes_schedule_refused reason=second_person_required") !=
+          std::string::npos);
     loop.tick();
     CHECK(probe.calls == 0); // terminal: never re-driven
 }
@@ -2350,6 +2364,7 @@ TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2 (UP-3): a state unreadable at
 
     CHECK(probe.calls == 1);
     CHECK(fx.raw_state("occ-4e-flip") == "failed");
+    CHECK(fx.raw_cause("occ-4e-flip") == "four_eyes_schedule_refused");
     const auto detail = only_outbox_audit_detail(audit);
     CHECK(detail.find("four_eyes_schedule_refused") != std::string::npos);
     CHECK(detail.find("no_agents_reached") == std::string::npos);

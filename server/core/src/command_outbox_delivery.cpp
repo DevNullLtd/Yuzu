@@ -551,8 +551,8 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
 
     // Four-eyes P2: the chokepoint read the mode again at the send and refused the pair as
     // needing a second person (the pre-send check above read it unreadable, or not enforcing,
-    // and it changed in between). Nothing was sent: settle it as the four-eyes refusal, exactly
-    // as step 1b does, never as "no agents reached".
+    // and it changed in between, or the seam is unwired and asked nothing). Nothing was sent:
+    // settle it as the four-eyes refusal, exactly as step 1b does, never as "no agents reached".
     if (outcome.sent == 0 && outcome.denied &&
         outcome.denied->reason == detail::DispatchDenialReason::SecondPersonRequired) {
         refuse_for_four_eyes(c, lock_name, epoch);
@@ -723,7 +723,8 @@ void CommandOutboxDelivery::refuse_for_four_eyes(const OutboxCommand& c,
     const std::string cause(kFourEyesScheduleRefused);
     auto marked = d_.outbox->mark_failed(c.occurrence_id, lock_name, epoch, cause);
     if (marked.has_value() && *marked) {
-        std::string detail = cause;
+        // The reason token as the workflow and deployment rows carry it, so one search matches all.
+        std::string detail = cause + " reason=second_person_required";
         if (d_.execution_tracker && !c.execution_id.empty())
             detail += exec_not_cancelled_annotation(
                 decline_or_cancel_exec(c.execution_id, c.principal, c.occurrence_id, cause));
