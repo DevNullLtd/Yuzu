@@ -1634,8 +1634,9 @@ public:
     /// values parsed from the same XSW-verified assertion (empty when the
     /// `--saml-name-attribute`/`--saml-email-attribute` flags are unset). They
     /// only derive `Session::display_name` (name -> email -> raw NameID,
-    /// mirroring `create_oidc_session`); email is never stored durably, and
-    /// neither is ever an identity/authz/SCIM-linkage input.
+    /// mirroring `create_oidc_session`). The name also seeds the SAML account row's display
+    /// name; the email is never written to the account row (it can be the session's display
+    /// name for the life of the session). Neither is ever an identity/authz/SCIM-linkage input.
     std::string create_saml_session(const std::string& name_id, const std::string& entity_id,
                                     const std::vector<std::string>& groups = {},
                                     const std::string& admin_group = {},

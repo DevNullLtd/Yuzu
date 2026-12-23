@@ -17214,7 +17214,8 @@ TEST_CASE("MCP service-scoped token: set_tag, delete_tag, quarantine_device, exe
         auto error = nlohmann::json::parse(body).value("error", nlohmann::json::object());
         if (const auto data = error.find("data"); data != error.end() && data->is_object())
             for (const auto& [key, value] : data->items())
-                error[key] = value;
+                if (key != "data") // never overwrite the object being read
+                    error[key] = value;
         return error;
     };
     const auto check_refused = [&](const std::string& reason) {

@@ -3398,7 +3398,8 @@ std::string AuthManager::create_saml_session(const std::string& name_id,
     // docs/auth-architecture.md "Stable principal vs. display name" — but
     // the cross-IdP NameID-reuse risk this closes is live from PR4a
     // onward). `username` becomes the stable principal; `display_name`
-    // stays the raw NameID (human-readable rendering only). Built through
+    // is the name attribute when the assertion has one, else the raw NameID, never the
+    // email (human-readable rendering only). Built through
     // the single shared builder (saml_principal.hpp) — never hand-built
     // here — so a future deprovision-time resolver reconstructing this same
     // string cannot silently drift from this mint site

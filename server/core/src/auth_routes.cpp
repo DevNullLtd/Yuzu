@@ -6264,8 +6264,8 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             {
                 const auto provisioned = auth_mgr_.provision_saml_identity(
                     saml_principal, saml_entity_id, saml_name_id,
-                    // Never the email: the documented SAML email attribute is "never stored
-                    // durably", and this row outlives the session.
+                    // Never the email: it is only a session display fallback, and this row
+                    // outlives the session.
                     !result.value().display_name.empty() ? result.value().display_name
                                                          : saml_name_id);
                 if (provisioned != auth::SsoProvisionOutcome::kOk &&

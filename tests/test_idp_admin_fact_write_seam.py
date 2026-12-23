@@ -141,7 +141,8 @@ def upsert_calls(src: str) -> list:
 
 def caller_problems(files: dict) -> list:
     """`files` maps a repo-relative path to its text; why the production callers of
-    `upsert_sso_identity` are not exactly two (the OIDC and SAML provisioners), in UPSERT_CALLER, passing every argument."""
+    `upsert_sso_identity` are not exactly two (the OIDC and SAML provisioners), in
+    UPSERT_CALLER, passing every argument."""
     calls = [(rel, argc) for rel, text in sorted(files.items()) for argc in upsert_calls(text)]
     if calls == [(UPSERT_CALLER, UPSERT_ARGC)] * UPSERT_CALLS:
         return []

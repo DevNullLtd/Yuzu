@@ -1603,6 +1603,7 @@ TEST_CASE("SAML ACS — display-name/email attributes set the session display (n
     }
     SECTION("no enrichment attributes -> display stays the raw NameID (backward-compat)") {
         CHECK(mint_display("") == name_id);
+        CHECK(row_display_name() == name_id);
     }
 #endif
 }
