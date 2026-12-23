@@ -10453,28 +10453,6 @@ groups:
             flag is off, another server turned four-eyes on: start this one with the flag too, or
             turn four-eyes off deliberately with --four-eyes-acknowledge-disable.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
-      - alert: YuzuFourEyesStateUnknown
-        # No read of the durable state has succeeded for more than 180 s. A server whose own flag is
-        # off then enforces with four_eyes_state_unknown at every dispatch; a server whose flag is on
-        # already refuses with second_person_required, so for it this only says the state cannot be
-        # read. The gauge is set by the refresh thread (every 60 s, every 10 s after a failed read),
-        # not at scrape time: the alert can fire later than 180 s after the last good read, and a
-        # read that hangs delays it further.
-        expr: |
-          max by (instance) (yuzu_four_eyes_state_stale) > 180
-        for: 0m
-        labels:
-          severity: critical
-        annotations:
-          summary: "Four-eyes state unreadable on {{ $labels.instance }}; every change is refused"
-          description: >-
-            {{ $labels.instance }} has not read the durable four-eyes state for
-            {{ $value | printf "%.0f" }} seconds. With its own --four-eyes-mandatory flag off it refuses
-            every action that changes a device with four_eyes_state_unknown; with the flag on it
-            already refuses them with second_person_required and this alert only says the state cannot
-            be read. Check the database connection (YuzuPgPoolSaturated, YuzuPgAcquireWaitHigh). The
-            server returns to normal on the next successful read, which it retries every 10 seconds.
-          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
       - alert: YuzuFourEyesAutomationRefused
         # Four-eyes P2 (owner ruling D2 A): while four-eyes is enforcing, a schedule, a schedule's
         # outbox delivery, a policy remediation, a policy check or an /auto Deploy run whose action
@@ -10504,3 +10482,25 @@ groups:
             the last refusal. With four_eyes_state_unknown the state could not
             be read: see YuzuFourEyesStateUnknown.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing"
+      - alert: YuzuFourEyesStateUnknown
+        # No read of the durable state has succeeded for more than 180 s. A server whose own flag is
+        # off then enforces with four_eyes_state_unknown at every dispatch; a server whose flag is on
+        # already refuses with second_person_required, so for it this only says the state cannot be
+        # read. The gauge is set by the refresh thread (every 60 s, every 10 s after a failed read),
+        # not at scrape time: the alert can fire later than 180 s after the last good read, and a
+        # read that hangs delays it further.
+        expr: |
+          max by (instance) (yuzu_four_eyes_state_stale) > 180
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Four-eyes state unreadable on {{ $labels.instance }}; every change is refused"
+          description: >-
+            {{ $labels.instance }} has not read the durable four-eyes state for
+            {{ $value | printf "%.0f" }} seconds. With its own --four-eyes-mandatory flag off it refuses
+            every action that changes a device with four_eyes_state_unknown; with the flag on it
+            already refuses them with second_person_required and this alert only says the state cannot
+            be read. Check the database connection (YuzuPgPoolSaturated, YuzuPgAcquireWaitHigh). The
+            server returns to normal on the next successful read, which it retries every 10 seconds.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"

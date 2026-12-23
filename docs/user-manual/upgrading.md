@@ -11,43 +11,6 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
-## Behaviour change: with four-eyes enforcing, five automations stop before they send (#6065)
-
-This applies only to a server that enforces four-eyes (its `--four-eyes-mandatory` preview flag is on,
-the durable state is on, or it cannot read that state; see the next entry). With four-eyes not enforcing
-nothing changes. While it enforces, these five stop before they claim or send an action that changes a
-device, and report why (details: [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing)):
-
-* **Schedules.** A due schedule with such an action is refused and moves to its next due time. An occurrence
-  already queued, including one queued before this upgrade or before four-eyes was turned on, and one
-  that carries an approval, is marked failed (`four_eyes_schedule_refused`) and not sent.
-* **Policy remediation.** `POST /api/policies/{id}/remediate` answers `403` with `error.reason`
-  `fix_blocked_four_eyes` and takes no claim; the targeted devices that are `non_compliant` (or
-  already `blocked`), that no other remediation owns and that are below the retry cap show
-  `blocked` with that reason. A compliant, unknown, error or never-checked device keeps its status.
-  A policy check or post-fix check whose action changes a device is refused before it is sent:
-  its devices show `blocked` with `check_blocked_four_eyes`, and `POST /api/policies/{id}/evaluate`
-  answers `403` with that reason. A check that only reads still runs.
-* **`/auto` Deploy.** A running deployment stages and runs nothing more and stays `running`;
-  `GET /api/v1/deployments/{id}` and MCP `get_deployment` carry a new `four_eyes_hold` field.
-* **Bundles.** A bundle with such a step is refused before step one (unchanged from the previous
-  release, listed so the five are in one place).
-* **Workflows.** A workflow with such a step is refused before step one. On the dashboard route
-  `POST /api/workflows/{id}/execute` this is new: it used to send the earlier read-only steps and stop
-  at the refused one; it now answers the refusal with no execution created.
-
-**Product packs are refused whole (#10614).** A product pack in which a policy fragment or a policy is
-refused for authorization (`second_person_required` while four-eyes is enforcing, `forbidden`,
-`forensics_read_required`, or a check that could not be answered) now stores nothing: `POST
-/api/product-packs` answers `403` (or `503`) instead of `201` with the refused document among
-`errors`. Every fragment and policy is checked before the first document is stored. This applies with
-four-eyes off too. Other document errors (an invalid approval mode, an unknown fragment) still give a
-partial install, as before.
-
-The five automations return in a later release that records a second person's approval for an
-automated run. New metric `yuzu_four_eyes_automation_refused_total{automation,reason}` and alert
-`YuzuFourEyesAutomationRefused` (warning), which fires for about 15 minutes after each refusal. What to do depends on its `automation` label: see [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing).
-
 ## Behaviour change: the four-eyes preview flag, a new database table, and two new ways a server refuses (#6498)
 
 This release adds `--four-eyes-mandatory` (`YUZU_FOUR_EYES_MANDATORY`), a preview flag that is **off by
@@ -86,6 +49,43 @@ sent (read the body `status`, not only the HTTP code). The REST v1 route and MCP
 the same stop as `aborted` with the refusal token as `reason` once something was sent; a refusal at the first step is their ordinary
 nothing-reached answer, with the token as `reason`. The policy-fragment and product-pack
 authoring routes carry the refusal's token (for example `second_person_required`) in `error.reason`.
+
+## Behaviour change: with four-eyes enforcing, five automations stop before they send (#6065)
+
+This applies only to a server that enforces four-eyes (its `--four-eyes-mandatory` preview flag is on,
+the durable state is on, or it cannot read that state; see the entry above). With four-eyes not enforcing
+nothing changes. While it enforces, these five stop before they claim or send an action that changes a
+device, and report why (details: [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing)):
+
+* **Schedules.** A due schedule with such an action is refused and moves to its next due time. An occurrence
+  already queued, including one queued before this upgrade or before four-eyes was turned on, and one
+  that carries an approval, is marked failed (`four_eyes_schedule_refused`) and not sent.
+* **Policy remediation.** `POST /api/policies/{id}/remediate` answers `403` with `error.reason`
+  `fix_blocked_four_eyes` and takes no claim; the targeted devices that are `non_compliant` (or
+  already `blocked`), that no other remediation owns and that are below the retry cap show
+  `blocked` with that reason. A compliant, unknown, error or never-checked device keeps its status.
+  A policy check or post-fix check whose action changes a device is refused before it is sent:
+  its devices show `blocked` with `check_blocked_four_eyes`, and `POST /api/policies/{id}/evaluate`
+  answers `403` with that reason. A check that only reads still runs.
+* **`/auto` Deploy.** A running deployment stages and runs nothing more and stays `running`;
+  `GET /api/v1/deployments/{id}` and MCP `get_deployment` carry a new `four_eyes_hold` field.
+* **Bundles.** A bundle with such a step is refused before step one (unchanged from the previous
+  release, listed so the five are in one place).
+* **Workflows.** A workflow with such a step is refused before step one. On the dashboard route
+  `POST /api/workflows/{id}/execute` this is new: it used to send the earlier read-only steps and stop
+  at the refused one; it now answers the refusal with no execution created.
+
+**Product packs are refused whole (#10614).** A product pack in which a policy fragment or a policy is
+refused for authorization (`second_person_required` while four-eyes is enforcing, `forbidden`,
+`forensics_read_required`, or a check that could not be answered) now stores nothing: `POST
+/api/product-packs` answers `403` (or `503`) instead of `201` with the refused document among
+`errors`. Every fragment and policy is checked before the first document is stored. This applies with
+four-eyes off too. Other document errors (an invalid approval mode, an unknown fragment) still give a
+partial install, as before.
+
+The five automations return in a later release that records a second person's approval for an
+automated run. New metric `yuzu_four_eyes_automation_refused_total{automation,reason}` and alert
+`YuzuFourEyesAutomationRefused` (warning), which fires for about 15 minutes after each refusal. What to do depends on its `automation` label: see [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing).
 
 ## Behaviour change: new `outbound_connection_store` schema
 

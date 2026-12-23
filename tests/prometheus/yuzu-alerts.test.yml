@@ -15217,38 +15217,6 @@ tests:
         alertname: YuzuFourEyesStateMismatch
         exp_alerts: []
 
-  # FOUR-EYES CASE E -- stale past 180 s fires.
-  - interval: 1m
-    name: four-eyes state unknown - stale past 180 s fires
-    input_series:
-      - series: 'yuzu_four_eyes_state_stale{job="yuzu",instance="s1"}'
-        values: "0 60 120 180 240 300"
-    alert_rule_test:
-      - eval_time: 3m
-        alertname: YuzuFourEyesStateUnknown
-        exp_alerts: []
-      - eval_time: 4m
-        alertname: YuzuFourEyesStateUnknown
-        exp_alerts:
-          - exp_labels:
-              severity: critical
-              instance: s1
-            exp_annotations:
-              summary: "Four-eyes state unreadable on s1; every change is refused"
-              description: "s1 has not read the durable four-eyes state for 240 seconds. With its own --four-eyes-mandatory flag off it refuses every action that changes a device with four_eyes_state_unknown; with the flag on it already refuses them with second_person_required and this alert only says the state cannot be read. Check the database connection (YuzuPgPoolSaturated, YuzuPgAcquireWaitHigh). The server returns to normal on the next successful read, which it retries every 10 seconds."
-              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
-
-  # FOUR-EYES CASE F -- a healthy server reads every 60 s: stale stays at or under 60, quiet.
-  - interval: 1m
-    name: four-eyes state unknown - a healthy refresh is quiet
-    input_series:
-      - series: 'yuzu_four_eyes_state_stale{job="yuzu",instance="s1"}'
-        values: "0 60 0 60 0 60 0 60"
-    alert_rule_test:
-      - eval_time: 7m
-        alertname: YuzuFourEyesStateUnknown
-        exp_alerts: []
-
   # FOUR-EYES CASE G -- an automation four-eyes stopped fires at once, per instance, automation and reason.
   - interval: 1m
     name: four-eyes automation refused - a refused schedule fires
@@ -15309,4 +15277,36 @@ tests:
     alert_rule_test:
       - eval_time: 25m
         alertname: YuzuFourEyesAutomationRefused
+        exp_alerts: []
+
+  # FOUR-EYES CASE E -- stale past 180 s fires.
+  - interval: 1m
+    name: four-eyes state unknown - stale past 180 s fires
+    input_series:
+      - series: 'yuzu_four_eyes_state_stale{job="yuzu",instance="s1"}'
+        values: "0 60 120 180 240 300"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: YuzuFourEyesStateUnknown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: YuzuFourEyesStateUnknown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: s1
+            exp_annotations:
+              summary: "Four-eyes state unreadable on s1; every change is refused"
+              description: "s1 has not read the durable four-eyes state for 240 seconds. With its own --four-eyes-mandatory flag off it refuses every action that changes a device with four_eyes_state_unknown; with the flag on it already refuses them with second_person_required and this alert only says the state cannot be read. Check the database connection (YuzuPgPoolSaturated, YuzuPgAcquireWaitHigh). The server returns to normal on the next successful read, which it retries every 10 seconds."
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+
+  # FOUR-EYES CASE F -- a healthy server reads every 60 s: stale stays at or under 60, quiet.
+  - interval: 1m
+    name: four-eyes state unknown - a healthy refresh is quiet
+    input_series:
+      - series: 'yuzu_four_eyes_state_stale{job="yuzu",instance="s1"}'
+        values: "0 60 0 60 0 60 0 60"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: YuzuFourEyesStateUnknown
         exp_alerts: []
