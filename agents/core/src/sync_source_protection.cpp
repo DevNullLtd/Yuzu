@@ -1,0 +1,173 @@
+#include "sync_source_protection.hpp"
+
+#include "sync_canonical.hpp" // clamp_field
+#include "sync_scheduler.hpp" // sanitize_skip_reason
+
+#include <inventory_status_row.hpp>
+
+#include <algorithm>
+#include <cstddef>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace yuzu::agent {
+
+namespace {
+
+namespace schema = yuzu::shared;
+
+// ── Escape-aware pipe splitting ─────────────────────────────────────────────
+// A plugin writes a literal '|' inside a free-text field as `\|`. The same three helpers as
+// sync_source_app_usage.cpp (that file keeps them local).
+
+std::size_t find_unescaped_pipe(std::string_view s, std::size_t pos) {
+    while (pos < s.size()) {
+        const std::size_t p = s.find('|', pos);
+        if (p == std::string_view::npos)
+            return std::string_view::npos;
+        if (p > 0 && s[p - 1] == '\\') {
+            pos = p + 1;
+            continue;
+        }
+        return p;
+    }
+    return std::string_view::npos;
+}
+
+std::string unescape_pipes(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\\' && i + 1 < s.size() && s[i + 1] == '|')
+            continue;
+        out += s[i];
+    }
+    return out;
+}
+
+std::vector<std::string_view> split_pipe(std::string_view line, std::size_t max_tokens) {
+    std::vector<std::string_view> tok;
+    std::size_t fp = 0;
+    while (tok.size() < max_tokens) {
+        const std::size_t bar = find_unescaped_pipe(line, fp);
+        if (bar == std::string_view::npos) {
+            tok.push_back(line.substr(fp));
+            break;
+        }
+        tok.push_back(line.substr(fp, bar - fp));
+        fp = bar + 1;
+    }
+    return tok;
+}
+
+constexpr std::size_t kMaxTokens = 6; // a row is at most four fields; a longer line is refused
+
+ProtectionSection status_only(std::string_view level, std::string reason) {
+    ProtectionSection s;
+    s.level = std::string(level);
+    s.reason = sanitize_skip_reason(reason);
+    return s;
+}
+
+std::size_t row_cap_of(std::string_view section) {
+    if (section == schema::kProtectionSections[0])
+        return schema::kProtectionMaxAvProducts;
+    if (section == schema::kProtectionSections[1])
+        return schema::kProtectionMaxAvStatusRows;
+    return schema::kProtectionMaxVolumes;
+}
+
+// One schema row from its tokens, or nullopt when the row is not of `section`'s shape.
+std::optional<std::vector<std::string>> read_row(std::string_view section,
+                                                 std::span<const std::string_view> t) {
+    if (section == schema::kProtectionSections[0]) { // av_product|<name>|<state>
+        if (t.size() != 3)
+            return std::nullopt;
+        std::string name = clamp_field(unescape_pipes(t[1]), schema::kProtectionMaxNameBytes);
+        if (name.empty() || !schema::protection_in(schema::kProtectionProductStates, t[2]))
+            return std::nullopt;
+        return std::vector<std::string>{std::move(name), std::string(t[2])};
+    }
+    if (section == schema::kProtectionSections[1]) { // av_status|<realtime>|<date or ->
+        if (t.size() != 3 || !schema::protection_in(schema::kProtectionRealtimeStates, t[1]) ||
+            (t[2] != "-" && !schema::protection_date_ok(t[2])))
+            return std::nullopt;
+        return std::vector<std::string>{std::string(t[1]), std::string(t[2])};
+    }
+    return std::nullopt;
+}
+
+// The identity of a row inside its section: the product name; the one av_status row shares a key.
+std::string key_of(std::string_view section, const std::vector<std::string>& row) {
+    return section == schema::kProtectionSections[1] ? std::string{} : row.front();
+}
+
+} // namespace
+
+ProtectionSection parse_protection_rows(std::string_view section, std::string_view action,
+                                        std::string_view text) {
+    std::vector<std::vector<std::string_view>> lines;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        std::size_t eol = text.find('\n', pos);
+        if (eol == std::string_view::npos)
+            eol = text.size();
+        std::string_view line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        while (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
+        if (!line.empty())
+            lines.push_back(split_pipe(line, kMaxTokens));
+    }
+
+    std::optional<yuzu::shared::StatusRow> status;
+    std::size_t status_rows = 0;
+    for (const auto& t : lines)
+        if (auto row = yuzu::shared::parse_status_row(t, action)) {
+            ++status_rows;
+            status = std::move(row);
+        }
+    if (status_rows != 1)
+        return status_only("unavailable", "agent:no_status_row");
+    if (!status->level)
+        return status_only("unavailable", "agent:bad_status");
+    const std::string tokens = status->tokens == "-" ? std::string{} : status->tokens;
+    if (*status->level == yuzu::shared::StatusLevel::constrained)
+        return status_only("constrained", tokens);
+    if (*status->level == yuzu::shared::StatusLevel::unsupported)
+        return status_only("unsupported", tokens);
+
+    ProtectionSection out;
+    out.level = "ok";
+    std::set<std::string> seen;
+    std::size_t dropped = 0;
+    std::size_t over_cap = 0;
+    for (const auto& t : lines) {
+        if (t.empty() || t[0] != section)
+            continue; // the status row, or a kind that is not part of the schema
+        auto row = read_row(section, t);
+        if (!row || !seen.insert(key_of(section, *row)).second) {
+            ++dropped;
+            continue;
+        }
+        if (out.rows.size() >= row_cap_of(section)) {
+            ++over_cap;
+            continue;
+        }
+        out.rows.push_back(std::move(*row));
+    }
+    if (over_cap > 0 || dropped > 0) {
+        out.rows.clear();
+        out.level = "unavailable";
+        out.reason = over_cap > 0 ? "agent:row_cap" : "agent:rows_dropped=" + std::to_string(dropped);
+    }
+    std::sort(out.rows.begin(), out.rows.end());
+    return out;
+}
+
+} // namespace yuzu::agent
