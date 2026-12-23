@@ -46,8 +46,9 @@
  *
  * PROPERTIES. Ids come from CertEnumCertificateContextProperties. `cert_prop_readable` refuses, by id,
  * every property that yields or transfers a key handle or carries smart-card data; every other id is
- * sized first and copied raw when at most kMaxCertPropBytes (64 KiB), and a larger one is returned with
- * its real length and no value. CERT_KEY_PROV_INFO_PROP_ID is never copied raw (it holds pointers): it is
+ * sized first and copied raw when at most kMaxCertPropBytes (64 KiB). A larger one (a long property) is copied
+ * raw too while the long properties of the certificate hold at most kMaxCertPiecedPropBytes (4 MiB) in total
+ * (`cert_prop_copied`); past that it is returned with its real length and no value. CERT_KEY_PROV_INFO_PROP_ID is never copied raw (it holds pointers): it is
  * read once and flattened to the provider, container, type and key spec, and its presence is the key
  * association. No key API is ever called.
  */
@@ -91,6 +92,9 @@ inline constexpr std::chrono::milliseconds kCertStoreFindDeadline{5000};
 inline constexpr std::size_t kMaxCertStoreNames = 1024;
 inline constexpr std::size_t kMaxCertProps = 64;
 inline constexpr std::size_t kMaxCertPropBytes = 64u * 1024;
+/// The most the long properties (each over kMaxCertPropBytes) of one certificate hold in total: the row layer's
+/// kMaxPiecedPropBytes, pinned by certificates_win_blob.hpp.
+inline constexpr std::size_t kMaxCertPiecedPropBytes = 4u * 1024 * 1024;
 inline constexpr std::size_t kMaxCertObjectBytes = 4u * 1024 * 1024;
 /// The most one certificate delivered in pieces is, and the bytes of one piece (85 rows of 48 KiB): the row layer's
 /// kMaxPiecedObjectBytes and kPieceBytes, pinned by certificates_win_blob.hpp.
@@ -111,6 +115,13 @@ struct CertWindow {
         return {0, 0};
     const std::size_t at = asked < size && asked % kCertPieceBytes == 0 ? asked : 0;
     return {at, (std::min)(kCertPieceBytes, size - at)};
+}
+
+/// Whether a property of `cb` bytes is copied, when the long properties already copied hold `long_kept` bytes: one of at
+/// most kMaxCertPropBytes always; a longer one while it fits kMaxCertPiecedPropBytes with them. The row layer's prop_fit
+/// states the same rule, pinned by certificates_win_blob.hpp. Pure.
+[[nodiscard]] constexpr bool cert_prop_copied(std::uint64_t cb, std::uint64_t long_kept) noexcept {
+    return cb <= kMaxCertPropBytes || (long_kept <= kMaxCertPiecedPropBytes && cb <= kMaxCertPiecedPropBytes - long_kept);
 }
 
 [[nodiscard]] constexpr const char* cert_store_location_name(CertStoreLocation l) noexcept {
@@ -208,7 +219,7 @@ struct CertStoreNames {
 struct CertStoreProp {
     std::uint32_t id = 0;
     std::uint32_t real_len = 0;       ///< the property's real length
-    bool over_bound = false;          ///< real_len is over kMaxCertPropBytes: `bytes` is empty
+    bool over_bound = false;          ///< cert_prop_copied refused it: `bytes` is empty, real_len is its length
     std::vector<std::uint8_t> bytes;
 };
 

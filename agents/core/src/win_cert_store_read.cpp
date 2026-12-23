@@ -159,6 +159,7 @@ struct OpenStore {
     void read_props(CertStoreItem& item) const {
         DWORD id = 0;
         std::size_t seen = 0;
+        std::size_t long_kept = 0; // bytes of the properties over kMaxCertPropBytes copied so far
         while ((id = CertEnumCertificateContextProperties(current, id)) != 0) {
             if (id == CERT_KEY_PROV_INFO_PROP_ID) {
                 item.key_prov_info_present = true;
@@ -177,7 +178,7 @@ struct OpenStore {
             CertStoreProp prop;
             prop.id = id;
             prop.real_len = cb;
-            if (cb > kMaxCertPropBytes) {
+            if (!cert_prop_copied(cb, long_kept)) {
                 prop.over_bound = true;
             } else if (cb != 0) {
                 prop.bytes.resize(cb);
@@ -185,6 +186,8 @@ struct OpenStore {
                     continue;
                 prop.bytes.resize(cb);
                 prop.real_len = cb;
+                if (cb > kMaxCertPropBytes)
+                    long_kept += cb;
             }
             item.props.push_back(std::move(prop));
         }

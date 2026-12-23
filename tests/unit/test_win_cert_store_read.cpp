@@ -68,6 +68,7 @@
 #include <cstdlib>
 #include <functional>
 #include <future>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -156,6 +157,24 @@ TEST_CASE("cert_prop_readable refuses every id that yields or transfers a key ha
     CHECK(win::cert_prop_readable(pid::kKeyProvInfo)); // read once and flattened, never copied raw
     CHECK(win::kMaxCertPropBytes == 64u * 1024);
     CHECK(win::kMaxCertObjectBytes == 4u * 1024 * 1024);
+}
+
+TEST_CASE("cert_prop_copied keeps a property to 64 KiB always and a longer one while the certificate's long ones fit 4 MiB",
+          "[bounded_os_call][agent][cert_store]") {
+    constexpr std::uint64_t kShort = win::kMaxCertPropBytes;
+    constexpr std::uint64_t kCeiling = win::kMaxCertPiecedPropBytes;
+    CHECK(kCeiling == 4u * 1024 * 1024);
+    CHECK(win::cert_prop_copied(0, 0));
+    CHECK(win::cert_prop_copied(kShort, 0));               // 64 KiB
+    CHECK(win::cert_prop_copied(kShort + 1, 0));           // 64 KiB + 1
+    CHECK(win::cert_prop_copied(kCeiling, 0));             // the whole ceiling in one property
+    CHECK_FALSE(win::cert_prop_copied(kCeiling + 1, 0));
+    CHECK(win::cert_prop_copied(kShort + 1, kCeiling - kShort - 1));
+    CHECK_FALSE(win::cert_prop_copied(kShort + 1, kCeiling - kShort));
+    CHECK_FALSE(win::cert_prop_copied(kShort + 1, kCeiling));
+    CHECK_FALSE(win::cert_prop_copied(kShort + 1, kCeiling + 5)); // no subtraction wraps
+    CHECK(win::cert_prop_copied(kShort, kCeiling));               // a short value spends nothing
+    CHECK_FALSE(win::cert_prop_copied(std::numeric_limits<std::uint64_t>::max(), 0));
 }
 
 TEST_CASE("a key provider string is read only as far as its buffer runs",
