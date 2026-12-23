@@ -657,9 +657,12 @@ of any digests, and a scheduled `imprint.find` is refused, since its digests wou
 its rows are read at `Forensics:Read`. It starts no walk and hashes nothing. It reads the store and asks once,
 through agent core's bounded call, for the free space of the store's volume, which the `indexing|state` row
 needs. Its rows are `indexing|state`, the store's `data_bytes`, `physical_bytes` and `entries` (`unknown` when a
-figure could not be read), `baseline|<note>` (why the baseline is not indexing, as the latest maintenance step found it, so it can trail a `configure` by one step; the note is one of `starting`,
+figure could not be read), `baseline|<note>` (why the baseline is not indexing, as the maintenance worker's latest
+baseline step found it; the note is one of `starting`,
 `running`, `off`, `store_dir_unnamed`, `fs_scope_unavailable`, `plan_unreadable`, `plan_partial` and
-`store_error`), one `exclusion` row for each excluded directory no walk has reached (32 at most, then
+`store_error`, and it can trail a `configure` until the next baseline step runs, which is later when a tick first
+spends itself on budget eviction or fails), one `exclusion` row for each excluded directory no walk has reached (32
+at most, then
 `exclusions_dropped`), the `volume`, `gap`, `not_indexed` and
 `coverage` rows of section 7.1 with the same caps, and the trailer `status|<ok or failed>|<reason>|volumes=|gaps=|exclusions=|rows=`.
 An answer has at most 100 rows. Two more row kinds state the tag work: `tags|key|<state>`, the device tag key's

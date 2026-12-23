@@ -5,9 +5,10 @@
  * that throws, and that unloading joins the maintenance worker.
  *
  * Unguarded TU on all three platforms; only the plugin's file extension is #if'd. No test sleeps:
- * the store is observed through a second connection after each call returns, and every case
- * that waits on the worker polls through `yuzu::test::spin_until` (liveness only, a bound and no
- * timing property).
+ * the store is observed through a second connection after each call returns. A case that waits
+ * on the loaded plugin's worker polls through `yuzu::test::spin_until`, a shutdown is bounded by
+ * `must_return_within`, and the bare `MaintenanceWorker` case waits on futures (liveness only, a
+ * bound and no timing property).
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -1048,8 +1049,8 @@ TEST_CASE("imprint plugin: status names each excluded directory no walk has reac
     Running r;
     r.seed_roots = false;
     {
-        // The switch is off before the plugin loads, so no walk runs: a walk records each excluded root it meets,
-        // and status then counts that root as reached, so with the switch on this case raced the worker's first sync.
+        // The switch is off before the plugin loads, so no walk runs. A walk records each excluded root it meets and
+        // status then counts that root as reached, so with the switch on this case raced the worker's first sync.
         auto db = ImprintDb::open(r.store());
         REQUIRE(db.has_value());
         SettingsChange change;
