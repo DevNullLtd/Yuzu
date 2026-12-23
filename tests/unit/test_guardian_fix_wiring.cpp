@@ -16,6 +16,7 @@
 #include <yuzu/agent/spark.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -42,6 +43,10 @@ struct World {
     std::atomic<bool> hold_read{false};
     std::atomic<bool> hold_write{false};
     std::atomic<bool> write_held{false};
+    /// The gate is asked a second time, after `hold_write` is released.
+    std::atomic<bool> ask_twice{false};
+    std::atomic<int> repeat_yes{0};
+    std::atomic<int> repeat_no{0};
 };
 
 struct Reader : IStateReader {
@@ -111,6 +116,12 @@ struct Actions : IFixActions {
         for (int i = 0; w->hold_write.load() && i < 20000; ++i) {
             w->write_held.store(true);
             std::this_thread::sleep_for(1ms);
+        }
+        if (may_write && w->ask_twice.load()) {
+            const bool again = may_write({ComplianceVerdict::Drifted, seen});
+            ++(again ? w->repeat_yes : w->repeat_no);
+            if (!again)
+                return out;
         }
         {
             std::lock_guard<std::mutex> lk{w->mu};
@@ -474,6 +485,56 @@ TEST_CASE("fix wiring: a rule edited during an event's write is judged on a live
         const std::lock_guard<std::mutex> lk{sent_mu};
         CHECK(std::none_of(sent.begin(), sent.end(), [](const OutboxEntry& e) {
             return e.domain == OutboxDomain::Compliance && e.drift.compliant;
+        }));
+    }
+    j.rt->set_fix_dispatcher({});
+    j.rt->set_outbox_enqueue_waker({});
+}
+
+TEST_CASE(
+    "fix wiring: a rule withdrawn or edited before a second write gets neither write nor record",
+    "[guardian][fix]") {
+    const bool edit = GENERATE(false, true);
+    CAPTURE(edit);
+    std::mutex sent_mu;
+    std::vector<OutboxEntry> sent; // before `j`: the waker writes here until the threads stop
+    Joined j;
+    j.rt->set_fix_dispatcher(j.co.dispatcher());
+    j.co.set_enabled(false);
+    j.rt->evaluate_key(j.key, EvalReason::Initial); // the key gets its thread
+    j.settle();
+    (void)drain_all(*j.rt);
+    j.co.set_enabled(true);
+    j.world->ask_twice.store(true);
+    j.world->hold_write.store(true);
+    GuardianSparkRuntime::make_handler(j.rt)(fired(j.key));
+    const bool held = yuzu::test::spin_until([&] { return j.world->write_held.load(); });
+    j.rt->set_outbox_enqueue_waker([&sent, &sent_mu, rt = j.rt.get()] {
+        auto got = drain_all(*rt);
+        const std::lock_guard<std::mutex> lk{sent_mu};
+        for (auto& e : got)
+            sent.push_back(std::move(e));
+    });
+    bool changed = true;
+    if (edit) {
+        auto edited = reg_rule();
+        edited.expected_value = "bad";
+        edited.enforce = false;
+        changed = j.rt->attach_rule("r1", reg_spec(), edited, true).has_value();
+    } else {
+        j.rt->detach_rule("r1");
+    }
+    j.world->hold_write.store(false);
+    REQUIRE(held);
+    REQUIRE(changed);
+    REQUIRE(yuzu::test::spin_until([&] { return j.world->repeat_no.load() == 1; }));
+    j.settle();
+    CHECK(j.world->repeat_yes.load() == 0);
+    CHECK(j.world->writes.load() == 0);
+    {
+        const std::lock_guard<std::mutex> lk{sent_mu};
+        CHECK(std::none_of(sent.begin(), sent.end(), [](const OutboxEntry& e) {
+            return e.domain == OutboxDomain::Compliance && e.drift.remediation_attempted;
         }));
     }
     j.rt->set_fix_dispatcher({});
