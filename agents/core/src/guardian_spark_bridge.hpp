@@ -205,10 +205,11 @@ spark_spec_from_rule(const yuzu::guardian::v1::GuaranteedStateRule& rule) {
 
 /// Default drift debounce for a Spark File rule (owner ruling 118, 2026-12-23): the Registry
 /// default (lane cadence + one jitter span = 72s), deliberately NOT derived from the 600s File
-/// lane cadence. It is below the 480s File sweep-gap floor (cadence - jitter span), so every
-/// sweep of a persistently drifted File rule reports. Tied to the Registry constants on purpose
-/// so File and Registry stay equal; a test pins File == Registry == Service. It does not move
-/// the File sweep: that is ConvergenceScheduler::Config::file_cadence_ms.
+/// lane cadence. It is below the 480s File sweep-gap floor (cadence - jitter span), so, with no
+/// other emit inside the window, every sweep of a persistently drifted File rule reports. Tied
+/// to the Registry constants on purpose so File and Registry stay equal; a test pins File ==
+/// Registry == Service. It does not move the File sweep: that is
+/// ConvergenceScheduler::Config::file_cadence_ms.
 inline constexpr std::uint64_t kGuardianFileDriftDebounceMs =
     kGuardianRegistryLaneCadenceMs +
     guardian_jitter_span_ms(kGuardianRegistryLaneCadenceMs, kGuardianLaneJitterPct);
@@ -258,8 +259,10 @@ rule_assertion_from_rule(const yuzu::guardian::v1::GuaranteedStateRule& rule) {
     // File is the deliberate exception (owner ruling 118, 2026-12-23): it takes the
     // Registry default (kGuardianFileDriftDebounceMs, 72s), NOT its own 600s lane
     // cadence plus jitter (720s). That window is below the 480s File sweep-gap floor,
-    // so a persistently drifted File rule reports on every sweep (~144/day, band
-    // 120-180) instead of every second one (~72/day). It does not move the sweep.
+    // so a persistently drifted File rule that only sweeps read reports on every sweep
+    // (~144/day nominal; idealized band 120-180 from sleep draws of 480-720s, sweep time
+    // not counted) instead of every second one (~72/day). An Event-path emit within 72s
+    // before a sweep folds that sweep. It does not move the sweep.
     // Pinned in tests/unit/test_guardian_spark_bridge.cpp and test_guardian_rule_eval.cpp.
     const auto& rem = rule.remediation();
     auto get = [&rem](std::string_view k) -> std::string {

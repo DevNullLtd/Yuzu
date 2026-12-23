@@ -247,6 +247,7 @@ TEST_CASE("File lane cadence stays 600s and its jittered gaps stay in [480s, 720
     // the File default in test_guardian_spark_bridge.cpp stays below the gap floor asserted here.
     static_assert(kGuardianFileLaneCadenceMs == 600'000);
     CHECK(ConvergenceScheduler::Config{}.file_cadence_ms == 600'000);
+    CHECK(ConvergenceScheduler::Config{}.jitter_pct == kGuardianLaneJitterPct);
 
     auto r = std::make_shared<FakeReader>();
     auto b = std::make_shared<FakeBackend>();
