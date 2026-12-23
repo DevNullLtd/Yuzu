@@ -6697,6 +6697,37 @@ TEST_CASE("scan relatives: a DER file over 4 MiB whose opening is no revocation 
     }
 }
 
+TEST_CASE("scan relatives: a list file over 4 MiB with a byte after the list, or an indefinite length, delivers no byte",
+          "[certificates_scan][relatives][pieces]") {
+    // control: the list as it is, the smallest one over the bound, is in pieces
+    const std::string list = big_crl(sc::kMaxObjectBytes + 8);
+    {
+        FakeTree tree;
+        tree.files["/r/big.crl"] = list;
+        const Walked w = scan_walk(tree);
+        CHECK(pieces_of(w, sc::object_id({reinterpret_cast<const unsigned char*>(list.data()), list.size()})).pieces == 2);
+        CHECK(w.gaps.empty());
+    }
+    // the outer SEQUENCE of long-form length (0x30 0x83 <3 octets>) with the list's own content, as an indefinite length
+    const std::size_t header = 2 + (static_cast<unsigned char>(list[1]) & 0x7Fu);
+    const std::string indefinite = std::string("\x30\x80") + list.substr(header) + std::string(2, '\0');
+    const std::string trailing = list + std::string(1, '\0');
+    for (const auto& [what, bytes] : {std::pair<const char*, const std::string&>{"trailing byte", trailing}, {"indefinite length", indefinite}}) {
+        INFO(what);
+        REQUIRE(bytes.size() > sc::kMaxObjectBytes);
+        for (const char* name : {"big.crl", "big.der"}) {
+            INFO(name);
+            FakeTree tree;
+            tree.files[std::string("/r/") + name] = bytes;
+            const Walked w = scan_walk(tree);
+            CHECK(w.items.empty()); // not a byte of it, not its identity
+            CHECK_FALSE(w.gaps.empty()); // and never silent
+            if (std::string_view(name) == "big.crl")
+                CHECK(has_gap(w, "partial", "over_object_bound")); // the object bound stands for it
+        }
+    }
+}
+
 TEST_CASE("scan relatives: a list of exactly 16 MiB is in pieces, a byte more is no object", "[certificates_scan][relatives][pieces]") {
     const std::string at = big_crl(sc::kMaxPiecedObjectBytes);
     FakeTree tree;
