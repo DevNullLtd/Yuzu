@@ -1,5 +1,6 @@
 #include "outbound_panel_render.hpp"
 
+#include "outbound_submit_common.hpp" // neutral_outcome_reason, as the REST and MCP views use it
 #include "web_utils.hpp" // html_escape, html_escape_marked
 
 #include <string_view>
@@ -76,7 +77,7 @@ std::string state_cell(const ConnectionHealth& c) {
         out += pill("ok", "Circuit closed");
         if (c.circuit.failures > 0) {
             out += " <span class=\"mut\">" + num(static_cast<std::int64_t>(c.circuit.failures)) +
-                   " recent failures</span>";
+                   " failures</span>";
         }
         break;
     }
@@ -168,7 +169,8 @@ std::string held_table(const HealthResult& health, const HeldResult& held, std::
         out += "<tr><td>" + held_connection_cell(health, by_id, r.connection_id) + "</td><td>" +
                text(r.pack) + " / " + text(r.definition_id) + " <code>" + text(r.id) +
                "</code></td><td class=\"r\">" + num(r.attempt_no) + "</td><td>" +
-               (r.outcome_reason ? "<span class=\"mono\">" + text(*r.outcome_reason) + "</span>"
+               (r.outcome_reason ? "<span class=\"mono\">" +
+                                       text(neutral_outcome_reason(*r.outcome_reason)) + "</span>"
                                  : std::string{"<span class=\"mut\">not recorded</span>"}) +
                "</td><td>waiting " + wait_text(now_ms, r.updated_at_ms) + "</td><td>" +
                action_button("resolve", "Resolve", r.id,

@@ -137,7 +137,11 @@ CORE_MUTANTS = [
     ("r04-definition-id-raw", RENDER, [("text(r.definition_id)", "r.definition_id")]),
     ("r05-pack-raw", RENDER, [("text(r.pack)", "r.pack")]),
     ("r06-request-id-raw", RENDER, [("text(r.id) +", "r.id +")]),
-    ("r07-reason-raw", RENDER, [("text(*r.outcome_reason)", "*r.outcome_reason")]),
+    ("r07-reason-raw", RENDER, [
+        ("text(neutral_outcome_reason(*r.outcome_reason))",
+         "std::string{neutral_outcome_reason(*r.outcome_reason)}")]),
+    ("r28-reason-not-neutral", RENDER, [
+        ("text(neutral_outcome_reason(*r.outcome_reason))", "text(*r.outcome_reason)")]),
     ("r08-held-slug-raw", RENDER, [("return text(it->second->slug);", "return it->second->slug;")]),
     # ---- the renderer: a value printed raw (attribute)
     ("r09-slug-attribute-raw", RENDER, [("attr(c.slug)", "c.slug")]),

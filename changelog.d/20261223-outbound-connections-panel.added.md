@@ -9,4 +9,5 @@
   shows it as unavailable, and the health as `unknown` unless the connection is paused or holds a
   request (both are stored facts). A replica that has just lost leadership answers from its old
   table until its next leadership check. A circuit that was not read is never reported as
-  closed. All figures are a snapshot of the moment they are read.
+  closed. All figures are a snapshot of the moment they are read. The OpenAPI document gains one
+  operation, `getOutboundConnectionsHealth`; no existing `operationId` changed.

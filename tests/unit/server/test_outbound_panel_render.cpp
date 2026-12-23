@@ -80,7 +80,7 @@ TEST_CASE("panel render: a closed circuit with no failures reads ok", "[outbound
     CHECK_THAT(html, ContainsSubstring("<b>alpha</b>"));
     CHECK_THAT(html, ContainsSubstring("https://api.example.invalid:443"));
     CHECK_THAT(html, ContainsSubstring("<span class=\"pill ok\">Circuit closed</span>"));
-    CHECK(!has(html, "recent failures"));
+    CHECK(!has(html, "failures"));
     CHECK_THAT(html,
                ContainsSubstring("data-ob-action=\"pause\" data-id=\"7\" data-slug=\"alpha\""));
     CHECK(!has(html, "data-ob-action=\"resume\""));
@@ -96,7 +96,8 @@ TEST_CASE("panel render: closed with failures, half-open and open each name thei
     open.circuit.state = yuzu::server::outbound::CircuitState::Open;
     open.circuit.retry_in = std::chrono::seconds{42};
     const auto html = render_outbound_body(report_of({failing, half, open}), kNoHeld, kNow);
-    CHECK_THAT(html, ContainsSubstring("3 recent failures"));
+    CHECK_THAT(html, ContainsSubstring("3 failures"));
+    CHECK(!has(html, "recent"));
     CHECK_THAT(html, ContainsSubstring("<span class=\"pill warn\">Circuit half-open</span>"));
     CHECK_THAT(html, ContainsSubstring("<span class=\"pill bad\">Circuit open</span>"));
     CHECK_THAT(html, ContainsSubstring("retry in 42 s"));
@@ -222,6 +223,24 @@ TEST_CASE("panel render: a request with no recorded reason says so", "[outbound]
     r.outcome_reason.reset();
     const auto html = render_outbound_body(report_of({conn(1, "alpha")}), held_of({r}), kNow);
     CHECK_THAT(html, ContainsSubstring("not recorded"));
+}
+
+TEST_CASE("panel render: a credential reason prints in its neutral form, any other as stored",
+          "[outbound][panel][render][security]") {
+    // The REST and MCP request views show the three credential reasons as one neutral reason, so a
+    // read never says what is wrong with a sealed credential; the panel prints the same word.
+    for (const char* stored :
+         {"credential_unavailable", "credential_mismatch", "credential_missing"}) {
+        auto r = held_request("r1", 1);
+        r.outcome_reason = stored;
+        const auto html = render_outbound_body(report_of({conn(1, "alpha")}), held_of({r}), kNow);
+        CHECK_THAT(html, ContainsSubstring("<span class=\"mono\">credential_problem</span>"));
+        CHECK(!has(html, stored));
+    }
+    auto other = held_request("r2", 1);
+    other.outcome_reason = "sender_exception";
+    const auto html = render_outbound_body(report_of({conn(1, "alpha")}), held_of({other}), kNow);
+    CHECK_THAT(html, ContainsSubstring("<span class=\"mono\">sender_exception</span>"));
 }
 
 TEST_CASE("panel render: the held list shows 100 rows and a note that more exist",

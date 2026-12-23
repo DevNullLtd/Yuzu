@@ -193,9 +193,9 @@ The figures are the **leader's**: the breaker is in the leader replica's memory 
 A replica that does not believe it holds leadership reads the circuit as unavailable (the panel says
 "Not available on this replica") and the health word is `unknown`, unless the connection is paused or
 holds a request. A replica that has just lost leadership still answers from its old table until its
-next leadership check notices the loss; with the one replica supported today, that window has no
-reader. After a
-change of leader the new leader's figures start closed, as described in "Leadership and restarts".
+next leadership check notices the loss; with the one replica supported today, there is no second
+replica whose figures could differ. After a change of leader the new leader's figures start closed,
+as described in "Leadership and restarts".
 The snapshot is one lock and a copy of the table; it is not `noexcept`, and a failure to take it is
 shown as an unavailable circuit. See [the connections guide](outbound-connections.md#health-and-the-panel).
 

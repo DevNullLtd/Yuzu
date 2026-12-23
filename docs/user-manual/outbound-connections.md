@@ -155,29 +155,35 @@ circuit breaker lives in the memory of the replica that is the leader and nothin
 other replica `circuit_known` is `false`, every `circuit` is `{"state": "unavailable"}` and `health` is
 `unknown`, unless the connection is paused or holds a request, which are stored facts and are right on
 every replica. A figure that cannot be read (the connection list or the counts) fails the whole read
-with `503` rather than show a zero it did not read. The origin carries no path prefix; no credential,
-key reference or header value is returned. How the figures are built is in
+with `503` rather than show a zero it did not read. `ok` says only that the connection is not paused,
+its circuit is not open or half-open and no request is held; it says nothing about whether the sender
+is running or a quota group is holding the connection back. A `pending` count that keeps growing
+while `sending` stays at 0 is the cue: see "The sender is not claiming" in
+[the runbook](../outbound-runbook.md) and the alert `YuzuOutboundSenderStalled`. The origin carries no
+path prefix; no credential, key reference or header value is returned. How the figures are built is in
 [outbound-connections.md](../outbound-connections.md#health-and-the-panel).
 
 ## Panel
 
 The Integrations page has an **Outbound connections** section. It needs an administrator session and
-both `OutboundConnection:Read` and `OutboundRequest:Read`; without them the fragment is refused. It
-loads when the page opens and on **Refresh**, and it refreshes after an action that succeeded or
-whose outcome is left open (see below). It never refreshes on a timer: **it is a snapshot when
-loaded**, so Refresh before you act on a figure.
+both `OutboundConnection:Read` and `OutboundRequest:Read`; without them the fragment is refused with
+`403`, the section keeps showing "Loading..." and the page shows the server's error message once as a
+notice. It loads when the page opens and on **Refresh**, and it refreshes after an action that
+succeeded or whose outcome is left open (see below). It never refreshes on a timer: **it is a snapshot
+when loaded**, so Refresh before you act on a figure.
 
 **Connections.** One row per connection: its slug and origin (scheme, host and port), the
 authentication scheme's name (never a credential or a header value), its quota group, a state, the
 four queue counts (pending, sending, retry wait, needs resolution) and a **Pause** or **Resume**
 button. The state shows **Paused** when the connection is paused, and beside it the circuit:
-**Circuit closed** (with "N recent failures" when a failure run is going), **Circuit half-open**, or
+**Circuit closed** (with "N failures" when a failure run is going), **Circuit half-open**, or
 **Circuit open** with the seconds until the next test. A connection with held requests shows a
 "N held" badge.
 
 **The circuit is the leader's.** The circuit breaker lives in the memory of the leader replica. When
 the page is served by a replica that does not believe it holds leadership, the state reads **Not
-available on this replica** and the health is unknown; the leader replica shows the circuit. A replica
+available on this replica** (the panel shows no health word; the `health` of the REST route and the MCP
+tool is `unknown`); the leader replica shows the circuit. A replica
 that has just lost leadership keeps answering from its old table until its next leadership check
 notices the loss; with the one replica supported today there is no such second replica. A paused
 connection and its held requests are still shown on every replica. After a

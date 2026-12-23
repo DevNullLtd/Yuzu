@@ -84,7 +84,9 @@ above 0. The log line is not throttled and shows each time the circuit opened. W
 1. Find the connection from the audit row or the log line, and check the vendor. In the Outbound
    connections panel of the Integrations page the connection's state reads **Circuit open**, with the
    seconds until the next test. The panel shows the leader's breaker: on a replica that is not the
-   leader it reads **Not available on this replica**, so use the leader or the gauge.
+   leader it reads **Not available on this replica**, so use the leader's panel or the leader's gauge
+   `yuzu_server_outbound_circuit_connections{state}` (0 on any other replica). The leader is the
+   replica where `yuzu_server_leader_is_leader` reads 1.
 2. Fix the cause (the vendor's outage, the network path, the connection's host). Nothing needs
    resetting: the next test that gets an answer closes the breaker (`outbound.request.circuit_closed`)
    and the queue is sent at the connection's usual pace. There is no manual reset, and pausing,
@@ -323,6 +325,10 @@ when it began.
   claims, so a backlog alone does not fire this. A missing leader, a stopped sender thread or a
   store that cannot be written does. It can overlap `YuzuLeaderNoLeader`: that alert says why, this
   one says the effect.
+- **Not shown by the panel.** The panel, the health read and the MCP tool describe the breaker and
+  the stored counts only: `ok` and **Circuit closed** say nothing about whether the sender is running
+  or a quota group is holding a connection. A `pending` count that keeps growing while `sending`
+  stays at 0 is the cue to check this alert.
 - **Read first.** Is there a leader? `yuzu_server_leader_is_leader` (one replica should read 1) and
   `YuzuLeaderNoLeader`; see [leader election metrics and
   alerts](user-manual/server-admin.md#leader-election-metrics-and-alerts-ha-ws-11). Then the

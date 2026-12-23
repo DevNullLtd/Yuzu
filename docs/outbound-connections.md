@@ -7,7 +7,9 @@ Postgres (schema `outbound_connection_store`, [ADR-0077](adr/0077-outbound-conne
 
 Requests are submitted over REST and MCP; queued requests are described in
 [`outbound-requests.md`](outbound-requests.md). Connections are administered over REST, and read over MCP
-([user manual](user-manual/outbound-connections.md)); there is no dashboard page.
+([user manual](user-manual/outbound-connections.md)); the Integrations page has an Outbound connections
+panel ([panel](user-manual/outbound-connections.md#panel)), which shows each connection and the requests
+held for an operator.
 
 ## Fields
 

@@ -504,6 +504,9 @@ TEST_CASE("outbound connection routes[pg]: the real gates refuse a service-scope
     };
     refused(*h.get());
     refused(*h.get("/" + std::to_string(id)));
+    // The health route is gated before its closure is read: this harness wires no closure, so a
+    // route that skipped the gates would answer 503 here, not 403.
+    refused(*h.get("/health"));
     for (const auto& m : kMutations) {
         INFO(m.label);
         const auto [path, body] = request_for(h, m, id);
