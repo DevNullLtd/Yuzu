@@ -2850,7 +2850,11 @@ TEST_CASE("fix coordinator: a stop between the two asks refuses the write", "[gu
     else
         rig.feed({bounded(rig, "a", 2, 600'000)});
     REQUIRE(yuzu::test::spin_until([&] { return rig.actions->repeat_no.load() == 1; }));
-    rig.co.reset(); // joins the threads
+    // stop() leaves a running fixer thread detached: wait for it to let go of the fake.
+    rig.co.reset();
+    rig.feed = {};
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.actions.use_count() == 2; })); // the rig and Release
     CHECK(rig.actions->repeat_yes.load() == 0);
     CHECK(rig.actions->count() == 1);
 }
@@ -2892,30 +2896,58 @@ TEST_CASE("fix coordinator: a newer drift is not replaced by the retry of an old
     rig.rest();
     std::lock_guard<std::mutex> lk{rig.port->mu};
     std::string last;
+    std::size_t drifts = 0; ///< records and those folded into them
     for (const GuardDrift& d : rig.port->records)
-        if (!d.remediation_attempted)
+        if (!d.remediation_attempted) {
             last = d.detected_value;
+            drifts += 1 + d.collapsed_count;
+        }
     CHECK(last == "newer");
+    CHECK(drifts == 2); // the older one is counted, not lost
 }
 
-TEST_CASE("fix coordinator: an owed drift is dropped once the rule reads compliant",
+TEST_CASE("fix coordinator: a drift sent after the rule read compliant is followed by a restate",
           "[guardian][fix]") {
     Rig rig;
     rig.actions->set_hold(true);
     rig.send(drift(rig, "a"));
     REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
-    rig.co->fail_next_record_for_test();
-    rig.ms->fetch_add(10'000);
     FixSignal ok = drift(rig, "a");
     ok.verdict = ComplianceVerdict::Compliant;
     ok.would_report = false;
-    rig.co->wake_for_test();
-    REQUIRE(yuzu::test::spin_until([&] { return rig.co->stalled_writes() == 1; }));
+    // The deadline passes and the compliant read lands in the same iteration.
+    rig.ms->fetch_add(10'000);
     rig.send(ok);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->record_count() == 1; }));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        const auto& ev = rig.port->events;
+        const auto at =
+            std::find_if(ev.begin(), ev.end(), [](const auto& e) { return e.first == 'd'; });
+        REQUIRE(at != ev.end());
+        CHECK(std::any_of(at, ev.end(), [](const auto& e) { return e.first == 'r'; }));
+    }
     rig.actions->set_hold(false);
     rig.rest();
-    std::lock_guard<std::mutex> lk{rig.port->mu};
-    // The compliant read follows the failed queue well inside the one-second retry tick.
-    CHECK(std::none_of(rig.port->records.begin(), rig.port->records.end(),
-                       [](const GuardDrift& d) { return !d.remediation_attempted; }));
+}
+
+TEST_CASE("fix coordinator: one job's failed queue does not put off the next job's report",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    FixSignal other = drift(rig, "b");
+    other.key = "key2";
+    other.spec = SparkSpec{SparkType::Registry, RegistrySparkParams{"HKLM", "k2"}};
+    rig.send(other);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
+    rig.co->fail_next_record_for_test(); // a's, the older job
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.port->record_count() == 2 && rig.port->stall_count() == 2; }));
+    CHECK(rig.port->record(0).rule_id == "b"); // not held back to the next tick with a's
+    rig.actions->set_hold(false);
+    rig.rest();
 }

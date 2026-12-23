@@ -113,7 +113,7 @@ public:
     /// Store a fix result or drift record, stamped with the time the drift was
     /// detected: for a written rule its pre-write read, and for a rule the gate of an
     /// event's fix pass refused, the evaluation that follows that pass's writes.
-    /// False = not stored, the caller retries. A record of a write already
+    /// False = not stored, the caller retries. A record of a write or key create already
     /// made is stored even for a stale generation; other stale records are dropped
     /// (returns true).
     [[nodiscard]] virtual bool report(const std::string& rule_id, std::uint64_t generation,

@@ -348,8 +348,26 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
         if (s.verdict != ComplianceVerdict::Drifted || s.repushed || // judge it afresh
             !t_pass->judged.contains({s.rule_id, s.generation}))
             return false;
+        queue_owed_drift(s.rule_id);
         alert_if_due(s); // the gate refused it, and has set any wake
         return true;
+    }
+
+    /// A newer drift of this rule is about to be queued: one an overdue write still owes
+    /// goes first, so that the retry cannot put it after. Under state_mu.
+    void queue_owed_drift(const std::string& rule_id) noexcept {
+        const auto rit = rules.find(rule_id);
+        if (rit == rules.end())
+            return;
+        const auto it = jobs.find(rit->second.job);
+        if (it == jobs.end() || !it->second.overdue || !std::exchange(it->second.owes_alert, false))
+            return;
+        Job& j = it->second;
+        try {
+            queue_record(j.rule_id, j.generation, j.drift, j.detected_wall_ns);
+        } catch (...) {
+            count_lost(j.rule_id);
+        }
     }
 
     /// A signal the policy could not handle still owes its drift report. No lock held.
@@ -1088,9 +1106,6 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
             r.act_on_next_drift = false;
             r.waiting = false;
             r.wake_at.reset();
-            // An overdue write's drift still waiting to be queued is no longer true.
-            if (const auto it = jobs.find(r.job); it != jobs.end() && it->second.overdue)
-                it->second.owes_alert = false;
             supersede_stall(s.rule_id, s.generation, false);
             return;
         }
@@ -1104,10 +1119,8 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                 if (it != jobs.end() && !it->second.overdue) {
                     it->second.owes_alert = true;
                 } else {
+                    queue_owed_drift(s.rule_id);
                     alert_if_due(s);
-                    // Queued: an older drift still waiting on the job must not replace it.
-                    if (it != jobs.end())
-                        it->second.owes_alert = false;
                 }
             }
             note_held(s.rule_id, r);
@@ -1432,7 +1445,14 @@ struct GuardianFixCoordinator::Core : std::enable_shared_from_this<GuardianFixCo
                     j.recorded = true;
                     j.owes_alert = false;
                 } else if (j.owes_alert) {
-                    queue_record(j.rule_id, j.generation, j.drift, j.detected_wall_ns);
+                    // Read compliant since: the drift still goes, and compliant is sent
+                    // again after it.
+                    const auto rit = rules.find(j.rule_id);
+                    const bool stale = rit != rules.end() &&
+                                       rit->second.generation == j.generation &&
+                                       rit->second.last_verdict == ComplianceVerdict::Compliant;
+                    queue_record(j.rule_id, j.generation, j.drift, j.detected_wall_ns,
+                                 stale ? j.key : std::string{}, stale);
                     j.owes_alert = false;
                 }
             } catch (...) {} // still owed: the next tick tries again

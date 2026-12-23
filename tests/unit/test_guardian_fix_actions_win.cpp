@@ -190,11 +190,16 @@ TEST_CASE("fix actions: a retry on a key that is still there asks before writing
         if (++asked > 1)
             return false;
         REQUIRE(RegDeleteKeyW(HKEY_CURRENT_USER, key.wide().c_str()) == ERROR_SUCCESS);
-        HKEY h = nullptr;
+        struct Closer {
+            HKEY h{};
+            ~Closer() {
+                if (h)
+                    RegCloseKey(h);
+            }
+        } made;
         REQUIRE(RegCreateKeyExW(HKEY_CURRENT_USER, key.wide().c_str(), 0, nullptr,
-                                REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &h,
+                                REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &made.h,
                                 nullptr) == ERROR_SUCCESS);
-        RegCloseKey(h);
         return true;
     };
     const FixOutcome out = actions->apply(key.spec(), reg_rule("REG_SZ", "other"), gate);
