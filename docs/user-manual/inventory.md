@@ -2503,23 +2503,26 @@ encryption). The agent's side (what is read, the caps, the opt-out) is in
   date, and per volume its encryption state and method. Each of the three sections also keeps its
   own status (`ok`, `constrained`, `unsupported`, `unavailable`, `permission_denied` or
   `disabled`), a reason token and a `confirmed_at` time. Definition versions, scan timestamps and
-  the percentage encrypted are not stored.
+  the percentage encrypted are not stored. Rows are stored only from an answer in the protection row
+  schema (`agents/shared/protection_row_schema.hpp`); in this build neither plugin answers in it, so
+  the tables hold each section's status and no rows.
 - **A status-only section keeps its rows.** When a section is not `ok` the server records the new
   status and reason and leaves the rows it holds for that section; `confirmed_at` moves only when
   the section is `ok`, so a reader sees how old the rows are. A hash-only report touches the
-  device's last-seen time and leaves every row alone.
+  device's last-seen time and the `confirmed_at` of every `ok` section, and leaves every row alone.
 - **Times** are the database clock at receipt, never the agent's `collected_at`.
 - **Read surface.** The records are written and erased with the device; this build adds no REST
   route, MCP tool or dashboard page that reads them, and the generic inventory read endpoints do
   not return them.
 - **Decommission.** `DELETE /api/v1/sle/agents/{agent_id}` removes the device's protection records
-  with its other stores.
+  with its other stores. A still-running agent stores its record again on its next report: stop the
+  agent first and re-run the DELETE, which is idempotent.
 - **Observability.** Ingest uses `yuzu_inventory_ingest_total{source="protection"}` and
   `yuzu_inventory_ingest_duration_seconds{source="protection"}`; a failed read of the store counts on
   `yuzu_inventory_read_degrade_total{source="protection",reason}` (`store_not_open`,
   `pool_acquire_timeout` or `query_error`); devices that have not synced in two
   missed cycles are on `yuzu_inventory_stale_agents{source="protection"}`. The store is a
-  `protection_store` entry on `/readyz` and `/healthz`, and the server does not start when it
+  `protection_store` entry on `/readyz`, and the server does not start when it
   cannot open it.
 
 ## Certificate inventory (`certificate_inventory`) - server side

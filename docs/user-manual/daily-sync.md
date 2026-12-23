@@ -202,7 +202,8 @@ interval later.
 
 **Reconnect wait.** The sync thread is joined when the agent reconnects, so a reconnect waits for a
 `device_ci` collection in progress. A section that does not answer ends the collection after its own
-60-second limit; when every section answers just inside its limit the wait is at most 540 seconds.
+60-second limit; when every section answers just inside its limit the wait is at most 540 seconds. A `protection`
+collection in progress is waited out too: at most 180 seconds, three calls of 60 seconds.
 These figures come on top of the installed-software collection: the
 `hardware` flag is shared by both sources, so one stalled `hardware` worker is waited out once per
 pass, by whichever source reaches it first. The fifteen required actions have no limit of their own.
@@ -733,8 +734,8 @@ this is the agent's side.
 - **What it reads.** Three plugin calls, one per section: `antivirus.products` for `av_product`
   (one row per product: name and state), `antivirus.status` for `av_status` (the real-time
   protection state and the definitions date, or `-` when the plugin reports none) and
-  `bitlocker.state` for `encryption` (one row per volume: volume, state, method). The source adds
-  no collector of its own. Definition versions, scan timestamps and the percentage encrypted are
+  `bitlocker.state` for `encryption` (one row per volume: volume, state, method). Rows are read
+  only from an answer in the protection row schema. The source adds no collector of its own. Definition versions, scan timestamps and the percentage encrypted are
   not carried.
 - **A status per section.** The report holds one status record per section, with a level (`ok`,
   `constrained`, `unsupported`, `unavailable`, `permission_denied` or `disabled`) and a short
@@ -743,7 +744,8 @@ this is the agent's side.
   that fails one day does not erase the last good answer. One section failing does not stop the
   others when each plugin call answered. A call that gets no answer within 60 seconds skips the
   whole cycle (`skip_backoff`, a retry one hour later), and the skip is counted on
-  `yuzu_fleet_inventory_sync_skipping{source="protection"}`.
+  `yuzu_fleet_inventory_sync_skipping{source="protection"}`. A plugin that is not loaded is not a
+  skip: its section reads `unavailable` and the report is still sent.
 - **Where it runs.** Where the `antivirus` and `bitlocker` plugins are loaded. A plugin that is not
   loaded gives its section the level `unavailable` and the reason `agent:plugin_not_loaded`. In
   this build neither plugin answers in the row schema, so a stored report carries a status for each
@@ -751,7 +753,13 @@ this is the agent's side.
 - **How to opt out.** Switch off the `antivirus` plugin, the `bitlocker` plugin or both with the
   plugin kill switches. The switch is carried to the device with its other collection settings (see
   "Registered apps and the kill switch"), and the section it feeds reads `disabled`. Only the
-  plugin-wide, all-OS switch is carried. `--inventory-disable` stops the whole daily sync.
+  plugin-wide, all-OS switch is carried. `--inventory-disable` stops the whole daily sync. A device
+  that has not yet received its settings document reads every switch as on, so its first collection
+  reads both plugins even when they are switched off fleet-wide (see "The first collection of a
+  new device"; delivering the switches at registration is not built, #9054).
+- **On demand.** `POST /api/v1/hardware/{id}/sync` with `source` set to `protection` or `all` arms
+  the source on one device to collect and send at once. A forced pass that
+  cannot read a plugin sends nothing, records no skip and retries on the next tick.
 - **Bounds.** The blob is capped at 16 KiB; the schema's caps keep the widest possible report
   within 80 % of it, and the server refuses a larger one. Equal sections give equal bytes, so an
   unchanged state sends a content hash only, and a full report goes at least every 7 days.
@@ -811,7 +819,7 @@ The `app_usage` source derives machine-scope executable usage evidence read-only
 | Collection time | `yuzu_software_facet_duration_ms{facet,quantile}`: it covers every measured section, status-only ones included (a section whose status is `full`, `delta`, `constrained`, `timeout` or `oversize` on an enabled facet), and it is each device's last **sent** section: a device whose facet did not change sends nothing, so its figure is that of the day it last sent one, not refreshed daily |
 | Settings delivery | `yuzu_server_inventory_settings_push_total` and the two related counters, alert `YuzuInventorySettingsPushLoop` |
 | Staleness | `yuzu_inventory_stale_agents{source}` |
-| Per-device skip tags | `yuzu.sync.<source>.skip_streak` and `.last_skip` heartbeat tags, set by `installed_software` and `protection`; the fleet gauge `yuzu_fleet_inventory_sync_skipping{source}` counts the devices whose streak is above 0 |
+| Per-device skip tags | `yuzu.sync.<source>.skip_streak` and `.last_skip` heartbeat tags, set by `protection`, the only source that names a skip reason in this build (every other source reports 0); the fleet gauge `yuzu_fleet_inventory_sync_skipping{source}` counts the devices whose streak is above 0 |
 
 Definitions, labels and the alerts are in [Metrics](metrics.md). Symptoms, causes and fixes for a
 quiet or failing sync (a plugin not loaded, a section stuck `constrained` or `timeout`, a refused
