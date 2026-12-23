@@ -3952,3 +3952,133 @@ TEST_CASE("standing result: a survey's result action still answers by selector",
     CHECK(has_line(reply, "state|not_found"));
     CHECK(h.result({}).rc == 1); // no selector: the survey's own bad request
 }
+
+// ── Standing collectors: retention ───────────────────────────────────────────
+
+namespace {
+
+std::string day_back(int n) { return standing::day_of(1'800'000'000 - static_cast<std::int64_t>(n) * 86400); }
+
+std::string seeded_key(const std::string& day, int user = 0) {
+    return tick_day_key(user == 0 ? kSidA : ("S-1-5-21-8-8-8-" + std::to_string(user)).c_str(), day.c_str());
+}
+
+void seed_anchor(yuzu::test::FakeJournalStore& store, std::int64_t anchor_s,
+                 const char* key = "standing_retention") {
+    stream::RetentionMeta meta;
+    meta.present = true;
+    meta.anchor_s = anchor_s;
+    seed_day(store, key, stream::meta_to_json(meta));
+}
+
+std::size_t usage_keys(Harness& h) {
+    const auto keys = h.store.list_keys_sized("__bridge__", "usage/");
+    return keys ? keys->size() : 0;
+}
+
+} // namespace
+
+TEST_CASE("standing purge: day 30 is kept and day 31 goes, with no survey ever stored",
+          "[session_bridge][standing][purge]") {
+    const std::string empty = standing::day_record_to_json({});
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  seed_day(store, seeded_key(day_back(31)), empty);
+                  seed_day(store, seeded_key(day_back(30)), empty);
+                  seed_anchor(store, 1'800'000'000 - 100);
+              }};
+    REQUIRE(h.watch.until([&] { return !h.stored(seeded_key(day_back(31))); }));
+    CHECK(h.stored(seeded_key(day_back(30))));
+    CHECK(stream::meta_from_json(*h.stored("standing_retention")).anchor_s == 1'800'000'000);
+    CHECK_FALSE(h.stored("retention")); // the survey anchor is a survey's: not written here
+
+    // After a restart with only standing records, with the collector off, the pass still runs.
+    h.store.set("__bridge__", seeded_key(day_back(33)), empty);
+    h.restart();
+    REQUIRE(h.watch.until([&] { return !h.stored(seeded_key(day_back(33))); }));
+    CHECK(h.stored(seeded_key(day_back(30))));
+}
+
+TEST_CASE("standing purge: a clock that stepped ahead is declined, then goes ahead on the identical repeat",
+          "[session_bridge][standing][purge]") {
+    const std::string empty = standing::day_record_to_json({});
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  seed_day(store, seeded_key(day_back(10)), empty);
+                  seed_anchor(store, 1'800'000'000 - 100);
+              }};
+    REQUIRE(h.watch.until([&] {
+        return h.stored("standing_retention") &&
+               stream::meta_from_json(*h.stored("standing_retention")).anchor_s == 1'800'000'000;
+    }));
+    advance(std::chrono::hours{21 * 24}); // the record is now past retention, by a step of 21 days
+    h.bridge->poke();
+    REQUIRE(yuzu::test::spin_until([&] { return h.events("purge_declined") >= 1; }, kHang));
+    CHECK(h.stored(seeded_key(day_back(10))));
+    advance(1h);
+    h.bridge->poke();
+    REQUIRE(h.watch.until([&] { return !h.stored(seeded_key(day_back(10))); }));
+}
+
+TEST_CASE("standing purge: a missing anchor declines once", "[session_bridge][standing][purge]") {
+    const std::string empty = standing::day_record_to_json({});
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  seed_day(store, seeded_key(day_back(31)), empty);
+                  seed_day(store, seeded_key(day_back(5)), empty);
+              }};
+    REQUIRE(yuzu::test::spin_until([&] { return h.events("purge_declined") >= 1; }, kHang));
+    CHECK(h.stored(seeded_key(day_back(31))));
+    advance(1h);
+    h.bridge->poke();
+    REQUIRE(h.watch.until([&] { return !h.stored(seeded_key(day_back(31))); }));
+    CHECK(h.stored(seeded_key(day_back(5))));
+}
+
+TEST_CASE("standing purge: at most 16 records a pass", "[session_bridge][standing][purge]") {
+    const std::string empty = standing::day_record_to_json({});
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  for (int user = 1; user <= 20; ++user)
+                      seed_day(store, seeded_key(day_back(31), user), empty);
+                  seed_day(store, seeded_key(day_back(5)), empty);
+                  seed_anchor(store, 1'800'000'000 - 100);
+              }};
+    REQUIRE(h.watch.until([&] { return usage_keys(h) == 5; })); // 20 + 1 - 16
+    advance(1h);
+    h.bridge->poke();
+    REQUIRE(h.watch.until([&] { return usage_keys(h) == 1; }));
+    CHECK(h.stored(seeded_key(day_back(5))));
+}
+
+TEST_CASE("standing purge: surveys and day records each keep to their own anchor and records",
+          "[session_bridge][standing][purge]") {
+    const std::string empty = standing::day_record_to_json({});
+    const std::int64_t now = 1'800'000'000;
+    const auto put_survey = [&](yuzu::test::FakeJournalStore& store, const std::string& id,
+                                std::int64_t expires_at) {
+        auto rec = stream::make_record(id, "", "survey_plugin", "ask", "ask_collector", {},
+                                       {{.account = "CORP\\jsmith", .user_key = kSidA}}, expires_at - 600, 10);
+        rec.members[0].state = stream::MemberState::answered;
+        store.set("__bridge__", "stream/" + id, stream::record_to_json(rec));
+    };
+    SECTION("both kinds present") {
+        Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                      put_survey(store, std::string(31, '1') + "a", now - 31 * 86400);
+                      put_survey(store, std::string(31, '2') + "b", now - 5 * 86400);
+                      seed_day(store, seeded_key(day_back(31)), empty);
+                      seed_day(store, seeded_key(day_back(5)), empty);
+                      seed_anchor(store, now - 100, "retention");
+                      seed_anchor(store, now - 100);
+                  }};
+        REQUIRE(h.watch.until([&] { return stored_streams(h.store) == 1 && usage_keys(h) == 1; }));
+        CHECK(h.stored(seeded_key(day_back(5))));
+        CHECK(stream::meta_from_json(*h.stored("retention")).anchor_s == now);
+        CHECK(stream::meta_from_json(*h.stored("standing_retention")).anchor_s == now);
+    }
+    SECTION("surveys alone leave the standing anchor unwritten") {
+        Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                      put_survey(store, std::string(31, '1') + "a", now - 31 * 86400);
+                      put_survey(store, std::string(31, '2') + "b", now - 5 * 86400);
+                      seed_anchor(store, now - 100, "retention");
+                  }};
+        REQUIRE(h.watch.until([&] { return stored_streams(h.store) == 1; }));
+        CHECK_FALSE(h.stored("standing_retention"));
+    }
+}

@@ -487,6 +487,7 @@ struct SessionBridge::Impl {
                               std::int64_t now_w, SteadyTime now_s);
     void retry_claims_locked(std::int64_t now_w, SteadyTime now_s, SteadyTime& next);
     void run_purge_locked(std::int64_t now_w);
+    void run_standing_purge_locked(std::int64_t now_w);
     void retry_commits_locked(std::int64_t now_w, SteadyTime& next);
     void step_streams(bool relist_now, SteadyTime& next);
     standing::Plan step_standing_locked(std::int64_t now_w, SteadyTime now_s,
@@ -1271,6 +1272,77 @@ void SessionBridge::Impl::run_purge_locked(std::int64_t now_w) {
         count(BridgeEvent::store_failed); // some stay; the next pass finds them again
 }
 
+/// The purge of standing day records: the same clock guard as the surveys' (stream::plan_purge) over
+/// an index of the day records, each expiring when its UTC day ends, with its own stored reading.
+/// The reading is stored before anything is deleted; at most kPurgeBatch records go in a pass; a
+/// record a running slice or a held fold belongs to is never deleted; a key that names nothing is
+/// not in the index and so is never touched.
+void SessionBridge::Impl::run_standing_purge_locked(std::int64_t now_w) {
+    stream::RetentionMeta meta;
+    const auto stored = store.get_entry(kBridgeKvNamespace, standing::kRetentionAnchorKey);
+    if (!stored) {
+        count(BridgeEvent::store_failed);
+        return; // an unknown reading is never taken for "no reading"
+    }
+    if (*stored)
+        meta = stream::meta_from_json(**stored);
+    stream::Index days;
+    for (const auto& [key, entry] : usage_index) {
+        stream::IndexEntry e;
+        e.id = key;
+        e.expires_at = standing::day_end_epoch(entry.key.day).value_or(0);
+        e.stored_bytes = entry.bytes;
+        days.emplace(key, std::move(e));
+    }
+    const auto plan = stream::plan_purge(now_w, meta, days);
+    if (!store.set(kBridgeKvNamespace, standing::kRetentionAnchorKey, stream::meta_to_json(plan.meta))) {
+        count(BridgeEvent::store_failed);
+        return; // the reading must be stored before anything is deleted
+    }
+    if (plan.kind == stream::PurgePlan::Kind::decline) {
+        count(BridgeEvent::purge_declined);
+        spdlog::warn("session bridge: the purge of old standing records is held back (has_expired={} "
+                     "would_wipe={} big_step={} prev_unusable={} no_anchor={}); it goes ahead if "
+                     "the next pass finds the same",
+                     plan.facts.has_expired, plan.facts.would_wipe, plan.facts.big_step,
+                     plan.facts.prev_unusable, plan.facts.no_anchor);
+        return;
+    }
+    std::set<std::string> busy; // the records a slice is running for, or a fold is waiting to enter
+    for (const auto& [id, slice] : standing_live)
+        busy.insert(standing::usage_key(slice.key.collector, slice.day, slice.user_key));
+    for (const auto& [key, held] : standing_held_slices)
+        busy.insert(standing::usage_key(key.collector, held.slice.day, held.slice.user_key));
+    std::vector<std::string> keys;
+    for (const auto& key : plan.ids)
+        if (!busy.contains(key))
+            keys.push_back(key);
+    if (keys.empty())
+        return;
+    // One transaction: a positive count is a commit. Zero is a failure or nothing there, and the
+    // listing says which.
+    std::set<std::string> gone;
+    if (store.del_keys(kBridgeKvNamespace, keys) > 0) {
+        gone.insert(keys.begin(), keys.end());
+    } else if (const auto left = store.list_keys_sized(kBridgeKvNamespace, standing::kUsagePrefix)) {
+        std::set<std::string> present;
+        for (const auto& k : *left)
+            present.insert(k.key);
+        for (const auto& key : keys)
+            if (!present.contains(key))
+                gone.insert(key);
+    }
+    for (const auto& key : gone)
+        if (const auto it = usage_index.find(key); it != usage_index.end()) {
+            usage_bytes -= (std::min)(usage_bytes, static_cast<std::uint64_t>(it->second.bytes));
+            usage_index.erase(it);
+        }
+    if (!gone.empty())
+        spdlog::info("session bridge: purged {} standing day record(s) past retention", gone.size());
+    if (gone.size() != keys.size())
+        count(BridgeEvent::store_failed); // some stay; the next pass finds them again
+}
+
 /// A final outcome the store has not taken is written again on the backoff schedule; the collector
 /// is not started again meanwhile and the result action reads pending.
 void SessionBridge::Impl::retry_commits_locked(std::int64_t now_w, SteadyTime& next) {
@@ -1704,11 +1776,17 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
     retry_standing_folds_locked(now_w);
     if (halted.load())
         return;
-    if (!index.empty() && now_s >= next_purge) {
-        run_purge_locked(now_w);
+    // One schedule for both kinds of record; each pass runs only when its own kind is there, so a
+    // device with no survey never writes the survey anchor and one with no standing data never
+    // writes the standing one.
+    if ((!index.empty() || !usage_index.empty()) && now_s >= next_purge) {
+        if (!index.empty())
+            run_purge_locked(now_w);
+        if (!usage_index.empty())
+            run_standing_purge_locked(now_w);
         next_purge = now_s + kPurgeEvery;
     }
-    if (!index.empty())
+    if (!index.empty() || !usage_index.empty())
         next = (std::min)(next, next_purge);
     refresh_open_locked(now_w);
 
