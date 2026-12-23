@@ -618,7 +618,7 @@ TEST_CASE("AgentDecommission erases an agent from every real store; a bystander 
     yuzu::server::ProtectionReport protection_report;
     for (auto& sec : protection_report.sections)
         sec.level = "ok";
-    protection_report.av_products = {{"Acme Guard", "enabled"}};
+    protection_report.av_products = {{"Acme Guard", "active"}};
     REQUIRE(protection.replace_report("agent-del", "h-del", protection_report));
     REQUIRE(protection.replace_report("agent-bystander", "h-by", protection_report));
 
