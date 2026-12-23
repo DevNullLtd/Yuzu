@@ -1343,7 +1343,7 @@ class BoundedOsCall(unittest.TestCase):
             ("a second read", write + "\nvoid again() { win::read_tag_ea_bounded(h, d); }\n", "2 read_tag_ea_bounded"),
             ("another stamp", write.replace(pinned, "out.after, cancel,", 1), "does not pass `hashed.stamp`"),
             ("no stop flag", write.replace(pinned, "hashed.stamp, nullptr,", 1), "does not pass `hashed.stamp`"),
-            ("another deadline", write.replace("cancel,\n            win::kFileEaDeadline", "cancel,\n            deadline", 1),
+            ("another deadline", write.replace("cancel, win::kFileEaDeadline", "cancel, deadline", 1),
              "does not pass `hashed.stamp`"),
             ("a bare stamp wait", write.replace("walk_stamp_wait(deadline, reads_tag)", "deadline", 1),
              "do not take their wait from walk_stamp_wait("),

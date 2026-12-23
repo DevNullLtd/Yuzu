@@ -480,72 +480,29 @@ WalkHashKind walk_hash_kind_of(const win::HandleHashResult& r) noexcept {
 
 namespace {
 
-/// A hash that did not stand: its kind, and no digest and no stamp.
-void drop_digest(WalkHashRead& out, WalkHashKind kind) noexcept {
-    out.kind = kind;
-    out.hex.clear();
-    out.before = {};
-    out.after = {};
-}
-
-/// The tag leg of a hash that answered ok with `hashed`, on the same held handle (ADR-3019 D10). A tag never
-/// backs a digest: the tag is written after the hash, and a file whose tag was SET is hashed once more on this
-/// handle, because the tag call's compare-then-set is not atomic and the stamp it returns is the file's after a
-/// set that moved its change time. Only that second hash's digest and stamp are recorded, and only when its
-/// digest is the first one and its stamp the tag call's. Any other answer keeps the first digest with the first
-/// hash's stamp, or drops the digest when the file moved or the stop flag was seen. Never throws.
+/// The tag leg of a hash that answered ok with `hashed`, on the same held handle (ADR-3019 D10): the shared
+/// order of run_walk_tag_leg (walk_tag.hpp), with the Windows write and the handle hash as its two calls. The
+/// binding is the file's own stamp, volume serial included.
 void tag_leg(WalkHashRead& out, const TagKey& key, void* file, const win::HandleHashResult& hashed,
              SingleFlightSlot& handle_slot, const yuzu::shared::file_search::GovernorLimits& pace,
              const std::shared_ptr<std::atomic<bool>>& cancel, std::chrono::milliseconds deadline) noexcept {
-    try {
-        const auto hook = [](detail::WalkTagPhase phase) {
+    run_walk_tag_leg(
+        out, key, tag_binding_of(hashed.stamp), cancel.get(),
+        [](detail::WalkTagPhase phase) {
             if (const auto fn = g_test_tag_hook.load())
                 fn(phase);
-        };
-        hook(detail::WalkTagPhase::before_write);
-        if (cancel && cancel->load(std::memory_order_acquire)) { // no tag call starts: hashed and tagged on a later run
-            drop_digest(out, WalkHashKind::interrupted);
-            out.tag = WalkTagKind::interrupted;
-            return;
-        }
-        const auto tag = seal_walk_tag(key, out.hex, hashed.stamp);
-        if (!tag) {
-            out.tag = WalkTagKind::failed;
-            return;
-        }
-        const win::FileEaResult wrote = win::write_tag_ea_bounded(
-            file, std::string_view{reinterpret_cast<const char*>(tag->data()), tag->size()}, hashed.stamp, cancel,
-            win::kFileEaDeadline);
-        out.tag = walk_tag_write_kind_of(wrote);
-        if (out.tag == WalkTagKind::changed) {
-            drop_digest(out, WalkHashKind::changed);
-            return;
-        }
-        if (out.tag == WalkTagKind::interrupted) {
-            drop_digest(out, WalkHashKind::interrupted);
-            return;
-        }
-        if (out.tag != WalkTagKind::written)
-            return; // kept or refused: the digest stands with the hash's own stamp
-        hook(detail::WalkTagPhase::before_confirm);
-        const win::HandleHashResult again =
-            win::hash_file_handle_bounded(handle_slot, file, (std::numeric_limits<std::uint64_t>::max)(), deadline,
-                                          cancel, win::HashIoMode::background, pace);
-        const WalkHashKind kind =
-            walk_confirm_kind_of(out.hex, wrote.stamp, walk_hash_kind_of(again), again.hex, again.stamp);
-        if (kind != WalkHashKind::ok) {
-            drop_digest(out, kind);
-            if (kind == WalkHashKind::changed)
-                out.tag = WalkTagKind::changed;
-            else if (kind == WalkHashKind::interrupted)
-                out.tag = WalkTagKind::interrupted;
-            return;
-        }
-        out.before = again.stamp; // the stamp a hash held stable after the set
-        out.after = again.stamp;
-    } catch (...) { // the digest stands with the hash's own stamp
-        out.tag = WalkTagKind::failed;
-    }
+        },
+        [&](std::string_view tag) {
+            const win::FileEaResult wrote =
+                win::write_tag_ea_bounded(file, tag, hashed.stamp, cancel, win::kFileEaDeadline);
+            return WalkTagWrite{walk_tag_write_kind_of(wrote), wrote.stamp};
+        },
+        [&]() {
+            const win::HandleHashResult again =
+                win::hash_file_handle_bounded(handle_slot, file, (std::numeric_limits<std::uint64_t>::max)(), deadline,
+                                              cancel, win::HashIoMode::background, pace);
+            return WalkTagConfirm{walk_hash_kind_of(again), again.hex, again.stamp};
+        });
 }
 
 /// The file at `path`, whose directory is a directory of the volume's drive.
