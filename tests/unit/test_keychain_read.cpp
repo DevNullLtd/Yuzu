@@ -588,7 +588,7 @@ TEST_CASE("keychain second copy: an object over 4 MiB is one window, the asked o
     joined.insert(joined.end(), second.der.begin(), second.der.end());
     CHECK(joined == whole);
 
-    // the copy now carries another id than the one the caller went on from: the first window, not that offset
+    // the copy carries another id than the one the caller went on from: the first window, not that offset
     KeychainItem changed;
     REQUIRE(take_certificate_copy(changed, view(whole), "bb", 0, "aa", ya::kKeychainPieceBytes));
     CHECK(changed.piece_offset == 0);
@@ -623,7 +623,7 @@ TEST_CASE("keychain page plan: windows are what a run weighs, and a run of sever
     std::vector<PageCandidate> tail_pair = {{"a", big, 0}, {"a", big, 1}, {"a", big, 2}};
     const std::size_t tail = big - ya::kKeychainPieceBytes;
     CHECK(plan_page(tail_pair, "", 10, 3 * tail, "a", ya::kKeychainPieceBytes).selected.size() == 3);
-    // a small run after the first is cut by bytes as before
+    // a small run after the first is cut by bytes
     std::vector<PageCandidate> small = {{"a", 100, 0}, {"b", big, 1}, {"b", big, 2}};
     const auto cut = plan_page(small, "", 10, 5u << 20, "", 0);
     CHECK(cut.selected.size() == 1);

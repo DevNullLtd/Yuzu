@@ -822,7 +822,7 @@ TEST_CASE("discover file leg: a file rewritten between two pieces restarts from 
     REQUIRE(after.items.size() == 2); // from the start of the file
     CHECK(after.items[0].id == object_id_of(a));
     CHECK(after.items[1].id == object_id_of(big));
-    CHECK(after.items[1].piece_offset == 0); // never the second piece of the file as it is now
+    CHECK(after.items[1].piece_offset == 0); // never the second piece of the file the first read saw
 }
 
 TEST_CASE("discover file leg: a file that is a different size by the time its pieces are asked for is read from its start",
@@ -838,7 +838,7 @@ TEST_CASE("discover file leg: a file that is a different size by the time its pi
     const auto read = cd::file_reader(root_of(root), real_leg());
     const cd::Chunk first = read("", 256, 1u << 24);
     REQUIRE(first.items.size() == 1);
-    // one more block after it, the file otherwise the same bytes: the position's count of objects no longer holds
+    // one more block after it, the file otherwise the same bytes: the position's count of objects does not match the file
     write_file(root / "bundle.pem", pem("CERTIFICATE", big) + pem("CERTIFICATE", a));
     const cd::Chunk after = read(first.end_position, 256, 1u << 24);
     CHECK(after.restarted);
@@ -1363,7 +1363,7 @@ TEST_CASE("discover p11-kit parser: a label over 64 KiB is kept whole, and the o
     REQUIRE(past.objects.size() == 1);
     const sc::Prop* label = prop(past.objects[0], "p11kit.label");
     CHECK((label->over_bound && label->pieced && label->len == over.size() && label->value == over));
-    // a second long value of the same object that no longer fits the ceiling keeps its length and no value
+    // a second long value of the same object that does not fit the ceiling keeps its length and no value
     const std::string three(3u * 1024 * 1024, 't'), two(2u * 1024 * 1024, 'w');
     const auto both = yuzu::certificates_p11kit::parse(stanza(three, two));
     REQUIRE(both.objects.size() == 1);
@@ -2032,7 +2032,7 @@ TEST_CASE("discover macos mapping: constraint texts over 64 KiB are kept whole w
     it.der = {9};
     it.der_len = 1;
     it.constraints = {"result=1", std::string(sc::kMaxPropBytes + 1, 'a'), std::string(3u * 1024 * 1024, 'b'),
-                      std::string(sc::kMaxPiecedPropBytes, 'c')}; // the last no longer fits next to the two before it
+                      std::string(sc::kMaxPiecedPropBytes, 'c')}; // the last does not fit next to the two before it
     const auto k = cd::trust_item(it, "system", "mac:trust:system");
     REQUIRE(k.occ.props.size() == 4);
     CHECK((!k.occ.props[0].over_bound && k.occ.props[0].value == "result=1"));

@@ -6049,7 +6049,7 @@ TEST_CASE("file pieces: a file rewritten after its first piece is read from its 
     CHECK(outs[1].generation == 1); // one restart
     CHECK(gap_rows(after, "changed", "/r/big.pem") == 1);
     const Assembled got = assembled(after, id_of_bytes(big));
-    CHECK(same_bytes(got, big)); // from the first piece of the file as it is now, never the second piece of the file as it was
+    CHECK(same_bytes(got, big)); // from the first piece of the file as the second read finds it, never the second piece of the file the first read saw
     CHECK(got.contiguous);
     CHECK(outs.back().answer.trailer().find("|coverage=partial|") != std::string::npos);
 }
@@ -6058,7 +6058,7 @@ TEST_CASE("file pieces: a file rewritten after every piece is given up at the th
           "[certificates_discover][pieces][file][restart_cap]") {
     const PieceBytes big = grown_cert(5u << 20);
     RestartRig rig;
-    rig.stop_rows = 2; // a slice that restarts goes on to the first piece of the file as it is now: the gap is one row, the piece is not
+    rig.stop_rows = 2; // a slice that restarts goes on to the first piece of the file as the second read finds it: the gap is one row, the piece is not
     rig.tree.add("/r/big.pem", pem_block(big));
     rig.tree.add("/r/z.pem", RestartRig::pem(9));
     std::size_t rewrites = 0;
@@ -6124,7 +6124,7 @@ TEST_CASE("file pieces: a directory replaced between two pieces of a file is rea
     CHECK(outs[1].generation == 1);
     const auto after = answers_of(outs, 1);
     const Assembled got = assembled(after, id_of_bytes(big));
-    CHECK(same_bytes(got, big)); // from its first piece: the occurrence the earlier piece went on from is no longer held
+    CHECK(same_bytes(got, big)); // from its first piece: the occurrence the earlier piece went on from is not held
     CHECK(got.contiguous);
     CHECK(gap_rows(after, "changed", "/r/a/x") == 0);
     CHECK(outs.back().answer.trailer().ends_with("|coverage=complete|gaps=0|not_attempted=0"));

@@ -79,7 +79,7 @@ namespace detail {
 /// One readable property as the prop row(s) it becomes: the listed ids by name, an unlisted id as
 /// `win.prop.<id>` with its raw value as hex up to 64 KiB (sc::fitted_prop: a longer one is kept whole, as raw octets,
 /// while `kept`, the bytes of long values the certificate already holds, leaves room); a property the reader refused
-/// (`over_bound`) or that no longer fits keeps its real length and no value. A text property is ruled on its UTF-8 text.
+/// (`over_bound`) or that does not fit within the ceiling keeps its real length and no value. A text property is ruled on its UTF-8 text.
 [[nodiscard]] inline std::vector<sc::Prop> map_property(std::uint32_t id, std::span<const unsigned char> bytes,
                                                         std::uint32_t real_len, bool over_bound, std::uint64_t& kept) {
     std::vector<sc::Prop> out;

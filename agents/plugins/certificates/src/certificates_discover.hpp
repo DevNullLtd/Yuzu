@@ -2080,7 +2080,7 @@ private:
                     if (o.over_bound) {
                         auto window = sc::decode_pem_window(f.text.view(), o.over_bound->body_from, o.over_bound->body_to, offset,
                                                             sc::kPieceBytes);
-                        if (!window) { // the text no longer reads as the body its id was taken from
+                        if (!window) { // the text does not read as the body its id was taken from
                             held_gaps.push_back({CoverageState::partial, "unreadable_file", f.path});
                             continue;
                         }
