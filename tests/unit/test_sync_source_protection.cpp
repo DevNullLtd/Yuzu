@@ -236,7 +236,8 @@ TEST_CASE("protection parse: exactly one status row is required", "[sync][protec
     CHECK(none.reason == "agent:no_status_row");
     CHECK(none.rows.empty());
     const auto two = parse_products(std::string(kProductsOk) + kProductsOk + "av_product|A|active\n");
-    CHECK(two.reason == "agent:no_status_row");
+    CHECK(two.level == "unavailable");
+    CHECK(two.reason == "agent:bad_status");
     CHECK(two.rows.empty());
     const auto other_action = parse_products("status|status|supported|-\nav_product|A|active\n");
     CHECK(other_action.reason == "agent:no_status_row");

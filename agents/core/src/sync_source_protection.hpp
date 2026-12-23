@@ -59,8 +59,8 @@ static_assert(kProtectionWorstCaseBlobBytes * 10 <= kProtectionMaxBlobBytes * 8,
               "the schema's worst-case report must stay within 80 % of the blob cap");
 
 /// Parse one plugin answer (`text`, the captured output of `action`) into the schema rows of
-/// `section`. The answer must carry exactly one `status|<action>|...` row: none or two give
-/// `unavailable|agent:no_status_row`, an unknown level `unavailable|agent:bad_status`; a
+/// `section`. The answer must carry exactly one `status|<action>|...` row: none gives
+/// `unavailable|agent:no_status_row`, two or an unknown level `unavailable|agent:bad_status`; a
 /// `constrained` or `unsupported` row gives a status-only section carrying the row's tokens; only
 /// `supported` reads the rows. A row out of vocabulary or shape, a key seen twice and a second
 /// av_status row are dropped and the section becomes `unavailable|agent:rows_dropped=<n>`; more
@@ -88,7 +88,7 @@ YUZU_EXPORT ProtectionSection protection_section_of(bool loaded, bool enabled,
 /// a `cfg` record, then per section a `st` record (`st|<section>|<level>|<reason or ->`) and, at
 /// level `ok` only, its rows sorted by key. Every reason goes through sanitize_skip_reason. Equal
 /// sections give equal bytes whatever order their rows arrived in, so the raw-byte hash is stable.
-/// Debug-logs the reason token of each section that is not `ok`. Pure.
+/// Debug-logs the reason token of each section that is not `ok`.
 YUZU_EXPORT std::string render_protection_blob(const std::array<ProtectionSection, 3>& sections);
 
 /// The limit of one plugin call of the source. The three actions run one after another, so a report

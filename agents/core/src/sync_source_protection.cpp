@@ -149,9 +149,9 @@ ProtectionSection parse_protection_rows(std::string_view section, std::string_vi
             ++status_rows;
             status = std::move(row);
         }
-    if (status_rows != 1)
+    if (status_rows == 0)
         return status_only("unavailable", "agent:no_status_row");
-    if (!status->level)
+    if (status_rows > 1 || !status->level)
         return status_only("unavailable", "agent:bad_status");
     const std::string tokens = status->tokens == "-" ? std::string{} : status->tokens;
     if (*status->level == yuzu::shared::StatusLevel::constrained)
