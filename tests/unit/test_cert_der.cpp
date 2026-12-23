@@ -879,6 +879,14 @@ Bytes sequence_of(std::initializer_list<Bytes> parts) {
     return tlv(0x30, cat(parts));
 }
 
+/// A certificate whose issuer is one RDN of `issuer_attrs` and whose other parts are the smallest ones that read as one.
+Bytes certificate_with_issuer(const Bytes& issuer_attrs) {
+    const Bytes spki = sequence_of({kEd25519Alg, tlv(0x03, cat({Bytes{0x00}, Bytes(32, 0x11)}))});
+    const Bytes tbs = tlv(0x30, cat({tlv(0xA0, tlv(0x02, Bytes{2})), tlv(0x02, Bytes{1}), kEd25519Alg, tlv(0x30, tlv(0x31, issuer_attrs)),
+                                     tlv(0x30, cat({kUtcTime, kUtcTime})), kName, spki}));
+    return sequence_of({tbs, kEd25519Alg, kSignature});
+}
+
 } // namespace
 
 TEST_CASE("cert_der: the opening check of a certificate is the walk's own certificate_shaped", "[cert_der][head]") {
@@ -961,6 +969,21 @@ TEST_CASE("cert_der: a key, a request and a list over 4 MiB are not admitted as 
         REQUIRE(s.der.size() > kGrown);
         CHECK_FALSE(cert::x509_head_admits(opening_of(s.der), s.der.size()));
     }
+}
+
+TEST_CASE("cert_der: a head whose issuer name spends the record budget is refused, the validity period is never reached",
+          "[cert_der][head]") {
+    // control: an issuer of one attribute reads through the validity period
+    const Bytes plain = certificate_with_issuer(cn_attr());
+    CHECK(cert::walk_certificate(sp(plain)).through_validity);
+    CHECK(cert::x509_head_admits(sp(plain), plain.size()));
+    // an issuer of more attributes than the budget holds: the walk stops inside the name
+    const Bytes spent = certificate_with_issuer(repeated(cn_attr(), der::kMaxWalkRecords + 8));
+    const auto w = cert::walk_certificate(sp(spent));
+    CHECK(w.error == "record_cap");
+    CHECK_FALSE(w.through_validity);
+    CHECK(w.certificate_shaped()); // a capped certificate within the bound is delivered
+    CHECK_FALSE(cert::x509_head_admits(sp(spent), spent.size())); // a head that never reaches its validity period is not admitted
 }
 
 TEST_CASE("cert_der: a head with an indefinite length, a short head and a cut element are refused", "[cert_der][head]") {

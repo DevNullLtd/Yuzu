@@ -2176,12 +2176,13 @@ struct Opening {
 
 } // namespace detail
 
-/// Whether `head`, the first bytes of an object `total` bytes long, open as a certificate: the same test a
-/// certificate within the bound gets (`CertWalk::certificate_shaped`), run by the walk's own code on the part
-/// the head holds, the version through the validity period. An indefinite length, an element cut by the end of
-/// `head`, a byte after the outer SEQUENCE and a head that is not a prefix of the object are refusals. Reads
-/// nothing outside `head`; `head` must hold at least the opening, which is a few hundred bytes for a
-/// certificate.
+/// Whether `head`, the first bytes of an object `total` bytes long, open as a certificate: the walk's own code
+/// (`CertWalk::certificate_shaped`'s test) run on the part the head holds, the version through the validity
+/// period, which must be read: the test is stricter than `certificate_shaped` on one point, a record budget spent
+/// inside the issuer name, which `certificate_shaped` admits and this refuses, because the validity period was
+/// never reached. An indefinite length, an element cut by the end of `head`, a byte after the outer SEQUENCE and
+/// a head that is not a prefix of the object are refusals. Reads nothing outside `head`; `head` must hold at
+/// least the opening, which is a few hundred bytes for a certificate.
 [[nodiscard]] inline bool x509_head_admits(std::span<const unsigned char> head, std::size_t total) {
     namespace d = der;
     const auto open = detail::read_opening(head, total);
@@ -2193,7 +2194,7 @@ struct Opening {
     detail::Builder bd{head, &fields, &sans};
     d::Reader tr = d::Reader::children(head, open->tbs);
     std::optional<d::Tlv> issuer;
-    return detail::walk_to_validity(scratch, bd, head, tr, issuer).empty() || bd.budget.capped;
+    return detail::walk_to_validity(scratch, bd, head, tr, issuer).empty();
 }
 
 /// Whether `head`, the first bytes of an object `total` bytes long, open as a certificate revocation list
