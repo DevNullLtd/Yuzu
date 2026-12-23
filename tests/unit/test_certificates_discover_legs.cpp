@@ -687,7 +687,7 @@ TEST_CASE("discover file leg: a DER certificate file over 4 MiB is delivered in 
     CHECK(a.pieces == 2);
     CHECK(a.offsets_in_order);
     CHECK(a.total == whole.size());
-    CHECK(a.bytes == whole);
+    CHECK((a.bytes == whole)); // parenthesised: a failed compare of megabytes is never printed
     CHECK(walked.items[0].piece_offset == 0);
     CHECK(walked.items[1].piece_offset == sc::kPieceBytes);
     for (const auto& item : walked.items) {
@@ -743,7 +743,7 @@ TEST_CASE("discover file leg: an oversize PEM block among others is delivered in
     CHECK(pieces.pieces == 2);
     CHECK(pieces.offsets_in_order);
     CHECK(pieces.total == big.size());
-    CHECK(pieces.bytes == big); // decoded from the text, byte for byte
+    CHECK((pieces.bytes == big)); // decoded from the text, byte for byte
     // each neighbour is delivered once from its own file, and once more where the bundle holds it
     CHECK(items_of(walked, object_id_of(a)) == 2);
     CHECK(items_of(walked, object_id_of(b)) == 2);
@@ -861,7 +861,7 @@ TEST_CASE("discover file leg: a DER file up to the 16 MiB window is pieced, one 
     const Assembly most = assembly_of(below, object_id_of(under));
     CHECK(most.pieces == 5); // 16 MiB less one octet, in pieces of 4080 KiB
     CHECK(most.offsets_in_order);
-    CHECK(most.bytes == under);
+    CHECK((most.bytes == under));
     CHECK(below.gaps.empty());
 
     // exactly the window: the object is whole and pieced, but a read that spent its window has not seen the end of the file
@@ -871,7 +871,7 @@ TEST_CASE("discover file leg: a DER file up to the 16 MiB window is pieced, one 
     REQUIRE(at.failures.empty());
     const Assembly all = assembly_of(at, object_id_of(ceiling));
     CHECK(all.pieces == 5);
-    CHECK(all.bytes == ceiling);
+    CHECK((all.bytes == ceiling));
     CHECK(has_gap(at.gaps, "walk_budget", path));
 
     const std::string over = grown_cert_of(sc::kMaxPiecedObjectBytes + 1);
