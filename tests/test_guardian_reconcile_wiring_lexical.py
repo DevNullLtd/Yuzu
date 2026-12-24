@@ -793,14 +793,30 @@ def baseline_writer_problems(src):
                     out.append(f"BaselineStore::{name} has an unconditional `return` between its write and "
                                f"notify_baseline_mutation(): the notify is unreachable (bw)")
                     break
-            if not re.search(r"\blease ?\. ?reset\( ?\) ?;", before):
+            if name == "update_baseline_atomic":
+                # The one transactional writer: no lease of its own, the commit is the return of
+                # `pool_.with_txn_for(...)`. The hook must come after that whole call has closed.
+                txn = re.search(r"\bpool_ ?\. ?with_txn_for ?\(", body)
+                txn_end = match_close(body, txn.end() - 1, "(", ")") if txn else -1
+                if txn_end < 0 or txn_end > nm.start():
+                    out.append("BaselineStore::update_baseline_atomic calls notify_baseline_mutation() before "
+                               "its pool_.with_txn_for(...) call has returned: the hook would run before the "
+                               "commit, or with the connection held (bw)")
+            elif not re.search(r"\blease ?\. ?reset\( ?\) ?;", before):
                 out.append(f"BaselineStore::{name} calls notify_baseline_mutation() before lease.reset(): the hook "
                            f"would run with the pool lease held (bw)")
             if under_dead_condition(t, braces, lo + nm.start()):
                 out.append(f"BaselineStore::{name} calls notify_baseline_mutation() under a dead condition (bw)")
             depth = before.count("{") - before.count("}")
             head = before[max(before.rfind(";"), before.rfind("{"), before.rfind("}")) + 1:]
-            if re.search(r"\b(?:if|else|for|while|switch)\b|\?", head):
+            if name == "update_baseline_atomic":
+                # A draft's edit changes nothing an agent enforces, so the hook fires only for a
+                # deployed row, and only through this one guard.
+                if not re.fullmatch(r"\s*if ?\( ?out ?\. ?deployed ?\) ?", head):
+                    out.append("BaselineStore::update_baseline_atomic must fire the hook only under "
+                               "`if (out.deployed)` (a draft's edit stays silent, a deployed one changes "
+                               "the deployed set) (bw)")
+            elif re.search(r"\b(?:if|else|for|while|switch)\b|\?", head):
                 out.append(f"BaselineStore::{name} calls notify_baseline_mutation() as the body of a conditional "
                            f"statement (bw)")
             if name == "create_baseline":
@@ -2356,6 +2372,12 @@ BASELINE_WRITER_MUTATIONS = [
      _in_fn(CRE, "        lease.reset(); // no pool lease held while the hook runs\n        notify_baseline_mutation();", "        notify_baseline_mutation();"), "(bw)"),
     ("create_baseline fires on the wrong condition",
      _in_fn(CRE, "if (lifecycle == kBaselineDeployed) {\n        lease.reset();", "if (lifecycle == kBaselineDraft) {\n        lease.reset();"), "(bw)"),
+    ("update_baseline_atomic fires the hook for every edit, drafts included",
+     _in_fn("BaselineStore::update_baseline_atomic", "    if (out.deployed)\n        notify_baseline_mutation();",
+            "    notify_baseline_mutation();"), "(bw)"),
+    ("update_baseline_atomic announces the change before the transaction returns",
+     _in_fn("BaselineStore::update_baseline_atomic", "    const bool ok = pool_.with_txn_for(",
+            "    if (out.deployed)\n        notify_baseline_mutation();\n    const bool ok = pool_.with_txn_for("), "(bw)"),
     ("update_baseline stops firing the hook", _upd_without_notify, "(bw)"),
     ("delete_baseline stops firing the hook", _delete_without_notify, "(bw)"),
     ("a new writer function that is not allowlisted",
@@ -2374,8 +2396,9 @@ static void raw_write(PGconn* c) {
 }
 """, "(bw)"),
     ("set_members starts rewriting the deployed snapshot",
-     _sub("UPDATE baseline_store.baselines SET updated_at = $1::bigint ",
-          "UPDATE baseline_store.baselines SET deployed_snapshot = '[]', updated_at = $1::bigint "), "(bw)"),
+     _sub("UPDATE baseline_store.baselines SET updated_at = GREATEST($1::bigint, updated_at + 1) ",
+          "UPDATE baseline_store.baselines SET deployed_snapshot = '[]', "
+          "updated_at = GREATEST($1::bigint, updated_at + 1) "), "(bw)"),
     ("update_baseline no longer writes the table",
      _sub("UPDATE baseline_store.baselines SET name = $1", "UPDATE baseline_store.baseline_x SET name = $1"), "(bw)"),
 ]

@@ -7547,6 +7547,15 @@ test('dex score-policy single-writer tripwire (#6086)',
   timeout: 30,
 )
 
+# BaselineStore::update_baseline writes every scalar column from the caller's copy of the row:
+# it is for the store's own tests and fixtures, and no production source may call it.
+test('baseline store update_baseline test-only lexical gate',
+  _python3_test,
+  args: [files('test_baseline_store_update_baseline_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # Runner-local CI telemetry contract: schema upgrades preserve history,
 # GitHub reruns remain distinct, and Meson suite durations/timeouts plus known
 # flake recoveries land in the persistent per-runner test-runs.db.
