@@ -26,10 +26,11 @@
 // identity per slice, occ and prop rows for every occurrence.
 //
 // PAGING INSIDE A GROUP. When a row does not fit, the slice ends there and the cursor records the position
-// before this object, the occurrence's occ_id (the pending occurrence) and the index of the first unwritten
-// row. The next slice re-reads and re-decodes the object at that position; when its occ_id equals the pending
-// one it skips that many rows (they are not built) and continues; when another object is there (the source
-// changed) it starts at row 0. The occ and prop rows come first in the fixed order, so the index names the same
+// before this object, the pending key (the occurrence's occ_id and a digest of its alias and properties) and the
+// index of the first unwritten row. The next slice re-reads and re-decodes the object at that position; when its
+// pending key equals the recorded one it skips that many rows (they are not built) and continues; when another
+// object or another alias or property value is there (the source changed) it starts at row 0 and the source
+// reports `changed`. The occ and prop rows come first in the fixed order, so the index names the same
 // row whether or not the identity rows follow. PROGRESS: kMaxRowBytes + kTailReserve <= kSliceBytes is the floor
 // (the operative margin, about 6.8 MiB, also covers the source's coverage row and the byte a row is charged for its
 // newline), so a fresh slice always writes at least one row, so the pending row strictly rises until the object is

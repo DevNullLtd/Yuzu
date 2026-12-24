@@ -82,7 +82,7 @@ struct CursorState {
     /// as they were.
     std::uint8_t stalls = 0;
     std::string position;
-    std::array<unsigned char, 16> pending_occ{}; ///< the occ_id (raw) of the occurrence being written; zero for none
+    std::array<unsigned char, 16> pending_occ{}; ///< the pending key (raw: occ_id and the alias and property digest) of the occurrence being written; zero for none
     std::uint32_t pending_row = 0;
 };
 
