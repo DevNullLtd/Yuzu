@@ -71,6 +71,9 @@ struct TempFileGuard;
 using Ms = std::chrono::milliseconds;
 using Clock = std::chrono::steady_clock;
 
+/// The most request-body bytes a `ConnectionRecord` keeps in `request_body`.
+inline constexpr std::size_t kMaxRecordedBody = 16 * 1024;
+
 /// A move-only owner of one POSIX descriptor: closed exactly once, by `reset()` or the destructor.
 /// File-local to the test fixtures (the agent-side `ScopedFd` is not reachable from the server
 /// tests). `release()` hands the number to the caller, who must name its new owner at once.
@@ -305,6 +308,12 @@ struct Script {
     [[nodiscard]] static Script digest_challenge(int status);
     /// A 2xx carrying two different Content-Length lines (2 and 4) over a 4-byte body "okok".
     [[nodiscard]] static Script conflicting_content_length(int status = 200);
+    /// An OAuth token endpoint answer: 200, `application/json`, a body of `access_token`,
+    /// `token_type` "Bearer" and, unless `expires_in` is empty, `expires_in`; `extra_members` is
+    /// raw JSON member text (for example `"scope":"read"`) appended after them as is.
+    [[nodiscard]] static Script token_response(std::string access_token,
+                                               std::optional<std::int64_t> expires_in = 1799,
+                                               std::string extra_members = {});
     /// Stage 2 T5a: Handshake::DripServerHello.
     [[nodiscard]] static Script drip_server_hello(Ms interval = Ms(200));
     /// Handshake::SlowReadClientHello (zero interval: the ClientHello is never read).
@@ -343,6 +352,9 @@ struct ConnectionRecord {
     std::string request_head;    ///< verbatim, blank line included (up to 64 KiB)
     std::optional<std::uint64_t> declared_content_length;
     bool request_chunked = false;
+    /// The request body as it arrived, at most `kMaxRecordedBody` bytes (the rest is counted in
+    /// `body_bytes_received` but not kept). A chunked body is kept with its chunk framing.
+    std::string request_body;
     std::uint64_t body_bytes_received = 0;  ///< application bytes after the head
     std::uint64_t body_bytes_at_action = 0; ///< ... when the action started
     /// Content-Length reached; chunked: the `0` chunk and its blank line seen (no trailers, no
