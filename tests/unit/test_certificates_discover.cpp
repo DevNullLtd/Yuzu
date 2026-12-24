@@ -6338,6 +6338,33 @@ TEST_CASE("long property: a value that changes on every third read ends no_progr
     CHECK(coverage_by_source(answers.back()).at("m")[2].find("no_progress") != std::string::npos);
 }
 
+TEST_CASE("long property: a restarted object under a busy device answers its rows, not busy, and the cursor counts the restart",
+          "[certificates_discover][props][pieces][stall]") {
+    const std::size_t n = 100u * 1024;
+    auto reads = std::make_shared<int>(0);
+    cd::Source s;
+    s.id = "m";
+    s.kind = "machine";
+    s.read = [reads, n](const std::string& position, std::size_t items, std::size_t bytes) {
+        const std::string v(n, static_cast<char>('A' + (*reads)++ % 26)); // a new value on each read
+        return prop_source({{"win.prop.7", sc::FieldType::bytes, v, v.size(), true, true}}).read(position, items, bytes);
+    };
+    std::vector<cd::Source> plan = {s};
+    const auto req = request_of();
+    auto env = env_for(req, &plan, 120u << 10, 20u << 10);
+    const Answer first = run(env, req);
+    const std::string cursor = first.cursor();
+    REQUIRE_FALSE(cursor.empty());
+    CHECK(cd::decode_cursor(cursor, test_key())->restarts == 0);
+    env.yield_reason = []() -> std::string_view { return "device_busy"; }; // the device is busy from here on
+    const Answer second = run(env, request_of({{"cursor", cursor}}));
+    // the slice rewrote the object from row 0, so it wrote rows: a busy answer would drop them; it answers, and counts the restart
+    CHECK_FALSE(second.trailer().starts_with("discover|busy|"));
+    CHECK(second.count("propbytes") > 0);
+    REQUIRE_FALSE(second.cursor().empty());
+    CHECK(cd::decode_cursor(second.cursor(), test_key())->restarts == 1);
+}
+
 TEST_CASE("pieces: a property that changes while the first piece is half written says changed, and the object ends whole",
           "[certificates_discover][pieces]") {
     const auto whole = std::make_shared<const PieceBytes>(grown_cert(kPieced));
@@ -6362,6 +6389,13 @@ TEST_CASE("pieces: a property that changes while the first piece is half written
     CHECK(changed);
     CHECK(answers.back().trailer().find("|coverage=partial|") != std::string::npos);
     CHECK(rows_of_kind(answers, "occ") >= 1);
+    // the object ends whole: the bytes rows end with every byte of it, in order, from offset 0 and under its one total, after the
+    // rows of the half-written piece that the restart replaced
+    const Assembled got = assembled(answers, sc::object_id(*whole));
+    CHECK(got.bytes.size() > whole->size());
+    CHECK((got.bytes.ends_with(as_text(*whole))));
+    CHECK_FALSE(got.contiguous);
+    CHECK(got.totals == std::set<std::string>{std::to_string(whole->size())});
 }
 
 TEST_CASE("long property: a carried item is charged for its raw value, and a carried run delivers it whole",
