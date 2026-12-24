@@ -3,7 +3,7 @@
 
 #include <yuzu/agent/pkgdb_changes_read.hpp>
 
-#include <yuzu/agent/bounded_single_flight.hpp>
+#include "bounded_run.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -19,17 +19,18 @@ namespace {
 // Process-wide: one read in flight. Never destroyed, so an abandoned worker's releaser never
 // touches a destroyed mutex. The seam has its own, so a blocked test reader never makes the
 // production read answer Abandoned.
-SingleFlightSlot& g_changes_slot = *new SingleFlightSlot;
-SingleFlightSlot& g_changes_test_slot = *new SingleFlightSlot;
+SingleFlightSlot& g_changes_slot = bounded_run::new_slot();
+SingleFlightSlot& g_changes_test_slot = bounded_run::new_slot();
 
 using Reader = std::function<PackageChangesRead(const std::function<bool()>&)>;
 
-// The driver is instantiated here so every byte the detached thread runs is agent-core text.
+// The shell is instantiated here so every byte the detached thread runs is agent-core text; it also
+// writes the late-return log line (ADR-3008 D2).
 PackageChangesRead bounded_read(SingleFlightSlot& slot, std::chrono::milliseconds deadline,
                                 Reader reader) {
     const auto until = std::chrono::steady_clock::now() + deadline;
-    auto flight = detail::bounded_single_flight(
-        slot, deadline, SlotWait::within_deadline,
+    PackageChangesRead out = bounded_run::run_bounded_read<PackageChangesRead>(
+        slot, deadline, "package_changes",
         // Every capture is by value: the worker can outlive this call.
         [until, reader = std::move(reader)]() -> PackageChangesRead {
             try {
@@ -40,13 +41,9 @@ PackageChangesRead bounded_read(SingleFlightSlot& slot, std::chrono::millisecond
                 return failed;
             }
         });
-    PackageChangesRead out;
-    if (flight.value)
-        out = std::move(*flight.value);
-    out.status = flight.status;
-    if (flight.status == BoundedStatus::TimedOut)
+    if (out.status == BoundedStatus::TimedOut)
         out.failure = "pkgdb:timeout";
-    else if (flight.status != BoundedStatus::Completed)
+    else if (out.status != BoundedStatus::Completed)
         out.failure = "pkgdb:busy";
     if (!out.failure.empty())
         out.packages.clear();

@@ -122,7 +122,10 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (u) over agent-core's own open_descriptor_hash.hpp and open_descriptor_hash.cpp (not plugins): the production signature
       of hash_open_descriptor takes no std::function and no default argument (ADR-3008 D5), and both files exist, so the
       export cannot be moved out from under the gate. The call shapes of the descriptor hash's own TU are
-      gated in tests/test_open_descriptors_lexical.py.
+      gated in tests/test_open_descriptors_lexical.py;
+  (w) over agent-core's own src/pkgdb_changes_read.cpp (not plugins): the bounded read goes through
+      bounded_run::run_bounded_read, the shell that writes the late-return log line (ADR-3008 D2), and the file calls
+      no bounded_single_flight( of its own, so the read cannot drift back to a copy of that shell.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -344,6 +347,10 @@ PROFILE_LIST_SIGNATURE = re.compile(r"\bread_profile_list\s*\([^)]*(std::functio
 ACTION_SLOT_UNIT = ("include/yuzu/agent/action_slot.hpp", "src/action_slot.cpp")
 ACTION_SLOT_SIGNATURE = re.compile(r"\b(?:try_hold|acquire|release)_action_slot\s*\([^)]*(std::function|=)")
 KEYCHAIN_UNIT = ("src/keychain_read.cpp",)
+# (w): the package-changes read, relative to agents/core: one call of the shared shell, never the driver itself.
+CHANGES_READ_UNIT = ("src/pkgdb_changes_read.cpp",)
+CHANGES_SHELL_CALL = re.compile(r"\bbounded_run::run_bounded_read\s*<")
+CHANGES_DRIVER_CALL = re.compile(r"\bbounded_single_flight\s*[<(]")
 # (t): the bounded driver, relative to agents/core. The late-return hook runs where the worker releases the slot.
 DRIVER_UNIT = ("include/yuzu/agent/bounded_single_flight.hpp",)
 ON_LATE_NOTHROW = re.compile(r"static_assert\s*\(\s*std::is_nothrow_move_constructible_v<OnLate>\s*&&\s*"
@@ -555,7 +562,7 @@ def keychain_problems(rel, code):
 def core_sources():
     core = ROOT / "agents" / "core"
     return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *FILE_EA_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT,
-                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *WALK_TAG_FILES)}
+                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *CHANGES_READ_UNIT, *WALK_TAG_FILES)}
 
 
 def outside_sources():
@@ -648,7 +655,7 @@ def core_problems(core_srcs):
     hash's signature."""
     found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
              for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT,
-                         *DESCRIPTOR_HASH_UNIT)
+                         *DESCRIPTOR_HASH_UNIT, *CHANGES_READ_UNIT)
              if rel not in core_srcs]
     found += file_ea_problems(core_srcs)
     for rel in sorted(core_srcs):
@@ -706,6 +713,13 @@ def core_problems(core_srcs):
                              "takes no std::function and no default argument (ADR-3008 D5)")
         if rel in KEYCHAIN_UNIT:
             found += keychain_problems(rel, code)
+        if rel in CHANGES_READ_UNIT:
+            if not CHANGES_SHELL_CALL.search(code):
+                found.append(f"{rel}: does not call bounded_run::run_bounded_read: the read goes through the shared "
+                             "shell, which writes the late-return log line (ADR-3008 D2)")
+            for m in CHANGES_DRIVER_CALL.finditer(code):
+                found.append(f"{rel}: calls bounded_single_flight itself: the shared shell bounded_run::run_bounded_read "
+                             "does, and writes the late-return log line (ADR-3008 D2)")
         if rel in DRIVER_UNIT and not ON_LATE_NOTHROW.search(code):
             found.append(f"{rel}: the late-return hook is not statically required to be nothrow: it runs where the "
                          "worker releases the slot, so it cannot throw (ADR-3008)")
@@ -1147,6 +1161,30 @@ class BoundedOsCall(unittest.TestCase):
                 self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
         # a missing file is flagged
         self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
+
+    def test_selftest_the_package_changes_read_uses_the_shared_shell(self):
+        (source,) = CHANGES_READ_UNIT
+        real = self.core[source]
+        self.assertTrue(CHANGES_SHELL_CALL.search(blank_core(real)))
+        for what, mutated, needle in (
+            ("the shell is not called", real.replace("bounded_run::run_bounded_read", "bounded_run::other_read"),
+             "does not call bounded_run::run_bounded_read"),
+            ("the driver is called", real + "\nvoid f() { auto x = detail::bounded_single_flight(s, d, w, fn); }\n",
+             "calls bounded_single_flight itself"),
+        ):
+            with self.subTest(what):
+                self.assertNotEqual(mutated, real)
+                got = core_problems({**self.core, source: mutated})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(source + ":") and needle in got[0], got)
+        # a comment or a literal that spells the driver is not a call, and its include is not one either
+        quiet = ('// detail::bounded_single_flight(slot, d, w, fn)\nauto s = "bounded_single_flight(x)";\n'
+                 "#include <yuzu/agent/bounded_single_flight.hpp>\n")
+        self.assertEqual(core_problems({**self.core, source: real + quiet}), [])
+        # a missing file is flagged
+        got = core_problems({rel: t for rel, t in self.core.items() if rel != source})
+        self.assertEqual(len(got), 1, got)
+        self.assertTrue(got[0].startswith(source + ":") and "missing" in got[0], got)
 
     def test_selftest_the_keychain_match_limit_and_string_buffer(self):
         (source,) = KEYCHAIN_UNIT
