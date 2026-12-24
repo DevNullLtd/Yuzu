@@ -113,8 +113,8 @@ std::string run_command(const char* cmd) {
 // migration and are intentionally left as-is (raw popen, no bound).
 
 #ifndef _WIN32
-// Per-call wall-clock bound for the installed/missing tool probes (rpm/apt/
-// yum/system_profiler). Generous enough never to fire in practice, short
+// Per-call wall-clock bound for the installed/missing tool probes (apt/yum/
+// system_profiler/softwareupdate). Generous enough never to fire in practice, short
 // enough that a wedged tool cannot pin the instruction worker indefinitely
 // -- same ceiling as the users plugin's kUsersCmdDeadline.
 constexpr std::chrono::seconds kUpdatesCmdDeadline{10};
@@ -1083,8 +1083,8 @@ int do_patch_connectivity(yuzu::CommandContext& ctx, yuzu::Params params) {
 //
 // installed/missing (this migration): Linux/macOS moved off popen shell
 // strings onto direct argv through yuzu::agent::run_bounded_subprocess (no
-// shell, ADR-3002 rung 2 -- rpm/apt on Linux, system_profiler/softwareupdate
-// on macOS). Windows moved off `powershell -Command` (an interpreter shell-
+// shell, ADR-3002 rung 2 -- apt/yum on Linux, system_profiler/softwareupdate
+// on macOS; Linux installed reads the package databases in-process). Windows moved off `powershell -Command` (an interpreter shell-
 // out, rung 3) onto in-process calls with no child process at all: a bounded
 // WMI query (installed) and the async WUA COM search API (missing) -- both
 // daemon-mediated broker calls, same rung-1 status as the registry/wevtapi
