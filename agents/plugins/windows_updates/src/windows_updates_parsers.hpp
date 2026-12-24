@@ -19,10 +19,12 @@
 
 #include <yuzu/plugin.h>          // YuzuResultStatus / YuzuResultCompleteness (portable, C ABI)
 #include <yuzu/string_utils.hpp>  // yuzu::util::safe_output_field (BR-07)
+#include <yuzu/agent/win_update_history.hpp> // the history read model (types only; portable)
 
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <format>
@@ -145,53 +147,6 @@ namespace detail {
     return {};
 }
 
-// ── installed (Windows: WMI Win32_QuickFixEngineering) ─────────────────────
-
-struct HotfixRow {
-    std::string hotfix_id;
-    std::string description;
-    std::string installed_on;
-};
-
-/// Format hotfix rows into the plugin's `update|kb_id|description|date`
-/// wire shape. Every field is safe_output_field-escaped: HotFixID/
-/// InstalledOn are provider-supplied strings, not compile-time literals, so
-/// they get the same BR-07 treatment as Description.
-[[nodiscard]] inline std::vector<std::string> format_hotfix_rows(
-    const std::vector<HotfixRow>& rows) {
-    std::vector<std::string> out;
-    out.reserve(rows.size());
-    for (const auto& r : rows) {
-        out.push_back(std::format("update|{}|{}|{}", safe_output_field(r.hotfix_id),
-                                  safe_output_field(r.description),
-                                  safe_output_field(r.installed_on)));
-    }
-    return out;
-}
-
-// ── missing (Windows: WUA COM IUpdateCollection) ───────────────────────────
-
-struct UpdateRow {
-    std::string title;
-    std::string msrc_severity; // may be empty -- not every update is a security update
-};
-
-/// Format available-update rows into the plugin's `available|title|severity`
-/// wire shape. An empty msrc_severity formats to a trailing empty field
-/// (matches the old PowerShell pipeline's `$u.MsrcSeverity`, which was blank
-/// for the same non-security-update case) -- never dropped or defaulted to a
-/// placeholder, so a consumer can tell "no severity" from "field missing".
-[[nodiscard]] inline std::vector<std::string> format_update_rows(
-    const std::vector<UpdateRow>& rows) {
-    std::vector<std::string> out;
-    out.reserve(rows.size());
-    for (const auto& r : rows) {
-        out.push_back(std::format("available|{}|{}", safe_output_field(r.title),
-                                  safe_output_field(r.msrc_severity)));
-    }
-    return out;
-}
-
 // ── missing (Windows: run_bounded_wmi_query error token) ───────────────────
 
 struct WmiFailureStatus {
@@ -224,6 +179,208 @@ struct WmiFailureStatus {
     }
     return WmiFailureStatus{YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
                             "wmi_bounded:" + token};
+}
+
+// ── installed: one row shape on every OS ────────────────────────────────────
+
+/// `<kind>|identifier|description|install_date|source`: kind `update` (Windows, macOS) or
+/// `package` (Linux); install_date is ISO 8601 UTC, a bare ISO date where the source has only a
+/// date, or `-`. Sentinel rows are the same width.
+struct InstalledRow {
+    std::string kind;
+    std::string identifier;
+    std::string description;
+    std::string install_date;
+    std::string source;
+};
+
+/// Every cell is endpoint-derived text, so every cell goes through safe_output_field (BR-07).
+[[nodiscard]] inline std::string format_installed_row(const InstalledRow& r) {
+    return std::format("{}|{}|{}|{}|{}", safe_output_field(r.kind), safe_output_field(r.identifier),
+                       safe_output_field(r.description), safe_output_field(r.install_date),
+                       safe_output_field(r.source));
+}
+
+/// The one row a failed or empty read writes in place of data.
+[[nodiscard]] inline std::string installed_sentinel(std::string_view kind,
+                                                    std::string_view description) {
+    return format_installed_row({std::string(kind), "none", std::string(description), "-", "-"});
+}
+
+// ── installed (Windows: WUA update history + WMI Win32_QuickFixEngineering) ────
+
+struct HotfixRow {
+    std::string hotfix_id;
+    std::string description;
+    std::string installed_on;
+};
+
+/// Format hotfix rows into the plugin's `update|kb_id|description|date`
+/// wire shape. Every field is safe_output_field-escaped: HotFixID/
+/// InstalledOn are provider-supplied strings, not compile-time literals, so
+/// they get the same BR-07 treatment as Description.
+[[nodiscard]] inline std::vector<std::string> format_hotfix_rows(
+    const std::vector<HotfixRow>& rows) {
+    std::vector<std::string> out;
+    out.reserve(rows.size());
+    for (const auto& r : rows) {
+        out.push_back(std::format("update|{}|{}|{}", safe_output_field(r.hotfix_id),
+                                  safe_output_field(r.description),
+                                  safe_output_field(r.installed_on)));
+    }
+    return out;
+}
+
+// UpdateOperation / OperationResultCode values of wuapi.h; windows_updates_plugin.cpp and
+// win_update_history.cpp static_assert them against the header.
+inline constexpr std::uint32_t kOpInstallation = 1;
+inline constexpr std::uint32_t kResultSucceeded = 2;
+inline constexpr std::uint32_t kResultSucceededWithErrors = 3;
+
+/// The history's successful installations only: not removals, not failed, aborted or unfinished
+/// attempts. Newest first, as the history API returns them. The identifier is the KB in the
+/// title, else the update id, else `-`.
+[[nodiscard]] inline std::vector<InstalledRow> history_rows(
+    const std::vector<yuzu::agent::win::UpdateHistoryEntry>& entries) {
+    std::vector<InstalledRow> out;
+    for (const auto& e : entries) {
+        if (e.operation != kOpInstallation ||
+            (e.result_code != kResultSucceeded && e.result_code != kResultSucceededWithErrors))
+            continue;
+        auto id = kb_from_title(e.title);
+        if (id.empty())
+            id = e.update_id.empty() ? "-" : e.update_id;
+        const auto unix_s = ole_date_to_unix(e.date);
+        out.push_back({"update", std::move(id), e.title, unix_s ? iso_utc(*unix_s) : "-",
+                       "wua_history"});
+    }
+    return out;
+}
+
+/// What the Win32_QuickFixEngineering query answered: an error token (a failed query) or rows.
+struct QfeRead {
+    std::optional<std::string> error;
+    bool truncated{false};
+    std::vector<HotfixRow> rows;
+};
+
+[[nodiscard]] inline std::string history_stage_token(yuzu::agent::win::UpdateHistoryStage s) {
+    using S = yuzu::agent::win::UpdateHistoryStage;
+    switch (s) {
+    case S::none: return "none";
+    case S::com_init: return "com_init";
+    case S::create_session: return "create_session";
+    case S::create_searcher: return "create_searcher";
+    case S::count: return "count";
+    case S::query: return "query";
+    case S::entry: return "entry";
+    }
+    return "unknown";
+}
+
+/// The provenance of a failed history read: the bounded cause, else the failed stage and its HRESULT.
+/// Empty when the read answered.
+[[nodiscard]] inline std::string history_failure(const yuzu::agent::win::UpdateHistoryRead& h) {
+    using yuzu::agent::BoundedStatus;
+    if (h.status != BoundedStatus::Completed)
+        return std::format("windows_updates:wua_history:{}", yuzu::agent::bounded_cause(h.status));
+    if (!h.api_available)
+        return "windows_updates:wua_history:unsupported";
+    if (h.stage == yuzu::agent::win::UpdateHistoryStage::none)
+        return {};
+    if (h.hresult == 0)
+        return std::format("windows_updates:wua_history:{}", history_stage_token(h.stage));
+    return std::format("windows_updates:wua_history:{}_hresult_{:08x}",
+                       history_stage_token(h.stage), static_cast<std::uint32_t>(h.hresult));
+}
+
+struct InstalledAnswer {
+    bool report_status{false}; ///< false: OK and complete, nothing to set
+    YuzuResultStatus status{YUZU_RESULT_STATUS_OK};
+    YuzuResultCompleteness completeness{YUZU_RESULT_COMPLETENESS_FULL};
+    std::string provenance;
+    std::vector<std::string> lines;
+};
+
+/// Merges the two Windows sources: the history's rows first, then the QFE rows whose KB no
+/// history row carries. One source failed and the other answered: the answered rows, CONSTRAINED
+/// and PARTIAL naming the failed source. Both failed: one sentinel row, UNAVAILABLE. Either read cut
+/// at its cap: OK and PARTIAL. A read that answered with nothing is a sentinel row saying so, never
+/// a statement that nothing is installed.
+[[nodiscard]] inline InstalledAnswer installed_answer_windows(
+    const yuzu::agent::win::UpdateHistoryRead& history, const QfeRead& qfe) {
+    InstalledAnswer out;
+    const auto history_error = history_failure(history);
+    const bool history_failed = !history_error.empty();
+    const auto qfe_error = qfe.error ? classify_wmi_error(*qfe.error).provenance : std::string{};
+
+    if (history_failed && qfe.error) {
+        out.report_status = true;
+        out.status = YUZU_RESULT_STATUS_UNAVAILABLE;
+        out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        out.provenance = history_error + "," + qfe_error;
+        out.lines.push_back(installed_sentinel(
+            "update", "update history unavailable: " + out.provenance));
+        return out;
+    }
+
+    std::vector<InstalledRow> rows;
+    if (!history_failed)
+        rows = history_rows(history.entries);
+    if (!qfe.error) {
+        std::vector<std::string> known;
+        known.reserve(rows.size());
+        for (const auto& r : rows)
+            known.push_back(r.identifier);
+        for (const auto& h : qfe.rows) {
+            auto kb = h.hotfix_id;
+            std::ranges::transform(kb, kb.begin(), [](unsigned char c) { return std::toupper(c); });
+            if (std::ranges::find(known, kb) != known.end())
+                continue;
+            rows.push_back({"update", h.hotfix_id, h.description, qfe_date_iso(h.installed_on), "qfe"});
+        }
+    }
+
+    if (history_failed || qfe.error) {
+        out.report_status = true;
+        out.status = YUZU_RESULT_STATUS_CONSTRAINED;
+        out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        out.provenance = history_failed ? history_error : qfe_error;
+    } else if (history.truncated || qfe.truncated) {
+        out.report_status = true;
+        out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        out.provenance = history.truncated ? "windows_updates:wua_history:row_cap"
+                                           : "wmi_bounded:row_cap_truncated";
+    }
+
+    if (rows.empty())
+        out.lines.push_back(installed_sentinel("update", "no update history reported"));
+    for (const auto& r : rows)
+        out.lines.push_back(format_installed_row(r));
+    return out;
+}
+
+// ── missing (Windows: WUA COM IUpdateCollection) ───────────────────────────
+
+struct UpdateRow {
+    std::string title;
+    std::string msrc_severity; // may be empty -- not every update is a security update
+};
+
+/// Format available-update rows into the plugin's `available|title|severity`
+/// wire shape. An empty msrc_severity formats to a trailing empty field
+/// (matches the old PowerShell pipeline's `$u.MsrcSeverity`, which was blank
+/// for the same non-security-update case) -- never dropped or defaulted to a
+/// placeholder, so a consumer can tell "no severity" from "field missing".
+[[nodiscard]] inline std::vector<std::string> format_update_rows(
+    const std::vector<UpdateRow>& rows) {
+    std::vector<std::string> out;
+    out.reserve(rows.size());
+    for (const auto& r : rows) {
+        out.push_back(std::format("available|{}|{}", safe_output_field(r.title),
+                                  safe_output_field(r.msrc_severity)));
+    }
+    return out;
 }
 
 // ── installed (Linux: rpm -qa --last) ───────────────────────────────────────

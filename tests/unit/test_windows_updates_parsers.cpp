@@ -367,3 +367,135 @@ TEST_CASE("kb_from_title: present, absent, at the end of the text, KB without di
     CHECK(kb_from_title("KB then KB777 and KB888") == "KB777");
     CHECK(kb_from_title("") == "");
 }
+
+// ── installed rows, Windows merge ───────────────────────────────────────────
+
+namespace {
+
+using yuzu::agent::BoundedStatus;
+using yuzu::agent::win::UpdateHistoryEntry;
+using yuzu::agent::win::UpdateHistoryRead;
+using yuzu::agent::win::UpdateHistoryStage;
+
+// 46357 = 2026-12-01 in OLE days; operation 1 = installation, result 2 = succeeded.
+UpdateHistoryEntry entry(std::string title, std::string id, double date = 46357.5,
+                         std::uint32_t op = 1, std::uint32_t result = 2) {
+    return {std::move(title), std::move(id), date, op, result, 0};
+}
+
+UpdateHistoryRead history_of(std::vector<UpdateHistoryEntry> entries) {
+    UpdateHistoryRead h;
+    h.status = BoundedStatus::Completed;
+    h.entries = std::move(entries);
+    return h;
+}
+
+UpdateHistoryRead history_failed(UpdateHistoryStage stage, std::int32_t hr) {
+    UpdateHistoryRead h;
+    h.status = BoundedStatus::Completed;
+    h.stage = stage;
+    h.hresult = hr;
+    return h;
+}
+
+QfeRead qfe_of(std::vector<HotfixRow> rows) {
+    QfeRead q;
+    q.rows = std::move(rows);
+    return q;
+}
+
+} // namespace
+
+TEST_CASE("history_rows keeps successful installations only and falls back to the update id",
+          "[windows_updates]") {
+    const auto rows = history_rows({
+        entry("Cumulative Update (KB5043080)", "id-a"),
+        entry("Defender definitions", "id-b", 46357.0, 1, 3),      // succeeded with errors: kept
+        entry("Failed Update (KB1)", "id-c", 46357.0, 1, 4),       // failed
+        entry("Aborted Update (KB2)", "id-d", 46357.0, 1, 5),      // aborted
+        entry("Removed Update (KB3)", "id-e", 46357.0, 2, 2),      // uninstallation
+        entry("", "", 0.0),                                         // no title, no id, no date
+    });
+    REQUIRE(rows.size() == 3);
+    CHECK(format_installed_row(rows[0]) ==
+          "update|KB5043080|Cumulative Update (KB5043080)|2026-12-01T12:00:00Z|wua_history");
+    CHECK(format_installed_row(rows[1]) ==
+          "update|id-b|Defender definitions|2026-12-01T00:00:00Z|wua_history");
+    CHECK(format_installed_row(rows[2]) == "update|-||-|wua_history");
+}
+
+TEST_CASE("installed_answer_windows: a QFE row whose KB the history carries is dropped",
+          "[windows_updates]") {
+    const auto a = installed_answer_windows(
+        history_of({entry("Update (KB1)", "id-1")}),
+        qfe_of({HotfixRow{"kb1", "Update", "9/1/2026"}, HotfixRow{"KB2", "Security Update", "9/2/2026"}}));
+    CHECK_FALSE(a.report_status);
+    REQUIRE(a.lines.size() == 2);
+    CHECK(a.lines[0] == "update|KB1|Update (KB1)|2026-12-01T12:00:00Z|wua_history");
+    CHECK(a.lines[1] == "update|KB2|Security Update|2026-09-02|qfe");
+}
+
+TEST_CASE("installed_answer_windows: one failed source keeps the other's rows and names the failure",
+          "[windows_updates]") {
+    const auto hist_down = installed_answer_windows(
+        history_failed(UpdateHistoryStage::query, static_cast<std::int32_t>(0x80070005u)),
+        qfe_of({HotfixRow{"KB2", "Security Update", "9/2/2026"}}));
+    CHECK(hist_down.report_status);
+    CHECK(hist_down.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(hist_down.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(hist_down.provenance == "windows_updates:wua_history:query_hresult_80070005");
+    REQUIRE(hist_down.lines.size() == 1);
+    CHECK(hist_down.lines[0] == "update|KB2|Security Update|2026-09-02|qfe");
+
+    QfeRead qfe_down;
+    qfe_down.error = "wmi_next_timeout";
+    const auto wmi_down = installed_answer_windows(history_of({entry("Update (KB1)", "id-1")}), qfe_down);
+    CHECK(wmi_down.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(wmi_down.provenance == "wmi_bounded:wmi_next_timeout");
+    REQUIRE(wmi_down.lines.size() == 1);
+    CHECK(wmi_down.lines[0].ends_with("|wua_history"));
+}
+
+TEST_CASE("installed_answer_windows: a history that did not complete names its bounded cause",
+          "[windows_updates]") {
+    UpdateHistoryRead timed_out;
+    timed_out.status = BoundedStatus::TimedOut;
+    const auto a = installed_answer_windows(timed_out, qfe_of({HotfixRow{"KB2", "S", "9/2/2026"}}));
+    CHECK(a.provenance == "windows_updates:wua_history:deadline_exceeded");
+    CHECK(a.lines.size() == 1);
+}
+
+TEST_CASE("installed_answer_windows: both failed is one sentinel row and UNAVAILABLE",
+          "[windows_updates]") {
+    QfeRead qfe_down;
+    qfe_down.error = "com_init_failed";
+    const auto a = installed_answer_windows(history_failed(UpdateHistoryStage::com_init, 0), qfe_down);
+    CHECK(a.status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(a.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    REQUIRE(a.lines.size() == 1);
+    CHECK(a.lines[0].starts_with("update|none|update history unavailable: "));
+    CHECK(a.lines[0].ends_with("|-|-"));
+    CHECK(a.provenance ==
+          "windows_updates:wua_history:com_init,wmi_bounded:com_init_failed");
+}
+
+TEST_CASE("installed_answer_windows: a cut read is OK and PARTIAL; an empty answer is a sentinel",
+          "[windows_updates]") {
+    auto cut = history_of({entry("Update (KB1)", "id-1")});
+    cut.truncated = true;
+    const auto a = installed_answer_windows(cut, qfe_of({}));
+    CHECK(a.report_status);
+    CHECK(a.status == YUZU_RESULT_STATUS_OK);
+    CHECK(a.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(a.provenance == "windows_updates:wua_history:row_cap");
+
+    const auto empty = installed_answer_windows(history_of({}), qfe_of({}));
+    CHECK_FALSE(empty.report_status);
+    REQUIRE(empty.lines.size() == 1);
+    CHECK(empty.lines[0] == "update|none|no update history reported|-|-");
+}
+
+TEST_CASE("format_installed_row: a pipe in any cell is escaped", "[windows_updates]") {
+    const auto row = format_installed_row({"update", "KB1", "a|b", "-", "qfe"});
+    CHECK(row == "update|KB1|a\\|b|-|qfe");
+}
