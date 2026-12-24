@@ -231,6 +231,8 @@ private:
     ExecVisibleFn exec_visible_fn_;
     PreflightRunStore* preflight_store_{nullptr};
     DeploymentRunStore* deploy_store_{nullptr};
+    /// Declared before engine_, which points at it (engine_.owed_reverts).
+    deployment::OwedClaimReverts owed_reverts_;
     deployment::EngineDeps engine_;
 
     /// The live session's dispatch identity — never `.system = true`: every

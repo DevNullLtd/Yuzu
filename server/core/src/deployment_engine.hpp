@@ -25,10 +25,12 @@
 /// a lease is NEVER held across a dispatch or a poll.
 
 #include "deployment_parse.hpp" // DeploymentConfig
+#include "deployment_run_store.hpp" // DeviceTransition (OwedClaimReverts)
 #include "dispatch_caller.hpp"  // DispatchCaller
 #include "four_eyes_automation.hpp" // four-eyes P2: FourEyesRefusalFn
 
 #include <functional>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -85,6 +87,27 @@ using DispatchFn = std::function<yuzu::server::ConfinedDispatchOutcome(
     const std::unordered_map<std::string, std::string>& parameters,
     const std::string& execution_id, const yuzu::server::DispatchCaller& caller)>;
 
+/// Claim reverts the store could not apply (PR #10923 review). A claimed batch the send
+/// refused with nothing sent (an unreadable containment or OS gate, or a four-eyes refusal) is
+/// put back to `pending`/`staged`; if that write fails, the rows would stay in
+/// `staging`/`executing` for good, because no response will ever arrive for them and the
+/// candidate scan claims only `pending`/`staged`. The engine records the revert here and the
+/// next `advance` of that deployment applies it again. Safe because nothing was sent: the
+/// retried write is the same source-step-guarded transition, so a row that has moved on is not
+/// touched; it is a second CLAIM undo, never a second execution. In memory only: a server
+/// restart forgets an owed revert, and those rows then stay claimed (a recorded residual).
+class OwedClaimReverts {
+public:
+    /// Record a revert for `deployment_id` (appended to any already owed).
+    void owe(const std::string& deployment_id, std::vector<DeviceTransition> revert);
+    /// Remove and return every revert owed for `deployment_id` (empty when none).
+    [[nodiscard]] std::vector<DeviceTransition> take(const std::string& deployment_id);
+
+private:
+    std::mutex mu_;
+    std::unordered_map<std::string, std::vector<DeviceTransition>> owed_;
+};
+
 struct EngineDeps {
     DeploymentRunStore* store = nullptr;
     PollFn poll_fn;
@@ -94,6 +117,9 @@ struct EngineDeps {
     /// left as they are. Unset = never asked (the chokepoint still refuses at send).
     yuzu::server::FourEyesRefusalFn four_eyes_refusal;
     yuzu::MetricsRegistry* metrics = nullptr; ///< optional; counts a four-eyes refusal
+    /// Reverts of an unsent claim that could not be written, applied again at the start of the
+    /// next `advance` of the same deployment. Unset = a failed revert is only logged.
+    OwedClaimReverts* owed_reverts = nullptr;
 };
 
 /// What one `advance` tick did that a caller must show.

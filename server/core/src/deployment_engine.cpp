@@ -5,9 +5,12 @@
 
 #include <chrono>
 #include <cstdint>
+#include <iterator>
 #include <optional>
 #include <string_view>
 #include <unordered_set>
+
+#include <spdlog/spdlog.h>
 
 namespace yuzu::server::deployment {
 
@@ -110,7 +113,15 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
                               .from_step = claimed_step,
                               .to_step = revert_step,
                               .error = ""});
-        deps.store->apply_results(deployment_id, revert);
+        // Nothing was sent (sent == 0 for all three causes), so a revert the store could not write
+        // is owed and applied again by the next advance (OwedClaimReverts); never dropped.
+        if (!deps.store->apply_results(deployment_id, revert)) {
+            spdlog::error("deployment {}: could not undo an unsent {} claim of {} device(s); "
+                          "retrying on the next advance",
+                          deployment_id, phase_label, revert.size());
+            if (deps.owed_reverts != nullptr && outcome.sent == 0)
+                deps.owed_reverts->owe(deployment_id, std::move(revert));
+        }
         return;
     }
 
@@ -284,6 +295,25 @@ four_eyes_hold(const yuzu::server::FourEyesRefusalFn& fn) {
     return yuzu::server::ask_four_eyes(fn, "content_dist", "execute_staged");
 }
 
+void OwedClaimReverts::owe(const std::string& deployment_id, std::vector<DeviceTransition> revert) {
+    if (revert.empty())
+        return;
+    const std::lock_guard lock(mu_);
+    auto& owed = owed_[deployment_id];
+    owed.insert(owed.end(), std::make_move_iterator(revert.begin()),
+                std::make_move_iterator(revert.end()));
+}
+
+std::vector<DeviceTransition> OwedClaimReverts::take(const std::string& deployment_id) {
+    const std::lock_guard lock(mu_);
+    auto it = owed_.find(deployment_id);
+    if (it == owed_.end())
+        return {};
+    auto owed = std::move(it->second);
+    owed_.erase(it);
+    return owed;
+}
+
 AdvanceResult advance(const EngineDeps& deps, const std::string& deployment_id,
                       const DeploymentConfig& cfg,
                       const std::unordered_set<std::string>& authorized,
@@ -291,6 +321,14 @@ AdvanceResult advance(const EngineDeps& deps, const std::string& deployment_id,
     AdvanceResult result;
     if (deps.store == nullptr || deployment_id.empty())
         return result;
+
+    // A revert of an unsent claim that an earlier tick could not write (OwedClaimReverts).
+    // Applied first, so its rows are back in pending/staged before this tick's candidate scan.
+    if (deps.owed_reverts != nullptr) {
+        auto owed = deps.owed_reverts->take(deployment_id);
+        if (!owed.empty() && !deps.store->apply_results(deployment_id, owed))
+            deps.owed_reverts->owe(deployment_id, std::move(owed));
+    }
 
     // #1398: content_dist.{stage,execute_staged} are role-gated content —
     // ExecuteGate::AdminOrApproval at the dispatch chokepoint. The `/auto`

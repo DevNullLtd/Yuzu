@@ -7,6 +7,7 @@
 
 #include "deployment_engine.hpp"
 #include "deployment_run_store.hpp"
+#include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
 #include "response_store.hpp"
 
@@ -14,6 +15,7 @@
 
 #include <yuzu/metrics.hpp>
 
+#include <functional>
 #include <optional>
 
 #include <chrono>
@@ -78,6 +80,8 @@ struct Harness {
                                const std::string&,
                                const yuzu::server::DispatchCaller& caller)
             -> yuzu::server::ConfinedDispatchOutcome {
+            if (before_send)
+                before_send();
             dispatched.push_back({action, agents});
             dispatch_callers.push_back(caller);
             // deny_dispatch mirrors a chokepoint refusal: dispatch_confined
@@ -163,6 +167,8 @@ struct Harness {
     std::optional<yuzu::server::detail::DispatchDenialReason> send_denial;
     bool route_unreadable{false};
     bool os_gate_unreadable{false};
+    /// Run inside the dispatch, after the claim committed and before the engine settles it.
+    std::function<void()> before_send;
     std::unordered_set<std::string> kill_switched_os_agents;
     std::unordered_set<std::string> unknown_plugin_agents;
     std::unordered_set<std::string> offline_agents;
@@ -1076,6 +1082,68 @@ TEST_CASE("deployment engine: a four-eyes refusal at send time undoes the unsent
     CHECK(h.dispatch_count("execute_staged", "a1") == a1_before + 1);
     CHECK(h.dispatch_count("execute_staged", "a2") == a2_before + 1);
     CHECK(step_of(store, id, "a1") == "executing");
+}
+
+// PR #10923 review: the send refuses for four-eyes, nothing is sent, and the store cannot write
+// the revert of the claim. The revert is owed and the next advance applies it, so the devices go
+// back to waiting instead of staying in 'staging' with no response ever to arrive.
+TEST_CASE("deployment engine: a four-eyes refusal whose claim revert fails is reverted on the "
+          "next advance",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const std::string id = "e-4eyes-revert-fails";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("c1"), tgt("c2")}));
+    Harness h{store};
+    OwedClaimReverts owed;
+    auto deps = h.deps();
+    deps.owed_reverts = &owed;
+    deps.four_eyes_refusal = [](const std::string&, const std::string&) {
+        return std::optional<Reason>{};
+    };
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    const std::unordered_set<std::string> authorized{"c1", "c2"};
+    const auto exec_sql = [&](const std::string& sql) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res =
+            yuzu::server::pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{});
+        INFO(PQresultErrorMessage(res.get()));
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    };
+    // After the claim commits, any move back to 'pending' fails, so the revert write fails.
+    exec_sql("CREATE FUNCTION deployment_run_store.refuse_revert() RETURNS trigger "
+             "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'revert refused by test'; END $$");
+    h.before_send = [&] {
+        exec_sql("CREATE TRIGGER refuse_revert BEFORE UPDATE ON "
+                 "deployment_run_store.deployment_device FOR EACH ROW WHEN (NEW.step = 'pending') "
+                 "EXECUTE FUNCTION deployment_run_store.refuse_revert()");
+        h.before_send = nullptr;
+    };
+    h.send_denial = Reason::SecondPersonRequired;
+    auto r = advance(deps, id, cfg, authorized, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(step_of(store, id, "c1") == "staging"); // the revert could not be written
+    CHECK(step_of(store, id, "c2") == "staging");
+
+    // The fault clears; the next advance applies the owed revert before its candidate scan,
+    // which then claims the rows again (still refused here, so they end back in 'pending').
+    exec_sql("DROP TRIGGER refuse_revert ON deployment_run_store.deployment_device");
+    r = advance(deps, id, cfg, authorized, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(step_of(store, id, "c1") == "pending");
+    CHECK(step_of(store, id, "c2") == "pending");
+    CHECK(owed.take(id).empty());
+    CHECK(h.dispatch_count("execute_staged", "c1") == 0);
+
+    // Not refused: the reclaimed rows are staged once.
+    h.send_denial.reset();
+    r = advance(deps, id, cfg, authorized, test_caller());
+    CHECK_FALSE(r.four_eyes.has_value());
+    CHECK(step_of(store, id, "c1") == "staging");
 }
 
 TEST_CASE("deployment engine: a send-time refusal for a reason other than four-eyes still fails "

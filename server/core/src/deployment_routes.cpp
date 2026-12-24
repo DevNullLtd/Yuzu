@@ -364,6 +364,7 @@ void DeploymentRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, Perm
     engine_.store = deploy_store;
     engine_.poll_fn = std::move(poll_fn);
     engine_.dispatch_fn = std::move(dispatch_fn);
+    engine_.owed_reverts = &owed_reverts_;
 
     // ── Deploy config fragment for a pre-flight run ──────────────────────────
     sink.Get("/fragments/auto/deploy", [this](const httplib::Request& req, httplib::Response& res) {
