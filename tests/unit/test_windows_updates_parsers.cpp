@@ -325,7 +325,7 @@ TEST_CASE("installed_answer_windows: a history that did not complete names its b
     CHECK(a.lines.size() == 1);
 }
 
-TEST_CASE("installed_answer_windows: both failed is one sentinel row and UNAVAILABLE",
+TEST_CASE("installed_answer_windows: neither source coming up is one sentinel row and UNAVAILABLE",
           "[windows_updates]") {
     QfeRead qfe_down;
     qfe_down.error = "com_init_failed";
@@ -337,6 +337,30 @@ TEST_CASE("installed_answer_windows: both failed is one sentinel row and UNAVAIL
     CHECK(a.lines[0].ends_with("|-|-"));
     CHECK(a.provenance ==
           "windows_updates:wua_history:com_init,wmi_bounded:com_init_failed");
+}
+
+TEST_CASE("installed_answer_windows: both failed with one read that did not come up whole is CONSTRAINED",
+          "[windows_updates]") {
+    // The history read timed out, so the update service may be fine; the WMI plumbing failed.
+    UpdateHistoryRead timed_out;
+    timed_out.status = BoundedStatus::TimedOut;
+    QfeRead plumbing_down;
+    plumbing_down.error = "com_init_failed";
+    const auto a = installed_answer_windows(timed_out, plumbing_down);
+    CHECK(a.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(a.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    REQUIRE(a.lines.size() == 1);
+    CHECK(a.lines[0].starts_with("update|none|update history unavailable: "));
+    CHECK(a.provenance ==
+          "windows_updates:wua_history:deadline_exceeded,wmi_bounded:com_init_failed");
+
+    // The history stage failed, and the WMI connection worked but the query timed out.
+    QfeRead query_down;
+    query_down.error = "wmi_next_timeout";
+    const auto b = installed_answer_windows(history_failed(UpdateHistoryStage::query, 0), query_down);
+    CHECK(b.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(b.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(b.provenance == "windows_updates:wua_history:query,wmi_bounded:wmi_next_timeout");
 }
 
 TEST_CASE("installed_answer_windows: a history cut at its cap is CONSTRAINED and PARTIAL, a QFE-only cut OK and "

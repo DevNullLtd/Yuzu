@@ -290,7 +290,10 @@ struct InstalledAnswer {
 
 /// Merges the two Windows sources: the history's rows first, then the QFE rows whose KB no
 /// history row carries. One source failed and the other answered: the answered rows, CONSTRAINED
-/// and PARTIAL naming the failed source. Both failed: one sentinel row. The history read cut at its
+/// and PARTIAL naming the failed source. Both failed: one sentinel row, PARTIAL, UNAVAILABLE when
+/// neither source came up (the history read completed with a stage failure or no API, and the WMI
+/// connection itself failed), else CONSTRAINED: a history read that did not complete (timed out,
+/// busy, abandoned, rejected) is CONSTRAINED (ADR-3008 D4). The history read cut at its
 /// entry cap is CONSTRAINED and PARTIAL (ADR-3008 D4: a read that stopped at a cap); the QFE query
 /// cut at its row cap is OK and PARTIAL. A read that answered with nothing is a sentinel row
 /// saying so, never a statement that nothing is installed.
@@ -302,8 +305,12 @@ struct InstalledAnswer {
     const auto qfe_error = qfe.error ? classify_wmi_error(*qfe.error).provenance : std::string{};
 
     if (history_failed && qfe.error) {
+        const bool neither_came_up =
+            history.status == yuzu::agent::BoundedStatus::Completed &&
+            classify_wmi_error(*qfe.error).status == YUZU_RESULT_STATUS_UNAVAILABLE;
         out.report_status = true;
-        out.status = YUZU_RESULT_STATUS_UNAVAILABLE;
+        out.status = neither_came_up ? YUZU_RESULT_STATUS_UNAVAILABLE
+                                     : YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = history_error + "," + qfe_error;
         out.lines.push_back(installed_sentinel(
