@@ -3,7 +3,8 @@
 
 Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals blanked:
   (a) no direct call of a Windows API that agent-core reads for plugins (BANNED, the two WTS reads
-      in their unsuffixed, A, W and Ex spellings); GetAdaptersAddresses stays allowed in the
+      in their unsuffixed, A, W and Ex spellings, and the Windows Update Agent history reads
+      QueryHistory and GetTotalHistoryCount); GetAdaptersAddresses stays allowed in the
       firewall plugin only; and no spelling at all of the three NTFS-only control codes the NTFS
       reads use and of the volume-extents code read_volumes uses (BANNED_CODES: a code is an
       argument, so a call pattern would not see it);
@@ -151,7 +152,7 @@ BANNED = (
     "NetGetJoinInformation", "WTSEnumerateSessions(?:Ex)?[AW]?",
     "WTSQuerySessionInformation(?:Ex)?[AW]?", "CreateVssBackupComponents", "GetAdaptersAddresses",
     "QueryAllTraces[AW]?",
-    "OpenFileById",
+    "OpenFileById", "QueryHistory", "GetTotalHistoryCount",
 )
 BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTFS_VOLUME_DATA",
                 "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS")
@@ -252,6 +253,9 @@ WIRED = (
      r"\s*\)\s*;", 1),
     ("filesystem_posture/src/filesystem_posture_win.cpp", r"\bread_vss_snapshots\s*\(",
      r"[\s\S]*?\bprovenance\.append\s*\(\s*\)\s*\.append\s*\(\s*mark\.cause\s*\)\s*;", 1),
+    # The Windows update history read feeds the pure merge, which carries a call that did not answer into the status.
+    ("windows_updates/src/windows_updates_plugin.cpp", r"\bread_update_history\s*\(",
+     r"[^;]*;[\s\S]*?\binstalled_answer_windows\s*\(\s*history\s*,", 1),
     # The ETW session read is the pure report's only input.
     ("system_hardening/src/system_hardening_win.cpp", r"\bread_etw_sessions\s*\(",
      r"[^;]*;\s*const\s+auto\s+report\s*=\s*trace::build_trace_report\s*\(\s*read\s*\)\s*;", 1),
@@ -747,6 +751,7 @@ class BoundedOsCall(unittest.TestCase):
 
     def test_tree(self):
         self.assertIn("read_vss_snapshots_for_test", self.seams)  # else (b) is vacuous
+        self.assertIn("read_update_history_for_test", self.seams)
         self.assertIn("read_binary_version_for_test", self.seams)  # the file_search header read's seam
         self.assertIn("set_device_load_for_test", self.seams)
         self.assertIn("read_package_files_bounded_for_test", self.seams)
@@ -789,6 +794,9 @@ class BoundedOsCall(unittest.TestCase):
             (new, "#include <yuzu/agent/bounded_single_flight.hpp>", "agent-core only"),
             (new, '  #  include "bounded_single_flight.hpp"', "agent-core only"),
             (new, "auto r = read_vss_snapshots_for_test(d, f);", "seam for test binaries"),
+            (new, "auto r = read_update_history_for_test(d, f);", "seam for test binaries"),
+            (new, "void f() { searcher->QueryHistory(0, 5, &out); }", "calls QueryHistory"),
+            (new, "void f() { searcher->GetTotalHistoryCount(&n); }", "calls GetTotalHistoryCount"),
             (new, "auto r = read_proc_snapshot_bounded_for_test(p, d, f);", "seam for test binaries"),
             (new, "auto r = read_binary_version_for_test(q, d, f);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_device_load_for_test(f, true);", "seam for test binaries"),
@@ -885,6 +893,7 @@ class BoundedOsCall(unittest.TestCase):
         posture = "filesystem_posture/src/filesystem_posture_win.cpp"
         osinfo = "os_info/src/os_info_plugin.cpp"
         hardening = "system_hardening/src/system_hardening_win.cpp"
+        updates = "windows_updates/src/windows_updates_plugin.cpp"
         disks = "disk_actions/src/disk_actions_win.cpp"
         mgmt = "mgmt_posture/src/mgmt_posture_win.cpp"
         certs_discover = "certificates/src/certificates_discover_win.cpp"
@@ -914,6 +923,8 @@ class BoundedOsCall(unittest.TestCase):
             (network, r"if \(yuzu::network_config::emit_adapter_list_failure\(ctx, list\)\)", "if (false)", 1),
             (posture, r"provenance\.append\([^;]*mark\.cause\);", "", 1),
             (hardening, r"trace::build_trace_report\(read\)", "trace::build_trace_report(other)", 1),
+            (updates, r"installed_answer_windows\(history,", "installed_answer_windows(other,", 1),
+            (updates, r"yuzu::agent::win::read_update_history\(", "yuzu::agent::win::read_other(", 1),
             (disks, r"yuzu::agent::win::read_volumes\(", "yuzu::agent::win::read_other(", 1),
             (disks, r"yuzu::agent::win::kVolumesDeadline", "std::chrono::seconds{0}", 1),
             (mgmt, r"posture_windows\(os\)", "posture_windows(other)", 1),

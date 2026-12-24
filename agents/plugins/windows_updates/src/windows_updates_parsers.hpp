@@ -215,22 +215,6 @@ struct HotfixRow {
     std::string installed_on;
 };
 
-/// Format hotfix rows into the plugin's `update|kb_id|description|date`
-/// wire shape. Every field is safe_output_field-escaped: HotFixID/
-/// InstalledOn are provider-supplied strings, not compile-time literals, so
-/// they get the same BR-07 treatment as Description.
-[[nodiscard]] inline std::vector<std::string> format_hotfix_rows(
-    const std::vector<HotfixRow>& rows) {
-    std::vector<std::string> out;
-    out.reserve(rows.size());
-    for (const auto& r : rows) {
-        out.push_back(std::format("update|{}|{}|{}", safe_output_field(r.hotfix_id),
-                                  safe_output_field(r.description),
-                                  safe_output_field(r.installed_on)));
-    }
-    return out;
-}
-
 // UpdateOperation / OperationResultCode values of wuapi.h; windows_updates_plugin.cpp and
 // win_update_history.cpp static_assert them against the header.
 inline constexpr std::uint32_t kOpInstallation = 1;

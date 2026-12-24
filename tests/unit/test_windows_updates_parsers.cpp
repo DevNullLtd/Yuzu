@@ -14,35 +14,6 @@
 
 using namespace yuzu::windows_updates;
 
-// ── format_hotfix_rows ──────────────────────────────────────────────────────
-
-TEST_CASE("format_hotfix_rows: empty input yields empty output", "[windows_updates]") {
-    CHECK(format_hotfix_rows({}).empty());
-}
-
-TEST_CASE("format_hotfix_rows: single row", "[windows_updates]") {
-    auto out = format_hotfix_rows({HotfixRow{"KB5012345", "Security Update", "8/1/2026"}});
-    REQUIRE(out.size() == 1);
-    CHECK(out[0] == "update|KB5012345|Security Update|8/1/2026");
-}
-
-TEST_CASE("format_hotfix_rows: multiple rows preserve order", "[windows_updates]") {
-    auto out = format_hotfix_rows({
-        HotfixRow{"KB1", "First", "1/1/2026"},
-        HotfixRow{"KB2", "Second", "2/2/2026"},
-    });
-    REQUIRE(out.size() == 2);
-    CHECK(out[0] == "update|KB1|First|1/1/2026");
-    CHECK(out[1] == "update|KB2|Second|2/2/2026");
-}
-
-TEST_CASE("format_hotfix_rows: a pipe in the description is escaped, not left raw",
-          "[windows_updates]") {
-    auto out = format_hotfix_rows({HotfixRow{"KB1", "Fixes a|b", "1/1/2026"}});
-    REQUIRE(out.size() == 1);
-    CHECK(out[0] == "update|KB1|Fixes a\\|b|1/1/2026");
-}
-
 // ── format_update_rows ──────────────────────────────────────────────────────
 
 TEST_CASE("format_update_rows: empty input yields empty output", "[windows_updates]") {

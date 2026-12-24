@@ -59,6 +59,11 @@
 #include <wmi_bounded.hpp> // shared yuzu::shared::wmi::run_bounded_wmi_query (bounded, never WBEM_INFINITE)
 #include <wuapi.h>         // IUpdateSession/IUpdateSearcher/ISearchJob (Windows Update Agent COM API)
 #include <yuzu/agent/wua_noop_callback.hpp> // process-lifetime BeginSearch callback singleton
+
+// The history values windows_updates_parsers.hpp filters on are the wuapi.h ones.
+static_assert(uoInstallation == yuzu::windows_updates::kOpInstallation);
+static_assert(orcSucceeded == yuzu::windows_updates::kResultSucceeded);
+static_assert(orcSucceededWithErrors == yuzu::windows_updates::kResultSucceededWithErrors);
 #pragma comment(lib, "ws2_32.lib")
 #else
 #include <sys/types.h>
@@ -196,29 +201,19 @@ using BStrGuard = std::unique_ptr<std::remove_pointer_t<BSTR>, decltype(&::SysFr
 
 int do_installed(yuzu::CommandContext& ctx) {
 #ifdef _WIN32
-    // In-process bounded WMI query (ADR-3002 rung 1: a daemon-mediated call
-    // through the WMI service, same status as the registry/wevtapi calls
-    // elsewhere in this Wave -- no child process spawned at all) replacing
-    // the old `powershell -Command Get-HotFix` interpreter shell-out.
-    //
-    // The old PowerShell pipeline sorted by InstalledOn descending and took
-    // the first 50. WQL SELECT gives no equivalent ordering guarantee for a
-    // data class query (ORDER BY is an event-query-only WQL feature), so
-    // that sort+cap is deliberately dropped here rather than faked: this
-    // returns every row WMI hands back, bounded only by
-    // BoundedQueryOptions::row_cap (default 512) -- a disclosed behaviour
-    // change, not an oversight.
+    // Two sources, read independently: the Windows Update Agent's install history (one bounded
+    // agent-core call, so a stopped update service cannot hold the worker) and the in-process
+    // bounded WMI query of Win32_QuickFixEngineering (ADR-3002 rung 1, no child process). The pure
+    // merge decides the rows and the status when either one fails or is cut at its cap.
+    const auto history =
+        yuzu::agent::win::read_update_history(yuzu::agent::win::kUpdateHistoryDeadline);
+
     auto res = yuzu::shared::wmi::run_bounded_wmi_query(
         L"root\\cimv2", L"SELECT HotFixID, Description, InstalledOn FROM Win32_QuickFixEngineering");
-    if (res.error) {
-        const auto fail = yuzu::windows_updates::classify_wmi_error(*res.error);
-        ctx.set_result_status(fail.status, fail.completeness, fail.provenance);
-        ctx.write_output(std::format("update|none|WMI query failed: {}", *res.error));
-        return 0;
-    }
-
-    std::vector<yuzu::windows_updates::HotfixRow> hotfixes;
-    hotfixes.reserve(res.rows.size());
+    yuzu::windows_updates::QfeRead qfe;
+    qfe.error = res.error;
+    qfe.truncated = res.truncated;
+    qfe.rows.reserve(res.rows.size());
     for (const auto& row : res.rows) {
         yuzu::windows_updates::HotfixRow h;
         if (auto it = row.find("HotFixID"); it != row.end())
@@ -227,24 +222,14 @@ int do_installed(yuzu::CommandContext& ctx) {
             h.description = it->second;
         if (auto it = row.find("InstalledOn"); it != row.end())
             h.installed_on = it->second;
-        hotfixes.push_back(std::move(h));
+        qfe.rows.push_back(std::move(h));
     }
 
-    if (res.truncated) {
-        // Not a failure -- an honest partial (the row cap was hit): OK,
-        // PARTIAL, same shape runner_status.hpp uses for line_limit.
-        ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              "wmi_bounded:row_cap_truncated");
-    }
-
-    auto lines = yuzu::windows_updates::format_hotfix_rows(hotfixes);
-    if (lines.empty()) {
-        ctx.write_output("update|none|No updates found|-");
-        return 0;
-    }
-    for (const auto& line : lines) {
+    const auto answer = yuzu::windows_updates::installed_answer_windows(history, qfe);
+    if (answer.report_status)
+        ctx.set_result_status(answer.status, answer.completeness, answer.provenance);
+    for (const auto& line : answer.lines)
         ctx.write_output(line);
-    }
 
 #elif defined(__linux__)
     // Try rpm first, then apt -- direct argv via the bounded runner (ADR-3002
@@ -1145,7 +1130,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {"installed",
      /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "rpm+apt", nullptr},
      /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 2, "system_profiler", nullptr},
-     /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "wmi_bounded_query", nullptr}},
+     /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "wua_history+wmi_bounded_query", nullptr}},
     {"missing",
      /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "apt+yum", nullptr},
      /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 2, "softwareupdate", nullptr},

@@ -59,6 +59,9 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <regex>
+#include <sstream>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -108,8 +111,8 @@ std::optional<LoadedPlugin> load_windows_updates_plugin() {
 
 } // namespace
 
-TEST_CASE("windows_updates plugin (Windows): installed executes the real "
-          "bounded WMI Win32_QuickFixEngineering query, never silence",
+TEST_CASE("windows_updates plugin (Windows): installed reads the update history and the QFE "
+          "list as 5-cell rows with ISO dates, or says which source failed",
           "[windows_updates][windows][actions]") {
     auto plugin = load_windows_updates_plugin();
     // Hard failure, not WARN-and-skip: the plugin build is guaranteed
@@ -120,13 +123,47 @@ TEST_CASE("windows_updates plugin (Windows): installed executes the real "
     yuzu::agent::LocalDispatcher dispatcher;
     auto result = dispatcher.run(plugin->descriptor, "installed");
     CHECK(result.rc == 0);
-    // A reverted/broken code path (back to the PowerShell Get-HotFix
-    // shell-out, or a WMI query that silently returns nothing) either fails
-    // this call or produces output that never reaches a recognised row
-    // shape -- this only passes if the real bounded WMI query actually ran
-    // and its result was formatted (real hotfix rows OR the production
-    // code's own honest-empty/error markers, never bare silence).
-    CHECK(result.captured.find("update|") != std::string::npos);
+
+    // `update|identifier|description|install_date|source`; a sentinel row has the same width.
+    const auto cells = [](const std::string& line) {
+        std::vector<std::string> out(1);
+        for (std::size_t i = 0; i < line.size(); ++i) {
+            if (line[i] == '\\' && i + 1 < line.size()) {
+                out.back() += line[i];
+                out.back() += line[++i];
+            } else if (line[i] == '|')
+                out.emplace_back();
+            else
+                out.back() += line[i];
+        }
+        return out;
+    };
+    const auto iso_or_dash = [](const std::string& d) {
+        static const std::regex shape(R"(-|\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}Z)?)");
+        return std::regex_match(d, shape);
+    };
+    std::size_t rows = 0;
+    std::size_t sources = 0;
+    std::istringstream in(result.captured);
+    for (std::string line; std::getline(in, line);) {
+        if (line.empty())
+            continue;
+        const auto c = cells(line);
+        INFO(line);
+        REQUIRE(c.size() == 5);
+        CHECK(c[0] == "update");
+        CHECK(iso_or_dash(c[3]));
+        if (c[1] == "none") {
+            CHECK(c[4] == "-");
+        } else {
+            CHECK((c[4] == "wua_history" || c[4] == "qfe"));
+            ++sources;
+        }
+        ++rows;
+    }
+    // Every dispatch answers with at least one row: data, or the sentinel naming why not.
+    CHECK(rows >= 1);
+    CHECK(sources <= rows);
 }
 
 #endif // _WIN32
