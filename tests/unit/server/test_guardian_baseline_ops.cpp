@@ -1326,3 +1326,156 @@ TEST_CASE("update_baseline: the mutation hook fires only for a deployed Baseline
     CHECK(r.was_deployed);
     CHECK(h.mutations == 1);
 }
+
+// ── name rules, the unknown-id echo and the small pure helpers ─────────────────────────────────
+
+TEST_CASE("parse_baseline_write: a name holds no ASCII control byte and is not blank",
+          "[guardian_baseline_ops][parse][baseline_write]") {
+    const auto name_err = [](const std::string& name) {
+        auto r = parse_baseline_write(json{{"name", name}}, BaselineWriteMode::Create);
+        return r ? std::string{} : r.error();
+    };
+    // Every byte below 0x20 and DEL is refused, wherever it sits.
+    for (const char c : {'\x00', '\x01', '\t', '\n', '\r', '\x1b', '\x1f', '\x7f'}) {
+        INFO("byte " << static_cast<int>(static_cast<unsigned char>(c)));
+        CHECK(name_err(std::string("a") + c + "b") == "name must not contain control characters");
+        CHECK(name_err(std::string(1, c)) == "name must not contain control characters");
+    }
+    // Only spaces is blank; a name with a visible character is not.
+    CHECK(name_err(" ") == "name must not be blank");
+    CHECK(name_err("     ") == "name must not be blank");
+    CHECK(name_err(" a ").empty());
+    CHECK(name_err("a b").empty());
+    // High bytes (UTF-8) and 0x7e are not control bytes.
+    CHECK(name_err("caf\xC3\xA9").empty());
+    CHECK(name_err("~").empty());
+    // The rule applies on update too.
+    CHECK_FALSE(parse_baseline_write(json{{"name", "a\x7f"}}, BaselineWriteMode::Update));
+    CHECK_FALSE(parse_baseline_write(json{{"name", "  "}}, BaselineWriteMode::Update));
+}
+
+TEST_CASE("parse_baseline_write: a member id is a valid rule id and the error text is unchanged",
+          "[guardian_baseline_ops][parse][baseline_write]") {
+    const std::string expected = "each member rule id must be 1 to 256 characters from A-Z, a-z, "
+                                 "0-9, '.', '_' and '-'";
+    for (const char* bad : {"", "a b", "a/b", "a\n", "\xC3\xA9"}) {
+        auto r = parse_baseline_write(json{{"name", "n"}, {"member_rule_ids", {bad}}},
+                                      BaselineWriteMode::Create);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == expected);
+    }
+    CHECK(parse_baseline_write(json{{"name", "n"}, {"member_rule_ids", {"A.b_c-9"}}},
+                               BaselineWriteMode::Create)
+              .has_value());
+}
+
+TEST_CASE("baseline_id_is_wellformed: exactly twelve lower-case hex characters",
+          "[guardian_baseline_ops][baseline_write]") {
+    CHECK(baseline_id_is_wellformed("0123456789ab"));
+    CHECK(baseline_id_is_wellformed("ffffffffffff"));
+    CHECK_FALSE(baseline_id_is_wellformed(""));
+    CHECK_FALSE(baseline_id_is_wellformed("0123456789a"));   // 11
+    CHECK_FALSE(baseline_id_is_wellformed("0123456789abc")); // 13
+    CHECK_FALSE(baseline_id_is_wellformed("0123456789AB"));  // upper case
+    CHECK_FALSE(baseline_id_is_wellformed("0123456789ag"));  // not hex
+    CHECK_FALSE(baseline_id_is_wellformed("0123456789a\n"));
+    CHECK_FALSE(baseline_id_is_wellformed(std::string("0123456789a\0", 12)));
+}
+
+TEST_CASE("baseline_request_summary names the fields sent and their sizes, the name as one token",
+          "[guardian_baseline_ops][baseline_write]") {
+    CHECK(baseline_request_summary(BaselineWriteInput{}).empty());
+
+    BaselineWriteInput in;
+    in.name = "Core";
+    in.description = "abcde";
+    in.member_rule_ids = std::vector<std::string>{"a", "b", "a"};
+    in.expected_updated_at = 42;
+    CHECK(baseline_request_summary(in) ==
+          "name=Core description_bytes=5 members=3 if_match=42");
+
+    // The count is the list as sent, duplicates included: it describes the request.
+    in = {};
+    in.member_rule_ids = std::vector<std::string>{};
+    CHECK(baseline_request_summary(in) == "members=0");
+
+    // A name with spaces or a quote reaches the row as one token, never as extra fields.
+    in = {};
+    in.name = "a b=c \"d\"";
+    const auto s = baseline_request_summary(in);
+    CHECK(s.starts_with("name="));
+    CHECK(s.find(' ') == std::string::npos);
+}
+
+TEST_CASE("baseline_success_detail: a create reports its distinct count and digest, no prev_name",
+          "[guardian_baseline_ops][baseline_write]") {
+    BaselineOpResult r;
+    r.name = "Core";
+    CHECK(baseline_success_detail(BaselineWriteMode::Create, r) == "name=Core members=0");
+
+    r.members_written = true;
+    r.member_count = 2;
+    r.members_sha256 = "abc123";
+    CHECK(baseline_success_detail(BaselineWriteMode::Create, r) ==
+          "name=Core members=2 members_sha256=abc123");
+
+    // An update adds the previous name and the deployed flag, in that order.
+    r.prev_name = "Old";
+    r.was_deployed = true;
+    CHECK(baseline_success_detail(BaselineWriteMode::Update, r) ==
+          "name=Core members=2 members_sha256=abc123 prev_name=Old deployed=true");
+}
+
+TEST_CASE("create_baseline: the unknown-id text names the first ten and counts the rest",
+          "[pg][guardian_baseline_ops][create][baseline_write]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    auto in = named("Core");
+    std::vector<std::string> ids{"g1"};
+    for (int i = 0; i < 12; ++i)
+        ids.push_back("u" + std::to_string(100 + i));
+    ids.push_back("u100"); // a repeat counts once
+    in.member_rule_ids = ids;
+    const auto r = create_baseline(h.deps(), in);
+    CHECK(r.status == Status::Invalid);
+    CHECK(r.unknown_rule_ids.size() == 12); // the full list stays in the result
+    CHECK(r.error ==
+          "Unknown rule id(s): u100, u101, u102, u103, u104, u105, u106, u107, u108, u109 and 2 "
+          "more");
+    CHECK(h.baselines->list_baselines().empty());
+
+    // Exactly ten is named in full, with no tail.
+    in.member_rule_ids = std::vector<std::string>{"u100", "u101", "u102", "u103", "u104",
+                                                  "u105", "u106", "u107", "u108", "u109"};
+    const auto ten = create_baseline(h.deps(), in);
+    CHECK(ten.error == "Unknown rule id(s): u100, u101, u102, u103, u104, u105, u106, u107, "
+                       "u108, u109");
+}
+
+TEST_CASE("update_baseline: a member list of 500 existing Guards is checked and replaces the set",
+          "[pg][guardian_baseline_ops][update][baseline_write]") {
+    OpsHarness h;
+    std::vector<std::string> ids;
+    for (int i = 0; i < 500; ++i) {
+        ids.push_back("g" + std::to_string(1000 + i));
+        h.seed_guard(ids.back());
+    }
+    const auto id = h.seed_baseline("B");
+    BaselineWriteInput in;
+    in.member_rule_ids = ids;
+    const auto r = update_baseline(h.deps(), id, in);
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.member_count == 500);
+    CHECK(h.baselines->get_members(id).size() == 500);
+}
+
+TEST_CASE("read_baseline_view: a Baseline with no members reads back with an empty list",
+          "[pg][guardian_baseline_ops][view][baseline_write]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Empty");
+    auto v = read_baseline_view(h.deps(), id);
+    REQUIRE(v.has_value());
+    REQUIRE(v->has_value());
+    CHECK((*v)->member_rule_ids.empty());
+    CHECK((*v)->name == "Empty");
+}

@@ -46,8 +46,6 @@ class GuaranteedStateStore;
 
 namespace yuzu::server::guardian {
 
-enum class BaselineWriteMode { Create, Update };
-
 struct BaselineOpsDeps {
     /// Required. A null or closed store is `StoreUnavailable`.
     BaselineStore* baselines{nullptr};
@@ -66,8 +64,8 @@ struct BaselineOpsDeps {
 BaselineOpResult create_baseline(const BaselineOpsDeps& deps, const BaselineWriteInput& input);
 
 /// Update a Baseline's name, description and members. Writes only the columns of the update
-/// (`BaselineStore::update_baseline_atomic`), so a deployed Baseline keeps its snapshot, lifecycle and
-/// deploy stamps; changed members reach agents only after a deploy. An absent name keeps the
+/// (`BaselineStore::update_baseline_atomic`), so a deployed Baseline keeps its snapshot,
+/// lifecycle and deploy stamps; changed members reach agents only after a deploy. An absent name keeps the
 /// stored name, an absent description keeps the stored description and an absent member list keeps
 /// the members: none of them is written. Input with no name, description or member list (and no
 /// resolver) is `Invalid`. When `input.expected_updated_at` is set the update is applied only if
@@ -99,9 +97,11 @@ read_baseline_view(const BaselineOpsDeps& deps, const std::string& baseline_id);
 nlohmann::ordered_json baseline_view_json(const BaselineView& view);
 
 /// Pure parse and bounds check of a twin request body. Strict: an unknown field is refused.
-/// Fields: `name` (string, 1..kBaselineNameMaxBytes bytes, no byte below 0x20), `description`
+/// Fields: `name` (string, 1..kBaselineNameMaxBytes bytes, no ASCII control byte (below 0x20, or
+/// 0x7f), not made only of spaces), `description`
 /// (string, at most kBaselineDescriptionMaxBytes bytes), `member_rule_ids` (array of at most
-/// kBaselineMemberIdsMax strings, each [A-Za-z0-9._-]{1,kBaselineMemberIdMaxBytes}). Create
+/// kBaselineMemberIdsMax strings, each a valid rule id (`is_valid_rule_id`:
+/// [A-Za-z0-9._-]{1,kBaselineMemberIdMaxBytes}). Create
 /// requires `name`; update requires at least one of the three. The error is a plain sentence a
 /// surface can put in a 400 / invalid-params message. Does not touch any store.
 std::expected<BaselineWriteInput, std::string> parse_baseline_write(const nlohmann::json& body,
@@ -123,9 +123,11 @@ bool baseline_id_is_wellformed(std::string_view id) noexcept;
 /// Which twin is answering, so the text a failure carries names that surface's own route or tool.
 enum class BaselineSurface { Rest, Mcp };
 
-/// How a twin refuses a create or an update that did not succeed. The kinds are the answers a
-/// twin gives (REST: 400, 404, 409, 412, 503, 500, 503; MCP: -32602 for the first four, -32603
-/// for the others); a failure with `retryable` set is one that carries `retry_after_ms`.
+/// How a twin refuses a create or an update that did not succeed. InvalidInput, NotFound,
+/// Conflict and PreconditionFailed refuse the request (REST 400, 404, 409, 412; MCP -32602).
+/// StoreFault (REST 503), ActorUnavailable (REST 500) and MembersFailedAfterWrite (REST 503) are
+/// faults (MCP -32603). Only a failure with `retryable` set carries retry advice
+/// (`retry_after_ms`): a StoreFault, where repeating the request as sent can succeed.
 enum class BaselineFailureKind {
     InvalidInput,
     NotFound,
@@ -147,8 +149,8 @@ struct BaselineFailure {
     std::string audit_result;
     std::string audit_target;
     std::string audit_detail;
-    /// True when repeating the request as sent can succeed (a store fault; an update whose members
-    /// were not replaced): the answer then carries `retry_after_ms`.
+    /// True when repeating the request as sent can succeed (a store fault): the answer then
+    /// carries `retry_after_ms`.
     bool retryable{false};
 };
 

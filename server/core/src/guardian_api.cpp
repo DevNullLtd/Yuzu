@@ -262,9 +262,9 @@ public:
     // Not a snapshot read either: the Baseline, its members, its assignment, the rule catalogue
     // and each member's census are separate reads. The Baseline is re-read once at the end: a
     // Baseline deleted meanwhile answers not-found rather than a ghost 200, and one whose
-    // `updated_at` or `deployed_at` moved answers a retryable degrade (BaselineStore::set_members
-    // touches `updated_at`). Both timestamps have one-second resolution, so two edits inside the
-    // same second are not told apart. The re-read does NOT see
+    // `updated_at` or `deployed_at` moved answers a retryable degrade (every write of the row or
+    // its members moves `updated_at` strictly forward, so two edits inside one second are still
+    // told apart). The re-read does NOT see
     // BaselineStore::remove_rule_everywhere / remove_group_everywhere cascade deletes, which
     // never touch `updated_at`.
     [[nodiscard]] std::expected<std::optional<BaselineDetail>, GuaranteedStateReadError>
@@ -323,10 +323,10 @@ public:
         }
 
         // Torn-read guard: the Baseline must still exist after the member, assignment, rule and
-        // census reads, and its `updated_at` and `deployed_at` (both one-second resolution) must
-        // be unchanged. A Baseline edited or re-deployed while the detail was being read could
+        // census reads, and its `updated_at` and `deployed_at` must be unchanged
+        // (`updated_at` moves strictly forward on every write of the row or its members). A Baseline edited or re-deployed while the detail was being read could
         // pair its new record with members read under the old one, so that answers a retryable
-        // degrade. Not seen: a same-second edit, and the BaselineStore::remove_rule_everywhere /
+        // degrade. Not seen: the BaselineStore::remove_rule_everywhere /
         // remove_group_everywhere cascade deletes (they never touch `updated_at`). The detail is
         // built from this re-read row, the latest the read saw.
         store_ok = true;

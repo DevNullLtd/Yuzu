@@ -27984,6 +27984,14 @@ private:
                     [this](guardian::BaselineWriteMode mode, const std::string& baseline_id,
                            const guardian::BaselineWriteInput& input, const std::string& actor,
                            std::function<bool()> attempt) {
+                        // The attempted audit row is what lets a write proceed: a call that
+                        // carries no hook changes nothing (shape (ii), mcp_tool_deps.hpp).
+                        if (!attempt) {
+                            guardian::BaselineOpResult refused;
+                            refused.status = guardian::BaselineOpStatus::AuditRefused;
+                            refused.error = "attempt audit row not recorded";
+                            return refused;
+                        }
                         guardian::BaselineOpsDeps ops;
                         ops.baselines = baseline_store_.get();
                         ops.guards = guaranteed_state_store_.get();

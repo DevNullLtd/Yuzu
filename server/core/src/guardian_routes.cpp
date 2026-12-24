@@ -1680,7 +1680,15 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
         return; // as the Guard create: nothing is created
     case guardian::BaselineOpStatus::MembersFailedAfterWrite:
         return fail("Baseline created, but adding Guards failed: " + op.error);
-    default: // Conflict / StoreFailure; the dashboard attaches no attempt hook
+    // The dashboard attaches no attempt hook and no precondition, so the last three cannot occur
+    // here; they are named so a new status is a compile error rather than a silent fall-through.
+    case guardian::BaselineOpStatus::Conflict:
+    case guardian::BaselineOpStatus::StoreFailure:
+    case guardian::BaselineOpStatus::ReadDegraded:
+    case guardian::BaselineOpStatus::MemberReadDegraded:
+    case guardian::BaselineOpStatus::NotFound:
+    case guardian::BaselineOpStatus::AuditRefused:
+    case guardian::BaselineOpStatus::PreconditionFailed:
         return fail("Create failed: " + std::string(strip_conflict_prefix(op.error)));
     }
     const std::string id = op.baseline_id;
@@ -1771,7 +1779,15 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         return;
     case guardian::BaselineOpStatus::ActorUnavailable:
         return; // 401 written: the gate's credential is gone, so nothing is deployed
-    default: // StoreFailure; the dashboard attaches no attempt hook
+    // The dashboard attaches no attempt hook, and a deploy has no input to refuse or collide, so
+    // the statuses after StoreFailure cannot occur here; they are named so a new status is a
+    // compile error rather than a silent fall-through.
+    case guardian::BaselineOpStatus::StoreFailure:
+    case guardian::BaselineOpStatus::Invalid:
+    case guardian::BaselineOpStatus::Conflict:
+    case guardian::BaselineOpStatus::MembersFailedAfterWrite:
+    case guardian::BaselineOpStatus::AuditRefused:
+    case guardian::BaselineOpStatus::PreconditionFailed:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "failure", "GuaranteedState", baseline_id,
                                             "update failed: " + op.error);
@@ -1861,9 +1877,15 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
         return fail("Baseline not found."); // the form does not tell a store fault from a miss
     case guardian::BaselineOpStatus::ActorUnavailable:
         return; // as the Guard create: nothing is saved
+    // The dashboard attaches no attempt hook and sends no precondition, and an update is one
+    // transaction (it never leaves the row written without its members), so the last four cannot
+    // occur here; they are named so a new status is a compile error.
+    case guardian::BaselineOpStatus::Conflict:
+    case guardian::BaselineOpStatus::StoreFailure:
     case guardian::BaselineOpStatus::MembersFailedAfterWrite:
-        return fail("Saved name, but updating Guards failed: " + op.error);
-    default: // Conflict / StoreFailure; the dashboard attaches no attempt hook
+    case guardian::BaselineOpStatus::MemberReadDegraded:
+    case guardian::BaselineOpStatus::AuditRefused:
+    case guardian::BaselineOpStatus::PreconditionFailed:
         return fail("Save failed: " + std::string(strip_conflict_prefix(op.error)));
     }
 
@@ -1918,7 +1940,16 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
                                             "no such baseline");
         res.set_content(panel("Baseline not found."), "text/html; charset=utf-8");
         return;
-    default: // StoreFailure; the dashboard attaches no attempt hook
+    // A delete reads one row and takes no input, no attempt hook and no actor: the statuses after
+    // StoreFailure cannot occur here; they are named so a new status is a compile error.
+    case guardian::BaselineOpStatus::StoreFailure:
+    case guardian::BaselineOpStatus::MemberReadDegraded:
+    case guardian::BaselineOpStatus::Invalid:
+    case guardian::BaselineOpStatus::Conflict:
+    case guardian::BaselineOpStatus::MembersFailedAfterWrite:
+    case guardian::BaselineOpStatus::ActorUnavailable:
+    case guardian::BaselineOpStatus::AuditRefused:
+    case guardian::BaselineOpStatus::PreconditionFailed:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
                                             "failure", "GuaranteedState", baseline_id,
                                             "delete failed: " + op.error);

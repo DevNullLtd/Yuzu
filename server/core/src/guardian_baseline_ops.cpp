@@ -7,11 +7,12 @@
 #include "store_errors.hpp"
 #include "web_utils.hpp" // audit_token
 
+#include <yuzu/log_token.hpp> // is_valid_rule_id, kRuleIdMaxLength
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <charconv>
-#include <unordered_set>
 #include <utility>
 
 namespace yuzu::server::guardian {
@@ -89,22 +90,24 @@ std::optional<BaselineOpResult> settle_members(const BaselineOpsDeps& d,
         return std::nullopt;
     if (!d.guards || !d.guards->is_open())
         return refuse(BaselineOpStatus::StoreUnavailable, "Guard store unavailable.");
-    auto rules = d.guards->list_rules();
-    if (!rules)
-        return refuse(BaselineOpStatus::ReadDegraded, std::move(rules.error()));
-    std::unordered_set<std::string> known;
-    known.reserve(rules->size());
-    for (const auto& r : *rules)
-        known.insert(r.rule_id);
-    std::vector<std::string> unknown;
+    // An id-only lookup of the distinct ids asked for, not a read of every Guard's row.
+    const auto distinct = distinct_sorted(*out);
+    auto known = d.guards->rule_names_for(distinct);
+    if (!known)
+        return refuse(BaselineOpStatus::ReadDegraded, std::move(known.error()));
+    std::vector<std::string> unknown; // in request order, each once
     for (const auto& id : *out)
-        if (!known.contains(id) && std::ranges::find(unknown, id) == unknown.end())
+        if (!known->contains(id) && std::ranges::find(unknown, id) == unknown.end())
             unknown.push_back(id);
     if (unknown.empty())
         return std::nullopt;
+    // The refusal text names the first few; the full list stays in `unknown_rule_ids`.
+    constexpr std::size_t kUnknownEchoMax = 10;
     std::string text = "Unknown rule id(s): ";
-    for (std::size_t i = 0; i < unknown.size(); ++i)
+    for (std::size_t i = 0; i < unknown.size() && i < kUnknownEchoMax; ++i)
         text += (i ? ", " : "") + unknown[i];
+    if (unknown.size() > kUnknownEchoMax)
+        text += " and " + std::to_string(unknown.size() - kUnknownEchoMax) + " more";
     auto r = refuse(BaselineOpStatus::Invalid, std::move(text));
     r.unknown_rule_ids = std::move(unknown);
     return r;
@@ -294,31 +297,28 @@ read_baseline_view(const BaselineOpsDeps& d, const std::string& baseline_id) {
     using Err = std::unexpected<std::string>;
     if (!baseline_store_ready(d))
         return Err(std::string(kBaselineStoreUnavailableMessage));
-    bool store_ok = true;
-    auto b = d.baselines->get_baseline(baseline_id, &store_ok);
-    if (!b) {
-        if (!store_ok)
-            return Err("baseline read degraded");
+    // The row and its members come from one read, so they describe the same moment.
+    auto read = d.baselines->get_baseline_with_members(baseline_id);
+    if (!read)
+        return Err(std::move(read.error()));
+    if (!*read)
         return std::optional<BaselineView>{};
-    }
-    auto members = d.baselines->get_members_checked(baseline_id);
-    if (!members)
-        return Err(std::move(members.error()));
+    const auto& b = (*read)->baseline;
     BaselineView v;
-    v.baseline_id = b->baseline_id;
-    v.name = b->name;
-    v.description = b->description;
-    v.lifecycle = b->lifecycle;
-    v.updated_at = b->updated_at;
-    v.member_rule_ids = std::move(*members);
+    v.baseline_id = b.baseline_id;
+    v.name = b.name;
+    v.description = b.description;
+    v.lifecycle = b.lifecycle;
+    v.updated_at = b.updated_at;
+    v.member_rule_ids = std::move((*read)->members);
     std::ranges::sort(v.member_rule_ids);
     v.member_rule_ids.erase(std::unique(v.member_rule_ids.begin(), v.member_rule_ids.end()),
                             v.member_rule_ids.end());
     v.redeploy_required =
-        baseline_members_drifted(b->lifecycle, b->deployed_snapshot, v.member_rule_ids);
+        baseline_members_drifted(b.lifecycle, b.deployed_snapshot, v.member_rule_ids);
     v.members_changed_since_deploy =
         v.redeploy_required &&
-        baseline_snapshot_state(b->lifecycle, b->deployed_snapshot) == kBaselineSnapshotOk;
+        baseline_snapshot_state(b.lifecycle, b.deployed_snapshot) == kBaselineSnapshotOk;
     return std::optional<BaselineView>{std::move(v)};
 }
 
@@ -337,9 +337,21 @@ nlohmann::ordered_json baseline_view_json(const BaselineView& v) {
 
 namespace {
 
-bool is_member_id_char(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
-           c == '_' || c == '-';
+// The member-id bound is the rule id's own: one shared validity rule (is_valid_rule_id) decides.
+static_assert(kBaselineMemberIdMaxBytes == kRuleIdMaxLength);
+
+// A name must hold something visible: every byte an ASCII space is a blank name.
+bool is_blank_name(const std::string& s) {
+    return std::ranges::all_of(s, [](char c) { return c == ' '; });
+}
+
+// Bytes below 0x20 and DEL are control bytes. They are refused whatever surrounds them, so a
+// name can never carry a line break or a terminal control into an audit row, a log or a page.
+bool has_control_byte(const std::string& s) {
+    return std::ranges::any_of(s, [](char c) {
+        const auto u = static_cast<unsigned char>(c);
+        return u < 0x20 || u == 0x7f;
+    });
 }
 
 } // namespace
@@ -357,8 +369,10 @@ std::expected<BaselineWriteInput, std::string> parse_baseline_write(const nlohma
             const auto& s = value.get_ref<const std::string&>();
             if (s.empty() || s.size() > kBaselineNameMaxBytes)
                 return Err("name must be 1 to " + std::to_string(kBaselineNameMaxBytes) + " bytes");
-            if (std::ranges::any_of(s, [](char c) { return static_cast<unsigned char>(c) < 0x20; }))
+            if (has_control_byte(s))
                 return Err("name must not contain control characters");
+            if (is_blank_name(s))
+                return Err("name must not be blank");
             out.name = s;
         } else if (key == "description") {
             if (!value.is_string())
@@ -380,8 +394,7 @@ std::expected<BaselineWriteInput, std::string> parse_baseline_write(const nlohma
                 if (!e.is_string())
                     return Err("member_rule_ids must be an array of strings");
                 const auto& s = e.get_ref<const std::string&>();
-                if (s.empty() || s.size() > kBaselineMemberIdMaxBytes ||
-                    !std::ranges::all_of(s, is_member_id_char))
+                if (!is_valid_rule_id(s))
                     return Err("each member rule id must be 1 to " +
                                std::to_string(kBaselineMemberIdMaxBytes) +
                                " characters from A-Z, a-z, 0-9, '.', '_' and '-'");
@@ -428,11 +441,13 @@ std::expected<std::int64_t, std::string> parse_baseline_if_match(std::string_vie
     if (v.size() >= 2 && v.front() == '"' && v.back() == '"')
         v = v.substr(1, v.size() - 2);
     if (v.empty() || v.size() > 18 || v.find_first_not_of("0123456789") != std::string_view::npos)
-        return Err(f + ": expected the updated_at a read of the Baseline returned (1 to 18 digits)");
+        return Err(f + ": expected the updated_at a read of the Baseline returned "
+                       "(1 to 18 digits)");
     std::int64_t n = 0;
     const auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
     if (ec != std::errc{} || ptr != v.data() + v.size())
-        return Err(f + ": expected the updated_at a read of the Baseline returned (1 to 18 digits)");
+        return Err(f + ": expected the updated_at a read of the Baseline returned "
+                       "(1 to 18 digits)");
     return n;
 }
 

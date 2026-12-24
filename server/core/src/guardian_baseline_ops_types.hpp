@@ -27,6 +27,9 @@ inline constexpr std::size_t kBaselineMemberIdMaxBytes = 256;
 inline constexpr std::string_view kBaselineNameRequiredMessage = "Name is required.";
 inline constexpr std::string_view kBaselineStoreUnavailableMessage = "Baseline store unavailable.";
 
+/// Which write a request is: a create or an update of an existing Baseline.
+enum class BaselineWriteMode { Create, Update };
+
 /// Outcome of one Baseline operation. A surface maps each value to its own response; the values
 /// say what happened, not how to render it.
 enum class BaselineOpStatus {
@@ -87,8 +90,9 @@ struct BaselineOpResult {
     std::string name;
     /// Update: the name the Baseline held when the operation read it (empty for the others).
     std::string prev_name;
-    /// The Baseline was in the deployed lifecycle when the operation read it (update, delete; a
-    /// deploy reports the lifecycle it found, so a re-deploy reads true).
+    /// The Baseline was in the deployed lifecycle: for an update, when the write committed; for a
+    /// delete, when the operation read it; for a deploy, the lifecycle it found, so a re-deploy
+    /// reads true. Always false for a create.
     bool was_deployed{false};
     /// Create and update: the number of distinct member ids stored (duplicates collapse), 0 when
     /// none were written. Deploy: the stored member count read after the push.
