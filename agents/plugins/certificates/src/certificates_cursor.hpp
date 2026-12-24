@@ -81,6 +81,9 @@ struct CursorState {
     /// Consecutive slices that ended in this source with nothing moved: its key, position, pending row and miss flag
     /// as they were.
     std::uint8_t stalls = 0;
+    /// Slices that rewrote the half-written object from row 0 because its value changed under the read. Progress inside the
+    /// object does not clear it; the object finishing, or the source ending, does. Non-zero only while an object is held.
+    std::uint8_t restarts = 0;
     std::string position;
     std::array<unsigned char, 16> pending_occ{}; ///< the pending key (raw: occ_id and the alias and property digest) of the occurrence being written; zero for none
     std::uint32_t pending_row = 0;
@@ -113,9 +116,9 @@ inline constexpr unsigned kFlagPlanSet = 1, kFlagSourceCounted = 2, kFlagMissed 
 
 /// The bytes of a body whose key, kind and position take the given lengths: the fixed part is the version, stage and
 /// flags (3), the query (16), the sequence (8), the generation, the derivation work and the two prior counts (16), the two
-/// digests (8 + 8), the stall count (1), the three lengths (2 + 1 + 2) and the pending occurrence and row (16 + 4).
+/// digests (8 + 8), the stall and restart counts (1 + 1), the three lengths (2 + 1 + 2) and the pending occurrence and row (16 + 4).
 [[nodiscard]] constexpr std::size_t cursor_body_bytes(std::size_t key, std::size_t kind, std::size_t position) noexcept {
-    return 85 + key + kind + position;
+    return 86 + key + kind + position;
 }
 
 /// The bytes of the token that seals a body of `body` bytes: the prefix, a dot, the padded base64 of the sealed body, a
@@ -143,6 +146,7 @@ inline constexpr unsigned kFlagPlanSet = 1, kFlagSourceCounted = 2, kFlagMissed 
     body.append(reinterpret_cast<const char*>(c.done_digest.data()), c.done_digest.size());
     body.append(reinterpret_cast<const char*>(c.plan_digest.data()), c.plan_digest.size());
     body += static_cast<char>(c.stalls);
+    body += static_cast<char>(c.restarts);
     detail::put_be(body, c.key.size(), 2);
     body += c.key;
     detail::put_be(body, c.kind.size(), 1);
@@ -203,10 +207,12 @@ inline constexpr unsigned kFlagPlanSet = 1, kFlagSourceCounted = 2, kFlagMissed 
     std::copy_n(body.data() + at, c.plan_digest.size(), c.plan_digest.begin());
     at += c.plan_digest.size();
     const auto stalls = detail::get_be(body, at, 1);
+    const auto restarts = detail::get_be(body, at, 1);
     const auto key_len = detail::get_be(body, at, 2);
-    if (!stalls || !key_len || *key_len > kMaxSourceKeyBytes || body.size() - at < *key_len)
+    if (!stalls || !restarts || !key_len || *key_len > kMaxSourceKeyBytes || body.size() - at < *key_len)
         return std::nullopt;
     c.stalls = static_cast<std::uint8_t>(*stalls);
+    c.restarts = static_cast<std::uint8_t>(*restarts);
     c.key = std::string(body.substr(at, *key_len));
     at += *key_len;
     const auto kind_len = detail::get_be(body, at, 1);
@@ -226,9 +232,11 @@ inline constexpr unsigned kFlagPlanSet = 1, kFlagSourceCounted = 2, kFlagMissed 
         return std::nullopt;
     c.pending_row = static_cast<std::uint32_t>(*row);
     if (!c.plan_set && (c.source_counted || c.missed || !c.key.empty() || !c.kind.empty() || !detail::all_zero(c.done_digest) ||
-                        !detail::all_zero(c.plan_digest) || c.stalls != 0 || !c.position.empty() ||
+                        !detail::all_zero(c.plan_digest) || c.stalls != 0 || c.restarts != 0 || !c.position.empty() ||
                         !detail::all_zero(c.pending_occ) || c.pending_row != 0))
         return std::nullopt; // a stage whose plan was not built has no source, digest, position or pending row
+    if (c.restarts != 0 && detail::all_zero(c.pending_occ))
+        return std::nullopt; // a restart count belongs to a held object
     return c;
 }
 

@@ -57,6 +57,7 @@ cd::CursorState populated() {
     c.done_digest = {9, 8, 7, 6, 5, 4, 3, 2};
     c.plan_digest = {1, 3, 5, 7, 9, 11, 13, 15};
     c.stalls = 2;
+    c.restarts = 2;
     c.position = "a position";
     c.pending_occ = {16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
     c.pending_row = 123456;
@@ -88,6 +89,7 @@ void check_same(const cd::CursorState& a, const cd::CursorState& b) {
     CHECK(a.done_digest == b.done_digest);
     CHECK(a.plan_digest == b.plan_digest);
     CHECK(a.stalls == b.stalls);
+    CHECK(a.restarts == b.restarts);
     CHECK(a.position == b.position);
     CHECK(a.pending_occ == b.pending_occ);
     CHECK(a.pending_row == b.pending_row);
@@ -95,7 +97,7 @@ void check_same(const cd::CursorState& a, const cd::CursorState& b) {
 
 constexpr std::size_t kVersionAt = 0;
 constexpr std::size_t kFlagsAt = 2;
-constexpr std::size_t kKeyLenAt = 60; // the byte after the version, stage, flags, query, sequence, generation, derivation work, counts, both digests and stalls
+constexpr std::size_t kKeyLenAt = 61; // the byte after the version, stage, flags, query, sequence, generation, derivation work, counts, both digests, stalls and restarts
 
 } // namespace
 
@@ -207,6 +209,7 @@ TEST_CASE("cursor codec: a stage with no plan built carries no source, digest, s
     refused([](cd::CursorState& c) { c.done_digest[7] = 1; });
     refused([](cd::CursorState& c) { c.plan_digest[0] = 1; });
     refused([](cd::CursorState& c) { c.stalls = 1; });
+    refused([](cd::CursorState& c) { c.restarts = 1; });
     refused([](cd::CursorState& c) { c.source_counted = true; });
     refused([](cd::CursorState& c) { c.missed = true; });
     refused([](cd::CursorState& c) { c.position = "p"; });
@@ -258,21 +261,21 @@ TEST_CASE("cursor codec: each action seals under its own label, and the token of
     // the same state and key under four labels: the mac names no label, the sealed body differs by it
     const std::array<Action, 4> actions = {{
         {"discover", cd::CursorShape{},
-        "cd1.vS5VVcNCrqId1KK/neE7XDxO9N3hllwjnMlr7p6fdhFmO5BX4/6ZNqbBG5NssfXGrwbPQYk3k+0teKywgkG2"
-        "ne5Bm9M4Es9gd4ueON0g8usONlAcsuDUjcVoo3McdxrwhCvHy84mSwtMF3wfCFKmWDuS.f395e4cd5cd4bf1ace3"
-        "7cb1fb3a6d290"},
+        "cd1.txvSp3AHVRKq3H8eoCq4sr3siJT83ZM17i2xpmeLBJyiGGQDF1M4d53SVUX5RbB2et4tw0GVdM+CbuARnPrTGV"
+        "zes9AwukOGrFW67iQkJvEFoqdUNFUc7ezX1bBLICYOzg6lxq6+GyPkP+QcfVoGzIpJPA==.db1af8f4724a2896e16"
+        "72fbbea872185"},
         {"scan", yuzu::certificates_scan::kScanCursor,
-        "cd1.PQPWvYJgMWHQ1Wp9OHzgJZkj/ezdSERuXet+0NRHTrMHuaV5DKLK6Q2aKW7Gc4RaIoQkkBGJQi0hPor3EfHf"
-        "vpkp8H2K20polBzvH8rJgGtavnjbFhV95BFPZGKNkXPYYtBhnTbBwKAr/L5IMgk1L/45.f395e4cd5cd4bf1ace3"
-        "7cb1fb3a6d290"},
+        "cd1.bqyoez/mrCK6O+/Nk1/jzPjDtKzc0UqqUIp6M1275JS+qSKvqsH/k6BfuJigvysdjHVVjW4uqj0s+nxVgm9Tar"
+        "aZg5NW22rK6+Kpwutt0Uwubt957zr90gK03oY7qGtMjVXpSVOhiT7c1Vy935pX5rg3rA==.db1af8f4724a2896e16"
+        "72fbbea872185"},
         {"walk", yuzu::certificates_walk::kWalkCursor,
-        "cd1.c6cTy2jqB1KlTUzz+xQ56jhdruvpUL2SGShB8SSzkrf/ZCDIXLZnFPIMPkpVcx/SWjD8oBIaBBUrnR4USehL"
-        "Rorc00TLjKy0UTTXqE4fh6ye9i6rr5NLleRxsGYbibBSEbDtUlj0aP8GbvC/MxsZW9Bd.f395e4cd5cd4bf1ace3"
-        "7cb1fb3a6d290"},
+        "cd1.HvTgffYEh6oQmGE6dceAnY3nuRk88xHSKIf2x6uUfJLLBJI0pasNPIXm8s4sLResqYQIsRNTSRmN0U+cubfa4u"
+        "+r7fYr73jZbO7yORogKEWV4XPCM5uHWlVpkQ+ViTw2365sz7ZUHFAmtUwOozUopDxIKQ==.db1af8f4724a2896e16"
+        "72fbbea872185"},
         {"protocols", cd::CursorShape{.label = yuzu::certificates_protocols::kProtocolsCursorLabel},
-        "cd1.L8VlH3upDoqkToINJrtNEbG1oTw2f00P0pKOYLc5K0ZRVea+RfA9eFC4SB9J8Jc3R4Nu2gfWY7U+IO5vi9Hf"
-        "mmpa8gpyyiRp9BUyfq49DjB9UcV+yyltasMaO92keMtMrCQz/NNWbsksUZGoCg5t/Z7t.f395e4cd5cd4bf1ace3"
-        "7cb1fb3a6d290"},
+        "cd1.QBzqXgL1hRnsR81fpE5M95z26q0paXlTeyGIDihQ4BBMaMv9oo5UWrGdLvM9Zd4WcOyoVNfZkutUuT1n7aHnZ/"
+        "5v8gK4sO0Dn/1wfiJt108lv11EkIPJtJLn3hIq/kYM97rfgXYM6IcNrraKTrxqS/LHZQ==.db1af8f4724a2896e16"
+        "72fbbea872185"},
     }};
     for (std::size_t i = 0; i < actions.size(); ++i) {
         INFO(actions[i].name);
@@ -315,12 +318,12 @@ TEST_CASE("cursor codec: the fuzz corpus seeds are the tokens the harness key se
     parked_stage.sequence = 9;
     const std::array<std::pair<cd::CursorState, std::string_view>, 2> seeds = {{
         {first,
-        "cd1.dD7UrL72wHv72W7ZzVG+k4q0WzSWw8frwA0RUUuOxWe3yX8CdOD+Q3nLz6yMncNfXXSM0FhacJdmIpNYEpob"
-        "aWH72lTTmPUbQ43gwM0xEtQ3N6BwGs9Pu4TdmLsCmvupTinr9nxWVJUgwyQaYbqkHz9t2D0pQ/VHcg==.32ec466"
-        "e4491eb50e0d57e1b90b067b3"},
+        "cd1.gQ6QrUa3XD8mDMDWccSvqqCLNcAcsjOp2KioV35xb7oZHKWMESO586DO0x3EDiv7YvNt10XEtJYXxqIHqhXirK"
+        "9OOJEnrW/dqWtGD0UXjWgI5PdvgGkKYg5nVZHQ+iZfVrRIwFyNszI6/BCrzdMXzSZDpvxXVFAcgOg=.6d3de74c25f"
+        "b9d340b2afc3ca8a35051"},
         {parked_stage,
-        "cd1.BydbOORzXeSib8xes05nAPbA+8eO+Jka6yCA2HV6Y8wXPrv5HwFsb46E4JiSU08QBTV8z0efO2mdP4n9h0TP"
-        "MG1EXNkxYu8qpqhBtOrivaR9Yixezg==.63cb8aabc95291f671df9667798203da"},
+        "cd1.HpapQt3/UWazS8LiRcWmth6LwNRvjZc/Y/+F3bIvlG34Dak/T6zTXg4jsLkDtpSwtLVdQkz/gY5f9dOjsxzP9i"
+        "VkYN8zNX8JC72HkjnVaeoJeMetW1s=.2a25910630cc403368d2f16f32620324"},
     }};
     for (const auto& [state, token] : seeds) {
         CHECK(cd::encode_cursor(state, fixed_key(0x5a)) == token);
@@ -375,4 +378,13 @@ TEST_CASE("cursor position: a piece suffix is `+<offset>@<id>` with a canonical 
     // the cursor's constants are the row layer's
     CHECK(cd::kCursorPieceBytes == yuzu::shared::cert::kPieceBytes);
     CHECK(cd::kCursorMaxPiecedBytes == yuzu::shared::cert::kMaxPiecedObjectBytes);
+}
+
+TEST_CASE("cursor codec: a restart count with no held object is refused", "[certificates_discover]") {
+    cd::CursorState bad = populated();
+    bad.pending_occ = {};
+    bad.pending_row = 0;
+    CHECK_FALSE(cd::decode_cursor_body(cd::encode_cursor_body(bad)).has_value());
+    bad.restarts = 0;
+    CHECK(cd::decode_cursor_body(cd::encode_cursor_body(bad)).has_value());
 }
