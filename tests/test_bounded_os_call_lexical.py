@@ -256,6 +256,10 @@ WIRED = (
     # The Windows update history read feeds the pure merge, which carries a call that did not answer into the status.
     ("windows_updates/src/windows_updates_plugin.cpp", r"\bread_update_history\s*\(",
      r"[^;]*;[\s\S]*?\binstalled_answer_windows\s*\(\s*history\s*,", 1),
+    # The Linux package read feeds the pure answer, which carries a failed or cut read into the status.
+    ("windows_updates/src/windows_updates_plugin.cpp", r"\bread_package_changes_bounded\s*\(",
+     r"[^;]*;\s*const\s+auto\s+answer\s*=\s*yuzu::windows_updates::installed_answer_linux\s*\(\s*read\s*\)",
+     1),
     # The ETW session read is the pure report's only input.
     ("system_hardening/src/system_hardening_win.cpp", r"\bread_etw_sessions\s*\(",
      r"[^;]*;\s*const\s+auto\s+report\s*=\s*trace::build_trace_report\s*\(\s*read\s*\)\s*;", 1),
@@ -929,6 +933,8 @@ class BoundedOsCall(unittest.TestCase):
             (posture, r"provenance\.append\([^;]*mark\.cause\);", "", 1),
             (hardening, r"trace::build_trace_report\(read\)", "trace::build_trace_report(other)", 1),
             (updates, r"installed_answer_windows\(history,", "installed_answer_windows(other,", 1),
+            (updates, r"installed_answer_linux\(read\)", "installed_answer_linux(other)", 1),
+            (updates, r"yuzu::agent::read_package_changes_bounded\(", "yuzu::agent::read_other(", 1),
             (updates, r"yuzu::agent::win::read_update_history\(", "yuzu::agent::win::read_other(", 1),
             (disks, r"yuzu::agent::win::read_volumes\(", "yuzu::agent::win::read_other(", 1),
             (disks, r"yuzu::agent::win::kVolumesDeadline", "std::chrono::seconds{0}", 1),

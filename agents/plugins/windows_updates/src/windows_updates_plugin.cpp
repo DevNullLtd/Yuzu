@@ -199,6 +199,14 @@ using BStrGuard = std::unique_ptr<std::remove_pointer_t<BSTR>, decltype(&::SysFr
 
 // ── installed action ───────────────────────────────────────────────────────
 
+/// Writes the rows of an `installed` answer and its status, one path for every OS.
+void write_installed(yuzu::CommandContext& ctx, const yuzu::windows_updates::InstalledAnswer& answer) {
+    if (answer.report_status)
+        ctx.set_result_status(answer.status, answer.completeness, answer.provenance);
+    for (const auto& line : answer.lines)
+        ctx.write_output(line);
+}
+
 int do_installed(yuzu::CommandContext& ctx) {
 #ifdef _WIN32
     // Two sources, read independently: the Windows Update Agent's install history (one bounded
@@ -226,38 +234,14 @@ int do_installed(yuzu::CommandContext& ctx) {
     }
 
     const auto answer = yuzu::windows_updates::installed_answer_windows(history, qfe);
-    if (answer.report_status)
-        ctx.set_result_status(answer.status, answer.completeness, answer.provenance);
-    for (const auto& line : answer.lines)
-        ctx.write_output(line);
+    write_installed(ctx, answer);
 
 #elif defined(__linux__)
-    // Try rpm first, then apt -- direct argv via the bounded runner (ADR-3002
-    // rung 2), replacing the old `| head -50` shell pipeline (max_lines=50,
-    // stop_after_max_lines=true is the in-process equivalent).
-    // sink: windows_updates/do_installed#1 -- rpm -qa --last, no rung-1 API
-    // for this data on Linux (see docs/agent-spawn-sink-manifest.md)
-    auto rpm = run_tool({"/usr/bin/rpm", "-qa", "--last"}, 50);
-    if (!rpm.lines.empty()) {
-        // Forward rpm's own outcome (e.g. the 50-line cap truncating a
-        // longer install history) even though it returned data.
-        yuzu::agent::forward_runner_failure(ctx, rpm.res);
-        for (const auto& line : yuzu::windows_updates::parse_rpm_last(rpm.lines)) {
-            ctx.write_output(line);
-        }
-    } else {
-        // sink: windows_updates/do_installed#2 -- apt list --installed
-        // fallback when rpm produces no output, no rung-1 API on Linux
-        auto apt = run_tool({"/usr/bin/apt", "list", "--installed"}, 50);
-        yuzu::agent::forward_runner_failure(ctx, apt.res);
-        if (apt.lines.empty()) {
-            ctx.write_output("package|none|No packages found");
-            return 0;
-        }
-        for (const auto& line : yuzu::windows_updates::parse_apt_installed(apt.lines)) {
-            ctx.write_output(line);
-        }
-    }
+    // The package databases are read in-process, in one bounded agent-core call (ADR-3008): every
+    // installed package with the time it last changed. No package manager is run.
+    const auto read = yuzu::agent::read_package_changes_bounded(yuzu::agent::kPackageChangesDeadline);
+    const auto answer = yuzu::windows_updates::installed_answer_linux(read);
+    write_installed(ctx, answer);
 
 #elif defined(__APPLE__)
     // The old `| grep -E '^ {4}\w|Install Date:' | head -100` filtering
@@ -1128,7 +1112,7 @@ int do_patch_connectivity(yuzu::CommandContext& ctx, yuzu::Params params) {
 // select) on all three OSes -- rung 1 everywhere, untouched.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {"installed",
-     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "rpm+apt", nullptr},
+     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 1, "pkgdb_in_process_read", nullptr},
      /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 2, "system_profiler", nullptr},
      /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "wua_history+wmi_bounded_query", nullptr}},
     {"missing",

@@ -58,7 +58,10 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <regex>
+#include <sstream>
 #include <string>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -120,8 +123,54 @@ std::optional<LoadedPlugin> load_windows_updates_plugin() {
 
 } // namespace
 
-TEST_CASE("windows_updates plugin: installed executes the real local package/"
-          "history query, never silence",
+#if !defined(__APPLE__)
+namespace {
+
+/// The cells of an `installed` row; `\|` is an escaped pipe inside a cell.
+std::vector<std::string> cells_of(const std::string& line) {
+    std::vector<std::string> out(1);
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        if (line[i] == '\\' && i + 1 < line.size()) {
+            out.back() += line[i];
+            out.back() += line[++i];
+        } else if (line[i] == '|') {
+            out.emplace_back();
+        } else {
+            out.back() += line[i];
+        }
+    }
+    return out;
+}
+
+bool iso_or_dash(const std::string& d) {
+    static const std::regex shape(R"(-|\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}Z)?)");
+    return std::regex_match(d, shape);
+}
+
+/// Every output line is a 5-cell row of `kind` whose date cell is ISO or `-`; returns the data rows
+/// (a sentinel row has identifier `none`).
+std::vector<std::vector<std::string>> data_rows(const std::string& captured, const std::string& kind) {
+    std::vector<std::vector<std::string>> rows;
+    std::istringstream in(captured);
+    for (std::string line; std::getline(in, line);) {
+        if (line.empty())
+            continue;
+        INFO(line);
+        auto c = cells_of(line);
+        REQUIRE(c.size() == 5);
+        CHECK(c[0] == kind);
+        CHECK(iso_or_dash(c[3]));
+        if (c[1] != "none")
+            rows.push_back(std::move(c));
+    }
+    return rows;
+}
+
+} // namespace
+#endif
+
+TEST_CASE("windows_updates plugin: installed returns 5-cell rows with ISO dates from the real "
+          "local source",
           "[windows_updates][posix_actions]") {
     auto plugin = load_windows_updates_plugin();
     // Hard failure, not WARN-and-skip: the plugin build is guaranteed
@@ -133,20 +182,15 @@ TEST_CASE("windows_updates plugin: installed executes the real local package/"
     yuzu::agent::LocalDispatcher dispatcher;
     auto result = dispatcher.run(plugin->descriptor, "installed");
     CHECK(result.rc == 0);
-    // A reverted/broken argv (wrong tool, wrong flags, or a shell hop that
-    // silently no-ops) either fails this call or produces output that never
-    // reaches one of these branches -- this only passes if the real
-    // rpm/apt (Linux) or system_profiler (macOS) argv actually ran and its
-    // output was parsed into a recognised row shape (real data OR the
-    // production code's own honest-empty markers, never bare silence).
 #if defined(__APPLE__)
-    const bool reached_production_shape =
-        result.captured.find("update|") != std::string::npos;
+    CHECK(result.captured.find("update|") != std::string::npos);
 #else
-    const bool reached_production_shape =
-        result.captured.find("package|") != std::string::npos;
+    // The test host has a dpkg or rpm database: its packages are rows, never the sentinel.
+    const auto rows = data_rows(result.captured, "package");
+    REQUIRE_FALSE(rows.empty());
+    for (const auto& r : rows)
+        CHECK((r[4] == "dpkg" || r[4] == "rpm"));
 #endif
-    CHECK(reached_production_shape);
 }
 
 #endif // !_WIN32

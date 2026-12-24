@@ -418,35 +418,7 @@ struct UpdateRow {
     return out;
 }
 
-// ── installed (Linux: rpm -qa --last) ───────────────────────────────────────
-
-/// Parse `rpm -qa --last` lines ("package-name  date", double-space
-/// separated) into the plugin's `package|name|date` wire shape. A line
-/// without the double-space separator (unexpected rpm output shape) falls
-/// back to `package|<line>|-` rather than being dropped -- matches the
-/// pre-migration popen parser's fallback exactly.
-[[nodiscard]] inline std::vector<std::string> parse_rpm_last(
-    const std::vector<std::string>& lines) {
-    std::vector<std::string> out;
-    out.reserve(lines.size());
-    for (const auto& line : lines) {
-        auto sep = line.find("  ");
-        if (sep != std::string::npos) {
-            // rpm pads the name/date gap to a fixed column with a run of
-            // spaces, not exactly two -- skip the whole run so the date
-            // field doesn't retain leading padding.
-            auto date_start = line.find_first_not_of(' ', sep);
-            auto date = date_start == std::string::npos ? std::string{} : line.substr(date_start);
-            out.push_back(std::format("package|{}|{}", safe_output_field(line.substr(0, sep)),
-                                      safe_output_field(date)));
-        } else {
-            out.push_back(std::format("package|{}|-", safe_output_field(line)));
-        }
-    }
-    return out;
-}
-
-// ── installed/missing (Linux: apt list --installed / --upgradable) ─────────
+// ── missing (Linux: apt list --upgradable) ─────────────────────────────────
 
 struct AptListEntry {
     std::string name;
@@ -468,26 +440,6 @@ struct AptListEntry {
     auto ver_end = rest.find(' ');
     auto version = std::string(ver_end != std::string_view::npos ? rest.substr(0, ver_end) : rest);
     return AptListEntry{std::move(name), std::move(version)};
-}
-
-/// `apt list --installed` -> `package|name|version`. Unlike
-/// parse_apt_upgradable, a non-matching non-header line still gets a
-/// `package|<line>|-` fallback row -- matches the pre-migration parser,
-/// which wrote something for every line except the header.
-[[nodiscard]] inline std::vector<std::string> parse_apt_installed(
-    const std::vector<std::string>& lines) {
-    std::vector<std::string> out;
-    for (const auto& line : lines) {
-        if (line.starts_with("Listing"))
-            continue;
-        if (auto entry = parse_apt_list_line(line)) {
-            out.push_back(std::format("package|{}|{}", safe_output_field(entry->name),
-                                      safe_output_field(entry->version)));
-        } else {
-            out.push_back(std::format("package|{}|-", safe_output_field(line)));
-        }
-    }
-    return out;
 }
 
 /// `apt list --upgradable` -> `available|name|version`. No fallback branch:

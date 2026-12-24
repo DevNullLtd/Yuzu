@@ -90,26 +90,6 @@ TEST_CASE("classify_wmi_error: an unrecognised token falls to the CONSTRAINED mi
     CHECK(s.provenance == "wmi_bounded:some_future_error_shape");
 }
 
-// ── parse_rpm_last ───────────────────────────────────────────────────────────
-
-TEST_CASE("parse_rpm_last: name/date separated by double space", "[windows_updates]") {
-    auto out = parse_rpm_last({"bash-5.1.16-1.fc35.x86_64                    Tue 01 Aug 2026"});
-    REQUIRE(out.size() == 1);
-    CHECK(out[0] == "package|bash-5.1.16-1.fc35.x86_64|Tue 01 Aug 2026");
-}
-
-TEST_CASE("parse_rpm_last: no double space falls back to line|-", "[windows_updates]") {
-    auto out = parse_rpm_last({"unexpected-single-space-line"});
-    REQUIRE(out.size() == 1);
-    CHECK(out[0] == "package|unexpected-single-space-line|-");
-}
-
-TEST_CASE("parse_rpm_last: empty input", "[windows_updates]") {
-    CHECK(parse_rpm_last({}).empty());
-}
-
-// ── parse_apt_list_line / parse_apt_installed / parse_apt_upgradable ───────
-
 TEST_CASE("parse_apt_list_line: standard apt list row", "[windows_updates]") {
     auto e = parse_apt_list_line("bash/stable 5.1-2+b3 amd64 [installed]");
     REQUIRE(e.has_value());
@@ -123,18 +103,6 @@ TEST_CASE("parse_apt_list_line: Listing header is rejected", "[windows_updates]"
 
 TEST_CASE("parse_apt_list_line: no slash or no space is rejected", "[windows_updates]") {
     CHECK_FALSE(parse_apt_list_line("garbage").has_value());
-}
-
-TEST_CASE("parse_apt_installed: header dropped, matches formatted, non-matches fall back",
-          "[windows_updates]") {
-    auto out = parse_apt_installed({
-        "Listing... Done",
-        "bash/stable 5.1-2+b3 amd64 [installed]",
-        "not-a-normal-line",
-    });
-    REQUIRE(out.size() == 2);
-    CHECK(out[0] == "package|bash|5.1-2+b3");
-    CHECK(out[1] == "package|not-a-normal-line|-");
 }
 
 TEST_CASE("parse_apt_upgradable: only matching rows are emitted, no fallback",
