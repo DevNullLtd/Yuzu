@@ -87,18 +87,21 @@ using DispatchFn = std::function<yuzu::server::ConfinedDispatchOutcome(
     const std::unordered_map<std::string, std::string>& parameters,
     const std::string& execution_id, const yuzu::server::DispatchCaller& caller)>;
 
-/// Claim reverts the store could not apply (PR #10923 review). A claimed batch the send
-/// refused with nothing sent (an unreadable containment or OS gate, or a four-eyes refusal) is
-/// put back to `pending`/`staged`; if that write fails, the rows would stay in
-/// `staging`/`executing` for good, because no response will ever arrive for them and the
-/// candidate scan claims only `pending`/`staged`. The engine records the revert here and the
-/// next `advance` of that deployment applies it again. Safe because nothing was sent and each
-/// owed transition carries its claim's token (`DeviceTransition::claim_token`): the retried write
-/// moves a row only while it is still in the claimed step AND still carries that claim's token.
+/// Settlements of claimed devices that were sent nothing, which the store could not write (PR
+/// #10923 review). A claimed device the send did not reach (the whole batch refused by an
+/// unreadable containment or OS gate or by four-eyes, or one device withheld, not delivered or
+/// out of scope) is put back to `pending`/`staged` or settled `failed`/`skipped`; if that
+/// write fails, the row would stay in `staging`/`executing` for good, because no response will
+/// ever arrive for it and the candidate scan claims only `pending`/`staged`. The engine records
+/// the transition here and the next `advance` of that deployment on this server applies it
+/// again. Safe because nothing was sent and each owed transition carries its claim's token
+/// (`DeviceTransition::claim_token`): the retried write moves a row only while it is still in the
+/// claimed step AND still carries that claim's token, and a move under a claim clears the token.
 /// So a failed write that in fact committed, followed by a later claim of the same row (another
-/// poll, another server), leaves the owed revert matching nothing, rather than undoing a claim
-/// that was sent and letting the device be sent the action again. In memory only: a server
-/// restart forgets an owed revert, and those rows then stay claimed (a recorded residual).
+/// poll, another server), leaves the owed transition matching nothing, rather than undoing a
+/// claim that was sent and letting the device be sent the action again. A claim whose token is 0
+/// is never owed. In memory only: a server restart, or a later poll served by another server,
+/// leaves those rows claimed (a recorded residual; the deployment is then deleted to clear it).
 class OwedClaimReverts {
 public:
     /// Record a revert for `deployment_id` (appended to any already owed).
@@ -120,8 +123,8 @@ struct EngineDeps {
     /// left as they are. Unset = never asked (the chokepoint still refuses at send).
     yuzu::server::FourEyesRefusalFn four_eyes_refusal;
     yuzu::MetricsRegistry* metrics = nullptr; ///< optional; counts a four-eyes refusal
-    /// Reverts of an unsent claim that could not be written, applied again at the start of the
-    /// next `advance` of the same deployment. Unset = a failed revert is only logged.
+    /// Settlements of unsent claims that could not be written, applied again at the start of the
+    /// next `advance` of the same deployment. Unset = a failed settlement is only logged.
     OwedClaimReverts* owed_reverts = nullptr;
 };
 

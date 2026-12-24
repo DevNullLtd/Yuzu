@@ -62,6 +62,27 @@ four_eyes_send_denial(const yuzu::server::ConfinedDispatchOutcome& outcome) {
     return reason;
 }
 
+// Writes the settlement of claimed devices that were sent nothing. A write the store could not
+// make is owed (OwedClaimReverts) and applied again by the next advance of the deployment on this
+// server, never dropped. A claim whose token could not be read (0) is not owed: without the token
+// the retry could match a row a later claim took, so it is only logged.
+void settle_unsent(const EngineDeps& deps, const std::string& deployment_id,
+                   std::string_view phase_label, std::vector<DeviceTransition> transitions,
+                   std::int64_t claim_token) {
+    if (transitions.empty() || deps.store->apply_results(deployment_id, transitions))
+        return;
+    if (deps.owed_reverts == nullptr || claim_token == 0) {
+        spdlog::error("deployment {}: could not settle {} unsent {} claim(s); not retried "
+                      "(no claim token or no retry list)",
+                      deployment_id, transitions.size(), phase_label);
+        return;
+    }
+    spdlog::error("deployment {}: could not settle {} unsent {} claim(s); retrying on the next "
+                  "advance",
+                  deployment_id, transitions.size(), phase_label);
+    deps.owed_reverts->owe(deployment_id, std::move(transitions));
+}
+
 void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_id,
                           std::string_view phase_label, const std::vector<std::string>& claimed,
                           const yuzu::server::ConfinedDispatchOutcome& outcome,
@@ -119,13 +140,8 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
         // is owed and applied again by the next advance (OwedClaimReverts); never dropped. The
         // revert carries this claim's token: if the failed write did commit and a later claim took
         // a row back, the owed revert no longer matches that row, so it never undoes a sent claim.
-        if (!deps.store->apply_results(deployment_id, revert)) {
-            spdlog::error("deployment {}: could not undo an unsent {} claim of {} device(s); "
-                          "retrying on the next advance",
-                          deployment_id, phase_label, revert.size());
-            if (deps.owed_reverts != nullptr && outcome.sent == 0)
-                deps.owed_reverts->owe(deployment_id, std::move(revert));
-        }
+        if (outcome.sent == 0)
+            settle_unsent(deps, deployment_id, phase_label, std::move(revert), claim_token);
         return;
     }
 
@@ -141,7 +157,8 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
             failed.push_back({.agent_id = aid,
                               .from_step = claimed_step,
                               .to_step = failed_step,
-                              .error = phase + " dispatch withheld: device is quarantined"});
+                              .error = phase + " dispatch withheld: device is quarantined",
+                              .claim_token = claim_token});
     }
     for (const auto& aid : outcome.unknown_plugin) {
         if (permanent_ids.insert(aid).second)
@@ -150,7 +167,8 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
                  .from_step = claimed_step,
                  .to_step = failed_step,
                  .error = phase + " dispatch withheld: content_dist plugin not found on "
-                                  "this device's reported inventory"});
+                                  "this device's reported inventory",
+                 .claim_token = claim_token});
     }
     // #5294: a per-OS kill-switch withhold is a per-device fact like
     // quarantine (and operator-reversible), so it fails the row here rather
@@ -162,7 +180,8 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
                  .from_step = claimed_step,
                  .to_step = failed_step,
                  .error = phase + " dispatch withheld: per-OS kill switch is off for this "
-                                  "device's OS"});
+                                  "device's OS",
+                 .claim_token = claim_token});
     }
 
     // PR #3939 review round, security-guardian finding: `outcome.not_sent`
@@ -220,7 +239,8 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
             skipped.push_back({.agent_id = aid,
                                .from_step = claimed_step,
                                .to_step = step_token(Step::kSkipped),
-                               .error = "out of scope at dispatch"});
+                               .error = "out of scope at dispatch",
+                               .claim_token = claim_token});
     }
 
     // Residual: NEITHER a named-permanent id, a not_sent id, NOR an
@@ -245,17 +265,19 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
         for (const auto& aid : claimed) {
             if (accounted_ids.count(aid))
                 continue;
-            failed.push_back(
-                {.agent_id = aid, .from_step = claimed_step, .to_step = failed_step, .error = reason});
+            failed.push_back({.agent_id = aid,
+                              .from_step = claimed_step,
+                              .to_step = failed_step,
+                              .error = reason,
+                              .claim_token = claim_token});
         }
     }
 
-    if (!failed.empty())
-        deps.store->apply_results(deployment_id, failed);
-    if (!reverted.empty())
-        deps.store->apply_results(deployment_id, reverted);
-    if (!skipped.empty())
-        deps.store->apply_results(deployment_id, skipped);
+    // None of these devices was sent anything (withheld, not delivered, out of scope, or the
+    // whole batch refused), so each write the store could not make is owed like the revert above.
+    settle_unsent(deps, deployment_id, phase_label, std::move(failed), claim_token);
+    settle_unsent(deps, deployment_id, phase_label, std::move(reverted), claim_token);
+    settle_unsent(deps, deployment_id, phase_label, std::move(skipped), claim_token);
 }
 
 int response_score(const StoredResponse& r) {
@@ -331,8 +353,17 @@ AdvanceResult advance(const EngineDeps& deps, const std::string& deployment_id,
     // Applied first, so its rows are back in pending/staged before this tick's candidate scan.
     if (deps.owed_reverts != nullptr) {
         auto owed = deps.owed_reverts->take(deployment_id);
-        if (!owed.empty() && !deps.store->apply_results(deployment_id, owed))
-            deps.owed_reverts->owe(deployment_id, std::move(owed));
+        if (!owed.empty()) {
+            if (deps.store->apply_results(deployment_id, owed)) {
+                spdlog::info("deployment {}: settled {} unsent claim(s) owed by an earlier advance",
+                             deployment_id, owed.size());
+            } else {
+                spdlog::warn("deployment {}: still could not settle {} unsent claim(s); retrying "
+                             "on the next advance",
+                             deployment_id, owed.size());
+                deps.owed_reverts->owe(deployment_id, std::move(owed));
+            }
+        }
     }
 
     // #1398: content_dist.{stage,execute_staged} are role-gated content —
