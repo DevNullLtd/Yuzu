@@ -1842,7 +1842,7 @@ one of the two paths above.
 
 ## Step-up returns 503 while the authentication store is unavailable
 
-The 48 routes that need a fresh MFA step-up (token, session, engine-principal,
+The 53 routes that need a fresh MFA step-up (token, session, engine-principal,
 RBAC and Guardian writes, password reset and the others listed in the
 [REST API reference](../user-manual/rest-api.md#step-up-envelope-on-high-risk-endpoints))
 check the caller's MFA state before the route runs. Other mutating routes and all
@@ -2081,8 +2081,8 @@ keeps the [direct SQL fallback](#fallback-direct-sql) for a corrupt blob header.
 ### Last resort: disable the proof requirement fleet-wide
 
 `--mfa-step-up-window-secs 0` (or less) makes the check pass without reading the
-enrollment, so one of the 46 ordinary gated routes runs again for a local session. It is a deliberate
-security reduction for those 46 routes and every account (see
+enrollment, so one of the 51 ordinary gated routes runs again for a local session. It is a deliberate
+security reduction for those 51 routes and every account (see
 [Locked out by MFA enforcement misconfiguration](#locked-out-by-mfa-enforcement-misconfiguration)
 for the other recovery lever), so use it only when you cannot restore the
 authentication store or reset the affected account. Know its limits:
@@ -2102,13 +2102,13 @@ authentication store or reset the affected account. Know its limits:
   read. The two factor-credential routes (`POST /api/settings/mfa/recovery-codes` and
   `/disable`) ignore it too, with a window of at most 300 s.
 - **It also switches the binding check off, and does not fix a binding fault.** At a window of `0` or
-  less the 46 ordinary routes do not read the stored proof, so the factor-generation binding is not
+  less the 51 ordinary routes do not read the stored proof, so the factor-generation binding is not
   applied to them either; that stops them answering `503` for a failing binding only by turning the
   control off for them. Approvals, the two factor-credential routes and JIT elevation still answer
   `503` in that state, so the lever is not a remedy for
   [MFA binding enforcement failed](#mfa-binding-enforcement-failed): repair the trigger instead.
 - **SAML sessions pass too.** The window check precedes the SAML denial, so while
-  the window is `0` or less a SAML session reaches the 46 ordinary central routes instead of
+  the window is `0` or less a SAML session reaches the 51 ordinary central routes instead of
   getting its `403` (the two factor-credential routes, recovery-code regeneration and MFA disable,
   ignore the lever and refuse every non-local session), except approve and reject (`POST /api/approvals/{id}/approve` and
   `/reject`), which keep their own gate whatever this value is (next bullet).
