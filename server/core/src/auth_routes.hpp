@@ -132,8 +132,8 @@ enum class PasswordCheckOutcome : std::uint8_t {
     /// `AuthManager::verify_password`'s row-locked recheck). A non-zero (or
     /// unknown) failure counter was given back (and audited when it was non-zero).
     kVerified,
-    /// The account is currently locked: PBKDF2 skipped, nothing audited (the
-    /// metric + rate-limited log line are the per-attempt signal; the
+    /// This source, or the account for an unrecognised source, is locked: PBKDF2 skipped,
+    /// nothing audited (the metric + rate-limited log line are the per-attempt signal; the
     /// once-per-lock `auth.lockout.applied` row is the durable evidence).
     kLocked,
     /// The caller's `pre_verify_gate` refused (it has already written the
@@ -1623,8 +1623,8 @@ private:
     // There is NO per-process lock in the login path. The check-then-act lockout race (a
     // synchronized burst for ONE username all passing a stale pre-check) is closed in the
     // database: `AuthDB::reserve_password_attempt` counts the attempt under the account's row
-    // lock BEFORE the hash runs, so at most `threshold` attempts per account ever verify, across
-    // replicas. The only waits left are the non-blocking PBKDF2 lane slots and one bounded
+    // lock BEFORE the hash runs, per source address and per account (#10879), across replicas.
+    // The only waits left are the non-blocking PBKDF2 lane slots and one bounded
     // row-lock wait (`AuthDB`'s lock_timeout, mapped to a 503). The per-source lane budgets are
     // still per process.
     /// The break-glass arm state, cached (single flight, fail closed, a local monotonic arm
@@ -1713,6 +1713,10 @@ private:
                                  const std::string& role_str, const MfaReserved& r);
     /// Verified code / store outage: give the reservation back.
     void mfa_budget_refund(const std::string& username);
+
+    /// #10879: recognise this request's source for `username` once a password sign-in has
+    /// minted a session, so the account threshold does not refuse it. Set-and-proceed.
+    void mark_login_source_known(const std::string& username, const httplib::Request& req);
 };
 
 } // namespace yuzu::server

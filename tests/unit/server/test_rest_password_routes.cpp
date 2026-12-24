@@ -745,8 +745,9 @@ TEST_CASE("password routes: a wrong current password is lockout-accounted like /
     CHECK(h.has_audit("user.password_change", "denied", "wrong_current"));
     auto st = h.db->lockout_status("fred");
     REQUIRE(st.has_value());
-    CHECK(st->locked);
-    CHECK(h.metrics.counter("yuzu_auth_lockout_applied_total").value() == 1.0);
+    CHECK(st->locked_sources.size() == 1); // this source; the account threshold is far off
+    CHECK(h.metrics.counter("yuzu_auth_lockout_applied_total", {{"scope", "source"}}).value() ==
+          1.0);
 
     // Locked: even the CORRECT current password is refused, with the same
     // wire answer (no lock-state oracle) and PBKDF2 skipped.
@@ -755,7 +756,8 @@ TEST_CASE("password routes: a wrong current password is lockout-accounted like /
     CHECK(locked->status == 403);
     CHECK(error_message_of(*locked) == "current password is incorrect");
     CHECK(h.has_audit("user.password_change", "denied", "account_locked"));
-    CHECK(h.metrics.counter("yuzu_auth_lockout_blocked_total").value() == 1.0);
+    CHECK(h.metrics.counter("yuzu_auth_lockout_blocked_total", {{"scope", "source"}}).value() ==
+          1.0);
     CHECK(h.stored_hash("fred") == before);
 
     // An admin unlock (lockout cleared) lets the right password through, and
@@ -765,7 +767,8 @@ TEST_CASE("password routes: a wrong current password is lockout-accounted like /
     auto ok = h.change(kOld, kNew);
     REQUIRE(ok);
     CHECK(ok->status == 200);
-    CHECK(h.db->lockout_status("fred")->failed_count == 0);
+    // The success gives back its own source's attempt only; the slip made elsewhere stays.
+    CHECK(h.db->lockout_status("fred")->failed_count == 1);
 }
 
 TEST_CASE("password routes: a store fault or mid-verify credential change is a 503, never a strike",
@@ -1360,6 +1363,31 @@ TEST_CASE("password routes: admin reset succeeds, revokes the target's sessions,
     h.check_every_row_names("root");
     CHECK(h.changes("admin", "ok") == 1.0);
     h.check_never_echoed(*res, kNew);
+}
+
+TEST_CASE("password routes: admin reset forgets every source address, and one locked address "
+          "alone counts as a lockout cleared",
+          "[pg][rest][password][lockout]") {
+    yuzu::test::ApiTokenStorePg tokens;
+    PasswordRoutesHarness h;
+    h.token_store = tokens.get();
+    h.wire();
+    h.as_admin();
+    h.seed("lena", kOld, Role::user);
+    REQUIRE(h.db->mark_source_known("lena", "home").has_value());
+    for (int i = 0; i < 3; ++i)
+        REQUIRE(h.db->reserve_password_attempt("lena", "A", {3, 100, 3600}).has_value());
+    REQUIRE_FALSE(h.db->lockout_status("lena")->locked);
+
+    auto res = h.reset("lena", kNew);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    CHECK(data_of(*res)["lockout_cleared"] == true);
+    CHECK(h.db->lockout_status("lena")->locked_sources.empty());
+    // With the account at its threshold, the formerly recognised address is refused like any
+    // other.
+    REQUIRE(h.db->reserve_password_attempt("lena", "B", {1, 1, 3600}).has_value());
+    CHECK_FALSE(h.db->reserve_password_attempt("lena", "home", {1, 1, 3600})->reserved);
 }
 
 TEST_CASE("password routes: admin reset of a never-locked account reports lockout_cleared:false "

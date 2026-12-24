@@ -2702,11 +2702,11 @@ TEST_CASE("AuthDB login acquires fail closed as StoreBusy under pool saturation 
     REQUIRE_FALSE(clr.has_value());
     CHECK(clr.error() == AuthDBError::StoreBusy);
     // The #8215 reservation and its refund: the same single un-retried acquire, StoreBusy.
-    auto rsv = h.db.reserve_password_attempt("busy1", 5, 900);
+    auto rsv = h.db.reserve_password_attempt("busy1", "203.0.113.9", {5, 100, 900});
     REQUIRE_FALSE(rsv.has_value());
     CHECK(rsv.error() == AuthDBError::StoreBusy);
     CHECK(yuzu::server::is_store_unavailable(rsv.error()));
-    auto rfd = h.db.refund_password_attempt("busy1", 1, 5);
+    auto rfd = h.db.refund_password_attempt("busy1", "203.0.113.9", 1, {5, 100, 900});
     REQUIRE_FALSE(rfd.has_value());
     CHECK(rfd.error() == AuthDBError::StoreBusy);
 

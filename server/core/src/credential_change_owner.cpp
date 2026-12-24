@@ -18,6 +18,8 @@
 #include <yuzu/server/auth.hpp>    // AuthManager::constant_time_compare
 #include <yuzu/server/auth_db.hpp> // is_valid_username / is_valid_principal / kProvisioningSourceLocal
 
+#include "auth_db_sql_helpers.hpp"
+
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>
 
@@ -173,6 +175,14 @@ CredentialChangeOutcome CredentialChangeOwner::commit(const CredentialChangeRequ
                 err = "guarded credential UPDATE matched no row under its own row lock";
                 return false;
             }
+
+            // A rotated credential forgets every source: its count, lock and recognition
+            // (#10879). Under the row lock taken in (a).
+            const auto source_locked =
+                auth_sql::delete_source_rows_in_txn(c, req.username, err);
+            if (!source_locked)
+                return false;
+            was_locked = was_locked || *source_locked;
 
             // c. Every session of the account, durably (the count feeds the
             //    audit detail). The generation bump is NOT here — see e.

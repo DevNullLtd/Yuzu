@@ -646,7 +646,7 @@ public:
     ///
     /// Semantics (deliberate, do not "improve" without a fresh security
     /// review): clears `failed_login_count` / `last_failed_login_at` /
-    /// `locked_until` — a returning user must not inherit a stale lockout
+    /// `locked_until` and deletes the account's source-address rows — a returning user must not inherit a stale lockout
     /// from before they were deprovisioned. Does NOT touch
     /// `mfa_totp_secret` / MFA enrollment state — `remove_user` wiped that
     /// deliberately on deactivation (see its header comment) and this does
@@ -673,22 +673,20 @@ public:
     // ── Account-lockout Operations ───────────────────────────────────────
     //
     // SOC 2 CC6.3 — brute-force / credential-stuffing protection on the
-    // local-password login path. See `/auth-and-authz` skill gap matrix
-    // entry P0 #2 and docs/auth-architecture.md. Lockout state lives as
-    // three columns on `auth.users`: failed_login_count,
-    // last_failed_login_at, locked_until. A non-existent username has no
-    // row, so spraying random usernames cannot grow storage and cannot lock
-    // a non-existent account. Policy (threshold + window) is owned by the
-    // caller (ServerConfig) and passed in, so AuthDB stays policy-free and
-    // an operator can retune without a schema change. The lockout is
-    // temporary/auto-expiring (locked_until is a future timestamp), so it
-    // cannot be weaponised to permanently DoS a legitimate principal.
-    // `locked_until > now()` is evaluated in SQL, never a parsed string.
+    // local-password login path, in two tiers (#10879): per (account, source address) in
+    // `auth.login_source_attempts`, and per account in `auth.users` (failed_login_count,
+    // last_failed_login_at, locked_until). See docs/auth-architecture.md "Account lockout". A
+    // non-existent username has no row in either, so spraying random usernames cannot grow
+    // storage and cannot lock a non-existent account. Policy (thresholds + window) is owned by
+    // the caller (ServerConfig) and passed in, so AuthDB stays policy-free. Locks are temporary
+    // (locked_until is a future timestamp), evaluated in SQL against the database clock.
 
     struct LockoutStatus {
         bool locked{false};       // locked_until is set AND still in the future
         int failed_count{0};      // current consecutive-failure counter
         std::string locked_until; // UTC timestamp text, or "" when unlocked
+        /// The sources locked for this account now (`lockout_status` only; #10879).
+        std::vector<std::string> locked_sources;
     };
 
     struct LockoutRecord {
@@ -718,36 +716,69 @@ public:
     std::expected<LockoutRecord, AuthDBError>
     record_failed_login(const std::string& username, int threshold, int window_secs);
 
-    /// #8215 (PR A): the password twin of `MfaReservation`. `reserved == false`: the account was
-    /// already locked, nothing was spent and the caller MUST NOT verify. A zero-row answer (unknown
-    /// or inactive name) is `reserved == true`, `failed_count == 0`: no budget to spend.
-    struct PasswordReservation {
-        int failed_count{0};     // counter AFTER this reservation (0 for no such active user)
-        bool reserved{true};
-        bool locked{false};      // account is locked after this statement
-        bool just_locked{false}; // THIS statement armed the lock (reserved && locked), however far
-                                 // past the threshold the count already was
+    // ── Password attempt accounting: two tiers (#8215, #10879) ───────────
+    //
+    // Per (account, source): `auth.login_source_attempts`, locked at `source_threshold`.
+    // Per account: the `auth.users` columns, locked at `account_threshold`. An account lock
+    // refuses only sources not recognised for that account. Every write to a source row is made
+    // under the account's `auth.users` row lock.
+
+    /// A recognised address is one that completed a password sign-in within this many days.
+    static constexpr int kKnownSourceLifeDays = 30;
+    /// Recognised addresses kept per account.
+    static constexpr int kKnownSourcesPerUser = 16;
+
+    struct PasswordLockoutPolicy {
+        int source_threshold{5};
+        int account_threshold{100}; // must be >= source_threshold
+        int window_secs{900};       // lock duration and idle restart, both tiers
     };
 
-    /// RESERVE one password attempt BEFORE the password is verified: check and increment in ONE
-    /// statement under the row lock, DB clock, correct across replicas. The row-lock wait is
-    /// bounded (a short transaction-local `lock_timeout`; expiry is `RowLockTimeout`, an empty
-    /// lease `StoreBusy`). Refuses `threshold <= 0` / `window_secs <= 0`
-    /// (lockout off means the caller never reserves). ANY error means the attempt could not be
-    /// counted: the caller MUST NOT verify (fail closed, 503).
+    enum class LockScope : std::uint8_t { kNone, kSource, kAccount };
+
+    /// `reserved == false`: nothing was spent and the caller MUST NOT verify. A zero-row answer
+    /// (unknown or inactive name) is `reserved == true`, `failed_count == 0`: no budget to spend.
+    struct PasswordReservation {
+        int failed_count{0};    // this SOURCE's counter after the reservation; what a success refunds
+        int account_count{0};   // the account counter after the reservation
+        bool reserved{true};
+        LockScope refused{LockScope::kNone};
+        bool source_armed{false};  // THIS call armed the source lock
+        bool account_armed{false}; // THIS call armed the account lock
+    };
+
+    /// Which locks still stand after a refund.
+    struct PasswordRefund {
+        bool source_locked{false};
+        bool account_locked{false};
+    };
+
+    /// RESERVE one password attempt BEFORE the password is verified: both tiers are checked and
+    /// counted under the account's row lock, DB clock, correct across replicas. The row-lock wait
+    /// is bounded (a short transaction-local `lock_timeout`; expiry is `RowLockTimeout`, an empty
+    /// lease `StoreBusy`). Refuses a threshold or window <= 0 and an account threshold below the
+    /// source threshold (lockout off means the caller never reserves). ANY error means the
+    /// attempt could not be counted: the caller MUST NOT verify (fail closed, 503).
     std::expected<PasswordReservation, AuthDBError>
-    reserve_password_attempt(const std::string& username, int threshold, int window_secs);
+    reserve_password_attempt(const std::string& username, const std::string& source,
+                             const PasswordLockoutPolicy& policy);
 
     /// Give back a reservation after the password verified (or a store fault that proved nothing):
-    /// subtracts `count` (what `reserve_password_attempt` returned for a verified password, 1 for a
-    /// fault), never resets, clamps at 0, and lifts the lock only if the result is under the
-    /// threshold. A failed or lost refund leaves a correct-password attempt counted (errs toward
-    /// counting).
-    std::expected<void, AuthDBError> refund_password_attempt(const std::string& username,
-                                                             int count, int threshold);
+    /// subtracts `count` (the source count the reserve returned for a verified password, 1 for a
+    /// fault) from the source, and what the source lost from the account. Never resets, clamps at
+    /// 0, lifts a lock only when its count is under its threshold. A failed or lost refund leaves
+    /// a correct-password attempt counted (errs toward counting).
+    std::expected<PasswordRefund, AuthDBError>
+    refund_password_attempt(const std::string& username, const std::string& source, int count,
+                            const PasswordLockoutPolicy& policy);
 
-    /// Clear lockout state on a successful login or admin unlock. Resets the
-    /// counter to 0 and NULLs both timestamps. Idempotent; no-op on absent
+    /// Recognise `source` for `username` after a password sign-in minted a session, keeping the
+    /// newest `kKnownSourcesPerUser`. `unattributed` is never recognised.
+    std::expected<void, AuthDBError> mark_source_known(const std::string& username,
+                                                       const std::string& source);
+
+    /// Clear lockout state (test and admin seam). Resets the account counter and every source
+    /// count and lock, keeping recognised addresses. Idempotent; no-op on absent
     /// rows. Returns InvalidUsername for malformed input.
     std::expected<void, AuthDBError> clear_failed_logins(const std::string& username);
 
@@ -784,8 +815,9 @@ public:
     /// refund errs toward counting.
     std::expected<void, AuthDBError> refund_mfa_attempt(const std::string& username, int threshold);
 
-    /// Operator unlock: clear the password-lockout columns AND the MFA failure budget in ONE
-    /// statement (no window where one is lifted and the other is not). Idempotent.
+    /// Operator unlock: clear the account columns, every source count and lock AND the MFA failure
+    /// budget in ONE transaction (no window where one is lifted and another is not). Recognised
+    /// addresses are kept. Idempotent.
     std::expected<void, AuthDBError> clear_account_lockouts(const std::string& username);
 
     /// Reset the MFA failure budget (a verified second factor). Idempotent.
@@ -1275,6 +1307,16 @@ private:
 /// Validate username format.
 /// Rules: 1-64 chars, alphanumeric + . _ - only, no ':' (config injection).
 bool is_valid_username(const std::string& username);
+
+/// Why the account-lockout flags cannot be served, or nullopt. `source_threshold` 0 turns
+/// lockout off, and the account threshold is then unused.
+inline std::optional<std::string> account_lockout_config_error(int source_threshold,
+                                                               int account_threshold) {
+    if (source_threshold <= 0 || account_threshold >= source_threshold)
+        return std::nullopt;
+    return "--auth-lockout-account-threshold (" + std::to_string(account_threshold) +
+           ") must be at least --auth-lockout-threshold (" + std::to_string(source_threshold) + ")";
+}
 
 /// True iff `username` begins with a reserved SSO-principal or engine-
 /// principal namespace prefix (`oidc:`, `saml:`, `ad:`, `engine:`; case-
