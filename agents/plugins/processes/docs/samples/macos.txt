@@ -1,4 +1,4 @@
-captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders · leg-hash 85509cd48634
+captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-24, euid 501, with a home-directory path replaced by a placeholder · leg-hash 85509cd48634
 == action=list
 proc|1|/sbin/launchd
 proc|399|/usr/libexec/logd
@@ -2468,4 +2468,12 @@ proc|1|/sbin/launchd
 == action=detail pid=3828
 process|3828|3813|plugin-capture|1000|jsmith|ok|1000|1797508592971|0|running|2654735|41664512|13435432|2|3|34177024|0|3800|0|unsupported|unsupported|arm64|43341415393751|||||||||||
 summary||||||||||||||||||||||||complete||874|1|1|0|0|0|0|0|0
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=open_files pid=69654
+descriptor|69654|0|device|/dev/null|linked||none||||||||||||||
+descriptor|69654|1|file|/Users/jsmith/work/capture.log|linked|9668450724d8550fa6a581777f05d393783a80ef5b7700dd0aba031e41b50b1c|none||||||||||||||
+descriptor|69654|2|file|/Users/jsmith/work/capture.log|linked|9668450724d8550fa6a581777f05d393783a80ef5b7700dd0aba031e41b50b1c|none||||||||||||||
+descriptor|69654|3|file|/private/etc/hosts|linked|c7dd0e2ed261ce76d76f852596c5b54026b9a894fa481381ffd399b556c0e2da|none||||||||||||||
+summary||||||||||||||complete||1|0|4|0|0|0
 [result_status] UNDECLARED / UNKNOWN / 
