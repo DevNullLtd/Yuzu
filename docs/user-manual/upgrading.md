@@ -192,6 +192,12 @@ turn the prune off. What this build does:
   same key with another payload is `key_conflict`. No sooner than 210 days after the request
   ended the key is free again; the hourly pass, a declined pass or a backlog can make it later. A
   read of a deleted request by its id answers not found (`404` over REST).
+- **Payload digest:** the digest kept on the request row and the dedup record is a SHA-256 with no
+  secret key, over the pack, its version and digest, the definition, the connection, the registry
+  version and the values. A reader of the database or of a backup who already holds a candidate set
+  of values can check whether it matches, so for a short or guessable value the digest is not a
+  pseudonym. This is a design limit: keep database and backup access to the people who may see the
+  values themselves. Keying the digest is tracked in #10961.
 - **The first passes can decline.** The prune keeps a stored clock reading and declines a pass,
   with a warning in the log, when it has none and requests are already old enough to delete. So
   the first pass that finds requests due deletes nothing; the next hourly pass

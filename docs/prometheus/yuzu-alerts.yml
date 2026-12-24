@@ -10703,7 +10703,7 @@ groups:
       - alert: YuzuOutboundRetentionDeclined
         # A retention pass declined to run because the clock reading was not trusted
         # (declined_clock) or the pass has no anchor yet (declined_bootstrap). A declined pass
-        # removes nothing, deletes nothing and changes no row, and the next pass with the same
+        # removes, deletes or changes no request row, and the next pass with the same
         # facts runs. Informational: a declined pass is the guard working.
         expr: |
           sum by (job) (increase(yuzu_server_outbound_retention_passes_total{result=~"declined_.*"}[24h])) > 0
@@ -10745,15 +10745,15 @@ groups:
 
       - alert: YuzuOutboundRetentionLockHeld
         # A retention pass waited on a database lock for longer than its bound and gave up
-        # (result="lock_held"): another session holds a lock on the table. The pass is rolled
-        # back whole, so it removes, deletes or changes nothing, and is retried on the next hourly
-        # tick. One occurrence is routine, and a second replica overlapping the first does not
-        # count here at all (that is result="skipped_lock", which is not read). A drain ends at
-        # its first failed pass, so one replica records at most one such result an hour for a
-        # target. The rule sums over replicas, so the per-hour reasoning holds per replica: with
-        # one blocked replica, at least five in six hours means nearly every hourly pass of that
-        # target on it is failing for the same reason, and with several blocked replicas the
-        # rule fires sooner (two replicas blocked three times each in six hours also fire it).
+        # (result="lock_held"): another session holds a lock on the table. The pass is rolled back
+        # whole, so it removes, deletes or changes no request row, and is retried on the next hourly
+        # tick. One occurrence is routine, and a second replica overlapping the first does not count
+        # here at all (that is result="skipped_lock", which is not read). A drain ends at its first
+        # failed pass, so one replica records at most one such result an hour for a target. The rule
+        # sums over replicas, so the per-hour reasoning holds per replica: with one blocked replica,
+        # at least five in six hours means nearly every hourly pass of that target on it is failing
+        # for the same reason, and with several blocked replicas the rule fires sooner (two replicas
+        # blocked three times each in six hours also fire it).
         expr: |
           sum by (job, target) (increase(yuzu_server_outbound_retention_passes_total{result="lock_held"}[6h])) >= 5
         for: 0m

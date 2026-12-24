@@ -243,7 +243,7 @@ public:
     /// variables more than kPayloadOverdueAfter after they ended; each read is separate, and a
     /// read that fails leaves its own gauge as it was: a store that is not open or a pool that
     /// times out counts the read-degrade counter and logs nothing, and a query error counts it and
-    /// logs a warning). The periodic refresh
+    /// logs a line: a warning for the overdue read, an error for the others). The periodic refresh
     /// (refresh_liveness_gauges) and the retention pass call it, the pass after it has deleted
     /// rows, because the gauges of the ended states fall then. The writes of this store do not:
     /// they refresh only the queued states (see refresh_queued_gauges), so the gauge of an ended

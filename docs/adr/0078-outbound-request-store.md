@@ -89,7 +89,9 @@ tracked in #10780 and #10950.
    outcome, reason, vendor reference, submitter, token id, caller key, connection, definition,
    payload digest or attempt records. The identity fields and the digest are kept on purpose: the
    audit store keeps its own rows that name the submitter and the connection, under its own
-   retention, and the dedup answer needs the digest. At 180 days the request row, with its attempt records, is deleted (the foreign key from
+   retention, and the dedup answer needs the digest. The digest has no secret key, so a reader of
+   the database or a backup who holds a candidate set of values can confirm a match; access to the
+   database and its backups is the control, and keying the digest is tracked in #10961. At 180 days the request row, with its attempt records, is deleted (the foreign key from
    `attempt` to `request` cascades). A request in `pending`, `sending`, `retry_wait` or
    `needs_resolution` is never selected by either stage, at any age. An ended request whose audit row
    is still owed (`audit_owed` or `submit_audit_owed`) is not selected by the delete stage until the
