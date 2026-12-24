@@ -407,18 +407,22 @@ struct UpdateRow {
     return out;
 }
 
-/// The Linux answer: every installed package, or one sentinel row naming why not. A read that
-/// failed is CONSTRAINED and PARTIAL with the reader's own token; no database at all is
+/// The Linux answer: every installed package, or one sentinel row naming why not. A read that did
+/// not complete is CONSTRAINED and PARTIAL with `pkgdb:<bounded cause>` (ADR-3008 D4); a completed
+/// read that failed is CONSTRAINED and PARTIAL with the reader's own token; no database at all is
 /// UNAVAILABLE. Never a list a failed read cut short.
 [[nodiscard]] inline InstalledAnswer installed_answer_linux(const yuzu::agent::PackageChangesRead& read) {
     InstalledAnswer out;
-    if (!read.failure.empty()) {
+    const std::string failure =
+        read.status != yuzu::agent::BoundedStatus::Completed
+            ? std::format("pkgdb:{}", yuzu::agent::bounded_cause(read.status))
+            : read.failure;
+    if (!failure.empty()) {
         out.report_status = true;
         out.status = YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
-        out.provenance = "windows_updates:" + read.failure;
-        out.lines.push_back(
-            installed_sentinel("package", "package database unavailable: " + read.failure));
+        out.provenance = "windows_updates:" + failure;
+        out.lines.push_back(installed_sentinel("package", "package database unavailable: " + failure));
     } else if (read.ecosystem != "dpkg" && read.ecosystem != "rpm") {
         out.report_status = true;
         out.status = YUZU_RESULT_STATUS_UNAVAILABLE;

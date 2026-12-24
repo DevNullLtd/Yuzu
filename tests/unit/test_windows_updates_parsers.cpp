@@ -449,6 +449,34 @@ TEST_CASE("installed_answer_linux: rows, a failed read, no database", "[windows_
     REQUIRE(bad.lines.size() == 1);
     CHECK(bad.lines[0] == "package|none|package database unavailable: dpkg_list:unreadable|-|-");
 
+    // A read that did not complete names its bounded cause, whatever token the unit wrote beside it.
+    struct Incomplete {
+        BoundedStatus status;
+        const char* cause;
+    };
+    const Incomplete incomplete_reads[] = {{BoundedStatus::TimedOut, "deadline_exceeded"},
+                                           {BoundedStatus::Busy, "call_in_progress"},
+                                           {BoundedStatus::Abandoned, "abandoned_call_pending"},
+                                           {BoundedStatus::Rejected, "deadline_exceeded"}};
+    for (const auto& c : incomplete_reads) {
+        yuzu::agent::PackageChangesRead incomplete;
+        incomplete.status = c.status;
+        incomplete.failure = "pkgdb:busy";
+        const auto a = installed_answer_linux(incomplete);
+        CHECK(a.status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(a.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        CHECK(a.provenance == std::string("windows_updates:pkgdb:") + c.cause);
+        CHECK(yuzu::agent::carries_bounded_cause(a.provenance));
+        REQUIRE(a.lines.size() == 1);
+        CHECK(a.lines[0] ==
+              std::string("package|none|package database unavailable: pkgdb:") + c.cause + "|-|-");
+    }
+
+    // A read that never ran (the default answer) is a failed read, never "no database".
+    const auto unset = installed_answer_linux(yuzu::agent::PackageChangesRead{});
+    CHECK(unset.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(unset.provenance == "windows_updates:pkgdb:deadline_exceeded");
+
     const auto none = installed_answer_linux(packages_of("none", {}));
     CHECK(none.status == YUZU_RESULT_STATUS_UNAVAILABLE);
     CHECK(none.provenance == "windows_updates:pkgdb:no_database");
