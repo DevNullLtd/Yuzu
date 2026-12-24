@@ -87,10 +87,15 @@ MUTANTS = [
         ("\"AND state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation\"",
          "\"AND state = 'needs_resolution' AND $2::integer = $2::integer RETURNING state, generation\"")]),
     ("08-generation-not-incremented", STORE, [
-        ("\"generation = generation + 1, attempt_token = NULL", "\"generation = generation, attempt_token = NULL")]),
+        # The replay statement has the same text one indent deeper, so the anchor starts at the
+        # line break and the 8-space indent of the send-again statement.
+        ("outcome_reason = $3, \"\n        \"generation = generation + 1, attempt_token = NULL",
+         "outcome_reason = $3, \"\n        \"generation = generation, attempt_token = NULL")]),
     ("09-expires-at-not-reset", STORE, [
-        ("next_attempt_at = now(), expires_at = now() + make_interval(secs => \"",
-         "next_attempt_at = now(), expires_at = expires_at - make_interval(secs => \"")]),
+        # The replay statement continues with `AND state = 'dead'` on the line after this one; the
+        # send-again statement ends that line at `AND`.
+        ("next_attempt_at = now(), expires_at = now() + make_interval(secs => \"\n        \"$4::double precision), updated_at = now() WHERE id = $1::uuid AND \"",
+         "next_attempt_at = now(), expires_at = expires_at - make_interval(secs => \"\n        \"$4::double precision), updated_at = now() WHERE id = $1::uuid AND \"")]),
     # Not a mutant: dropping "attempt_token = NULL, claim_expires_at = NULL" from the send-again
     # UPDATE changes nothing observable. The statement only matches `needs_resolution` rows, and
     # the schema constraint request_sending_has_claim already forces a NULL token and claim on

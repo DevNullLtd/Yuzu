@@ -25,11 +25,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -217,6 +219,15 @@ struct Fixture {
         return id;
     }
 };
+
+// Whether a replay changed the row. A store error fails the case here, instead of aborting the
+// binary on a dereference of an error result.
+bool replay_applied(const Fixture& f, std::string_view id, std::int32_t attempt_no,
+                    std::chrono::seconds ttl) {
+    const auto out = f.store->replay_dead(id, attempt_no, ttl);
+    REQUIRE(out.has_value());
+    return out->applied;
+}
 
 } // namespace
 
@@ -766,19 +777,20 @@ TEST_CASE("request store[pg]: replay works only on a dead request with the attem
     // ended states other than dead are refused, and nothing about them changes. (The two that need
     // a claim are made first, while each is the only request waiting.)
     const auto held = f.needs_resolution("k-guard-held");
-    CHECK_FALSE(f.store->replay_dead(held, 1, kDefaultTtl)->applied);
+    CHECK_FALSE(replay_applied(f, held, 1, kDefaultTtl));
     CHECK(f.column(held, "state") == "needs_resolution");
     CHECK(f.column(held, "generation") == "1");
 
     const auto sending = f.enqueue("k-guard-sending");
     const auto claimed = f.claim();
     REQUIRE(claimed.id == sending);
-    CHECK_FALSE(f.store->replay_dead(sending, 1, kDefaultTtl)->applied);
+    CHECK_FALSE(replay_applied(f, sending, 1, kDefaultTtl));
     CHECK(f.column(sending, "state") == "sending");
+    REQUIRE(claimed.attempt_token.has_value());
     CHECK(f.column(sending, "attempt_token") == *claimed.attempt_token);
 
     const auto pending = f.enqueue("k-guard-pending");
-    CHECK_FALSE(f.store->replay_dead(pending, 0, kDefaultTtl)->applied);
+    CHECK_FALSE(replay_applied(f, pending, 0, kDefaultTtl));
     CHECK(f.column(pending, "state") == "pending");
     CHECK(f.column(pending, "generation") == "1");
 
@@ -786,14 +798,14 @@ TEST_CASE("request store[pg]: replay works only on a dead request with the attem
         const auto other = f.enqueue(std::string{"k-guard-"} + state);
         f.sql(std::string{"UPDATE outbound_request_store.request SET state = '"} + state +
               "', outcome_reason = 'x' WHERE id = '" + other + "'");
-        CHECK_FALSE(f.store->replay_dead(other, 0, kDefaultTtl)->applied);
+        CHECK_FALSE(replay_applied(f, other, 0, kDefaultTtl));
         CHECK(f.column(other, "state") == state);
         CHECK(f.column(other, "generation") == "1");
     }
 
     // A replayed request is `pending` and is not replayed a second time.
-    CHECK(f.store->replay_dead(id, 2, kDefaultTtl)->applied);
-    CHECK_FALSE(f.store->replay_dead(id, 2, kDefaultTtl)->applied);
+    CHECK(replay_applied(f, id, 2, kDefaultTtl));
+    CHECK_FALSE(replay_applied(f, id, 2, kDefaultTtl));
     CHECK(f.column(id, "generation") == "2");
 
     // Arguments the store refuses before it runs a statement, and an unknown id.

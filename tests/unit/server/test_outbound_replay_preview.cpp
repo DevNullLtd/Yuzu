@@ -338,7 +338,9 @@ TEST_CASE("preview: each refusal, in the order the sender would give them", "[ou
 
 TEST_CASE("preview: a paused connection is shown, not refused", "[outbound_replay]") {
     Fixture f;
-    const std::string unpaused_token = f.preview()->preview_token;
+    const auto unpaused = f.preview();
+    REQUIRE(unpaused.has_value());
+    const std::string unpaused_token = unpaused->preview_token;
     f.connection.paused = true;
     const auto p = f.preview();
     REQUIRE(p.has_value());
