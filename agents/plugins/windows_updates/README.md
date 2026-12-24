@@ -44,8 +44,8 @@ anything the source does not hold. Date rules: `install_date` is ISO 8601 UTC
 (`YYYY-MM-DDTHH:MM:SSZ`), `YYYY-MM-DD` where the source holds only a date (a QFE hotfix), or `-` where
 the source holds none or holds one this plugin cannot read as a date. On Linux the rpm date is the
 package header's install time; the dpkg database holds no install time, so the date is the modification
-time of the package's `info/<name>.list` file, which dpkg writes when it unpacks the package (a missing,
-non-regular or symlinked list file gives `-`, and the row is kept). Windows history rows come first,
+time of the package's `info/<name>.list` file, which may differ from the time of the install or upgrade
+(a missing, non-regular or symlinked list file gives `-`, and the row is kept). Windows history rows come first,
 newest first; macOS and Linux rows are newest first, undated rows last.
 
 ```mermaid
@@ -130,7 +130,7 @@ placeholder.
 |---|---|---|---|---|---|
 | `identifier` | string | - | Windows, Linux, macOS | `KB5122385` | The updated item's identifier: the KB number on Windows (the update's id when its title names none, or - when it has neither), the package name on Linux, the update or app name on macOS. Values: free text. |
 | `description` | string | - | Windows, Linux, macOS | `2026-09 Cumulative Update for Windows 11 (KB5122385)` | What the item is: the update title on Windows, the package version on Linux (rpm: epoch:version-release), the installed version on macOS. Values: free text or empty. |
-| `install_date` | string | - | Windows, Linux, macOS | `2026-09-01T10:22:31Z` | When the item was installed or last changed, as ISO 8601 UTC (YYYY-MM-DDTHH:MM:SSZ), a bare date (YYYY-MM-DD) where the source holds only a date, or - when the source gives none. Windows: the update history's date, or the QFE InstalledOn date. Linux: rpm's install time, or the modification time of dpkg's package list file (the last install or upgrade of that package; a restored or imaged system carries the image's times). macOS: the install history's date. Removals are not rows. |
+| `install_date` | string | - | Windows, Linux, macOS | `2026-09-01T10:22:31Z` | When the item was installed or last changed, as ISO 8601 UTC (YYYY-MM-DDTHH:MM:SSZ), a bare date (YYYY-MM-DD) where the source holds only a date, or - when the source gives none. Windows: the update history's date, or the QFE InstalledOn date. Linux: rpm's install time, or the modification time of dpkg's package list file (which may differ from the time of the install or upgrade; a restored or imaged system carries the image's times). macOS: the install history's date. Removals are not rows. |
 | `source` | string | - | Windows, Linux, macOS | `wua_history` | Where the row came from. Windows: wua_history or qfe. Linux: dpkg or rpm. macOS: install_history. A row whose identifier is none is the one row a failed or empty read writes in place of data. Values: wua_history, qfe, dpkg, rpm, install_history. |
 
 **`device.windows_updates.missing` — `title|severity`**
@@ -370,8 +370,8 @@ summary|targets_tested|2|targets_reachable|2|targets_failed|0
    and macOS and three fields on Windows; `installed` is the one five-cell shape on every OS.
 3. **A row is evidence of what the source holds, not of what is installed now.** The Windows update
    history lists installations that a later removal may have undone, and the QFE list is the servicing
-   stack's own view; a Linux row dated from a dpkg `.list` file's modification time is the time the
-   package was last unpacked or its file list was rewritten. A date of `-` means the source held none,
+   stack's own view; a Linux row dated from a dpkg `.list` file's modification time is that file's
+   modification time, which may differ from the time of the install or upgrade. A date of `-` means the source held none,
    not that the item is undated in fact. An empty answer is a sentinel row saying no history was
    reported, never a statement that nothing is installed.
 4. **The `raw_sockets` mechanism name is ordinary TCP, not `SOCK_RAW`.** `test_dns`/`test_tcp`

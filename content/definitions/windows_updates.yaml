@@ -18,8 +18,8 @@ metadata:
     first, capped at 2000 entries) plus the Win32_QuickFixEngineering rows
     the history does not list; when one source fails the other's rows are
     returned and the result status names the failed source. Linux: every
-    package of the dpkg or rpm database with the time it was last installed
-    or upgraded, newest first. macOS: the install history that
+    package of the dpkg or rpm database with its rpm install time or the
+    modification time of its dpkg list file, newest first. macOS: the install history that
     system_profiler reports, newest first, capped at 2000 entries.
   tags: [updates, patching, compliance, inventory]
 
@@ -53,7 +53,7 @@ spec:
       - name: install_date
         type: string
         description: >-
-          When the item was installed or last changed, as ISO 8601 UTC (YYYY-MM-DDTHH:MM:SSZ), a bare date (YYYY-MM-DD) where the source holds only a date, or - when the source gives none. Windows: the update history's date, or the QFE InstalledOn date. Linux: rpm's install time, or the modification time of dpkg's package list file (the last install or upgrade of that package; a restored or imaged system carries the image's times). macOS: the install history's date. Removals are not rows.
+          When the item was installed or last changed, as ISO 8601 UTC (YYYY-MM-DDTHH:MM:SSZ), a bare date (YYYY-MM-DD) where the source holds only a date, or - when the source gives none. Windows: the update history's date, or the QFE InstalledOn date. Linux: rpm's install time, or the modification time of dpkg's package list file (which may differ from the time of the install or upgrade; a restored or imaged system carries the image's times). macOS: the install history's date. Removals are not rows.
         example: "2026-09-01T10:22:31Z"
         platforms: [windows, linux, darwin]
       - name: source
