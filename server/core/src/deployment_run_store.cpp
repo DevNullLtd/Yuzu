@@ -455,8 +455,11 @@ DeploymentRunStore::claim_for_stage(const std::string& deployment_id,
     if (!open_ || deployment_id.empty() || candidates.empty())
         return {};
     auto lease = pool_.try_acquire_for(kWriteTimeout);
-    if (!lease)
+    if (!lease) {
+        spdlog::warn("DeploymentRunStore: claim_for_stage: no database connection (dep={})",
+                     deployment_id);
         return {};
+    }
     pg::PgResult res = pg::exec_params(
         lease.get(),
         "WITH tok AS (SELECT nextval('deployment_run_store.deployment_claim_token_seq') AS v) "
@@ -481,8 +484,11 @@ DeploymentRunStore::claim_for_exec(const std::string& deployment_id,
     if (!open_ || deployment_id.empty() || candidates.empty())
         return {};
     auto lease = pool_.try_acquire_for(kWriteTimeout);
-    if (!lease)
+    if (!lease) {
+        spdlog::warn("DeploymentRunStore: claim_for_exec: no database connection (dep={})",
+                     deployment_id);
         return {};
+    }
     // THE execute-once CAS: only rows still in 'staged' transition + are RETURNED;
     // a concurrent / post-restart advance matches zero for an already-claimed row.
     pg::PgResult res = pg::exec_params(

@@ -73,7 +73,7 @@ void settle_unsent(const EngineDeps& deps, const std::string& deployment_id,
         return;
     if (deps.owed_reverts == nullptr || claim_token == 0) {
         spdlog::error("deployment {}: could not settle {} unsent {} claim(s); not retried "
-                      "(no claim token or no retry list)",
+                      "(no claim token, or no pending-retry record)",
                       deployment_id, transitions.size(), phase_label);
         return;
     }
@@ -142,6 +142,12 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
         // a row back, the owed revert no longer matches that row, so it never undoes a sent claim.
         if (outcome.sent == 0)
             settle_unsent(deps, deployment_id, phase_label, std::move(revert), claim_token);
+        else
+            // Not expected: these causes refuse the whole batch before any send. The rows are
+            // left claimed (never reverted after a send), so say so.
+            spdlog::error("deployment {}: {} batch refused as a whole but {} device(s) were sent; "
+                          "the claimed rows are left as they are",
+                          deployment_id, phase_label, outcome.sent);
         return;
     }
 
@@ -355,7 +361,8 @@ AdvanceResult advance(const EngineDeps& deps, const std::string& deployment_id,
         auto owed = deps.owed_reverts->take(deployment_id);
         if (!owed.empty()) {
             if (deps.store->apply_results(deployment_id, owed)) {
-                spdlog::info("deployment {}: settled {} unsent claim(s) owed by an earlier advance",
+                spdlog::info("deployment {}: wrote {} owed settlement(s) of unsent claims from an earlier "
+                             "advance (a row its claim no longer holds is left as it is)",
                              deployment_id, owed.size());
             } else {
                 spdlog::warn("deployment {}: still could not settle {} unsent claim(s); retrying "
