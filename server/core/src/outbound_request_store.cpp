@@ -813,8 +813,8 @@ constexpr const char* kOrderingSequenceMoveSql =
 /// backward, and a sequence that is already ahead is left as it is.
 ///
 /// The move runs under the enqueue lock, so no enqueue takes a number between the read and the
-/// move. `moved` is set, with the next number before and after, only when the sequence moved and
-/// the transaction committed. False means the statement failed or the state read was not what the
+/// move. `moved`, with the next number before and after, is meaningful only when the function
+/// returns true. False means a statement or the commit failed, or the state read was not what the
 /// schema promises: the store must not open.
 bool bring_ordering_sequence_forward(pg::PgPool& pool, bool& moved, std::int64_t& next_before,
                                      std::int64_t& next_after) {

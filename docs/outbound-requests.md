@@ -50,7 +50,7 @@ tokens are refused.
 | `pack` | yes | the pack name |
 | `definition_id` | yes | the request definition in that pack; it must be on the connection's allowed list |
 | `variables` | yes | an object of string values, as the definition declares them (at most the definition's limit; may be empty) |
-| `caller_key` | no | 1 to 128 characters of letters, digits and `. _ : -` (see below) |
+| `caller_key` | no, but required when `ordering_key` is sent | 1 to 128 characters of letters, digits and `. _ : -` (see below) |
 | `ordering_key` | no | 1 to 128 characters of letters, digits and `. _ : -`: requests that share it are sent in the order they were queued (see [Ordering key](#ordering-key)) |
 | `ttl_seconds` | no | lifetime in seconds as an integer, 1 second to 7 days (default 24 hours) |
 
