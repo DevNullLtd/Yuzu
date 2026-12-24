@@ -35,14 +35,17 @@ BaselineOpResult store_unavailable() {
                   std::string(kBaselineStoreUnavailableMessage));
 }
 
-// A write refused by the store: the name collision and the stale version token are their own
-// statuses, every other refusal is a store failure. The text is the store's, unmodified.
+// A write refused by the store: the name collision, the stale version token and the transaction
+// whose outcome is not confirmed are their own statuses, every other refusal is a store failure.
+// The text is the store's, unmodified.
 BaselineOpResult write_refused(std::string error) {
     auto status = BaselineOpStatus::StoreFailure;
     if (is_conflict_error(error))
         status = BaselineOpStatus::Conflict;
     else if (error.starts_with(kBaselineStalePrefix))
         status = BaselineOpStatus::PreconditionFailed;
+    else if (error.starts_with(kBaselineOutcomeUnconfirmedPrefix))
+        status = BaselineOpStatus::OutcomeUnconfirmed;
     return refuse(status, std::move(error));
 }
 
@@ -213,18 +216,19 @@ BaselineOpResult update_baseline(const BaselineOpsDeps& d, const std::string& ba
     if (!actor)
         return std::move(actor.error());
 
-    // One transaction: only what the caller sent is written (an absent name or description leaves
-    // its column alone, so an update never writes back a value it read), the optional version
-    // compare is part of that write, and the member replace is in the same transaction, so a
-    // refused or failed update leaves the name, the description and the members as they were.
+    // One transaction: an update writes only the columns the request sends (an absent name or
+    // description leaves its column alone), the optional version compare is part of that write,
+    // and the member replace is in the same transaction, so a refused or failed update leaves the
+    // name, the description and the members as they were. The name the row held when the write
+    // took it comes back from that same transaction.
     auto written = d.baselines->update_baseline_atomic(baseline_id, in.name, in.description,
                                                       *actor, members, in.expected_updated_at);
     if (!written)
         return write_refused(std::move(written.error()));
     BaselineOpResult r;
     r.baseline_id = baseline_id;
-    r.prev_name = b->name;
-    r.name = in.name ? *in.name : b->name;
+    r.prev_name = written->prev_name;
+    r.name = in.name ? *in.name : written->prev_name;
     r.was_deployed = written->deployed;
     if (members)
         note_members_written(r, *members);
@@ -504,8 +508,8 @@ std::optional<BaselineFailure> baseline_failure(BaselineSurface surface, Baselin
             f.remediation = "correct the request and resend";
             f.audit_detail = "invalid request";
         } else {
-            f.remediation = rest ? "create the Guards first (POST /api/v1/guaranteed-state/rules) or "
-                                   "remove them from member_rule_ids"
+            f.remediation = rest ? "create the Guards first (POST /api/v1/guaranteed-state/rules) "
+                                   "or remove them from member_rule_ids"
                                  : "create the Guards first (create_guardian_rule) or remove them "
                                    "from member_rule_ids";
             f.audit_detail =
@@ -532,9 +536,23 @@ std::optional<BaselineFailure> baseline_failure(BaselineSurface surface, Baselin
     case BaselineOpStatus::Conflict:
         f.kind = BaselineFailureKind::Conflict;
         f.message = std::string(strip_conflict_prefix(result.error));
-        f.remediation = "choose a name no other Baseline uses";
+        f.remediation = rest ? "choose a name no other Baseline uses; if you just created it, "
+                               "read it with GET /api/v1/guaranteed-state/baselines"
+                             : "choose a name no other Baseline uses; if you just created it, read "
+                               "it with list_guardian_baselines";
         f.audit_result = "failure";
         f.audit_detail = "name conflict";
+        return f;
+    case BaselineOpStatus::OutcomeUnconfirmed:
+        f.kind = BaselineFailureKind::OutcomeUnconfirmed;
+        f.message = "the outcome is not confirmed; read the Baseline before repeating";
+        f.remediation = rest ? "read the Baseline with GET "
+                               "/api/v1/guaranteed-state/baselines/{baseline_id}, then repeat the "
+                               "PUT only if the change is not there"
+                             : "read the Baseline with get_guardian_baseline, then repeat the call "
+                               "only if the change is not there";
+        f.audit_result = "failure";
+        f.audit_detail = "outcome unconfirmed";
         return f;
     case BaselineOpStatus::StoreFailure:
         if (!create && result.error.starts_with(kBaselineRowGonePrefix)) {

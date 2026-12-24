@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -296,7 +297,8 @@ TEST_CASE("baseline_op_status_name gives each status its own token",
     for (auto s :
          {Status::Ok, Status::StoreUnavailable, Status::ReadDegraded, Status::MemberReadDegraded,
           Status::NotFound, Status::Invalid, Status::Conflict, Status::StoreFailure,
-          Status::MembersFailedAfterWrite, Status::ActorUnavailable, Status::AuditRefused}) {
+          Status::MembersFailedAfterWrite, Status::ActorUnavailable, Status::AuditRefused,
+          Status::PreconditionFailed, Status::OutcomeUnconfirmed}) {
         const auto n = baseline_op_status_name(s);
         CHECK_FALSE(n.empty());
         CHECK(n != "unknown");
@@ -304,6 +306,12 @@ TEST_CASE("baseline_op_status_name gives each status its own token",
             CHECK(o != n);
         seen.push_back(n);
     }
+    // A new enumerator gets a name, which moves this count: list it above and in the
+    // baseline_failure table below.
+    std::size_t named = 0;
+    while (baseline_op_status_name(static_cast<Status>(named)) != "unknown")
+        ++named;
+    CHECK(named == seen.size());
 }
 
 // ── create ──────────────────────────────────────────────────────────────────────────────────────
@@ -923,8 +931,8 @@ TEST_CASE("update_baseline: an update that sends no name leaves the name column 
           "[pg][guardian_baseline_ops][update][baseline_write]") {
     OpsHarness h;
     const auto id = h.seed_baseline("Old");
-    // Between the operation's read and its write another editor renames the Baseline. The update
-    // below sends no name, so it must not write the name it read.
+    // The Baseline is renamed after the operation's read and before its write. The update below
+    // sends no name, so it writes no name column.
     auto d = h.deps();
     d.attempt_fn = [&]() {
         REQUIRE(h.baselines->rename_baseline(id, std::string{"Other"}, std::nullopt, "bob")
@@ -940,7 +948,30 @@ TEST_CASE("update_baseline: an update that sends no name leaves the name column 
     CHECK(b->name == "Other");
     CHECK(b->description == "new text");
     CHECK(b->updated_by == "alice");
-    CHECK(r.prev_name == "Old"); // the name read before the write
+    // The name the row held when this update's write took it, answered by that same write.
+    CHECK(r.prev_name == "Other");
+    CHECK(r.name == "Other");
+    CHECK(baseline_success_detail(BaselineWriteMode::Update, r).find("name=Other ") !=
+          std::string::npos);
+}
+
+TEST_CASE("update_baseline: prev_name is the name the row held at write time, with a name sent",
+          "[pg][guardian_baseline_ops][update][baseline_write]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Old");
+    auto d = h.deps();
+    d.attempt_fn = [&]() {
+        REQUIRE(h.baselines->rename_baseline(id, std::string{"Other"}, std::nullopt, "bob")
+                    .has_value());
+        return true;
+    };
+    const auto r = update_baseline(d, id, named("Final"));
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.prev_name == "Other");
+    CHECK(r.name == "Final");
+    CHECK(baseline_success_detail(BaselineWriteMode::Update, r).find("prev_name=Other ") !=
+          std::string::npos);
+    CHECK(h.baselines->get_baseline(id)->name == "Final");
 }
 
 TEST_CASE("update_baseline: a name that was never sent cannot collide with another Baseline",
@@ -948,8 +979,8 @@ TEST_CASE("update_baseline: a name that was never sent cannot collide with anoth
     OpsHarness h;
     const auto id = h.seed_baseline("Old");
     h.seed_baseline("Taken");
-    // The row read holds "Old"; another editor takes it over to "Moved" and a third Baseline then
-    // claims "Old". An update that sends only a description writes no name, so it cannot conflict.
+    // The row read holds "Old"; it is renamed to "Moved" and a third Baseline then takes "Old".
+    // An update that sends only a description writes no name, so it cannot conflict.
     auto d = h.deps();
     d.attempt_fn = [&]() {
         REQUIRE(h.baselines->rename_baseline(id, std::string{"Moved"}, std::nullopt, "bob")
@@ -1115,6 +1146,46 @@ TEST_CASE("update_baseline: a row deleted after the read is NotFound with or wit
     CHECK(f->kind == BaselineFailureKind::NotFound);
 }
 
+TEST_CASE("update_baseline: a transaction that cannot report completion is outcome unconfirmed",
+          "[pg][guardian_baseline_ops][update][baseline_write]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Old");
+    auto d = h.deps();
+    // The store goes away after the operation's read and before its write: the write's
+    // transaction cannot begin or cannot confirm its commit, and says nothing more.
+    d.attempt_fn = [&]() {
+        h.bl_db->drop_now();
+        return true;
+    };
+    const auto r = update_baseline(d, id, named("New"));
+    CHECK(r.status == Status::OutcomeUnconfirmed);
+    CHECK(r.error.starts_with(kBaselineOutcomeUnconfirmedPrefix));
+    for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
+        const auto f = baseline_failure(surface, BaselineWriteMode::Update, id, r);
+        REQUIRE(f.has_value());
+        CHECK(f->kind == BaselineFailureKind::OutcomeUnconfirmed);
+        CHECK(f->message == "the outcome is not confirmed; read the Baseline before repeating");
+        CHECK(f->message.find("nothing was changed") == std::string::npos);
+        CHECK(f->audit_result == "failure");
+        CHECK(f->audit_detail == "outcome unconfirmed");
+        CHECK_FALSE(f->retryable);
+        CHECK(f->remediation.find(surface == BaselineSurface::Rest ? "GET " : "get_guardian_baseline") !=
+              std::string::npos);
+    }
+}
+
+TEST_CASE("update_baseline: the causes known to roll back keep their own answers",
+          "[pg][guardian_baseline_ops][update][baseline_write]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Old");
+    h.seed_baseline("Taken");
+    CHECK(update_baseline(h.deps(), id, named("Taken")).status == Status::Conflict);
+    auto in = named("New");
+    in.expected_updated_at = 1;
+    CHECK(update_baseline(h.deps(), id, in).status == Status::PreconditionFailed);
+    CHECK(update_baseline(h.deps(), "000000000000", named("New")).status == Status::NotFound);
+}
+
 // ── baseline_failure: every status on both surfaces, and each store error string ────────────────
 
 namespace {
@@ -1137,6 +1208,10 @@ TEST_CASE("baseline_failure: each status maps to one kind, row result and retry 
         std::optional<BaselineFailureKind> kind; // nullopt: no failure to describe
         const char* audit_result;
         bool retryable;
+        // A create reads MembersFailedAfterWrite as its own kind; an update, being one
+        // transaction, reads it as the plain store fault. Nullopt: the same for both modes.
+        std::optional<BaselineFailureKind> update_kind{};
+        bool update_retryable{false};
     };
     using K = BaselineFailureKind;
     const std::vector<Row> rows{
@@ -1152,7 +1227,30 @@ TEST_CASE("baseline_failure: each status maps to one kind, row result and retry 
         {Status::ReadDegraded, "baseline read degraded", K::StoreFault, "failure", true},
         {Status::MemberReadDegraded, "query failed", K::StoreFault, "failure", true},
         {Status::ActorUnavailable, "no acting principal", K::ActorUnavailable, "failure", false},
+        {Status::OutcomeUnconfirmed,
+         std::string(kBaselineOutcomeUnconfirmedPrefix) + " the transaction did not report completion",
+         K::OutcomeUnconfirmed, "failure", false},
+        {Status::MembersFailedAfterWrite, "insert member failed", K::MembersFailedAfterWrite,
+         "failure", false, K::StoreFault, true},
     };
+    // Every status and every kind has a row: a new enumerator that names a token (see
+    // baseline_op_status_name, baseline_failure_kind_name) fails here until the table covers it.
+    std::size_t statuses = 0;
+    while (baseline_op_status_name(static_cast<Status>(statuses)) != "unknown")
+        ++statuses;
+    std::size_t kinds = 0;
+    while (baseline_failure_kind_name(static_cast<K>(kinds)) != "unknown")
+        ++kinds;
+    std::set<int> statuses_covered, kinds_covered;
+    for (const auto& row : rows) {
+        statuses_covered.insert(static_cast<int>(row.status));
+        if (row.kind)
+            kinds_covered.insert(static_cast<int>(*row.kind));
+        if (row.update_kind)
+            kinds_covered.insert(static_cast<int>(*row.update_kind));
+    }
+    CHECK(statuses_covered.size() == statuses);
+    CHECK(kinds_covered.size() == kinds);
     for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
         for (const auto mode : {BaselineWriteMode::Create, BaselineWriteMode::Update}) {
             for (const auto& row : rows) {
@@ -1164,9 +1262,10 @@ TEST_CASE("baseline_failure: each status maps to one kind, row result and retry 
                     continue;
                 }
                 REQUIRE(f.has_value());
-                CHECK(f->kind == *row.kind);
+                const bool upd = mode == BaselineWriteMode::Update && row.update_kind;
+                CHECK(f->kind == (upd ? *row.update_kind : *row.kind));
                 CHECK(f->audit_result == row.audit_result);
-                CHECK(f->retryable == row.retryable);
+                CHECK(f->retryable == (upd ? row.update_retryable : row.retryable));
                 CHECK_FALSE(f->message.empty());
                 CHECK_FALSE(f->audit_detail.empty());
             }

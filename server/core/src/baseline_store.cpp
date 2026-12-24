@@ -84,6 +84,47 @@ std::string sanitize_pg_text(std::string_view s) {
     return out;
 }
 
+// Replace a Baseline's member rows inside an open transaction: delete the current set, then insert
+// the new one with ONE statement. Each id is sanitised first, then blanks and duplicates are
+// dropped (two raw values that sanitise to the same string must collapse to one row, not a
+// primary-key refusal on the second). The ids travel as one text[] parameter, so the statement
+// text never carries one. Returns an empty string on success, else the refusal text.
+std::string replace_member_rows(PGconn* c, const std::string& baseline_id,
+                                const std::vector<std::string>& rule_ids) {
+    pg::PgResult del = pg::exec_params(
+        c, "DELETE FROM baseline_store.baseline_rules WHERE baseline_id = $1",
+        std::vector<std::string>{baseline_id});
+    if (del.status() != PGRES_COMMAND_OK)
+        return "delete failed: " + std::string(PQerrorMessage(c));
+    std::unordered_set<std::string> seen;
+    std::string array_literal = "{";
+    for (const auto& raw_rule_id : rule_ids) {
+        const std::string rule_id = sanitize_pg_text(raw_rule_id);
+        if (rule_id.empty() || !seen.insert(rule_id).second)
+            continue; // skip blanks + de-dup
+        if (array_literal.size() > 1)
+            array_literal += ',';
+        array_literal += '"';
+        for (const char ch : rule_id) {
+            if (ch == '"' || ch == '\\')
+                array_literal += '\\';
+            array_literal += ch;
+        }
+        array_literal += '"';
+    }
+    array_literal += '}';
+    if (seen.empty())
+        return {}; // nothing to insert
+    pg::PgResult ins = pg::exec_params(
+        c,
+        "INSERT INTO baseline_store.baseline_rules (baseline_id, rule_id) "
+        "SELECT $1::text, unnest($2::text[])",
+        std::vector<std::string>{baseline_id, array_literal});
+    if (ins.status() != PGRES_COMMAND_OK)
+        return "insert member failed: " + std::string(PQerrorMessage(c));
+    return {};
+}
+
 // ── Postgres schema (ADR-0055): the FINAL column set of the legacy SQLite
 // store's single migration, collapsed into one v1. Unqualified DDL — the
 // migration runner sets search_path to `baseline_store` for the migration
@@ -389,7 +430,8 @@ std::expected<void, std::string> BaselineStore::update_baseline(const Baseline& 
 }
 
 std::expected<void, std::string>
-BaselineStore::rename_baseline(const std::string& baseline_id, const std::optional<std::string>& name,
+BaselineStore::rename_baseline(const std::string& baseline_id,
+                               const std::optional<std::string>& name,
                                const std::optional<std::string>& description,
                                const std::string& updated_by,
                                std::optional<std::int64_t> expected_updated_at) {
@@ -471,8 +513,32 @@ BaselineStore::update_baseline_atomic(const std::string& baseline_id_in,
     std::string error;
     AtomicUpdateResult out;
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* c) -> bool {
-        // The guarded UPDATE takes the row lock that the rest of the transaction holds, so a
-        // concurrent write or delete either waits behind it or has already committed.
+        // Lock the row first and read what it holds at this moment: the rest of the transaction
+        // runs against exactly that state, so a concurrent write or delete either waits behind
+        // this lock or has already committed. A row that is absent is gone; a token that no
+        // longer matches the locked row is stale.
+        pg::PgResult locked = pg::exec_params(
+            c,
+            "SELECT name, updated_at FROM baseline_store.baselines WHERE baseline_id = $1 "
+            "FOR UPDATE",
+            std::vector<std::string>{baseline_id});
+        if (locked.status() != PGRES_TUPLES_OK) {
+            error = "update failed: " + std::string(PQresultErrorMessage(locked.get()));
+            return false;
+        }
+        if (PQntuples(locked.get()) == 0) {
+            error = row_gone_text(baseline_id);
+            return false;
+        }
+        out.prev_name = text_col(locked.get(), 0, 0);
+        const std::int64_t held = to_i64(PQgetvalue(locked.get(), 0, 1));
+        if (expected_updated_at && *expected_updated_at != held) {
+            error = std::string(kBaselineStalePrefix) + " baseline_id '" + baseline_id +
+                    "' changed since it was read";
+            return false;
+        }
+        // The write itself carries the token compare as well, so the guard does not rest on the
+        // lock above alone.
         std::vector<std::string> params{sanitize_pg_text(updated_by), std::to_string(now_epoch()),
                                         baseline_id};
         std::string sql = "UPDATE baseline_store.baselines SET updated_by = $1, "
@@ -502,7 +568,8 @@ BaselineStore::update_baseline_atomic(const std::string& baseline_id_in,
             return false;
         }
         if (PQntuples(res.get()) == 0) {
-            // Gone, or changed since the caller read it: told apart inside the same transaction.
+            // The locked row took no write (a trigger removed or skipped it): gone, or changed
+            // since the caller read it, told apart inside the same transaction.
             pg::PgResult exists = pg::exec_params(
                 c, "SELECT 1 FROM baseline_store.baselines WHERE baseline_id = $1",
                 std::vector<std::string>{baseline_id});
@@ -520,32 +587,18 @@ BaselineStore::update_baseline_atomic(const std::string& baseline_id_in,
         out.deployed = std::string_view{PQgetvalue(res.get(), 0, 1)} == kBaselineDeployed;
         if (!members)
             return true;
-        pg::PgResult del = pg::exec_params(
-            c, "DELETE FROM baseline_store.baseline_rules WHERE baseline_id = $1",
-            std::vector<std::string>{baseline_id});
-        if (del.status() != PGRES_COMMAND_OK) {
-            error = "delete failed: " + std::string(PQerrorMessage(c));
-            return false;
-        }
-        // Sanitize BEFORE de-duping, as set_members does.
-        std::unordered_set<std::string> seen;
-        for (const auto& raw_rule_id : *members) {
-            const std::string rule_id = sanitize_pg_text(raw_rule_id);
-            if (rule_id.empty() || !seen.insert(rule_id).second)
-                continue;
-            pg::PgResult ins = pg::exec_params(
-                c,
-                "INSERT INTO baseline_store.baseline_rules (baseline_id, rule_id) VALUES ($1, $2)",
-                std::vector<std::string>{baseline_id, rule_id});
-            if (ins.status() != PGRES_COMMAND_OK) {
-                error = "insert member failed: " + std::string(PQerrorMessage(c));
-                return false;
-            }
-        }
-        return true;
+        error = replace_member_rows(c, baseline_id, *members);
+        return error.empty();
     });
-    if (!ok)
-        return std::unexpected(error.empty() ? "transaction failed" : error);
+    if (!ok) {
+        // No statement named a cause: the transaction did not begin, or its commit was not
+        // confirmed. The row may carry the change, so the answer says so rather than "nothing
+        // was changed".
+        if (error.empty())
+            return std::unexpected(std::string(kBaselineOutcomeUnconfirmedPrefix) +
+                                   " the transaction did not report completion");
+        return std::unexpected(error);
+    }
     if (out.deployed)
         notify_baseline_mutation();
     return out;
@@ -656,31 +709,8 @@ BaselineStore::set_members(const std::string& baseline_id_in,
             not_found = true;
             return false;
         }
-        pg::PgResult del = pg::exec_params(
-            c, "DELETE FROM baseline_store.baseline_rules WHERE baseline_id = $1",
-            std::vector<std::string>{baseline_id});
-        if (del.status() != PGRES_COMMAND_OK) {
-            error = "delete failed: " + std::string(PQerrorMessage(c));
-            return false;
-        }
-        // Sanitize BEFORE de-duping: two distinct raw values that sanitize to
-        // the same string must collapse to one insert, not a mid-transaction
-        // PK violation on the second.
-        std::unordered_set<std::string> seen;
-        for (const auto& raw_rule_id : rule_ids) {
-            const std::string rule_id = sanitize_pg_text(raw_rule_id);
-            if (rule_id.empty() || !seen.insert(rule_id).second)
-                continue; // skip blanks + de-dup
-            pg::PgResult ins = pg::exec_params(
-                c,
-                "INSERT INTO baseline_store.baseline_rules (baseline_id, rule_id) VALUES ($1, $2)",
-                std::vector<std::string>{baseline_id, rule_id});
-            if (ins.status() != PGRES_COMMAND_OK) {
-                error = "insert member failed: " + std::string(PQerrorMessage(c));
-                return false;
-            }
-        }
-        return true;
+        error = replace_member_rows(c, baseline_id, rule_ids);
+        return error.empty();
     });
     if (not_found)
         return std::unexpected(row_gone_text(baseline_id));

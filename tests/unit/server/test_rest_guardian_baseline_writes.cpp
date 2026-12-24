@@ -1160,7 +1160,7 @@ TEST_CASE("baseline REST update: without If-Match the later write wins and the o
     auto r = h.update(id, json{{"name", "Mine"}});
     CHECK(r.status == 200);
     CHECK(h.baselines->get_baseline(id)->name == "Mine");
-    // The update sent no description, so the other editor's description is not overwritten.
+    // The update sent no description, so the description column keeps its stored value.
     CHECK(h.baselines->get_baseline(id)->description == "theirs");
 }
 
@@ -1219,6 +1219,27 @@ TEST_CASE("baseline REST writes: a change that cannot be read back is a 503 that
         REQUIRE(h.audit.size() == 2);
         CHECK(h.audit[1].result == "success"); // the change is recorded as made
     }
+}
+
+TEST_CASE("baseline REST update: an update whose outcome is not confirmed says to read first",
+          "[guardian][baseline_write][rest][pg]") {
+    Harness h;
+    const auto id = h.seed_baseline("B");
+    h.audit_fail_results.clear();
+    // The Baseline store goes away after the attempted row: the write's transaction cannot report
+    // completion, so the answer must not claim that nothing was changed.
+    h.after_attempt = [&h] { h.bl_db->drop_now(); };
+    auto r = h.update(id, json{{"name", "C"}});
+    CHECK(r.status == 503);
+    CHECK(message_of(r.body) == "the outcome is not confirmed; read the Baseline before repeating");
+    CHECK(message_of(r.body).find("nothing was changed") == std::string::npos);
+    CHECK(r.body["error"]["retry_after_ms"].is_null());
+    CHECK(r.body["error"]["remediation"].get<std::string>().find(
+              "GET /api/v1/guaranteed-state/baselines/{baseline_id}") != std::string::npos);
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].result == "attempted");
+    CHECK(h.audit[1].result == "failure");
+    CHECK(h.audit[1].detail == "outcome unconfirmed");
 }
 
 // ── update bounds and body shapes ────────────────────────────────────────────────────────────────

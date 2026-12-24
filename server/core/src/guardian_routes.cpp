@@ -1689,6 +1689,7 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
     case guardian::BaselineOpStatus::NotFound:
     case guardian::BaselineOpStatus::AuditRefused:
     case guardian::BaselineOpStatus::PreconditionFailed:
+    case guardian::BaselineOpStatus::OutcomeUnconfirmed:
         return fail("Create failed: " + std::string(strip_conflict_prefix(op.error)));
     }
     const std::string id = op.baseline_id;
@@ -1788,6 +1789,7 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     case guardian::BaselineOpStatus::MembersFailedAfterWrite:
     case guardian::BaselineOpStatus::AuditRefused:
     case guardian::BaselineOpStatus::PreconditionFailed:
+    case guardian::BaselineOpStatus::OutcomeUnconfirmed:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "failure", "GuaranteedState", baseline_id,
                                             "update failed: " + op.error);
@@ -1877,11 +1879,19 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
         return fail("Baseline not found."); // the form does not tell a store fault from a miss
     case guardian::BaselineOpStatus::ActorUnavailable:
         return; // as the Guard create: nothing is saved
+    case guardian::BaselineOpStatus::StoreFailure:
+        // The row was removed between the read and the write: say so as the lookup above does.
+        if (op.error.starts_with(kBaselineRowGonePrefix))
+            return fail("Baseline not found.");
+        return fail("Save failed: " + std::string(strip_conflict_prefix(op.error)));
+    case guardian::BaselineOpStatus::OutcomeUnconfirmed:
+        return fail("Save failed: the outcome is not confirmed. Reload the Baseline to see "
+                    "whether the change was stored before saving again.");
+    case guardian::BaselineOpStatus::Conflict:
+        return fail("Save failed: " + std::string(strip_conflict_prefix(op.error)));
     // The dashboard attaches no attempt hook and sends no precondition, and an update is one
     // transaction (it never leaves the row written without its members), so the last four cannot
     // occur here; they are named so a new status is a compile error.
-    case guardian::BaselineOpStatus::Conflict:
-    case guardian::BaselineOpStatus::StoreFailure:
     case guardian::BaselineOpStatus::MembersFailedAfterWrite:
     case guardian::BaselineOpStatus::MemberReadDegraded:
     case guardian::BaselineOpStatus::AuditRefused:
@@ -1950,6 +1960,7 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
     case guardian::BaselineOpStatus::ActorUnavailable:
     case guardian::BaselineOpStatus::AuditRefused:
     case guardian::BaselineOpStatus::PreconditionFailed:
+    case guardian::BaselineOpStatus::OutcomeUnconfirmed:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
                                             "failure", "GuaranteedState", baseline_id,
                                             "delete failed: " + op.error);

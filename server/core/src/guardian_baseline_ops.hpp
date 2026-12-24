@@ -65,14 +65,16 @@ BaselineOpResult create_baseline(const BaselineOpsDeps& deps, const BaselineWrit
 
 /// Update a Baseline's name, description and members. Writes only the columns of the update
 /// (`BaselineStore::update_baseline_atomic`), so a deployed Baseline keeps its snapshot,
-/// lifecycle and deploy stamps; changed members reach agents only after a deploy. An absent name keeps the
-/// stored name, an absent description keeps the stored description and an absent member list keeps
-/// the members: none of them is written. Input with no name, description or member list (and no
-/// resolver) is `Invalid`. When `input.expected_updated_at` is set the update is applied only if
-/// the Baseline still carries that `updated_at`: a stale token is `PreconditionFailed` and nothing
-/// is written. The write is ONE transaction (fields, compare and member replace together), so the
-/// compare also catches a change that lands after the read and covers the member replace; any
-/// failure rolls the whole update back and never yields `MembersFailedAfterWrite`.
+/// lifecycle and deploy stamps; changed members reach agents only after a deploy. An absent name
+/// keeps the stored name, an absent description keeps the stored description and an absent member
+/// list keeps the members: none of them is written. Input with no name, description or member
+/// list (and no resolver) is `Invalid`. When `input.expected_updated_at` is set the update is
+/// applied only if the Baseline still carries that `updated_at`: a stale token is
+/// `PreconditionFailed` and nothing is written. The write is ONE transaction (fields, compare and
+/// member replace together), so the compare also catches a change that lands after the read and
+/// covers the member replace; a failure whose cause is known rolls the whole update back and never
+/// yields `MembersFailedAfterWrite`. A transaction that ends without reporting completion is
+/// `OutcomeUnconfirmed`: the Baseline may carry the change.
 BaselineOpResult update_baseline(const BaselineOpsDeps& deps, const std::string& baseline_id,
                                  const BaselineWriteInput& input);
 
@@ -92,8 +94,8 @@ std::expected<std::optional<BaselineView>, std::string>
 read_baseline_view(const BaselineOpsDeps& deps, const std::string& baseline_id);
 
 /// The view's JSON object, keys in this order: baseline_id, name, description, lifecycle,
-/// member_rule_ids, members_changed_since_deploy, redeploy_required. The ONE projection the REST
-/// and MCP twins share.
+/// updated_at, member_rule_ids, members_changed_since_deploy, redeploy_required. The ONE
+/// projection the REST and MCP twins share.
 nlohmann::ordered_json baseline_view_json(const BaselineView& view);
 
 /// Pure parse and bounds check of a twin request body. Strict: an unknown field is refused.
@@ -125,9 +127,10 @@ enum class BaselineSurface { Rest, Mcp };
 
 /// How a twin refuses a create or an update that did not succeed. InvalidInput, NotFound,
 /// Conflict and PreconditionFailed refuse the request (REST 400, 404, 409, 412; MCP -32602).
-/// StoreFault (REST 503), ActorUnavailable (REST 500) and MembersFailedAfterWrite (REST 503) are
-/// faults (MCP -32603). Only a failure with `retryable` set carries retry advice
-/// (`retry_after_ms`): a StoreFault, where repeating the request as sent can succeed.
+/// StoreFault (REST 503), ActorUnavailable (REST 500), MembersFailedAfterWrite (REST 503) and
+/// OutcomeUnconfirmed (REST 503) are faults (MCP -32603). Only a failure with `retryable` set
+/// carries retry advice (`retry_after_ms`): a StoreFault, where repeating the request as sent can
+/// succeed. OutcomeUnconfirmed carries none: the caller reads the Baseline first.
 enum class BaselineFailureKind {
     InvalidInput,
     NotFound,
@@ -136,7 +139,31 @@ enum class BaselineFailureKind {
     StoreFault,
     ActorUnavailable,
     MembersFailedAfterWrite,
+    OutcomeUnconfirmed,
 };
+
+/// A stable lower-case token for a kind, for logs and tests; "unknown" for a value past the last.
+constexpr std::string_view baseline_failure_kind_name(BaselineFailureKind k) noexcept {
+    switch (k) {
+    case BaselineFailureKind::InvalidInput:
+        return "invalid_input";
+    case BaselineFailureKind::NotFound:
+        return "not_found";
+    case BaselineFailureKind::Conflict:
+        return "conflict";
+    case BaselineFailureKind::PreconditionFailed:
+        return "precondition_failed";
+    case BaselineFailureKind::StoreFault:
+        return "store_fault";
+    case BaselineFailureKind::ActorUnavailable:
+        return "actor_unavailable";
+    case BaselineFailureKind::MembersFailedAfterWrite:
+        return "members_failed_after_write";
+    case BaselineFailureKind::OutcomeUnconfirmed:
+        return "outcome_unconfirmed";
+    }
+    return "unknown";
+}
 
 /// The one description of a failed create or update that both twins render: the text the caller
 /// sees and the closing audit row, so the two surfaces cannot word or record the same failure

@@ -267,7 +267,8 @@ Run run_baseline_write(const ToolCallContext& ctx, guardian_ops::BaselineWriteMo
         if (const auto m = body.find("if_match"); m != body.end()) {
             if (!m->is_string()) {
                 refuse_params(ctx, "if_match must be a string",
-                              "send the updated_at that get_guardian_baseline returned, or omit it");
+                              "send the updated_at that get_guardian_baseline returned as a "
+                              "string of digits, or omit if_match");
                 return run;
             }
             auto precondition = guardian_ops::parse_baseline_if_match(m->get<std::string>(), "if_match");
@@ -276,7 +277,7 @@ Run run_baseline_write(const ToolCallContext& ctx, guardian_ops::BaselineWriteMo
                 const bool audited = ctx.audit("denied", "invalid arguments") && row_ok;
                 answer(ctx, ctx.a4_error(kInvalidParams, precondition.error(),
                                          "send the updated_at that get_guardian_baseline "
-                                         "returned, or omit if_match",
+                                         "returned as a string of digits, or omit if_match",
                                          -1, {}, audited)); // retry-hint-exempt: caller-input rejection
                 return run;
             }
@@ -323,7 +324,8 @@ Run run_baseline_write(const ToolCallContext& ctx, guardian_ops::BaselineWriteMo
     if (auto failure = guardian_ops::baseline_failure(guardian_ops::BaselineSurface::Mcp, mode,
                                                       request_target, result)) {
         if (failure->kind == guardian_ops::BaselineFailureKind::StoreFault ||
-            failure->kind == guardian_ops::BaselineFailureKind::MembersFailedAfterWrite)
+            failure->kind == guardian_ops::BaselineFailureKind::MembersFailedAfterWrite ||
+            failure->kind == guardian_ops::BaselineFailureKind::OutcomeUnconfirmed)
             spdlog::warn("{}: {} ({})", tool, guardian_ops::baseline_op_status_name(result.status),
                          ::yuzu::log_key_token(result.error));
         const bool row_ok = rows.write(failure->audit_result, failure->audit_target,
@@ -375,13 +377,12 @@ constexpr std::string_view kReadBackRemediation =
 bool is_internal_failure(guardian_ops::BaselineFailureKind k) {
     using Kind = guardian_ops::BaselineFailureKind;
     return k == Kind::StoreFault || k == Kind::MembersFailedAfterWrite ||
-           k == Kind::ActorUnavailable;
+           k == Kind::ActorUnavailable || k == Kind::OutcomeUnconfirmed;
 }
 
 // ── create_guardian_baseline ──────────────────────────────────────────────────────────────
 void handle_create_guardian_baseline(const ToolCallContext& ctx) {
     using Phase = Run::Phase;
-    using Kind = guardian_ops::BaselineFailureKind;
     if (deny_fleet_wide_service_scoped(ctx))
         return;
     const auto run = run_baseline_write(ctx, guardian_ops::BaselineWriteMode::Create,
@@ -420,7 +421,6 @@ void handle_create_guardian_baseline(const ToolCallContext& ctx) {
 // ── update_guardian_baseline ──────────────────────────────────────────────────────────────
 void handle_update_guardian_baseline(const ToolCallContext& ctx) {
     using Phase = Run::Phase;
-    using Kind = guardian_ops::BaselineFailureKind;
     if (deny_fleet_wide_service_scoped(ctx))
         return;
     const auto run = run_baseline_write(ctx, guardian_ops::BaselineWriteMode::Update,
@@ -444,7 +444,7 @@ void handle_update_guardian_baseline(const ToolCallContext& ctx) {
                                      /*retry_after_ms=*/static_cast<long>(kMcpStoreFaultRetryMs),
                                      {}, run.audited));
         } else if (is_internal_failure(f.kind)) {
-            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves; resending as sent fails identically
+            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves, or the update's outcome is not confirmed (a repeat could be a second change; the caller reads first)
         } else {
             answer(ctx, ctx.a4_error(kInvalidParams, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: input, unknown rule ids, no such Baseline, a name conflict or a stale if_match; resending fails identically
         }
@@ -520,7 +520,8 @@ constexpr ToolRecord kToolRecords[] = {
      "update is applied only if the Baseline still carries it (checked atomically with the first "
      "write), otherwise -32602 and nothing is changed: read the Baseline again and repeat with its "
      "current updated_at. When omitted the update applies whatever the Baseline holds now (last "
-     "write wins). Fleet-wide configuration: "
+     "write wins). With if_match, a repeat after a lost response reads as stale because the first "
+     "call may have applied: read the Baseline first. Fleet-wide configuration: "
      "requires GuaranteedState:Write held outright (a management-group-scoped grant alone does "
      "not pass) at the supervised MCP tier, and is denied outright to a service-scoped API token; "
      "no approval ticket. REST's twin applies an MFA step-up check; MCP applies none. Errors: "
@@ -530,8 +531,10 @@ constexpr ToolRecord kToolRecords[] = {
      "uses; -32603 with retry_after_ms for "
      "an unavailable Baseline or Guard store and for an audit store that refused the attempted "
      "row (nothing was changed); -32603 without retry_after_ms for a change that was applied but "
-     "could not be read back (read it with get_guardian_baseline before changing it again). An "
-     "update is one transaction: it applies whole or not at all. audit_persisted:false appears only when an audit "
+     "could not be read back (read it with get_guardian_baseline before changing it again), and "
+     "for an update whose outcome is not confirmed (the message says so: read the Baseline before "
+     "repeating). An update is one transaction: it applies whole or not at all, except in that "
+     "unconfirmed case. audit_persisted:false appears only when an audit "
      "row failed to persist: on a success the change stands and a row after it is missing; on an "
      "error answer the row recording that refusal was not stored. Audited as "
      "guaranteed_state.baseline.update (an attempted row first: if it cannot be written nothing "

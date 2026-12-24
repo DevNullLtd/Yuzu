@@ -383,6 +383,44 @@ TEST_CASE("set_members on a non-existent baseline is not-found", "[pg][baseline_
     CHECK_FALSE(is_conflict_error(r.error()));
 }
 
+TEST_CASE("set_members and update_baseline_atomic store ids whose text looks like array syntax",
+          "[pg][baseline_store][baseline_write]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    auto created = store.create_baseline(make_baseline("Members"));
+    REQUIRE(created.has_value());
+    const std::string id = *created;
+    // The ids travel as one array parameter: quotes, backslashes, commas, braces, spaces and the
+    // word NULL are plain text, stored as given, and duplicates and blanks still collapse.
+    const std::vector<std::string> ids{"a\"b", "c\\d", "e,f", "{g}", "h i", "NULL", "a\"b", "",
+                                       "caf\xC3\xA9"};
+    std::vector<std::string> expected{"NULL", "a\"b", "c\\d", "caf\xC3\xA9", "e,f", "h i", "{g}"};
+    std::sort(expected.begin(), expected.end());
+
+    // The store sorts by the database's collation, so compare as sorted sets.
+    const auto stored = [&] {
+        auto got = store.get_members(id);
+        std::sort(got.begin(), got.end());
+        return got;
+    };
+    REQUIRE(store.set_members(id, ids).has_value());
+    CHECK(stored() == expected);
+
+    REQUIRE(store.set_members(id, {"only"}).has_value());
+    const auto written = store.update_baseline_atomic(id, std::string{"Renamed"}, std::nullopt,
+                                                      "alice", ids);
+    REQUIRE(written.has_value());
+    CHECK(written->prev_name == "Members"); // the name the row held when this write took it
+    CHECK(stored() == expected);
+
+    // An empty list clears; a list of blanks stores nothing.
+    REQUIRE(store.update_baseline_atomic(id, std::nullopt, std::nullopt, "alice",
+                                         std::vector<std::string>{"", ""})
+                .has_value());
+    CHECK(store.get_members(id).empty());
+}
+
 TEST_CASE("set_members/set_assignment with an EMPTY payload against a baseline that never "
           "existed is not-found, not a silent success",
           "[pg][baseline_store]") {

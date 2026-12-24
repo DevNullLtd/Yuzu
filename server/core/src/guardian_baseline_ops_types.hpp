@@ -63,6 +63,10 @@ enum class BaselineOpStatus {
     /// it (compared against the row read for the operation, and again inside the first write's own
     /// statement). Nothing was written.
     PreconditionFailed,
+    /// An update's one transaction ended without reporting completion (its commit was not
+    /// confirmed), so the Baseline may or may not carry the change. `error` is the store's text,
+    /// `kBaselineOutcomeUnconfirmedPrefix` included. A caller reads the Baseline before it repeats.
+    OutcomeUnconfirmed,
 };
 
 /// What the caller asks a create or an update to write. `member_rule_ids` present means "replace
@@ -85,10 +89,12 @@ struct BaselineOpResult {
     /// unmodified.
     std::string error;
     std::string baseline_id;
-    /// Create: the name written. Update: the name written, or the name read before the write when
-    /// the input had none. Deploy and delete: the name of the Baseline as read before the write.
+    /// Create: the name written. Update: the name written, or the name the row held when the write
+    /// took it when the input had none. Deploy and delete: the name of the Baseline as read before
+    /// the write.
     std::string name;
-    /// Update: the name the Baseline held when the operation read it (empty for the others).
+    /// Update: the name the row held when the update's write took it, answered by that same
+    /// transaction (empty for the others).
     std::string prev_name;
     /// The Baseline was in the deployed lifecycle: for an update, when the write committed; for a
     /// delete, when the operation read it; for a deploy, the lifecycle it found, so a re-deploy
@@ -156,6 +162,8 @@ constexpr std::string_view baseline_op_status_name(BaselineOpStatus s) noexcept 
         return "audit_refused";
     case BaselineOpStatus::PreconditionFailed:
         return "precondition_failed";
+    case BaselineOpStatus::OutcomeUnconfirmed:
+        return "outcome_unconfirmed";
     }
     return "unknown";
 }

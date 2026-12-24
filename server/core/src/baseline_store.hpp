@@ -116,6 +116,11 @@ inline constexpr std::string_view kBaselineRowGonePrefix = "not found: baseline_
 /// Start of the refusal text of a write whose `expected_updated_at` no longer matches the row: it
 /// changed since the caller read it. Nothing was written.
 inline constexpr std::string_view kBaselineStalePrefix = "precondition failed:";
+/// Start of the refusal text of an update whose transaction ended without reporting completion
+/// (its commit was not confirmed): the row may or may not carry the change. A refusal whose cause
+/// is known to have rolled back (a stale token, an absent row, a name collision, a failed
+/// statement) never starts with it.
+inline constexpr std::string_view kBaselineOutcomeUnconfirmedPrefix = "outcome unconfirmed:";
 
 // Disposition of a management group within a Baseline's assignment.
 inline constexpr const char* kAssignInclude = "include";
@@ -198,7 +203,7 @@ public:
     // non-conflict error; a name collision is a kConflictPrefix error.
     //
     // NOT FOR PRODUCTION USE. It writes every scalar column from the caller's copy of the row,
-    // so a copy read earlier carries its old values back. Production code uses
+    // not only the columns a caller changed. Production code uses
     // update_baseline_atomic (an edit), mark_deployed (a deploy) or delete_baseline; no
     // production .cpp calls this, and tests/test_baseline_store_update_baseline_lexical.py keeps
     // it that way. It stays for the store's own tests and for test fixtures that put a row into
@@ -220,19 +225,23 @@ public:
                     const std::optional<std::string>& description, const std::string& updated_by,
                     std::optional<std::int64_t> expected_updated_at = std::nullopt);
     // update_baseline_atomic is the Baseline update's one write: in ONE transaction on one
-    // lease it (1) updates `updated_by`, `updated_at`, and `name` / `description` when each is
-    // given, only if the row still carries `expected_updated_at` (when set), (2) replaces the
-    // member set when `members` is given, and (3) answers the new `updated_at` and whether the
-    // row is deployed. Any failure rolls the whole transaction back, so nothing is half applied:
-    // a stale token is a kBaselineStalePrefix error, a missing row a kBaselineRowGonePrefix
-    // error, a name collision a kConflictPrefix error. It never touches lifecycle or the deploy
-    // columns. The mutation hook fires after the commit only when the row is deployed (a draft's
-    // edit changes nothing an agent enforces). `updated_at` is whole epoch seconds and moves
-    // strictly forward on every write (`GREATEST(now, old + 1)`), so two writes in one second
-    // still carry different tokens.
+    // lease it (1) locks the row and reads the name it holds at that moment, (2) refuses a stale
+    // `expected_updated_at` (when set) against the locked row, (3) updates `updated_by`,
+    // `updated_at`, and `name` / `description` when each is given (the same statement repeats the
+    // token compare), (4) replaces the member set when `members` is given, and (5) answers the
+    // new `updated_at`, the name the row held before this update, and whether the row is
+    // deployed. Any failure rolls the whole transaction back, so nothing is half applied: a stale
+    // token is a kBaselineStalePrefix error, a missing row a kBaselineRowGonePrefix error, a name
+    // collision a kConflictPrefix error. A transaction that ends without reporting completion
+    // (its commit is not confirmed) is a kBaselineOutcomeUnconfirmedPrefix error: the row may or
+    // may not carry the change. It never touches lifecycle or the deploy columns. The mutation
+    // hook fires after the commit only when the row is deployed (a draft's edit changes nothing
+    // an agent enforces). `updated_at` is whole epoch seconds and moves strictly forward on every
+    // write (`GREATEST(now, old + 1)`), so two writes in one second still carry different tokens.
     struct AtomicUpdateResult {
         std::int64_t updated_at{0};
         bool deployed{false};
+        std::string prev_name; ///< the name the row held when this update's write took the row
     };
     std::expected<AtomicUpdateResult, std::string>
     update_baseline_atomic(const std::string& baseline_id, const std::optional<std::string>& name,

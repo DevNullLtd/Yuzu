@@ -960,6 +960,26 @@ TEST_CASE("guardian baseline mcp: a change that cannot be read back names the ba
     CHECK(count_rows(t.generic_rows, "mcp.create_guardian_baseline|failure") == 1);
 }
 
+TEST_CASE("guardian baseline mcp: an update whose outcome is not confirmed says to read first",
+          "[mcp][guardian_baseline_mcp][fault]") {
+    Twin t;
+    const std::string id = t.seed_baseline("Base");
+    t.clear_audit();
+    // The Baseline store goes away after the attempted row: the write's transaction cannot report
+    // completion, so the answer must not claim that nothing was changed.
+    t.after_attempt = [&t] { t.bl_db->drop_now(); };
+    const json r = t.call("update_guardian_baseline", {{"baseline_id", id}, {"name", "Renamed"}});
+    check_internal_no_retry(r, "the outcome is not confirmed; read the Baseline before repeating",
+                            "get_guardian_baseline");
+    CHECK(r["error"]["message"].get<std::string>().find("nothing was changed") ==
+          std::string::npos);
+    REQUIRE(t.domain.size() == 2);
+    CHECK(t.domain[0].result == "attempted");
+    CHECK(t.domain[1].line() == std::string(kUpdateAction) + "|failure|GuaranteedState|" + id);
+    CHECK(t.domain[1].detail == "outcome unconfirmed");
+    CHECK(count_rows(t.generic_rows, "mcp.update_guardian_baseline|failure") == 1);
+}
+
 // ───────────────────────── unwired closures ───────────────────────────────────────
 
 TEST_CASE("guardian baseline mcp: an unwired closure or an unresolved caller answers an internal "
