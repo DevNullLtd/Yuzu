@@ -963,6 +963,9 @@ gw_trigger_all() { # sum over the three gateways; "unreadable" if any is
     echo "$s"
 }
 live_routes() { psql_q "SELECT count(*) FROM gateway_route_store.agent_routes WHERE session_id IS NOT NULL AND lease_until > now()"; }
+# wait_for runs its command afresh on every poll; a "$(...)" written into its arguments is evaluated ONCE, so these are functions
+fleet_registered() { [ "$(live_routes)" = "$CH_TOTAL" ]; }
+rows_at_least() { local n; n="$(chaos_rows_on "$1")"; [ -n "$n" ] && [ "$n" -ge "$2" ]; }
 chaos_drop_route() { # chaos_drop_route NODE_IP : delete ONE live route row of an agent that gateway holds; prints the agent id
     # the node is matched by its exact tail ('@<ip>'), not by substring: '10.77.12.1' must not match '10.77.12.11'
     local a; a="$(psql_q "SELECT agent_id FROM gateway_route_store.agent_routes WHERE session_id IS NOT NULL AND lease_until > now() AND gateway_node LIKE '%@$1' ORDER BY random() LIMIT 1")"
@@ -1135,7 +1138,7 @@ chaos_cooldown() {
         note "trial $t: nominal gap ${gap}s, measured gap ${m}s -> second replay: $m_out"
         if [ "$m_out" = fire ]; then
             s=$SECONDS; until chaos_replay_idle "$g1"; do [ $((SECONDS - s)) -lt 60 ] || break; sleep 1; done; last_end=$SECONDS
-            wait_for "gateway-1's rows to come back" 90 test "$(chaos_rows_on "$ip")" -ge "$base" || break
+            wait_for "gateway-1's rows to come back" 90 rows_at_least "$ip" "$base" || break
         fi
         if [ "$m" -lt 60 ]; then [ "$m_out" = fire ] && n_short_fire=$((n_short_fire + 1)) || n_short_hold=$((n_short_hold + 1))
         else [ "$m_out" = fire ] && n_long_fire=$((n_long_fire + 1)) || n_long_hold=$((n_long_hold + 1)); fi
@@ -1173,7 +1176,7 @@ chaos_degraded_read() {
             d0="$(chaos_server_metric yuzu_server_gateway_batch_heartbeat_duration_seconds_count 'outcome="degraded"')"
             { [ "$f0" != unreadable ] && [ "$d0" != unreadable ]; } || { fail "arm $arm window $w: a server metric is unreadable"; break 2; }
             chaos_all_labels "$out/pre-$arm$w" || break 2
-            if [ "$arm" = B ]; then a="$(chaos_drop_route "$ip")" || { fail "arm B window $w: no live route to delete"; break 2; }; fi
+            if [ "$arm" = B ]; then a="$(chaos_drop_route "$ip")" || { fail "arm B window $w: no live route to delete on $ip (live routes: total=$(live_routes) on this gateway=$(chaos_rows_on "$ip"); per node: $(node_counts | tr '\n' ' '))"; break 2; }; fi
             rows0="$(chaos_rows_on "$ip")"
             chaos_server_fault on || break 2
             sleep "$win"
@@ -1201,7 +1204,7 @@ chaos_degraded_read() {
                 if [ "$arm" = A ]; then proven_a=$((proven_a + 1)); [ $((full_after - full_before)) -gt 0 ] && full_a=$((full_a + 1))
                 else proven_b=$((proven_b + 1)); [ $((full_after - full_before)) -gt 0 ] && full_b=$((full_b + 1)); [ "$back" != na ] && back_b=$((back_b + 1)); fi
             else voidn=$((voidn + 1)); fi
-            wait_for "the fleet to be registered again" 120 test "$(live_routes)" = "$CH_TOTAL" || break 2
+            wait_for "the fleet to be registered again" 120 fleet_registered || break 2
             sleep "$gap"
         done
     done
@@ -1242,7 +1245,7 @@ chaos_back_to_back() {
             chaos_all_labels "$out/post-$gp-$r" || break 2
             echo "$gp,$r,$(( $(chaos_trig_sum "$out/post-$gp-$r" server_lost_state) - $(chaos_trig_sum "$out/pre-$gp-$r" server_lost_state) )),$(( $(chaos_trig_sum "$out/post-$gp-$r" "") - $(chaos_trig_sum "$out/pre-$gp-$r" "") )),$conv" >> "$out/rounds.csv"
             note "gap $gp round $r: $(tail -1 "$out/rounds.csv")"
-            wait_for "the fleet to be registered again" 240 test "$(live_routes)" = "$CH_TOTAL" || break 2
+            wait_for "the fleet to be registered again" 240 fleet_registered || break 2
             sleep 70
         done
     done
