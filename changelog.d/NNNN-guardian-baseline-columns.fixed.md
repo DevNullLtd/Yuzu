@@ -1,0 +1,1 @@
+- **Dashboard Baseline rename and deploy each write only the columns they own.** An edit from the Guardian dashboard leaves a Baseline's deploy state alone, and a deploy leaves its name and description alone; the visible behaviour of the form is unchanged.
