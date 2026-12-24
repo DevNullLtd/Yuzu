@@ -85,6 +85,14 @@ TEST_CASE("package changes read: a reader that outlives the deadline is pkgdb:ti
     CHECK(first.failure == "pkgdb:timeout");
     CHECK(first.packages.empty());
 
+#ifdef _WIN32
+    // The production read runs on its own slot, so the blocked seam reader does not make it Abandoned.
+    // Here its reader is the stub, so nothing of the host is read; elsewhere it would read the real
+    // package database, which this file leaves to test_pkgdb_changes.cpp.
+    CHECK(yuzu::agent::read_package_changes_bounded(yuzu::agent::kPackageChangesDeadline).status ==
+          BoundedStatus::Completed);
+#endif
+
     auto second_ran = std::make_shared<std::promise<void>>();
     auto ran = second_ran->get_future();
     const auto second = read_package_changes_bounded_for_test(100ms, [second_ran](const Expired&) {
