@@ -29,12 +29,12 @@
 /// `needs_resolution` hold the key until an operator acts; the operator's cancel releases a keyed
 /// `dead` request. The order is the `ordering_seq` the store takes from a sequence inside the
 /// enqueue transaction, while the enqueue lock is held to the commit, so a later sequence number is
-/// a later commit. The number taken is never at or below one a committed request holds: it is the
-/// larger of the sequence's next number and one more than the highest stored number, and the
-/// sequence is moved forward when the second was larger. Not promised: that the vendor sees
-/// requests in that order while an earlier ambiguous attempt may still be in flight. Two
-/// submitters' requests for one record are not ordered against each other (a design limit); a key
-/// is the scope of one submitter on one connection.
+/// a later commit. The number taken is never at or below one held by a request committed when the
+/// insert ran: it is the larger of the sequence's next number and one more than the highest stored
+/// number, and the sequence is moved forward when the second was larger. Not promised: that the
+/// vendor sees requests in that order while an earlier ambiguous attempt may still be in flight.
+/// Two submitters' requests for one record are not ordered against each other (a design limit); a
+/// key is the scope of one submitter on one connection.
 ///
 /// Dropping a payload: the retention pass (outbound_request_retention.hpp) empties `variables` of
 /// an ended request and sets `payload_dropped_at` (migration 4), leaving every other column, the

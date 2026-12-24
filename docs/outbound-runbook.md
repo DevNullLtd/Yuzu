@@ -570,9 +570,9 @@ when it began.
   failures needs its failed state cleared before the next start (for example `systemctl reset-failed`).
 - **The server's role must be able to move the ordering sequence.** The migration creates the sequence in
   the schema `outbound_request_store`, so the role that ran it owns it. A server that connects as a
-  different role needs `USAGE` and `UPDATE` on it, for example `GRANT USAGE, UPDATE ON SEQUENCE
+  different role needs `USAGE`, `SELECT` and `UPDATE` on it, for example `GRANT USAGE, SELECT, UPDATE ON SEQUENCE
   outbound_request_store.request_ordering_seq TO <role>;` (a submit needs `USAGE`; moving the sequence
-  needs `UPDATE`). The server's DSN must also reach the read-write primary: a read-only session, such as
+  needs `UPDATE`; the start-time check reads it, which needs `SELECT`). The server's DSN must also reach the read-write primary: a read-only session, such as
   a standby, cannot move the sequence, so a start that finds it behind refuses to open, and a keyed
   submit that finds it behind fails and is answered as a database error.
 

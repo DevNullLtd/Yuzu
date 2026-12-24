@@ -336,7 +336,7 @@ and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this b
   warning (`the ordering sequence was behind the stored requests while serving`). That guard reads the
   committed rows only and does not replace stopping the replicas. The sequence is never moved backward.
   The server's database role must be able to move the sequence: it owns the sequence when it ran the
-  migration, and otherwise needs `USAGE` and `UPDATE` on `outbound_request_store.request_ordering_seq`;
+  migration, and otherwise needs `USAGE`, `SELECT` and `UPDATE` on `outbound_request_store.request_ordering_seq`;
   the DSN must reach the read-write primary, because a read-only session cannot move it. It does not check the column's own
   character and length check on the key; the server refuses a bad key before it is stored.
 - **Rollback and older builds:** the schema change is one-way. Migration 5 has no down-migration. A build

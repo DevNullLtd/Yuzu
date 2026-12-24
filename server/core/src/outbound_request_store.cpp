@@ -1135,7 +1135,7 @@ OutboundRequestStore::Result<EnqueueOutcome> OutboundRequestStore::enqueue(const
             // the sequence's next number, or one more than the highest stored number if that is
             // greater: a sequence that a table restore or a manual change left behind the stored
             // positions while the server runs can then neither collide with a stored position nor
-            // place the request before an earlier one. The highest stored number is one read of
+            // place the request before an earlier one. The highest stored number can be read from
             // the unique index on the position. The row is returned with the position and with the
             // number the sequence handed out, which differ only when that guard raised it.
             "CASE WHEN $14::text IS NULL THEN NULL ELSE "
