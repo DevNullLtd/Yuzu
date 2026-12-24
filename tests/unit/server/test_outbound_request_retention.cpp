@@ -55,6 +55,8 @@ constexpr const char* kPayloadsDropped = "yuzu_server_outbound_retention_payload
 constexpr const char* kDeclines = "yuzu_server_outbound_retention_declines_total";
 constexpr const char* kTombstones = "yuzu_server_outbound_tombstones";
 constexpr const char* kPayloadsOverdue = "yuzu_server_outbound_retention_payloads_overdue";
+constexpr const char* kNeedsResolution = "yuzu_server_outbound_needs_resolution";
+constexpr const char* kReadDegrade = "yuzu_server_outbound_request_read_degrade_total";
 constexpr const char* kDepth = "yuzu_server_outbound_queue_depth";
 constexpr std::int64_t kDayMs = 86'400'000;
 
@@ -268,7 +270,7 @@ void rewind_to_version_4(const Fixture& f) {
         "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
     f.sql("ALTER TABLE outbound_request_store.request DROP COLUMN ordering_key;"
           "ALTER TABLE outbound_request_store.request DROP COLUMN ordering_seq;"
-          "DROP SEQUENCE outbound_request_store.request_ordering_seq;"
+          "DROP SEQUENCE IF EXISTS outbound_request_store.request_ordering_seq;"
           "CREATE INDEX request_prune_idx ON outbound_request_store.request ((" +
           prunable + ")) WHERE (" + prunable +
           ") IS NOT NULL;"
@@ -1115,6 +1117,47 @@ TEST_CASE("payload retention[pg]: the overdue gauge counts only ended requests t
     CHECK(f.metrics.gauge(kPayloadsOverdue).value() == 0);
 }
 
+TEST_CASE("payload retention[pg]: a failed overdue read keeps the gauge and counts the degrade",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    add(f, {.age_days = 40, .key = "k-keep-1"});
+    add(f, {.age_days = 40, .key = "k-keep-2"});
+    f.store->refresh_depth_gauges();
+    REQUIRE(f.metrics.gauge(kPayloadsOverdue).value() == 2);
+    const auto degrades = [&] {
+        return f.metrics.counter(kReadDegrade, {{"reason", "query_error"}}).value();
+    };
+    // Only the overdue count reads this column, so only that read fails; the queue counts and the
+    // resolution read still answer.
+    f.sql("ALTER TABLE outbound_request_store.request "
+          "RENAME COLUMN payload_dropped_at TO payload_dropped_at_renamed");
+    const double before = degrades();
+    f.store->refresh_depth_gauges();
+    // The gauge keeps its last value (it is not set to 0) and the failure is counted once.
+    CHECK(f.metrics.gauge(kPayloadsOverdue).value() == 2);
+    CHECK(degrades() - before == 1);
+}
+
+TEST_CASE("payload retention[pg]: the resolution gauge refreshes when the all-state count fails",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    add(f, {.state = "needs_resolution", .age_days = 1, .key = "k-nr-1"});
+    f.store->refresh_depth_gauges();
+    REQUIRE(f.metrics.gauge(kNeedsResolution).value() == 1);
+    // A second request waits for an operator, and a row holds a state the count does not know, so
+    // the count of every state fails on it. The read of the waiting requests does not.
+    add(f, {.state = "needs_resolution", .age_days = 1, .key = "k-nr-2"});
+    f.sql("ALTER TABLE outbound_request_store.request DROP CONSTRAINT request_state_check");
+    add(f, {.state = "unknown_state", .age_days = 1, .key = "k-odd"});
+    const auto degrades = [&] {
+        return f.metrics.counter(kReadDegrade, {{"reason", "query_error"}}).value();
+    };
+    const double before = degrades();
+    f.store->refresh_depth_gauges();
+    CHECK(degrades() - before == 1);
+    CHECK(f.metrics.gauge(kNeedsResolution).value() == 2);
+}
+
 TEST_CASE("payload retention[pg]: the payload index serves the overdue count",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
@@ -1464,7 +1507,11 @@ TEST_CASE("request retention[pg]: the prune index serves the guard's probe",
     CHECK(text.find("request_prune_idx") != std::string::npos);
 }
 
-TEST_CASE("request retention[pg]: a pass lowers the terminal-state gauges of the store",
+// Kills: a request pass that reads the depth gauges itself, after each deleting statement (the
+// gauge would be 1 straight after the pass), a finish_request_drain that never reads them, and one
+// that reads them after a drain in which no pass deleted rows.
+TEST_CASE("request retention[pg]: the terminal-state gauges are read when the drain ends, not "
+          "after each pass",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
     add(f, {.age_days = 181, .key = "k-old-1"});
@@ -1474,7 +1521,21 @@ TEST_CASE("request retention[pg]: a pass lowers the terminal-state gauges of the
     f.store->refresh_depth_gauges();
     CHECK(f.metrics.gauge(kDepth, {{"state", "delivered"}}).value() == 3);
 
+    // The pass deletes two rows and reads no gauge.
     CHECK(f.retention->run_request_pass() == 2);
+    CHECK(f.metrics.gauge(kDepth, {{"state", "delivered"}}).value() == 3);
+    // The end of the drain reads them once.
+    f.retention->finish_request_drain();
+    CHECK(f.metrics.gauge(kDepth, {{"state", "delivered"}}).value() == 1);
+
+    // A second end of drain with no deleting pass since reads nothing: a row added behind the
+    // gauge's back stays unread.
+    add(f, {.age_days = 1, .key = "k-recent-2"});
+    f.retention->finish_request_drain();
+    CHECK(f.metrics.gauge(kDepth, {{"state", "delivered"}}).value() == 1);
+    // A pass that deletes nothing sets no read either.
+    CHECK(f.retention->run_request_pass() == 0);
+    f.retention->finish_request_drain();
     CHECK(f.metrics.gauge(kDepth, {{"state", "delivered"}}).value() == 1);
 }
 

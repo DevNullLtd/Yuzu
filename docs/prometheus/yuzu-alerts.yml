@@ -10499,7 +10499,8 @@ groups:
           description: >-
             One or more outbound requests ended dead in the last 15 minutes. A dead request is not
             sent again. Read them with GET /api/v1/outbound/requests?state=dead for the reason, then
-            decide whether to submit a new request.
+            decide whether to submit a new request. A dead request that has an ordering key holds
+            its key: a new request on that key queues behind it, so cancel the dead request first.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundRequestExpiredUnsent
@@ -10624,7 +10625,9 @@ groups:
         # gauge keeps its last value, so this rule may not fire for that. It overlaps YuzuLeaderNoLeader on purpose (that one says why, this
         # one says the effect); the runbook says to check leadership first. The due-age gauge
         # counts only due, unexpired work, so a paused connection or an authentication hold does
-        # not raise it.
+        # not raise it. A request held back by its ordering key is due and does raise it, until the
+        # key is released or the waiting request expires (a keyed dead request holds its key until
+        # an operator cancels it).
         expr: |
           max by (job) (yuzu_server_outbound_oldest_due_age_seconds) > 300
           and on (job)
@@ -10637,7 +10640,9 @@ groups:
           description: >-
             Outbound work has been due for {{ $value | printf "%.0f" }} seconds and nothing has been
             claimed for sending in 5 minutes. Check yuzu_server_leader_is_leader and
-            YuzuLeaderNoLeader first, then the server log for the sender.
+            YuzuLeaderNoLeader first, then the server log for the sender. If the leader and the
+            sender are healthy, look for a request held back by its ordering key (blocked_by on the
+            single get): a dead request that has an ordering key holds its key until it is cancelled.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundAuditOwed
@@ -10684,9 +10689,9 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundRetentionPassFailed
-        # An outbound retention pass failed (the store call errored). Old requests and dedup
-        # tombstones are then not pruned until a pass succeeds; nothing is sent or lost because of
-        # it.
+        # An outbound retention pass failed (the store call errored). Variable values, old
+        # requests and dedup tombstones are then not removed or deleted until a pass succeeds;
+        # nothing is sent or lost because of it.
         expr: |
           sum by (job) (increase(yuzu_server_outbound_retention_passes_total{result="error"}[1h])) > 0
         for: 0m
@@ -10695,26 +10700,27 @@ groups:
         annotations:
           summary: "An outbound retention pass failed ({{ $labels.job }})"
           description: >-
-            An outbound retention pass ended in error in the last hour. Old requests and dedup
-            tombstones are not pruned until one succeeds. Check the database and the server log.
+            An outbound retention pass ended in error in the last hour. Variable values, old
+            requests and dedup tombstones are not removed or deleted until one succeeds. Check the
+            database and the server log.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundRetentionDeclined
-        # A retention pass declined to delete because the clock reading was not trusted
-        # (declined_clock) or the pass has no anchor yet (declined_bootstrap). Nothing is deleted
-        # on a declined pass, and the next pass with the same facts deletes. Informational: a
-        # declined pass is the guard working.
+        # A retention pass declined to run because the clock reading was not trusted
+        # (declined_clock) or the pass has no anchor yet (declined_bootstrap). A declined pass
+        # removes, deletes or changes no request row, and the next pass with the same
+        # facts runs. Informational: a declined pass is the guard working.
         expr: |
           sum by (job) (increase(yuzu_server_outbound_retention_passes_total{result=~"declined_.*"}[24h])) > 0
         for: 0m
         labels:
           severity: info
         annotations:
-          summary: "An outbound retention pass declined to delete ({{ $labels.job }})"
+          summary: "An outbound retention pass declined to run ({{ $labels.job }})"
           description: >-
-            An outbound retention pass declined to delete in the last 24 hours, because the clock
-            reading was not trusted or the pass has no anchor yet. Check the host and database
-            clocks if it repeats.
+            An outbound retention pass declined to run in the last 24 hours, so it removed or
+            deleted nothing, because the clock reading was not trusted or the pass has no anchor
+            yet. Check the host and database clocks if it repeats.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundRetentionPayloadsOverdue
@@ -10722,9 +10728,10 @@ groups:
         # window (31 days in all). The payload drop runs hourly and stops each tick at a cap,
         # so this is the signal that it is not keeping up or is not running: a stalled or failing
         # pass, a clock decline that does not clear, or requests ending faster than the drain
-        # ceiling (240 statements of 1,000 rows, or 5 minutes, per pass per hour). The value is a database count that every replica reads on its 30 second
-        # gauge refresh, so the largest value per job is used. Six hours of a non-zero count
-        # rides over the one hourly tick that was lost to a failed or declined pass.
+        # ceiling (240 statements of 1,000 rows, or 5 minutes, per pass per hour). The value is
+        # a database count. Every replica reads it on its 30 second gauge refresh, so the largest
+        # value per job is used. Six hours of a non-zero count rides over the one hourly tick
+        # that was lost to a failed or declined pass.
         expr: |
           max by (job) (yuzu_server_outbound_retention_payloads_overdue) > 0
         for: 6h
@@ -10743,15 +10750,15 @@ groups:
 
       - alert: YuzuOutboundRetentionLockHeld
         # A retention pass waited on a database lock for longer than its bound and gave up
-        # (result="lock_held"): another session holds a lock on the table. The pass is rolled
-        # back whole and retried on the next hourly tick, so one occurrence is routine and a
-        # second replica overlapping the first does not count here at all (that is
-        # result="skipped_lock", which is not read). A drain ends at its first failed pass, so
-        # one replica records at most one such result an hour for a target. The rule sums over
-        # replicas, so the per-hour reasoning holds per replica: with one blocked replica, at
-        # least five in six hours means nearly every hourly pass of that target on it is failing
-        # for the same reason, and with several blocked replicas the rule fires sooner (two
-        # replicas blocked three times each in six hours also fire it).
+        # (result="lock_held"): another session holds a lock on the table. The pass is rolled back
+        # whole, so it removes, deletes or changes no request row, and is retried on the next hourly
+        # tick. One occurrence is routine, and a second replica overlapping the first does not count
+        # here at all (that is result="skipped_lock", which is not read). A drain ends at its first
+        # failed pass, so one replica records at most one such result an hour for a target. The rule
+        # sums over replicas, so the per-hour reasoning holds per replica: with one blocked replica,
+        # at least five in six hours means nearly every hourly pass of that target on it is failing
+        # for the same reason, and with several blocked replicas the rule fires sooner (two replicas
+        # blocked three times each in six hours also fire it).
         expr: |
           sum by (job, target) (increase(yuzu_server_outbound_retention_passes_total{result="lock_held"}[6h])) >= 5
         for: 0m
@@ -10762,6 +10769,7 @@ groups:
           description: >-
             The outbound retention pass for {{ $labels.target }} was blocked by a held database
             lock at least five times in the last six hours, counted across all replicas (one
-            replica records at most one such pass an hour), and those passes pruned nothing. A single blocked pass is routine and is not reported. Find the session that
+            replica records at most one such pass an hour), and those passes removed or deleted
+            nothing. A single blocked pass is routine and is not reported. Find the session that
             holds the lock (the server log names the stage that was blocked) and end it.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"

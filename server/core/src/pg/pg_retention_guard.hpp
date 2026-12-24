@@ -120,7 +120,7 @@
 /// ever; the helper cannot check this and the caller must test it. The statement runs under the
 /// advisory lock like the delete.
 ///
-/// SKIP LOCKED (update mode only; the delete statement is unchanged for every other adopter). The
+/// SKIP LOCKED (update mode only; the delete statement carries no row-lock clause). The
 /// update rewrites rows that the application also writes (a request row is updated by the sender
 /// as it is delivered), so a row another transaction holds must not hold the whole pass behind it
 /// for the lock wait, hour after hour. The subselect therefore takes `FOR UPDATE SKIP LOCKED`: a
@@ -137,8 +137,7 @@
 /// documentation; no test covers that commit-between-snapshot-and-lock case). Two tests cover a
 /// row another transaction holds open: the held row is left, the others change, and the held row
 /// is taken once the holder ends or, for a row being rewritten, is left as written once the
-/// holder commits. Empty (the default) leaves every other call site
-/// as it was.
+/// holder commits. Empty (the default) is a plain capped delete.
 
 #include "pg_pool.hpp"
 

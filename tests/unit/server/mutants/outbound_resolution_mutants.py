@@ -66,8 +66,8 @@ MCP = "mcp_tools_outbound.cpp"
 # name, file, [(old, new)]
 MUTANTS = [
     ("01-cancel-allowed-on-sending", STORE, [
-        ("updated_at = now() WHERE id = $1::uuid AND state IN ('pending','retry_wait') AND \"\n        \"attempt_token IS NULL RETURNING state, generation\"",
-         "updated_at = now() WHERE id = $1::uuid AND state IN ('pending','retry_wait','sending') AND \"\n        \"true RETURNING state, generation\"")]),
+        ("\"updated_at = now() WHERE id = $1::uuid AND ((state IN ('pending','retry_wait') AND \"\n        \"attempt_token IS NULL) OR",
+         "\"updated_at = now() WHERE id = $1::uuid AND ((state IN ('pending','retry_wait','sending') AND \"\n        \"true) OR")]),
     ("02-delivered-state-guard-removed", STORE, [
         ("updated_at = now() WHERE id = $1::uuid AND state = 'needs_resolution' AND \"\n        \"attempt_no = $2::integer RETURNING state, generation\"",
          "updated_at = now() WHERE id = $1::uuid AND true AND \"\n        \"attempt_no = $2::integer RETURNING state, generation\"")]),

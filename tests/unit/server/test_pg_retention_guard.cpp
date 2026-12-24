@@ -1309,8 +1309,7 @@ constexpr const char* kHookDroppedCountSql =
 TEST_CASE("retention guard update mode: changes exactly the expired rows with the SET and keeps "
           "every row",
           "[pg][store][retention-guard][update-mode]") {
-    CHECK(
-        ClockGuardedPruneSpec{}.update_set_sql.empty()); // the default: every other adopter deletes
+    CHECK(ClockGuardedPruneSpec{}.update_set_sql.empty()); // the default: the statement is a DELETE
     YUZU_REQUIRE_PG_DB(db);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     setup_update_schema(pool);
@@ -1599,11 +1598,14 @@ TEST_CASE("retention guard update mode: a row being rewritten by a concurrent tr
           1); // the other transaction's write stands
 }
 
-// The delete statement does not skip a held row: SKIP LOCKED is update mode only, so every other
-// adopter's delete is as it always was. A row held by another session makes the delete wait; here
-// that wait runs out the pass's lock bound and the pass fails with nothing deleted. Kills: a
-// SKIP LOCKED (or any row-lock clause) leaking into the delete statement.
-TEST_CASE("retention guard delete mode: a row another session holds still blocks the delete",
+// This test pins the CURRENT delete-mode behaviour, which is tracked in #10949: the delete
+// statement does not skip a held row (SKIP LOCKED is update mode only, so a delete takes no
+// row-lock clause). A row held by another session makes the delete wait; here that wait runs out
+// the pass's lock bound and the pass fails with nothing deleted. It is not the intended end
+// state: when #10949 is fixed this test is replaced, not kept. Kills: a SKIP LOCKED (or any
+// row-lock clause) leaking into the delete statement.
+TEST_CASE("retention guard delete mode: current behaviour (#10949), a row another session holds "
+          "blocks the delete",
           "[pg][store][retention-guard][update-mode][skip-locked][lock-held]") {
     YUZU_REQUIRE_PG_DB(db);
     PgPool pool{{.conninfo = db.dsn(), .size = 4, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
@@ -1676,9 +1678,9 @@ TEST_CASE(
 }
 
 // Kills: a default that is not empty, an empty SET that stops deleting, and (pinning the
-// documented contract) the loss of the reselection a SET that leaves the timestamp expression
-// unchanged causes.
-TEST_CASE("retention guard update mode: an empty SET still deletes, and a SET that does not move "
+// documented contract) the loss of the reselection that follows a SET which does not move the
+// timestamp expression.
+TEST_CASE("retention guard update mode: an empty SET deletes, and a SET that does not move "
           "the timestamp reselects",
           "[pg][store][retention-guard][update-mode]") {
     YUZU_REQUIRE_PG_DB(db);
@@ -1710,10 +1712,9 @@ TEST_CASE("retention guard update mode: an empty SET still deletes, and a SET th
 }
 
 // Kills: a log line that says "deleted" for an update, one that keeps saying "deleted" on a decline
-// in update mode, and any change to the wording of the delete's own lines.
-TEST_CASE(
-    "retention guard update mode: the log says changed, and the delete's wording is unchanged",
-    "[pg][store][retention-guard][update-mode]") {
+// in update mode, and a delete whose log lines say "changed".
+TEST_CASE("retention guard update mode: the log says changed, and the delete's lines say deleted",
+          "[pg][store][retention-guard][update-mode]") {
     YUZU_REQUIRE_PG_DB(db);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     const auto fresh = [&] {

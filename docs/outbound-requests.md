@@ -51,7 +51,7 @@ tokens are refused.
 | `pack` | yes | the pack name |
 | `definition_id` | yes | the request definition in that pack; it must be on the connection's allowed list |
 | `variables` | yes | an object of string values, as the definition declares them (at most the definition's limit; may be empty) |
-| `caller_key` | no | 1 to 128 characters of letters, digits and `. _ : -` (see below) |
+| `caller_key` | no, but required when `ordering_key` is sent | 1 to 128 characters of letters, digits and `. _ : -` (see below) |
 | `ordering_key` | no | 1 to 128 characters of letters, digits and `. _ : -`: requests that share it are sent in the order they were queued (see [Ordering key](#ordering-key)) |
 | `ttl_seconds` | no | lifetime in seconds as an integer, 1 second to 7 days (default 24 hours) |
 
@@ -108,7 +108,7 @@ earlier attempts may be missing. It is advisory and is not a delivery state.
 |---|---|---|
 | `202` | queued (`existing: false`) | |
 | `200` | the same caller key and payload returned the first request (`existing: true`), from the request itself or, after it was deleted, from its dedup record (see [Retention](#retention)) | |
-| `400` | a caller fault: a malformed body (`bad_body`), a bad query, unknown definition, bad variables, bad key, bad ordering key (`bad_ordering_key`), bad lifetime, unknown connection (a reason token says which) | fix the request |
+| `400` | a caller fault: a malformed body (`bad_body`), a bad query, unknown definition, bad variables, bad key, bad ordering key (`bad_ordering_key`), an ordering key without a caller key (`ordering_key_needs_caller_key`), bad lifetime, unknown connection (a reason token says which) | fix the request |
 | `413` | the body is over 1 MiB | |
 | `403` | the caller lacks `OutboundRequest:Execute`, is a federated principal (`federated_principal`), or is a lower-tier token | |
 | `404` | no such request (get); a request that was deleted by retention also answers `404` | |
@@ -150,7 +150,7 @@ sender](outbound-sender.md#what-is-checked-at-send-time)). Nothing here opens a 
 
 ## Caller key and deduplication
 
-A caller key is optional over REST and mandatory over MCP. It is scoped to the submitter, the connection and the definition, so two
+A caller key is optional over REST, unless the submit carries an ordering key (then it is required), and mandatory over MCP. It is scoped to the submitter, the connection and the definition, so two
 submitters can use the same key, and one cannot learn that another used it. A request with a key
 is bound to its payload: the pack name, version and a SHA-256 of the pack document, the definition,
 the connection, the registry version, the canonical variable bytes and, when one was given, the ordering key.
@@ -181,7 +181,10 @@ the connection, the registry version, the canonical variable bytes and, when one
 ## Ordering key
 
 An ordering key is optional on a submit (REST and MCP), 1 to 128 characters of letters, digits and
-`. _ : -`, the same rule as a caller key. Use one when requests about the same record must reach the
+`. _ : -`, the same rule as a caller key. A submit that carries one must carry a caller key too: over REST a
+body with an ordering key and no caller key is refused `400` `ordering_key_needs_caller_key`, and over MCP the
+caller key is always required. Without the caller key a repeat of a submit whose answer was lost could not
+find the first request, and would queue a copy behind later requests of the key. Use one when requests about the same record must reach the
 vendor in the order they were queued, for example a create followed by an update of one record. A
 request without an ordering key is not ordered against anything and behaves as it always did.
 
@@ -189,10 +192,15 @@ request without an ordering key is not ordered against anything and behaves as i
 key, on the same connection and from the same submitter, has ended. A request has ended when it is
 `delivered`, `cancelled`, `expired` or `abandoned`. A request in `pending`, `sending`, `retry_wait`,
 `needs_resolution` or `dead` has not ended for this purpose: `dead` and `needs_resolution` hold the key
-until an operator acts (see below), so a later request never overtakes an earlier one that failed or whose
-outcome is unknown. "Earlier" means queued earlier: a request's place is taken when its submit is stored,
+until an operator acts (see below), so a later request is not sent ahead of an earlier one that failed or
+whose outcome is unknown. An earlier request that passes its expiry unsent ends `expired` and releases the
+key, so the next request of the key is then sent: the expiry is the bound the submitter chose for how long
+a request may wait. "Earlier" means queued earlier: a request's place is taken when its submit is stored,
 under the same lock that keeps the queue cap, so the order is the order of the commits. Over MCP the
-place is taken when the approved submit is stored, not when the ticket was created.
+place is taken when the approved submit is stored, not when the ticket was created. The guarantee holds
+while the places the server hands out stay above the places already stored. The server keeps that true
+at start and on every keyed submit, but an operator who restores the request table or sets the ordering
+sequence back must stop every replica first (see [the runbook](outbound-runbook.md)).
 
 **What it does not promise.**
 
@@ -228,6 +236,10 @@ as for the caller key) and, for a request that is waiting because of its key, `b
 the earliest request ahead of it that has not ended. It is always a request of the same submitter. A
 request that is the head of its key, or that can be sent, has no `blocked_by`. Follow `blocked_by` to the
 request that needs an operator ([runbook](outbound-runbook.md#a-key-is-blocked)).
+
+**Whose key it is.** The key belongs to the submitting account: a token acts as the account that minted it,
+so every token of one account shares that account's keys, and two integrations that use one account's tokens
+share them too. That is a design choice; use separate accounts where two integrations must not share a key.
 
 **Digest and refusal.** The ordering key is part of the payload the caller key is bound to (see
 [Caller key and deduplication](#caller-key-and-deduplication)). A bad ordering key is refused as
@@ -420,7 +432,9 @@ holds capacity until an operator cancels, resolves or abandons it. An unreleased
 `dead` request holds its submitter's share until an operator cancels it. A request that waits behind its
 key counts like any other queued request. A design limit: one submitter's unreleased keyed `dead`
 requests fill only that submitter's own cap, so the submitter is then refused `queue_full` until an
-operator releases some; the total number of such rows is bounded per submitter, not globally.
+operator releases some; the total number of such rows is bounded per submitter, not globally. The worst
+case is up to 2,500 held rows for each submitter, each holding variable values of up to 262,144 bytes
+(`kMaxVariablesBytes`), which is up to 625 MiB of variable values for one submitter.
 The cap check and the insert run under one advisory lock,
 so the cap is never exceeded by concurrent submits; the cost is that submits take turns, which is
 acceptable for the rate of an administrator-only queue. A submit that cannot get the lock or run
@@ -445,16 +459,16 @@ operator releases it (see below).
   `cancelled`, `expired` or `abandoned` has its variable values replaced by an empty value 30 days after it ended, and the
   time of the removal is recorded on the row. Nothing else on the row changes: its state, outcome,
   reason, vendor reference, submitter, token id, caller key, connection, definition, payload digest and
-  attempt records stay until the row is deleted. The removal does not restart the 180 days. The
-  values were never returned by REST or MCP, so no read changes. A request whose values were removed
+  attempt records stay until the row is deleted. The removal does not restart the 180 days. REST
+  and MCP do not return the variable values. A request whose values were removed
   cannot be sent again: the store refuses to move it back to a queued state.
 - **What is deleted, and when.** The same ended states are deleted 180 days after they ended,
   together with their attempt records.
 - **A keyed `dead` request keeps its row and its values.** A `dead` request that has an ordering key
   holds its key, so retention neither removes its variable values nor deletes it, at any age, until an
   operator cancels it. Once cancelled it is `cancelled`, ended, and its 30 and 180 day windows run from
-  the moment it was cancelled. The values stay because a later release that can send a `dead` request
-  again needs them, and the row stays because deleting it would let the later requests of its key
+  the moment it was cancelled. The values stay because a replay of the `dead` request
+  needs them, and the row stays because deleting it would let the later requests of its key
   overtake a request that never happened. A `dead` request without an ordering key is removed and deleted
   like the other ended states. A request submitted without an ordering key is retained like any other.
 - **What is never changed or deleted.** A request in `pending`, `sending`, `retry_wait` or
@@ -475,9 +489,9 @@ operator releases it (see below).
   declare (30 days). After it, the same key and payload queue a new request.
 - **Reads.** A request id stays readable on `GET /api/v1/outbound/requests/{id}` and
   `get_outbound_request`, and stays in the list, until the request is deleted at 180 days; a request
-  whose values were removed reads as before. A request id that was deleted answers `404` and not
-  found, and the list no longer holds it. A repeat submit with the caller key still returns that id
-  and its final state. The dedup record is not readable by id.
+  whose values were removed reads with the same fields as any other ended request. A request id that was
+  deleted answers `404` and not found, and the list does not hold it. A repeat submit with the caller key
+  returns that id and its final state. The dedup record is not readable by id.
 - **How it runs.** Three passes run every hour on every replica, in this order: one removes variable
   values, one deletes requests and one deletes dedup records. They run through the shared clock guard
   ([clock-guarded retention](clock-guarded-retention.md), which records the part-by-part decisions in
@@ -492,12 +506,12 @@ operator releases it (see below).
   below).
 - **The ceiling, as a design statement.** Each hour a pass changes at most 240 statements of 1,000
   requests (240,000 requests), or fewer when the 5 minute budget is spent first; this holds for each
-  of the two request passes. The sender completes at most about 57,600 requests an hour by sending
-  (at most 4 sender workers, each connection paced at 250 ms between sends); that is the paced
-  sender's reachable maximum only. A request also ends without a send, by expiry in the sender's
-  housekeeping pass (at most 20 requests per pass), by denial, or by operator cancel, and the
-  figure does not bound those, so the ceiling is not a bound on every way a request ends. This is
-  arithmetic from the constants, not a measurement. The gauge
+  of the two request passes. The sender runs at most 4 workers and paces each connection at 250 ms
+  between sends, so its rate is bounded by those workers and by how quickly each vendor answers,
+  not by a fixed figure; requests to many connections can together end faster than that ceiling.
+  A request also ends without a send, by expiry in the sender's housekeeping pass (at most 20
+  requests per pass), by denial, or by operator cancel, so the ceiling is not a bound on every way
+  a request ends. This is arithmetic from the constants, not a measurement. The gauge
   `yuzu_server_outbound_retention_payloads_overdue` is the signal if values fall behind for any
   reason, such as a slow database, a failing pass or a high rate of ended requests: it counts ended requests that still hold their variable values more
   than 31 days after they ended, and the sample alert `YuzuOutboundRetentionPayloadsOverdue` reads
@@ -532,7 +546,7 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   reason, vendor reference and payload digest. A request that has not ended keeps everything,
   however old. For a request submitted with a caller key, a small record (the key, the payload digest,
   the final state and reason, the vendor reference and the request id) is kept for another 30 days, so
-  a repeat of the same key and payload within 210 days of the request ending still returns the
+  a repeat of the same key and payload within 210 days of the request ending returns the
   original answer. A request id read after deletion answers not found. Variables can hold
   `Personal`-class values, and they are not encrypted at rest. A credential is never in them: it is
   injected at send time.
@@ -554,15 +568,21 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   have passed; the windows are fixed in the build.
 - **A caller key is stored in the clear**, on the request and then on its dedup record. A caller key
   must not carry personal data.
+- **The payload digest has no secret key.** It is a SHA-256 over the pack, its version and digest,
+  the definition, the connection, the registry version and the values, and the ordering key when
+  the request has one, and it is kept on the request and on its dedup record. A reader of the database or of a backup who already holds a candidate set
+  of values can check whether it matches, so for a short or guessable value the digest is not a
+  pseudonym. Keep database and backup access to the people who may see the values themselves.
+  Keying the digest is tracked in #10961.
 - **Attempt records go with the request,** 180 days after it ended. The audit store keeps the `outbound.request.*` audit rows on
   its own retention.
 - **A request whose audit row stays owed is not deleted.** If the reconciler can never store the row,
   the request is kept beyond 180 days, without its variable values; the
   `yuzu_server_outbound_audit_owed` gauge shows it.
 - **The ended-state depth gauges are not updated on every event.** The queue depth gauges for the
-  four queued states and the queue bytes are read again after each change to a request. The gauges
-  for the five ended states are read again about every 30 seconds on each replica and after a
-  retention pass that deleted requests.
+  four queued states and the queue bytes are read from the database after each change to a request. The gauges
+  for the five ended states are read from the database about every 30 seconds on each replica and once
+  when an hourly run of request statements ends after it deleted requests.
 - **Queued requests of a deleted connection** are not removed with it (there is no foreign key
   between the two stores). The sender ends each as `dead` with the reason `connection_removed`.
 - **Submit checks are advisory** (above).
@@ -655,7 +675,7 @@ connection, pack or definition): `yuzu_server_outbound_requests_total{state}`,
 `retry_wait` request has waited, 0 when none; it is how a sender that is not claiming shows) and the counter
 `yuzu_server_outbound_operator_actions_total{action,result}` (`action` is `cancel`, `delivered`,
 `send_again`, `abandon`, `replay` or `preview`). The queue depth gauges and the three gauges above
-are read again every 30 seconds on each replica, and so are the depth gauges of the five ended
+are read from the database every 30 seconds on each replica, and so are the depth gauges of the five ended
 states (see Known limits) and the gauge `yuzu_server_outbound_retention_payloads_overdue` (below). A
 read of the store that fails (`get`, `list_by_state`, `count_queue`) is counted in
 `yuzu_server_outbound_request_read_degrade_total{reason}` (`store_not_open`, `pool_acquire_timeout`
@@ -687,5 +707,5 @@ series are created at 0 at start-up.
   (`wipe`) from a clock stepping back (`bad_state`).
 - `yuzu_server_outbound_tombstones`: dedup records held, read after each dedup-record pass.
 
-Two sample alert rules read the pass counter (see the [runbook](outbound-runbook.md#alerts-and-what-to-do)); no rule reads the other series. After a retention pass that deletes requests, the
-`yuzu_server_outbound_queue_depth{state}` gauges for the ended states are read again and fall.
+Four sample alert rules cover retention (see the [runbook](outbound-runbook.md#alerts-and-what-to-do)): three read the pass counter (`YuzuOutboundRetentionPassFailed`, `YuzuOutboundRetentionDeclined` and `YuzuOutboundRetentionLockHeld`) and one, `YuzuOutboundRetentionPayloadsOverdue`, reads the payloads overdue gauge. No rule reads the deleted counter, the payloads dropped counter, the declines counter or the tombstones gauge. When the hourly run of request statements ends after it deleted requests, the
+`yuzu_server_outbound_queue_depth{state}` gauges for the ended states are read once from the database and fall.

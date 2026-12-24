@@ -31,10 +31,12 @@
 /// `needs_resolution` hold the key until an operator acts; the operator's cancel releases a keyed
 /// `dead` request. The order is the `ordering_seq` the store takes from a sequence inside the
 /// enqueue transaction, while the enqueue lock is held to the commit, so a later sequence number is
-/// a later commit. Not promised: that the vendor sees requests in that order while an earlier
-/// ambiguous attempt may still be in flight. Two submitters' requests for one record are not
-/// ordered against each other (a design limit); a key is the scope of one submitter on one
-/// connection.
+/// a later commit. The number taken is never at or below one held by a request committed when the
+/// insert ran: it is the larger of the sequence's next number and one more than the highest stored
+/// number, and the sequence is moved forward when the second was larger. Not promised: that the
+/// vendor sees requests in that order while an earlier ambiguous attempt may still be in flight.
+/// Two submitters' requests for one record are not ordered against each other (a design limit); a
+/// key is the scope of one submitter on one connection.
 ///
 /// Dropping a payload: the retention pass (outbound_request_retention.hpp) empties `variables` of
 /// an ended request and sets `payload_dropped_at` (migration 4), leaving every other column, the
@@ -140,7 +142,7 @@ inline constexpr const char* kPayloadDroppableAtSql =
 /// The count behind the gauge yuzu_server_outbound_retention_payloads_overdue: ended requests whose
 /// variables are still held (kPayloadDroppableAtSql is not NULL), not already empty, and that ended
 /// more than `$1` milliseconds ago (the caller binds kPayloadOverdueAfterMs). The two tests on the
-/// expression are the same text as migration 4's index predicate and a range on it, which is built
+/// expression are the same text as migration 5's index predicate and a range on it, which is built
 /// to let the planner use `request_payload_drop_idx` and read only the rows past the threshold; the
 /// test on the length of `variables` is a filter on those rows. A test asserts only that the
 /// index is usable for this statement (its name appears in the plan with sequential scans
@@ -172,11 +174,13 @@ public:
     /// the first request is the live one, or, once it has been deleted, its tombstone (its id and
     /// final state, read in the same statement); otherwise a new `pending` request is inserted
     /// unless the queue is over its cap (QueueFull). A request with an ordering key takes the next
-    /// `ordering_seq` in the same transaction, under the enqueue lock. A keyed `dead` request
-    /// counts toward its own submitter's cap until it is released, and toward neither the global
-    /// count cap nor the global byte cap (the four queued states count toward all three). Busy when the enqueue lock or a statement waited past its bound;
-    /// DbError when a statement failed or the answer of the insert or the COMMIT is not known (read
-    /// the request to see whether it was stored).
+    /// `ordering_seq` in the same transaction, under the enqueue lock: above every committed one
+    /// even when the sequence was left behind them, in which case the sequence is moved forward
+    /// too. A keyed `dead` request counts toward its own submitter's cap until it is released, and
+    /// toward neither the global count cap nor the global byte cap (the four queued states count
+    /// toward all three). Busy when the enqueue lock or a statement waited past its bound; DbError
+    /// when a statement failed or the answer of the insert or the COMMIT is not known (read the
+    /// request to see whether it was stored).
     [[nodiscard]] Result<EnqueueOutcome> enqueue(const NewRequest& request);
 
     /// The request with `id` (a uuid), or NotFound. `with_variables` also reads the canonical
@@ -288,12 +292,12 @@ public:
                                                         std::chrono::seconds min_age) const;
 
     /// Re-reads the queue counts and sets the depth gauges of all nine states and the byte gauge,
-    /// then the resolution gauges (refresh_resolution_gauges), and sets the overdue-payload gauge
+    /// sets the resolution gauges (refresh_resolution_gauges), and sets the overdue-payload gauge
     /// yuzu_server_outbound_retention_payloads_overdue (ended requests that still hold their
     /// variables more than kPayloadOverdueAfter after they ended; each read is separate, and a
     /// read that fails leaves its own gauge as it was: a store that is not open or a pool that
     /// times out counts the read-degrade counter and logs nothing, and a query error counts it and
-    /// logs a warning). The periodic refresh
+    /// logs a line: a warning for the overdue read, an error for the others). The periodic refresh
     /// (refresh_liveness_gauges) and the retention pass call it, the pass after it has deleted
     /// rows, because the gauges of the ended states fall then. The writes of this store do not:
     /// they refresh only the queued states (see refresh_queued_gauges), so the gauge of an ended

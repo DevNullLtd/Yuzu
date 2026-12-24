@@ -46,7 +46,7 @@ sends. There is no dashboard page. The rules of the queue are described for deve
 
 Fields, states, answers and retry hints are in [REST API](rest-api.md#outbound-requests). The
 body is `connection_id`, `pack`, `definition_id`, `variables` (string values) and optionally
-`caller_key`, `ordering_key` and `ttl_seconds`. A caller key makes a repeated submit safe to repeat; it is not a
+`caller_key`, `ordering_key` and `ttl_seconds` (an `ordering_key` needs a `caller_key`). A caller key makes a repeated submit safe to repeat; it is not a
 complete duplicate guard (a fresh key queues a second request). A `429` (queue full) and a `503`
 carry `Retry-After`; a queue held by stuck requests needs an operator, not a retry. A `503` with
 `outcome_unknown` means the request may be queued: repeat it with the same caller key only.
@@ -61,11 +61,24 @@ was given, never its value.
 - **The guarantee.** Yuzu does not start sending a keyed request until every earlier request with the same
   key, from the same account and on the same connection, has ended (`delivered`, `cancelled`, `expired` or
   `abandoned`). A request that ended `dead`, and one in `needs_resolution`, holds the key until an operator
-  acts, so a later request never overtakes a failed or unknown one.
+  acts, so a later request is not sent ahead of a failed or unknown one. A request that passes its lifetime
+  and ends `expired`, never sent, also releases the key: the next request of the key is then sent. The
+  lifetime you chose is the bound on how long a request can hold up the ones behind it.
 - **What it does not promise.** Arrival order at the vendor is not promised while an earlier attempt may
   still be in flight (its outcome unknown). Two accounts' requests for one record are not ordered against
   each other, because the key belongs to one account and one connection. Requests without an ordering key
   are not ordered at all.
+- **An ordering key needs a caller key.** Over MCP the caller key is mandatory. Over REST a body with an
+  ordering key and no caller key is refused `400` `ordering_key_needs_caller_key`. With a caller key, if the
+  answer to a submit is lost and you submit it again, the repeat answers the request already stored instead of
+  queuing a second one behind later requests of the key.
+- **The order is the order requests were stored.** A request's place is taken when its submit is stored.
+  Over MCP that is when the approved submit is stored, so the send order of a key is the order the
+  submits were approved, not the order they were proposed: if the approver approves the second ticket
+  first, the second request is sent first.
+- **The key belongs to the submitting account.** Tokens minted by one account share its keys, so two
+  integrations that use one account's tokens and the same ordering key on one connection are ordered
+  against each other (and one can hold up the other). A different account never shares the key.
 - **Waiting requests still expire.** A request held back by its key keeps its own lifetime (24 hours by
   default, at most 7 days) and ends `expired`, never sent, when it passes. A key that stays blocked loses
   its later requests.
@@ -81,7 +94,8 @@ was given, never its value.
 - **Cancel** ends a queued request (`pending` or `retry_wait`) before it is sent. A request that is
   being sent cannot be cancelled; wait for the attempt to finish. Cancel also ends a `dead` request that
   has an ordering key: that releases the key, so the requests waiting behind it can be sent. A `dead`
-  request without an ordering key cannot be cancelled.
+  request without an ordering key cannot be cancelled. To resubmit work whose earlier request ended `dead`
+  with an ordering key, cancel that request first (or replay it): a new request on the same key queues behind it.
 - **Resolve** acts on a request in `needs_resolution` (the outcome is unknown). Choose `delivered`
   (you found the record in the vendor; give its reference if you have it), `send_again` or `abandon`.
   Every resolve names the attempt number you read (`expected_attempt_no`), so a request that has moved
@@ -176,6 +190,8 @@ leader and are dropped by a restart or a change of leader. The
 - A `dead` request with an ordering key keeps its row until an operator cancels it, and counts toward its
   submitter's own queue cap (2,500) until then. It does not count toward the global request cap or the
   body-byte cap, so one submitter's unreleased keyed `dead` requests fill only that submitter's own cap.
+  The worst case for one submitter is 2,500 held rows, each holding variable values of up to 262,144
+  bytes: up to 625 MiB of variable values.
 - One outbound pack ships ([ServiceNow](../outbound-servicenow-pack.md): create an incident, or create a
   normal change request; only normal changes are supported). Data leaves only when an account holding `OutboundConnection:Write`
   creates a connection that allows one of its definitions and a local account holding
@@ -197,10 +213,17 @@ key, connection, definition and payload digest) and its attempt records are kept
 deleted, 180 days after it ended. A request whose variable values were removed cannot be sent again.
 A request that has not ended is never changed or deleted, however old; a `dead` request that has an
 ordering key counts as not ended until an operator cancels it, and keeps its variable values and its row
-until then. For a request submitted with
+until then. So the variable values of a held request cannot be erased before its key is released: cancel
+the request, and the 30 and 180 day windows run from the cancel. No alert reports the age of a held
+key. For a request submitted with
 a caller key, a small record (the key, the payload digest, the final state and reason, the vendor
 reference and the request id) is kept for another 30 days after the request is deleted, so a repeat
-of the same key and payload within 210 days of the request ending still returns the original answer.
+of the same key and payload within 210 days of the request ending returns the original answer.
+The digest is a SHA-256 with no secret key, over the pack, its version and digest, the definition,
+the connection, the registry version and the values, and the ordering key when the request has one. A reader of the database or of a backup who
+already holds a candidate set of values can check whether it matches, so for a short or guessable
+value the digest is not a pseudonym. This is a design limit: keep database and backup access to the
+people who may see the values themselves. Keying the digest is tracked in #10961.
 A request id stays readable until the request is deleted and then answers not found. No sooner than
 210 days after the request ended the same caller key is free again; the hourly pass, a declined pass
 or a backlog can make it later.
@@ -212,10 +235,9 @@ stored in a request. Reads never return the variables.
 
 Three passes run every hour on every replica: one removes variable values, one deletes requests and
 one deletes dedup records. Each pass handles up to 1,000 requests (5,000 dedup records) at a time, up
-to 240 times an hour or 5 minutes, whichever comes first. The sender completes at most about
-57,600 requests an hour by sending (a design figure from its worker count and pacing, not a
-measurement), but requests also end without a send (expiry, denial, operator cancel), so the limit
-is not a bound on every way a request ends. If values fall behind for any reason, the overdue gauge
+to 240 times an hour or 5 minutes, whichever comes first. The sender is paced per
+connection and has no fixed hourly rate, and requests also end without a send (expiry, denial,
+operator cancel), so the limit is not a bound on how fast requests end. If values fall behind for any reason, the overdue gauge
 and its alert are the signal. When a pass has no stored clock reading, or after the server was stopped
 for a day or more with requests then due, the first pass can decline with a warning in the log and
 change nothing; the next pass runs, or the one after it when every ended request (one whose audit

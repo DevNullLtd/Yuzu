@@ -104,14 +104,15 @@ struct SubmitBody {
     std::string definition_id;
     VariableValues variables; ///< strings on the wire; the definition gives each its type
     std::optional<std::string> caller_key;
-    /// Optional; its charset and length are judged by the service (bad_ordering_key).
+    /// Optional; its charset and length are judged by the service (bad_ordering_key). A body that
+    /// has one must have a caller key too (the parser refuses it as ordering_key_needs_caller_key).
     std::optional<std::string> ordering_key;
     std::optional<std::int64_t> ttl_seconds;
 };
 
 /// A refused body. `message` is fixed text naming at most a field, never a value. `reason` is the
-/// closed token the answer carries: `bad_body`, or `bad_ordering_key` for an ordering key that is
-/// not a string.
+/// closed token the answer carries: `bad_body`, `bad_ordering_key` for an ordering key that is not
+/// a string, or `ordering_key_needs_caller_key` for an ordering key sent without a caller key.
 struct SubmitBodyFault {
     std::string_view message;
     std::string_view reason = "bad_body";
@@ -119,8 +120,8 @@ struct SubmitBodyFault {
 
 /// Read `body` strictly: one JSON object, no duplicate key at any depth, no unknown key, no wrong
 /// type (the variables are an object of strings; the connection id and the lifetime are integers;
-/// the caller key and the ordering key are strings), at most kSubmitBodyMaxBytes. It checks shape
-/// only; the enqueue service judges the values.
+/// the caller key and the ordering key are strings, and an ordering key comes with a caller key),
+/// at most kSubmitBodyMaxBytes. It checks shape only; the enqueue service judges the values.
 [[nodiscard]] std::expected<SubmitBody, SubmitBodyFault> parse_submit_body(std::string_view body);
 
 // --- the answer for a request the checked parser refuses ----------------------------------------
@@ -143,9 +144,9 @@ inline constexpr std::string_view kUnreadableRowRemediation =
 /// `has_caller_key`, `has_ordering_key`, `blocked_by` (only when the store read it: the id of the
 /// earlier request of the same connection, submitter and ordering key that holds this one back),
 /// `payload_digest` (a prefix), `audit_pending`, `accepted_actions` (what an
-/// operator may do with it now: `cancel` for a pending or retry_wait request; `delivered`,
-/// `send_again` and `abandon` for one in needs_resolution; `replay` for a dead one, with `cancel`
-/// first when it has an ordering key; none otherwise),
+/// operator may do with it now: `cancel` for a pending or retry_wait request, or for a `dead`
+/// request that has an ordering key; `delivered`, `send_again` and `abandon` for one in
+/// needs_resolution; `replay` for a dead one; none otherwise),
 /// `resolved_by_operator` (true when an operator's action set the latest reason: Yuzu did not
 /// verify it) and, when there is one, `external_ref`: untrusted vendor text, or the reference an
 /// operator recorded, shown here only. Still no variables, token, claim or key.

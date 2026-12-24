@@ -252,6 +252,23 @@ constexpr const char* kBlocking[] = {"pending", "sending", "retry_wait", "needs_
                                      "dead"};
 constexpr const char* kEnded[] = {"delivered", "cancelled", "expired", "abandoned"};
 
+/// Joins every thread it holds on every exit path, including the exception a failed REQUIRE
+/// throws: a std::thread destroyed while joinable calls std::terminate, which would abort the whole
+/// test binary and hide every other result. Declare it after every local the threads use, so the
+/// joins run before those locals are destroyed. (std::jthread is not used: it is not available in
+/// every supported libc++.)
+struct ThreadJoinGuard {
+    std::vector<std::thread>& threads;
+    ThreadJoinGuard(const ThreadJoinGuard&) = delete;
+    ThreadJoinGuard& operator=(const ThreadJoinGuard&) = delete;
+    explicit ThreadJoinGuard(std::vector<std::thread>& t) : threads(t) {}
+    ~ThreadJoinGuard() {
+        for (auto& t : threads)
+            if (t.joinable())
+                t.join();
+    }
+};
+
 } // namespace
 
 // --- the schema
@@ -270,6 +287,9 @@ TEST_CASE("request store[pg]: migration v5 adds the ordering key, its position a
     CHECK(f.value("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                   "WHERE n.nspname = 'outbound_request_store' AND c.relname = "
                   "'request_ordering_seq' AND c.relkind = 'S'") == "1");
+    // The sequence belongs to the column, so a dump of the table can carry it.
+    CHECK(f.value("SELECT pg_get_serial_sequence('outbound_request_store.request', "
+                  "'ordering_seq')") == "outbound_request_store.request_ordering_seq");
     // The position is unique, and the claim's probe has its own partial index on the states that
     // hold a key.
     CHECK(f.value("SELECT indexdef LIKE 'CREATE UNIQUE INDEX%' AND indexdef LIKE '% WHERE %' FROM "
@@ -348,6 +368,8 @@ TEST_CASE("request store[pg]: a store whose ordering objects are damaged does no
         "DROP INDEX outbound_request_store.request_ordering_block_idx",
         "ALTER TABLE outbound_request_store.request DROP CONSTRAINT request_ordering_seq_with_key",
         "DROP SEQUENCE outbound_request_store.request_ordering_seq",
+        // A cached sequence hands numbers out of commit order.
+        "ALTER SEQUENCE outbound_request_store.request_ordering_seq CACHE 2",
         // The retention and count indexes as they were before migration 5.
         "DROP INDEX outbound_request_store.request_prune_idx;"
         "CREATE INDEX request_prune_idx ON outbound_request_store.request ((CASE WHEN state IN "
@@ -365,6 +387,173 @@ TEST_CASE("request store[pg]: a store whose ordering objects are damaged does no
     f.sql(sabotage);
     OutboundRequestStore damaged{*f.pool};
     CHECK_FALSE(damaged.is_open());
+}
+
+// --- the sequence at start
+// ---------------------------------------------------------------------------
+
+namespace {
+constexpr const char* kOrderingSeq = "outbound_request_store.request_ordering_seq";
+} // namespace
+
+TEST_CASE("request store[pg]: starting the store moves a sequence that is behind the stored "
+          "positions past them",
+          "[pg][outbound_request][outbound_ordering]") {
+    const std::string seq = kOrderingSeq;
+    const std::string highest = "(SELECT max(ordering_seq) FROM outbound_request_store.request)";
+    // What a table-only restore or a manual change can leave: the sequence at its start, so that
+    // the next number is one a request holds; the next number equal to the highest stored one;
+    // and positions all above a sequence that is far behind them (no collision, but a new request
+    // would take a place before every queued one).
+    const std::string behind = GENERATE_COPY(
+        as<std::string>{}, "SELECT setval('" + seq + "', 1, false)",
+        "SELECT setval('" + seq + "', " + highest + ", false)",
+        "SELECT setval('" + seq + "', " + highest + " - 1)",
+        "UPDATE outbound_request_store.request SET ordering_seq = ordering_seq + 100");
+    Fixture f;
+    INFO(behind);
+    std::vector<std::string> queued;
+    for (const char* key : {"k1", "k2", "k3"})
+        queued.push_back(f.enqueue(key, "order-a"));
+    f.sql(behind);
+    const std::string stored_highest = f.value("SELECT max(ordering_seq) FROM "
+                                               "outbound_request_store.request");
+
+    // The store starts again, as the server does after a restore.
+    f.store = std::make_unique<OutboundRequestStore>(*f.pool);
+    REQUIRE(f.store->is_open());
+    f.store->set_metrics(&f.metrics);
+
+    // The next position is greater than every stored one, so the new request is ordered last and
+    // is claimed only after the earlier requests of its key have ended, in the order submitted.
+    const auto later = f.enqueue("k4", "order-a");
+    CHECK(std::stoll(f.column(later, "ordering_seq")) > std::stoll(stored_highest));
+    CHECK(f.value("SELECT count(*) FROM outbound_request_store.request WHERE ordering_seq >= " +
+                  f.column(later, "ordering_seq")) == "1");
+    queued.push_back(later);
+    for (const auto& id : queued) {
+        f.claim_exactly(id);
+        f.end_by_sql(id);
+    }
+}
+
+TEST_CASE("request store[pg]: starting the store leaves a sequence that is ahead, or has nothing "
+          "to stay ahead of, where it is",
+          "[pg][outbound_request][outbound_ordering]") {
+    Fixture f;
+    const std::string state =
+        "SELECT last_value || ':' || is_called FROM " + std::string{kOrderingSeq};
+    // No keyed request: the sequence is at its start and stays there.
+    CHECK(f.value(state) == "1:false");
+    f.store = std::make_unique<OutboundRequestStore>(*f.pool);
+    REQUIRE(f.store->is_open());
+    CHECK(f.value(state) == "1:false");
+
+    f.enqueue("k1", "order-a");
+    f.enqueue("k2", "order-a");
+    // A sequence far ahead of the stored positions is not pulled back.
+    f.sql("SELECT setval('" + std::string{kOrderingSeq} + "', 500)");
+    f.store = std::make_unique<OutboundRequestStore>(*f.pool);
+    REQUIRE(f.store->is_open());
+    CHECK(f.value(state) == "500:true");
+    const auto next = f.enqueue("k3", "order-a");
+    CHECK(f.column(next, "ordering_seq") == "501");
+
+    // A sequence whose next number is the one after the highest stored number is also left alone.
+    f.sql("SELECT setval('" + std::string{kOrderingSeq} +
+          "', (SELECT max(ordering_seq) FROM outbound_request_store.request))");
+    const std::string at_highest = f.value(state);
+    f.store = std::make_unique<OutboundRequestStore>(*f.pool);
+    REQUIRE(f.store->is_open());
+    CHECK(f.value(state) == at_highest);
+}
+
+TEST_CASE("request store[pg]: a keyed enqueue while serving takes a position above every stored "
+          "one, however the sequence was left behind, and moves the sequence forward",
+          "[pg][outbound_request][outbound_ordering]") {
+    const std::string seq = kOrderingSeq;
+    const std::string highest = "(SELECT max(ordering_seq) FROM outbound_request_store.request)";
+    // What a table-only restore or a manual change can leave while the store is open and serving:
+    // the sequence's next number equal to the highest stored position (a collision); the stored
+    // positions all far above the sequence; and gaps below the stored positions, with the
+    // sequence back at its start, so that free numbers lie below queued requests.
+    const std::string behind =
+        GENERATE_COPY(as<std::string>{}, "SELECT setval('" + seq + "', " + highest + " - 1)",
+                      "UPDATE outbound_request_store.request SET ordering_seq = ordering_seq + 100",
+                      "UPDATE outbound_request_store.request SET ordering_seq = ordering_seq * 10; "
+                      "SELECT setval('" +
+                          seq + "', 1, false)");
+    Fixture f;
+    INFO(behind);
+    std::vector<std::string> queued;
+    for (const char* key : {"k1", "k2", "k3"})
+        queued.push_back(f.enqueue(key, "order-a"));
+    f.sql(behind);
+    const std::string state = "SELECT last_value || ':' || is_called FROM " + seq;
+    const auto stored_highest = std::stoll(f.value("SELECT max(ordering_seq) FROM "
+                                                   "outbound_request_store.request"));
+
+    // The store is not started again: the same open store takes the next keyed request.
+    const auto later = f.enqueue("k4", "order-a");
+    const auto later_position = std::stoll(f.column(later, "ordering_seq"));
+    CHECK(later_position > stored_highest);
+    CHECK(f.value("SELECT count(*) FROM outbound_request_store.request WHERE ordering_seq >= " +
+                  std::to_string(later_position)) == "1");
+    // The sequence was moved to that position, so the next request takes the one after it.
+    CHECK(f.value(state) == std::to_string(later_position) + ":true");
+    const auto after = f.enqueue("k5", "order-a");
+    CHECK(std::stoll(f.column(after, "ordering_seq")) == later_position + 1);
+
+    // An unkeyed request takes no position and leaves the sequence where it is.
+    const std::string before_plain = f.value(state);
+    const auto plain = f.enqueue("k6", std::nullopt);
+    CHECK(f.column(plain, "ordering_seq").empty());
+    CHECK(f.value(state) == before_plain);
+
+    // The requests of the key are claimed in the order they were submitted.
+    queued.push_back(later);
+    queued.push_back(after);
+    for (const auto& id : queued) {
+        f.claim_exactly(id);
+        f.end_by_sql(id);
+    }
+}
+
+TEST_CASE("request store[pg]: a keyed enqueue leaves a sequence that is ahead of the stored "
+          "positions where it is",
+          "[pg][outbound_request][outbound_ordering]") {
+    Fixture f;
+    f.enqueue("k1", "order-a");
+    f.sql("SELECT setval('" + std::string{kOrderingSeq} + "', 500)");
+    const auto next = f.enqueue("k2", "order-a");
+    CHECK(f.column(next, "ordering_seq") == "501");
+    CHECK(f.value("SELECT last_value || ':' || is_called FROM " + std::string{kOrderingSeq}) ==
+          "501:true");
+}
+
+TEST_CASE("request store[pg]: starting the store waits for the enqueue lock longer than an "
+          "enqueue does",
+          "[pg][outbound_request][outbound_ordering]") {
+    Fixture f;
+    // A session holds the enqueue lock for longer than an enqueue's own lock wait (2 s) and
+    // statement bound (5 s), and for less than the start's. The store that starts meanwhile
+    // waits for it and opens.
+    PgConn holder{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    REQUIRE(PgResult{PQexec(holder.get(), "BEGIN")}.ok());
+    REQUIRE(PgResult{PQexec(holder.get(), "SELECT pg_advisory_xact_lock(hashtextextended("
+                                          "'outbound_request_store:enqueue', 0))")}
+                .ok());
+    std::unique_ptr<OutboundRequestStore> started;
+    std::vector<std::thread> threads;
+    ThreadJoinGuard join_guard{threads};
+    threads.emplace_back([&] { started = std::make_unique<OutboundRequestStore>(*f.pool); });
+    std::this_thread::sleep_for(std::chrono::seconds{6});
+    PgResult commit{PQexec(holder.get(), "COMMIT")};
+    threads.front().join();
+    REQUIRE(commit.ok());
+    REQUIRE(started != nullptr);
+    CHECK(started->is_open());
 }
 
 // --- the position
@@ -424,7 +613,9 @@ TEST_CASE("request store[pg]: the position is taken while the enqueue lock is he
                                           "'outbound_request_store:enqueue', 0))")}
                 .ok());
     std::string late_id;
-    std::thread waiter([&] {
+    std::vector<std::thread> threads;
+    ThreadJoinGuard join_guard{threads};
+    threads.emplace_back([&] {
         NewRequest r;
         r.connection_id = 7;
         r.pack = "example_api";
@@ -445,8 +636,13 @@ TEST_CASE("request store[pg]: the position is taken while the enqueue lock is he
     // Wait until the enqueue is queued on the lock.
     bool waiting = false;
     for (int i = 0; i < 150 && !waiting; ++i) {
+        // Scoped to this database and to the enqueue lock's own key (a bigint advisory key is
+        // split into classid, the high 32 bits, and objid, the low 32 bits), so a lock wait of
+        // another session or database is not counted.
         waiting = f.value("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT "
-                          "granted") == "1";
+                          "granted AND database = (SELECT oid FROM pg_database WHERE datname = "
+                          "current_database()) AND objid = (hashtextextended("
+                          "'outbound_request_store:enqueue', 0) & 4294967295)::oid") == "1";
         if (!waiting)
             std::this_thread::sleep_for(std::chrono::milliseconds{10});
     }
@@ -455,7 +651,7 @@ TEST_CASE("request store[pg]: the position is taken while the enqueue lock is he
     const bool took = waiting && taken.ok() && PQntuples(taken.get()) == 1;
     const std::string held_position = took ? PQgetvalue(taken.get(), 0, 0) : "0";
     PgResult commit{PQexec(holder.get(), "COMMIT")};
-    waiter.join();
+    threads.front().join();
     REQUIRE(waiting);
     REQUIRE(took);
     REQUIRE(commit.ok());
@@ -472,6 +668,7 @@ TEST_CASE("request store[pg]: concurrent enqueues get positions in the order the
     std::atomic<bool> go{false};
     std::atomic<int> failures{0};
     std::vector<std::thread> threads;
+    ThreadJoinGuard join_guard{threads};
     for (int t = 0; t < kThreads; ++t) {
         threads.emplace_back([&, t] {
             while (!go.load())

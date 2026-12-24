@@ -502,7 +502,9 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
 - Request variables are kept in plain text in the queue until they are removed. A request that has
   ended has its variable values removed 30 days after it ended and is deleted 180 days after it
   ended, with its `attempt` rows (one per send intent, including each retry of a not-sent answer); a
-  request that has not ended is never changed or deleted
+  request that has not ended is never changed or deleted, and a `dead` request that has an ordering
+  key counts as not ended until an operator cancels it, so its payload is erased only after that
+  cancel; there is no age alert for a held key
   ([outbound requests](outbound-requests.md#retention)).
 - **Real-socket cases beyond the transport tests are not covered.** The sender's tests run it over a
   scripted transport and the real request store; the transport's own tests use a fake vendor.

@@ -5663,6 +5663,20 @@ test('outbound REST engine retention lexical gate (PR 1.10)',
   timeout: 60,
 )
 
+# Outbound REST engine (PR 2.3): the ordering key gate. The blocking states have one live spelling
+# (the constant the claim and the read of `blocked_by` use; migration 5 keeps its own frozen copy,
+# equal to it today); the claim holds the ordering predicate over the same connection, submitter and
+# key with a strictly earlier position; the prune and payload-drop expressions let no keyed `dead`
+# request through while the texts migrations 3 and 4 applied are unchanged; the key's value reaches
+# no log line or audit detail; and the ordering sequence is created with CACHE 1 and probed for it
+# at open. Lexical; carries its own mutation self-tests.
+test('outbound REST engine ordering key lexical gate (PR 2.3)',
+  _python3_test,
+  args: [files('test_outbound_ordering_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # The outbound circuit breaker (PR 2.2): the breaker files are a pure leaf (no I/O, no clock read,
 # no thread), its defaults and names are pinned, and the sender admits each send through it before
 # the send intent and leaves open connections out of the claim. Lexical; carries its own mutation

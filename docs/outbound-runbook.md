@@ -179,6 +179,10 @@ only after every earlier request of the same connection, submitter and key has e
   flight: a request in `needs_resolution` may have reached the vendor, and the vendor may still act on it
   after you resolve it and a later request is sent.
 - Two submitters' requests for one record are not ordered against each other.
+- A request at the head of a key that is still `pending` or `retry_wait` when its lifetime ends becomes
+  `expired`, never sent. That releases the key, and the next request of the key is sent at the sender's
+  next pass; the lifetime the submitter chose is the bound on how long a request can hold up the ones
+  behind it. A head that is `dead` or in `needs_resolution` does not expire and keeps holding the key.
 - A waiting request keeps its own lifetime. A key that stays blocked loses its later requests when they
   expire (`expired`, never sent): act on the head before that, or submit the later requests again.
 
@@ -225,7 +229,29 @@ them again in the order you want.
 A keyed `dead` request that nobody releases keeps its row and its variable values at any age and counts
 toward its submitter's own queue cap (2,500) and toward neither the global 10,000 nor the 64 MiB, so
 release them: a submitter with many unreleased keyed `dead` requests will see `queue_full` refusals for
-its own submits, and other submitters are not affected by them.
+its own submits, and other submitters are not affected by them. The worst case is bounded per submitter,
+not globally: up to 2,500 held rows for each submitter, each holding variable values of up to 262,144
+bytes, which is up to 625 MiB of variable values for one submitter. A submitter is a local account that
+holds `OutboundRequest:Execute`, so the number of submitters is small. No metric or alert reports the
+age of a held key. The variable values of a held request are never removed while its key is held; after
+the cancel, the 30 and 180 day retention windows run from the cancel.
+
+**A new request does not clear a held key.** A request submitted with the same ordering key, from the
+same account and on the same connection, queues behind the `dead` head and waits for it. To make the
+work go out, replay the `dead` head or cancel it first. Submitting another request is not the fix for a keyed `dead`
+head.
+
+**A removed connection.** The sender ends a request for a removed connection as `dead` when it claims it.
+For each keyed request that is claimed this way the `dead` request holds its key, and the next waiting
+request of the key is claimed after you cancel it and ends `dead` the same way, so clearing a key
+whose connection is gone takes one cancel for each waiting request of the key; waiting requests that
+you leave expire unsent.
+
+**A leader change.** A request that was being sent when its claim ran out (for example when the leader
+stopped) moves to `needs_resolution` if the send had started, and to `retry_wait` if it had not. If
+it was the head of a key and moved to `needs_resolution`, it holds the key: the requests behind it wait
+for your decision and end `expired` unsent if no one acts before their lifetime ends. No alert names a
+held key.
 
 ## Cancel
 
@@ -361,8 +387,10 @@ repository does either for you. Without the rules file, the metrics in
 [metrics](user-manual/metrics.md) and the request list are the only signals. The thresholds are
 starting points: change them in your copy of the file if your traffic differs.
 
-A request that ends `dead` is not sent again: read it, decide, and submit a new request with a new
-caller key if it should still happen. Every alert is a count or a gauge over all replicas of one
+A request that ends `dead` is not sent again by itself: read it, decide, and either replay it (see
+[A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)) or submit a new request with a new
+caller key if it should still happen. If the `dead` request has an ordering key, replay or cancel it first: a
+new request on the same key queues behind it ([A key is blocked](#a-key-is-blocked)). Every alert is a count or a gauge over all replicas of one
 server job; none names a request, a connection or a submitter. Read the requests themselves for
 the detail: `GET /api/v1/outbound/requests?state=<state>` (or `list_outbound_requests`), then
 `GET /api/v1/outbound/requests/{id}`.
@@ -403,7 +431,8 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
   ends (see [What the audit trail records](#what-the-audit-trail-records)).
 - **Do.** Decide whether the action still matters. If it does, fix the cause (a refused
   credential, a definition that is no longer allowed, a vendor that rejects the payload) and submit
-  a new request with a new caller key. A request that expired usually means the sender could not
+  a new request with a new caller key (for a `dead` request that has an ordering key, `cancel` it
+  first: the new request would queue behind it). A request that expired usually means the sender could not
   send for its whole life: check [The sender is not claiming](#the-sender-is-not-claiming) and the
   connection (paused, or held after a refused credential). Before you submit again, look at the
   request's `generation` and `attempt_no`. If `generation` is above 1, an operator sent it again
@@ -451,8 +480,9 @@ when it began.
 `YuzuOutboundQueueNearCap` and `YuzuOutboundSubmitsRefusedQueueFull`.
 
 - **Meaning.** The queue holds at most 10,000 requests in the states `pending`, `sending`,
-  `retry_wait` and `needs_resolution` (and a `dead` request with an unreleased ordering key), and 2,500
-  per submitter, holding at most 64 MiB of rendered
+  `retry_wait` and `needs_resolution`, and 2,500 per submitter (a `dead` request with an unreleased
+  ordering key counts toward its submitter's 2,500 only, not toward the 10,000 or the byte cap),
+  holding at most 64 MiB of rendered
   body bytes. The near-cap alert fires above 8,000 requests on one replica's reading of the table.
   The refused alert fires when any submit was refused as `queue_full` (the global request cap, one
   submitter's cap, or the 64 MiB body-byte cap, which can be reached with fewer requests); the
@@ -466,7 +496,9 @@ when it began.
   A large `pending` or `retry_wait` count with a working sender means more is being submitted than
   the sender can send (one request is in flight per connection, with a minimum interval between
   sends); look at the submitter, or at a paused or credential-held connection. A refused submit is not queued: the submitter retries after the
-  `queue_full` answer's wait.
+  `queue_full` answer's wait. If one submitter alone is refused, look for its `dead` requests with an
+  ordering key: they count toward its 2,500 until an operator cancels them, so the wait the answer names
+  does not end the refusal (see [A key is blocked](#a-key-is-blocked)).
 
 ### The sender is not claiming
 
@@ -490,8 +522,9 @@ when it began.
   longer than its threshold. To tell the two apart, check that `yuzu_server_outbound_throttled_total`
   and `yuzu_server_outbound_quota_group_holds_total` have risen and that the hold ends within 72 hours
   (see "When the vendor throttles"). A request held back by its ordering key is also due and also counts
-  toward the oldest due age: when the age rises and nothing else is claimed, check whether the request
-  that is not moving has a `blocked_by` (see [A key is blocked](#a-key-is-blocked)).
+  toward the oldest due age, until the key is released or the waiting request expires: when the age rises and nothing else is
+  claimed, check whether the request that is not moving has a `blocked_by` (see [A key is
+  blocked](#a-key-is-blocked)).
 
 ### The audit trail is behind
 
@@ -533,18 +566,20 @@ when it began.
   ended requests; `request`, which deletes ended requests; `tombstone`, which deletes dedup records)
   ended `error` (it rolled back and nothing was changed), or the clock guard declined it
   (`declined_clock`, or `declined_bootstrap` when there was no stored clock reading yet). A declined
-  pass changes nothing and the next identical pass runs. A decline is expected after a first pass
-  with no stored clock reading, and on a quiet table: when no request has ended for 30 days, every
-  request that still holds its variable values is already due, so the `payload` pass declines once
-  (`wipe`) and the next hour's pass runs. A decline that repeats hour after hour, or one with the
-  reason `bad_state`, means the clock readings look wrong (see Read).
+  pass changes nothing and the next identical pass runs. A decline is expected on a first pass that
+  finds requests already due with no stored clock reading, and on a quiet table: when no request has
+  ended for 30 days, every request that still holds its variable values is already due, so the
+  `payload` pass declines once (`wipe`) and the next hour's pass runs. A decline that repeats hour
+  after hour, or one with the reason `bad_state`, means the clock readings look wrong (see Read).
 - **Read.** `yuzu_server_outbound_retention_passes_total{target,result}`,
   `yuzu_server_outbound_retention_deleted_total{target}`,
   `yuzu_server_outbound_retention_payloads_dropped_total`,
   `yuzu_server_outbound_retention_declines_total{target,reason}` and
   `yuzu_server_outbound_tombstones`; the server log of the replica that counted it, which names the
   pass and the reason of each decline. The `reason` tells what the guard saw:
-  - `no_anchor`: no stored clock reading yet. Expected on a first pass.
+  - `no_anchor`: no stored clock reading while requests are due. Expected only on a first pass
+    that finds requests already due. On a fresh database the first passes find nothing due, store
+    the reading and do not decline, so a later `no_anchor` means the stored reading was lost.
   - `wipe`: every dated row was due at once, as after a quiet table. Expected once, then the next
     pass runs.
   - `step`: a day or more passed since the previous pass while rows were due. Expected after the
@@ -567,12 +602,38 @@ when it began.
 - **If the server will not start with a schema refusal.** The server checks the request store at
   start and refuses to start, naming the cause in the log, when the `payload_dropped_at` column is
   missing, the check `request_payload_drop_needs_end` is missing or not validated, the index
-  `request_payload_drop_idx` is missing, invalid or not partial, or one of the earlier objects of the
+  `request_payload_drop_idx` is missing, invalid or not partial, or one of the other objects of the
   store (the dedup record table, its trigger, the cascade, the retention index) is missing. Nothing is
-  changed for you. Restore the database from a backup, or recreate the named object with the
+  repaired for you. Restore the database from a backup, or recreate the named object with the
   definition migration 4 gives it (the migration text is in the source,
-  `server/core/src/outbound_request_store.cpp`), then start the server again. Do not start an older
-  build against this database (see [upgrading](user-manual/upgrading.md)).
+  `server/core/src/outbound_request_store.cpp`), then start the server again. Migration 4 has no
+  down-migration (see [upgrading](user-manual/upgrading.md)).
+- **Before a restore of the request table alone, or a manual change of the ordering sequence.** Stop every
+  server replica first, restore, then start the replicas. The sequence `request_ordering_seq` is owned by
+  the column `request.ordering_seq`, but a table-only restore can still leave it behind the numbers the
+  restored requests hold. At each start the server moves the sequence forward so that the next number is
+  greater than every stored one, and logs one warning, `the ordering sequence was behind the stored
+  requests and was moved forward`, with the next number before and after. A replica that is still running
+  while the table is restored, or while the sequence is set back, has a second guard: a keyed submit takes
+  as its position the larger of the sequence's next number and one more than the highest stored number, so
+  it can neither collide with a stored position nor take a place before a stored request. When the second
+  number was the larger, the submit moves the sequence forward in the same transaction and logs one
+  warning, `the ordering sequence was behind the stored requests while serving and was moved forward`,
+  with the next number before and after. That warning is the sign that it happened. The guard reads the
+  requests that are committed when a submit runs; it does not see rows a restore has not yet committed,
+  and it does not renumber requests that were stored earlier. It does not replace stopping the replicas.
+  At start the repair waits up to about 15 seconds for the enqueue lock. If the lock is still held, or the
+  repair statement fails, the server does not start and the log names the failed step (`ordering sequence
+  lock failed` for the lock); fix the cause, which for the lock is usually a long-running session that
+  holds the enqueue lock, and start again. A service manager that stops restarting a unit after repeated
+  failures needs its failed state cleared before the next start (for example `systemctl reset-failed`).
+- **The server's role must be able to move the ordering sequence.** The migration creates the sequence in
+  the schema `outbound_request_store`, so the role that ran it owns it. A server that connects as a
+  different role needs `USAGE`, `SELECT` and `UPDATE` on it, for example `GRANT USAGE, SELECT, UPDATE ON SEQUENCE
+  outbound_request_store.request_ordering_seq TO <role>;` (a submit needs `USAGE`; moving the sequence
+  needs `UPDATE`; the start-time check reads it, which needs `SELECT`). The server's DSN must also reach the read-write primary: a read-only session, such as
+  a standby, cannot move the sequence, so a start that finds it behind refuses to open, and a keyed
+  submit that finds it behind fails and is answered as a database error.
 
 ### Variable values are overdue
 
@@ -591,13 +652,14 @@ when it began.
   a repeated decline, go to the section for that result. If no replica is running at all, nothing
   removes values.
 - **Do.** Fix the cause the series name. A pass drains up to 240 statements of 1,000 requests each
-  hour, in at most 5 minutes (checked between statements, so a statement that has started is not
-  cut short). That is a design bound, not a measurement. The paced sender completes at most about
-  57,600 requests an hour by sending (at most 4 workers, each connection paced at 250 ms between
-  sends), but requests also end without a send (expiry by the sender's housekeeping pass, at most
-  20 requests per pass, denial and operator cancel), so the bound does not cover every way a
-  request ends. If values fall behind for any reason (a slow database, a failing pass, a high rate
-  of ended requests), the overdue gauge and this alert are the signal.
+  hour, in at most 5 minutes (checked between statements, so a statement that has started is not cut
+  short). That is a design bound, not a measurement. The sender runs at most 4 workers and paces
+  each connection at 250 ms between sends, so its rate is bounded by those workers and by how
+  quickly each vendor answers, not by a fixed figure, and requests also end without a send (expiry
+  by the sender's housekeeping pass, at most 20 requests per pass, denial and operator cancel); the
+  drain ceiling is therefore not a bound on how fast requests end. If values fall behind for any
+  reason (a slow database, a failing pass, a high rate of ended requests), the overdue gauge and
+  this alert are the signal.
 
 ### Retention is waiting on a locked row
 
@@ -606,10 +668,15 @@ when it began.
 - **Meaning.** A retention pass ended `lock_held`: a statement of the pass waited for a row lock
   that another transaction held, ran out the pool's lock wait, and the pass rolled back whole. The
   `payload` pass selects its batch with `FOR UPDATE SKIP LOCKED`, so a request row that another
-  transaction holds is skipped and taken on a later pass; a locked request row does not produce
-  this result for that pass. The `request` and `tombstone` passes have no such skip and wait on a
-  locked row. One occasional `lock_held`, for example while another
-  replica's pass overlaps, is not an alarm: the alert fires only when passes of one target end `lock_held` at least five times in 6 hours. A drain ends at its first failed pass, so one replica records at most one such result an hour for a target. The rule sums over replicas, so that per-hour reasoning holds per replica: with one blocked replica, five in 6 hours means nearly every hourly pass of that target on it is blocked for the same reason, and with several blocked replicas the alert fires sooner (for example two replicas blocked three times each in 6 hours).
+  transaction holds is skipped and taken on a later pass; a locked request row does not produce this
+  result for that pass. The `request` and `tombstone` passes have no such skip and wait on a locked
+  row. One occasional `lock_held`, for example while another replica's pass overlaps, is not an
+  alarm: the alert fires only when passes of one target end `lock_held` at least five times in 6
+  hours. A drain ends at its first failed pass, so one replica records at most one such result an
+  hour for a target. The rule sums over replicas, so that per-hour reasoning holds per replica: with
+  one blocked replica, five in 6 hours means nearly every hourly pass of that target on it is
+  blocked for the same reason, and with several blocked replicas the alert fires sooner (for example
+  two replicas blocked three times each in 6 hours).
 - **Read.** `yuzu_server_outbound_retention_passes_total{target,result="lock_held"}` by `target`;
   the server log line of the replica that counted it, which names the stage and how long the lock
   was held. In the database, `pg_stat_activity` and `pg_locks` show the transaction holding the
@@ -636,7 +703,8 @@ the `outbound.request.preview` denied row that an engine principal's refused cal
 Ending a request as `expired` writes no audit row of its own; the count is logged. What stays for an
 expired request is its record in the store, whose variable values are removed 30 days after it ended
 and which is deleted 180 days after it ended (with its attempt records; a request whose audit row is
-still owed is kept until it is written), and the audit rows already written for it (its submit row, and the rows of any attempt that was made).
+still owed is kept until it is written), and the audit rows already written for it (its submit row,
+and the rows of any attempt that was made).
 
 ## Who to ask
 

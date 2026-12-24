@@ -207,14 +207,23 @@ turn the prune off. What this build does:
   `abandoned`) has its variable values removed 30 days after it ended and is deleted, with its
   attempt records, 180 days after it ended. A request in `pending`, `sending`, `retry_wait` or
   `needs_resolution` is never deleted, however old, and neither is an ended request whose audit row
-  is still owed.
+  is still owed. A `dead` request that has an ordering key counts as not ended: it keeps its variable
+  values and its row, at any age, until an operator cancels it, and its windows then run from the
+  cancel. Erasing the payload of such a held request therefore needs its key released by a cancel
+  first, and there is no age alert for a held key.
 - **Caller keys:** for a request submitted with a caller key, a record of the key, the payload
   digest, the final state and reason, the vendor reference and the request id is kept for another 30
   days after the request is deleted. A repeat of the same key and payload within 210 days of the
-  request ending still returns the original request id and final state (`200`, `existing: true`); the
-  same key with another payload is still `key_conflict`. No sooner than 210 days after the request
+  request ending returns the original request id and final state (`200`, `existing: true`); the
+  same key with another payload is `key_conflict`. No sooner than 210 days after the request
   ended the key is free again; the hourly pass, a declined pass or a backlog can make it later. A
   read of a deleted request by its id answers not found (`404` over REST).
+- **Payload digest:** the digest kept on the request row and the dedup record is a SHA-256 with no
+  secret key, over the pack, its version and digest, the definition, the connection, the registry
+  version and the values, and the ordering key when the request has one. A reader of the database or of a backup who already holds a candidate set
+  of values can check whether it matches, so for a short or guessable value the digest is not a
+  pseudonym. This is a design limit: keep database and backup access to the people who may see the
+  values themselves. Keying the digest is tracked in #10961.
 - **The first passes can decline.** The prune keeps a stored clock reading and declines a pass,
   with a warning in the log, when it has none and requests are already old enough to delete. So
   the first pass that finds requests due deletes nothing; the next hourly pass
@@ -225,15 +234,15 @@ turn the prune off. What this build does:
   This is expected and needs no action. A declined pass raises the information-level alert
   `YuzuOutboundRetentionDeclined` when the sample rule file is loaded (see
   [Alerts and what to do](../outbound-runbook.md#alerts-and-what-to-do)).
-- **Metrics:** new series, per replica and created at 0:
+- **Metrics:** the series, per replica and created at 0, are
   `yuzu_server_outbound_retention_passes_total{target,result}`,
   `yuzu_server_outbound_retention_deleted_total{target}` and the gauge
   `yuzu_server_outbound_tombstones` (see [metrics](metrics.md)). The
-  `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall after a pass. The sample rule file
-  `docs/prometheus/yuzu-alerts.yml` has two rules that read the passes counter
-  (`YuzuOutboundRetentionPassFailed` and `YuzuOutboundRetentionDeclined`); the deleted counter and
-  the tombstones gauge have no alert rule.
-- **Background job:** a new hourly job, `outbound_request_store.run_retention_prune`, runs on every
+  `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall once the hourly run of request statements has ended after it deleted requests. The sample rule file
+  `docs/prometheus/yuzu-alerts.yml` has three rules that read the passes counter
+  (`YuzuOutboundRetentionPassFailed`, `YuzuOutboundRetentionDeclined` and
+  `YuzuOutboundRetentionLockHeld`); the deleted counter and the tombstones gauge have no alert rule.
+- **Background job:** an hourly job, `outbound_request_store.run_retention_prune`, runs on every
   replica beside the other hourly prunes, under a database advisory lock, so one replica runs a pass
   at a time.
 - **Backups:** removed values and deleted rows remain in database backups and write-ahead log until
@@ -243,12 +252,14 @@ See [outbound requests](../outbound-requests.md#retention).
 
 ## Behaviour change: outbound request retention windows
 
-The retention above works in two stages. All windows are counted from the moment the request ended.
+The retention above has three passes: one removes variable values, one deletes requests and one deletes dedup records. All windows are counted from the moment the request ended.
 There is nothing to configure and no switch. What this build does:
 
 - **Windows:** the variable values of an ended request are removed 30 days after it ended. The
   request, with its attempt records, is deleted 180 days after it ended. The dedup record of a keyed
-  request is kept 30 days after that. A request that has not ended is never changed or deleted.
+  request is kept 30 days after that. A request that has not ended is never changed or deleted; a
+  `dead` request that has an ordering key counts as not ended until an operator cancels it, so
+  erasing its payload needs its key released by a cancel first. There is no age alert for a held key.
 - **What a request keeps after its values are removed:** its state, outcome, reason, vendor
   reference, submitter, token id, caller key, connection, definition, payload digest and attempt
   records, until the request is deleted at 180 days. A request whose values were removed cannot be
@@ -259,8 +270,7 @@ There is nothing to configure and no switch. What this build does:
   180 days from the request itself, whether or not its values were removed, and 30 more from its
   dedup record. No sooner than 210 days after the request ended the same key queues a new request.
 - **Reads:** a request id stays readable by id and in the list until the request is deleted at 180
-  days, and then answers not found. REST and MCP never returned the variable values, so no response
-  changes shape.
+  days, and then answers not found. REST and MCP do not return the variable values.
 - **Schema:** the `outbound_request_store` schema is created at version 4 at the first start
   (migration 4, in one transaction, after migration 3). It adds the column `payload_dropped_at` to
   `request`, the check `request_payload_drop_needs_end` (a request whose values were removed can only
@@ -269,14 +279,9 @@ There is nothing to configure and no switch. What this build does:
   release supports fresh databases only (see "Deployment contract (hard cutover)" in the Forensics
   section of this page), where the table is small. The server checks at start that the column, the
   validated check and the index exist and refuses to start without them.
-- **Rollback and older builds:** the schema change is one-way. Migration 4 has no down-migration,
-  and removed values cannot be restored except from a database backup taken before they were
-  removed. A build without migration 4 cannot be used with a version 4 database: it is not supported
-  (see "Deployment contract (hard cutover)" in the Forensics section of this page). Such a build
-  does not refuse to start, because the migration runner only logs a warning that the database is
-  ahead of it, but it does not know the new column and applies its own retention windows, which can
-  delete ended requests earlier than 180 days and shorten the caller-key horizon. A mixed fleet, with
-  some replicas on such a build, does the same and is not supported.
+- **Removed values and backups:** migration 4 has no down-migration. Values removed by the
+  `payload` pass cannot be restored except from a database backup taken before they were removed,
+  and such a backup keeps them until it expires.
 - **Table size:** ended requests are kept 180 days, so size the `request` table for six months of
   ended requests. This is a design figure from the windows, not a measurement; each row is smaller
   after its values are removed.
@@ -289,24 +294,25 @@ There is nothing to configure and no switch. What this build does:
   request due at once. A declined pass changes nothing; the next identical pass removes the values.
   This is expected and needs no action. A declined pass raises the information-level alert
   `YuzuOutboundRetentionDeclined` when the sample rule file is loaded.
-- **Metrics:** the passes counter `yuzu_server_outbound_retention_passes_total{target,result}` has a
-  new `target`, `payload`. Two new series, per replica and created at 0:
+- **Metrics:** the `target` of the passes counter `yuzu_server_outbound_retention_passes_total{target,result}`
+  is `payload`, `request` or `tombstone`. Two more series, per replica and created at 0:
   `yuzu_server_outbound_retention_payloads_dropped_total` and
   `yuzu_server_outbound_retention_declines_total{target,reason}`, which counts each declined pass by
-  `no_anchor`, `wipe`, `step` or `bad_state` (see [metrics](metrics.md)). A third new series is the
+  `no_anchor`, `wipe`, `step` or `bad_state` (see [metrics](metrics.md)). A third series is the
   gauge `yuzu_server_outbound_retention_payloads_overdue`, per replica, created at 0: the number of
   ended requests that still hold variable values more than 31 days after they ended (30 days plus
-  one day of slack), read about every 30 seconds. The two existing sample alert rules read the
-  passes counter over every `target` and need no change. Two new sample rules are in
-  `docs/prometheus/yuzu-alerts.yml`: `YuzuOutboundRetentionPayloadsOverdue` (the gauge above is
-  non-zero for 6 hours) and `YuzuOutboundRetentionLockHeld` (passes ended `lock_held`); see
+  one day of slack), read about every 30 seconds. The sample rules `YuzuOutboundRetentionPassFailed`
+  and `YuzuOutboundRetentionDeclined` read the passes counter over every `target`. Two more sample
+  rules are in `docs/prometheus/yuzu-alerts.yml`: `YuzuOutboundRetentionPayloadsOverdue` (the gauge
+  above is non-zero for 6 hours) and `YuzuOutboundRetentionLockHeld` (passes ended `lock_held`); see
   [Alerts and what to do](../outbound-runbook.md#alerts-and-what-to-do).
 - **Depth gauges:** the `yuzu_server_outbound_queue_depth{state}` gauges for the four queued states
-  and `yuzu_server_outbound_queue_bytes` are read again after each change to a request, as before. The
-  gauges for the five ended states (`delivered`, `dead`, `cancelled`, `expired`, `abandoned`) are now
-  read again about every 30 seconds on each replica and after a retention pass that deleted requests,
-  not after each event, so a dashboard that reads them can lag a settled request by up to 30 seconds.
-- **Background job:** the existing hourly job `outbound_request_store.run_retention_prune` now runs
+  and `yuzu_server_outbound_queue_bytes` are read from the database after each change to a request.
+  The gauges for the five ended states (`delivered`, `dead`, `cancelled`, `expired`, `abandoned`)
+  are read from the database about every 30 seconds on each replica and once when an hourly run of
+  request statements ends after it deleted requests, not after each event, so a dashboard that reads
+  them can lag a settled request by up to 30 seconds.
+- **Background job:** the hourly job `outbound_request_store.run_retention_prune` runs
   three passes in a row (values, requests, dedup records). Each pass runs statements of at most 1,000
   requests (5,000 dedup records) until one changes fewer than its cap, the server is stopping, 240
   statements have run or 5 minutes have passed since the pass's first statement, so a backlog that
@@ -339,8 +345,22 @@ and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this b
   plain (not concurrent) builds, so writes to `request` wait until the migration commits; this release
   supports fresh databases only (see "Deployment contract (hard cutover)" in the Forensics section of this
   page), where the table is small. A request submitted without a key has no key and no sequence number and
-  behaves as before. The server checks at start that the two columns, the sequence, the check that either both or neither
-  are set, and the indexes exist and refuses to start without them. It does not check the column's own
+  behaves as before. The server checks at start that the two columns, the sequence (and that it hands out one number at a time,
+  with a cache of 1), the check that either both or neither are set, and the indexes exist and refuses to
+  start without them. The sequence is owned by the column `request.ordering_seq`. After that check the server
+  also makes sure that the sequence's next number is greater than the highest stored `ordering_seq`, and moves
+  the sequence forward when it is not (with one warning in the log that gives the next number before and
+  after). That repairs a database restored from a dump of the `request` table alone, or a sequence that was
+  changed by hand, at the next start; stop every replica before such a restore and start them after it. At
+  start the check waits up to about 15 seconds for the enqueue lock; if it cannot run, the server does not
+  start. A replica that is running while the table is restored or the sequence is set back is guarded too:
+  a keyed submit takes the larger of the sequence's next number and one more than the highest stored
+  number, moves the sequence forward in the same transaction when the second was larger, and logs one
+  warning (`the ordering sequence was behind the stored requests while serving`). That guard reads the
+  committed rows only and does not replace stopping the replicas. The sequence is never moved backward.
+  The server's database role must be able to move the sequence: it owns the sequence when it ran the
+  migration, and otherwise needs `USAGE`, `SELECT` and `UPDATE` on `outbound_request_store.request_ordering_seq`;
+  the DSN must reach the read-write primary, because a read-only session cannot move it. It does not check the column's own
   character and length check on the key; the server refuses a bad key before it is stored.
 - **Rollback and older builds:** the schema change is one-way. Migration 5 has no down-migration. A build
   without migration 5 cannot be used with a version 5 database: it is not supported (see "Deployment
@@ -360,7 +380,8 @@ and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this b
   also accept a `dead` request that has an ordering key (it moves to `cancelled`, keeps its `outcome`, and
   releases the key). The permission, MFA step-up, approval ticket and audit are unchanged. A `dead` request
   without an ordering key is refused as before.
-- **API:** the submit body gains `ordering_key` and a new `400` code `bad_ordering_key`. The same caller key
+- **API:** the submit body gains `ordering_key` and two new `400` codes, `bad_ordering_key` and
+  `ordering_key_needs_caller_key` (a body with an ordering key must also carry a caller key). The same caller key
   with a different ordering key (or with none, or one where there was none) is a `key_conflict`; a request
   without an ordering key has the payload digest it had before. The single get gains `has_ordering_key` and
   `blocked_by`. These are additions: no route or tool is added, renamed or removed, and a field a client does

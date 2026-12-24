@@ -14804,8 +14804,8 @@ string; an unknown or repeated key is refused):
 | `pack` | yes | pack name |
 | `definition_id` | yes | request definition on the connection's allowed list |
 | `variables` | yes | object of strings; may be empty |
-| `caller_key` | no | 1 to 128 characters of letters, digits and `. _ : -` |
-| `ordering_key` | no | 1 to 128 characters of letters, digits and `. _ : -`. Requests with the same `ordering_key`, from the same account on the same connection, are sent in the order they were queued: Yuzu does not start sending one until every earlier request of the key has ended (`delivered`, `cancelled`, `expired` or `abandoned`); a `dead` or `needs_resolution` request holds the key until an operator acts. It is part of the payload a caller key is bound to: the same `caller_key` with a different `ordering_key` (or with none) is `409` `key_conflict`. A bad value, or one that is not a string, is `400` `bad_ordering_key`. |
+| `caller_key` | no, but required when `ordering_key` is sent | 1 to 128 characters of letters, digits and `. _ : -` |
+| `ordering_key` | no | 1 to 128 characters of letters, digits and `. _ : -`. Requests with the same `ordering_key`, from the same account on the same connection, are sent in the order they were queued: Yuzu does not start sending one until every earlier request of the key has ended (`delivered`, `cancelled`, `expired` or `abandoned`); a `dead` or `needs_resolution` request holds the key until an operator acts. It is part of the payload a caller key is bound to: the same `caller_key` with a different `ordering_key` (or with none) is `409` `key_conflict`. A bad value, or one that is not a string, is `400` `bad_ordering_key`. A body with an `ordering_key` and no `caller_key` is `400` `ordering_key_needs_caller_key`: without the caller key a repeat of a submit whose answer was lost would queue a copy. |
 | `ttl_seconds` | no | integer, 1 second to 7 days, default 24 hours |
 
 An ordering key promises no arrival order at the vendor while an earlier attempt may still be in flight,
@@ -14824,7 +14824,7 @@ request only: the lost row of an `existing: true` re-post is not repaired).
 |---|---|
 | `202` | queued |
 | `200` | the same caller key and payload: the first request is returned (`existing: true`), from the request or, within 30 days after it was deleted, from its dedup record |
-| `400` | a caller fault: malformed body (`bad_body`), unknown definition, bad variables, bad key, bad ordering key (`bad_ordering_key`, a fixed message that never repeats the value), bad lifetime, unknown connection (the `reason` field says which) |
+| `400` | a caller fault: malformed body (`bad_body`), unknown definition, bad variables, bad key, bad ordering key (`bad_ordering_key`, a fixed message that never repeats the value), an ordering key without a caller key (`ordering_key_needs_caller_key`), bad lifetime, unknown connection (the `reason` field says which) |
 | `403` | no `OutboundRequest:Execute`, a federated principal, or a lower-tier token |
 | `409` | the caller key was used with a different payload, the connection is paused, or the definition is not allowed on it |
 | `413` | the body is over 1 MiB |

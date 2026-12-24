@@ -35,6 +35,12 @@ constexpr std::chrono::milliseconds kWriteTimeout{4000};
 constexpr std::chrono::milliseconds kEnqueueLockWait{2000};
 constexpr std::chrono::milliseconds kEnqueueStatement{5000};
 constexpr std::chrono::milliseconds kEnqueueIdle{5000};
+/// Bounds of the one transaction that checks the ordering sequence when the store opens. It waits
+/// for the enqueue lock longer than a request does: a refusal here costs a restart, and the lock
+/// is held only for the length of one enqueue transaction. The statement bound is longer than the
+/// lock bound, because statement_timeout also counts the time a statement waits for a lock.
+constexpr std::chrono::milliseconds kBootLockWait{15000};
+constexpr std::chrono::milliseconds kBootStatement{20000};
 /// SQLSTATE of a statement that waited longer than lock_timeout, and of one cancelled by
 /// statement_timeout.
 constexpr std::string_view kLockNotAvailable = "55P03";
@@ -192,7 +198,8 @@ constexpr std::string_view kFrozenCountsTowardCapSqlV5 =
     "OR (state = 'dead' AND ordering_key IS NOT NULL)";
 
 /// Migration 5, unqualified DDL: the ordering key (its charset and length CHECK as the caller
-/// key's, the sequence number taken at enqueue, and the CHECK that the two come together), the
+/// key's, the sequence number taken at enqueue, the sequence owned by that column so that a dump of
+/// the table can carry it, and the CHECK that the two come together), the
 /// unique index on the sequence number, the partial index the claim's "is an earlier request of
 /// this key still holding it" probe reads, and the three indexes that follow a changed predicate,
 /// recreated: the prune and the payload-drop index (from the frozen copies of the constants, which
@@ -205,10 +212,11 @@ std::string migration_v5_sql() {
     const std::string prunable{kFrozenPrunableAtSqlV5};
     const std::string droppable{kFrozenPayloadDroppableAtSqlV5};
     std::string sql;
-    sql += "CREATE SEQUENCE request_ordering_seq;"
+    sql += "CREATE SEQUENCE request_ordering_seq CACHE 1;"
            "ALTER TABLE request ADD COLUMN ordering_key TEXT "
            "CHECK (ordering_key IS NULL OR ordering_key ~ '^[A-Za-z0-9._:-]{1,128}$');"
            "ALTER TABLE request ADD COLUMN ordering_seq BIGINT;"
+           "ALTER SEQUENCE request_ordering_seq OWNED BY request.ordering_seq;"
            "ALTER TABLE request ADD CONSTRAINT request_ordering_seq_with_key "
            "CHECK ((ordering_key IS NULL) = (ordering_seq IS NULL));"
            "CREATE UNIQUE INDEX request_ordering_seq_idx ON request (ordering_seq) "
@@ -671,6 +679,14 @@ bool schema_sound(PGconn* conn) {
                "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                "WHERE n.nspname = 'outbound_request_store' AND c.relname = "
                "'request_ordering_seq' AND c.relkind = 'S'") &&
+           // A later position is a later commit only while the sequence hands out one number at
+           // a time: with a cache, each session would take a block ahead and the numbers would
+           // leave the sequence out of commit order.
+           probe_one(conn, "the ordering sequence caches more than one number",
+                     "SELECT count(*) FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid "
+                     "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND c.relname = "
+                     "'request_ordering_seq' AND s.seqcache = 1") &&
            probe_one(conn, "the ordering check is missing or not validated",
                      "SELECT count(*) FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid "
                      "JOIN pg_namespace n ON n.oid = t.relnamespace "
@@ -786,6 +802,94 @@ struct Existing {
     std::string payload_digest_hex;
 };
 
+/// The highest ordering number any request holds, and the ordering sequence's own position
+/// (`last_value`, and whether that value has been handed out). Read in one statement, so the three
+/// figures are read together; the sequence is moved by a separate statement, after they are judged.
+constexpr const char* kOrderingSequenceStateSql =
+    "SELECT (SELECT max(ordering_seq) FROM outbound_request_store.request), s.last_value, "
+    "s.is_called::int FROM outbound_request_store.request_ordering_seq s";
+constexpr const char* kOrderingSequenceMoveSql =
+    "SELECT setval('outbound_request_store.request_ordering_seq', $1::bigint)";
+
+/// Moves the ordering sequence forward when a request holds a number the sequence would hand out
+/// again. A restore of the request table alone, or a manual change of the sequence, can leave the
+/// sequence behind the stored numbers: the next keyed submit would then collide with a stored
+/// number, or take a place before requests that were queued earlier. The sequence moves only
+/// forward: the next number handed out is then greater than every stored one. It never moves
+/// backward, and a sequence that is already ahead is left as it is.
+///
+/// The move runs under the enqueue lock, so no enqueue takes a number between the read and the
+/// move. The wait for that lock is the boot bound (kBootLockWait), longer than a request's; if it
+/// runs out, the store does not open. The same hazard while the server runs is closed by the keyed
+/// insert in enqueue, which takes a position above every committed one. `moved`, with the next
+/// number before and after, is meaningful only when the function returns true. False means the
+/// transaction could not be run or committed (no connection, or BEGIN, a statement or the commit
+/// failed), or the state read was not what the schema promises: the store must not open.
+bool bring_ordering_sequence_forward(pg::PgPool& pool, bool& moved, std::int64_t& next_before,
+                                     std::int64_t& next_after) {
+    moved = false;
+    return pool.with_txn([&](PGconn* conn) {
+        if (!set_write_bounds(conn))
+            return false;
+        // Boot only: wait for the enqueue lock longer than a request does, then refuse to open as
+        // before. The two bounds replace the ones set above for this transaction alone.
+        const pg::PgResult boot_bounds = pg::exec_params(
+            conn,
+            "SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, "
+            "true)",
+            std::vector<std::string>{std::to_string(kBootLockWait.count()) + "ms",
+                                     std::to_string(kBootStatement.count()) + "ms"});
+        if (boot_bounds.status() != PGRES_TUPLES_OK || PQntuples(boot_bounds.get()) != 1) {
+            spdlog::error("OutboundRequestStore: {}",
+                          failure(boot_bounds, "ordering sequence bounds not set"));
+            return false;
+        }
+        const pg::PgResult lock =
+            pg::exec_params(conn, kEnqueueLockSql, std::vector<std::string>{});
+        if (lock.status() != PGRES_TUPLES_OK) {
+            spdlog::error("OutboundRequestStore: {}",
+                          failure(lock, "ordering sequence lock failed"));
+            return false;
+        }
+        const pg::PgResult state =
+            pg::exec_params(conn, kOrderingSequenceStateSql, std::vector<std::string>{});
+        if (state.status() != PGRES_TUPLES_OK || PQntuples(state.get()) != 1) {
+            spdlog::error("OutboundRequestStore: {}",
+                          failure(state, "ordering sequence read failed"));
+            return false;
+        }
+        const auto last = int_at(state, 0, 1);
+        const auto called = int_at(state, 0, 2);
+        if (!last || !called || (*called != 0 && *called != 1)) {
+            spdlog::error("OutboundRequestStore: the ordering sequence answered an unexpected row");
+            return false;
+        }
+        if (is_null(state, 0, 0))
+            return true; // no keyed request: nothing to stay ahead of
+        const auto highest = int_at(state, 0, 0);
+        if (!highest) {
+            spdlog::error("OutboundRequestStore: the ordering sequence answered an unexpected row");
+            return false;
+        }
+        // The next number the sequence hands out: `last` once it has not been taken, else the one
+        // after it. It must be greater than the highest stored number.
+        const std::int64_t next = *called != 0 ? *last + 1 : *last;
+        if (next > *highest)
+            return true;
+        const pg::PgResult move = pg::exec_params(
+            conn, kOrderingSequenceMoveSql, std::vector<std::string>{std::to_string(*highest)});
+        if (move.status() != PGRES_TUPLES_OK || PQntuples(move.get()) != 1) {
+            spdlog::error("OutboundRequestStore: {}",
+                          failure(move, "ordering sequence move failed"));
+            return false;
+        }
+        next_before = next;
+        next_after = *highest + 1;
+        moved = true;
+        return true;
+    });
+}
+
 } // namespace
 
 OutboundRequestStore::OutboundRequestStore(pg::PgPool& pool) : pool_(pool) {
@@ -801,6 +905,21 @@ OutboundRequestStore::OutboundRequestStore(pg::PgPool& pool) : pool_(pool) {
     }
     if (!schema_sound(lease.get()))
         return;
+    // The migration step's connection goes back to the pool before the sequence is repaired,
+    // which takes its own transaction.
+    lease.reset();
+    bool moved = false;
+    std::int64_t next_before = 0;
+    std::int64_t next_after = 0;
+    if (!bring_ordering_sequence_forward(pool_, moved, next_before, next_after)) {
+        spdlog::error("OutboundRequestStore: the ordering sequence could not be checked; "
+                      "the store stays closed");
+        return;
+    }
+    if (moved)
+        spdlog::warn("OutboundRequestStore: the ordering sequence was behind the stored requests "
+                     "and was moved forward (next number {} -> {})",
+                     next_before, next_after);
     open_ = true;
     spdlog::info("OutboundRequestStore initialized (schema {})", kStoreName);
 }
@@ -855,9 +974,10 @@ std::string payload_overdue_count_sql() {
 void OutboundRequestStore::refresh_depth_gauges() const {
     if (!metrics_)
         return;
-    // The overdue gauge is read whether or not the queue counts were: one failed read leaves only
-    // its own gauges as they were.
+    // The overdue gauge and the resolution gauges are read whether or not the queue counts were:
+    // one failed read leaves only its own gauges as they were.
     refresh_payload_overdue_gauge();
+    refresh_resolution_gauges();
     const auto counts = count_queue();
     if (!counts)
         return;
@@ -867,7 +987,6 @@ void OutboundRequestStore::refresh_depth_gauges() const {
                     {{"state", std::string{state_name(static_cast<RequestState>(i))}}})
             .set(static_cast<double>(counts->by_state[i]));
     metrics_->gauge(kBytesMetric).set(static_cast<double>(counts->queued_bytes));
-    refresh_resolution_gauges();
 }
 
 void OutboundRequestStore::refresh_payload_overdue_gauge() const {
@@ -1012,10 +1131,20 @@ OutboundRequestStore::Result<EnqueueOutcome> OutboundRequestStore::enqueue(const
             "decode($10, 'hex'), $11::integer, 'pending', "
             "now() + make_interval(secs => $12::double precision), $13, true, $14::text, "
             // The position is taken here, in the transaction that holds the enqueue lock to its
-            // commit, so a later number is a later commit. Only a keyed request takes one.
+            // commit, so a later number is a later commit. Only a keyed request takes one. It is
+            // the sequence's next number, or one more than the highest stored number if that is
+            // greater: a sequence that a table restore or a manual change left behind the stored
+            // positions while the server runs can then neither collide with a stored position nor
+            // place the request before an earlier one. The highest stored number can be read from
+            // the unique index on the position. The row is returned with the position and with the
+            // number the sequence handed out, which differ only when that guard raised it.
             "CASE WHEN $14::text IS NULL THEN NULL ELSE "
-            "nextval('outbound_request_store.request_ordering_seq') END) "
-            "ON CONFLICT (namespace_key, caller_key) DO NOTHING RETURNING id::text",
+            "GREATEST(nextval('outbound_request_store.request_ordering_seq'), "
+            "(SELECT COALESCE(max(ordering_seq), 0) + 1 FROM outbound_request_store.request)) "
+            "END) "
+            "ON CONFLICT (namespace_key, caller_key) DO NOTHING RETURNING id::text, ordering_seq, "
+            "CASE WHEN ordering_seq IS NULL THEN NULL ELSE "
+            "currval('outbound_request_store.request_ordering_seq') END",
             std::vector<std::optional<std::string>>{
                 std::to_string(req.connection_id), req.pack, std::to_string(req.pack_version),
                 to_hex(req.pack_digest), req.definition_id, req.submitter, ns_hex, req.caller_key,
@@ -1029,9 +1158,38 @@ OutboundRequestStore::Result<EnqueueOutcome> OutboundRequestStore::enqueue(const
                 return false;
             return answer_existing(*found);
         }
-        if (PQntuples(row.get()) != 1 || !is_uuid_text(text_at(row, 0, 0))) {
+        if (PQntuples(row.get()) != 1 || !is_uuid_text(text_at(row, 0, 0)) ||
+            PQnfields(row.get()) != 3) {
             spdlog::error("outbound_request_store: the insert answered an unexpected row");
             return false;
+        }
+        if (!req.ordering_key) {
+            if (!is_null(row, 0, 1) || !is_null(row, 0, 2)) {
+                spdlog::error("outbound_request_store: the insert answered an unexpected row");
+                return false;
+            }
+        } else {
+            const auto position = int_at(row, 0, 1);
+            const auto handed_out = int_at(row, 0, 2);
+            if (!position || !handed_out || *position < *handed_out) {
+                spdlog::error("outbound_request_store: the insert answered an unexpected row");
+                return false;
+            }
+            if (*position != *handed_out) {
+                // The guard raised the position: the sequence is behind the stored ones. Move it
+                // to the position taken, in this transaction and under the enqueue lock, so the
+                // next number handed out is the one after it. It moves forward only: the
+                // position is greater than the number the sequence handed out. If the move
+                // fails, so does the enqueue, and nothing is stored.
+                const pg::PgResult move =
+                    pg::exec_params(conn, kOrderingSequenceMoveSql,
+                                    std::vector<std::string>{std::to_string(*position)});
+                if (move.status() != PGRES_TUPLES_OK || PQntuples(move.get()) != 1)
+                    return statement_failed(move, "ordering sequence move failed", fault);
+                spdlog::warn("outbound_request_store: the ordering sequence was behind the stored "
+                             "requests while serving and was moved forward (next number {} -> {})",
+                             *handed_out + 1, *position + 1);
+            }
         }
         outcome = EnqueueOutcome{std::string{text_at(row, 0, 0)}, RequestState::Pending, false};
         // From here a failed COMMIT leaves it unknown whether the row exists: say so, never

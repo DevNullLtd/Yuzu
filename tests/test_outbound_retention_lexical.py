@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Lexical gate for the outbound request retention (PR 1.10, extended by PR 2.5 and PR 2.3): the
-payload drop, the row prune, the dedup tombstone prune and the clock guard under all three.
+"""Lexical gate for the outbound request retention: the payload drop,
+the row prune, the dedup tombstone prune and the clock guard under all three.
 
 What it reads: server/core/src/outbound_request_retention.{hpp,cpp} (the three guarded passes),
 outbound_request_store.{hpp,cpp} (the two timestamp expressions, the migrations, the key lookup) and
@@ -56,9 +56,13 @@ store tests.
      this order, `drain < kPruneDrainPasses`, `!stop_requested_.load(...)` and
      `!outbound::drain_budget_spent(std::chrono::steady_clock::now() - <start>)`, with <start> the
      `const auto` of `std::chrono::steady_clock::now()` set just before that loop; its body breaks
-     on a result other than its own cap (kPayloadDropCapPerPass, kRowPruneCapPerPass,
-     kTombstonePruneCapPerPass). drain_budget_spent compares the elapsed time with
-     kPruneDrainBudget. The clock is read in server.cpp only: no retention or store file names one.
+     exactly on `<result> != <its own cap>` (kPayloadDropCapPerPass, kRowPruneCapPerPass,
+     kTombstonePruneCapPerPass), where <result> is what the pass call returned and the loop has
+     no other `break`. The request loop is followed directly by one
+     `outbound_request_retention_->finish_request_drain();`, and the retention file reads the
+     store's depth gauges in that function only, so they are read once per drain. drain_budget_spent
+     compares the elapsed time with kPruneDrainBudget. The clock is read in server.cpp only: no
+     retention or store file names one.
   6. The key lookup that answers from the tombstone is ONE statement: no string literal reads
      dedup_tombstone without also reading `request` and holding `UNION ALL`, and one does. Two
      statements would let a prune that commits between them hide the key.
@@ -739,11 +743,13 @@ def migration_v5_problems(toks):
     names = {t.text for t in toks[body[0]:body[1]] if t.kind == "id"}
     found = []
     for want, what in (
-            ("CREATESEQUENCErequest_ordering_seq;", "the sequence request_ordering_seq"),
+            ("CREATESEQUENCErequest_ordering_seqCACHE1;", "the sequence request_ordering_seq with CACHE 1"),
             ("ALTERTABLErequestADDCOLUMNordering_keyTEXTCHECK(ordering_keyISNULLORordering_key~"
              "'^[A-Za-z0-9._:-]{1,128}$');", "request.ordering_key TEXT with the caller key's "
              "charset and length CHECK"),
             ("ALTERTABLErequestADDCOLUMNordering_seqBIGINT;", "request.ordering_seq BIGINT"),
+            ("ALTERSEQUENCErequest_ordering_seqOWNEDBYrequest.ordering_seq;",
+             "the sequence owned by request.ordering_seq"),
             ("ALTERTABLErequestADDCONSTRAINTrequest_ordering_seq_with_keyCHECK("
              "(ordering_keyISNULL)=(ordering_seqISNULL));",
              "the CHECK that a key and its sequence number come together"),
@@ -927,11 +933,116 @@ def _drain_loop_problems(toks, call):
         if "stop_requested_" in ids and ids.index("drain_budget_spent") < ids.index(
                 "stop_requested_"):
             found.append(f"{who} checks the budget before the stop request")
+    found += _drain_header_problems(header, who)
+    found += _drain_break_problems(toks, call, body, who, name)
+    return found
+
+
+def _split_top_level(part, sep):
+    """`part` cut at every top-level token `sep` (brackets are not entered)."""
+    pieces, cur, depth = [], [], 0
+    for t in part:
+        if t.kind == "op" and t.text in _OPEN:
+            depth += 1
+        elif t.kind == "op" and t.text in _CLOSE:
+            depth -= 1
+        if depth == 0 and t.kind == "op" and t.text == sep:
+            pieces.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    pieces.append(cur)
+    return pieces
+
+
+def _drain_header_problems(header, who):
+    """The loop header is `int <v> = 0; <v> < kPruneDrainPasses && !stop_requested_.load(...) &&
+    !drain_budget_spent(...); ++<v>`: the operators, the joins and the increment are pinned, not
+    only the names."""
+    shape = f"{who} does not have the header `int <i> = 0; <i> < kPruneDrainPasses && "
+    shape += "!stop_requested_.load(...) && !drain_budget_spent(...); ++<i>`"
+    parts = _split_top_level(header, ";")
+    if len(parts) != 3:
+        return [shape]
+    init, cond, inc = ([t.text for t in p] for p in parts)
+    if len(init) != 4 or init[0] != "int" or init[2:] != ["=", "0"] \
+            or not re.fullmatch(r"[A-Za-z_]\w*", init[1]):
+        return [f"{who} does not start its counter at 0 (`int <i> = 0`)"]
+    var = init[1]
+    if inc != ["+", "+", var]:
+        return [f"{who} does not end its header with `++{var}`"]
+    terms = _split_top_level(parts[1], "&&")
+    if len(terms) != 3 or any(t.kind == "op" and t.text == "||" for t in parts[1]):
+        return [f"{who} does not join its three conditions with `&&`"]
+    count, stop, spent = ([t.text for t in term] for term in terms)
+    if len(count) != 3 or count[0] != var or count[1] != "<" or base(count[2]) != "kPruneDrainPasses":
+        return [f"{who} does not test `{var} < kPruneDrainPasses`"]
+    if len(stop) < 2 or stop[0] != "!" or base(stop[1]) != "stop_requested_":
+        return [f"{who} does not test `!stop_requested_`"]
+    if len(spent) < 2 or spent[0] != "!" or base(spent[1]) != "drain_budget_spent":
+        return [f"{who} does not test `!drain_budget_spent(...)`"]
+    return []
+
+
+def _drain_break_problems(toks, call, body, who, name):
+    """The loop's one `break` is `if (<result> != <its own cap>) break;`, where <result> is what
+    the pass call returned: the variable it was assigned to, or the call itself."""
+    cap = DRAIN_CAPS[name]
+    want = f"{who} does not break exactly on `<result> != {cap}`"
     close_body = match_close(toks, body)
-    inner = toks[body:close_body]
-    if not any(t.kind == "id" and t.text == "break" for t in inner) or not any(
-            t.kind == "id" and base(t.text) == DRAIN_CAPS[name] for t in inner):
-        found.append(f"{who} does not break on a result other than {DRAIN_CAPS[name]}")
+    inner = toks[body + 1:close_body]
+    breaks = [i for i, t in enumerate(inner) if t.kind == "id" and t.text == "break"]
+    if len(breaks) != 1:
+        return [want]
+    # What the call returned: `<var> = <object> -> <pass> (` names a variable; a call used in the
+    # condition names itself.
+    eq = call - 1
+    while eq > body and (toks[eq].kind == "id" or toks[eq].text in ("->", ".")):
+        eq -= 1
+    if toks[eq].text == "=" and eq - 1 > body and toks[eq - 1].kind == "id":
+        result = [toks[eq - 1].text]
+    else:
+        start = call
+        while start - 1 > body and (toks[start - 1].kind == "id" or toks[start - 1].text in ("->", ".")):
+            start -= 1
+        result = [t.text for t in toks[start:call + 1]] + ["(", ")"]
+    b = breaks[0]
+    # `if ( <cond> ) break ;`
+    if b < 1 or inner[b - 1].text != ")" or b + 1 >= len(inner) or inner[b + 1].text != ";":
+        return [want]
+    depth, k = 0, b - 1
+    while k >= 0:
+        if inner[k].text == ")":
+            depth += 1
+        elif inner[k].text == "(":
+            depth -= 1
+            if depth == 0:
+                break
+        k -= 1
+    if k < 1 or inner[k - 1].text != "if":
+        return [want]
+    cond = inner[k + 1:b - 1]
+    texts = [t.text for t in cond]
+    if (len(cond) != len(result) + 2 or texts[:len(result)] != result
+            or texts[len(result)] != "!=" or cond[-1].kind != "id" or base(cond[-1].text) != cap):
+        return [want]
+    return []
+
+
+def _gauge_refresh_problems(toks):
+    """The store's depth gauges are read in finish_request_drain() and nowhere else in the
+    retention file: a pass that read them would read them after every statement of a drain."""
+    body = function_body(toks, "finish_request_drain")
+    if body is None:
+        return [f"{RETENTION_CPP}: no finish_request_drain() function"]
+    reads = [i for i, t in enumerate(toks) if t.kind == "id" and base(t.text) == "refresh_depth_gauges"
+             and i + 1 < len(toks) and toks[i + 1].text == "("]
+    found = []
+    if not any(body[0] < i < body[1] for i in reads):
+        found.append(f"{RETENTION_CPP}: finish_request_drain() does not read the depth gauges")
+    if any(not body[0] < i < body[1] for i in reads):
+        found.append(f"{RETENTION_CPP}: the depth gauges are read outside finish_request_drain(); "
+                     "a pass would read them after each statement of a drain")
     return found
 
 
@@ -944,6 +1055,24 @@ def _drain_budget_problems(toks):
             and any(t.text == ">=" for t in inner)):
         return [f"{RETENTION_HPP}: drain_budget_spent() does not compare the elapsed time "
                 ">= kPruneDrainBudget"]
+    return []
+
+
+def _finish_drain_problems(toks, calls):
+    """The request drain ends with ONE `outbound_request_retention_->finish_request_drain();`, the
+    statement right after the closing brace of the request loop: the store's depth gauges are read
+    once per drain, not after each statement."""
+    who = "server.cpp: the request drain"
+    req = [c for c in calls if base(toks[c].text) == "run_request_pass"]
+    fin = member_call(toks, "outbound_request_retention_", "finish_request_drain")
+    if len(req) != 1:
+        return []  # reported by the call-count check
+    if len(fin) != 1:
+        return [f"{who} is not followed by exactly one finish_request_drain() call "
+                f"(found {len(fin)})"]
+    body = enclosing_open(toks, req[0])
+    if body is None or fin[0] != match_close(toks, body) + 1:
+        return [f"{who} is not followed directly by the finish_request_drain() call"]
     return []
 
 
@@ -977,6 +1106,7 @@ def server_problems(server_toks, other_srcs):
     for c in calls:
         if base(server_toks[c].text) in DRAIN_CAPS:
             found += _drain_loop_problems(server_toks, c)
+    found += _finish_drain_problems(server_toks, calls)
     joins = member_call(server_toks, "preflight_runner_thread_", "join")
     resets = member_call(server_toks, "outbound_request_retention_", "reset")
     stores = member_call(server_toks, "outbound_request_store_", "reset")
@@ -1071,6 +1201,7 @@ def problems(srcs):
         except ValueError:
             found.append(f"{RETENTION_HPP}: no {name} constant")
     found += _drain_budget_problems(toks(RETENTION_HPP))
+    found += _gauge_refresh_problems(toks(RETENTION_CPP))
     found += _overdue_problems(toks(STORE_CPP))
     for rel in RETENTION_FILES + (STORE_HPP, STORE_CPP):
         for t in toks(rel):
@@ -1190,10 +1321,11 @@ std::string migration_v5_sql() {
     const std::string prunable{kFrozenPrunableAtSqlV5};
     const std::string droppable{kFrozenPayloadDroppableAtSqlV5};
     std::string sql;
-    sql += "CREATE SEQUENCE request_ordering_seq;"
+    sql += "CREATE SEQUENCE request_ordering_seq CACHE 1;"
            "ALTER TABLE request ADD COLUMN ordering_key TEXT "
            "CHECK (ordering_key IS NULL OR ordering_key ~ '^[A-Za-z0-9._:-]{1,128}$');"
            "ALTER TABLE request ADD COLUMN ordering_seq BIGINT;"
+           "ALTER SEQUENCE request_ordering_seq OWNED BY request.ordering_seq;"
            "ALTER TABLE request ADD CONSTRAINT request_ordering_seq_with_key "
            "CHECK ((ordering_key IS NULL) = (ordering_seq IS NULL));"
            "CREATE UNIQUE INDEX request_ordering_seq_idx ON request (ordering_seq) "
@@ -1347,6 +1479,10 @@ int OutboundRequestRetention::run_request_pass() {
 int OutboundRequestRetention::run_tombstone_pass() {
     return pg::run_clock_guarded_prune(pool_, tombstone_spec(), kPassTimeout).deleted;
 }
+void OutboundRequestRetention::finish_request_drain() {
+    if (request_rows_deleted_.exchange(false, std::memory_order_acq_rel))
+        store_.refresh_depth_gauges();
+}
 }
 """
 
@@ -1366,7 +1502,10 @@ class ServerImpl {
                                     !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
                                                                   payload_drain_start);
                          ++d) {
-                        if (outbound_request_retention_->run_payload_pass() != outbound::kPayloadDropCapPerPass)
+                        const int dropped = outbound_request_retention_->run_payload_pass();
+                        if (dropped < 0)
+                            spdlog::warn("outbound payload pass did not run");
+                        if (dropped != outbound::kPayloadDropCapPerPass)
                             break;
                     }
                     const auto request_drain_start = std::chrono::steady_clock::now();
@@ -1375,16 +1514,23 @@ class ServerImpl {
                                     !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
                                                                   request_drain_start);
                          ++d) {
-                        if (outbound_request_retention_->run_request_pass() != outbound::kRowPruneCapPerPass)
+                        const int pruned = outbound_request_retention_->run_request_pass();
+                        if (pruned < 0)
+                            spdlog::warn("outbound request pass did not run");
+                        if (pruned != outbound::kRowPruneCapPerPass)
                             break;
                     }
+                    outbound_request_retention_->finish_request_drain();
                     const auto tombstone_drain_start = std::chrono::steady_clock::now();
                     for (int d = 0; d < outbound::kPruneDrainPasses &&
                                     !stop_requested_.load(std::memory_order_acquire) &&
                                     !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
                                                                   tombstone_drain_start);
                          ++d) {
-                        if (outbound_request_retention_->run_tombstone_pass() != outbound::kTombstonePruneCapPerPass)
+                        const int pruned = outbound_request_retention_->run_tombstone_pass();
+                        if (pruned < 0)
+                            spdlog::warn("outbound tombstone pass did not run");
+                        if (pruned != outbound::kTombstonePruneCapPerPass)
                             break;
                     }
                 } catch (const std::exception& e) {
@@ -1836,11 +1982,15 @@ class SelfTest(unittest.TestCase):
     def test_migration_five_adds_the_ordering_key_and_its_indexes(self):
         sc = STORE_CPP
         for old, new in (
-                ("CREATE SEQUENCE request_ordering_seq;", ""),
+                ("CREATE SEQUENCE request_ordering_seq CACHE 1;", ""),
+                ("CREATE SEQUENCE request_ordering_seq CACHE 1;", "CREATE SEQUENCE request_ordering_seq;"),
+                ("CREATE SEQUENCE request_ordering_seq CACHE 1;", "CREATE SEQUENCE request_ordering_seq CACHE 20;"),
                 ("ADD COLUMN ordering_key TEXT ", "ADD COLUMN ordering_key BYTEA "),
                 ("ordering_key ~ '^[A-Za-z0-9._:-]{1,128}$'", "ordering_key ~ '^.*$'"),
                 ("ordering_key ~ '^[A-Za-z0-9._:-]{1,128}$'", "ordering_key ~ '^[A-Za-z0-9._:-]{1,256}$'"),
                 ("ALTER TABLE request ADD COLUMN ordering_seq BIGINT;", ""),
+                ("ALTER SEQUENCE request_ordering_seq OWNED BY request.ordering_seq;", ""),
+                ("OWNED BY request.ordering_seq", "OWNED BY request.ordering_key"),
                 ("ADD COLUMN ordering_seq BIGINT", "ADD COLUMN ordering_seq INTEGER"),
                 ("request_ordering_seq_with_key", "request_ordering_seq_ok"),
                 ("CHECK ((ordering_key IS NULL) = (ordering_seq IS NULL))", "CHECK (true)"),
@@ -1915,10 +2065,8 @@ class SelfTest(unittest.TestCase):
                    "} catch (const std::exception& e) {\n outbound_request_retention_->run_request_pass();")
         self.check(ss, "} catch (const std::exception& e) {",
                    "} catch (const std::exception& e) {\n outbound_request_retention_->run_payload_pass();")
-        self.check(ss, "outbound_request_retention_->run_tombstone_pass() != outbound::kTombstonePruneCapPerPass",
-                   "true")
-        self.check(ss, "outbound_request_retention_->run_payload_pass() != outbound::kPayloadDropCapPerPass",
-                   "true")
+        self.check(ss, "if (pruned != outbound::kTombstonePruneCapPerPass)", "if (true)")
+        self.check(ss, "if (dropped != outbound::kPayloadDropCapPerPass)", "if (true)")
         self.check(ss, "preflight_runner_thread_ = std::thread(", "other_thread_ = std::thread(")
 
     # 5 (the drain loops)
@@ -1939,8 +2087,30 @@ class SelfTest(unittest.TestCase):
             self.check(ss, f"const auto {start} = std::chrono::steady_clock::now();",
                        f"const auto {start} = 0;")  # a start that is not a clock reading
             self.check(ss, f"const auto {start} = std::chrono::steady_clock::now();", "")
-            self.check(ss, f"run_{name}_pass() != outbound::{cap}", f"run_{name}_pass() <= 0")
-            self.check(ss, f"run_{name}_pass() != outbound::{cap}", f"run_{name}_pass() != 1000")
+            var = {"payload": "dropped", "request": "pruned", "tombstone": "pruned"}[name]
+            cond = f"if ({var} != outbound::{cap})"
+            self.check(ss, cond, f"if ({var} <= 0)")
+            self.check(ss, cond, f"if ({var} != 1000)")
+            # the break pinned to its own result and cap (the loop's one `break`)
+            self.check(ss, cond, f"if ({var} == outbound::{cap})")  # != turned into ==
+            self.check(ss, cond, f"if ({var} >= outbound::{cap})")
+            self.check(ss, cond, f"if ({var} != outbound::kPruneDrainPasses)")  # another constant
+            self.check(ss, cond, f"if (!{var})")
+            self.check(ss, cond, f"if (outbound::{cap} != {var})")  # reversed operands
+            self.check(ss, cond, f"if (dropped_other != outbound::{cap})")  # not its own result
+            self.check(ss, f"{cond}\n                            break;", "")  # no break at all
+            self.check(ss, f"{cond}\n                            break;", "break;")  # unconditional
+            self.check(ss, f"{cond}\n                            break;",
+                       f"{cond}\n                            break;\n                        if (true)\n"
+                       "                            break;")  # a second break
+            self.check(ss, f"{cond}\n                            break;",
+                       f"{cond} {{ }}\n                        break;")  # the condition guards nothing
+            # every other loop's cap is wrong for this loop
+            for other_name, other_cap in (("payload", "kPayloadDropCapPerPass"),
+                                          ("request", "kRowPruneCapPerPass"),
+                                          ("tombstone", "kTombstonePruneCapPerPass")):
+                if other_cap != cap:
+                    self.check(ss, cond, f"if ({var} != outbound::{other_cap})")
         # the budget before the stop request
         m = dict(self.good)
         m[ss] = GOOD_SERVER_CPP.replace(
@@ -1954,6 +2124,97 @@ class SelfTest(unittest.TestCase):
         self.assertTrue(problems(m))
         m[ss] = GOOD_SERVER_CPP.replace("d < outbound::kPruneDrainPasses &&", "d < 1000 &&", 1)
         self.assertTrue(problems(m))
+
+    def test_each_drain_loop_header_pins_its_operators_and_its_increment(self):
+        ss = SERVER_CPP
+        text = GOOD_SERVER_CPP
+        stop = "!stop_requested_.load(std::memory_order_acquire)"
+        heads = [m.start() for m in re.finditer(r"for \(int d = 0; ", text)]
+        self.assertEqual(len(heads), 3)
+        edits = (
+            ("d < outbound::kPruneDrainPasses", "d > outbound::kPruneDrainPasses"),
+            ("d < outbound::kPruneDrainPasses", "d <= outbound::kPruneDrainPasses"),
+            ("d < outbound::kPruneDrainPasses &&\n                                    " + stop,
+             "d < outbound::kPruneDrainPasses ||\n                                    " + stop),
+            (stop + " &&", stop[1:] + " &&"),  # the `!` of the stop check gone
+            ("++d) {", ") {"),  # no increment
+            ("++d) {", "d++) {"),
+            ("for (int d = 0; ", "for (int d = 100000; "),
+            ("for (int d = 0; ", "for (int d = 1; "),
+            ("for (int d = 0; ", "for (long d = 0; "),
+        )
+        for old, new in edits:
+            for n, head in enumerate(heads):
+                end = text.index("{", head)
+                segment = text[head:end + 1]
+                self.assertEqual(segment.count(old.split("\n")[0]), 1, (n, old))
+                if old not in segment:
+                    self.fail(f"{old!r} not in loop {n}")
+                m = dict(self.good)
+                m[ss] = text[:head] + segment.replace(old, new) + text[end + 1:]
+                self.assertNotEqual(m[ss], text)
+                self.assertTrue(problems(m), (n, old, new))
+        # the one without `!` on the budget check
+        m = dict(self.good)
+        m[ss] = text.replace("&&\n                                    !outbound::drain_budget_spent",
+                             "&&\n                                    outbound::drain_budget_spent", 1)
+        self.assertNotEqual(m[ss], text)
+        self.assertTrue(problems(m))
+        # the unchanged text, and a loop counter with another name, stay clean
+        self.assertEqual(problems(self.good), [])
+        m = dict(self.good)
+        loop = text[heads[0]:text.index("{", heads[0]) + 1]
+        m[ss] = text.replace(loop, loop.replace("int d = 0", "int drain = 0")
+                             .replace("d < outbound", "drain < outbound").replace("++d", "++drain"))
+        self.assertNotEqual(m[ss], text)
+        self.assertEqual(problems(m), [])
+
+    def test_the_break_may_test_the_call_itself(self):
+        # a loop whose break tests the pass call in the condition is the same loop
+        ss = SERVER_CPP
+        text = GOOD_SERVER_CPP.replace(
+            "const int dropped = outbound_request_retention_->run_payload_pass();\n"
+            "                        if (dropped < 0)\n"
+            '                            spdlog::warn("outbound payload pass did not run");\n'
+            "                        if (dropped != outbound::kPayloadDropCapPerPass)",
+            "if (outbound_request_retention_->run_payload_pass() != outbound::kPayloadDropCapPerPass)")
+        self.assertNotEqual(text, GOOD_SERVER_CPP)
+        m = dict(self.good)
+        m[ss] = text
+        self.assertEqual(problems(m), [])
+        m[ss] = text.replace("run_payload_pass() != outbound::kPayloadDropCapPerPass",
+                             "run_payload_pass() == outbound::kPayloadDropCapPerPass")
+        self.assertTrue(problems(m))
+
+    def test_the_request_drain_ends_with_one_gauge_read(self):
+        ss = SERVER_CPP
+        call = "                    outbound_request_retention_->finish_request_drain();\n"
+        self.assertEqual(GOOD_SERVER_CPP.count(call), 1)
+        self.check(ss, call, "")  # never called
+        self.check(ss, call, call + call)  # called twice
+        # called inside the loop (after each statement), before the loop's closing brace
+        m = dict(self.good)
+        text = GOOD_SERVER_CPP.replace(call, "")
+        brk = "if (pruned != outbound::kRowPruneCapPerPass)\n                            break;\n"
+        self.assertEqual(text.count(brk), 1)
+        m[ss] = text.replace(brk, brk + "outbound_request_retention_->finish_request_drain();\n")
+        self.assertTrue(problems(m))
+        # called after the tombstone drain instead
+        m[ss] = text.replace(
+            "                } catch (const std::exception& e) {",
+            call + "                } catch (const std::exception& e) {")
+        self.assertTrue(problems(m))
+
+    def test_the_gauges_are_read_in_finish_request_drain_only(self):
+        rc = RETENTION_CPP
+        read = "store_.refresh_depth_gauges();"
+        self.check(rc, read, "")  # finish_request_drain reads nothing
+        # a pass that reads the gauges itself (after each statement of a drain)
+        self.check(rc, "return pg::run_clock_guarded_prune(pool_, request_spec(), kPassTimeout).deleted;",
+                   "store_.refresh_depth_gauges();\n    return pg::run_clock_guarded_prune(pool_, "
+                   "request_spec(), kPassTimeout).deleted;")
+        self.check(rc, "void OutboundRequestRetention::finish_request_drain() {",
+                   "void OutboundRequestRetention::other() {")  # the function is gone
 
     def test_the_budget_test_and_the_overdue_count(self):
         rh = RETENTION_HPP
