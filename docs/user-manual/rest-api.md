@@ -14845,7 +14845,9 @@ page); a bad or repeated parameter is `400` `bad_query`. `data` is `{requests, n
 One request. **Permission:** `OutboundRequest:Read`. `404` for an unknown id, and for a request that
 retention deleted: a request that has ended has its variable values removed 30 days after it ended
 and is deleted 180 days after it ended, with its attempt records, and a repeat submit with its
-caller key still returns the original id and final state for another 30 days. Not audited.
+caller key still returns the original id and final state for another 30 days. The exception is a `dead`
+request that has an ordering key: it is never removed or deleted until an operator cancels it, and its
+windows then run from the cancel. Not audited.
 
 Fields of a list entry: `id`, `connection_id`, `connection_slug`, `pack`, `definition_id`, `state`,
 `outcome`, `outcome_reason`, `attempt_no`, `created_at_ms`, `updated_at_ms`, `expires_at_ms`,

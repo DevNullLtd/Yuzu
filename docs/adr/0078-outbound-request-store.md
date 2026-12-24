@@ -179,12 +179,13 @@ residual of ADR-0079), and two submitters' requests for one record are not order
    `request_ordering_seq` in the same insert, inside the transaction that holds the enqueue advisory lock to
    its commit, so a larger number is always a later commit. `created_at` is not used: it is the transaction's
    start time and can invert against commit order. An unkeyed request has neither a key nor a number
-   (a check constraint ties the two columns together), so existing rows and unkeyed requests are unchanged.
+   (a check constraint ties the two columns together), so a request submitted without a key behaves as before.
    Over MCP the number is taken when the approved submit is stored, not when the ticket was created.
 2. **Claim predicate.** The claim statement skips a keyed request while any request of the same connection,
    submitter and key with a smaller `ordering_seq` is in one of the blocking states, which one constant
-   (`kOrderingBlockingStatesSql`) spells for the claim, the read view and the partial index
-   `request_ordering_block_idx` that serves the probe. The claim lock already serialises claimers, so no
+   (`kOrderingBlockingStatesSql`) spells for the claim and for the read view. Migration 5 builds the
+   partial index `request_ordering_block_idx` that serves the probe from a frozen copy of that text,
+   which a test pins equal to the constant today. The claim lock already serialises claimers, so no
    second claimer passes the check at the same time. A blocked request is still `pending` or `retry_wait`
    and still expires at its own `expires_at`: a key blocked for longer than its requests' lifetimes loses
    its later requests.
@@ -222,8 +223,8 @@ residual of ADR-0079), and two submitters' requests for one record are not order
    `ordered=false`, never the key.
 8. **Migration 5** creates the sequence and adds the nullable `ordering_key` and `ordering_seq` columns,
    their checks (key charset and length; both or neither), the unique index on `ordering_seq` and the
-   blocking-state partial index, and recreates the three indexes above. Existing rows have no key and no
-   number. The store's probe refuses to open a schema without the two columns, the sequence, the named
+   blocking-state partial index, and recreates the three indexes above. A request submitted without a key has no
+   key and no number. The store's probe refuses to open a schema without the two columns, the sequence, the named
    check that both or neither of the key and the number are set (validated), the unique index on
    `ordering_seq`, the claim index (valid, four columns, a predicate present) or the three recreated
    indexes with the ordering predicate. It does not probe the key's character and length check, nor

@@ -300,7 +300,7 @@ A request can now be submitted with an optional `ordering_key` (REST and MCP `su
 Requests that share a key, on the same connection and from the same submitter, are sent in the order they
 were queued: Yuzu does not start sending a keyed request until every earlier request of its key has ended
 (`delivered`, `cancelled`, `expired` or `abandoned`). A request that ended `dead` and one in
-`needs_resolution` hold the key until an operator acts. Requests without an ordering key behave as before.
+`needs_resolution` hold the key until an operator acts. A request submitted without an ordering key behaves as before.
 There is nothing to configure and no switch. See [outbound requests](../outbound-requests.md#ordering-key)
 and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this build does:
 
@@ -315,8 +315,8 @@ and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this b
   rules (`request_prune_idx`, `request_payload_drop_idx` and the per-submitter queue index). The indexes are
   plain (not concurrent) builds, so writes to `request` wait until the migration commits; this release
   supports fresh databases only (see "Deployment contract (hard cutover)" in the Forensics section of this
-  page), where the table is small. Existing rows have no key and no sequence number, so they are unkeyed and
-  behave as before. The server checks at start that the two columns, the sequence, the check that either both or neither
+  page), where the table is small. A request submitted without a key has no key and no sequence number and
+  behaves as before. The server checks at start that the two columns, the sequence, the check that either both or neither
   are set, and the indexes exist and refuses to start without them. It does not check the column's own
   character and length check on the key; the server refuses a bad key before it is stored.
 - **Rollback and older builds:** the schema change is one-way. Migration 5 has no down-migration. A build

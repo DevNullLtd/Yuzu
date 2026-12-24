@@ -2023,7 +2023,7 @@ TEST_CASE("request store[pg]: a keyed dead request does not count toward the glo
           "[pg][outbound_request][outbound_ordering]") {
     // Four submitters, each at its own cap with unreleased keyed dead requests: as many rows as the
     // global request cap, none of them queued work.
-    const std::vector<std::string> submitters{"alice", "carol", "dave", "erin"};
+    const std::vector<std::string> submitters{"alice", "carol", "frank", "erin"};
     static_assert(4 * kMaxQueuedPerSubmitter >= kMaxQueuedRequests);
     Fixture f;
     for (const auto& who : submitters)

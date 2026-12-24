@@ -730,7 +730,8 @@ def migration_v4_problems(toks):
 def migration_v5_problems(toks):
     """Migration 5 adds the ordering key, its sequence number and sequence, their CHECKs and
     indexes, and recreates the per-submitter queue index from the text of the queue cap. The claim
-    index and the queue index take their predicates from the one spelling of each."""
+    index takes its state list from the frozen copy kFrozenOrderingBlockingStatesSqlV5 and the
+    queue index its predicate from kFrozenCountsTowardCapSqlV5, not from the live constants."""
     body = function_body(toks, V5_FN)
     if body is None:
         return [f"{STORE_CPP}: no {V5_FN}() function"]

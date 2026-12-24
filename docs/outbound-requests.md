@@ -310,7 +310,7 @@ holds capacity until an operator cancels, resolves or abandons it. An unreleased
 key counts like any other queued request. A design limit: one submitter's unreleased keyed `dead`
 requests fill only that submitter's own cap, so the submitter is then refused `queue_full` until an
 operator releases some; the total number of such rows is bounded per submitter, not globally.
-The cap check and the insert run under one advisory lock, The cap check and the insert run under one advisory lock,
+The cap check and the insert run under one advisory lock,
 so the cap is never exceeded by concurrent submits; the cost is that submits take turns, which is
 acceptable for the rate of an administrator-only queue. A submit that cannot get the lock or run
 its statements within 2 and 5 seconds is refused as `busy`.
@@ -345,8 +345,7 @@ operator releases it (see below).
   the moment it was cancelled. The values stay because a later release that can send a `dead` request
   again needs them, and the row stays because deleting it would let the later requests of its key
   overtake a request that never happened. A `dead` request without an ordering key is removed and deleted
-  like the other ended states. Requests that were queued before the ordering key existed have none, so
-  they are retained exactly as before.
+  like the other ended states. A request submitted without an ordering key is retained like any other.
 - **What is never changed or deleted.** A request in `pending`, `sending`, `retry_wait` or
   `needs_resolution`, and a `dead` request with an ordering key that no operator has cancelled, keeps its variable values and its row, however old, so a request waiting for an
   operator can still be sent. An ended request whose audit row is still owed (`audit_pending`) has its
