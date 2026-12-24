@@ -42,6 +42,8 @@ struct FakeBackend final : ResolutionBackend {
     std::chrono::seconds last_ttl{0};
     std::optional<RequestError> mark_error;
     std::vector<std::pair<std::string, std::int32_t>> marked;
+    /// The request carries an ordering key (the store's cancel then also accepts a dead request).
+    bool keyed = false;
 
     FakeBackend() {
         head.state = S::NeedsResolution;
@@ -103,7 +105,9 @@ struct FakeBackend final : ResolutionBackend {
         return TransitionOutcome{true, head.state, head.generation};
     }
     Result<TransitionOutcome> cancel(std::string_view) override {
-        return finish("cancel", head.state == S::Pending || head.state == S::RetryWait,
+        return finish("cancel",
+                      head.state == S::Pending || head.state == S::RetryWait ||
+                          (head.state == S::Dead && keyed),
                       S::Cancelled, reason::kOperatorCancelled, false);
     }
     Result<TransitionOutcome> resolve_delivered(std::string_view, std::int32_t attempt,
@@ -210,6 +214,50 @@ TEST_CASE("resolution service: cancel writes its own audit action", "[outbound_r
     CHECK(h.rows[0].action == kCancelAuditAction);
     CHECK(h.events.front() == "audit:attempted");
     CHECK(h.counter("cancel", "applied") == "1");
+}
+
+TEST_CASE("resolution service: cancel releases a dead request that has an ordering key",
+          "[outbound_resolution][outbound_ordering]") {
+    Harness h;
+    h.backend.head.state = S::Dead;
+    h.backend.head.outcome_reason = std::string{reason::kRejectedByVendor};
+    h.backend.keyed = true;
+    const auto r = h.service.cancel(h.actor, kId, std::nullopt);
+    REQUIRE(r.has_value());
+    CHECK(r->state == S::Cancelled);
+    CHECK_FALSE(r->repeat);
+    CHECK(h.events ==
+          std::vector<std::string>{"audit:attempted", "change:cancel", "audit:success"});
+    REQUIRE(h.rows.size() == 2);
+    CHECK(h.rows[0].action == kCancelAuditAction);
+    CHECK(h.rows[0].detail.find("from=dead") != std::string::npos);
+    CHECK(h.rows[1].detail.find("state=cancelled") != std::string::npos);
+    CHECK(h.counter("cancel", "applied") == "1");
+
+    // The same call again is a repeat: nothing is changed and no row is written.
+    const auto again = h.service.cancel(h.actor, kId, std::nullopt);
+    REQUIRE(again.has_value());
+    CHECK(again->repeat);
+    CHECK(h.backend.changes == 1);
+    CHECK(h.rows.size() == 2);
+}
+
+TEST_CASE("resolution service: cancel of a dead request with no ordering key is wrong_state",
+          "[outbound_resolution][outbound_ordering]") {
+    Harness h;
+    h.backend.head.state = S::Dead;
+    h.backend.head.outcome_reason = std::string{reason::kRejectedByVendor};
+    h.backend.keyed = false;
+    const auto r = h.service.cancel(h.actor, kId, std::nullopt);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().error == Err::WrongState);
+    REQUIRE(r.error().current_state.has_value());
+    CHECK(*r.error().current_state == S::Dead);
+    CHECK(h.backend.head.state == S::Dead);
+    CHECK(h.rows.back().result == "denied");
+    CHECK(h.counter("cancel", "refused") == "1");
+    // The refusal name stays the one every other wrong state has.
+    CHECK(resolution_error_name(Err::WrongState) == "wrong_state");
 }
 
 TEST_CASE("resolution service: an audit store that is down changes nothing",

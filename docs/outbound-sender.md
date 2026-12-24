@@ -32,7 +32,7 @@ step 8 leaves no `attempt` row.
 | Step | What happens |
 |---|---|
 | 1 | The job runs on the leader only (`outbound_request.deliver`, its own thread, which runs four workers). One worker's pass expires requests past their time (when any ended `expired`, the server logs one warning with their number and nothing else: no id, connection or vendor text) and reclaims expired claims; every worker then claims, each pass handling at most 20 requests. |
-| 2 | **Claim**: one statement moves the oldest due `pending` or `retry_wait` request of a connection that has nothing `sending` and is not one the sender names as held (see "Quota groups") or whose circuit is open (see "Circuit breaker") to `sending`, gives it a new attempt token and a claim that ends two minutes later, and returns it. The statement carries the leader epoch fence, so a former leader claims nothing. See "One request in flight per connection". |
+| 2 | **Claim**: one statement moves the oldest due `pending` or `retry_wait` request of a connection that has nothing `sending` and is not one the sender names as held (see "Quota groups") or whose circuit is open (see "Circuit breaker") and, for a request with an ordering key, has no earlier request of its key still `pending`, `sending`, `retry_wait`, `needs_resolution` or `dead` (see "Ordering within a key"), to `sending`, gives it a new attempt token and a claim that ends two minutes later, and returns it. The statement carries the leader epoch fence, so a former leader claims nothing. See "One request in flight per connection". |
 | 2a | **Spacing**: when the connection is inside its minimum interval, or is held after a refused credential (see "Spacing"), the claim is given back unsent: the request goes to `retry_wait` with the reason `paced` (the stored reason is kept when an audit row is still owed, see "The audit reconciler"), due when the wait ends (rounded up to whole seconds, at least one). No audit row, no `attempt` row, nothing read or sent. |
 | 2b | **Circuit breaker**: when the connection's breaker is open, or half-open with its one test already in flight, the claim is given back unsent like step 2a (`retry_wait`, reason `paced`, due when the wait ends, at least one second). No audit row, no `attempt` row, nothing read or sent. A connection whose breaker is open is normally not claimed at all, so this is the rare case (see "Circuit breaker"). When the wait has ended and no test is in flight, this request becomes the test and the attempt goes on. |
 | 3 | **Reauthorise** on one snapshot of the connection (below). |
@@ -162,6 +162,35 @@ has resolved it (the delayed-former-sender limit below is unchanged).
 
 A claim that waits on the claim lock past its bound ends that pass with a logged warning (the
 worker tries again on its next pass).
+
+## Ordering within a key
+
+A request submitted with an ordering key ([outbound requests](outbound-requests.md#ordering-key)) is not
+claimed while any earlier request of the same connection, the same submitter and the same key is
+`pending`, `sending`, `retry_wait`, `needs_resolution` or `dead`. The check is part of the claim statement
+and runs under the claim lock, so two workers cannot both pass it. Earlier means a smaller position
+number, taken when the request was stored under the enqueue lock, so the order is the order in which the
+submits committed. A request without an ordering key is not checked and is claimed exactly as before.
+
+- **Only the ended states release a key.** A key is free for the next request once the earlier ones are
+  `delivered`, `cancelled`, `expired` or `abandoned`. `dead` and `needs_resolution` hold it until an
+  operator acts: a `dead` request is released by cancelling it, a `needs_resolution` request by resolving
+  it ([operator runbook](outbound-runbook.md#a-key-is-blocked)). An operator's `send_again` returns the request to
+  `pending` with the position it had, so it is sent before the requests queued after it.
+- **A request that is not sent yet holds the key too.** A `retry_wait` request waits out its backoff, and
+  the later requests of its key wait with it. A held connection, an open circuit breaker or a quota group
+  hold that keeps the head back therefore keeps its key's later requests back, and a later request never
+  jumps ahead of its head.
+- **A waiting request still expires.** A blocked request is a normal `pending` or `retry_wait` request:
+  when its own expiry passes, `expire_due` ends it `expired`, and the requests after it then wait on the
+  head, not on it. A key that stays blocked loses its later requests at their lifetime (24 hours by
+  default).
+- **No arrival-order promise at the vendor.** The claim orders when sends start. While an earlier attempt's
+  outcome is unknown (a send that may still be in flight, or whose claim expired), the vendor may act on it
+  after a later request has been sent, once an operator has resolved or abandoned the earlier one. That
+  residual is the delayed-former-sender limit below, not something the key removes.
+- **One scope, not two submitters.** Requests of two submitters with the same key are independent: one
+  account cannot hold up another account's requests.
 
 ## Spacing
 
@@ -324,6 +353,11 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
 
 ## Known limits
 
+- **A blocked key holds its later requests back.** A `dead` or `needs_resolution` request with an ordering
+  key blocks every later request of that key, at any age, until an operator cancels or resolves it. The
+  held requests are still due, so they count in `yuzu_server_outbound_oldest_due_age_seconds`, and when
+  nothing else is claimed they can raise `YuzuOutboundSenderStalled`. They end `expired` at their lifetime.
+  No metric or alert names a blocked key in this release.
 - **No re-send of a request that may have taken effect.** An ambiguous answer always waits for an
   operator, whatever the guarantee class: the class A re-send inside the vendor's dedup window and
   the probes that class B and C need are not built, because the one pack in this release is class D.

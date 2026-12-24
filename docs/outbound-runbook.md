@@ -24,9 +24,9 @@ decision is yours, and the server asks you to confirm it each time.
 | `pending` | queued, not yet claimed | `cancel` if it should not be sent |
 | `sending` | the sender holds it and is sending now | none. `cancel` is refused (`in_flight`); wait for the attempt to finish |
 | `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
-| `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). Nothing moves this request on its own |
+| `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). Nothing moves this request on its own. If it has an ordering key, the later requests of the key wait for your decision |
 | `delivered` | finished: sent, or marked delivered by an operator | none |
-| `dead` | finished: refused by the vendor or ended by a send-time check | none. To try again, submit a new request with a new caller key |
+| `dead` | finished: refused by the vendor or ended by a send-time check | none for a request without an ordering key. To try again, submit a new request with a new caller key. A `dead` request that has an ordering key still holds its key: `cancel` it to let the later requests of the key be sent ([A key is blocked](#a-key-is-blocked)) |
 | `expired` | finished undelivered: it ran out of life before it was delivered | none. Submit again with a new caller key |
 | `cancelled` | finished: an operator cancelled it before it was sent | none |
 | `abandoned` | finished: an operator decided it was not delivered and should not be sent again | none |
@@ -36,6 +36,10 @@ payload again returns that finished request, not a new one. Use a new caller key
 payload again.
 
 There is no replay of a `dead` request in this release.
+
+A request submitted with an ordering key is sent only after every earlier request of its key (same
+connection, same submitter) has ended, and a `dead` or `needs_resolution` request holds its key until you
+act. See [A key is blocked](#a-key-is-blocked).
 
 ## When the vendor throttles
 
@@ -157,12 +161,69 @@ Every `resolve` needs `expected_attempt_no`, the attempt number you read in step
 has moved on since (another operator acted, or the sender made another attempt), the call is refused
 with `attempt_mismatch` and nothing changes; read the request again.
 
+## A key is blocked
+
+A request submitted with an ordering key ([outbound requests](outbound-requests.md#ordering-key)) is sent
+only after every earlier request of the same connection, submitter and key has ended. It waits in
+`pending` or `retry_wait` until then. The guarantee has limits you should know when you act:
+
+- `dead` and `needs_resolution` are not ended for ordering. They hold the key until an operator acts, at
+  any age, and retention does not delete a keyed `dead` request.
+- Yuzu does not promise the vendor sees the calls in order while an earlier attempt may still be in
+  flight: a request in `needs_resolution` may have reached the vendor, and the vendor may still act on it
+  after you resolve it and a later request is sent.
+- Two submitters' requests for one record are not ordered against each other.
+- A waiting request keeps its own lifetime. A key that stays blocked loses its later requests when they
+  expire (`expired`, never sent): act on the head before that, or submit the later requests again.
+
+**Find what blocks a request.**
+
+1. `GET /api/v1/outbound/requests/{id}` (or `get_outbound_request`) for the request that is not moving.
+   `has_ordering_key` is `true`, and `blocked_by` is the id of the earliest earlier request of its key
+   that has not ended. Only a waiting request has `blocked_by`; a request that is the head of its key has
+   none.
+2. Read the request named by `blocked_by`. Its state says what to do:
+
+   | State of the request that blocks | What it means | What releases the key |
+   |---|---|---|
+   | `pending`, `retry_wait` | it has not been sent yet, or is waiting out a backoff, a hold or an open breaker | nothing to do: it is sent first (see the other sections for what holds a connection), or `cancel` it if it should not be sent |
+   | `sending` | being sent now | nothing: wait for the attempt to finish |
+   | `needs_resolution` | the outcome is unknown | decide and `resolve` it (`delivered` or `abandon` releases the key; `send_again` keeps its place and is sent before the requests behind it) |
+   | `dead` | it was refused or ended by a check, and the order cannot skip it | `cancel` it (below); there is no replay of a `dead` request |
+
+3. To find keyed `dead` requests that may be blocking, list `GET /api/v1/outbound/requests?state=dead`
+   and read each one: only the single get shows `has_ordering_key`, and `accepted_actions` is `["cancel"]` for
+   a keyed `dead` request. A request that is waiting past its due
+   time with nothing else wrong is usually this. A blocked request is still due, so it counts in
+   `yuzu_server_outbound_oldest_due_age_seconds`, and `YuzuOutboundSenderStalled` can fire when nothing else
+   is being claimed. No metric or alert names a blocked key in this release.
+
+**Release a `dead` head.** `POST /api/v1/outbound/requests/{id}/cancel` (or `cancel_outbound_request`) on
+the `dead` request. It moves to `cancelled` with the reason `operator_cancelled`; its `outcome` and the
+audit rows of the original failure stay. A `dead` request without an ordering key is still refused
+(`wrong_state`): it blocks nothing. The same permission and step-up apply as for any cancel:
+`OutboundRequest:Write`, MFA step-up on a browser session, and over MCP an approval ticket from a second
+administrator. The call is audited as `outbound.request.cancel`.
+
+**What happens next.** The sender sends the next waiting request of the key at its next pass, in the order
+the requests were queued; each of them is sent only after the one before it has ended. A cancelled
+request is not sent and is not repeated, so decide first whether the work it asked for still matters: if
+it does, submit it again with a new caller key, and it will queue behind the requests already waiting.
+If you need the work done before the requests that waited, cancel those waiting requests too and submit
+them again in the order you want.
+
+A keyed `dead` request that nobody releases keeps its row and its variable values at any age and counts
+toward the queue caps (10,000, and 2,500 for its submitter), so release them: a submitter with many
+unreleased keyed `dead` requests will see `queue_full` refusals.
+
 ## Cancel
 
-`cancel` ends a `pending` or `retry_wait` request before it is sent. It is refused for a request
+`cancel` ends a `pending` or `retry_wait` request before it is sent, and releases a `dead` request that
+has an ordering key ([A key is blocked](#a-key-is-blocked)). It is refused for a request
 that is `sending` (`in_flight`: the attempt finishes first; if it hangs, the claim expires and the
 request goes to `needs_resolution`, where you can abandon it) and for any other state (`wrong_state`,
-with the current state). Cancelling does not call the vendor.
+with the current state), including a `dead` request that has no ordering key. Cancelling does not call
+the vendor.
 
 ## Repeating a call
 
@@ -256,6 +317,9 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
   (see [How to decide: delivered or not
   delivered](#how-to-decide-delivered-or-not-delivered)). The audit rows for the request id
   (`outbound.request.resolve`, `outbound.request.outcome`) show the earlier attempts.
+  If the `dead` request has an ordering key (`has_ordering_key` on the single get), it also holds the
+  later requests of its key until you `cancel` it, and it is never deleted before that: see [A key is
+  blocked](#a-key-is-blocked).
 - **Resolves** 15 minutes after the last such request. One alert covers a burst.
 
 The server also logs one warning, with the number of requests only, each time a pass ends requests
@@ -281,13 +345,16 @@ when it began.
   status first and search the vendor for each request's own record: the cause is often one outage, and the right answer is often the same for the
   whole run of requests, but each one is still resolved by its own call.
 - Nothing resolves or expires these requests automatically.
+- A request in `needs_resolution` that has an ordering key also holds the later requests of its key, so
+  they wait for your decision too (see [A key is blocked](#a-key-is-blocked)).
 
 ### The queue is filling
 
 `YuzuOutboundQueueNearCap` and `YuzuOutboundSubmitsRefusedQueueFull`.
 
 - **Meaning.** The queue holds at most 10,000 requests in the states `pending`, `sending`,
-  `retry_wait` and `needs_resolution`, and 2,500 per submitter, holding at most 64 MiB of rendered
+  `retry_wait` and `needs_resolution` (and a `dead` request with an unreleased ordering key), and 2,500
+  per submitter, holding at most 64 MiB of rendered
   body bytes. The near-cap alert fires above 8,000 requests on one replica's reading of the table.
   The refused alert fires when any submit was refused as `queue_full` (the global request cap, one
   submitter's cap, or the 64 MiB body-byte cap, which can be reached with fewer requests); the
@@ -324,7 +391,9 @@ when it began.
   toward the oldest due age. If nothing else is claimed, this alert can fire during a hold that lasts
   longer than its threshold. To tell the two apart, check that `yuzu_server_outbound_throttled_total`
   and `yuzu_server_outbound_quota_group_holds_total` have risen and that the hold ends within 72 hours
-  (see "When the vendor throttles").
+  (see "When the vendor throttles"). A request held back by its ordering key is also due and also counts
+  toward the oldest due age: when the age rises and nothing else is claimed, check whether the request
+  that is not moving has a `blocked_by` (see [A key is blocked](#a-key-is-blocked)).
 
 ### The audit trail is behind
 
@@ -487,7 +556,14 @@ still owed is kept until it is written), and the audit rows already written for 
   hint until the row is readable or the audit debt is cleared. Mitigation: contact the administrator
   of the platform.
 - A cancelled, abandoned, dead or expired request keeps its caller key; a retry needs a new key.
-- No replay of `dead` requests.
+- No replay of `dead` requests. A keyed `dead` request is released only by cancelling it.
+- A key holds back later requests of the same connection and submitter only, and promises no arrival
+  order at the vendor while an earlier attempt may still be in flight (the vendor can act on a request
+  whose outcome was unknown after you resolve it). Two submitters' requests are not ordered against each
+  other.
+- An unreleased keyed `dead` request, like a request in `needs_resolution`, holds queue capacity and keeps
+  its row and variable values until an operator cancels it.
+- A blocked key has no metric or alert of its own in this release; use the single get (`blocked_by`).
 - `needs_resolution` requests hold queue capacity until an operator acts. Nothing resolves them
   automatically.
 - The MCP step-up table is data only; the approval ticket is the control for the MCP tools.

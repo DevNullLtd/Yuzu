@@ -104,17 +104,23 @@ struct SubmitBody {
     std::string definition_id;
     VariableValues variables; ///< strings on the wire; the definition gives each its type
     std::optional<std::string> caller_key;
+    /// Optional; its charset and length are judged by the service (bad_ordering_key).
+    std::optional<std::string> ordering_key;
     std::optional<std::int64_t> ttl_seconds;
 };
 
-/// A refused body. `message` is fixed text naming at most a field, never a value.
+/// A refused body. `message` is fixed text naming at most a field, never a value. `reason` is the
+/// closed token the answer carries: `bad_body`, or `bad_ordering_key` for an ordering key that is
+/// not a string.
 struct SubmitBodyFault {
     std::string_view message;
+    std::string_view reason = "bad_body";
 };
 
 /// Read `body` strictly: one JSON object, no duplicate key at any depth, no unknown key, no wrong
-/// type (the variables are an object of strings; the connection id and the lifetime are integers),
-/// at most kSubmitBodyMaxBytes. It checks shape only; the enqueue service judges the values.
+/// type (the variables are an object of strings; the connection id and the lifetime are integers;
+/// the caller key and the ordering key are strings), at most kSubmitBodyMaxBytes. It checks shape
+/// only; the enqueue service judges the values.
 [[nodiscard]] std::expected<SubmitBody, SubmitBodyFault> parse_submit_body(std::string_view body);
 
 // --- the answer for a request the checked parser refuses ----------------------------------------
@@ -134,7 +140,9 @@ inline constexpr std::string_view kUnreadableRowRemediation =
                                                std::string_view connection_slug);
 
 /// The full view of one request: the list fields and `submitter`, `generation`, `pack_version`,
-/// `has_caller_key`, `payload_digest` (a prefix), `audit_pending`, `accepted_actions` (what an
+/// `has_caller_key`, `has_ordering_key`, `blocked_by` (only when the store read it: the id of the
+/// earlier request of the same connection, submitter and ordering key that holds this one back),
+/// `payload_digest` (a prefix), `audit_pending`, `accepted_actions` (what an
 /// operator may do with it now: `cancel` for a pending or retry_wait request; `delivered`,
 /// `send_again` and `abandon` for one in needs_resolution; none otherwise),
 /// `resolved_by_operator` (true when an operator's action set the latest reason: Yuzu did not
@@ -143,8 +151,11 @@ inline constexpr std::string_view kUnreadableRowRemediation =
 [[nodiscard]] nlohmann::json request_view(const RequestRecord& record,
                                           std::string_view connection_slug);
 
-/// The operator actions a request in `state` accepts, as the route and tool spell them.
-[[nodiscard]] std::vector<std::string_view> accepted_actions(RequestState state);
+/// The operator actions a request in `state` accepts, as the route and tool spell them. A `dead`
+/// request that carries an ordering key accepts `cancel` (it releases the key); other `dead`
+/// requests accept none.
+[[nodiscard]] std::vector<std::string_view> accepted_actions(RequestState state,
+                                                             bool has_ordering_key = false);
 
 /// The attempts of a request as evidence for an operator: per attempt its number, the time the
 /// send was recorded, its result and settle time when it has them, and `late_result`. Never vendor

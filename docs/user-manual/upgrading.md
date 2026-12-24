@@ -294,6 +294,57 @@ There is nothing to configure and no switch. What this build does:
 
 See [outbound requests](../outbound-requests.md#retention).
 
+## Behaviour change: outbound requests can carry an ordering key
+
+A request can now be submitted with an optional `ordering_key` (REST and MCP `submit_outbound_request`).
+Requests that share a key, on the same connection and from the same submitter, are sent in the order they
+were queued: Yuzu does not start sending a keyed request until every earlier request of its key has ended
+(`delivered`, `cancelled`, `expired` or `abandoned`). A request that ended `dead` and one in
+`needs_resolution` hold the key until an operator acts. Requests without an ordering key behave as before.
+There is nothing to configure and no switch. See [outbound requests](../outbound-requests.md#ordering-key)
+and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this build does:
+
+- **Guarantee and limits:** no arrival-order promise at the vendor while an earlier ambiguous attempt may
+  still be in flight; two submitters' requests for one record are not ordered against each other; a request
+  held back by its key keeps its own lifetime and ends `expired` if the key stays blocked past it.
+- **Schema:** the `outbound_request_store` schema is created at version 5 at the first start (migration 5,
+  in one transaction, after migration 4). It adds the sequence `request_ordering_seq`, the nullable columns
+  `ordering_key` and `ordering_seq` on `request` (with a check on the key's characters and length, and a check
+  that either both or neither are set), a unique index on `ordering_seq`, a partial index on the keyed
+  requests that are not ended, and it recreates the three indexes that depend on the new retention and cap
+  rules (`request_prune_idx`, `request_payload_drop_idx` and the per-submitter queue index). The indexes are
+  plain (not concurrent) builds, so writes to `request` wait until the migration commits; this release
+  supports fresh databases only (see "Deployment contract (hard cutover)" in the Forensics section of this
+  page), where the table is small. Existing rows have no key and no sequence number, so they are unkeyed and
+  behave as before. The server checks at start that the columns, the sequence, the checks and the indexes
+  exist and refuses to start without them.
+- **Rollback and older builds:** the schema change is one-way. Migration 5 has no down-migration. A build
+  without migration 5 cannot be used with a version 5 database: it is not supported (see "Deployment
+  contract (hard cutover)" in the Forensics section of this page). Such a build does not refuse to start,
+  because the migration runner only logs a warning that the database is ahead of it, but it does not know
+  the key: it would send keyed requests without waiting for earlier ones and could delete a keyed `dead`
+  request. A mixed fleet, with some replicas on such a build, does the same and is not supported.
+- **Retention:** a `dead` request that has an ordering key keeps its row and its variable values at any age
+  until an operator cancels it; the other ended states, and a `dead` request without a key, are removed and
+  deleted at 30 and 180 days as before. Once cancelled, a keyed request ages like the other ended states.
+- **Queue caps:** a `dead` request that has an ordering key and has not been cancelled counts toward the
+  global queue cap (10,000), the per-submitter cap (2,500) and the 64 MiB body-byte cap, as a request in `needs_resolution` does, until
+  an operator cancels it. Cancel unreleased keyed `dead` requests you no longer need.
+- **Cancel:** `POST /api/v1/outbound/requests/{id}/cancel` and the MCP tool `cancel_outbound_request` now
+  also accept a `dead` request that has an ordering key (it moves to `cancelled`, keeps its `outcome`, and
+  releases the key). The permission, MFA step-up, approval ticket and audit are unchanged. A `dead` request
+  without an ordering key is refused as before.
+- **API:** the submit body gains `ordering_key` and a new `400` code `bad_ordering_key`. The same caller key
+  with a different ordering key (or with none, or one where there was none) is a `key_conflict`; a request
+  without an ordering key has the payload digest it had before. The single get gains `has_ordering_key` and
+  `blocked_by`. These are additions: no route or tool is added, renamed or removed, and a field a client does
+  not read is ignored.
+- **Audit:** the `outbound.request.submit` rows gain `ordered=true` or `ordered=false` in their detail. The
+  key itself is never written to an audit row, a log line, a metric or the view.
+- **Metrics and alerts:** none are added. A request held back by its key is still due, so it counts in
+  `yuzu_server_outbound_oldest_due_age_seconds`, and `YuzuOutboundSenderStalled` can fire when nothing else
+  is being claimed.
+
 ## Behaviour change: the outbound sender keeps a circuit breaker per connection
 
 The outbound sender keeps one circuit breaker per connection, in the memory of the leader. After

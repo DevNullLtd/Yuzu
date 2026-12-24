@@ -84,11 +84,13 @@ constexpr std::int64_t kImplausibilityBoundMs = 86'400'000;
 constexpr std::int64_t kMinPlausibleReadingMs = 946'684'800'000;
 
 /// The payload drop. Decisions, part by part:
-///  - Timestamp: the store's own expression, which is NULL for a request that has not ended and for
-///    a request whose payload is already dropped. A NULL timestamp is never expired, never a
-///    survivor and never changed, so such a row is not selected at any age and a dropped row is not
-///    selected twice. The audit flags are not part of it: the pass removes values, and the audit
-///    row an owed flag stands for is written from identifiers, not from the variables.
+///  - Timestamp: the store's own expression, which is NULL for a request that has not ended, for a
+///    `dead` request that carries an ordering key (it holds its key, and the payload a replay would
+///    need, until an operator releases it) and for a request whose payload is already dropped. A
+///    NULL timestamp is never expired, never a survivor and never changed, so such a row is not
+///    selected at any age and a dropped row is not selected twice. The audit flags are not part of
+///    it: the pass removes values, and the audit row an owed flag stands for is written from
+///    identifiers, not from the variables.
 ///  - The statement is the helper's update mode (`update_set_sql`). Its SET stamps the drop, which
 ///    makes the timestamp expression NULL, as the helper's contract for update mode requires.
 ///  - Part 6, missing anchor: Decline. The drop cannot be undone, and a pass at the wrong time
@@ -118,9 +120,10 @@ pg::ClockGuardedPruneSpec payload_spec() {
 }
 
 /// The request prune. Decisions, part by part:
-///  - Timestamp: the store's own expression, which is NULL for a request that has not ended and
-///    for an ended one whose audit row is still owed. A NULL timestamp is never expired, never a
-///    survivor and never deleted, so such a row is not selected at any age. It does not depend on
+///  - Timestamp: the store's own expression, which is NULL for a request that has not ended, for a
+///    `dead` request that carries an ordering key (it blocks its key until an operator releases it)
+///    and for an ended one whose audit row is still owed. A NULL timestamp is never expired, never
+///    a survivor and never deleted, so such a row is not selected at any age. It does not depend on
 ///    the payload drop, so a request whose payload was dropped and one whose payload was not are
 ///    deleted alike.
 ///  - Part 6, missing anchor: Decline. A request row is not regenerable and its delete cannot be

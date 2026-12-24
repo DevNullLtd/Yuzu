@@ -46,15 +46,42 @@ sends. There is no dashboard page. The rules of the queue are described for deve
 
 Fields, states, answers and retry hints are in [REST API](rest-api.md#outbound-requests). The
 body is `connection_id`, `pack`, `definition_id`, `variables` (string values) and optionally
-`caller_key` and `ttl_seconds`. A caller key makes a repeated submit safe to repeat; it is not a
+`caller_key`, `ordering_key` and `ttl_seconds`. A caller key makes a repeated submit safe to repeat; it is not a
 complete duplicate guard (a fresh key queues a second request). A `429` (queue full) and a `503`
 carry `Retry-After`; a queue held by stuck requests needs an operator, not a retry. A `503` with
 `outcome_unknown` means the request may be queued: repeat it with the same caller key only.
 
+## Ordering requests with an ordering key
+
+Give requests an `ordering_key` (1 to 128 characters of letters, digits and `. _ : -`, the same rule as
+a caller key) when they must reach the vendor in the order you queued them, for example a create followed
+by an update of one record. Over MCP the argument is optional and the approval ticket shows only that a key
+was given, never its value.
+
+- **The guarantee.** Yuzu does not start sending a keyed request until every earlier request with the same
+  key, from the same account and on the same connection, has ended (`delivered`, `cancelled`, `expired` or
+  `abandoned`). A request that ended `dead`, and one in `needs_resolution`, holds the key until an operator
+  acts, so a later request never overtakes a failed or unknown one.
+- **What it does not promise.** Arrival order at the vendor is not promised while an earlier attempt may
+  still be in flight (its outcome unknown). Two accounts' requests for one record are not ordered against
+  each other, because the key belongs to one account and one connection. Requests without an ordering key
+  are not ordered at all.
+- **Waiting requests still expire.** A request held back by its key keeps its own lifetime (24 hours by
+  default, at most 7 days) and ends `expired`, never sent, when it passes. A key that stays blocked loses
+  its later requests.
+- **A different ordering key is a different payload.** Repeating a caller key with another ordering key (or
+  with none, or with one where there was none) is refused as `key_conflict`. A bad ordering key is refused
+  as `bad_ordering_key`.
+- **What you see.** The single get of a request shows `has_ordering_key` (never the key) and, while the
+  request is held back by its key, `blocked_by`: the id of the earlier request that holds it. See the
+  [operator runbook](../outbound-runbook.md#a-key-is-blocked) to find and release it.
+
 ## Cancel and resolve
 
 - **Cancel** ends a queued request (`pending` or `retry_wait`) before it is sent. A request that is
-  being sent cannot be cancelled; wait for the attempt to finish.
+  being sent cannot be cancelled; wait for the attempt to finish. Cancel also ends a `dead` request that
+  has an ordering key: that releases the key, so the requests waiting behind it can be sent. A `dead`
+  request without an ordering key cannot be cancelled.
 - **Resolve** acts on a request in `needs_resolution` (the outcome is unknown). Choose `delivered`
   (you found the record in the vendor; give its reference if you have it), `send_again` or `abandon`.
   Every resolve names the attempt number you read (`expected_attempt_no`), so a request that has moved
@@ -65,6 +92,7 @@ carry `Retry-After`; a queue held by stuck requests needs an operator, not a ret
   tier); operator-tier tokens cannot cancel or resolve.
 - Yuzu does not check your "delivered": the request is marked as resolved by an operator.
 - A request in `needs_resolution` holds a queue slot until you act. Nothing resolves it automatically.
+  A request in `needs_resolution` or `dead` with an ordering key also holds the later requests of its key.
 - A cancelled, abandoned, dead or expired request keeps its caller key; use a new key to send the
   same payload again. There is no replay of a `dead` request.
 
@@ -117,6 +145,8 @@ leader and are dropped by a restart or a change of leader. The
 - A pack change after a request is queued ends the request `dead`; resubmitting with the same
   caller key then conflicts, so use a new key. A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key
   for 210 days after it ended (see "Data kept").
+- A `dead` request with an ordering key keeps its row and holds queue capacity until an operator cancels
+  it; it counts toward the queue caps like a request in `needs_resolution`.
 - One outbound pack ships ([ServiceNow](../outbound-servicenow-pack.md): create an incident, or create a
   normal change request; only normal changes are supported). Data leaves only when an account holding `OutboundConnection:Write`
   creates a connection that allows one of its definitions and a local account holding
@@ -129,14 +159,16 @@ leader and are dropped by a restart or a change of leader. The
 ## Data kept
 
 A request keeps its variable values in Postgres in clear text until they are removed. A request that
-has ended (delivered, dead, cancelled, expired or abandoned) loses its variable values 30 days after
+has ended (delivered, dead without an ordering key, cancelled, expired or abandoned) loses its variable values 30 days after
 it ended, at the first successful hourly pass after day 30 that reaches it. A declined pass, a failed pass,
 a backlog above one hour's cap, or a request another transaction holds at that moment (the pass skips it and takes it on a later one) can make the removal later; the gauge `yuzu_server_outbound_retention_payloads_overdue`
 and the alert `YuzuOutboundRetentionPayloadsOverdue` (a sample rule) show it when it is more than a
 day late. Its other fields (its state, outcome, reason, vendor reference, submitter, token id, caller
 key, connection, definition and payload digest) and its attempt records are kept until the request is
 deleted, 180 days after it ended. A request whose variable values were removed cannot be sent again.
-A request that has not ended is never changed or deleted, however old. For a request submitted with
+A request that has not ended is never changed or deleted, however old; a `dead` request that has an
+ordering key counts as not ended until an operator cancels it, and keeps its variable values and its row
+until then. For a request submitted with
 a caller key, a small record (the key, the payload digest, the final state and reason, the vendor
 reference and the request id) is kept for another 30 days after the request is deleted, so a repeat
 of the same key and payload within 210 days of the request ending still returns the original answer.

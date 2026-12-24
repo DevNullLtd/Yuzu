@@ -28,6 +28,12 @@
 /// writes no audit row, so a retried HTTP call or tool call is safe. A different action on a
 /// finished request is WrongState.
 ///
+/// KEYED HEAD. Cancel also releases a `dead` request that has an ordering key: it becomes
+/// `cancelled` (its first outcome stays) and the later requests of its key, connection and
+/// submitter can be sent. The state rule is the store's guarded change, so this service adds no
+/// state check of its own; a `dead` request with no ordering key changes nothing and is
+/// WrongState.
+///
 /// DUPLICATE RISK. `send_again` is the one place the engine knowingly allows a second effect: the
 /// vendor may already have acted on the earlier send. It is refused unless the caller sets
 /// `confirm_duplicate_risk`. Yuzu cannot verify an operator's "delivered" or "not delivered"; the
@@ -277,8 +283,10 @@ public:
     /// Describes and pre-seeds the counters. Call before the first action.
     void set_metrics(yuzu::MetricsRegistry* metrics);
 
-    /// Cancel a request in `pending` or `retry_wait`. A request being sent is InFlight; any other
-    /// state is WrongState (a `cancelled` request answers success, repeat).
+    /// Cancel a request in `pending` or `retry_wait`, or a `dead` request that has an ordering key
+    /// (cancelling it lets the later requests of its key be sent; the store makes the change and
+    /// refuses a `dead` request with no key). A request being sent is InFlight; any other state is
+    /// WrongState (a `cancelled` request answers success, repeat).
     [[nodiscard]] Result<ResolutionResult> cancel(const Actor& actor, std::string_view id,
                                                   const std::optional<std::string>& note);
 

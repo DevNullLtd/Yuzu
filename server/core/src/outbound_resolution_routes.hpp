@@ -17,6 +17,11 @@
 /// not); the body is read (413 over kResolutionBodyMaxBytes, 400 when it is not the shape below).
 /// An unwired `auth_fn` or `perm_fn` answers 503.
 ///
+/// CANCEL OF A KEYED HEAD. Cancel also accepts a `dead` request that has an ordering key: it ends
+/// as `cancelled`, its first outcome stays on the record, and the later requests of its ordering
+/// key (same connection and submitter) can then be sent. A `dead` request with no ordering key is
+/// refused as `wrong_state`: it holds nothing back.
+///
 /// BODIES. Cancel: empty, or one JSON object `{note?}`. Resolve: one JSON object
 /// `{action, expected_attempt_no, external_ref?, confirm_duplicate_risk?, note?}`; `action` is
 /// `delivered`, `send_again` or `abandon`; `external_ref` goes with `delivered` only. No unknown
@@ -113,8 +118,8 @@ struct ResolutionRefusal {
         return fault(404);
     case ResolutionError::WrongState:
         return fault(409, "read the request to see its state; only a request that is pending or "
-                          "retry_wait can be cancelled, and only one in needs_resolution can be "
-                          "resolved");
+                          "retry_wait, or dead with an ordering key, can be cancelled, and only "
+                          "one in needs_resolution can be resolved");
     case ResolutionError::AttemptMismatch:
         return fault(409, "read the request again, check its attempts, and decide again with the "
                           "attempt number it now has");

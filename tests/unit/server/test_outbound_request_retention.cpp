@@ -4,9 +4,12 @@
  * ended (the payload pass, an UPDATE that keeps every other column) and is deleted, with its
  * attempts, 180 days after it ended (the request pass), leaving a dedup tombstone when it carried a
  * caller key; a tombstone is deleted 30 days after that. A request that has not ended is never
- * selected by any pass, and the request pass also keeps one whose audit row is still owed. The
- * guard cases run on each of the three passes: a missing anchor, a clock step of either direction,
- * a would-wipe, an unusable reading, the cap, the lock and the shared anchor.
+ * selected by any pass, and the request pass also keeps one whose audit row is still owed. A `dead`
+ * request that carries an ordering key (PR 2.3) holds its key until an operator releases it, so no
+ * pass selects it at any age; once released (cancelled) it ages like the others, and a `dead`
+ * request without a key does so from the start. The guard cases run on each of the three passes: a
+ * missing anchor, a clock step of either direction, a would-wipe, an unusable reading, the cap, the
+ * lock and the shared anchor.
  *
  * The [pg] cases skip when YUZU_TEST_POSTGRES_DSN is unset and fail when it is set but broken
  * (docs/postgres-store-playbook.md section 7). The cases without that tag need no database.
@@ -184,6 +187,7 @@ struct Row {
     std::string external_ref; ///< empty = none
     std::string variables = "variables-text";
     bool payload_dropped = false; ///< the payload pass had run: empty variables, the stamp set
+    std::string ordering_key;     ///< ordering key; empty = none (the sequence number follows it)
 };
 
 std::string insert_row_sql(const Row& r) {
@@ -194,7 +198,7 @@ std::string insert_row_sql(const Row& r) {
            "pack_digest, definition_id, submitter, namespace_key, caller_key, payload_digest, "
            "variables, body_bytes, state, attempt_token, claim_expires_at, expires_at, created_at, "
            "updated_at, outcome, outcome_reason, external_ref, audit_owed, submit_audit_owed, "
-           "payload_dropped_at) "
+           "payload_dropped_at, ordering_key, ordering_seq) "
            "VALUES (7, 'example_api', 1, decode(repeat('aa', 32), 'hex'), 'create_record', "
            "'alice', decode(repeat('bb', 32), 'hex'), " +
            (r.key.empty() ? std::string{"NULL"} : quote(r.key)) +
@@ -206,7 +210,12 @@ std::string insert_row_sql(const Row& r) {
            (terminal ? "'seeded_reason'" : "NULL") + ", " +
            (r.external_ref.empty() ? std::string{"NULL"} : quote(r.external_ref)) + ", " +
            (r.audit_owed ? "true" : "false") + ", " + (r.submit_audit_owed ? "true" : "false") +
-           ", " + (r.payload_dropped ? "now() - interval '1 day'" : "NULL") + ") RETURNING id";
+           ", " + (r.payload_dropped ? "now() - interval '1 day'" : "NULL") + ", " +
+           (r.ordering_key.empty()
+                ? std::string{"NULL, NULL"}
+                : quote(r.ordering_key) +
+                      ", nextval('outbound_request_store.request_ordering_seq')") +
+           ") RETURNING id";
 }
 
 std::string add(const Fixture& f, const Row& row) {
@@ -226,6 +235,51 @@ void add_bulk_requests(const Fixture& f, int n, int age_days, const std::string&
           "now() + interval '1 day', " +
           at + ", " + at + ", 'seeded_reason' FROM generate_series(1, " + std::to_string(n) +
           ") g");
+}
+
+/// `n` requests in `state`, as a store from before the ordering key left them: inserted by SQL
+/// without the two ordering columns, so it works only on a database rewound with
+/// rewind_to_version_4. Keys `<tag>-1` .. `<tag>-n`, last changed `age_days` ago.
+void add_pre_ordering_requests(const Fixture& f, int n, int age_days, const std::string& tag,
+                               const std::string& state) {
+    const std::string at = "now() - interval '" + std::to_string(age_days) + " days'";
+    f.sql("INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
+          "pack_digest, definition_id, submitter, namespace_key, caller_key, payload_digest, "
+          "variables, body_bytes, state, expires_at, created_at, updated_at, outcome_reason) "
+          "SELECT 7, 'example_api', 1, decode(repeat('aa', 32), 'hex'), 'create_record', 'alice', "
+          "decode(repeat('bb', 32), 'hex'), '" +
+          tag + "-' || g, decode(repeat('cc', 32), 'hex'), '\\x00', 10, '" + state +
+          "', now() + interval '1 day', " + at + ", " + at +
+          ", 'seeded_reason' FROM generate_series(1, " + std::to_string(n) + ") g");
+}
+
+/// Rewinds the database to what a build with migration 4 left: no ordering key, sequence number or
+/// sequence, the prune, payload-drop and per-submitter indexes as that build made them, the
+/// recorded version 4 and no recorded hash for version 5. Dropping the two columns takes with it
+/// every index that names them.
+void rewind_to_version_4(const Fixture& f) {
+    const std::string prunable =
+        "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+        "AND NOT audit_owed AND NOT submit_audit_owed "
+        "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+    const std::string droppable =
+        "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+        "AND payload_dropped_at IS NULL "
+        "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+    f.sql("ALTER TABLE outbound_request_store.request DROP COLUMN ordering_key;"
+          "ALTER TABLE outbound_request_store.request DROP COLUMN ordering_seq;"
+          "DROP SEQUENCE outbound_request_store.request_ordering_seq;"
+          "CREATE INDEX request_prune_idx ON outbound_request_store.request ((" +
+          prunable + ")) WHERE (" + prunable +
+          ") IS NOT NULL;"
+          "CREATE INDEX request_payload_drop_idx ON outbound_request_store.request ((" +
+          droppable + ")) WHERE (" + droppable +
+          ") IS NOT NULL;"
+          "CREATE INDEX request_submitter_queue_idx ON outbound_request_store.request "
+          "(submitter) WHERE state IN ('pending','sending','retry_wait','needs_resolution');"
+          "UPDATE public.schema_meta SET version = 4 WHERE store = 'outbound_request_store';"
+          "DELETE FROM public.yuzu_schema_migrations WHERE store = 'outbound_request_store' AND "
+          "version = 5");
 }
 
 /// `n` tombstones whose request row was deleted `age_days` ago, keys `<tag>-1` .. `<tag>-n`.
@@ -756,12 +810,12 @@ TEST_CASE("payload retention[pg]: the database refuses a stamp on a request that
     CHECK(f.requests("id = '" + ended + "' AND state = 'delivered'") == "1");
 }
 
-TEST_CASE("payload retention[pg]: a dead request is dropped and pruned like the others until "
-          "ordered delivery exists",
+TEST_CASE("payload retention[pg]: a dead request without an ordering key is dropped and pruned "
+          "like the others",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    // Pinned on purpose: no request can block a key yet, so a dead request is not held back.
-    // Ordered delivery has to change this test when it keeps a blocking dead request.
+    // A dead request with no ordering key blocks nothing, so it is not held back. The one that
+    // carries an ordering key is held back, by the cases below.
     const std::string dead = add(f, {.state = "dead", .age_days = 181, .key = "k-dead"});
     add(f, {.age_days = 1, .key = "k-recent"});
     f.settle("payload");
@@ -771,6 +825,61 @@ TEST_CASE("payload retention[pg]: a dead request is dropped and pruned like the 
     CHECK(f.retention->run_request_pass() == 1);
     CHECK(f.requests("id = '" + dead + "'") == "0");
     CHECK(f.tombstones("caller_key = 'k-dead' AND state = 'dead'") == "1");
+}
+
+TEST_CASE("payload retention[pg]: a dead head that holds its ordering key keeps its payload at any "
+          "age, until it is released",
+          "[pg][outbound_request][outbound_retention][outbound_ordering]") {
+    Fixture f;
+    // A pruned-eligible dead head: 400 days old, with a waiting request of its key behind it.
+    // Beside it a dead request without a key and a delivered one with a key, of the same age, which
+    // go.
+    const std::string head =
+        add(f, {.state = "dead", .age_days = 400, .key = "k-head", .ordering_key = "order-1"});
+    add(f, {.state = "pending", .age_days = 1, .key = "k-next", .ordering_key = "order-1"});
+    const std::string unkeyed = add(f, {.state = "dead", .age_days = 400, .key = "k-unkeyed-dead"});
+    const std::string delivered =
+        add(f, {.age_days = 400, .key = "k-keyed-delivered", .ordering_key = "order-2"});
+    add(f, {.age_days = 1, .key = "k-recent"});
+    f.settle("payload");
+    const std::string held = "' AND payload_dropped_at IS NULL AND "
+                             "convert_from(variables, 'UTF8') = 'variables-text'";
+
+    CHECK(f.retention->run_payload_pass() == 2);
+    // Pass after pass, the head keeps its payload and is never stamped.
+    for (int i = 0; i < 3; ++i)
+        CHECK(f.retention->run_payload_pass() == 0);
+    CHECK(f.requests("id = '" + head + held) == "1");
+    CHECK(f.requests("id IN ('" + unkeyed + "', '" + delivered +
+                     "') AND payload_dropped_at IS NOT NULL AND length(variables) = 0") == "2");
+
+    // The operator releases it. It is cancelled, its window runs from the release, and the next
+    // pass after that window drops its payload.
+    const auto released = f.store->cancel(head);
+    REQUIRE(released.has_value());
+    REQUIRE(released->applied);
+    CHECK(f.requests("id = '" + head +
+                     "' AND state = 'cancelled' AND outcome = 'ok' AND "
+                     "outcome_reason = 'operator_cancelled'") == "1");
+    CHECK(f.retention->run_payload_pass() == 0);
+    CHECK(f.requests("id = '" + head + held) == "1");
+    f.sql("UPDATE outbound_request_store.request SET updated_at = updated_at - interval '31 days' "
+          "WHERE id = '" +
+          head + "'");
+    CHECK(f.retention->run_payload_pass() == 1);
+    CHECK(f.requests("id = '" + head + "' AND payload_dropped_at IS NOT NULL") == "1");
+}
+
+TEST_CASE("payload retention[pg]: a held dead head is not an overdue payload",
+          "[pg][outbound_request][outbound_retention][outbound_ordering]") {
+    Fixture f;
+    add(f, {.state = "dead", .age_days = 100, .key = "k-head", .ordering_key = "order-1"});
+    f.store->refresh_depth_gauges();
+    CHECK(f.metrics.gauge(kPayloadsOverdue).value() == 0);
+    // The same request without a key is overdue.
+    add(f, {.state = "dead", .age_days = 100, .key = "k-unkeyed-dead"});
+    f.store->refresh_depth_gauges();
+    CHECK(f.metrics.gauge(kPayloadsOverdue).value() == 1);
 }
 
 TEST_CASE("payload retention[pg]: the drop does not restart the evidence window",
@@ -1104,6 +1213,80 @@ TEST_CASE("request retention[pg]: a request without a caller key leaves no tombs
     CHECK(f.retention->run_request_pass() == 2);
     CHECK(f.requests() == "1");
     CHECK(f.tombstones() == "0");
+}
+
+TEST_CASE("request retention[pg]: a dead head that holds its ordering key is never pruned until it "
+          "is released, then it goes at the next window",
+          "[pg][outbound_request][outbound_retention][outbound_ordering]") {
+    Fixture f;
+    // A pruned-eligible dead head: 400 days old, with a waiting request of its key behind it.
+    // Beside it a dead request without a key and a delivered one with a key, of the same age, which
+    // go.
+    const std::string head =
+        add(f, {.state = "dead", .age_days = 400, .key = "k-head", .ordering_key = "order-1"});
+    const std::string next =
+        add(f, {.state = "pending", .age_days = 1, .key = "k-next", .ordering_key = "order-1"});
+    add(f, {.state = "dead", .age_days = 400, .key = "k-unkeyed-dead"});
+    add(f, {.age_days = 400, .key = "k-keyed-delivered", .ordering_key = "order-2"});
+    add(f, {.age_days = 1, .key = "k-recent"});
+    add_attempt(f, head);
+    f.settle("request");
+
+    CHECK(f.retention->run_request_pass() == 2);
+    // It survives every pass, with its attempt record, and leaves no tombstone.
+    for (int i = 0; i < 3; ++i)
+        CHECK(f.retention->run_request_pass() == 0);
+    CHECK(f.requests("id = '" + head + "' AND state = 'dead'") == "1");
+    CHECK(f.attempts() == "1");
+    CHECK(f.tombstones("caller_key = 'k-head'") == "0");
+
+    // Released, it is cancelled and its window runs from the release.
+    const auto released = f.store->cancel(head);
+    REQUIRE(released.has_value());
+    REQUIRE(released->applied);
+    CHECK(f.retention->run_request_pass() == 0);
+    CHECK(f.requests("id = '" + head + "'") == "1");
+    f.sql("UPDATE outbound_request_store.request SET updated_at = updated_at - interval '181 days' "
+          "WHERE id = '" +
+          head + "'");
+    CHECK(f.retention->run_request_pass() == 1);
+    CHECK(f.requests("id = '" + head + "'") == "0");
+    CHECK(f.attempts() == "0");
+    CHECK(f.tombstones("caller_key = 'k-head' AND state = 'cancelled' AND "
+                       "outcome = 'ok' AND outcome_reason = 'operator_cancelled'") == "1");
+    // The waiting request is not an ended request: it stays.
+    CHECK(f.requests("id = '" + next + "' AND state = 'pending'") == "1");
+}
+
+TEST_CASE("request retention[pg]: rows from before the ordering key keep their windows after the "
+          "upgrade",
+          "[pg][outbound_request][outbound_retention][outbound_ordering]") {
+    Fixture f;
+    rewind_to_version_4(f);
+    // As that build left them: dead and delivered requests that ended 400 days ago, and a recent
+    // one.
+    add_pre_ordering_requests(f, 3, 400, "old-dead", "dead");
+    add_pre_ordering_requests(f, 2, 400, "old-delivered", "delivered");
+    add_pre_ordering_requests(f, 1, 1, "old-recent", "delivered");
+    {
+        OutboundRequestStore upgraded{*f.pool};
+        REQUIRE(upgraded.is_open());
+    }
+    CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
+                  "'outbound_request_store'") == "5");
+    // No row has a key or a sequence number, and the indexes are the ones that serve the new text.
+    CHECK(f.requests("ordering_key IS NULL AND ordering_seq IS NULL") == "6");
+    CHECK(f.value("SELECT count(*) FROM pg_indexes WHERE schemaname = 'outbound_request_store' "
+                  "AND indexname IN ('request_prune_idx', 'request_payload_drop_idx', "
+                  "'request_submitter_queue_idx') AND indexdef LIKE '%ordering_key%'") == "3");
+    f.settle("payload");
+    f.settle("request");
+    // Every old dead request is dropped and pruned as before, with its tombstone.
+    CHECK(f.retention->run_payload_pass() == 5);
+    CHECK(f.retention->run_request_pass() == 5);
+    CHECK(f.requests() == "1");
+    CHECK(f.tombstones() == "5");
+    CHECK(f.tombstones("state = 'dead'") == "3");
 }
 
 TEST_CASE("request retention[pg]: a request that has not ended is never selected, at any age",

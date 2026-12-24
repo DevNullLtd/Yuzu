@@ -677,6 +677,83 @@ TEST_CASE(
     CHECK(read_description.find("a read by that id answers not found") != std::string::npos);
 }
 
+TEST_CASE("outbound request tools: the submit schema offers an optional ordering_key and says what "
+          "it does not promise",
+          "[mcp][outbound_request][outbound_ordering]") {
+    Harness h;
+    const auto tool = h.served_tool(kSubmit);
+    const auto& props = tool["inputSchema"]["properties"];
+    REQUIRE(props.contains("ordering_key"));
+    CHECK(props["ordering_key"]["type"] == "string");
+    CHECK(props["ordering_key"]["minLength"] == 1);
+    CHECK(props["ordering_key"]["maxLength"] == 128);
+    CHECK(props["ordering_key"]["pattern"] == "^[A-Za-z0-9._:-]{1,128}$");
+    // Optional: the caller key is the only key the tool requires.
+    const auto& required = tool["inputSchema"]["required"];
+    CHECK(std::find(required.begin(), required.end(), "ordering_key") == required.end());
+    // The guarantee and its limits are in the property text and in the tool text.
+    const std::string property_text = props["ordering_key"]["description"].get<std::string>();
+    for (const char* needle : {"does not start sending", "same submitter", "same connection",
+                               "dead", "needs_resolution", "operator cancels or resolves", "expire",
+                               "does not promise", "in flight", "not ordered against each other"})
+        CHECK(property_text.find(needle) != std::string::npos);
+    const std::string description = tool["description"].get<std::string>();
+    for (const char* needle : {"ordering_key", "does not promise the order", "bad_ordering_key"})
+        CHECK(description.find(needle) != std::string::npos);
+    // The key never appears in the tool's own output schema.
+    CHECK(tool["outputSchema"]["properties"].contains("ordering_key") == false);
+}
+
+TEST_CASE("outbound request tools: get shows has_ordering_key and blocked_by, never the key",
+          "[mcp][outbound_request][outbound_ordering]") {
+    Harness h;
+    auto unkeyed = make_record(kRequestId, ob::RequestState::Delivered);
+    auto head = make_record("0b0c4f60-1111-4222-8333-000000000002", ob::RequestState::Dead);
+    head.ordering_key = "ORDERING-KEY-MARKER";
+    head.ordering_seq = 1;
+    auto waiting = make_record("0b0c4f60-1111-4222-8333-000000000003", ob::RequestState::Pending);
+    waiting.ordering_key = "ORDERING-KEY-MARKER";
+    waiting.ordering_seq = 2;
+    waiting.blocked_by = "0b0c4f60-1111-4222-8333-000000000002";
+    h.records = {unkeyed, head, waiting};
+    const auto schema = h.served_tool(kGet)["outputSchema"];
+    CHECK(schema["properties"].contains("has_ordering_key"));
+    CHECK(schema["properties"]["blocked_by"]["type"] == "string");
+    CHECK(std::find(schema["required"].begin(), schema["required"].end(), "has_ordering_key") !=
+          schema["required"].end());
+    CHECK(std::find(schema["required"].begin(), schema["required"].end(), "blocked_by") ==
+          schema["required"].end());
+
+    const auto got_unkeyed = h.call(kGet, {{"id", kRequestId}});
+    const auto a = structured_of(got_unkeyed);
+    CHECK(yuzu::test::schema_violation(schema, a) == "");
+    CHECK(a["has_ordering_key"] == false);
+    CHECK_FALSE(a.contains("blocked_by"));
+
+    const auto got_head = h.call(kGet, {{"id", head.id}});
+    const auto b = structured_of(got_head);
+    CHECK(yuzu::test::schema_violation(schema, b) == "");
+    CHECK(b["has_ordering_key"] == true);
+    CHECK_FALSE(b.contains("blocked_by"));
+    // A dead request with a key still has an operator action: cancel releases the key.
+    CHECK(b["accepted_actions"] == json::array({"cancel"}));
+
+    const auto got_waiting = h.call(kGet, {{"id", waiting.id}});
+    const auto c = structured_of(got_waiting);
+    CHECK(yuzu::test::schema_violation(schema, c) == "");
+    CHECK(c["has_ordering_key"] == true);
+    CHECK(c["blocked_by"] == head.id);
+
+    for (const auto* body : {&got_unkeyed, &got_head, &got_waiting})
+        CHECK(body->dump().find("ORDERING-KEY-MARKER") == std::string::npos);
+    // The list items carry neither field.
+    const auto listed = structured_of(h.call(kList, json::object()));
+    for (const auto& item : listed["requests"]) {
+        CHECK_FALSE(item.contains("has_ordering_key"));
+        CHECK_FALSE(item.contains("blocked_by"));
+    }
+}
+
 TEST_CASE("outbound request tools: operator and readonly tokens are refused a submit",
           "[mcp][outbound_request]") {
     for (const std::string tier : {"readonly", "operator"}) {
@@ -1107,6 +1184,98 @@ TEST_CASE("outbound submit ticket[pg]: changed arguments get their own answer an
     CHECK(structured_of(s.h.call(kSubmit, args))["request_id"] == kRequestId);
 }
 
+TEST_CASE("outbound submit ticket[pg]: the ordering key shows as present, never its value, and "
+          "reaches the service",
+          "[pg][mcp][outbound_request][outbound_ordering]") {
+    Supervised s;
+    auto args = submit_args();
+    args["ordering_key"] = "ORDERING-KEY-MARKER";
+    const auto id = s.mint(args);
+    REQUIRE_FALSE(id.empty());
+    const auto stored = s.ticket(id);
+    REQUIRE(stored.has_value());
+    CHECK(stored->scope_expression.find("caller_key: present\nordering_key: present") !=
+          std::string::npos);
+    for (const auto* needle : {"VARIABLE-MARKER", "CALLER-KEY-MARKER", "ORDERING-KEY-MARKER"})
+        CHECK(stored->scope_expression.find(needle) == std::string::npos);
+
+    // A request with no ordering key has no such line.
+    Supervised plain;
+    const auto plain_id = plain.mint(submit_args());
+    REQUIRE_FALSE(plain_id.empty());
+    CHECK(plain.ticket(plain_id)->scope_expression.find("ordering_key") == std::string::npos);
+
+    REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+    args["approval_id"] = id;
+    CHECK(structured_of(s.h.call(kSubmit, args))["request_id"] == kRequestId);
+    REQUIRE(s.h.submit_calls == 1);
+    CHECK(s.h.last_submit.ordering_key == "ORDERING-KEY-MARKER");
+    CHECK(s.h.last_submit.caller_key == "CALLER-KEY-MARKER");
+}
+
+TEST_CASE("outbound submit ticket[pg]: an approval for one ordering key cannot be used with "
+          "another, with none, or to add one",
+          "[pg][mcp][outbound_request][outbound_ordering]") {
+    Supervised s;
+    auto keyed = submit_args();
+    keyed["ordering_key"] = "record-a";
+    const auto id = s.mint(keyed);
+    REQUIRE_FALSE(id.empty());
+    REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+
+    for (const char* change : {"another", "none"}) {
+        INFO(change);
+        auto args = keyed;
+        args["approval_id"] = id;
+        if (std::string{change} == "another")
+            args["ordering_key"] = "record-b";
+        else
+            args.erase("ordering_key");
+        const auto e = error_of(s.h.call(kSubmit, args));
+        CHECK(e["code"] == kPermissionDenied);
+        CHECK(e["data"]["reason"] == "request_changed");
+        CHECK(s.h.submit_calls == 0);
+        const auto t = s.ticket(id);
+        REQUIRE(t.has_value());
+        CHECK(t->consumed_at == 0);
+    }
+
+    // An approval for an unkeyed call cannot be used to add an ordering key.
+    Supervised plain;
+    const auto plain_id = plain.mint(submit_args());
+    REQUIRE_FALSE(plain_id.empty());
+    REQUIRE(plain.appr->approve(plain_id, "reviewer-bob", "ok"));
+    auto added = submit_args();
+    added["ordering_key"] = "record-a";
+    added["approval_id"] = plain_id;
+    const auto refused = error_of(plain.h.call(kSubmit, added));
+    CHECK(refused["code"] == kPermissionDenied);
+    CHECK(refused["data"]["reason"] == "request_changed");
+    CHECK(plain.h.submit_calls == 0);
+
+    // The ticket still works for the call it was approved for.
+    auto same = keyed;
+    same["approval_id"] = id;
+    CHECK(structured_of(s.h.call(kSubmit, same))["request_id"] == kRequestId);
+    CHECK(s.h.last_submit.ordering_key == "record-a");
+}
+
+TEST_CASE("outbound submit ticket[pg]: an ordering key the store would refuse mints no ticket",
+          "[pg][mcp][outbound_request][outbound_ordering]") {
+    Supervised s;
+    for (const json& bad : {json("has space"), json(""), json(std::string(129, 'k')), json(5),
+                            json::array(), json(nullptr)}) {
+        INFO(bad.dump());
+        auto args = submit_args();
+        args["ordering_key"] = bad;
+        const auto e = error_of(s.h.call(kSubmit, args));
+        CHECK(e["code"] == kInvalidParams);
+        CHECK(s.pending() == 0);
+        CHECK(s.h.dry_run_calls == 0);
+        CHECK(s.h.submit_calls == 0);
+    }
+}
+
 TEST_CASE("outbound submit ticket[pg]: a stored request under the same key and payload is the "
           "answer, with no ticket",
           "[pg][mcp][outbound_request]") {
@@ -1531,6 +1700,11 @@ TEST_CASE("outbound resolution tools: the descriptions and schemas answer the ag
     const std::string cancel_text = cancel["description"].get<std::string>();
     for (const char* needle : {"pending or retry_wait", "in_flight", "caller_key", "approval_id",
                                "retry_after_ms", "repeat true", "OutboundRequest:Write"})
+        CHECK(cancel_text.find(needle) != std::string::npos);
+    // A dead request with an ordering key can be cancelled, and doing so lets the key's later
+    // requests be sent; one without a key cannot be cancelled.
+    for (const char* needle : {"dead with an ordering key", "later requests of that key be sent",
+                               "dead request without an ordering key cannot be cancelled"})
         CHECK(cancel_text.find(needle) != std::string::npos);
     const auto& cancel_schema = cancel["inputSchema"];
     CHECK(cancel_schema["additionalProperties"] == false);

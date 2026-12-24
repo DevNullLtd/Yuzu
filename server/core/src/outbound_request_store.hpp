@@ -22,9 +22,22 @@
 /// answer there means "fenced out or stale", never an error. The `attempt` table holds one row per
 /// send intent and is written by the sender only.
 ///
+/// Ordering keys (PR 2.3, migration 5): a request may carry an `ordering_key`. Yuzu does not start
+/// sending a keyed request until every earlier request of its key (same connection, same submitter)
+/// has ended: `claim_next` skips a keyed request while an earlier one of its scope is `pending`,
+/// `sending`, `retry_wait`, `needs_resolution` or `dead` (kOrderingBlockingStatesSql). `dead` and
+/// `needs_resolution` hold the key until an operator acts; the operator's cancel releases a keyed
+/// `dead` request. The order is the `ordering_seq` the store takes from a sequence inside the
+/// enqueue transaction, while the enqueue lock is held to the commit, so a later sequence number is
+/// a later commit. Not promised: that the vendor sees requests in that order while an earlier
+/// ambiguous attempt may still be in flight. Two submitters' requests for one record are not
+/// ordered against each other (a design limit); a key is the scope of one submitter on one
+/// connection.
+///
 /// Dropping a payload: the retention pass (outbound_request_retention.hpp) empties `variables` of
 /// an ended request and sets `payload_dropped_at` (migration 4), leaving every other column, the
-/// `updated_at` included, as it was. A database CHECK lets `payload_dropped_at` be set only in an
+/// `updated_at` included, as it was. A keyed `dead` request is not dropped, nor pruned, until it is
+/// released. A database CHECK lets `payload_dropped_at` be set only in an
 /// ended state, so a request whose payload is gone can never be `pending`, `retry_wait` or
 /// `sending`, and the sender can never claim it. The store has no write that drops a payload.
 ///
@@ -63,19 +76,34 @@ class PgPool;
 
 namespace yuzu::server::outbound {
 
+/// The states in which a request holds its ordering key: a later request of the same connection,
+/// submitter and ordering key is not claimed while an earlier one is in any of them. `dead` and
+/// `needs_resolution` are in the list because neither is final for ordering: an operator ends them
+/// (a release, a resolution or, later, a replay), and until then the key is held. The one spelling
+/// of the list: the claim, the `blocked_by` read and the partial index of migration 5 take it from
+/// here, as a comma-separated list of quoted state names to put between parentheses. Migration 5
+/// reads it too, so a change to the list changes that migration's text: keep a frozen copy there
+/// first, as for the two expressions below.
+inline constexpr const char* kOrderingBlockingStatesSql =
+    "'pending','sending','retry_wait','needs_resolution','dead'";
+
 /// The retention timestamp of a `request` row, as SQL over its own columns, in milliseconds since
 /// the epoch of the database's clock: the last change (`updated_at`, authored by the database) of
 /// a row that has ended and owes no audit row, and NULL for every other row, so a request that has
 /// not ended, or whose audit row is still owed, is never selected, counted or deleted by the
-/// retention pass. The pass takes it as the guarded delete's timestamp. Migration 3 holds a frozen
-/// copy of this text and builds the `request_prune_idx` partial index from that copy, so the
-/// index serves the pass's probe. The copy is part of migration 3, whose hash the migration runner
-/// records: a later change to this text (for example a rule for a blocking `dead` head) needs a
-/// new migration that recreates the index, and leaves migration 3's text as it was applied. A
-/// test holds the copy equal to this text until such a change: the planner uses the index for a
-/// range on this expression only when the two expressions are equal.
+/// retention pass. A `dead` request that carries an ordering key is not an ended request for this
+/// purpose: it holds its key until an operator releases it (it then becomes `cancelled` and ages
+/// like the others), so it is NULL here at every age. A `dead` request without a key blocks
+/// nothing and ages like any ended request. The pass takes it as the guarded delete's timestamp.
+/// Migration 5 builds the `request_prune_idx` partial index from a frozen copy of this text, and
+/// migration 3 built its own from a frozen copy of the text it applied (a different one). Neither
+/// reads this constant, so no later change moves a recorded migration hash; a later change needs a
+/// new migration that recreates the index. The planner uses the index for a range on this
+/// expression only when the two expressions are equal, so a test pins this text and holds the copy
+/// of migration 5 equal to it.
 inline constexpr const char* kPrunableAtSql =
-    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "CASE WHEN (state IN ('delivered','cancelled','expired','abandoned') "
+    "OR (state = 'dead' AND ordering_key IS NULL)) "
     "AND NOT audit_owed AND NOT submit_audit_owed "
     "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
 
@@ -83,21 +111,23 @@ inline constexpr const char* kPrunableAtSql =
 /// change (`updated_at`) of a request that has ended and whose variables are still held
 /// (`payload_dropped_at` is NULL), and NULL for every other row. A request that has not ended is
 /// never selected, and a request whose payload was dropped is not selected again, so the drop
-/// pass ends. An owed audit row does not hold a payload back: the audit rows carry no variable
-/// values, and the row itself still waits for its flag in kPrunableAtSql. The pass takes it as the
-/// guarded update's timestamp; migration 4 holds a frozen copy of this text and builds the
-/// `request_payload_drop_idx` partial index from that copy. As for kPrunableAtSql, a later change
-/// needs a new migration that recreates the index.
+/// pass ends. A `dead` request that carries an ordering key is never selected, as for
+/// kPrunableAtSql: a request that holds its key keeps its payload, which a replay needs. An owed
+/// audit row does not hold a payload back: the audit rows carry no variable values, and the row
+/// itself still waits for its flag in kPrunableAtSql. The pass takes it as the guarded update's
+/// timestamp; migration 5 builds the `request_payload_drop_idx` partial index from a frozen copy of
+/// this text. As for kPrunableAtSql, a later change needs a new migration that recreates the index.
 inline constexpr const char* kPayloadDroppableAtSql =
-    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "CASE WHEN (state IN ('delivered','cancelled','expired','abandoned') "
+    "OR (state = 'dead' AND ordering_key IS NULL)) "
     "AND payload_dropped_at IS NULL "
     "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
 
 /// The count behind the gauge yuzu_server_outbound_retention_payloads_overdue: ended requests whose
 /// variables are still held (kPayloadDroppableAtSql is not NULL), not already empty, and that ended
 /// more than `$1` milliseconds ago (the caller binds kPayloadOverdueAfterMs). The two tests on the
-/// expression are the same text as migration 4's index predicate and a range on it, which is built to
-/// let the planner use `request_payload_drop_idx` and read only the rows past the threshold; the
+/// expression are the same text as migration 4's index predicate and a range on it, which is built
+/// to let the planner use `request_payload_drop_idx` and read only the rows past the threshold; the
 /// test on the length of `variables` is a filter on those rows. A test asserts only that the
 /// index is usable for this statement (its name appears in the plan with sequential scans
 /// disabled, on a small table); the plan on a large table is design, not observed. One bigint
@@ -127,15 +157,19 @@ public:
     /// `existing` (same payload digest, even when the queue is full) or KeyConflict (another one);
     /// the first request is the live one, or, once it has been deleted, its tombstone (its id and
     /// final state, read in the same statement); otherwise a new `pending` request is inserted
-    /// unless the queue is over its cap (QueueFull).
-    /// Busy when the enqueue lock or a statement waited past its bound; DbError when a statement
-    /// failed or the answer of the insert or the COMMIT is not known (read the request to see
-    /// whether it was stored).
+    /// unless the queue is over its cap (QueueFull). A request with an ordering key takes the next
+    /// `ordering_seq` in the same transaction, under the enqueue lock. A keyed `dead` request
+    /// counts toward the global and the per-submitter cap until it is released, as
+    /// `needs_resolution` does. Busy when the enqueue lock or a statement waited past its bound;
+    /// DbError when a statement failed or the answer of the insert or the COMMIT is not known (read
+    /// the request to see whether it was stored).
     [[nodiscard]] Result<EnqueueOutcome> enqueue(const NewRequest& request);
 
     /// The request with `id` (a uuid), or NotFound. `with_variables` also reads the canonical
     /// variable bytes, which can hold Personal-class values; they are empty once the request's
-    /// payload has been dropped.
+    /// payload has been dropped. `blocked_by` is filled here and nowhere else: for a `pending` or
+    /// `retry_wait` request that carries an ordering key, the id of the earliest earlier request of
+    /// its connection, submitter and key that is in a blocking state; empty for any other request.
     [[nodiscard]] Result<RequestRecord> get(std::string_view id, bool with_variables = false) const;
     /// Up to `limit` (at most kMaxRequestPage) requests in `state`, oldest first. Never variables.
     [[nodiscard]] Result<std::vector<RequestRecord>> list_by_state(RequestState state,
@@ -189,7 +223,9 @@ public:
     /// per connection is ever `sending`: the claim takes a short transaction under a claim lock
     /// (Busy when that wait or a statement passes its bound). A `sending` row whose claim has
     /// expired still counts, because its sender may still be sending: the connection is used
-    /// again only after `reclaim_expired` has resolved it. A request of a connection id in
+    /// again only after `reclaim_expired` has resolved it. A request with an ordering key is not
+    /// claimed while an earlier request of its connection, submitter and key is `pending`,
+    /// `sending`, `retry_wait`, `needs_resolution` or `dead`. A request of a connection id in
     /// `excluded_connections` is never claimed, so it keeps its `attempt_no` and its place; an
     /// empty set excludes nothing. The caller names the connections it is holding work back for;
     /// the store applies no policy of its own to them.
@@ -263,21 +299,22 @@ public:
     [[nodiscard]] Result<RequestHead> head_of(std::string_view id) const;
 
     /// `pending` or `retry_wait` with no claim token -> `cancelled`, reason operator_cancelled. A
-    /// `sending` row never matches, so a cancel cannot race the sender into a half-sent state.
+    /// `dead` request that carries an ordering key also moves to `cancelled` (the release of a
+    /// blocking head; its `outcome` is kept). A `dead` request without a key blocks nothing and
+    /// never matches, and neither does a `sending` row, so a cancel cannot race the sender into a
+    /// half-sent state.
     [[nodiscard]] Result<TransitionOutcome> cancel(std::string_view id);
     /// `needs_resolution` with `attempt_no` -> `delivered`, reason operator_delivered; a non-empty
     /// `ref` (at most kMaxExternalRefBytes) is stored as the external reference. `audit_owed` is
     /// left as it is.
-    [[nodiscard]] Result<TransitionOutcome> resolve_delivered(std::string_view id,
-                                                              std::int32_t attempt_no,
-                                                              std::string_view ref);
+    [[nodiscard]] Result<TransitionOutcome>
+    resolve_delivered(std::string_view id, std::int32_t attempt_no, std::string_view ref);
     /// `needs_resolution` with `attempt_no` -> `pending`, reason operator_resend: generation plus
     /// one (so the wire key changes), claim fields cleared, due now, `expires_at` = now + `ttl`
     /// (1 second to kMaxTtl). `attempt_no` keeps counting. The caller key and payload digest are
     /// unchanged. This is the one place the engine knowingly allows a second effect.
-    [[nodiscard]] Result<TransitionOutcome> resolve_send_again(std::string_view id,
-                                                               std::int32_t attempt_no,
-                                                               std::chrono::seconds ttl);
+    [[nodiscard]] Result<TransitionOutcome>
+    resolve_send_again(std::string_view id, std::int32_t attempt_no, std::chrono::seconds ttl);
     /// `needs_resolution` with `attempt_no` -> `abandoned`, reason operator_abandoned. Frees the
     /// request's share of the queue cap. The caller key is kept.
     [[nodiscard]] Result<TransitionOutcome> resolve_abandon(std::string_view id,
