@@ -227,18 +227,29 @@ every installed package) — a
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash pending
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-24 · SYSTEM · leg-hash 835e60a1a3c0
 
 ```
 == action=installed
-update|KB5122385|Update|9/1/2026
-update|KB5054156|Update|2/16/2026
-update|KB5120998|Update|9/1/2026
-update|KB5120997|Update|8/31/2026
+update|KB2267602|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.147.0) - Current Channel (Broad)|2026-12-24T06:18:22Z|wua_history
+update|KB2267602|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.146.0) - Current Channel (Broad)|2026-12-24T05:08:06Z|wua_history
+update|dcfe0e79-869b-4d07-9fcc-d540aaa73229|9NRZT3Q9R3DL-Microsoft.WindowsAppRuntime.2|2026-12-23T19:53:07Z|wua_history
+update|KB2267602|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.136.0) - Current Channel (Broad)|2026-12-23T16:11:19Z|wua_history
+update|dcfe0e79-869b-4d07-9fcc-d540aaa73229|9NRZT3Q9R3DL-Microsoft.WindowsAppRuntime.2|2026-12-23T09:53:22Z|wua_history
+update|dcfe0e79-869b-4d07-9fcc-d540aaa73229|9NRZT3Q9R3DL-Microsoft.WindowsAppRuntime.2|2026-12-23T09:53:16Z|wua_history
+update|KB2267602|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.130.0) - Current Channel (Broad)|2026-12-23T03:09:25Z|wua_history
+update|KB2267602|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.123.0) - Current Channel (Broad)|2026-12-22T15:08:03Z|wua_history
+update|KB2267602|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.117.0) - Current Channel (Broad)|2026-12-22T06:18:18Z|wua_history
+update|KB2267602|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.113.0) - Current Channel (Broad)|2026-12-22T02:08:36Z|wua_history
+update|KB2267602|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.106.0) - Current Channel (Broad)|2026-12-21T14:08:15Z|wua_history
+update|KB2267602|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.102.0) - Current Channel (Broad)|2026-12-21T06:18:19Z|wua_history
+… 12 of 266 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=missing
-available|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.459.91.0) - Current Channel (Broad)|
+available|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.152.0) - Current Channel (Broad)|
+available|Intel net Driver Update (24.40.0.4)|
+available|Intel Corporation Bluetooth Driver Update (24.90.0.3)|
 [result_status] UNDECLARED / UNKNOWN
 
 == action=pending_reboot
@@ -249,33 +260,33 @@ reboot_required|true|pending_file_rename
 [result_status] UNDECLARED / UNKNOWN
 
 == action=patch_connectivity
-target|https://windowsupdate.microsoft.com|dns_ok|true|dns_ms|3|ip|128.85.102.70
-target|https://windowsupdate.microsoft.com|tcp_ok|true|tcp_ms|160
-target|https://update.microsoft.com|dns_ok|true|dns_ms|0|ip|128.85.102.70
-target|https://update.microsoft.com|tcp_ok|true|tcp_ms|170
-target|https://download.windowsupdate.com|dns_ok|true|dns_ms|7|ip|199.232.54.172
-target|https://download.windowsupdate.com|tcp_ok|true|tcp_ms|14
+target|https://windowsupdate.microsoft.com|dns_ok|true|dns_ms|15|ip|128.85.102.70
+target|https://windowsupdate.microsoft.com|tcp_ok|true|tcp_ms|157
+target|https://update.microsoft.com|dns_ok|true|dns_ms|8|ip|128.85.102.70
+target|https://update.microsoft.com|tcp_ok|true|tcp_ms|152
+target|https://download.windowsupdate.com|dns_ok|true|dns_ms|9|ip|109.61.19.21
+target|https://download.windowsupdate.com|tcp_ok|true|tcp_ms|15
 summary|targets_tested|3|targets_reachable|3|targets_failed|0
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash pending
+**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-24 · euid 501 · leg-hash 835e60a1a3c0
 
 ```
 == action=installed
-update|macOS 26.5.1|18/07/2026, 01:41
-update|MAContent10_AssetPack_0048_AlchemyPadsDigitalHolyGhost|18/07/2026, 01:44
-update|MAContent10_AssetPack_0310_UB_DrumMachineDesignerGB|18/07/2026, 01:44
-update|MAContent10_AssetPack_0312_UB_UltrabeatKitsGBLogic|18/07/2026, 01:44
-update|MAContent10_AssetPack_0314_AppleLoopsHipHop1|18/07/2026, 01:44
-update|MAContent10_AssetPack_0315_AppleLoopsElectroHouse1|18/07/2026, 01:44
-update|MAContent10_AssetPack_0316_AppleLoopsDubstep1|18/07/2026, 01:44
-update|MAContent10_AssetPack_0317_AppleLoopsModernRnB1|18/07/2026, 01:44
-update|MAContent10_AssetPack_0320_AppleLoopsChillwave1|18/07/2026, 01:44
-update|MAContent10_AssetPack_0321_AppleLoopsIndieDisco|18/07/2026, 01:44
-update|MAContent10_AssetPack_0322_AppleLoopsDiscoFunk1|18/07/2026, 01:44
-update|MAContent10_AssetPack_0323_AppleLoopsVintageBreaks|18/07/2026, 01:44
-… 12 of 50 rows shown
+update|RosettaUpdateAuto||2026-12-22T13:09:54Z|install_history
+update|macOS 27.3.1|27.3.1|2026-12-22T13:09:46Z|install_history
+update|Yuzu Agent 0.0.1||2026-12-22T11:52:35Z|install_history
+update|Command Line Tools for Xcode 27.3|27.3|2026-12-21T19:05:01Z|install_history
+update|XProtectPlistConfigData|5380|2026-12-18T11:21:39Z|install_history
+update|Microsoft Teams|26334.2006.5488.1498|2026-12-18T05:19:46Z|install_history
+update|Microsoft AutoUpdate||2026-12-18T05:19:15Z|install_history
+update|Microsoft Teams|26334.2006.5488.1498|2026-12-15T12:19:50Z|install_history
+update|Command Line Tools for Xcode 27.2|27.2|2026-11-27T13:04:00Z|install_history
+update|XProtectPayloads|171|2026-11-27T11:21:05Z|install_history
+update|MRTConfigData|1.93|2026-11-27T11:21:02Z|install_history
+update|Gatekeeper Compatibility Data|1.0|2026-11-27T11:20:57Z|install_history
+… 12 of 100 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=missing
@@ -287,35 +298,47 @@ reboot_required|false|
 [result_status] UNDECLARED / UNKNOWN
 
 == action=patch_connectivity
-target|https://swscan.apple.com|dns_ok|true|dns_ms|12|ip|2.16.176.247
-target|https://swscan.apple.com|tcp_ok|true|tcp_ms|22
-target|https://swdist.apple.com|dns_ok|true|dns_ms|2|ip|17.253.29.150
-target|https://swdist.apple.com|tcp_ok|true|tcp_ms|23
+target|https://swscan.apple.com|dns_ok|true|dns_ms|4|ip|2.16.176.247
+target|https://swscan.apple.com|tcp_ok|true|tcp_ms|18
+target|https://swdist.apple.com|dns_ok|true|dns_ms|2|ip|17.253.77.203
+target|https://swdist.apple.com|tcp_ok|true|tcp_ms|15
 summary|targets_tested|2|targets_reachable|2|targets_failed|0
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash pending
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-24 · euid 0 · leg-hash 835e60a1a3c0
 
 ```
 == action=installed
-package|apt|3.0.3
-package|autoconf|2.72-3.1
-package|automake|1:1.17-4
-package|autotools-dev|20240727.1
-package|base-files|13.8+deb13u6
-package|base-passwd|3.6.7
-package|bash|5.2.37-2+b9
-package|binutils-aarch64-linux-gnu|2.44-3
-package|binutils-common|2.44-3
-package|binutils|2.44-3
-package|bison|2:3.8.2+dfsg-1+b2
-package|bsdutils|1:2.41.5-0+deb13u1
-… 12 of 49 rows shown
-[result_status] OK / PARTIAL / subprocess_runner:line_limit
+package|liberror-perl|0.17030-1ubuntu0.26.04.1|2026-12-24T06:12:13Z|dpkg
+package|krb5-locales|1.22.1-2ubuntu4.4|2026-12-22T06:04:40Z|dpkg
+package|libgssapi-krb5-2|1.22.1-2ubuntu4.4|2026-12-22T06:04:40Z|dpkg
+package|libk5crypto3|1.22.1-2ubuntu4.4|2026-12-22T06:04:40Z|dpkg
+package|libkrb5-3|1.22.1-2ubuntu4.4|2026-12-22T06:04:40Z|dpkg
+package|libkrb5support0|1.22.1-2ubuntu4.4|2026-12-22T06:04:40Z|dpkg
+package|perl-modules-5.40|5.40.1-7ubuntu0.7|2026-12-19T06:25:53Z|dpkg
+package|perl-base|5.40.1-7ubuntu0.7|2026-12-19T06:25:52Z|dpkg
+package|libperl5.40|5.40.1-7ubuntu0.7|2026-12-19T06:25:51Z|dpkg
+package|perl|5.40.1-7ubuntu0.7|2026-12-19T06:25:51Z|dpkg
+package|libcurl3t64-gnutls|8.18.0-1ubuntu2.9|2026-12-19T06:25:47Z|dpkg
+package|curl|8.18.0-1ubuntu2.9|2026-12-19T06:25:46Z|dpkg
+… 12 of 741 rows shown
+[result_status] UNDECLARED / UNKNOWN
 
 == action=missing
-available|none|System is up to date
+available|apt|3.2.2ubuntu0.1
+available|base-files|14ubuntu6.3
+available|dirmngr|2.4.8-4ubuntu3.2
+available|distro-info|1.15ubuntu0.1
+available|glycin-loaders|2.1.5+ds-0ubuntu0.2
+available|glycin-thumbnailers|2.1.5+ds-0ubuntu0.2
+available|gnupg-l10n|2.4.8-4ubuntu3.2
+available|gnupg-utils|2.4.8-4ubuntu3.2
+available|gnupg|2.4.8-4ubuntu3.2
+available|gpg-agent|2.4.8-4ubuntu3.2
+available|gpg-wks-client|2.4.8-4ubuntu3.2
+available|gpg|2.4.8-4ubuntu3.2
+… 12 of 59 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=pending_reboot
@@ -325,10 +348,10 @@ reboot_required|false|
 [result_status] UNDECLARED / UNKNOWN
 
 == action=patch_connectivity
-target|https://archive.ubuntu.com|dns_ok|true|dns_ms|37|ip|185.125.190.83
-target|https://archive.ubuntu.com|tcp_ok|true|tcp_ms|14
-target|https://security.ubuntu.com|dns_ok|true|dns_ms|12|ip|185.125.190.82
-target|https://security.ubuntu.com|tcp_ok|true|tcp_ms|19
+target|https://archive.ubuntu.com|dns_ok|true|dns_ms|19|ip|91.189.91.81
+target|https://archive.ubuntu.com|tcp_ok|true|tcp_ms|88
+target|https://security.ubuntu.com|dns_ok|true|dns_ms|16|ip|185.125.190.82
+target|https://security.ubuntu.com|tcp_ok|true|tcp_ms|25
 summary|targets_tested|2|targets_reachable|2|targets_failed|0
 [result_status] UNDECLARED / UNKNOWN
 ```

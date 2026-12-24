@@ -749,17 +749,17 @@
           "params": "",
           "rc": 0,
           "result_status": {
-            "completeness": "PARTIAL",
-            "provenance": "subprocess_runner:line_limit",
-            "status": "OK"
+            "completeness": "UNKNOWN",
+            "provenance": "",
+            "status": "UNDECLARED"
           },
-          "row_count": 49,
+          "row_count": 741,
           "rows": [
-            "package|apt|3.0.3",
-            "package|autoconf|2.72-3.1",
-            "package|automake|1:1.17-4",
-            "package|autotools-dev|20240727.1",
-            "package|base-files|13.8+deb13u6"
+            "package|liberror-perl|0.17030-1ubuntu0.26.04.1|2026-12-24T06:12:13Z|dpkg",
+            "package|krb5-locales|1.22.1-2ubuntu4.4|2026-12-22T06:04:40Z|dpkg",
+            "package|libgssapi-krb5-2|1.22.1-2ubuntu4.4|2026-12-22T06:04:40Z|dpkg",
+            "package|libk5crypto3|1.22.1-2ubuntu4.4|2026-12-22T06:04:40Z|dpkg",
+            "package|libkrb5-3|1.22.1-2ubuntu4.4|2026-12-22T06:04:40Z|dpkg"
           ],
           "truncated": false
         },
@@ -773,9 +773,13 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 1,
+          "row_count": 59,
           "rows": [
-            "available|none|System is up to date"
+            "available|apt|3.2.2ubuntu0.1",
+            "available|base-files|14ubuntu6.3",
+            "available|dirmngr|2.4.8-4ubuntu3.2",
+            "available|distro-info|1.15ubuntu0.1",
+            "available|glycin-loaders|2.1.5+ds-0ubuntu0.2"
           ],
           "truncated": false
         },
@@ -809,21 +813,21 @@
           },
           "row_count": 5,
           "rows": [
-            "target|https://archive.ubuntu.com|dns_ok|true|dns_ms|37|ip|185.125.190.83",
-            "target|https://archive.ubuntu.com|tcp_ok|true|tcp_ms|14",
-            "target|https://security.ubuntu.com|dns_ok|true|dns_ms|12|ip|185.125.190.82",
-            "target|https://security.ubuntu.com|tcp_ok|true|tcp_ms|19",
+            "target|https://archive.ubuntu.com|dns_ok|true|dns_ms|19|ip|91.189.91.81",
+            "target|https://archive.ubuntu.com|tcp_ok|true|tcp_ms|88",
+            "target|https://security.ubuntu.com|dns_ok|true|dns_ms|16|ip|185.125.190.82",
+            "target|https://security.ubuntu.com|tcp_ok|true|tcp_ms|25",
             "summary|targets_tested|2|targets_reachable|2|targets_failed|0"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-09-06",
-        "host_class": "container",
-        "leg_hash": "pending",
+        "date": "2026-12-24",
+        "host_class": "vm",
+        "leg_hash": "835e60a1a3c0",
         "os": "linux",
-        "os_version": "Debian GNU/Linux 13 (trixie) aarch64",
+        "os_version": "Ubuntu 26.04.1 LTS x86_64",
         "privilege": "euid 0"
       }
     },
@@ -839,13 +843,13 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 50,
+          "row_count": 100,
           "rows": [
-            "update|macOS 26.5.1|18/07/2026, 01:41",
-            "update|MAContent10_AssetPack_0048_AlchemyPadsDigitalHolyGhost|18/07/2026, 01:44",
-            "update|MAContent10_AssetPack_0310_UB_DrumMachineDesignerGB|18/07/2026, 01:44",
-            "update|MAContent10_AssetPack_0312_UB_UltrabeatKitsGBLogic|18/07/2026, 01:44",
-            "update|MAContent10_AssetPack_0314_AppleLoopsHipHop1|18/07/2026, 01:44"
+            "update|RosettaUpdateAuto||2026-12-22T13:09:54Z|install_history",
+            "update|macOS 27.3.1|27.3.1|2026-12-22T13:09:46Z|install_history",
+            "update|Yuzu Agent 0.0.1||2026-12-22T11:52:35Z|install_history",
+            "update|Command Line Tools for Xcode 27.3|27.3|2026-12-21T19:05:01Z|install_history",
+            "update|XProtectPlistConfigData|5380|2026-12-18T11:21:39Z|install_history"
           ],
           "truncated": false
         },
@@ -892,22 +896,22 @@
           },
           "row_count": 5,
           "rows": [
-            "target|https://swscan.apple.com|dns_ok|true|dns_ms|12|ip|2.16.176.247",
-            "target|https://swscan.apple.com|tcp_ok|true|tcp_ms|22",
-            "target|https://swdist.apple.com|dns_ok|true|dns_ms|2|ip|17.253.29.150",
-            "target|https://swdist.apple.com|tcp_ok|true|tcp_ms|23",
+            "target|https://swscan.apple.com|dns_ok|true|dns_ms|4|ip|2.16.176.247",
+            "target|https://swscan.apple.com|tcp_ok|true|tcp_ms|18",
+            "target|https://swdist.apple.com|dns_ok|true|dns_ms|2|ip|17.253.77.203",
+            "target|https://swdist.apple.com|tcp_ok|true|tcp_ms|15",
             "summary|targets_tested|2|targets_reachable|2|targets_failed|0"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-09-07",
+        "date": "2026-12-24",
         "host_class": "bare-metal",
-        "leg_hash": "pending",
+        "leg_hash": "835e60a1a3c0",
         "os": "macos",
-        "os_version": "macOS 26.6.2 arm64",
-        "privilege": "euid 501 (jsmith)"
+        "os_version": "macOS 27.3.1 arm64",
+        "privilege": "euid 501"
       }
     },
     "windows": {
@@ -922,12 +926,13 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 4,
+          "row_count": 266,
           "rows": [
-            "update|KB5122385|Update|9/1/2026",
-            "update|KB5054156|Update|2/16/2026",
-            "update|KB5120998|Update|9/1/2026",
-            "update|KB5120997|Update|8/31/2026"
+            "update|KB2267602|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.147.0) - Current Channel (Broad)|2026-12-24T06:18:22Z|wua_history",
+            "update|KB2267602|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.146.0) - Current Channel (Broad)|2026-12-24T05:08:06Z|wua_history",
+            "update|dcfe0e79-869b-4d07-9fcc-d540aaa73229|9NRZT3Q9R3DL-Microsoft.WindowsAppRuntime.2|2026-12-23T19:53:07Z|wua_history",
+            "update|KB2267602|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.136.0) - Current Channel (Broad)|2026-12-23T16:11:19Z|wua_history",
+            "update|dcfe0e79-869b-4d07-9fcc-d540aaa73229|9NRZT3Q9R3DL-Microsoft.WindowsAppRuntime.2|2026-12-23T09:53:22Z|wua_history"
           ],
           "truncated": false
         },
@@ -941,9 +946,11 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 1,
+          "row_count": 3,
           "rows": [
-            "available|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.459.91.0) - Current Channel (Broad)|"
+            "available|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.152.0) - Current Channel (Broad)|",
+            "available|Intel net Driver Update (24.40.0.4)|",
+            "available|Intel Corporation Bluetooth Driver Update (24.90.0.3)|"
           ],
           "truncated": false
         },
@@ -978,21 +985,21 @@
           },
           "row_count": 7,
           "rows": [
-            "target|https://windowsupdate.microsoft.com|dns_ok|true|dns_ms|3|ip|128.85.102.70",
-            "target|https://windowsupdate.microsoft.com|tcp_ok|true|tcp_ms|160",
-            "target|https://update.microsoft.com|dns_ok|true|dns_ms|0|ip|128.85.102.70",
-            "target|https://update.microsoft.com|tcp_ok|true|tcp_ms|170",
-            "target|https://download.windowsupdate.com|dns_ok|true|dns_ms|7|ip|199.232.54.172"
+            "target|https://windowsupdate.microsoft.com|dns_ok|true|dns_ms|15|ip|128.85.102.70",
+            "target|https://windowsupdate.microsoft.com|tcp_ok|true|tcp_ms|157",
+            "target|https://update.microsoft.com|dns_ok|true|dns_ms|8|ip|128.85.102.70",
+            "target|https://update.microsoft.com|tcp_ok|true|tcp_ms|152",
+            "target|https://download.windowsupdate.com|dns_ok|true|dns_ms|9|ip|109.61.19.21"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-09-07",
+        "date": "2026-12-24",
         "host_class": "bare-metal",
-        "leg_hash": "pending",
+        "leg_hash": "835e60a1a3c0",
         "os": "windows",
-        "os_version": "Microsoft Windows NT 10.0.26200.0 x64",
+        "os_version": "Windows 10.0.26300 x86_64",
         "privilege": "SYSTEM"
       }
     }
