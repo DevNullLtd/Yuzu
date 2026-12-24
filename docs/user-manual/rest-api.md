@@ -14823,9 +14823,9 @@ string; an unknown or repeated key is refused):
 | `ttl_seconds` | no | integer, 1 second to 7 days, default 24 hours |
 
 `data` is `{request_id, state, existing}` and the `Location` header names the request. For a repeat
-of a caller key whose request was deleted by retention (30 days after it ended), the answer is the
-same `200` with the original `request_id` and final `state` for another 30 days; the `Location` then
-names an id that `GET /api/v1/outbound/requests/{id}` answers `404`. When the
+of a caller key whose request was deleted by retention (180 days after it ended), the answer is the
+same `200` with the original `request_id` and final `state` for another 30 days (210 days in all);
+the `Location` then names an id that `GET /api/v1/outbound/requests/{id}` answers `404`. When the
 success audit row could not be stored, `data` also holds `audit_persisted: false` and the response
 carries `Sec-Audit-Failed: true`; the request is queued and the row is written later (for a new
 request only: the lost row of an `existing: true` re-post is not repaired).
@@ -14855,9 +14855,9 @@ page); a bad or repeated parameter is `400` `bad_query`. `data` is `{requests, n
 #### `GET /api/v1/outbound/requests/{id}`
 
 One request. **Permission:** `OutboundRequest:Read`. `404` for an unknown id, and for a request that
-retention deleted: a request that has ended is deleted 30 days after it ended, with its variable
-values and attempt records, and a repeat submit with its caller key still returns the original id
-and final state for another 30 days. Not audited.
+retention deleted: a request that has ended has its variable values removed 30 days after it ended
+and is deleted 180 days after it ended, with its attempt records, and a repeat submit with its
+caller key still returns the original id and final state for another 30 days. Not audited.
 
 Fields of a list entry: `id`, `connection_id`, `connection_slug`, `pack`, `definition_id`, `state`,
 `outcome`, `outcome_reason`, `attempt_no`, `created_at_ms`, `updated_at_ms`, `expires_at_ms`,
