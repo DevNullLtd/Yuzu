@@ -13,10 +13,11 @@ holds the `#include` directive, so a commented-out include neither satisfies nor
      classify test file).
   3. R5.2 / EC6. outbound_transport.hpp and .cpp include no pack, vendor or store header, directly
      or transitively through server/core/src.
-  4. R5.1 / EC5. No file under server/core/src other than outbound_transport.cpp and the two
-     engine headers outbound_prepare.hpp and outbound_credential_injection.hpp (PR 1.1c-2: the
-     transport adapter and the credential injector, the same pair as _TRANSPORT_INCLUDERS in
-     tests/test_outbound_seam_lexical.py) includes outbound_transport.hpp; webhook_store.cpp and
+  4. R5.1 / EC5. No file under server/core/src other than outbound_transport.cpp and the engine
+     files outbound_prepare.hpp and outbound_credential_injection.hpp (the transport adapter and
+     the credential injector, the same pair as _TRANSPORT_INCLUDERS in
+     tests/test_outbound_seam_lexical.py), outbound_sender.{hpp,cpp} and outbound_token.hpp (the
+     token source sends its one request through the transport) includes outbound_transport.hpp; webhook_store.cpp and
      offload_target_store.cpp are named in the message.
   5. A-NS5. outbound_transport.cpp holds exactly one `harden_outbound_client(<var>,
      OutboundBodyCap::<Name>)` call and exactly one `kTransportBodyCap = OutboundBodyCap::<Name>`
@@ -73,10 +74,11 @@ CLASSIFY_ALLOWED = {
     "tests/unit/server/test_outbound_send_outcome.cpp",
 }
 NAMED_CALLERS = (SRC + "webhook_store.cpp", SRC + "offload_target_store.cpp")
-# The engine files (two headers, and the sender's header and source: PR 1.6) that may include outbound_transport.hpp (rule 4); every other file under
+# The engine files (two headers, the sender's header and source, and the token source's header) that may include outbound_transport.hpp (rule 4); every other file under
 # server/core/src that includes it is a finding.
 ENGINE_INCLUDERS = (SRC + "outbound_prepare.hpp", SRC + "outbound_credential_injection.hpp",
-                    SRC + "outbound_sender.hpp", SRC + "outbound_sender.cpp")
+                    SRC + "outbound_sender.hpp", SRC + "outbound_sender.cpp",
+                    SRC + "outbound_token.hpp")
 # A pack, vendor or store header: the transport reports transport facts only (EC6).
 FORBIDDEN_DEP = re.compile(r"(^|/)(packs?|vendors?)(/|[^/]*\.h(pp)?$)|_store\.h(pp)?$|(^|/)store[^/]*\.h(pp)?$")
 
@@ -348,7 +350,7 @@ def problems(srcs):
         for name, target in sorted(edges):
             if FORBIDDEN_DEP.search(target):
                 found.append(f"{start}: reaches pack/vendor/store header {target} through {name}")
-    # 4. no includer in server/core/src beyond outbound_transport.cpp and the two engine headers
+    # 4. no includer in server/core/src beyond outbound_transport.cpp and the engine files
     for name, text in sorted(srcs.items()):
         if (not name.startswith(SRC) or name in (HPP, CPP) or name in ENGINE_INCLUDERS
                 or "outbound_transport.hpp" not in text):
@@ -357,8 +359,8 @@ def problems(srcs):
             if basename(target) == "outbound_transport.hpp":
                 tag = " (a named delivery caller)" if name in NAMED_CALLERS else ""
                 found.append(f"{name}: includes outbound_transport.hpp{tag}; only "
-                             "outbound_prepare.hpp, outbound_credential_injection.hpp and "
-                             "outbound_sender.{hpp,cpp} may (EC5)")
+                             "outbound_prepare.hpp, outbound_credential_injection.hpp, "
+                             "outbound_sender.{hpp,cpp} and outbound_token.hpp may (EC5)")
     if CPP not in srcs:
         found.append(f"{CPP}: missing (the transport is not implemented yet)")
     else:

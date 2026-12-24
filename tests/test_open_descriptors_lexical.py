@@ -17,8 +17,8 @@ source text:
     name, decoded by the returned length), and a closed list of entry points. No
     other source under agents/ takes a right to another process's handles; the pure headers name no
     Windows type; the probe lane makes a job only after it admits it, detaches and never joins;
-  * the one other /proc file the TU names is this process's `mountinfo`, read once for the hidepid
-    judge (agents/shared/proc_visibility.hpp);
+  * the TU names no mount-table path: the hidepid judge reads this process's mountinfo through the shared
+    reader, `fs_walk::read_proc_visibility(proc_fd, sh::kMountInfoCap)`, called once (agents/shared/mount_table_read.hpp);
   * one bounded read, on the TU's own slot, with the caller's deadline;
   * a name that fills its buffer is a cut name (ADR-3012 D5): the Linux link text and the macOS
     vnode path are each compared with `>=` against the buffer, written once, so a name of exactly
@@ -146,9 +146,9 @@ STATX_ALLOWED = {"STATX_TYPE", "STATX_INO", "STATX_NLINK", "AT_STATX_DONT_SYNC",
 INCLUDE = re.compile(r"#\s*(?:include|import)\s*[<\"]([^>\"\n]+)[>\"]")
 HEADER_BANS = re.compile(r"\b(std\s*::\s*function|\w+_for_test)\b")
 DEFAULT_ARGUMENT = re.compile(r"\bread_open_descriptors\s*\([^;{]*=")
-# The one /proc file the TU names outside a pid directory's stat: this process's own mount table,
-# the input of the hidepid judge (proc_visibility).
+# The TU names no mount table: the hidepid judge reads it through the shared reader, bounded by kMountInfoCap.
 MOUNTINFO_NAME = re.compile(r'"mountinfo"')
+SHARED_VISIBILITY_READ = re.compile(r"\bsh\s*::\s*fs_walk\s*::\s*read_proc_visibility\s*\(\s*proc_fd\s*,\s*sh\s*::\s*kMountInfoCap\s*\)")
 # A named pid /proc answers "no such file" for is judged by the mount options only when the pid
 # was asked for by name (`only`) and the answer was "absent"; a listed pid was shown to the agent.
 NAMED_PID_HIDEPID = re.compile(
@@ -158,7 +158,7 @@ NAMED_PID_HIDEPID = re.compile(
     r"sh::ProcVisibility::visible\s*\)\s*;")
 NEEDED = ("proc_pidinfo", "proc_pidfdinfo", "proc_pid_rusage", "proc_listallpids",
           "bind_proc_dir", "open_dir_no_follow_at", "walk_dir_capped", "readlinkat", "statx",
-          "stx_mask", "AT_NO_AUTOMOUNT", "run_bounded_read", "proc_visibility",
+          "stx_mask", "AT_NO_AUTOMOUNT", "run_bounded_read", "read_proc_visibility",
           "read_windows_descriptors")
 WINDOWS_FORWARD = re.compile(r"\breturn\s+detail::read_windows_descriptors\s*\(\s*only\s*,\s*started"
                              r"\s*,\s*deadline\s*\)\s*;")
@@ -1512,8 +1512,11 @@ def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, st
         out.append(f"{TU}: the Windows leg must forward `only, started, deadline` as given, written once")
     if len(SLOT_DEFINITION.findall(ident)) != 1:
         out.append(f"{TU}: g_open_descriptor_slot is not defined exactly once")
-    if len(MOUNTINFO_NAME.findall(lex(tu))) != 1:
-        out.append(f'{TU}: "mountinfo" must be named exactly once, as the input of the hidepid judge')
+    if MOUNTINFO_NAME.search(lex(tu)):
+        out.append(f'{TU}: "mountinfo" must not be named: the hidepid judge reads the table through the shared reader')
+    if len(SHARED_VISIBILITY_READ.findall(ident)) != 1:
+        out.append(f"{TU}: own_proc_visibility must be exactly one call to "
+                   "sh::fs_walk::read_proc_visibility(proc_fd, sh::kMountInfoCap), written once")
     if len(NAMED_PID_HIDEPID.findall(ident)) != 1:
         out.append(f"{TU}: an unopened pid must be settled with `only && absent ? detail::own_proc_visibility(...) "
                    ": visible`, written once (a named pid is judged by the mount options, a listed one is not)")
@@ -1587,9 +1590,15 @@ def self_check(tu: str, public: str, shared: dict[str, str], plugins: dict[str, 
          "asks statx for AT_SYMLINK_NOFOLLOW"),
         ("no mask use", swap("stx_mask", "stx_unused"), "stx_mask"),
         ("no no-follow route", swap("bind_proc_dir", "bind_path"), "no-follow"),
-        ("a second mountinfo", add('x = "mountinfo";'), "exactly once"),
-        ("no mountinfo", swap('"mountinfo"', '"mounts"'), "exactly once"),
-        ("no hidepid judge", swap("sh::proc_visibility(", "sh::visible_of("), "vacuously"),
+        ("a mountinfo of its own", add('x = "mountinfo";'), "must not be named"),
+        ("the text judge in place of the shared reader",
+         swap("sh::fs_walk::read_proc_visibility(proc_fd, sh::kMountInfoCap)", "sh::proc_visibility(\"\")"),
+         "exactly one call"),
+        ("the shared reader without its bound",
+         swap("read_proc_visibility(proc_fd, sh::kMountInfoCap)", "read_proc_visibility(proc_fd)"), "exactly one call"),
+        ("a second shared read",
+         add("auto v = sh::fs_walk::read_proc_visibility(proc_fd, sh::kMountInfoCap);"), "exactly one call"),
+        ("no hidepid judge", swap("read_proc_visibility(", "visible_of("), "vacuously"),
         ("the named-pid hidepid judge always visible",
          swap("only && absent ? detail::own_proc_visibility(proc.dir.fd())", "only && absent ? sh::ProcVisibility::visible"),
          "unopened pid must be settled"),

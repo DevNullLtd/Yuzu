@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Mutation suite for outbound pack format v1 and the version 4 definition rules (PR 1.2).
+"""Mutation suite for outbound pack format v1, the version 4 definition rules (PR 1.2) and the
+throttle declaration with its budget reader.
 
 Each mutant is one text patch applied to a COPY of the outbound sources in a fresh temporary
 directory, built standalone with the pack, registry and definition test files (Catch2Main, an
@@ -31,9 +32,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[4]
 SRC = REPO / "server/core/src"
 TESTS = REPO / "tests/unit/server"
-SOURCES = ("outbound_pack.cpp", "outbound_request_definition.cpp", "outbound_strict_json.cpp")
+SOURCES = ("outbound_pack.cpp", "outbound_request_definition.cpp", "outbound_strict_json.cpp",
+           "outbound_retry_after.cpp")
 TEST_FILES = ("test_outbound_pack.cpp", "test_outbound_registry.cpp",
-              "test_outbound_definition_validate.cpp", "outbound_header_names.hpp")
+              "test_outbound_definition_validate.cpp", "test_outbound_retry_after.cpp",
+              "outbound_header_names.hpp", "outbound_sweep_support.hpp")
 
 # name, file, [(old, new)]
 MUTANTS = [
@@ -59,6 +62,61 @@ MUTANTS = [
     ("09-definition-count-cap-removed", "outbound_request_definition.cpp", [
         ("if (defs.size() > kMaxDefinitionsPerPack)",
          "if (defs.size() > kMaxDefinitionsPerPack && false)")]),
+    # The throttle declaration (outbound_pack.cpp).
+    ("11-throttle-reset-not-required", "outbound_pack.cpp", [
+        ('    if (auto f = require_keys(t, where, {"reset"}))\n        return f;\n', "")]),
+    ("12-throttle-no-count-allowed", "outbound_pack.cpp", [
+        ('if (!t.contains("limit") && !t.contains("remaining"))',
+         'if (!t.contains("limit") && !t.contains("remaining") && false)')]),
+    ("13-throttle-name-length-cap-removed", "outbound_pack.cpp", [
+        ("h.size() > kMaxThrottleHeaderNameBytes", "h.size() > 4096")]),
+    ("14-throttle-reserved-header-allowed", "outbound_pack.cpp", [
+        ("header_reserved(h))", "false)")]),
+    ("15-throttle-credential-word-allowed", "outbound_pack.cpp", [
+        ("if (holds_word(h, word))", "if (false && holds_word(h, word))")]),
+    ("16-throttle-equal-names-allowed", "outbound_pack.cpp", [
+        ("if (same(b.limit, b.remaining) || same(b.limit, b.reset) || same(b.remaining, b.reset))",
+         "if (false)")]),
+    ("17-throttle-equal-names-case-sensitive", "outbound_pack.cpp", [
+        ("return !a.empty() && detail::ascii_iequals(a, c);", "return !a.empty() && a == c;")]),
+    ("18-throttle-scope-not-read", "outbound_pack.cpp", [
+        ('if (t.contains("scope")) {', 'if (false && t.contains("scope")) {')]),
+    ("19-throttle-root-key-not-listed", "outbound_pack.cpp", [
+        ('"version", "throttle",', '"version",')]),
+    # The budget reader (outbound_retry_after.cpp).
+    ("20-budget-duplicate-header-allowed", "outbound_retry_after.cpp", [
+        ("        if (found != nullptr)\n            return std::nullopt;\n        found = &value;",
+         "        found = &value;")]),
+    ("21-budget-limit-cap-removed", "outbound_retry_after.cpp", [
+        ("out.limit = read_digits(*v, kMaxBudgetCount);",
+         "out.limit = read_digits(*v, kMaxBudgetCount * 5);")]),
+    ("22-budget-remaining-cap-removed", "outbound_retry_after.cpp", [
+        ("out.remaining = read_digits(*v, kMaxBudgetCount);",
+         "out.remaining = read_digits(*v, kMaxBudgetCount * 5);")]),
+    ("23-budget-epoch-past-not-zero", "outbound_retry_after.cpp", [
+        ("std::clamp<std::int64_t>(*n - floor_seconds(now), 0, kCap)",
+         "std::clamp<std::int64_t>(*n - floor_seconds(now), -kCap, kCap)")]),
+    ("24-budget-epoch-cap-removed", "outbound_retry_after.cpp", [
+        ("std::clamp<std::int64_t>(*n - floor_seconds(now), 0, kCap)",
+         "std::max<std::int64_t>(*n - floor_seconds(now), 0)")]),
+    ("25-budget-delta-cap-removed", "outbound_retry_after.cpp", [
+        ("const auto n = read_digits(v, kCap);", "const auto n = read_digits(v, kCap * 100);")]),
+    ("26-budget-reset-cut-at-horizon", "outbound_retry_after.cpp", [
+        ("constexpr std::int64_t kCap = kMaxRetryAfterSaturation.count();",
+         "constexpr std::int64_t kCap = kRetryAfterHorizonCap.count();")]),
+    ("27-budget-trim-removed", "outbound_retry_after.cpp", [
+        ("const std::string_view v = trim_sp_htab(*found);", "const std::string_view v = *found;")]),
+    ("28-budget-length-limit-removed", "outbound_retry_after.cpp", [
+        ("    if (v.empty() || v.size() > kMaxValueBytes)\n        return std::nullopt;\n    return v;",
+         "    if (v.empty())\n        return std::nullopt;\n    return v;")]),
+    ("29-budget-empty-name-matches", "outbound_retry_after.cpp", [
+        ("    if (name.empty())\n        return std::nullopt;\n    const std::string* found",
+         "    const std::string* found")]),
+    ("30-budget-reset-alone-is-no-reading", "outbound_retry_after.cpp", [
+        ("found = found || out.reset_in.has_value();", "")]),
+    ("31-date-delay-past-not-zero", "outbound_retry_after.cpp", [
+        ("std::clamp<std::int64_t>(away, 0, kMaxRetryAfterSaturation.count())",
+         "std::clamp<std::int64_t>(away, -1, kMaxRetryAfterSaturation.count())")]),
 ]
 BOOT_MUTANT = ("10-boot-failure-flag-removed", "startup_failed_ = true;", "")
 
@@ -97,12 +155,14 @@ def build_and_run(args, name, target, patches):
             path = work / "src" / target
             path.write_text(patch(path.read_text(), patches, name))
         vcpkg = Path(args.vcpkg)
-        units = [str(work / "src" / f) for f in SOURCES + TEST_FILES[:3] + ("stub.cpp",)]
+        units = [str(work / "src" / f)
+                 for f in SOURCES + tuple(t for t in TEST_FILES if t.endswith(".cpp")) + ("stub.cpp",)]
         cmd = [args.cxx, "-std=c++23", "-O0", "-pthread", "-I", str(work / "src"), "-I", str(SRC),
                "-I", str(REPO / "sdk/include"), "-I", str(REPO / "server/core/include"),
                "-I", str(REPO / "common/include"), "-isystem", str(vcpkg / "include"), *units,
                str(vcpkg / "lib/manual-link/libCatch2Main.a"), str(vcpkg / "lib/libCatch2.a"),
-               "-o", str(work / "t")]
+               # outbound_pack.cpp hashes with OpenSSL EVP; libcrypto goes last so it resolves them
+               str(vcpkg / "lib/libcrypto.a"), "-ldl", "-o", str(work / "t")]
         build = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
         if build.returncode != 0:
             raise RuntimeError(f"{name}: build failed:\n{build.stderr[:3000]}")
