@@ -195,7 +195,7 @@ BaselineOpResult update_baseline(const BaselineOpsDeps& d, const std::string& ba
     if (in.name && in.name->empty())
         return refuse(BaselineOpStatus::Invalid, std::string(kBaselineNameRequiredMessage));
     // A token that is already stale is refused before any audit row is spent on it; the same
-    // compare runs again, atomically, inside the first write (rename_baseline below).
+    // compare runs again, atomically, inside the one write below.
     if (in.expected_updated_at && *in.expected_updated_at != b->updated_at)
         return refuse(BaselineOpStatus::PreconditionFailed,
                       std::string(kBaselineStalePrefix) + " baseline_id '" + baseline_id +
@@ -210,25 +210,21 @@ BaselineOpResult update_baseline(const BaselineOpsDeps& d, const std::string& ba
     if (!actor)
         return std::move(actor.error());
 
-    // Only what the caller sent is written: an absent name or description leaves its column
-    // alone, so an update never writes back a value it read.
-    if (auto rn = d.baselines->rename_baseline(baseline_id, in.name, in.description, *actor,
-                                               in.expected_updated_at);
-        !rn)
-        return write_refused(std::move(rn.error()));
+    // One transaction: only what the caller sent is written (an absent name or description leaves
+    // its column alone, so an update never writes back a value it read), the optional version
+    // compare is part of that write, and the member replace is in the same transaction, so a
+    // refused or failed update leaves the name, the description and the members as they were.
+    auto written = d.baselines->update_baseline_atomic(baseline_id, in.name, in.description,
+                                                      *actor, members, in.expected_updated_at);
+    if (!written)
+        return write_refused(std::move(written.error()));
     BaselineOpResult r;
     r.baseline_id = baseline_id;
     r.prev_name = b->name;
     r.name = in.name ? *in.name : b->name;
-    r.was_deployed = b->lifecycle == kBaselineDeployed;
-    if (members) {
-        if (auto m = d.baselines->set_members(baseline_id, *members); !m) {
-            r.status = BaselineOpStatus::MembersFailedAfterWrite;
-            r.error = std::move(m.error());
-            return r;
-        }
+    r.was_deployed = written->deployed;
+    if (members)
         note_members_written(r, *members);
-    }
     return r;
 }
 
@@ -551,37 +547,35 @@ std::optional<BaselineFailure> baseline_failure(BaselineSurface surface, Baselin
         f.audit_result = "failure";
         f.audit_detail = "acting principal unavailable";
         return f;
-    case BaselineOpStatus::MembersFailedAfterWrite:
+    case BaselineOpStatus::MembersFailedAfterWrite: {
+        if (!create) {
+            // An update writes its fields and members in one transaction, so it never leaves a
+            // half-applied change; read this status as the plain store failure it would be.
+            BaselineOpResult as_store = result;
+            as_store.status = BaselineOpStatus::StoreFailure;
+            return baseline_failure(surface, mode, request_target, as_store);
+        }
         f.audit_target = result.baseline_id;
         if (result.error.starts_with(kBaselineRowGonePrefix)) {
             // The Baseline was removed between its write and the member write: it is not there to
             // retry against.
             f.kind = BaselineFailureKind::NotFound;
-            f.message = create ? "Baseline " + result.baseline_id +
-                                     " was created but no longer exists; its members were not saved"
-                               : "baseline not found";
+            f.message = "Baseline " + result.baseline_id +
+                        " was created but no longer exists; its members were not saved";
             f.audit_result = "denied";
             f.audit_detail = "baseline removed during the request";
             return f;
         }
         f.kind = BaselineFailureKind::MembersFailedAfterWrite;
         f.audit_result = "failure";
-        if (create) {
-            // A repeated create would be refused as a name conflict, so the way on is an update.
-            f.message = "Baseline " + result.baseline_id +
-                        " was created but its members could not be saved";
-            f.remediation = rest ? "set the members with PUT /api/v1/guaranteed-state/baselines/" +
-                                       result.baseline_id
-                                 : "set the members with update_guardian_baseline";
-            f.audit_detail = "created without members";
-        } else {
-            f.message = std::string("the Baseline's name and description were updated but its "
-                                    "members were not replaced; repeat the ") +
-                        (rest ? "PUT" : "update_guardian_baseline call") + ", which is idempotent";
-            f.remediation = "retry shortly";
-            f.retryable = true;
-            f.audit_detail = "members not replaced";
-        }
+        // A repeated create would be refused as a name conflict, so the way on is an update.
+        f.message = "Baseline " + result.baseline_id +
+                    " was created but its members could not be saved";
+        f.remediation = rest ? "set the members with PUT /api/v1/guaranteed-state/baselines/" +
+                                   result.baseline_id
+                             : "set the members with update_guardian_baseline";
+        f.audit_detail = "created without members";
+    }
         return f;
     }
     return std::nullopt;

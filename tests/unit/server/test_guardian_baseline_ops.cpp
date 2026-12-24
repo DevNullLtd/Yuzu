@@ -610,17 +610,23 @@ TEST_CASE("update_baseline: a name taken is Conflict, a refused write is StoreFa
     CHECK(r.error.find("yuzu_test_refused") != std::string::npos);
 }
 
-TEST_CASE("update_baseline: members failing after the rename keeps the rename",
-          "[pg][guardian_baseline_ops][update]") {
+TEST_CASE("update_baseline: a member replace that fails rolls back the name as well",
+          "[pg][guardian_baseline_ops][update][baseline_write]") {
     OpsHarness h;
     h.seed_guard("g1");
     const auto id = h.seed_baseline("Old");
+    const auto token = h.baselines->get_baseline(id)->updated_at;
+    const auto description = h.baselines->get_baseline(id)->description;
     h.bl_exec("DROP TABLE baseline_store.baseline_rules");
     auto in = named("New");
+    in.description = "new text";
     in.member_rule_ids = std::vector<std::string>{"g1"};
     const auto r = update_baseline(h.deps(), id, in);
-    CHECK(r.status == Status::MembersFailedAfterWrite);
-    CHECK(h.baselines->get_baseline(id)->name == "New");
+    CHECK(r.status == Status::StoreFailure);
+    const auto b = h.baselines->get_baseline(id);
+    CHECK(b->name == "Old"); // nothing of the update stayed
+    CHECK(b->description == description);
+    CHECK(b->updated_at == token);
 }
 
 TEST_CASE("update_baseline: actor and attempt hooks run after the reads and before the write",
@@ -1190,10 +1196,11 @@ TEST_CASE("baseline_failure: the row-gone text is NotFound for an update only an
             CHECK(m->kind == BaselineFailureKind::NotFound);
             CHECK_FALSE(m->retryable);
         }
+        // An update is one transaction, so this status is read as the plain store fault.
         const auto boom = baseline_failure(surface, BaselineWriteMode::Update, "0123456789ab",
                                            result_with(Status::MembersFailedAfterWrite, "delete failed"));
         REQUIRE(boom.has_value());
-        CHECK(boom->kind == BaselineFailureKind::MembersFailedAfterWrite);
+        CHECK(boom->kind == BaselineFailureKind::StoreFault);
         CHECK(boom->retryable);
         const auto created = baseline_failure(surface, BaselineWriteMode::Create, "",
                                               result_with(Status::MembersFailedAfterWrite, "delete failed"));
@@ -1234,4 +1241,88 @@ TEST_CASE("the store's own refusal texts classify the way the operations read th
         CHECK(rn.error().starts_with(kBaselineStalePrefix));
         CHECK_FALSE(is_conflict_error(rn.error()));
     }
+}
+
+// ── the update is one transaction ────────────────────────────────────────────────────────────────
+
+TEST_CASE("update_baseline: a stale token leaves the name, description and members untouched",
+          "[pg][guardian_baseline_ops][update][baseline_write]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    h.seed_guard("g2");
+    const auto id = h.seed_baseline("Old", {"g1"});
+    const auto token = h.baselines->get_baseline(id)->updated_at;
+    const auto description = h.baselines->get_baseline(id)->description;
+    // Another editor changes the members after this caller read.
+    REQUIRE(h.baselines->set_members(id, {"g1", "g2"}).has_value());
+    auto in = named("New");
+    in.description = "text";
+    in.member_rule_ids = std::vector<std::string>{};
+    in.expected_updated_at = token;
+    const auto r = update_baseline(h.deps(), id, in);
+    CHECK(r.status == Status::PreconditionFailed);
+    const auto b = h.baselines->get_baseline(id);
+    CHECK(b->name == "Old");
+    CHECK(b->description == description);
+    CHECK(h.baselines->get_members(id) == std::vector<std::string>{"g1", "g2"});
+}
+
+TEST_CASE("update_baseline: an edit that lands between the read and the write is refused whole",
+          "[pg][guardian_baseline_ops][update][baseline_write]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    h.seed_guard("g2");
+    const auto id = h.seed_baseline("Old", {"g1"});
+    const auto token = h.baselines->get_baseline(id)->updated_at;
+    auto d = h.deps();
+    d.attempt_fn = [&]() {
+        REQUIRE(h.baselines->set_members(id, {"g2"}).has_value()); // moves the token
+        return true;
+    };
+    auto in = named("New");
+    in.member_rule_ids = std::vector<std::string>{"g1", "g2"};
+    in.expected_updated_at = token;
+    const auto r = update_baseline(d, id, in);
+    CHECK(r.status == Status::PreconditionFailed);
+    CHECK(h.baselines->get_baseline(id)->name == "Old");
+    CHECK(h.baselines->get_members(id) == std::vector<std::string>{"g2"});
+}
+
+TEST_CASE("update_baseline: a row deleted mid-request is not found and nothing is written",
+          "[pg][guardian_baseline_ops][update][baseline_write]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    const auto id = h.seed_baseline("Old");
+    auto d = h.deps();
+    d.attempt_fn = [&]() {
+        REQUIRE(h.baselines->delete_baseline(id).has_value());
+        return true;
+    };
+    auto in = named("New");
+    in.member_rule_ids = std::vector<std::string>{"g1"};
+    const auto r = update_baseline(d, id, in);
+    CHECK(r.status == Status::StoreFailure);
+    CHECK(r.error.starts_with(kBaselineRowGonePrefix));
+    CHECK(h.baselines->get_members(id).empty());
+    const auto f = baseline_failure(BaselineSurface::Rest, BaselineWriteMode::Update, id, r);
+    REQUIRE(f.has_value());
+    CHECK(f->kind == BaselineFailureKind::NotFound);
+}
+
+TEST_CASE("update_baseline: the mutation hook fires only for a deployed Baseline",
+          "[pg][guardian_baseline_ops][update][baseline_write]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    const auto draft = h.seed_baseline("Draft");
+    const auto live = h.seed_baseline("Live", {"g1"});
+    REQUIRE(h.baselines->mark_deployed(live, R"(["g1"])", "carol").has_value());
+    h.mutations = 0;
+    BaselineWriteInput in;
+    in.description = "x";
+    REQUIRE(update_baseline(h.deps(), draft, in).status == Status::Ok);
+    CHECK(h.mutations == 0);
+    const auto r = update_baseline(h.deps(), live, in);
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.was_deployed);
+    CHECK(h.mutations == 1);
 }

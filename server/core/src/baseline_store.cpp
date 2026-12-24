@@ -455,6 +455,102 @@ BaselineStore::rename_baseline(const std::string& baseline_id, const std::option
     return {};
 }
 
+std::expected<BaselineStore::AtomicUpdateResult, std::string>
+BaselineStore::update_baseline_atomic(const std::string& baseline_id_in,
+                                      const std::optional<std::string>& name,
+                                      const std::optional<std::string>& description,
+                                      const std::string& updated_by,
+                                      const std::optional<std::vector<std::string>>& members,
+                                      std::optional<std::int64_t> expected_updated_at) {
+    if (!open_)
+        return std::unexpected("database not open");
+    if (name && name->empty())
+        return std::unexpected("baseline name cannot be empty");
+    const std::string baseline_id = sanitize_pg_text(baseline_id_in);
+
+    std::string error;
+    AtomicUpdateResult out;
+    const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* c) -> bool {
+        // The guarded UPDATE takes the row lock that the rest of the transaction holds, so a
+        // concurrent write or delete either waits behind it or has already committed.
+        std::vector<std::string> params{sanitize_pg_text(updated_by), std::to_string(now_epoch()),
+                                        baseline_id};
+        std::string sql = "UPDATE baseline_store.baselines SET updated_by = $1, "
+                          "updated_at = GREATEST($2::bigint, updated_at + 1)";
+        if (name) {
+            params.push_back(sanitize_pg_text(*name));
+            sql += ", name = $" + std::to_string(params.size());
+        }
+        if (description) {
+            params.push_back(sanitize_pg_text(*description));
+            sql += ", description = $" + std::to_string(params.size());
+        }
+        sql += " WHERE baseline_id = $3";
+        if (expected_updated_at) {
+            params.push_back(std::to_string(*expected_updated_at));
+            sql += " AND updated_at = $" + std::to_string(params.size()) + "::bigint";
+        }
+        sql += " RETURNING updated_at, lifecycle";
+        pg::PgResult res = pg::exec_params(c, sql.c_str(), params);
+        if (res.status() != PGRES_TUPLES_OK) {
+            const char* sqlstate_p = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
+            const std::string sqlstate = sqlstate_p ? sqlstate_p : "";
+            error = sqlstate == "23505"
+                        ? format_conflict("baseline name '" + name.value_or("") +
+                                          "' already exists")
+                        : "update failed: " + std::string(PQresultErrorMessage(res.get()));
+            return false;
+        }
+        if (PQntuples(res.get()) == 0) {
+            // Gone, or changed since the caller read it: told apart inside the same transaction.
+            pg::PgResult exists = pg::exec_params(
+                c, "SELECT 1 FROM baseline_store.baselines WHERE baseline_id = $1",
+                std::vector<std::string>{baseline_id});
+            if (exists.status() != PGRES_TUPLES_OK)
+                error = "existence probe failed: " +
+                        std::string(PQresultErrorMessage(exists.get()));
+            else if (PQntuples(exists.get()) > 0)
+                error = std::string(kBaselineStalePrefix) + " baseline_id '" + baseline_id +
+                        "' changed since it was read";
+            else
+                error = row_gone_text(baseline_id);
+            return false;
+        }
+        out.updated_at = std::strtoll(PQgetvalue(res.get(), 0, 0), nullptr, 10);
+        out.deployed = std::string_view{PQgetvalue(res.get(), 0, 1)} == kBaselineDeployed;
+        if (!members)
+            return true;
+        pg::PgResult del = pg::exec_params(
+            c, "DELETE FROM baseline_store.baseline_rules WHERE baseline_id = $1",
+            std::vector<std::string>{baseline_id});
+        if (del.status() != PGRES_COMMAND_OK) {
+            error = "delete failed: " + std::string(PQerrorMessage(c));
+            return false;
+        }
+        // Sanitize BEFORE de-duping, as set_members does.
+        std::unordered_set<std::string> seen;
+        for (const auto& raw_rule_id : *members) {
+            const std::string rule_id = sanitize_pg_text(raw_rule_id);
+            if (rule_id.empty() || !seen.insert(rule_id).second)
+                continue;
+            pg::PgResult ins = pg::exec_params(
+                c,
+                "INSERT INTO baseline_store.baseline_rules (baseline_id, rule_id) VALUES ($1, $2)",
+                std::vector<std::string>{baseline_id, rule_id});
+            if (ins.status() != PGRES_COMMAND_OK) {
+                error = "insert member failed: " + std::string(PQerrorMessage(c));
+                return false;
+            }
+        }
+        return true;
+    });
+    if (!ok)
+        return std::unexpected(error.empty() ? "transaction failed" : error);
+    if (out.deployed)
+        notify_baseline_mutation();
+    return out;
+}
+
 std::expected<void, std::string> BaselineStore::mark_deployed(const std::string& baseline_id,
                                                               const std::string& deployed_snapshot,
                                                               const std::string& deployed_by) {

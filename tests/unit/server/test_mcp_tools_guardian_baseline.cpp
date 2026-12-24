@@ -116,6 +116,7 @@ struct Twin {
     bool read_empty{false}; // the read closure answers "no such Baseline"
     std::function<void()> after_attempt; // runs after the attempted domain row is stored
     std::string principal_kind{"human"};
+    std::string scope_service_in_session_fn; // set on the handler's own session read only
     std::string username{"tester"};
     std::string tier{"supervised"};
     std::string scope_service;
@@ -174,6 +175,7 @@ struct Twin {
                 s.username = username;
                 s.role = auth::Role::admin;
                 s.mcp_tier = tier;
+                s.token_scope_service = scope_service_in_session_fn;
                 return s;
             };
         // The per-row resolving sink the write tools must NOT use for their domain rows.
@@ -919,11 +921,11 @@ TEST_CASE("guardian baseline mcp: a Baseline stored without its members names th
         const json r = t.call("update_guardian_baseline",
                               {{"baseline_id", id}, {"name", "Renamed"},
                                {"member_rule_ids", json::array({"r1"})}});
-        check_retryable(r, "repeat the update_guardian_baseline call");
-        CHECK(t.baselines->get_baseline(id)->name == "Renamed"); // the rename stands
+        check_retryable(r, "store unavailable");
+        CHECK(t.baselines->get_baseline(id)->name == "Base"); // the whole update rolled back
         CHECK(t.domain.back().line() ==
               std::string(kUpdateAction) + "|failure|GuaranteedState|" + id);
-        CHECK(t.domain.back().detail == "members not replaced");
+        CHECK(t.domain.back().detail == "store unavailable");
     }
 }
 
@@ -1212,4 +1214,64 @@ TEST_CASE("guardian baseline mcp: a read-back that finds no row is a failed read
     const json r = t.call("create_guardian_baseline", {{"name", "N"}});
     check_internal_no_retry(r, "could not be read back", "get_guardian_baseline");
     CHECK(t.baseline_count() == 1);
+}
+
+TEST_CASE("update_guardian_baseline: every bound is refused with -32602 and names what is wrong",
+          "[mcp][guardian_baseline_mcp][baseline_write]") {
+    Twin t;
+    const std::string id = t.seed_baseline("Old");
+    json too_many = json::array();
+    for (int i = 0; i < 501; ++i)
+        too_many.push_back("r" + std::to_string(i));
+    struct Case {
+        const char* what;
+        json args;
+        const char* message_has;
+    };
+    const std::vector<Case> cases = {
+        {"no field to change", {{"baseline_id", id}}, "at least one"},
+        {"name 201 bytes", {{"baseline_id", id}, {"name", std::string(201, 'n')}}, "name must be"},
+        {"empty name", {{"baseline_id", id}, {"name", ""}}, "name must be"},
+        {"name with a NUL", {{"baseline_id", id}, {"name", std::string("a\0b", 3)}},
+         "control characters"},
+        {"description 2049 bytes",
+         {{"baseline_id", id}, {"description", std::string(2049, 'd')}}, "description must be"},
+        {"501 members", {{"baseline_id", id}, {"member_rule_ids", too_many}}, "at most 500"},
+        {"member id with a bad character",
+         {{"baseline_id", id}, {"member_rule_ids", json::array({"a b"})}}, "each member rule id"},
+        {"unknown field", {{"baseline_id", id}, {"name", "x"}, {"bogus", 1}}, "unknown field"},
+        {"malformed baseline_id", {{"baseline_id", "A1B2%0AFAKE"}, {"name", "x"}}, "baseline_id"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        t.clear_audit();
+        const json r = t.call("update_guardian_baseline", c.args);
+        check_a4_refusal(r, c.message_has);
+        CHECK(t.baselines->get_baseline(id)->name == "Old");
+        CHECK(count_rows(t.generic_rows, "mcp.update_guardian_baseline|denied") == 1);
+    }
+    CHECK(t.mutations == 0);
+}
+
+TEST_CASE("guardian baseline mcp: the in-handler service-scope branch refuses a scoped session "
+          "even when the central gate did not",
+          "[mcp][guardian_baseline_mcp][gate][baseline_write]") {
+    Twin t;
+    const std::string id = t.seed_baseline("A");
+    // The central gate reads the session from auth_fn; the handler reads it again through
+    // session_fn. Scope only the second one, as when a credential gains a scope between the two.
+    t.scope_service_in_session_fn = "ci-service";
+    const json c = t.call("create_guardian_baseline", {{"name", "N"}});
+    const json u = t.call("update_guardian_baseline", {{"baseline_id", id}, {"name", "N"}});
+    for (const json* r : {&c, &u}) {
+        REQUIRE(r->contains("error"));
+        CHECK((*r)["error"]["code"] == mcp::kPermissionDenied);
+        CHECK((*r)["error"]["message"].get<std::string>().find("GuaranteedState:Write") ==
+              std::string::npos);
+    }
+    CHECK(t.baseline_count() == 1);
+    CHECK(t.baselines->get_baseline(id)->name == "A");
+    CHECK(t.domain.empty()); // the handler refuses before it opens a domain row
+    CHECK(count_rows(t.generic_rows, "mcp.create_guardian_baseline|denied") == 1);
+    CHECK(count_rows(t.generic_rows, "mcp.update_guardian_baseline|denied") == 1);
 }

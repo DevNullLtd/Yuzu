@@ -212,6 +212,27 @@ public:
     rename_baseline(const std::string& baseline_id, const std::optional<std::string>& name,
                     const std::optional<std::string>& description, const std::string& updated_by,
                     std::optional<std::int64_t> expected_updated_at = std::nullopt);
+    // update_baseline_atomic is the Baseline update's one write: in ONE transaction on one
+    // lease it (1) updates `updated_by`, `updated_at`, and `name` / `description` when each is
+    // given, only if the row still carries `expected_updated_at` (when set), (2) replaces the
+    // member set when `members` is given, and (3) answers the new `updated_at` and whether the
+    // row is deployed. Any failure rolls the whole transaction back, so nothing is half applied:
+    // a stale token is a kBaselineStalePrefix error, a missing row a kBaselineRowGonePrefix
+    // error, a name collision a kConflictPrefix error. It never touches lifecycle or the deploy
+    // columns. The mutation hook fires after the commit only when the row is deployed (a draft's
+    // edit changes nothing an agent enforces). `updated_at` is whole epoch seconds and moves
+    // strictly forward on every write (`GREATEST(now, old + 1)`), so two writes in one second
+    // still carry different tokens.
+    struct AtomicUpdateResult {
+        std::int64_t updated_at{0};
+        bool deployed{false};
+    };
+    std::expected<AtomicUpdateResult, std::string>
+    update_baseline_atomic(const std::string& baseline_id, const std::optional<std::string>& name,
+                           const std::optional<std::string>& description,
+                           const std::string& updated_by,
+                           const std::optional<std::vector<std::string>>& members,
+                           std::optional<std::int64_t> expected_updated_at = std::nullopt);
     // mark_deployed writes `lifecycle` (deployed), `deployed_snapshot`, `deployed_by`,
     // `deployed_at` (now), `updated_by` (the same principal) and `updated_at`. It never
     // touches name or description. An unknown id is a non-conflict "not found:" error, and a

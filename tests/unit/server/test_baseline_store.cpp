@@ -1316,3 +1316,118 @@ TEST_CASE("rename_baseline with a token writes only when the row still carries i
     CHECK_FALSE(store.rename_baseline(id, std::string{"fourth"}, std::nullopt, "u", before_members)
                     .has_value());
 }
+
+// ── update_baseline_atomic: fields, compare and members in one transaction ───────────────────────
+
+TEST_CASE("update_baseline_atomic writes the given fields and members together",
+          "[pg][baseline_store][narrow_writes][baseline_write]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    int fired = 0;
+    store.set_on_baseline_mutation([&] { ++fired; });
+    auto created = store.create_baseline(make_baseline("first"));
+    REQUIRE(created.has_value());
+    const std::string id = *created;
+    REQUIRE(store.set_members(id, {"r1"}).has_value());
+    const auto before = store.get_baseline(id)->updated_at;
+    fired = 0;
+
+    const std::optional<std::vector<std::string>> members{{"r2", "r3", "r2"}};
+    auto r = store.update_baseline_atomic(id, std::string{"second"}, std::nullopt, "carol", members);
+    REQUIRE(r.has_value());
+    CHECK_FALSE(r->deployed);
+    CHECK(r->updated_at > before);
+    CHECK(r->updated_at == store.get_baseline(id)->updated_at);
+    auto got = store.get_baseline(id);
+    CHECK(got->name == "second");
+    CHECK(got->description == "desc"); // not given, not written
+    CHECK(got->updated_by == "carol");
+    CHECK(store.get_members(id) == std::vector<std::string>{"r2", "r3"});
+    CHECK(fired == 0); // a draft's edit changes nothing an agent enforces
+
+    // No member list: the members stay.
+    REQUIRE(store.update_baseline_atomic(id, std::nullopt, std::string{"d2"}, "dave", std::nullopt)
+                .has_value());
+    CHECK(store.get_members(id) == std::vector<std::string>{"r2", "r3"});
+    // An empty list clears them.
+    REQUIRE(store.update_baseline_atomic(id, std::nullopt, std::nullopt, "dave",
+                                         std::vector<std::string>{})
+                .has_value());
+    CHECK(store.get_members(id).empty());
+}
+
+TEST_CASE("update_baseline_atomic leaves the deploy columns alone and fires the hook when deployed",
+          "[pg][baseline_store][narrow_writes][baseline_write]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    int fired = 0;
+    store.set_on_baseline_mutation([&] { ++fired; });
+    auto created = store.create_baseline(make_baseline("live"));
+    REQUIRE(created.has_value());
+    REQUIRE(store.set_members(*created, {"r1"}).has_value());
+    REQUIRE(store.mark_deployed(*created, R"(["r1"])", "bob").has_value());
+    const auto deployed = store.get_baseline(*created);
+    fired = 0;
+    auto r = store.update_baseline_atomic(*created, std::string{"live2"}, std::nullopt, "carol",
+                                          std::vector<std::string>{"r9"});
+    REQUIRE(r.has_value());
+    CHECK(r->deployed);
+    CHECK(fired == 1);
+    const auto got = store.get_baseline(*created);
+    CHECK(got->lifecycle == kBaselineDeployed);
+    CHECK(got->deployed_snapshot == R"(["r1"])");
+    CHECK(got->deployed_by == "bob");
+    CHECK(got->deployed_at == deployed->deployed_at);
+}
+
+TEST_CASE("update_baseline_atomic: a stale token, a gone row and a taken name roll everything back",
+          "[pg][baseline_store][narrow_writes][baseline_write]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    auto a = store.create_baseline(make_baseline("A"));
+    auto b = store.create_baseline(make_baseline("B"));
+    REQUIRE(a.has_value());
+    REQUIRE(b.has_value());
+    REQUIRE(store.set_members(*a, {"r1"}).has_value());
+    const auto token = store.get_baseline(*a)->updated_at;
+    int fired = 0;
+    store.set_on_baseline_mutation([&] { ++fired; });
+
+    // Stale: the members were replaced after the token was read.
+    REQUIRE(store.set_members(*a, {"r1", "r2"}).has_value());
+    auto stale = store.update_baseline_atomic(*a, std::string{"A2"}, std::string{"x"}, "u",
+                                              std::vector<std::string>{}, token);
+    REQUIRE_FALSE(stale.has_value());
+    CHECK(stale.error().starts_with(kBaselineStalePrefix));
+    CHECK(store.get_baseline(*a)->name == "A");
+    CHECK(store.get_members(*a) == std::vector<std::string>{"r1", "r2"});
+
+    // Gone.
+    auto gone = store.update_baseline_atomic("ffffffffffff", std::string{"x"}, std::nullopt, "u",
+                                             std::vector<std::string>{"r1"}, token);
+    REQUIRE_FALSE(gone.has_value());
+    CHECK(gone.error().starts_with(kBaselineRowGonePrefix));
+
+    // A taken name: the member replace in the same call is rolled back with it.
+    auto taken = store.update_baseline_atomic(*a, std::string{"B"}, std::nullopt, "u",
+                                              std::vector<std::string>{"r9"});
+    REQUIRE_FALSE(taken.has_value());
+    CHECK(is_conflict_error(taken.error()));
+    CHECK(store.get_members(*a) == std::vector<std::string>{"r1", "r2"});
+
+    // A failing member insert (the table is gone) rolls the field write back.
+    {
+        pg::PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult drop{PQexec(conn.get(), "ALTER TABLE baseline_store.baseline_rules RENAME TO yuzu_test_gone")};
+        REQUIRE(drop.ok());
+    }
+    auto broken = store.update_baseline_atomic(*a, std::string{"A3"}, std::nullopt, "u",
+                                               std::vector<std::string>{"r9"});
+    REQUIRE_FALSE(broken.has_value());
+    CHECK(store.get_baseline(*a)->name == "A");
+    CHECK(fired == 0);
+}

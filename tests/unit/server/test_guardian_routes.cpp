@@ -3385,7 +3385,7 @@ TEST_CASE("baseline update (fragment): a draft rename and member replace pins bo
     CHECK(h.audit_log[0].target_id == "bl1");
     CHECK(h.audit_log[0].detail == "Renamed (members=1)");
 
-    CHECK(h.baseline_mutations == 1); // one update, hook fires once (set_members never fires it)
+    CHECK(h.baseline_mutations == 0); // a draft's edit changes nothing an agent enforces: no hook
     CHECK(h.pushes.empty());
     CHECK(res->body == lists_oob(h));
 }
@@ -3527,10 +3527,10 @@ TEST_CASE("baseline update (fragment): a refused row write shows the store error
     CHECK(h.baseline_mutations == 0);
 }
 
-TEST_CASE("baseline update (fragment): members failing after the rename keeps the new name, no audit row",
+TEST_CASE("baseline update (fragment): members failing to save roll the whole edit back, no audit row",
           "[pg][guardian_routes][baseline][update][partial][characterization]") {
-    // As it stands: the rename is already stored when the member replace fails, the banner says so,
-    // and no audit row records the rename.
+    // The name and the members are written in one transaction: when the member replace fails
+    // nothing is stored, the banner says the save failed, and no audit row is written.
     Harness h;
     h.seed_guard("g1", "GuardOne");
     h.seed_baseline("bl1", "BL1", {"g1"});
@@ -3539,12 +3539,11 @@ TEST_CASE("baseline update (fragment): members failing after the rename keeps th
     auto res = post_form(h, "/fragments/guardian/baseline/bl1?name=Renamed&guards=GuardOne");
     REQUIRE(res != nullptr);
     CHECK(res->status == 200);
-    CHECK(has(res->body, "<div class=\"gs-error-banner gs-banner err\">"
-                         "Saved name, but updating Guards failed: "));
+    CHECK(has(res->body, "<div class=\"gs-error-banner gs-banner err\">Save failed: "));
     CHECK(res->get_header_value("HX-Trigger").empty());
-    CHECK(h.baselines->get_baseline("bl1")->name == "Renamed");
+    CHECK(h.baselines->get_baseline("bl1")->name == "BL1");
     CHECK(h.audit_log.empty());
-    CHECK(h.baseline_mutations == 1);
+    CHECK(h.baseline_mutations == 0);
 }
 
 TEST_CASE("baseline update (fragment): a caller that stops resolving after validation saves nothing",

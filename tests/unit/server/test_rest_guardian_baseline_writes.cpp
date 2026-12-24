@@ -610,7 +610,7 @@ TEST_CASE("baseline REST update: a rename answers 200, keeps absent members and 
     CHECK(d["description"] == "seed"); // an absent description is kept
     CHECK(d["lifecycle"] == "draft");
     CHECK(d["member_rule_ids"] == json::array({"g.a"})); // absent members are unchanged
-    CHECK(h.mutations == 1);
+    CHECK(h.mutations == 0); // a draft: nothing an agent enforces changed
     CHECK(h.push_calls == 0);
     CHECK(h.step_up_actions ==
           std::vector<std::string>{"PUT /api/v1/guaranteed-state/baselines/{baseline_id}"});
@@ -825,9 +825,8 @@ TEST_CASE("baseline REST update: any other refused write is a retryable 503",
     CHECK(h.audit[1].detail == "store unavailable");
 }
 
-TEST_CASE(
-    "baseline REST update: members that cannot be replaced keep the new name and say to repeat",
-    "[guardian][baseline_write][rest][pg]") {
+TEST_CASE("baseline REST update: members that cannot be replaced roll the whole update back",
+          "[guardian][baseline_write][rest][pg]") {
     Harness h;
     h.seed_guard("g.a");
     const auto id = h.seed_baseline("B");
@@ -835,11 +834,10 @@ TEST_CASE(
     auto r = h.update(id, json{{"name", "Renamed"}, {"member_rule_ids", {"g.a"}}});
     CHECK(r.status == 503);
     CHECK(r.body["error"]["retry_after_ms"] == 5000);
-    CHECK(message_of(r.body).find("repeat the PUT") != std::string::npos);
-    CHECK(h.baselines->get_baseline(id)->name == "Renamed");
+    CHECK(h.baselines->get_baseline(id)->name == "B"); // nothing is half applied
     REQUIRE(h.audit.size() == 2);
     CHECK(h.audit[1].result == "failure");
-    CHECK(h.audit[1].detail == "members not replaced");
+    CHECK(h.audit[1].detail == "store unavailable");
 }
 
 // ── gates ───────────────────────────────────────────────────────────────────────────────────────
@@ -1194,28 +1192,6 @@ TEST_CASE("baseline REST create: an If-Match header is not read",
 
 // ── the row vanishes between the rename and the member replace ──────────────────────────────────
 
-TEST_CASE("baseline REST update: a row removed between the rename and the member replace is a 404",
-          "[guardian][baseline_write][rest][pg]") {
-    Harness h;
-    h.seed_guard("g.a");
-    const auto id = h.seed_baseline("B");
-    // After the rename statement, before the member replace: delete the row from the same trigger
-    // that observes the rename.
-    h.bl_exec("CREATE FUNCTION baseline_store.yuzu_test_gone() RETURNS trigger LANGUAGE plpgsql "
-              "AS $$ BEGIN DELETE FROM baseline_store.baselines WHERE baseline_id = NEW.baseline_id; "
-              "RETURN NULL; END $$");
-    h.bl_exec("CREATE CONSTRAINT TRIGGER yuzu_test_gone_trg AFTER UPDATE ON baseline_store.baselines "
-              "DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION "
-              "baseline_store.yuzu_test_gone()");
-    auto r = h.update(id, json{{"name", "C"}, {"member_rule_ids", {"g.a"}}});
-    CHECK(r.status == 404);
-    CHECK(r.body["error"]["retry_after_ms"].is_null());
-    REQUIRE(h.audit.size() == 2);
-    CHECK(h.audit[1].result == "denied");
-    CHECK(h.audit[1].detail == "baseline removed during the request");
-    CHECK(h.baseline_count() == 0);
-}
-
 // ── a change that cannot be read back ────────────────────────────────────────────────────────────
 
 TEST_CASE("baseline REST writes: a change that cannot be read back is a 503 that says to read first",
@@ -1238,4 +1214,139 @@ TEST_CASE("baseline REST writes: a change that cannot be read back is a 503 that
         REQUIRE(h.audit.size() == 2);
         CHECK(h.audit[1].result == "success"); // the change is recorded as made
     }
+}
+
+// ── update bounds and body shapes ────────────────────────────────────────────────────────────────
+
+TEST_CASE("baseline REST update: a malformed or out-of-bound body is a 400 that changes nothing",
+          "[guardian][baseline_write][rest][pg]") {
+    Harness h;
+    h.seed_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    json many = json::array();
+    for (int i = 0; i < 501; ++i)
+        many.push_back("g.a");
+    struct Case {
+        std::string body;
+        std::string expect_in_message;
+    };
+    const std::vector<Case> cases = {
+        {"", "invalid JSON"},
+        {"{not json", "invalid JSON"},
+        {json{{"name", std::string(201, 'n')}}.dump(), "name must be 1 to 200 bytes"},
+        {R"({"name":""})", "name must be 1 to 200 bytes"},
+        {R"({"name":7})", "name must be a string"},
+        {std::string("{\"name\":\"a\\u0000b\"}"), "control characters"},
+        {std::string("{\"name\":\"a\\u0001b\"}"), "control characters"},
+        {std::string("{\"name\":\"a\xC3\x28" "b\"}"), "invalid"}, // an invalid UTF-8 sequence
+        {json{{"description", std::string(2049, 'd')}}.dump(), "description must be at most"},
+        {json{{"member_rule_ids", many}}.dump(), "at most 500 entries"},
+        {R"({"member_rule_ids":["bad id"]})", "each member rule id"},
+        {R"({"lifecycle":"deployed"})", "unknown field: lifecycle"},
+    };
+    for (const auto& c : cases) {
+        INFO("body: " << c.body.substr(0, 80));
+        h.audit.clear();
+        auto r = h.update(id, c.body);
+        CHECK(r.status == 400);
+        CHECK(message_of(r.body).find(c.expect_in_message) != std::string::npos);
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].action == kUpdateAction);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(h.audit[0].target_id == id);
+    }
+    CHECK(h.baselines->get_baseline(id)->name == "B");
+    CHECK(h.baselines->get_members(id) == std::vector<std::string>{"g.a"});
+    CHECK(h.mutations == 0);
+    // The bounds are inclusive.
+    CHECK(h.update(id, json{{"name", std::string(200, 'n')},
+                            {"description", std::string(2048, 'd')}})
+              .status == 200);
+}
+
+TEST_CASE("baseline REST writes: a repeated JSON key takes the last value, as the parser reads it",
+          "[guardian][baseline_write][rest][pg]") {
+    Harness h;
+    const auto id = h.seed_baseline("B");
+    auto c = h.create(std::string(R"({"name":"First","name":"Second"})"));
+    REQUIRE(c.status == 201);
+    CHECK(c.body["data"]["name"] == "Second");
+    auto u = h.update(id, std::string(R"({"name":"One","name":"Two"})"));
+    REQUIRE(u.status == 200);
+    CHECK(h.baselines->get_baseline(id)->name == "Two");
+    // The audit detail names the stored value, never the discarded one.
+    CHECK(h.audit.back().detail.find("One") == std::string::npos);
+}
+
+TEST_CASE("baseline REST create: a repeated POST after a lost response is a 409 that adds nothing",
+          "[guardian][baseline_write][rest][pg]") {
+    Harness h;
+    auto first = h.create(json{{"name", "Core"}, {"description", "d"}});
+    REQUIRE(first.status == 201);
+    h.audit.clear();
+    auto again = h.create(json{{"name", "Core"}, {"description", "d"}});
+    CHECK(again.status == 409);
+    CHECK(h.baseline_count() == 1);
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[1].result == "failure");
+    // The first response carried the id, so a caller that lost it can find the Baseline by name.
+    CHECK(h.baselines->get_baseline_by_name("Core")->baseline_id ==
+          first.body["data"]["baseline_id"].get<std::string>());
+}
+
+TEST_CASE("baseline REST update: replacing the members of a deployed Baseline does not touch what agents enforce",
+          "[guardian][baseline_write][rest][pg]") {
+    Harness h;
+    h.seed_guard("g.a");
+    h.seed_guard("g.b");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    REQUIRE(h.baselines->mark_deployed(id, R"(["g.a"])", "carol").has_value());
+    const auto before = h.baselines->get_baseline(id);
+    const auto generation_before = h.generation();
+    auto r = h.update(id, json{{"member_rule_ids", {"g.b"}}});
+    REQUIRE(r.status == 200);
+    const auto after = h.baselines->get_baseline(id);
+    CHECK(after->lifecycle == before->lifecycle);
+    CHECK(after->deployed_snapshot == before->deployed_snapshot);
+    CHECK(after->deployed_at == before->deployed_at);
+    CHECK(after->deployed_by == before->deployed_by);
+    CHECK(h.generation() == generation_before);
+    CHECK(h.push_calls == 0);
+    CHECK(r.body["data"]["redeploy_required"] == true);
+}
+
+TEST_CASE("baseline REST update: a stale If-Match leaves the members untouched too",
+          "[guardian][baseline_write][rest][ifmatch][pg]") {
+    Harness h;
+    h.seed_guard("g.a");
+    h.seed_guard("g.b");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    const auto token = h.token_of(id);
+    // A change lands between the route's read and its write, and it is the members that moved.
+    h.after_attempt = [&] {
+        REQUIRE(h.baselines->set_members(id, {"g.a", "g.b"}).has_value());
+        h.after_attempt = nullptr;
+    };
+    auto r = h.update(id, json{{"name", "Mine"}, {"member_rule_ids", json::array()}},
+                      {{"If-Match", token}});
+    CHECK(r.status == 412);
+    CHECK(h.baselines->get_baseline(id)->name == "B");
+    CHECK(h.baselines->get_members(id) == std::vector<std::string>{"g.a", "g.b"});
+}
+
+TEST_CASE("baseline REST update: a row deleted during the request is a 404 and nothing is written",
+          "[guardian][baseline_write][rest][pg]") {
+    Harness h;
+    h.seed_guard("g.a");
+    const auto id = h.seed_baseline("B");
+    h.after_attempt = [&] {
+        REQUIRE(h.baselines->delete_baseline(id).has_value());
+        h.after_attempt = nullptr;
+    };
+    auto r = h.update(id, json{{"name", "C"}, {"member_rule_ids", {"g.a"}}});
+    CHECK(r.status == 404);
+    CHECK(h.baseline_count() == 0);
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[1].result == "denied");
+    CHECK(h.audit[1].detail == "baseline removed during the request");
 }

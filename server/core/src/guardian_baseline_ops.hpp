@@ -66,14 +66,15 @@ struct BaselineOpsDeps {
 BaselineOpResult create_baseline(const BaselineOpsDeps& deps, const BaselineWriteInput& input);
 
 /// Update a Baseline's name, description and members. Writes only the columns of the update
-/// (`BaselineStore::rename_baseline`), so a deployed Baseline keeps its snapshot, lifecycle and
+/// (`BaselineStore::update_baseline_atomic`), so a deployed Baseline keeps its snapshot, lifecycle and
 /// deploy stamps; changed members reach agents only after a deploy. An absent name keeps the
 /// stored name, an absent description keeps the stored description and an absent member list keeps
 /// the members: none of them is written. Input with no name, description or member list (and no
 /// resolver) is `Invalid`. When `input.expected_updated_at` is set the update is applied only if
 /// the Baseline still carries that `updated_at`: a stale token is `PreconditionFailed` and nothing
-/// is written (the compare also runs inside the first write's statement, so a change that lands
-/// after the read is caught too; it does not cover the member replace that follows).
+/// is written. The write is ONE transaction (fields, compare and member replace together), so the
+/// compare also catches a change that lands after the read and covers the member replace; any
+/// failure rolls the whole update back and never yields `MembersFailedAfterWrite`.
 BaselineOpResult update_baseline(const BaselineOpsDeps& deps, const std::string& baseline_id,
                                  const BaselineWriteInput& input);
 
