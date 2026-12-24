@@ -1589,8 +1589,9 @@ std::expected<void, AuthDBError> AuthDB::set_identity_source(const std::string& 
 namespace {
 /// The row-lock wait of the password reserve / refund. SHORT on purpose: the pool's per-connection
 /// `lock_timeout` is 10 s, and a long wait on a contended `auth.users` row pins a PBKDF2 slot AND
-/// an httplib worker for that long. Healthy holders keep the row for a few short statements, so
-/// 150 ms only fires behind a stalled writer. It is transaction-local (set_config, true).
+/// an httplib worker for that long. Healthy holders keep the row for a few short statements; a
+/// stalled writer, or enough concurrent attempts on one name queueing behind each other, can
+/// reach 150 ms. It is transaction-local (set_config, true).
 constexpr std::chrono::milliseconds kPasswordAttemptLockWait{150};
 
 bool set_password_lock_wait(PGconn* conn) {

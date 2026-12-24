@@ -364,7 +364,7 @@ Defaults T = 5 (source), A = 100 (account), up to 16 recognised addresses.
   egress, a proxy that is not declared) share one source, and 5 wrong passwords
   from there lock that address out of the account. A source the account has not
   recognised can be refused by 100 failures within 15 minutes of the first,
-  which takes at least 20 addresses. A guesser can stay just under 100 in every
+  which takes at least 20 source keys (an IPv6 /64 is one key, so one larger allocation supplies many). A guesser can stay just under 100 in every
   window and never lock the account. A password reset forgets every recognised address, so until the
   owner signs in again they are one more unrecognised source.
 
