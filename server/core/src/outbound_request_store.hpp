@@ -29,10 +29,12 @@
 /// `needs_resolution` hold the key until an operator acts; the operator's cancel releases a keyed
 /// `dead` request. The order is the `ordering_seq` the store takes from a sequence inside the
 /// enqueue transaction, while the enqueue lock is held to the commit, so a later sequence number is
-/// a later commit. Not promised: that the vendor sees requests in that order while an earlier
-/// ambiguous attempt may still be in flight. Two submitters' requests for one record are not
-/// ordered against each other (a design limit); a key is the scope of one submitter on one
-/// connection.
+/// a later commit. The number taken is never at or below one a committed request holds: it is the
+/// larger of the sequence's next number and one more than the highest stored number, and the
+/// sequence is moved forward when the second was larger. Not promised: that the vendor sees
+/// requests in that order while an earlier ambiguous attempt may still be in flight. Two
+/// submitters' requests for one record are not ordered against each other (a design limit); a key
+/// is the scope of one submitter on one connection.
 ///
 /// Dropping a payload: the retention pass (outbound_request_retention.hpp) empties `variables` of
 /// an ended request and sets `payload_dropped_at` (migration 4), leaving every other column, the
@@ -170,11 +172,13 @@ public:
     /// the first request is the live one, or, once it has been deleted, its tombstone (its id and
     /// final state, read in the same statement); otherwise a new `pending` request is inserted
     /// unless the queue is over its cap (QueueFull). A request with an ordering key takes the next
-    /// `ordering_seq` in the same transaction, under the enqueue lock. A keyed `dead` request
-    /// counts toward its own submitter's cap until it is released, and toward neither the global
-    /// count cap nor the global byte cap (the four queued states count toward all three). Busy when the enqueue lock or a statement waited past its bound;
-    /// DbError when a statement failed or the answer of the insert or the COMMIT is not known (read
-    /// the request to see whether it was stored).
+    /// `ordering_seq` in the same transaction, under the enqueue lock: above every committed one
+    /// even when the sequence was left behind them, in which case the sequence is moved forward
+    /// too. A keyed `dead` request counts toward its own submitter's cap until it is released, and
+    /// toward neither the global count cap nor the global byte cap (the four queued states count
+    /// toward all three). Busy when the enqueue lock or a statement waited past its bound; DbError
+    /// when a statement failed or the answer of the insert or the COMMIT is not known (read the
+    /// request to see whether it was stored).
     [[nodiscard]] Result<EnqueueOutcome> enqueue(const NewRequest& request);
 
     /// The request with `id` (a uuid), or NotFound. `with_variables` also reads the canonical

@@ -328,8 +328,16 @@ and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this b
   also makes sure that the sequence's next number is greater than the highest stored `ordering_seq`, and moves
   the sequence forward when it is not (with one warning in the log that gives the next number before and
   after). That repairs a database restored from a dump of the `request` table alone, or a sequence that was
-  changed by hand, at the next start; if the check cannot run, the server does not start. The sequence is
-  never moved backward. It does not check the column's own
+  changed by hand, at the next start; stop every replica before such a restore and start them after it. At
+  start the check waits up to about 15 seconds for the enqueue lock; if it cannot run, the server does not
+  start. A replica that is running while the table is restored or the sequence is set back is guarded too:
+  a keyed submit takes the larger of the sequence's next number and one more than the highest stored
+  number, moves the sequence forward in the same transaction when the second was larger, and logs one
+  warning (`the ordering sequence was behind the stored requests while serving`). That guard reads the
+  committed rows only and does not replace stopping the replicas. The sequence is never moved backward.
+  The server's database role must be able to move the sequence: it owns the sequence when it ran the
+  migration, and otherwise needs `USAGE` and `UPDATE` on `outbound_request_store.request_ordering_seq`;
+  the DSN must reach the read-write primary, because a read-only session cannot move it. It does not check the column's own
   character and length check on the key; the server refuses a bad key before it is stored.
 - **Rollback and older builds:** the schema change is one-way. Migration 5 has no down-migration. A build
   without migration 5 cannot be used with a version 5 database: it is not supported (see "Deployment

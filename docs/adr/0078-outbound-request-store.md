@@ -199,7 +199,19 @@ residual of ADR-0079), and two submitters' requests for one record are not order
    takes the enqueue lock and, when the sequence's next number is not greater than the highest stored
    `ordering_seq`, moves the sequence forward so that the next number is one past it, and logs one warning
    with the next number before and after (numbers only). The sequence is never moved backward. If that step
-   fails, the store does not open.
+   fails, the store does not open. That transaction waits up to 15 seconds for the enqueue lock (a request
+   waits 2 seconds), because a refusal to open costs a restart; the statement bound is raised with it, since
+   it also counts the lock wait.
+   The start-time repair cannot see a restore or a manual change made while a replica is running. So the
+   keyed insert takes its position as the larger of `nextval` and one more than the highest stored
+   `ordering_seq` (one read of the unique index on that column, under the enqueue lock that is held to
+   commit), so a position is always above every committed one: it cannot collide with a stored position or
+   fall into a gap below a queued request. When the second number was the larger, the same transaction
+   moves the sequence forward to the position it took and logs one warning with the numbers. A restore
+   that has not committed yet is invisible to it, and requests stored earlier are not renumbered, so the
+   operator procedure is to stop every replica before restoring the table or setting the sequence back.
+   The server's role needs `USAGE` and `UPDATE` on the sequence (it owns it when it ran the migration) and
+   a read-write connection, because the repair and the guard call `setval`.
    Over MCP the number is taken when the approved submit is stored, not when the ticket was created.
 2. **Claim predicate.** The claim statement skips a keyed request while any request of the same connection,
    submitter and key with a smaller `ordering_seq` is in one of the blocking states, which one constant

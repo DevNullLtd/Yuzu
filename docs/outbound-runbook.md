@@ -549,14 +549,32 @@ when it began.
   definition migration 4 gives it (the migration text is in the source,
   `server/core/src/outbound_request_store.cpp`), then start the server again. Migration 4 has no
   down-migration (see [upgrading](user-manual/upgrading.md)).
-- **After a restore of the request table alone, or a manual change of the ordering sequence.** The
-  sequence `request_ordering_seq` is owned by the column `request.ordering_seq`, but a table-only restore
-  can still leave it behind the numbers the restored requests hold. At the next start the server moves
-  the sequence forward so that the next number is greater than every stored one, and logs one warning,
-  `the ordering sequence was behind the stored requests and was moved forward`, with the next number
-  before and after. Nothing else is needed. If the repair statement fails the server does not start and
-  the log names the failed step; fix the database error and start again. Until the server has started
-  again, do not submit a keyed request against the restored table.
+- **Before a restore of the request table alone, or a manual change of the ordering sequence.** Stop every
+  server replica first, restore, then start the replicas. The sequence `request_ordering_seq` is owned by
+  the column `request.ordering_seq`, but a table-only restore can still leave it behind the numbers the
+  restored requests hold. At each start the server moves the sequence forward so that the next number is
+  greater than every stored one, and logs one warning, `the ordering sequence was behind the stored
+  requests and was moved forward`, with the next number before and after. A replica that is still running
+  while the table is restored, or while the sequence is set back, has a second guard: a keyed submit takes
+  as its position the larger of the sequence's next number and one more than the highest stored number, so
+  it can neither collide with a stored position nor take a place before a stored request. When the second
+  number was the larger, the submit moves the sequence forward in the same transaction and logs one
+  warning, `the ordering sequence was behind the stored requests while serving and was moved forward`,
+  with the next number before and after. That warning is the sign that it happened. The guard reads the
+  requests that are committed when a submit runs; it does not see rows a restore has not yet committed,
+  and it does not renumber requests that were stored earlier. It does not replace stopping the replicas.
+  At start the repair waits up to about 15 seconds for the enqueue lock. If the lock is still held, or the
+  repair statement fails, the server does not start and the log names the failed step (`ordering sequence
+  lock failed` for the lock); fix the cause, which for the lock is usually a long-running session that
+  holds the enqueue lock, and start again. A service manager that stops restarting a unit after repeated
+  failures needs its failed state cleared before the next start (for example `systemctl reset-failed`).
+- **The server's role must be able to move the ordering sequence.** The migration creates the sequence in
+  the schema `outbound_request_store`, so the role that ran it owns it. A server that connects as a
+  different role needs `USAGE` and `UPDATE` on it, for example `GRANT USAGE, UPDATE ON SEQUENCE
+  outbound_request_store.request_ordering_seq TO <role>;` (a submit needs `USAGE`; moving the sequence
+  needs `UPDATE`). The server's DSN must also reach the read-write primary: a read-only session, such as
+  a standby, cannot move the sequence, so a start that finds it behind refuses to open, and a keyed
+  submit that finds it behind fails and is answered as a database error.
 
 ### Variable values are overdue
 

@@ -2,7 +2,8 @@
 """Mutation suite for the ordering key of the outbound request store (PR 2.3): the claim predicate
 and its scope, the list of states that hold a key, the retention expressions that keep a keyed
 `dead` request, the operator's cancel of a keyed `dead` request, the key in the payload digest, the
-key's syntax, the sequence's cache size, the sequence's owner and its move forward at start.
+key's syntax, the sequence's cache size, the sequence's owner, its move forward at start, and the guard that keeps a keyed position above
+every stored one while the server serves.
 
 Each mutant is one patch (or a few, in one file) applied to a COPY of the server sources in a fresh
 temporary directory. The sources under test (the request types, the request store, the enqueue
@@ -104,6 +105,10 @@ T_DAMAGED = "request store[pg]: a store whose ordering objects are damaged does 
 T_SCHEMA = "request store[pg]: migration v5 adds the ordering key, its position and their checks"
 T_SEQ_MOVES = "request store[pg]: starting the store moves a sequence that is behind the stored " \
               "positions past them"
+T_GUARD = "request store[pg]: a keyed enqueue while serving takes a position above every stored " \
+          "one, however the sequence was left behind, and moves the sequence forward"
+T_BOOT_WAIT = "request store[pg]: starting the store waits for the enqueue lock longer than an " \
+              "enqueue does"
 
 
 # --- patch helpers: each returns a function text -> text that raises ValueError on a bad anchor ---
@@ -136,6 +141,7 @@ def in_region(anchor, end, old, new):
 
 CLAIM = "OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds ttl,"
 CANCEL = "OutboundRequestStore::Result<TransitionOutcome> OutboundRequestStore::cancel("
+ENQUEUE = "OutboundRequestStore::Result<EnqueueOutcome> OutboundRequestStore::enqueue("
 FN_END = "\n}\n"
 BLOCKING = "'pending','sending','retry_wait','needs_resolution','dead'"
 
@@ -207,6 +213,24 @@ MUTANTS = [
     ("12c-sequence-next-equal-to-highest-not-moved", T_SEQ_MOVES, [
         (STORE_CPP, in_region("bool bring_ordering_sequence_forward(", FN_END,
                               "if (next > *highest)", "if (next >= *highest)"))]),
+    # 13 a keyed enqueue while serving takes the sequence's next number alone, with no guard
+    # against the highest stored position (13b: the guard raises the position but the sequence is
+    # not moved forward)
+    ("13-keyed-position-not-guarded-by-the-highest-stored-one", T_GUARD, [
+        (STORE_CPP, in_region(ENQUEUE, FN_END,
+                              '"(SELECT COALESCE(max(ordering_seq), 0) + 1 FROM '
+                              'outbound_request_store.request)) "', '"0) "'))]),
+    ("13b-raised-position-does-not-move-the-sequence", T_GUARD, [
+        (STORE_CPP, in_region(ENQUEUE, FN_END, "if (*position != *handed_out) {",
+                              "if (false) {"))]),
+    # 14 the start waits no longer for the enqueue lock than an enqueue does (14b: its statement
+    # bound, which also counts the lock wait, is the enqueue's)
+    ("14-start-lock-wait-as-short-as-an-enqueues", T_BOOT_WAIT, [
+        (STORE_CPP, replace_once("constexpr std::chrono::milliseconds kBootLockWait{15000};",
+                                 "constexpr std::chrono::milliseconds kBootLockWait{2000};"))]),
+    ("14b-start-statement-bound-as-short-as-an-enqueues", T_BOOT_WAIT, [
+        (STORE_CPP, replace_once("constexpr std::chrono::milliseconds kBootStatement{20000};",
+                                 "constexpr std::chrono::milliseconds kBootStatement{5000};"))]),
 ]
 
 

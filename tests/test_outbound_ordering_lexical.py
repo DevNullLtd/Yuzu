@@ -34,6 +34,12 @@ test_outbound_ordering_property.cpp.
      the sequence's `seqcache` is 1: a later position is a later commit only while the sequence
      hands out one number at a time.
 
+  6. The keyed position is never a bare `nextval`: the enqueue's insert takes `GREATEST(nextval(
+     'outbound_request_store.request_ordering_seq'), (SELECT COALESCE(max(ordering_seq), 0) + 1
+     FROM outbound_request_store.request))`, and that is the only `nextval` in `enqueue`, so a
+     sequence left behind the stored positions while the server serves cannot hand out a position
+     at or below a stored one.
+
 Each check has a planted-bad case in the self-test, which mutates synthetic in-memory copies of
 the real files only; the real-tree test runs the live checks over the tree this file sits in. The
 mutation suite is tests/unit/server/mutants/outbound_ordering_mutants.py, which imports this file
@@ -336,9 +342,30 @@ def check5(files):
     return probs
 
 
+# --- check 6: the keyed position is guarded by the highest stored one ------------------------------
+GUARDED_POSITION = ("GREATEST(nextval('outbound_request_store.request_ordering_seq'),"
+                    "(SELECTCOALESCE(max(ordering_seq),0)+1FROMoutbound_request_store.request))")
+
+
+def check6(files):
+    toks = tokenize(files[STORE_CPP])
+    body = method_body(toks, "OutboundRequestStore::enqueue")
+    if body is None:
+        return [f"{STORE_CPP}: no OutboundRequestStore::enqueue() function"]
+    text = nospace("".join(t.text for t in toks[body[0]:body[1]] if t.kind == "str"))
+    probs = []
+    if GUARDED_POSITION not in text:
+        probs.append(f"{STORE_CPP}: enqueue() no longer takes the keyed position as GREATEST of the "
+                     "sequence's next number and one more than the highest stored position")
+    if text.count("nextval(") != 1:
+        probs.append(f"{STORE_CPP}: enqueue() names nextval( {text.count('nextval(')} time(s): the "
+                     "keyed position takes the sequence only inside the guard, once")
+    return probs
+
+
 def problems(files):
     out = []
-    for check in (check1, check2, check3, check4, check5):
+    for check in (check1, check2, check3, check4, check5, check6):
         out += check(files)
     return out
 
@@ -485,6 +512,23 @@ class SelfTest(unittest.TestCase):
                           "CREATE SEQUENCE request_ordering_seq CACHE 20;")):
             got = self.mutate(STORE_CPP, lambda t, o=old, n=new: t.replace(o, n, 1))
             self.flagged(got, "migration_v5_sql() no longer creates the ordering sequence")
+
+    # check 6
+    def test_a_bare_nextval_position_is_flagged(self):
+        got = self.mutate(STORE_CPP, lambda t: t.replace(
+            '"(SELECT COALESCE(max(ordering_seq), 0) + 1 FROM outbound_request_store.request)) "',
+            '"0) "', 1))
+        self.flagged(got, "enqueue() no longer takes the keyed position as GREATEST")
+        got = self.mutate(STORE_CPP, lambda t: t.replace(
+            '"GREATEST(nextval(\'outbound_request_store.request_ordering_seq\'), "',
+            '"(nextval(\'outbound_request_store.request_ordering_seq\'), "', 1))
+        self.flagged(got, "enqueue() no longer takes the keyed position as GREATEST")
+
+    def test_a_second_nextval_in_enqueue_is_flagged(self):
+        got = self.mutate(STORE_CPP, lambda t: t.replace(
+            "CASE WHEN ordering_seq IS NULL THEN NULL ELSE ",
+            "CASE WHEN ordering_seq IS NULL THEN NULL ELSE nextval('x') + ", 1))
+        self.flagged(got, "names nextval(")
 
     def test_a_schema_check_without_the_cache_probe_is_flagged(self):
         got = self.mutate(STORE_CPP, lambda t: t.replace("s.seqcache = 1", "s.seqcache > 0", 1))

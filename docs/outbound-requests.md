@@ -195,7 +195,10 @@ whose outcome is unknown. An earlier request that passes its expiry unsent ends 
 key, so the next request of the key is then sent: the expiry is the bound the submitter chose for how long
 a request may wait. "Earlier" means queued earlier: a request's place is taken when its submit is stored,
 under the same lock that keeps the queue cap, so the order is the order of the commits. Over MCP the
-place is taken when the approved submit is stored, not when the ticket was created.
+place is taken when the approved submit is stored, not when the ticket was created. The guarantee holds
+while the places the server hands out stay above the places already stored. The server keeps that true
+at start and on every keyed submit, but an operator who restores the request table or sets the ordering
+sequence back must stop every replica first (see [the runbook](outbound-runbook.md)).
 
 **What it does not promise.**
 
