@@ -48,6 +48,9 @@ __declspec(allocate(".CRT$XCB"))
 #include "plugin_heartbeat_tags.hpp" // #1567 plugin heartbeat.* KV -> status tags
 #include "local_dispatcher.hpp"
 #include "session_bridge.hpp"     // route_execute: session actions go to the user-session bridge
+#if defined(__APPLE__)
+#include "mac_session_watch.hpp"  // a console-user change pokes the bridge
+#endif
 #include <wire_utf8.hpp>        // F70: yuzu::shared::scrub_wire_bytes at the plugin-output seam
 #include <utf8_path.hpp>      // #10400: the data directory crosses the plugin ABI as UTF-8
 #include "ctx_slot.hpp"         // CtxSlot / cancel_ctx_slot (unit-tested, #2182)
@@ -1882,8 +1885,14 @@ public:
                                      "or root keys), which opens up to K-1 ancestors (K path "
                                      "components) at every establishment, re-arm, retry, event "
                                      "verification and fire of the watched key and at the "
-                                     "periodic check of an Ancestor-mode or partial-chain watch "
-                                     "(not measured, and with no switch of its own); on an "
+                                     "periodic check of a partial-chain watch (every check "
+                                     "for a transient, stale or install-failed chain, not "
+                                     "measured; for a permanent cause once, while its warning "
+                                     "is unclaimed, measured on one box in one run, and not "
+                                     "retried by a later check, except that a chain whose "
+                                     "armed nodes have no wait is repaired at every "
+                                     "check; with no switch of its own); "
+                                     "on an "
                                      "audited key these write Security-log events (see "
                                      "docs/user-manual/guaranteed-state.md)",
                                      registry_path_verify.count(), floor_ms, note);
@@ -3723,8 +3732,9 @@ public:
                               // outstanding-compensation age; absent while nothing is
                               // pending, never a fabricated 0). One helper, the ONE place
                               // this assembly lives (guardian_health_heartbeat.hpp); a call
-                              // dropped INSIDE the helper is a red unit test, but deleting
-                              // THIS single call site is not caught by any test. Never gated
+                              // dropped INSIDE the helper is a red unit test, and this single
+                              // call site is pinned lexically (check (h) of
+                              // test_guardian_heartbeat_wiring_lexical.py). Never gated
                               // on prefer_spark_.
                               try {
                                 yuzu::agent::collect_guardian_spark_health_tags(
@@ -5604,6 +5614,9 @@ private:
             session_bridge_ = std::make_unique<SessionBridge>(
                 std::move(listed), std::move(backend), *kv_store_, metrics_, std::move(env));
             set_session_router(session_bridge_.get());
+#if defined(__APPLE__)
+            session_watch_ = std::make_unique<MacSessionWatch>(&poke_session_bridge);
+#endif
         } catch (const std::exception& e) {
             spdlog::error("session bridge not started: {}", e.what());
         } catch (...) {
@@ -5620,6 +5633,9 @@ private:
         // is a final stop.
         if (kv_store_)
             kv_store_->set_busy_timeout(kKvStoreStopBusyTimeout);
+#if defined(__APPLE__)
+        session_watch_.reset(); // first: no notification pokes a bridge that is stopping
+#endif
         if (session_bridge_)
             session_bridge_->stop();
     }
@@ -5981,6 +5997,11 @@ private:
     // them), so it must outlive every pool. Uses metrics_, kv_store_ and command_dedup_, declared
     // above.
     std::unique_ptr<SessionBridge> session_bridge_;
+#if defined(__APPLE__)
+    // Declared AFTER session_bridge_, so it is destroyed before it: its notifications poke the bridge
+    // through the global router. Released first by stop_session_bridge().
+    std::unique_ptr<MacSessionWatch> session_watch_;
+#endif
     std::unique_ptr<ThreadPool> thread_pool_;
     // F3 orphan-exit accounting for mechanism-internal detached workers
     // (#2012/#3840 plan, "F3 orphan-exit accounting - Route A (corrected)").

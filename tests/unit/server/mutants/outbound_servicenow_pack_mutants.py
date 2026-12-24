@@ -15,14 +15,21 @@ before and after.
   * A mutant is KILLED when the build succeeds, the run reports the baseline's case count and at
     least one case fails. A build failure, a timeout, a crash or a patch whose anchor is not found
     exactly once is an ERROR, never a kill.
-  * The pack has one definition, `create_incident`, so every anchor is checked against the whole
-    pack text and must occur exactly once.
+  * The pack has two definitions, `create_incident` and `create_normal_change`, so an anchor that
+    occurs in both is ambiguous as a pack-wide string. Every patch therefore names the definition
+    it applies to: the harness cuts the pack text into one slice per definition (from its `"id"`
+    key to the next definition's) and the anchor must occur exactly once inside that slice. A
+    patch with no definition (None) is checked against the whole text and is used only for a
+    pack-level key.
 
-Mutant 14 makes the validator refuse the pack (a mutation without a class); mutant 15 leaves a
-parsing pack with one data class changed. Both are judged by the same run, so the contract suite's
-pack case must read the declared class and data class. No equivalent mutant is used: the 400 and
-403-404 rules give the answer the engine's table gives for an unmatched response, so mutants 5 and
-6 change them to `ambiguous` instead of removing them.
+Mutants 01 to 15 patch `create_incident`. Mutant 14 makes the validator refuse the pack (a
+mutation without a class); mutant 15 leaves a parsing pack with one data class changed. Both are
+judged by the same run, so the contract suite's pack case must read the declared class and data
+class. Mutant 06 changes the 403-404 rule from `ambiguous` to `rejected`, the answer the engine's
+table gives for an unmatched 403 or 404, so it is not an equivalent mutant: the rule is the only
+thing that makes those two statuses wait for an operator. Mutants 16 to 34 cover the request id
+trace, the change request definition and the pack version. No mutant needs a definition the pack
+does not ship (only `create_incident` and `create_normal_change` ship).
 
 Not a meson test: it is run by hand, one C++ build at a time:
   nice -n 19 python3 <this file> --vcpkg DIR --report FILE
@@ -52,45 +59,91 @@ SOURCES = ("outbound_pack.cpp", "outbound_request_definition.cpp", "outbound_str
 CONTRACT_TEST = "test_outbound_contract.cpp"
 DELIM = "YZMUT"
 
-# name, [(old, new)]
+INC = "create_incident"
+CHG = "create_normal_change"
+
+RULE_403_404 = '{"status_lo": 403, "status_hi": 404, "outcome": "ambiguous"}'
+
+# name, [(definition id or None for the whole text, old, new)]
 MUTANTS = [
     ("01-delivered-range-moved-to-200", [
-        ('"status_lo": 201, "status_hi": 201,', '"status_lo": 200, "status_hi": 200,')]),
+        (INC, '"status_lo": 201, "status_hi": 201,', '"status_lo": 200, "status_hi": 200,')]),
     ("02-delivered-rule-outcome-rejected", [
-        ('"outcome": "delivered"', '"outcome": "rejected"')]),
+        (INC, '"outcome": "delivered"', '"outcome": "rejected"')]),
     ("03-401-rule-outcome-rejected", [
-        ('"outcome": "auth_failed"', '"outcome": "rejected"')]),
+        (INC, '"outcome": "auth_failed"', '"outcome": "rejected"')]),
     ("04-429-rule-outcome-ambiguous", [
-        ('"outcome": "throttled"', '"outcome": "ambiguous"')]),
+        (INC, '"outcome": "throttled"', '"outcome": "ambiguous"')]),
     ("05-400-rule-outcome-ambiguous", [
-        ('{"status_lo": 400, "status_hi": 400, "outcome": "rejected"}',
+        (INC, '{"status_lo": 400, "status_hi": 400, "outcome": "rejected"}',
          '{"status_lo": 400, "status_hi": 400, "outcome": "ambiguous"}')]),
-    ("06-403-404-rule-outcome-ambiguous", [
-        ('{"status_lo": 403, "status_hi": 404, "outcome": "rejected"}',
-         '{"status_lo": 403, "status_hi": 404, "outcome": "ambiguous"}')]),
+    ("06-403-404-rule-outcome-rejected", [
+        (INC, RULE_403_404, RULE_403_404.replace("ambiguous", "rejected"))]),
     ("07-reference-pointer-sys-id", [
-        ('"pointer": "/result/number", "is_reference"',
+        (INC, '"pointer": "/result/number", "is_reference"',
          '"pointer": "/result/sys_id", "is_reference"')]),
     ("08-reference-flag-removed", [
-        (', "is_reference": true', "")]),
+        (INC, ', "is_reference": true', "")]),
     ("09-path-segment-changed", [
-        ('"table", "incident"]', '"table", "problem"]')]),
+        (INC, '"table", "incident"]', '"table", "problem"]')]),
     ("10-query-constant-narrowed", [
-        ('"value": "number,sys_id"', '"value": "number"')]),
+        (INC, '"value": "number,sys_id"', '"value": "number"')]),
     ("11-accept-header-removed", [
-        ('      "headers": [{"name": "Accept", "value": ["application/json"]}],\n', "")]),
+        (INC, '      "headers": [{"name": "Accept", "value": ["application/json"]}],\n', "")]),
     ("12-short-description-bound-widened", [
-        ('"max_len": 160', '"max_len": 4000')]),
+        (INC, '"max_len": 160', '"max_len": 4000')]),
     ("13-urgency-upper-bound-widened", [
-        ('"name": "urgency", "type": "integer", "data_class": "operational", '
-         '"min": 1, "max": 3',
+        (INC, '"name": "urgency", "type": "integer", "data_class": "operational", '
+              '"min": 1, "max": 3',
          '"name": "urgency", "type": "integer", "data_class": "operational", '
          '"min": 1, "max": 5')]),
     ("14-guarantee-removed", [
-        (',\n      "guarantee": {"class": "none"}', "")]),
+        (INC, ',\n      "guarantee": {"class": "none"}', "")]),
     ("15-data-class-personal-to-operational", [
-        ('"name": "short_description", "type": "string", "data_class": "personal"',
+        (INC, '"name": "short_description", "type": "string", "data_class": "personal"',
          '"name": "short_description", "type": "string", "data_class": "operational"')]),
+    # The request id trace, on the incident.
+    ("16-incident-request-id-placeholder-removed", [
+        (INC, '        "correlation_id": {"$request_id": true},\n', "")]),
+    ("17-incident-correlation-display-changed", [
+        (INC, '"correlation_display": "Yuzu"', '"correlation_display": "yuzu"')]),
+    ("18-incident-correlation-key-renamed", [
+        (INC, '"correlation_id": {"$request_id": true}', '"correlation_uid": {"$request_id": true}')]),
+    ("19-incident-403-404-rule-removed", [
+        (INC, ",\n        " + RULE_403_404, "")]),
+    # The change request definition.
+    ("20-change-path-segment-changed", [
+        (CHG, '"table", "change_request"]', '"table", "change_task"]')]),
+    ("21-change-type-emergency", [
+        (CHG, '"type": "normal"', '"type": "emergency"')]),
+    ("22-change-assignment-group-bound-widened", [
+        (CHG, '"max_len": 32', '"max_len": 4000')]),
+    ("23-change-risk-upper-bound-widened", [
+        (CHG, '"min": 2, "max": 4', '"min": 2, "max": 40')]),
+    ("24-change-403-404-rule-outcome-rejected", [
+        (CHG, RULE_403_404, RULE_403_404.replace("ambiguous", "rejected"))]),
+    ("25-change-403-404-rule-removed", [
+        (CHG, ",\n        " + RULE_403_404, "")]),
+    ("26-change-request-id-placeholder-removed", [
+        (CHG, '        "correlation_id": {"$request_id": true},\n', "")]),
+    ("27-change-assignment-group-data-class-personal", [
+        (CHG, '"name": "assignment_group", "type": "string", "data_class": "operational"',
+         '"name": "assignment_group", "type": "string", "data_class": "personal"')]),
+    ("28-change-short-description-bound-widened", [
+        (CHG, '"max_len": 160', '"max_len": 4000')]),
+    ("29-change-delivered-rule-outcome-rejected", [
+        (CHG, '"outcome": "delivered"', '"outcome": "rejected"')]),
+    ("30-change-401-rule-outcome-rejected", [
+        (CHG, '"outcome": "auth_failed"', '"outcome": "rejected"')]),
+    ("31-change-reference-pointer-sys-id", [
+        (CHG, '"pointer": "/result/number", "is_reference"',
+         '"pointer": "/result/sys_id", "is_reference"')]),
+    ("32-change-guarantee-removed", [
+        (CHG, ',\n      "guarantee": {"class": "none"}', "")]),
+    ("33-pack-version-lowered", [
+        (None, '"version": 3,', '"version": 2,')]),
+    ("34-change-risk-lower-bound-lowered", [
+        (CHG, '"min": 2, "max": 4', '"min": 1, "max": 4')]),
 ]
 
 STUB = """#include "bundled_content.hpp"
@@ -114,12 +167,28 @@ def hashes():
     return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in real_files()}
 
 
+def definition_span(text, def_id):
+    """(start, end) of the slice of `text` that belongs to definition `def_id`: from its `"id"`
+    key to the next definition's `"id"` key, or to the end of the text for the last one."""
+    key = f'"id": "{def_id}"'
+    if text.count(key) != 1:
+        raise ValueError(f"definition {def_id}: id found {text.count(key)} times")
+    start = text.index(key)
+    nxt = text.find('"id": "', start + len(key))
+    return start, len(text) if nxt == -1 else nxt
+
+
 def patch(text, patches, name):
-    """Apply the patches; every anchor must occur exactly once in the pack text."""
-    for old, new in patches:
-        if text.count(old) != 1:
-            raise ValueError(f"{name}: anchor found {text.count(old)} times: {old[:60]!r}")
-        text = text.replace(old, new)
+    """Apply the patches; every anchor must occur exactly once inside its definition's slice (the
+    whole text when the patch names no definition)."""
+    for def_id, old, new in patches:
+        start, end = (0, len(text)) if def_id is None else definition_span(text, def_id)
+        part = text[start:end]
+        if part.count(old) != 1:
+            where = "the pack" if def_id is None else def_id
+            raise ValueError(f"{name}: anchor found {part.count(old)} times in {where}: "
+                             f"{old[:60]!r}")
+        text = text[:start] + part.replace(old, new) + text[end:]
     return text
 
 

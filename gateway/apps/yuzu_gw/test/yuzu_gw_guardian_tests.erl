@@ -66,3 +66,73 @@ intercept_solicited_guard_reply_passthrough_test() ->
                  yuzu_gw_guardian:intercept(<<"agent-1">>,
                                             #{plugin => <<"__guard__">>,
                                               command_id => <<"__guard__-push-9">>})).
+
+%%--------------------------------------------------------------------
+%% The give-up table (#10803): one source for the counters, the owed marking
+%% and the balance.
+%%--------------------------------------------------------------------
+
+%% Every reason, its counter, whether it marks the agent owed and whether the forward
+%% had been accepted. Written out so a changed row is a changed test.
+give_up_table_test() ->
+    D = fun(Counter, Owed, After) ->
+            #{counter => Counter, owed => Owed, after_acceptance => After}
+        end,
+    ?assertEqual(
+       [{ttl,         D(returned, true,  true)},
+        {attempts,    D(returned, true,  true)},
+        {crashed,     D(returned, true,  true)},
+        {queue_full,  D(returned, true,  false)},
+        {bytes_full,  D(returned, true,  false)},
+        {agent_full,  D(returned, true,  false)},
+        {peer_full,   D(returned, true,  false)},
+        {poison,      D(returned, true,  true)},
+        {rejected,    D(lost,     false, true)},
+        {too_large,   D(lost,     false, false)},
+        {unavailable, D(lost,     false, false)},
+        %% #10803: what an owing reason becomes once the agent has shown it keeps no copy
+        {no_custody,  D(lost,     false, true)},
+        {no_custody_refused, D(lost, false, false)}],
+       [{R, yuzu_gw_guardian:disposition(R)} || R <- yuzu_gw_guardian:reasons()]).
+
+%% A report a replay cannot fix is never owed: too large, or refused by the server as a request
+%% fault. No table is a defect. FLIPPED (#10803): `poison' is not in this list: the fleet
+%% showing the report to be the problem is the gateway's inference, never a reason to end it.
+what_a_replay_cannot_fix_is_never_owed_test() ->
+    [?assertMatch(#{owed := false, counter := lost}, yuzu_gw_guardian:disposition(R))
+     || R <- [too_large, rejected, unavailable, no_custody, no_custody_refused]],
+    ?assertMatch(#{owed := true, counter := returned, after_acceptance := true},
+                 yuzu_gw_guardian:disposition(poison)).
+
+%% Whatever marks an agent owed is returned to it, never counted lost: owed means the
+%% agent is asked to send again.
+owed_reasons_are_all_returned_test() ->
+    ?assertEqual(lists:sort(yuzu_gw_guardian:owed_reasons()),
+                 lists:sort(yuzu_gw_guardian:returned_reasons())),
+    ?assertEqual(lists:sort([ttl, attempts, crashed, poison, queue_full, bytes_full, peer_full,
+                            agent_full]),
+                 lists:sort(yuzu_gw_guardian:owed_reasons())).
+
+%% The two counters' label sets partition the reasons: none in both, none in neither.
+the_two_counters_partition_the_reasons_test() ->
+    Returned = yuzu_gw_guardian:returned_reasons(),
+    Lost = yuzu_gw_guardian:lost_reasons(),
+    ?assertEqual([], [R || R <- Returned, lists:member(R, Lost)]),
+    ?assertEqual(lists:sort(yuzu_gw_guardian:reasons()), lists:sort(Returned ++ Lost)),
+    ?assertEqual(length(yuzu_gw_guardian:reasons()),
+                 length(lists:usort(yuzu_gw_guardian:reasons()))).
+
+%% The reasons that end an ACCEPTED forward (the balance's terms) and the refusals at
+%% admission, which were never accepted.
+after_acceptance_split_test() ->
+    ?assertEqual(lists:sort([ttl, attempts, crashed, poison, rejected, no_custody]),
+                 lists:sort(yuzu_gw_guardian:after_acceptance_reasons())),
+    Refused = [R || R <- yuzu_gw_guardian:reasons(),
+                    not lists:member(R, yuzu_gw_guardian:after_acceptance_reasons())],
+    ?assertEqual(lists:sort([queue_full, bytes_full, agent_full, peer_full, too_large, unavailable,
+                             no_custody_refused]),
+                 lists:sort(Refused)).
+
+%% An unknown reason is a defect of the caller, not a quietly counted one.
+an_unknown_reason_has_no_disposition_test() ->
+    ?assertError({badmatch, false}, yuzu_gw_guardian:disposition(bogus)).

@@ -24,6 +24,7 @@
 
 #include "device_ci_kinds.hpp"
 #include "device_ci_section_digest.hpp"
+#include "hardware_derived_facts.hpp" // kDerivedSource
 #include "hardware_list_model.hpp"
 #include "hardware_section_integrity.hpp"
 #include "offline_endpoint_store.hpp" // kQueryRowCap vs the emitted roster_cap
@@ -2455,4 +2456,182 @@ TEST_CASE("ci_columns: the declared columns of a kind, in registry order", "[har
     const auto cpu = ci_columns(def_of("cpu"));
     CHECK(cpu.front() == "idx");
     CHECK(cpu.back() == "stepping");
+}
+
+// ── derived hardware facts: the eight keys on the served scalars ─────────────────────────────
+
+namespace {
+
+constexpr std::array<const char*, 4> kDerivedValueKeys{"device_type", "cpu_family", "cpu_generation",
+                                                       "marketing_name"};
+constexpr std::array<const char*, 8> kDerivedKeys{
+    "device_type",    "device_type_source",    "cpu_family",     "cpu_family_source",
+    "cpu_generation", "cpu_generation_source", "marketing_name", "marketing_name_source"};
+
+HardwareCiDetail detail_with_scalars(std::string chassis_type, std::string model,
+                                     std::string cpu_model,
+                                     std::vector<DeviceCiSection> sections = {}) {
+    HardwareCiDetail d = v2_detail(std::move(sections));
+    auto rec = **d.ci;
+    rec.chassis_type = std::move(chassis_type);
+    rec.model = std::move(model);
+    rec.cpu_model = std::move(cpu_model);
+    d.ci = std::optional<DeviceCiRecord>(rec);
+    return d;
+}
+
+} // namespace
+
+TEST_CASE("hardware_ci_scalars_json: the eight derived keys are always present",
+          "[hardware][model][json][derived]") {
+    DeviceCiRecord rec; // no derivable input at all
+    const auto j = hardware_ci_scalars_json(rec);
+    for (const char* k : kDerivedKeys) {
+        INFO(k);
+        REQUIRE(j.contains(k));
+        CHECK(j[k].is_null());
+    }
+}
+
+TEST_CASE("hardware_ci_scalars_json: a source is the derived constant exactly when its value is set",
+          "[hardware][model][json][derived]") {
+    DeviceCiRecord rec;
+    rec.model = "Mac16,10";
+    rec.cpu_model = "Apple M4";
+    auto j = hardware_ci_scalars_json(rec);
+    for (const char* k : kDerivedValueKeys) {
+        INFO(k);
+        CHECK_FALSE(j[k].is_null());
+        CHECK(j[std::string(k) + "_source"] == std::string(kDerivedSource));
+    }
+    // A CPU the closed rules do not name derives no family or generation, and their sources
+    // are null with them; the model-derived cells stay.
+    rec.cpu_model = "unknown";
+    j = hardware_ci_scalars_json(rec);
+    for (const char* k : {"cpu_family", "cpu_generation"}) {
+        INFO(k);
+        CHECK(j[k].is_null());
+        CHECK(j[std::string(k) + "_source"].is_null());
+    }
+    CHECK_FALSE(j["device_type"].is_null());
+    CHECK(j["device_type_source"] == std::string(kDerivedSource));
+}
+
+TEST_CASE("hardware_ci_scalars_json: a stored chassis type wins over the model identifier",
+          "[hardware][model][json][derived]") {
+    DeviceCiRecord with_model;
+    with_model.chassis_type = "Notebook";
+    with_model.chassis_source = "smbios";
+    with_model.model = "Mac16,10"; // would derive "desktop"
+    DeviceCiRecord without_model = with_model;
+    without_model.model = "";
+    const auto a = hardware_ci_scalars_json(with_model);
+    const auto b = hardware_ci_scalars_json(without_model);
+    CHECK(a["chassis_type"] == "Notebook");
+    CHECK(a["chassis_type"] == b["chassis_type"]);
+    CHECK(a["chassis_source"] == b["chassis_source"]);
+    CHECK(a["device_type"] == "laptop");
+    CHECK(b["device_type"] == "laptop");
+    // An unmapped stored chassis yields no device type; the model rung does not run.
+    with_model.chassis_type = "Other";
+    CHECK(hardware_ci_scalars_json(with_model)["device_type"].is_null());
+}
+
+TEST_CASE("hardware_ci_scalars_json: sentinel inputs derive nothing",
+          "[hardware][model][json][derived]") {
+    for (const char* sentinel : {"", "unknown", "-"}) {
+        INFO(sentinel);
+        DeviceCiRecord rec;
+        rec.chassis_type = sentinel;
+        rec.model = sentinel;
+        rec.cpu_model = sentinel;
+        const auto j = hardware_ci_scalars_json(rec);
+        for (const char* k : kDerivedKeys)
+            CHECK(j[k].is_null());
+    }
+}
+
+// Derivation never reads a section: the `ci.sections` that `hardware_ci_json` serves beside
+// derivable and beside blanked scalars are byte-identical, whatever their verdict, and the faults
+// agree. The comparison runs through `hardware_ci_json`, the function that adds the derived cells.
+TEST_CASE("hardware_ci_scalars_json: derived cells leave every section verdict untouched",
+          "[hardware][model][json][derived][sections]") {
+    auto unmatched = make_section("volume", "ok", "", {{"V", "/", "/dev/x", "apfs", "1", "-"}});
+    unmatched.row_count = 5; // stored count disagrees: rows withheld
+    auto bad_digest = make_section("partition", "ok", "", {{"d", "p", "1", "t", "/", "-"}});
+    bad_digest.row_count = 1;
+    bad_digest.content_digest = "v1:" + std::string(64, 'a'); // wrong digest: rows withheld
+    const std::vector<DeviceCiSection> sections{
+        make_section("cpu", "ok", "", {{"0", "Xeon", "8", "16", "2400", "CPU0", "-"}}),
+        make_section("dimm", "constrained", "agent:partial",
+                     {{"A1", "8192", "DDR4", "3200", "Acme", "P1", "S1"}}),
+        make_section("swap", "unavailable", "agent:none"),
+        make_section("disk", "permission_denied", "agent:eperm"),
+        unmatched,
+        bad_digest,
+    };
+    const auto derivable = detail_with_scalars("Notebook", "Mac16,10", "Apple M4", sections);
+    const auto blanked = detail_with_scalars("", "", "", sections); // every derivable scalar blank
+    const auto with = hardware_ci_json(derivable, 0);
+    const auto without = hardware_ci_json(blanked, 0);
+    // The deriving path ran on one side and derived nothing on the other.
+    REQUIRE_FALSE(with["ci"]["device_type"].is_null());
+    REQUIRE(without["ci"]["device_type"].is_null());
+    REQUIRE(with["ci"]["sections"].size() == sections.size());
+    CHECK(with["ci"]["sections"] == without["ci"]["sections"]);
+    CHECK(with["ci"]["sections"].dump() == without["ci"]["sections"].dump());
+    // The served faults agree, and the two withheld sections are really withheld, so the
+    // comparison covered every verdict.
+    const auto with_faults = served_ci_sections(**derivable.ci, sections);
+    const auto without_faults = served_ci_sections(**blanked.ci, sections);
+    REQUIRE(with_faults.faults.size() == sections.size());
+    CHECK(with_faults.faults == without_faults.faults);
+    CHECK(with_faults.faults[4] == SectionFault::RowCount);
+    CHECK(with_faults.faults[5] == SectionFault::Content);
+}
+
+TEST_CASE("hardware_row_json: a list row carries none of the derived keys",
+          "[hardware][model][json][derived]") {
+    const auto j = hardware_row_json(make_row("a1"));
+    for (const char* k : kDerivedKeys) {
+        INFO(k);
+        CHECK_FALSE(j.contains(k));
+    }
+}
+
+// Literal expectations per OS, written out here and never computed through the derivation header.
+TEST_CASE("hardware_ci_json: derived cells per OS fixture", "[hardware][model][json][derived]") {
+    SECTION("macOS: model identifier and Apple silicon brand string, no chassis") {
+        // Provenance: the macOS estate reports hw.model "Mac16,10" and the brand string "Apple M4".
+        const auto ci = hardware_ci_json(detail_with_scalars("", "Mac16,10", "Apple M4"), 0)["ci"];
+        CHECK(ci["device_type"] == "desktop");
+        CHECK(ci["cpu_family"] == "Apple M4");
+        CHECK(ci["cpu_generation"] == 4);
+        CHECK(ci["marketing_name"] == "Mac mini (2024)");
+        for (const char* k : {"device_type_source", "cpu_family_source", "cpu_generation_source",
+                              "marketing_name_source"})
+            CHECK(ci[k] == "derived");
+    }
+    SECTION("Linux: SMBIOS chassis name, DMI product string, Intel brand string") {
+        const auto ci = hardware_ci_json(
+            detail_with_scalars("Notebook", "20XW0055GE", "Intel(R) Core(TM) i7-1185G7 @ 3.00GHz"), 0)["ci"];
+        CHECK(ci["device_type"] == "laptop");
+        CHECK(ci["cpu_family"] == "Core i7");
+        CHECK(ci["cpu_generation"] == 11);
+        CHECK(ci["marketing_name"].is_null());
+        for (const char* k : {"device_type_source", "cpu_family_source", "cpu_generation_source"})
+            CHECK(ci[k] == "derived");
+        CHECK(ci["marketing_name_source"].is_null());
+    }
+    SECTION("Windows: SMBIOS chassis name, AMD processor name string") {
+        const auto ci = hardware_ci_json(
+            detail_with_scalars("Desktop", "", "AMD Ryzen 7 5800X 8-Core Processor"), 0)["ci"];
+        CHECK(ci["device_type"] == "desktop");
+        CHECK(ci["cpu_family"] == "Ryzen 7");
+        CHECK(ci["cpu_generation"] == 5);
+        CHECK(ci["marketing_name"].is_null());
+        for (const char* k : {"device_type_source", "cpu_family_source", "cpu_generation_source"})
+            CHECK(ci[k] == "derived");
+        CHECK(ci["marketing_name_source"].is_null());
+    }
 }

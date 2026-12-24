@@ -254,6 +254,25 @@ history:
     without systemd, or a build without libsystemd), so it stays firing where such agents report. A
     flapping worker or bus restarts the hold on each healthy sample and may never fire (no
     hysteresis, #9508); a worker that wedges in its idle wait is still not detected.
+  - 2026-12-16 - #9604 (status note; Windows only; the Registry mechanism is not enabled in
+    production) - a Registry path verification never arms: it opens, reads the name and closes, and
+    registers no change notification on the key or ancestor handle it opens (ancestor chain nodes
+    are still registered). A verdict that moves a watch's shelter stages an ordinary re-arm instead
+    of committing the verification's result, and a verification that a fire converted into the
+    re-arm is retried, never committed. The periodic check arms the ancestor chain only for a
+    partial chain. The audit cost of a check is derived from a per-operation measurement, not
+    measured on this change.
+  - 2026-12-20 - #9604 (status note; supersedes the last two sentences of the 2026-12-16 entry
+    above; Windows only; the Registry mechanism is not enabled in production) - the audit cost
+    was measured on this change (one box, one run per cell): a periodic check that succeeds and
+    leaves the watch where it is wrote 0 Security-log records with Registry auditing alone and
+    7.6 with Handle Manipulation also on. A periodic check repairs a partial chain at every
+    check for a transient, stale or install-failed cause, and for a permanent cause only while
+    the watch's warning is unclaimed, so once (6 records, 38.6 with Handle Manipulation), and for
+    a chain whose armed nodes have no wait at every check whatever its cause; a
+    permanent cause that later clears is not retried by a periodic check (an hourly retry and the
+    event verification's chain reinstall are owed before the default interval changes). The
+    figures and their limits are in `docs/spark-rebuild-baselines/9604-registry-verify-audit-run.md`.
 
 ---
 

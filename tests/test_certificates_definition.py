@@ -974,7 +974,7 @@ class CertificatesWalkDefinition(unittest.TestCase):
         budget = re.search(r"kWalkActionBudget\{(\d+)\}", _text(WALK))
         self.assertTrue(budget, "kWalkActionBudget not found in certificates_walk.hpp")
         self.assertIn(f"after {int(budget.group(1))} seconds", text)
-        self.assertIn(f"{NUMBER_WORDS[_int_constant(DISCOVER, 'kMaxReadTries')]} tries", text)
+        self.assertIn(f"{NUMBER_WORDS[_int_constant(CURSOR, 'kMaxReadTries')]} tries", text)
         window = _product(DISCOVER, "kFileWindowBytes")
         self.assertIn(f"{window // (1024 * 1024)} mib", text)
         self.assertIn(f"{_product(DISCOVER, 'kSniffBytes') // 1024} kib", text)

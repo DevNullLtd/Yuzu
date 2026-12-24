@@ -5449,9 +5449,9 @@ E under four overlapping test phases is an ESTIMATE, about 139 s (58% of 240 s),
 the agent shards degrade like the server suite, not a measurement.
 Shard F (#7877 R3 PR-A) is the dedicated `[r3chain]` shard for the Registry ancestor-chain
 cases, carved after E and before D. A new Registry chain case MUST carry `[r3chain]` (a case that
-does not runs in shard D, which has almost no headroom). F holds the 62 Windows chain cases of
-`test_spark_mechanism.cpp` and the 43 cross-platform pure model cases of
-`test_spark_registry_chain.cpp`, 105 cases in all, so it is non-empty on Linux and macOS (43
+does not runs in shard D, which has almost no headroom). F holds the 67 Windows chain cases of
+`test_spark_mechanism.cpp` and the 52 cross-platform pure model cases of
+`test_spark_registry_chain.cpp`, 119 cases in all, so it is non-empty on Linux and macOS (52
 cases) and the checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]`
 and every other tag; shards A, B, C and D carry `~[r3chain]`, so a `[r3chain]` case runs in F
 only, and F carries `~[f2sentinel]`, so E stays first. Shard D measured 118 s standalone on the
@@ -5463,6 +5463,7 @@ timeout, and the timeout is deliberately not raised.
 Measured on one Windows rig (an elevated Administrator token, December 2026), at 99 cases in F (three
 more, two cause-text model cases and the W10h Windows case, made it 102, and three further model
 cases of the last review round (a cut-rules case, a wide-character case and a scenario) make it 105;
+one later Windows case (#9604) makes it 106 and the later #9604 cases (model and Windows) make it 119, totals with no timing in this paragraph;
 the 102-case total was timed once, and the 105-case total in the two bursts of four whole-suite runs described below), under the real
 concurrent arrangement (`meson test --suite agent --num-processes 4`, the environment variable
 `YUZU_R3_REQUIRE_QUIET` unset, as CI runs it), three consecutive whole-suite runs of the final tree,
@@ -5549,6 +5550,20 @@ their ancestors without the subtree flag, so by reading the code this churn, two
 direct-child change of the node every chain shares (the exception is the first creation of `HKCU\Software\Yuzu`). The
 notes on shard F above record that sibling writers under `HKCU\Software` have broken exact-count checks, so this is not
 a new class of exposure, but the entry has not been run concurrently with the other shards.
+
+Two shared-walker cases are hidden from every shard and run by hand on a Windows host (#10389). No scheduled job runs
+them, because the first needs an NTFS volume and a fixed entry count, and the second needs a cloud sync root that
+a CI runner does not have.
+
+- `yuzu_agent_tests.exe "[.fs_walk_bigdir]"` creates a directory of `YUZU_TEST_BIGDIR_ENTRIES` empty files (default
+  50001) on the volume that holds the temporary directory and walks it completely across slices. On a volume without
+  stable listing ids the case skips itself. Measured, with scope: one Windows host, NTFS system volume, debug build of
+  `933e020ee2` (not a CI runner), the default entry count: 1 case, 15 assertions, passed, 14 s wall.
+- `yuzu_agent_tests.exe "[.fs_read_placeholder]"` needs `YUZU_TEST_CLOUD_PLACEHOLDER` to name an unhydrated file of a
+  cloud sync root (and optionally `YUZU_TEST_CLOUD_HYDRATED` a hydrated one). It skips when the variable is unset. The
+  same host has no cloud sync root, so the case skipped (1 skip, 0 assertions, exit code 4): it has not run to a result
+  and this section records no pass for it. The result needs a host with a sync root and the provider's data-fetch
+  counters read before and after the case.
 
 Shard G is the dedicated `[imprint]` shard for the Imprint plugin's cases, carved first, ahead of E, F and D. A new Imprint
 case MUST carry `[imprint]` (a case that does not runs in shard C, the complement). The set opens a SQLite file for

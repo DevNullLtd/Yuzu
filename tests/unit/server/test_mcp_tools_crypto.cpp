@@ -594,7 +594,7 @@ TEST_CASE("mcp crypto tools: set layout writes the session user's own layout, au
 
 // ───────────────────────── the single gate and confinement ─────────────────────────
 
-TEST_CASE("mcp crypto tools: a fleet-read refusal is the gate's own body; nothing is audited or read",
+TEST_CASE("mcp crypto tools: a fleet-read refusal is answered as JSON-RPC with the gate's message; nothing is audited or read",
           "[mcp][crypto][security]") {
     Twin t;
     t.allow_fleet_read = false;
@@ -605,7 +605,9 @@ TEST_CASE("mcp crypto tools: a fleet-read refusal is the gate's own body; nothin
         auto res = t.call_raw(tool, json::object());
         REQUIRE(res);
         CHECK(res->status == 403);
-        CHECK(res->body == R"({"error":"forbidden"})");
+        const json refusal = json::parse(res->body);
+        CHECK(refusal["error"]["code"] == mcp::kPermissionDenied);
+        CHECK(refusal["error"]["message"] == "forbidden");
         CHECK(t.domain_rows.empty());
         CHECK(t.generic_rows.empty()); // the audit rows are absent: the gate answered
     }

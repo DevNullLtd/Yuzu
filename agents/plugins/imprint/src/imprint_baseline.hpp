@@ -17,7 +17,7 @@
 #include "imprint_verdict.hpp"
 #include "imprint_volumes.hpp"
 
-#include <yuzu/agent/walk_read.hpp>     // WalkHashKind
+#include <yuzu/agent/walk_read.hpp>     // WalkHashKind, TagKey
 #include <yuzu/agent/win_file_hash.hpp> // handle_hash_deadline: the one deadline rule for a hash
 
 #include <file_search_governor.hpp>
@@ -35,6 +35,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -50,7 +51,8 @@ struct GapCoverage {
 };
 
 /// The coverage row of a walk gap. A mount the walk is told not to enter and a cloud placeholder are
-/// excluded (a policy, not a fault); every other cause is a failure to read what the walk wanted.
+/// excluded, and so is the agent's own secret (a policy, not a fault); every other cause is a failure to read
+/// what the walk wanted.
 /// No default: a cause added to the walker fails to compile here until it is mapped.
 [[nodiscard]] constexpr GapCoverage coverage_of(yuzu::shared::file_search::GapCause cause) noexcept {
     using yuzu::shared::file_search::GapCause;
@@ -58,6 +60,7 @@ struct GapCoverage {
     switch (cause) {
     case GapCause::network_mount:
     case GapCause::private_namespace:
+    case GapCause::reserved:
         return {CoverageKind::excluded, to_token(cause)};
     case GapCause::dataless:
         return {CoverageKind::excluded, kReasonPlaceholder.data()}; // a literal: NUL-terminated
@@ -71,6 +74,10 @@ struct GapCoverage {
     case GapCause::match_cap:
     case GapCause::reparse_unknown:
     case GapCause::version_unreadable:
+    case GapCause::hash_unreadable:
+    case GapCause::hash_too_large:
+    case GapCause::hash_timed_out:
+    case GapCause::hash_busy:
         return {CoverageKind::failed, to_token(cause)};
     }
     return {CoverageKind::failed, "unknown"};
@@ -123,6 +130,14 @@ inline constexpr uint8_t kContinuityVersion = 1;
     detail::put_le(out, static_cast<uint64_t>(stamp.ctime_s));
     detail::put_le(out, static_cast<uint64_t>(stamp.ctime_ns));
     return out;
+}
+
+/// Whether two continuity values differ in the change time alone (the last two fields of the layout above): the one
+/// thing a tag write moves.
+[[nodiscard]] inline bool differ_in_change_time_only(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    constexpr std::size_t kChangeTimeBytes = 16; // ctime_s, ctime_ns
+    return a.size() == b.size() && a.size() > kChangeTimeBytes && a != b &&
+           std::equal(a.begin(), a.end() - kChangeTimeBytes, b.begin());
 }
 
 /// The row a stamped file is stored as. The incarnation is the birth time in seconds when the filesystem
@@ -189,6 +204,8 @@ struct StampAnswer {
     using Kind = yuzu::agent::WalkStampKind;
     Kind kind{Kind::unreadable};
     yuzu::shared::fs_read::FileStamp stamp;
+    /// The digest a tag that verified for this file names: a lead to look for, never a proof (ADR-3019 D10).
+    std::optional<Sha256Digest> lead;
 };
 
 /// How a hash ended: agent core's answer (walk_read.hpp).
@@ -201,6 +218,9 @@ struct HashAnswer {
     Sha256Digest sha256{};
     yuzu::shared::fs_read::FileStamp before;
     yuzu::shared::fs_read::FileStamp after;
+    /// How the tag call after the hash ended, as the `tag_state` token the row keeps (`tag_state_of`). Only a
+    /// state a stored digest can carry: a hash that was `changed` or `interrupted` has no digest and no tag.
+    std::string_view tag{"none"};
 };
 
 /// A listing or stamp that did not complete: never started (another call held the slot), or past its deadline.
@@ -225,9 +245,27 @@ struct UnitFs {
 /// cloud-placeholder view). It is held around a walk or a hash only, never across a store write.
 using ScopeGuard = std::shared_ptr<void>;
 
+/// The tag legs a unit's filesystem carries (ADR-3019 D10). `key` set: a hash of a file also writes its tag.
+/// `read` (only with `key`): a stamp also reads and verifies the tag. Empty: no tag call of any kind is made.
+/// It has no default where a unit is opened: each site says what it asks for.
+struct UnitTags {
+    std::shared_ptr<const yuzu::agent::TagKey> key;
+    bool read{false};
+};
+
+/// The device tag key as one bounded open answered it: `key` is set only with `state` `ready`; the token is the
+/// closed vocabulary of `imprint.status`: ready, unsupported, unavailable:<reason>, timeout or busy.
+struct TagKeyOpened {
+    std::shared_ptr<const yuzu::agent::TagKey> key;
+    std::string state;
+};
+
 struct Boundary {
     std::function<ImprintPlan()> plan;
-    std::function<UnitFs(const ImprintUnit&)> open_unit;
+    std::function<UnitFs(const ImprintUnit&, const UnitTags&)> open_unit;
+    /// Opens (or creates) the device tag key: one bounded call, never made while tags are off. Null: this build
+    /// keeps no key.
+    std::function<TagKeyOpened()> open_tag_key;
     yuzu::shared::file_search::LoadReader load;
     std::function<yuzu::shared::file_search::Clock::time_point()> now;
     std::function<void(std::chrono::milliseconds)> nap;
@@ -325,6 +363,10 @@ struct DigestOutcome {
     case Unchanged::same:
         return {Kind::hashed, {}, {}};
     case Unchanged::changed:
+        // A tag this hash set moved the change time and nothing else: the digest is the row's, recorded under the
+        // stamp the confirming hash held stable. Any other difference is the file's own change.
+        if (answer.tag == "written" && differ_in_change_time_only(row.continuity, continuity_of(answer.after)))
+            return {Kind::hashed, {}, {}};
         return {Kind::refresh, {}, answer.after};
     case Unchanged::other_volume:
     case Unchanged::other_object:
@@ -361,6 +403,9 @@ struct DigestOutcome {
 /// A digest batch ends between files after this long, and holds at most this many files.
 inline constexpr std::chrono::milliseconds kDigestBatchWindow{10'000};
 inline constexpr int64_t kDigestBatchFiles = 32;
+/// The files a cut lookup batch leaves waiting that a step keeps to hash at its next free turn: no more than a batch
+/// holds, so the list is bounded like every queue of this plugin (ADR-3019 D6). A file past it waits for the pass.
+inline constexpr std::size_t kRehashLeftMax = static_cast<std::size_t>(kDigestBatchFiles);
 static_assert(kDigestBatchWindow < yuzu::shared::file_search::kMaxSlice);
 
 /// The one pacing value of this plugin's reads: the listing governor, the hash worker's pacer and the stretch of a
@@ -481,6 +526,9 @@ struct StepCtx {
     const std::function<bool()>& stop;
     BaselineNote* note{nullptr}; ///< where a step that cannot go on says why (diagnostic only); null records nothing
     LookupQueue* lookups{nullptr}; ///< the lookups this step serves ahead of its own work; null serves none
+    /// The device tag key while the tag switch is on and the key opened; empty otherwise, and every unit this step
+    /// opens then carries no tag leg (D14).
+    std::shared_ptr<const yuzu::agent::TagKey> tag_key;
 };
 
 /// Records why a step could not go on, when the step has somewhere to record it.
@@ -624,12 +672,42 @@ inline constexpr std::chrono::hours kDigestRetryInterval{1};
 
 /// What the baseline keeps between steps, in memory only: the device-load hysteresis, when a digest
 /// pass last ended, and why the latest step could not go on. A restart begins with a pass due.
+/// The latest state of the device tag key, for `imprint.status`: written by the worker, read by any thread.
+class TagKeyCell {
+public:
+    void set(std::string state) {
+        std::lock_guard lock(mu_);
+        state_ = std::move(state);
+    }
+    [[nodiscard]] std::string get() const {
+        std::lock_guard lock(mu_);
+        return state_;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::string state_{"pending"};
+};
+
+/// The tag key the baseline holds (ADR-3019 D10, D14). Opened on the worker at the first step whose settings have
+/// tags on, held while the plugin lives, and tried again only after a committed configure (a new settings
+/// generation) when the open gave no key.
+struct TagKeyHold {
+    std::shared_ptr<const yuzu::agent::TagKey> key;
+    std::optional<int64_t> tried_generation; ///< the settings generation of the open that gave no key
+};
+
 struct StepState {
     yuzu::shared::file_search::LoadSignals latched{0};
     bool entries_since_pass{true};
     std::optional<yuzu::shared::file_search::Clock::time_point> pass_ended_at;
     BaselineNote note{BaselineNote::starting};
     LookupQueue* lookups{nullptr}; ///< set by the owner of the queue; the step only reads from it
+    /// The file rows a cut lookup batch ended on, each waiting for a hash and listed once, in memory only: a restart
+    /// leaves them to the digest pass, which a fresh load runs at once. Never longer than kRehashLeftMax.
+    std::vector<int64_t> rehash_left;
+    TagKeyHold tag_key;
+    TagKeyCell* tag_key_cell{nullptr}; ///< set by the owner; where the key's state is published (null: nowhere)
 };
 
 /// One step of the baseline, run after the budget's own maintenance: reads the settings (off means nothing

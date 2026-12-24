@@ -12,6 +12,7 @@
 
 #include "access_review_model.hpp" // kScopeGroupIdMaxLen (record_attestation schema pin)
 #include "access_review_store.hpp" // kHistoryJustificationPreviewChars (description drift pin)
+#include "mcp_execution_targets.hpp" // execution_targets_failure_detail (#10828)
 #include "mcp_input_schema.hpp" // #2405: input-schema subset compiler
 #include "mcp_jsonrpc.hpp"
 #include "secure_random.hpp" // test_hooks: force the next CSPRNG failure
@@ -7333,6 +7334,32 @@ TEST_CASE("MCP list_agents (#4041): fails closed when fleet_read_fn_ is genuinel
     CHECK(res->body.find("agent-001") == std::string::npos);
 }
 
+TEST_CASE("MCP list_agents (#10829): an unwired gate reports a lost failure row, and only then",
+          "[mcp][gate][unwired][10829]") {
+    SECTION("the row cannot be saved: audit_persisted is false") {
+        McpTestServer ts;
+        ts.fleet_read_fn_for_test = {};
+        ts.audit_succeeds_ = false;
+        ts.start();
+        auto res = ts.call(kListAgentsCall);
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body["error"]["code"].get<int>() == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["data"]["audit_persisted"] == false);
+        CHECK(body["error"]["data"]["retry_after_ms"].is_null());
+    }
+    SECTION("the row is saved: the key is absent") {
+        McpTestServer ts;
+        ts.fleet_read_fn_for_test = {};
+        ts.start();
+        auto res = ts.call(kListAgentsCall);
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK_FALSE(body["error"]["data"].contains("audit_persisted"));
+        CHECK(ts.audit_log.back() == "mcp.list_agents|failure");
+    }
+}
+
 TEST_CASE("MCP list_agents (#4041): an unwired DeviceApi is an error, never an empty list",
           "[mcp][integration][security][confinement]") {
     McpTestServer ts;
@@ -7347,6 +7374,113 @@ TEST_CASE("MCP list_agents (#4041): an unwired DeviceApi is an error, never an e
     CHECK(body["error"]["message"].get<std::string>().find("device registry unavailable") !=
           std::string::npos);
     CHECK(ts.audit_log.back() == "mcp.list_agents|failure");
+}
+
+TEST_CASE("MCP gate refusals (#10831): every gate's REST refusal is a JSON-RPC error with the "
+          "request id, error.data and the gate's status",
+          "[mcp][gate][10831]") {
+    using yuzu::server::detail::A4ErrorOpts;
+    using yuzu::server::detail::error_json_a4;
+    const auto tool_call = [](const std::string& id_json, const std::string& tool,
+                              const std::string& args = "{}") {
+        return R"({"jsonrpc":"2.0","method":"tools/call","id":)" + id_json +
+               R"(,"params":{"name":")" + tool + R"(","arguments":)" + args + "}}";
+    };
+    // The refusal as the caller reads it: status kept, JSON-RPC envelope, the request's id, the
+    // code, and an error.data that carries a correlation id. Returns error.data.
+    const auto refusal_of = [](const std::unique_ptr<httplib::Response>& res, int status, int code,
+                               const nlohmann::json& id) {
+        REQUIRE(res);
+        CHECK(res->status == status);
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body.at("jsonrpc") == "2.0");
+        CHECK(body.at("id") == id);
+        CHECK(body.at("error").at("code") == code);
+        CHECK_FALSE(body.at("error").at("data").at("correlation_id").get<std::string>().empty());
+        CHECK(body.at("error").at("data").contains("retry_after_ms")); // A4: always present, nullable
+        return body.at("error").at("data");
+    };
+
+    SECTION("authentication") {
+        McpTestServer ts;
+        ts.mock_auth_enabled = false;
+        ts.start();
+        const auto data = refusal_of(ts.call(tool_call("7", "list_agents")), 401, kPermissionDenied, 7);
+        CHECK(data.at("retry_after_ms").is_null());
+    }
+    SECTION("permission gate, with a fractional id") {
+        McpTestServer ts;
+        ts.perm_override_for_test = [](const std::string& securable, const std::string& op) {
+            return !(securable == "ApiToken" && op == "Read");
+        };
+        ts.start();
+        refusal_of(ts.call(tool_call("1.5", "list_api_tokens")), 403, kPermissionDenied, 1.5);
+    }
+    SECTION("fleet read gate carries the gate's own retry hint and correlation id") {
+        McpTestServer ts;
+        ts.fleet_read_fn_for_test = [](const httplib::Request&, httplib::Response& res,
+                                       const std::string&, const std::string&)
+            -> yuzu::server::authz::FleetReadGate {
+            res.status = 503;
+            res.set_content(error_json_a4(503, "unreadable", "cid-fleet",
+                                          A4ErrorOpts{.retry_after_ms = 5000}),
+                            "application/json");
+            return {};
+        };
+        ts.start();
+        const auto data = refusal_of(ts.call(tool_call(R"("req-9")", "list_agents")), 503,
+                                     kInternalError, "req-9");
+        CHECK(data.at("correlation_id") == "cid-fleet");
+        CHECK(data.at("retry_after_ms") == 5000);
+    }
+    SECTION("list read gate: a 429 has its own code") {
+        McpTestServer ts;
+        ts.list_read_fn_for_test = [](const httplib::Request&, httplib::Response& res,
+                                      const std::string&,
+                                      const std::string&) -> yuzu::server::ListReadGate {
+            res.status = 429;
+            res.set_content(error_json_a4(429, "slow down", "cid-list"), "application/json");
+            return {};
+        };
+        ts.start();
+        refusal_of(ts.call(tool_call("7", "list_plugin_config")), 429, kMcpRateLimited, 7);
+    }
+    SECTION("per-device scoped gate") {
+        McpTestServer ts;
+        ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response& res,
+                                        const std::string&, const std::string&,
+                                        const std::string&) -> bool {
+            res.status = 403;
+            res.set_content(R"({"error":"forbidden"})", "application/json");
+            return false;
+        };
+        ts.start("readonly");
+        refusal_of(ts.call(tool_call("7", "get_guardian_agent_status", R"({"agent_id":"WS-9"})")),
+                   403, kPermissionDenied, 7);
+    }
+    SECTION("GET and DELETE answer a null id whatever body the client sent") {
+        McpSessionRegistry reg;
+        McpTestServer ts;
+        ts.session_registry_for_test = &reg;
+        ts.mock_auth_enabled = false;
+        ts.start();
+        const auto sent = tool_call("9", "list_agents");
+        refusal_of(ts.call_raw("GET", sent, {{"Accept", "text/event-stream"}}), 401,
+                   kPermissionDenied, nullptr);
+        refusal_of(ts.call_raw("DELETE", sent, {{"Mcp-Session-Id", std::string(32, 'a')}}), 401,
+                   kPermissionDenied, nullptr);
+    }
+    SECTION("an answer a handler already wrote as JSON-RPC is left alone") {
+        McpSessionRegistry reg;
+        McpTestServer ts;
+        ts.session_registry_for_test = &reg;
+        ts.start();
+        auto res = ts.call_raw("GET", "", {{"Accept", "text/event-stream"},
+                                           {"Mcp-Session-Id", std::string(32, 'a')}});
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        CHECK(nlohmann::json::parse(res->body).at("error").at("code") == kMcpUnknownSession);
+    }
 }
 
 TEST_CASE("MCP list_agents (#4041): tools/list states the scope contract",
@@ -23213,6 +23347,49 @@ TEST_CASE("MCP get_execution_targets: a lost denied row is reported and the answ
     CHECK(answer.at("error").at("data").at("audit_persisted") == false);
 }
 
+TEST_CASE("MCP get_execution_targets (#10828): a refusal carries the correlation id of the rows "
+          "the call wrote",
+          "[pg][mcp][integration][execution][targets][10828]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    const auto cid_of = [](const nlohmann::json& answer) {
+        return answer.at("error").at("data").at("correlation_id").get<std::string>();
+    };
+    using yuzu::server::TargetDisposition;
+
+    SECTION("a lost domain success row: the generic row that survived names the answer's cid") {
+        rig.ts.audit_fail_action_result_ = "execution.targets.fetch|success";
+        rig.ts.start("operator");
+        const auto id = rig.make_run("carol", {{"a1", TargetDisposition::Offline}});
+        const auto answer = rig.call({{"execution_id", id}});
+        REQUIRE(answer.contains("error"));
+        CHECK(answer.at("error").at("code") == kInternalError);
+        REQUIRE(rig.ts.audit_log.back() == "mcp.get_execution_targets|success");
+        CHECK(rig.ts.audit_details.back() == "cid=" + cid_of(answer));
+    }
+    SECTION("a lost generic success row: the domain row that survived names the answer's cid") {
+        rig.ts.audit_fail_action_result_ = "mcp.get_execution_targets|success";
+        rig.ts.start("operator");
+        const auto id = rig.make_run("carol", {{"a1", TargetDisposition::Offline}});
+        const auto answer = rig.call({{"execution_id", id}});
+        REQUIRE(answer.contains("error"));
+        CHECK(answer.at("error").at("code") == kInternalError);
+        REQUIRE(rig.ts.audit_log.front() == "execution.targets.fetch|success");
+        CHECK(rig.ts.audit_details.front().ends_with("cid=" + cid_of(answer)));
+    }
+    SECTION("a lost domain denied row: the generic row that survived names the answer's cid") {
+        rig.ts.audit_fail_action_result_ = "execution.targets.fetch|denied";
+        rig.ts.start("operator");
+        rig.scope = mcp_visible({"a1"});
+        const auto hidden = rig.make_run("carol", {{"z1", TargetDisposition::Offline}});
+        const auto answer = rig.call({{"execution_id", hidden}});
+        REQUIRE(answer.contains("error"));
+        CHECK(answer.at("error").at("data").at("audit_persisted") == false);
+        REQUIRE(rig.ts.audit_log.back() == "mcp.get_execution_targets|denied");
+        CHECK(rig.ts.audit_details.back() == "cid=" + cid_of(answer));
+    }
+}
+
 TEST_CASE("MCP get_execution_targets: a bad argument answers alike for a hidden and an unknown "
           "run",
           "[pg][mcp][integration][execution][targets][scope][notfound]") {
@@ -23231,6 +23408,8 @@ TEST_CASE("MCP get_execution_targets: a bad argument answers alike for a hidden 
         for_unknown["execution_id"] = "no-such-run";
         const auto a = rig.call(for_hidden);
         CHECK(a.at("error").at("code") == kInvalidParams);
+        // stable_error drops the correlation id, so read it here: the answer still carries one.
+        CHECK_FALSE(a.at("error").at("data").at("correlation_id").get<std::string>().empty());
         CHECK(stable_error(a, hidden) == stable_error(rig.call(for_unknown), "no-such-run"));
     }
     CHECK(rig.ts.audit_log.empty());
@@ -23334,9 +23513,134 @@ TEST_CASE("MCP get_execution_targets: a degraded read is a retryable error, alik
             CHECK(details[i - 1].ends_with(details[i]));
         } else {
             CHECK(log[i] == "mcp.get_execution_targets|failure");
-            CHECK(details[i].starts_with("cid="));
+            CHECK(details[i].starts_with("execution_id="));
+            CHECK(details[i].find(" cid=") != std::string::npos);
         }
     }
+}
+
+TEST_CASE("MCP get_execution_targets (#10828): a degraded read's row names the run and carries "
+          "the answer's correlation id",
+          "[pg][mcp][integration][execution][targets][10828]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    const auto id = rig.make_run("carol", {{"a1", yuzu::server::TargetDisposition::Offline}});
+    yuzu::test::SqlFault targets(
+        rig.bundle.pool(),
+        "ALTER TABLE execution_tracker.execution_target RENAME TO target_hidden",
+        "ALTER TABLE execution_tracker.target_hidden RENAME TO execution_target");
+    targets.arm();
+
+    SECTION("the row is saved: one failure row per degraded read") {
+        for (std::size_t n = 1; n <= 3; ++n) {
+            const auto answer = rig.call({{"execution_id", id}});
+            REQUIRE(answer.contains("error"));
+            const auto cid = answer.at("error").at("data").at("correlation_id").get<std::string>();
+            REQUIRE(rig.ts.audit_log.size() == n);
+            CHECK(rig.ts.audit_log.back() == "mcp.get_execution_targets|failure");
+            CHECK(rig.ts.audit_details.back() == "execution_id=" + id + " cid=" + cid);
+        }
+    }
+    SECTION("the row cannot be saved: the same code and hint") {
+        rig.ts.audit_succeeds_ = false;
+        const auto answer = rig.call({{"execution_id", id}});
+        REQUIRE(answer.contains("error"));
+        CHECK(answer.at("error").at("code") == kInternalError);
+        CHECK(answer.at("error").at("data").at("retry_after_ms") == 5000);
+    }
+}
+
+TEST_CASE("MCP get_execution_targets (#10834): a read past its statement time limit answers no "
+          "retry hint, alike for every id",
+          "[pg][mcp][integration][execution][targets][10834]") {
+    McpTargetsRig rig;
+    rig.ts.mock_username = "bob";
+    rig.ts.start("operator");
+    using yuzu::server::TargetDisposition;
+    const auto visible = rig.make_run("carol", {{"a1", TargetDisposition::Offline}});
+    const auto hidden = rig.make_run("carol", {{"z1", TargetDisposition::Offline}});
+    yuzu::test::TargetReadTimeoutFault fault(rig.bundle.pool());
+    fault.arm();
+
+    for (const bool confined : {false, true}) {
+        INFO("confined=" << confined);
+        rig.scope = confined ? mcp_visible({"a1"}) : yuzu::server::authz::VisibleSet{std::nullopt};
+        rig.ts.audit_log.clear();
+        rig.ts.audit_details.clear();
+
+        const auto answer = rig.call({{"execution_id", visible}});
+        REQUIRE(answer.contains("error"));
+        CHECK_FALSE(answer.contains("result"));
+        CHECK(answer.at("error").at("code") == kInternalError);
+        CHECK(answer.at("error").at("message") ==
+              "execution targets unavailable: the read exceeded the server's statement time limit");
+        const auto& data = answer.at("error").at("data");
+        CHECK(data.at("retry_after_ms").is_null());
+        CHECK(data.at("remediation") ==
+              "narrow the disposition or outcome filters or lower the limit");
+        const auto cid = data.at("correlation_id").get<std::string>();
+        CHECK_FALSE(cid.empty());
+        // One generic failure row, naming the run and carrying the answer's cid.
+        REQUIRE(rig.ts.audit_log == std::vector<std::string>{"mcp.get_execution_targets|failure"});
+        CHECK(rig.ts.audit_details.back() == "execution_id=" + visible + " cid=" + cid);
+
+        CHECK(stable_error(answer, visible) ==
+              stable_error(rig.call({{"execution_id", hidden}}), hidden));
+        CHECK(stable_error(answer, visible) ==
+              stable_error(rig.call({{"execution_id", "no-such-run"}}), "no-such-run"));
+    }
+}
+
+TEST_CASE("MCP get_execution_targets (#10828): the description states the retry hint and audit "
+          "row limits",
+          "[mcp][execution][targets][10828]") {
+    McpTestServer ts;
+    ts.start("readonly");
+    const auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":774})");
+    REQUIRE(res);
+    const auto tools = nlohmann::json::parse(res->body).at("result").at("tools");
+    const auto tool = std::find_if(tools.begin(), tools.end(), [](const nlohmann::json& t) {
+        return t.at("name") == "get_execution_targets";
+    });
+    REQUIRE(tool != tools.end());
+    const auto text = tool->at("description").get<std::string>();
+    CHECK(text.size() < 4096);
+    for (const char* clause :
+         {"retry_after_ms is set only for a store fault or an audit row that could not be saved",
+          "no fleet-read gate or no execution tracker", "identity cannot be resolved",
+          "the target list read exceeded the server's statement time limit",
+          "fault of the run lookup or of the confined status read before it answers the "
+          "store-fault hint whatever its cause",
+          "one generic failure audit row, best effort, so a retry loop adds one row per try",
+          "stop after 3 attempts"}) {
+        INFO(clause);
+        CHECK(text.find(clause) != std::string::npos);
+    }
+    CHECK(text.find("a few attempts") == std::string::npos);
+}
+
+TEST_CASE("MCP get_execution_targets (#10834): the failure answer follows the fault kind",
+          "[mcp][execution][targets][10834]") {
+    using yuzu::server::ExecutionTargetReadFault;
+    using yuzu::server::mcp::execution_targets_read_failure;
+    constexpr auto timeout =
+        execution_targets_read_failure(ExecutionTargetReadFault::kStatementTimeout);
+    constexpr auto unavailable =
+        execution_targets_read_failure(ExecutionTargetReadFault::kUnavailable);
+    static_assert(timeout.retry_after_ms < 0);
+    static_assert(!timeout.remediation.empty());
+    static_assert(unavailable.retry_after_ms == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+    static_assert(unavailable.remediation.empty());
+    CHECK(timeout.message != unavailable.message);
+    CHECK(unavailable.message == "execution tracker degraded");
+}
+
+TEST_CASE("MCP get_execution_targets (#10828): the degraded row's detail names the run and the "
+          "call",
+          "[mcp][execution][targets][10828]") {
+    CHECK(yuzu::server::mcp::execution_targets_failure_detail("exec-1_A", "req-1-2") ==
+          "execution_id=exec-1_A cid=req-1-2");
 }
 
 TEST_CASE("MCP get_execution_targets: an unresolved identity under a confined scope fails closed",
@@ -23350,7 +23654,10 @@ TEST_CASE("MCP get_execution_targets: an unresolved identity under a confined sc
     const auto answer = rig.call({{"execution_id", id}});
     REQUIRE(answer.contains("error"));
     CHECK(answer.at("error").at("code") == kInternalError);
-    CHECK(answer.at("error").at("data").at("retry_after_ms") == 5000);
+    // The same credential resolves the same way on every try: no store-fault hint.
+    CHECK(answer.at("error").at("data").at("retry_after_ms").is_null());
+    CHECK_FALSE(answer.at("error").at("data").at("correlation_id").get<std::string>().empty());
+    CHECK(answer.dump().find("\"a1\"") == std::string::npos); // no device id in the body
     CHECK(rig.ts.audit_log.empty());
 }
 
@@ -23487,10 +23794,29 @@ TEST_CASE("MCP get_execution_targets: an unwired gate or tracker fails closed",
     CHECK(answer.at("error").at("code") == kInternalError);
     const auto& data = answer.at("error").at("data");
     CHECK_FALSE(data.at("correlation_id").get<std::string>().empty());
-    // An unwired gate cannot succeed on a retry; a missing tracker answers as a store fault does.
-    CHECK(data.at("retry_after_ms") == (no_gate ? nlohmann::json() : nlohmann::json(5000)));
+    // Neither an unwired gate nor an unwired tracker can succeed on a retry.
+    CHECK(data.at("retry_after_ms").is_null());
     CHECK(answer.dump().find("agent-secret") == std::string::npos);
     CHECK(rig.ts.audit_log.empty());
+}
+
+TEST_CASE("MCP get_execution_targets (#10834): an unwired tracker answers no retry hint and "
+          "carries a correlation id",
+          "[mcp][execution][targets][10834]") {
+    McpTestServer ts; // no tracker wired
+    ts.start("operator");
+    const auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":773,"params":{"name":"get_execution_targets",)"
+        R"("arguments":{"execution_id":"exec-1"}}})");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body.at("error").at("code") == kInternalError);
+    CHECK(body.at("error").at("message") == "Execution tracker unavailable");
+    const auto& data = body.at("error").at("data");
+    CHECK_FALSE(data.at("correlation_id").get<std::string>().empty());
+    CHECK(data.at("retry_after_ms").is_null());
+    CHECK(ts.audit_log.empty());
 }
 
 TEST_CASE("MCP tools behind the fleet-read gate: an unwired gate answers an A4 error with error.data",
@@ -25883,9 +26209,12 @@ TEST_CASE("MCP execute_instruction: a caller holding only ForensicsAnalyst is re
     INFO("analyst recall body: " << ana.recall_body);
     CHECK(ana.mint_code == yuzu::server::mcp::kApprovalRequired);
     CHECK(ana.recall_status == 403);
-    // The body is this fixture's mock permission gate's 403 shape (production answers through
-    // AuthRoutes::require_permission); the evidence is the status, no dispatch and the spent ticket.
-    CHECK(ana.recall_body == R"({"error":"forbidden"})");
+    // The mock permission gate's 403 reaches the caller as a JSON-RPC error (production answers
+    // through AuthRoutes::require_permission); the evidence is the status, no dispatch and the
+    // spent ticket.
+    const auto refusal = nlohmann::json::parse(ana.recall_body);
+    CHECK(refusal["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+    CHECK(refusal["error"]["message"] == "forbidden");
     CHECK_FALSE(ana.dispatched);
     CHECK(ana.consumed_at != 0);
 }
@@ -60058,6 +60387,26 @@ TEST_CASE("MCP cancel_execution: unconfined caller cancels; evidence first; noth
     CHECK(ts.audit_log.back() == "mcp.cancel_execution|success");
 }
 
+TEST_CASE("MCP cancel_execution / record_execution_rerun: unwired mutation ports answer no retry hint",
+          "[mcp][execution][mutation][10834]") {
+    for (const char* tool : {"cancel_execution", "record_execution_rerun"}) {
+        CAPTURE(tool);
+        McpTestServer ts; // no tracker and no mutation ports wired
+        ts.start("operator");
+        const auto res = ts.call(
+            std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":774,"params":{"name":")") + tool +
+            R"(","arguments":{"execution_id":"exec-1"}}})");
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body.at("error").at("code") == kInternalError);
+        CHECK(body.at("error").at("message") == "Execution tracker unavailable");
+        const auto& data = body.at("error").at("data");
+        CHECK_FALSE(data.at("correlation_id").get<std::string>().empty());
+        CHECK(data.at("retry_after_ms").is_null());
+    }
+}
+
 namespace {
 /// Collects the events the MCP tools publish (the legacy routes' events), via the server's
 /// EmitEventFn seam.
@@ -67792,6 +68141,49 @@ TEST_CASE("MCP fleet-read gate refusal: a JSON-RPC error with the request id and
     CHECK_FALSE(rest_body.contains("id"));
     CHECK(rest_body.at("error").at("code") == 403);
     CHECK(rest_body.at("meta").at("api_version") == "v1");
+}
+
+TEST_CASE("MCP gate refusals (#10831): the real permission and list-read gates answer JSON-RPC "
+          "through a tool call, and a gate called directly keeps REST's bytes on any path",
+          "[pg][mcp][execution][owner_rig][gate][10831]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    OwnerRig r{db.dsn()};
+    McpTestServer ts;
+    r.wire_mcp(ts);
+    ts.start("readonly");
+
+    // dan holds no grant: require_permission refuses list_api_tokens, require_list_read refuses
+    // list_plugin_config.
+    for (const char* tool : {"list_api_tokens", "list_plugin_config"}) {
+        INFO(tool);
+        const auto res = mcp_tool_as(ts, r.creds.mcp_dan, tool, "{}");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        const auto body = nlohmann::json::parse(res->body);
+        CHECK(body.at("jsonrpc") == "2.0");
+        CHECK(body.at("id") == 5557);
+        CHECK(body.at("error").at("code") == kPermissionDenied);
+        CHECK_FALSE(body.at("error").at("data").at("correlation_id").get<std::string>().empty());
+    }
+
+    // The gate itself writes REST only: the rewrite belongs to the MCP handlers, so a path that
+    // merely starts like the MCP one is never rewritten.
+    for (const char* path : {"/mcp/v1/", "/mcp/v1x"}) {
+        INFO(path);
+        httplib::Request req;
+        req.path = path;
+        req.body = R"({"jsonrpc":"2.0","method":"tools/call","id":5557})";
+        req.headers.emplace("Authorization", "Bearer " + r.creds.dan);
+        httplib::Response res;
+        const auto gate = r.auth->require_fleet_read(req, res, "Execution", "Read");
+        REQUIRE_FALSE(gate.has_value());
+        CHECK(res.status == 403);
+        const auto body = nlohmann::json::parse(res.body);
+        CHECK_FALSE(body.contains("jsonrpc"));
+        CHECK_FALSE(body.contains("id"));
+        CHECK(body.at("error").at("code") == 403);
+        CHECK(body.at("meta").at("api_version") == "v1");
+    }
 }
 
 TEST_CASE("MCP execution tools: summarize_working_set kind=execution keys on the owner key",

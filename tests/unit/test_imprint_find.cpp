@@ -143,7 +143,7 @@ TEST_CASE("imprint find: the bounds are the stated ones and an answer fits its c
     CHECK(kMaxAnswerRows == 245);
     CHECK(kMaxLineBytes == 4096);
     CHECK(kMaxAnswerBytes == 245 * 4097);
-    CHECK(kMaxStatusRows == 83);
+    CHECK(kMaxStatusRows == 100);
 }
 
 TEST_CASE("imprint find: row 200 of a kind is kept and row 201 is cut and counted", "[imprint][find][rows]") {
@@ -627,6 +627,50 @@ TEST_CASE("imprint find: only the last shown row of a cut digest carries more=1 
     CHECK(answer.rows[answer.rows.size() - 2] == "coverage|partial|truncated=1");
 }
 
+namespace {
+
+/// One digest's window of `count` stored names, the first `hidden` of them under an excluded directory.
+FindAnswer answer_with_hidden(int64_t count, int64_t hidden) {
+    std::vector<DigestMatch> window;
+    for (int64_t i = 1; i <= count; ++i)
+        window.push_back(match_of(1, i, i + 1000, std::string{i <= hidden ? "/x/f" : "/f"} + std::to_string(i)));
+    return answer_find(request_of({1}), found({window}), [](const std::string& path) { return path.starts_with("/x/"); });
+}
+
+} // namespace
+
+TEST_CASE("imprint find: a cut window with a shown row gets no resume row", "[imprint][find][answer]") {
+    const auto answer = answer_with_hidden(201, 150); // over the share of 200, with 51 names shown
+    CHECK(rows_starting(answer, "resume|") == 0);
+    CHECK(rows_starting(answer, "match|") == 51);
+    CHECK(answer.rows[50].ends_with("|more=1"));
+}
+
+TEST_CASE("imprint find: a cut window that an exclusion hid is continued by one pathless resume row",
+          "[imprint][find][answer]") {
+    const auto answer = answer_with_hidden(201, 201);
+    CHECK(rows_starting(answer, "match|") == 0);
+    REQUIRE(rows_starting(answer, "resume|") == 1);
+    CHECK(answer.rows[0] == "resume|" + hex_of_byte(1) + "||-|-|-|-|at=201.1201|excluded|more=1");
+    CHECK(answer.rows.back().find("|cut=1|") != std::string::npos);
+    CHECK(answer.rows[answer.rows.size() - 2].starts_with("coverage|partial|"));
+    CHECK(answer.rows[answer.rows.size() - 2].find("truncated=1") != std::string::npos);
+    CHECK(answer.rows[answer.rows.size() - 2].find("excluded=201") != std::string::npos);
+    // the position the row names is one a lookup resumes after
+    const auto next = parse_find_request(hex_of_byte(1), "201.1201");
+    REQUIRE(next);
+    CHECK(next->after_file == 201);
+    CHECK(next->after_path == 1201);
+}
+
+TEST_CASE("imprint find: a window within its share that an exclusion hid writes no resume row and is not truncated",
+          "[imprint][find][answer]") {
+    const auto answer = answer_with_hidden(200, 200);
+    CHECK(rows_starting(answer, "resume|") == 0);
+    CHECK(answer.rows.back().find("|cut=0|") != std::string::npos);
+    CHECK(answer.rows[answer.rows.size() - 2].find("truncated") == std::string::npos);
+}
+
 TEST_CASE("imprint find: a path longer than a line is shown with an empty path field and counted unnamed",
           "[imprint][find][answer]") {
     const auto answer = answer_find(request_of({3}),
@@ -805,11 +849,49 @@ TEST_CASE("imprint status: the figures, the baseline note and the counted traile
     CHECK(a.rows[2] == "store|physical_bytes|8192");
     CHECK(a.rows[3] == "store|entries|7");
     CHECK(a.rows[4] == "baseline|running");
+    CHECK(a.rows[5] == "tags|key|pending"); // tags are on by default and no step has opened the key
     CHECK(a.rows.back() == "status|ok|-|volumes=1|gaps=0|exclusions=0|rows=" + std::to_string(a.rows.size() - 1));
     CHECK(a.complete);
     const auto state = answer_state(a.rows);
     CHECK(state.known);
     CHECK(state.complete);
+}
+
+TEST_CASE("imprint status: the tag key's state, and a tag row for each shown volume", "[imprint][find][status][tag]") {
+    auto a_vol = in_state("/a", VolumeState::current, 1);
+    auto b_vol = in_state("/b", VolumeState::current, 2);
+    b_vol.tag_capable = true;
+    b_vol.tag_writes = 5;
+    b_vol.tag_hits = 3;
+    b_vol.tag_misses = 1;
+    b_vol.tag_refusals = 2;
+    auto snap = snapshot_of({{a_vol, {}}, {b_vol, {}}});
+    auto facts = facts_of();
+    facts.tag_key_state = "unavailable:foreign_owner";
+    const auto a = answer_status(snap, facts, kFold);
+    CHECK(lines_starting(a, "tags|key|") == std::vector<std::string>{"tags|key|unavailable:foreign_owner"});
+    CHECK(lines_starting(a, "tags|/") ==
+          std::vector<std::string>{"tags|/a|capable=unproven|written=0|hits=0|misses=0|refused=0",
+                                   "tags|/b|capable=yes|written=5|hits=3|misses=1|refused=2"});
+    CHECK(answer_state(a.rows).known); // the tag rows are rows this build writes
+    // The switch off says off whatever the key's state was, and the per-volume rows stay.
+    snap.settings.tags_enabled = false;
+    const auto off = answer_status(snap, facts, kFold);
+    CHECK(lines_starting(off, "tags|key|") == std::vector<std::string>{"tags|key|off"});
+    CHECK(lines_starting(off, "tags|/").size() == 2);
+    // A key whose state is not yet known reads pending.
+    snap.settings.tags_enabled = true;
+    facts.tag_key_state.clear();
+    CHECK(lines_starting(answer_status(snap, facts, kFold), "tags|key|") == std::vector<std::string>{"tags|key|pending"});
+}
+
+TEST_CASE("imprint status: a volume whose tag row does not fit a line is dropped with its volume row",
+          "[imprint][find][status][tag]") {
+    auto snap = snapshot_of({{in_state("/" + std::string(4040, 'm'), VolumeState::current, 1), {}}});
+    const auto a = answer_status(snap, facts_of(), kFold);
+    for (const auto& row : a.rows)
+        CHECK(row.size() <= kMaxLineBytes);
+    CHECK(answer_state(a.rows).known);
 }
 
 TEST_CASE("imprint status: a figure that could not be read is unknown, never zero", "[imprint][find][status]") {
@@ -1209,13 +1291,13 @@ TEST_CASE("imprint lookup queue: at most four tickets wait and the fifth is refu
         REQUIRE(id.has_value());
         ids.push_back(*id);
     }
-    CHECK_FALSE(q.post({9}, {}).has_value());
+    CHECK(q.post({9}, {}).error() == PostRefusal::full);
     // a ticket whose waiter has taken its answer frees its place
     q.finish(ids[0]);
     CHECK(q.wait(ids[0], kFar()).end == TicketEnd::finished);
     CHECK(q.post({9}, {}).has_value());
     q.close();
-    CHECK_FALSE(q.post({10}, {}).has_value());
+    CHECK(q.post({10}, {}).error() == PostRefusal::closed);
 }
 
 TEST_CASE("imprint lookup queue: dropping its owner wakes a waiter with closed and refuses a later post",
@@ -1227,18 +1309,17 @@ TEST_CASE("imprint lookup queue: dropping its owner wakes a waiter with closed a
     Waiter waiter{*queue, *id, {}};
     owner.reset();
     CHECK(waiter.take().end == TicketEnd::closed);
-    CHECK_FALSE(queue->post({8}, {}).has_value());
+    CHECK(queue->post({8}, {}).error() == PostRefusal::closed);
 }
 
-TEST_CASE("imprint lookup queue: replacing its owner closes the queue it held, and an ended owner holds one that takes none",
+TEST_CASE("imprint lookup queue: replacing its owner closes the queue it held, and the new owner's queue takes tickets",
           "[imprint][find][queue]") {
     auto owner = LookupQueueOwner::open();
     const auto held = owner->queue();
     CHECK(held->post({1}, {}).has_value());
-    owner = LookupQueueOwner::ended(); // what a plugin does at shutdown and at release
-    CHECK_FALSE(held->post({2}, {}).has_value());
-    CHECK_FALSE(owner->queue()->post({3}, {}).has_value());
-    CHECK(LookupQueueOwner::open()->queue()->post({4}, {}).has_value());
+    owner = LookupQueueOwner::open(); // what a plugin does at its next start
+    CHECK(held->post({2}, {}).error() == PostRefusal::closed);
+    CHECK(owner->queue()->post({3}, {}).has_value());
 }
 
 TEST_CASE("imprint lookup queue: a posted ticket whose poster leaves frees its place, and one handed on stays",
@@ -1295,7 +1376,7 @@ struct SteppedOps {
     Clock::time_point t = Clock::now();
     Clock::time_point start = t;
     std::vector<std::string> calls;
-    std::optional<std::uint64_t> ticket{1};
+    std::expected<std::uint64_t, PostRefusal> ticket{1};
     std::chrono::milliseconds worker_takes{0};
     std::chrono::milliseconds read_takes{0};
     std::vector<std::chrono::milliseconds> began;
@@ -1309,7 +1390,7 @@ struct SteppedOps {
             t += read_takes;
             return AnswerSnapshot{};
         };
-        o.post = [this](std::vector<int64_t>, std::vector<RehashRow>) {
+        o.post = [this](std::vector<int64_t>, std::vector<RehashRow>, std::vector<Sha256Digest>) {
             calls.push_back("post");
             began.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(t - start));
             return ticket;
@@ -1376,11 +1457,29 @@ TEST_CASE("imprint lookup: a worker that is slow is waited for one store call sh
 TEST_CASE("imprint lookup: a full queue is reported, not waited on, and the answer is still read",
           "[imprint][find][lookup]") {
     SteppedOps stepped;
-    stepped.ticket = std::nullopt;
+    stepped.ticket = std::unexpected(PostRefusal::full);
     const auto out = run_lookup(sized_request(), stepped.ops());
     CHECK(stepped.calls == std::vector<std::string>{"post", "read"});
-    CHECK(out.refused);
+    CHECK(out.refused == PostRefusal::full);
     CHECK(out.snapshot.has_value());
+}
+
+TEST_CASE("imprint lookup: a closed queue marks every asked row not_running and busy marks a full one, and the answer is still read",
+          "[imprint][find][lookup]") {
+    const auto first = found({{match_of(7, 11, 21, "/a")}});
+    for (const auto& [refusal, reason] :
+         std::vector<std::pair<PostRefusal, const char*>>{{PostRefusal::closed, "not_running"}, {PostRefusal::full, "busy"}}) {
+        SteppedOps stepped;
+        stepped.ticket = std::unexpected(refusal);
+        auto ops = stepped.ops();
+        ops.read = [&](const AnswerRead&) -> std::expected<AnswerSnapshot, std::string> { return first; };
+        auto request = request_of({7});
+        request.rehash = true;
+        const auto out = run_lookup(request, ops);
+        CHECK(out.refused == refusal);
+        REQUIRE(out.snapshot.has_value());
+        CHECK(out.rehash.at(11) == reason);
+    }
 }
 
 TEST_CASE("imprint lookup: a store that cannot be read is carried to the caller", "[imprint][find][lookup]") {
@@ -1487,7 +1586,7 @@ TEST_CASE("imprint find: a rehash confirms a file only while the answer still ho
     worker.end = TicketEnd::finished;
     worker.results = {{11, ""}, {12, ""}, {13, "unstable"}};
     const auto answered = found({{match_of(7, 11, 21, "/a")}}); // file 12 holds another digest in the answered read
-    const auto status = rehash_status_of(rows, false, worker, answered, request);
+    const auto status = rehash_status_of(rows, std::nullopt, worker, answered, request);
     CHECK(status.at(11) == "");
     CHECK(status.at(12) == "mismatch");
     CHECK(status.at(13) == "unstable");
@@ -1498,9 +1597,94 @@ TEST_CASE("imprint find: a rehash confirms a file only while the answer still ho
                                                                                      {TicketEnd::closed, "interrupted"},
                                                                                      {TicketEnd::finished, "budget"}}) {
         none.end = end;
-        CHECK(rehash_status_of(rows, false, none, answered, request).at(11) == reason);
+        CHECK(rehash_status_of(rows, std::nullopt, none, answered, request).at(11) == reason);
     }
-    CHECK(rehash_status_of(rows, true, none, answered, request).at(11) == "busy"); // the queue was full
+    CHECK(rehash_status_of(rows, PostRefusal::full, none, answered, request).at(11) == "busy");
+    CHECK(rehash_status_of(rows, PostRefusal::closed, none, answered, request).at(11) == "not_running");
+}
+
+TEST_CASE("imprint lookup: a lead waiting for an asked digest posts a ticket that carries the digests",
+          "[imprint][find][lookup][tag]") {
+    SteppedOps stepped;
+    AnswerSnapshot snap = found({{}});
+    snap.settings.enabled = true;
+    snap.leads_pending = true;
+    int reads = 0;
+    std::vector<Sha256Digest> asked;
+    std::vector<int64_t> sized;
+    auto ops = stepped.ops();
+    ops.read = [&](const AnswerRead&) -> std::expected<AnswerSnapshot, std::string> {
+        stepped.calls.push_back("read");
+        ++reads;
+        return snap;
+    };
+    ops.post = [&](std::vector<int64_t> sizes, std::vector<RehashRow>, std::vector<Sha256Digest> digests) {
+        stepped.calls.push_back("post");
+        sized = std::move(sizes);
+        asked = std::move(digests);
+        return std::expected<std::uint64_t, PostRefusal>{1};
+    };
+    const auto request = request_of({7, 8});
+    const auto out = run_lookup(request, ops);
+    CHECK(stepped.calls == std::vector<std::string>{"read", "post", "wait", "read"});
+    CHECK(sized.empty());
+    CHECK(asked == request.digests);
+    CHECK(out.snapshot.has_value());
+}
+
+TEST_CASE("imprint lookup: with no lead waiting, no size and no rehash the one read is the answer and no ticket is posted",
+          "[imprint][find][lookup][tag]") {
+    for (const bool enabled : {true, false}) {
+        SteppedOps stepped;
+        AnswerSnapshot snap = found({{}});
+        snap.settings.enabled = enabled;
+        snap.leads_pending = !enabled; // a lead the store holds while the baseline is off is not asked for
+        auto ops = stepped.ops();
+        ops.read = [&](const AnswerRead&) -> std::expected<AnswerSnapshot, std::string> {
+            stepped.calls.push_back("read");
+            return snap;
+        };
+        const auto out = run_lookup(request_of({7}), ops);
+        CHECK(stepped.calls == std::vector<std::string>{"read"});
+        CHECK(out.snapshot.has_value());
+    }
+}
+
+TEST_CASE("imprint lookup: a ticket posted for a size carries the asked digests", "[imprint][find][lookup][tag]") {
+    SteppedOps stepped;
+    std::vector<Sha256Digest> asked;
+    auto ops = stepped.ops();
+    ops.post = [&](std::vector<int64_t>, std::vector<RehashRow>, std::vector<Sha256Digest> digests) {
+        stepped.calls.push_back("post");
+        asked = std::move(digests);
+        return std::expected<std::uint64_t, PostRefusal>{1};
+    };
+    auto request = request_of({7});
+    request.sizes = {10};
+    (void)run_lookup(request, ops);
+    CHECK(stepped.calls == std::vector<std::string>{"post", "wait", "read"}); // no read ahead of the ticket
+    CHECK(asked == request.digests);
+}
+
+TEST_CASE("imprint lookup queue: the lead position and the size position move apart", "[imprint][find][lookup][tag]") {
+    LookupQueue q;
+    const auto id = *q.post({5}, {}, {digest_of_byte(7)});
+    REQUIRE(q.next().has_value());
+    CHECK(q.next()->digests == std::vector<Sha256Digest>{digest_of_byte(7)});
+    q.report_lead(id, 40);
+    q.report_lead(id, 12); // a position never moves back
+    auto work = *q.next();
+    CHECK(work.after_lead_row == 40);
+    CHECK(work.after_size == -1);
+    CHECK(work.after_row == 0);
+    q.report(id, 5, 9, {});
+    work = *q.next();
+    CHECK(work.after_size == 5);
+    CHECK(work.after_row == 9);
+    CHECK(work.after_lead_row == 40); // the size phase never writes the lead position
+    q.finish(id);
+    q.report_lead(id, 99); // a ended ticket is not moved
+    CHECK_FALSE(q.next().has_value());
 }
 
 TEST_CASE("imprint lookup: a rehash reads the candidates, asks the worker for them, and answers from a second read",
@@ -1516,10 +1700,10 @@ TEST_CASE("imprint lookup: a rehash reads the candidates, asks the worker for th
         stepped.began.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(stepped.t - stepped.start));
         return reads++ == 0 ? first : found({{match_of(7, 11, 21, "/a")}}); // the second name is gone from the answer
     };
-    ops.post = [&](std::vector<int64_t>, std::vector<RehashRow> rows) {
+    ops.post = [&](std::vector<int64_t>, std::vector<RehashRow> rows, std::vector<Sha256Digest>) {
         asked = rows;
         stepped.calls.push_back("post");
-        return std::optional<std::uint64_t>{1};
+        return std::expected<std::uint64_t, PostRefusal>{1};
     };
     ops.wait = [&](std::uint64_t, Clock::time_point) {
         stepped.calls.push_back("wait");
@@ -1549,7 +1733,7 @@ LookupOutcome rehash_lookup(const AnswerSnapshot& first, const AnswerSnapshot& s
     int reads = 0;
     auto ops = stepped.ops();
     ops.read = [&](const AnswerRead&) -> std::expected<AnswerSnapshot, std::string> { return reads++ == 0 ? first : second; };
-    ops.post = [](std::vector<int64_t>, std::vector<RehashRow>) { return std::optional<std::uint64_t>{1}; };
+    ops.post = [](std::vector<int64_t>, std::vector<RehashRow>, std::vector<Sha256Digest>) { return std::expected<std::uint64_t, PostRefusal>{1}; };
     ops.wait = [&](std::uint64_t, Clock::time_point) {
         LookupAnswer a;
         a.end = TicketEnd::finished;

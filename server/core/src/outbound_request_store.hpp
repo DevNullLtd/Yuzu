@@ -14,12 +14,13 @@
 /// one guarded UPDATE, plus head_of, attempts_for and needs_resolution_stats reads.
 ///
 /// Writes here: enqueue (a new `pending` request, deduplicated by caller key, under a global queue
-/// cap), expire_due (an unsent request past its time becomes `expired`) and, for the sender (PR
-/// 1.6), claim_next, record_send_intent, settle, release_unsent, record_late_result,
-/// reclaim_expired and mark_audit_written. Each of those but record_late_result and
-/// mark_audit_written embeds the leader epoch fence (LeaderElector::epoch_fence_sql) in its write,
-/// so a former leader changes nothing; a zero-row answer there means "fenced out or stale", never
-/// an error. The `attempt` table holds one row per send intent and is written by the sender only.
+/// cap), expire_due (a `pending` or `retry_wait` request past its expiry becomes `expired`) and,
+/// for the sender (PR 1.6), claim_next, record_send_intent, settle, release_unsent,
+/// record_late_result, reclaim_expired and mark_audit_written. Each of those but
+/// record_late_result and mark_audit_written embeds the leader epoch fence
+/// (LeaderElector::epoch_fence_sql) in its write, so a former leader changes nothing; a zero-row
+/// answer there means "fenced out or stale", never an error. The `attempt` table holds one row per
+/// send intent and is written by the sender only.
 ///
 /// Deleting a request: a row trigger (`request_keep_tombstone`, BEFORE DELETE, one row at a time)
 /// copies the caller key, payload digest, request id, final state, outcome, reason and vendor
@@ -38,6 +39,7 @@
 #include <chrono>
 #include <expected>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -153,9 +155,13 @@ public:
     /// per connection is ever `sending`: the claim takes a short transaction under a claim lock
     /// (Busy when that wait or a statement passes its bound). A `sending` row whose claim has
     /// expired still counts, because its sender may still be sending: the connection is used
-    /// again only after `reclaim_expired` has resolved it.
+    /// again only after `reclaim_expired` has resolved it. A request of a connection id in
+    /// `excluded_connections` is never claimed, so it keeps its `attempt_no` and its place; an
+    /// empty set excludes nothing. The caller names the connections it is holding work back for;
+    /// the store applies no policy of its own to them.
     [[nodiscard]] Result<std::optional<RequestRecord>>
-    claim_next(const LeaderFence& fence, std::chrono::seconds ttl = kClaimTtl);
+    claim_next(const LeaderFence& fence, std::chrono::seconds ttl = kClaimTtl,
+               std::span<const std::int64_t> excluded_connections = {});
     /// Makes the send intent durable: inserts the `attempt` row of this claim. true means the row
     /// was inserted and the send may follow; false means the token is not current, the claim has
     /// expired or the fence is lost, so nothing may be sent. This insert is the authoritative
@@ -247,8 +253,21 @@ public:
     /// as they were when the read fails). Every state change here calls it; a periodic caller
     /// keeps the age current while nothing changes. No-op without set_metrics.
     void refresh_resolution_gauges() const;
+    /// The periodic refresh of every gauge a quiet replica would otherwise leave stale: the depth
+    /// and byte gauges and the resolution gauges (refresh_depth_gauges), then
+    /// yuzu_server_outbound_oldest_due_age_seconds, the age of the oldest request that is due
+    /// and has not expired (0 when none is due). Read-only: no replica needs to have written
+    /// anything. A gauge whose read fails keeps its old value. No-op without set_metrics.
+    void refresh_liveness_gauges() const;
 
 private:
+    /// Sets the oldest-due-age gauge. Only `pending` and `retry_wait` requests whose
+    /// next_attempt_at has passed and whose expires_at has not count: a paused connection's
+    /// requests and a request given back after a throttle or a refused credential are dated in
+    /// the future, and an expired one is not work. The queued requests of a connection held by a
+    /// quota group hold keep their due time and are counted.
+    void refresh_due_gauge() const;
+
     pg::PgPool& pool_;
     yuzu::MetricsRegistry* metrics_{nullptr};
     bool open_{false};

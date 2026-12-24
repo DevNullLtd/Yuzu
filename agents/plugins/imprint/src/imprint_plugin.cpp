@@ -157,7 +157,15 @@ struct NoteCell {
 struct BaselineRun {
     std::optional<std::vector<std::string>> store_dirs;
     imprint::StepState step;
+    imprint::StuckLog stuck_log;
 };
+
+/// A baseline run whose tag key state is published to `cell`, which the run's owner keeps for status.
+std::shared_ptr<BaselineRun> make_run(const std::shared_ptr<imprint::TagKeyCell>& cell) {
+    auto run = std::make_shared<BaselineRun>();
+    run->step.tag_key_cell = cell.get(); // the tick closure holds `cell` as long as it holds the run
+    return run;
+}
 
 /// The store's own directory in every spelling the store is reached by (the one it was opened through and the one it
 /// was configured under), normalised as the walk spells a path. It is never indexed, so a store whose directory
@@ -184,7 +192,7 @@ imprint::TickOutcome run_baseline_step(imprint::ImprintDb& db, BaselineRun& run,
     const imprint::CancelFlag cancel = flags.begin(yuzu::agent::win::make_hash_cancel_flag());
     const auto stop = [cancel, &env] { return cancel->load() || env.stop_requested(); };
     const int64_t now = epoch_seconds_now();
-    const auto outcome = imprint::run_tick(db, stop, now);
+    const auto outcome = imprint::run_tick(db, stop, now, run.stuck_log);
     if (outcome != imprint::TickOutcome::idle || stop())
         return outcome;
     if (!run.store_dirs) {
@@ -198,7 +206,7 @@ imprint::TickOutcome run_baseline_step(imprint::ImprintDb& db, BaselineRun& run,
     }
     // The boundary is the step's own: every bounded call in it takes the step's flag.
     const imprint::Boundary boundary = imprint::make_boundary(
-        *run.store_dirs, [env](std::chrono::milliseconds time) { (void)env.nap(time); },
+        *run.store_dirs, db.configured_dir(), [env](std::chrono::milliseconds time) { (void)env.nap(time); },
         [path = db.path(), cancel] { return free_disk_bytes(path, cancel); }, cancel);
     const auto stepped = imprint::baseline_step(db, boundary, run.step, stop, now);
     note = run.step.note;
@@ -261,7 +269,7 @@ public:
                 return 0;
             },
             [&] {
-                release();
+                stop_load(); // first: it holds no allocation, so nothing can stop it before the join
                 spdlog::error("Imprint: init failed; the plugin is not loaded");
             });
         if (rc != 0)
@@ -269,29 +277,7 @@ public:
         return {};
     }
 
-    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {
-        std::unique_ptr<imprint::MaintenanceWorker> worker;
-        std::shared_ptr<imprint::ImprintDb> db;
-        {
-            std::lock_guard lock(mu_);
-            worker = std::move(worker_);
-            db = std::move(db_);
-            steps_->latch(); // a hash in flight ends at its next read, before the stop request; no later step starts
-            // a lookup waiting for the worker is answered with what the store holds: the old owner closes its queue
-            lookups_ = imprint::LookupQueueOwner::ended();
-        }
-        if (db)
-            db->request_stop(); // the store's statements and lock waits end before the join
-        // The worker's destructor signals its thread and joins it. A nap ends on the stop request and a step
-        // between its batches. A listing, stamp, hash or mount table read is a bounded agent-core call that the
-        // cancel flag ends within the give-up grace, stalled in the kernel or not; the Windows volume list and
-        // the load reading return at their own deadlines, and the free-space probe is a bounded call too. A
-        // store statement or lock wait ends on request_stop; a system call that itself blocks inside SQLite or
-        // the file system holds the worker and this join until it returns, or until the agent's shutdown deadline
-        // ends the process (ADR-3019 D6). The store closes after.
-        worker.reset();
-        db.reset();
-    }
+    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override { stop_load(); }
 
     int execute(yuzu::CommandContext& ctx, std::string_view action,
                 yuzu::Params params) override {
@@ -326,6 +312,7 @@ private:
         steps_ = make_steps(); // the steps of this load are not the latched ones
         lookups_ = imprint::LookupQueueOwner::open(); // the old load's queue closes with its owner
         note_ = std::make_shared<NoteCell>();
+        key_cell_ = std::make_shared<imprint::TagKeyCell>();
         if (db_)
             db_->request_stop();
         worker_.reset();
@@ -339,22 +326,39 @@ private:
         }
         db_ = std::shared_ptr<imprint::ImprintDb>{std::move(*opened)};
         worker_ = std::make_unique<imprint::MaintenanceWorker>(
-            [db = db_, steps = steps_, note = note_, lookups = lookups_->queue(), run = std::make_shared<BaselineRun>()](
+            [db = db_, steps = steps_, note = note_, lookups = lookups_->queue(), cell = key_cell_, run = make_run(key_cell_)](
                 const imprint::TickEnv& env) {
                 return run_baseline_tick(*db, *run, *steps, note->value, *lookups, env);
             },
             imprint::kTickInterval);
     }
 
-    /// Drops the worker (its destructor joins the thread) and the store.
-    void release() {
-        std::lock_guard lock(mu_);
-        steps_->latch();
-        lookups_ = imprint::LookupQueueOwner::ended();
-        if (db_)
-            db_->request_stop();
-        worker_.reset();
-        db_.reset();
+    /// Ends the load: shutdown calls it, and so does the handler of a failed init. It allocates nothing, so nothing
+    /// in it can throw and none of it can be skipped: the mutex, moves, the step latch, the store's stop request and
+    /// destructors only.
+    void stop_load() noexcept {
+        std::unique_ptr<imprint::MaintenanceWorker> worker;
+        std::shared_ptr<imprint::ImprintDb> db;
+        {
+            std::lock_guard lock(mu_);
+            worker = std::move(worker_);
+            db = std::move(db_);
+            steps_->latch(); // a hash in flight ends at its next read, before the stop request; no later step starts
+            // a lookup waiting for the worker is ended: dropping its owner closes the queue, and it is empty until the
+            // next start
+            lookups_.reset();
+        }
+        if (db)
+            db->request_stop(); // the store's statements and lock waits end before the join
+        // The worker's destructor signals its thread and joins it. A nap ends on the stop request and a step
+        // between its batches. A listing, stamp, hash or mount table read is a bounded agent-core call that the
+        // cancel flag ends within the give-up grace, stalled in the kernel or not; the Windows volume list and
+        // the load reading return at their own deadlines, and the free-space probe is a bounded call too. A
+        // store statement or lock wait ends on request_stop; a system call that itself blocks inside SQLite or
+        // the file system holds the worker and this join until it returns, or until the agent's shutdown deadline
+        // ends the process (ADR-3019 D6). The store closes after.
+        worker.reset();
+        db.reset();
     }
 
     int do_configure(yuzu::CommandContext& ctx, yuzu::Params params) {
@@ -465,9 +469,10 @@ private:
         {
             std::lock_guard lock(mu_);
             db = db_;
-            lookups = lookups_->queue();
+            if (lookups_)
+                lookups = lookups_->queue();
         }
-        if (!db)
+        if (!db || !lookups)
             return finish_answer(ctx, imprint::find_failed("store_unavailable"), "store_unavailable");
         const auto store_dirs = store_dirs_of(*db);
         if (!store_dirs)
@@ -475,10 +480,12 @@ private:
         imprint::LookupOps ops;
         ops.now = [] { return std::chrono::steady_clock::now(); };
         ops.read = [&](const imprint::AnswerRead& read) { return db->answer_snapshot(request->digests, read); };
-        ops.post = [&](std::vector<int64_t> sizes, std::vector<imprint::RehashRow> rows) -> std::optional<std::uint64_t> {
-            const auto ticket = lookups->post(std::move(sizes), std::move(rows));
+        ops.post = [&](std::vector<int64_t> sizes, std::vector<imprint::RehashRow> rows,
+                       std::vector<imprint::Sha256Digest> digests)
+            -> std::expected<std::uint64_t, imprint::PostRefusal> {
+            const auto ticket = lookups->post(std::move(sizes), std::move(rows), std::move(digests));
             if (!ticket)
-                return std::nullopt;
+                return std::unexpected(ticket.error());
             imprint::PostedTicket held{*lookups, *ticket}; // anything thrown before the wait takes the ticket away
             {
                 std::lock_guard lock(mu_);
@@ -506,17 +513,20 @@ private:
         std::shared_ptr<imprint::ImprintDb> db;
         std::shared_ptr<imprint::StepFlags> steps;
         std::shared_ptr<NoteCell> note;
+        std::shared_ptr<imprint::TagKeyCell> key_cell;
         {
             std::lock_guard lock(mu_);
             db = db_;
             steps = steps_;
             note = note_;
+            key_cell = key_cell_;
         }
         if (!db)
             return finish_answer(ctx, imprint::status_failed("store_unavailable"), "store_unavailable");
         const auto snapshot = db->answer_snapshot({}, imprint::AnswerRead{.seen_exclusions = true});
         imprint::StatusFacts facts;
         facts.note = note->value.load();
+        facts.tag_key_state = key_cell->get();
         if (snapshot) {
             facts.state = db->indexing_state_now(snapshot->settings, free_disk_bytes(db->path(), steps->shutdown_flag()));
             const auto bytes = db->storage_bytes();
@@ -567,7 +577,9 @@ private:
     std::shared_ptr<imprint::StepFlags> steps_{make_steps()}; // the steps' cancel flags
     /// Why the latest baseline step could not go on, copied here after each tick (diagnostic only: `status` reads it).
     std::shared_ptr<NoteCell> note_{std::make_shared<NoteCell>()};
-    /// The lookups waiting for the worker; one queue to a load, closed when the load ends (its owner goes).
+    std::shared_ptr<imprint::TagKeyCell> key_cell_{std::make_shared<imprint::TagKeyCell>()}; // the tag key's state, for status
+    /// The lookups waiting for the worker; one queue to a load, closed when the load ends (its owner goes) and empty
+    /// between a stop and the next start.
     std::unique_ptr<imprint::LookupQueueOwner> lookups_{imprint::LookupQueueOwner::open()};
     std::unique_ptr<imprint::MaintenanceWorker> worker_;
     std::string open_error_;
