@@ -2,14 +2,15 @@
  * windows_updates_plugin.cpp — Windows updates / package updates plugin for Yuzu
  *
  * Actions:
- *   "installed"          — List recently installed updates/packages.
+ *   "installed"          — List the installed updates (Windows, macOS) or package changes (Linux),
+ *                          each with its install date.
  *   "missing"            — List available updates/packages that can be installed.
  *   "pending_reboot"     — Detect if the endpoint requires a reboot after updates.
  *   "patch_connectivity" — Test connectivity to patch/update servers (DNS, TCP, HTTPS).
  *
  * Output is pipe-delimited, one record per line via write_output():
- *   update|kb_id|description|date
- *   package|name|version
+ *   <kind>|identifier|description|install_date|source   (installed: kind is update or package;
+ *                                                         install_date is ISO 8601 UTC or `-`)
  *   available|title|severity
  *   source_name|true/false|detail          (per-check rows)
  *   reboot_required|true/false|reasons    (summary row)
@@ -1083,15 +1084,15 @@ int do_patch_connectivity(yuzu::CommandContext& ctx, yuzu::Params params) {
 
 // ── ABI4 capability declarations (#2204) ────────────────────────────────────
 //
-// installed/missing (this migration): Linux/macOS moved off popen shell
-// strings onto direct argv through yuzu::agent::run_bounded_subprocess (no
-// shell, ADR-3002 rung 2 -- apt/yum on Linux, system_profiler/softwareupdate
-// on macOS; Linux installed reads the package databases in-process). Windows moved off `powershell -Command` (an interpreter shell-
-// out, rung 3) onto in-process calls with no child process at all: a bounded
-// WMI query (installed) and the async WUA COM search API (missing) -- both
-// daemon-mediated broker calls, same rung-1 status as the registry/wevtapi
-// calls elsewhere in this Wave (see runner_status.hpp's EvtNext comment for
-// the precedent).
+// installed: Linux reads the dpkg or rpm database in-process in one bounded agent-core call (ADR-3008;
+// no child process, rung 1); macOS runs `system_profiler SPInstallHistoryDataType -json` as a direct
+// argv through yuzu::agent::run_bounded_subprocess (no shell, ADR-3002 rung 2); Windows reads the
+// Windows Update Agent's install history in one bounded agent-core call and the
+// Win32_QuickFixEngineering rows through a bounded in-process WMI query (rung 1, no child process).
+// missing: Linux runs apt and yum, and macOS runs softwareupdate, as direct argv through
+// run_bounded_subprocess (no shell, rung 2); Windows runs the async WUA COM search API in-process (rung
+// 1, no child process). The Windows calls are daemon-mediated broker calls, rung-1 status like the
+// registry/wevtapi calls elsewhere (see runner_status.hpp's EvtNext comment for the precedent).
 // pending_reboot: Windows is pure Reg*A presence checks (rung 1, untouched).
 // Linux combines a filesystem::exists probe with uname/ls/needs-restarting
 // shell calls (rung 3, untouched -- out of scope for this migration, see the

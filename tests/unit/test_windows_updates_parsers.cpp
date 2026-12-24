@@ -187,7 +187,7 @@ TEST_CASE("iso_utc: a fixed instant, the epoch and the out-of-range cases", "[wi
 
 TEST_CASE("ole_date_to_unix: the 1899-12-30 epoch, a fractional day, out-of-range values",
           "[windows_updates]") {
-    // 46357 days after 1899-12-30 is 2026-12-01; a 1900-01-01 epoch would read it as 2026-11-29.
+    // 46357 days after 1899-12-30 is 2026-12-01; a 1900-01-01 epoch would read it as 2026-12-03.
     REQUIRE(ole_date_to_unix(46357.0).has_value());
     CHECK(iso_utc(*ole_date_to_unix(46357.0)) == "2026-12-01T00:00:00Z");
     CHECK(iso_utc(*ole_date_to_unix(46357.5)) == "2026-12-01T12:00:00Z");

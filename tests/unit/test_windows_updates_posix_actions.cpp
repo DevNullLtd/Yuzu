@@ -12,7 +12,7 @@
  *
  * Scope is deliberately narrower than test_users_posix_actions.cpp: only
  * the `installed` action is exercised here. `installed` acquires purely
- * local data (rpm/apt on Linux, system_profiler on macOS) so it is fast and
+ * local data (the package database on Linux, system_profiler on macOS) so it is fast and
  * network-free, matching this codebase's test-efficiency discipline. The
  * `missing`/`pending_reboot` actions' real acquisitions (apt/yum on Linux,
  * softwareupdate -l on macOS) contact a package repository or Apple's
