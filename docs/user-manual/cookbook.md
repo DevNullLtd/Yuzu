@@ -942,8 +942,9 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `device.os_info.install_date` | install_date | Q | WLM | *(none)* | install_date_epoch:int64 |
 | `device.hardware.manufacturer` | manufacturer | Q | WLM | *(none)* | manufacturer:string |
 | `device.hardware.model` | model | Q | WLM | *(none)* | model:string |
+| `device.hardware.model_name` | model_name | Q | WLM | *(none)* | name:string, source:string |
 | `device.hardware.bios` | bios | Q | WLM | *(none)* | vendor:string, version:string, date:string |
-| `device.hardware.processors` | processors | Q | WLM | *(none)* | model:string, cores:int32, clock_mhz:int32 |
+| `device.hardware.processors` | processors | Q | WLM | *(none)* | model:string, cores:int32, clock_mhz:string |
 | `device.hardware.memory` | memory | Q | WLM | *(none)* | total_mb:int64, slots:int32, speed_mhz:int32 |
 | `device.hardware.disks` | disks | Q | WLM | *(none)* | model:string, size_gb:int64, interface:string |
 | `device.identity.device_name` | device_name | Q | WLM | *(none)* | hostname:string |

@@ -246,7 +246,7 @@ Multi-step workflows (`WorkflowEngine`) can be started over REST v1 (`POST /api/
 
 ### 3.2 Hardware Inventory :white_check_mark: `T1`
 
-`hardware` plugin (cross-platform): `baseboard`, `bios`, `chassis`, `disks`, `drivers`, `drivers_inventory`, `machine_id`, `manufacturer`, `memory`, `model`, `processors`, `swap`, `system`.
+`hardware` plugin (cross-platform): `baseboard`, `bios`, `chassis`, `disks`, `drivers`, `drivers_inventory`, `machine_id`, `manufacturer`, `memory`, `model`, `model_name`, `processors`, `swap`, `system`.
 
 ### 3.3 Device Identity :white_check_mark: `T1`
 

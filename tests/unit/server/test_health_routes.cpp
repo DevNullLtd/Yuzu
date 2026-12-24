@@ -1911,20 +1911,22 @@ TEST_CASE("health_routes: wiring -- server.cpp still calls "
     expect("if (yuzu::server::health::is_probe_path(req.path)) {", 1,
            "main pre-routing exempts probes through the one shared predicate");
     // The /health + /api/health per-source budget is checked inside the probe branch, once,
-    // on the `--rate-limit` limiter, before the body cap; the general 429 body has one
+    // on the `--rate-limit` limiter (or its reserved-source instance), before the body cap; the general 429 body has one
     // definition (write_rate_limited_response), not a second literal in server.cpp.
     // The refusal must actually end the request: a call whose result is ignored, or whose
     // `return` was dropped, would still compile and still charge the bucket.
-    expect("if (!yuzu::server::health::admit_probe_request(api_rate_limiter_, req, res)) "
-           "return httplib::Server::HandlerResponse::Handled;",
+    expect("if (!yuzu::server::health::admit_probe_request( client_key::limiter_for( "
+           "rate_limiters, false, client_key::is_reserved_peer(req.remote_addr, "
+           "client_key_cfg_)), req, res)) return httplib::Server::HandlerResponse::Handled;",
            1, "the pre-routing probe branch applies the /health rate limit and returns Handled");
     // The whole probe branch, contiguous: budget (refusal ends the request), then the body cap
     // (refusal ends the request), then the exempt-from-the-rest return. Being one contiguous
     // needle that must occur exactly once, it also fixes the order branch < budget < cap, so
     // no separate position comparison is needed.
     expect("if (yuzu::server::health::is_probe_path(req.path)) { "
-           "if (!yuzu::server::health::admit_probe_request(api_rate_limiter_, req, res)) "
-           "return httplib::Server::HandlerResponse::Handled; "
+           "if (!yuzu::server::health::admit_probe_request( client_key::limiter_for( "
+           "rate_limiters, false, client_key::is_reserved_peer(req.remote_addr, "
+           "client_key_cfg_)), req, res)) return httplib::Server::HandlerResponse::Handled; "
            "if (enforce_pre_auth_body_cap()) "
            "return httplib::Server::HandlerResponse::Handled; "
            "return httplib::Server::HandlerResponse::Unhandled; }",
