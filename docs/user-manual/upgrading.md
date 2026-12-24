@@ -69,6 +69,9 @@ device, and report why (details: [four-eyes.md](four-eyes.md#automations-that-st
   answers `403` with that reason. A check that only reads still runs.
 * **`/auto` Deploy.** A running deployment stages and runs nothing more and stays `running`;
   `GET /api/v1/deployments/{id}` and MCP `get_deployment` carry a new `four_eyes_hold` field.
+  **Schema:** the `deployment_run_store` schema runs migration 4 at the first start: a sequence and a
+  `claim_token` column on `deployment_device`, which ties a retried write to the claim it belongs
+  to. It only adds; there is no operator action.
 * **Bundles.** A bundle with such a step is refused before step one (listed so the five are in one
   place).
 * **Workflows.** A workflow with such a step is refused before step one, on every route,

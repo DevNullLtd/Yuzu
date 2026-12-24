@@ -6517,7 +6517,8 @@ message is `"remediation already in flight or retry cap reached for this
 policy"`.
 **Response (503):** either the four-eyes state could not be read (`error.reason`
 `four_eyes_state_unknown`, `retry_after_ms` 5000; nothing was sent or written, and a claim taken
-before the send found the state unreadable is released), the policy evaluator isn't wired ("policy evaluation
+before the send found the state unreadable is released; an operator who may not run the fix still gets
+its `403`, and a fix changed since its approval its `409`, first), the policy evaluator isn't wired ("policy evaluation
 not available"), the caller's visible devices could not be read (`error.reason`
 `visibility_unavailable`, `retry_after_ms` 5000; nothing was claimed), the caller authorisation
 could not be answered (`error.reason` `fix_instruction_authorization_unavailable`,
