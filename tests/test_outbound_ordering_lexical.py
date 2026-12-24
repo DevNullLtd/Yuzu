@@ -10,10 +10,11 @@ comment satisfies nothing and trips nothing. A source scan: it says nothing abou
 behavioural proof is test_outbound_request_store_ordering.cpp and the property test
 test_outbound_ordering_property.cpp.
 
-  1. `kOrderingBlockingStatesSql` is the one spelling of the blocking states. It is defined once in
-     outbound_request_store.hpp as `'pending','sending','retry_wait','needs_resolution','dead'`; no
-     other string literal of an outbound_* file lists those five states; the claim (`claim_next`),
-     the read of `blocked_by` (`get`) and migration 5 use the constant by name.
+  1. `kOrderingBlockingStatesSql` is the one live spelling of the blocking states. It is defined
+     once in outbound_request_store.hpp as `'pending','sending','retry_wait','needs_resolution',
+     'dead'`; the only other string literal of an outbound_* file that lists those five states is
+     migration 5's frozen copy, `kFrozenOrderingBlockingStatesSqlV5`, in outbound_request_store.cpp;
+     the claim (`claim_next`) and the read of `blocked_by` (`get`) use the constant by name.
   2. The claim's inner SELECT holds the ordering predicate: `r.ordering_key IS NULL OR NOT EXISTS`
      over the same connection, submitter and ordering key, an earlier position
      (`h.ordering_seq < r.ordering_seq`, strictly) and a state in the blocking list, between the
@@ -21,8 +22,10 @@ test_outbound_ordering_property.cpp.
   3. The prune expression does not let a keyed `dead` request through: `kPrunableAtSql` and
      `kPayloadDroppableAtSql` list the four ended states that never hold a key, and name `dead`
      once, only as `(state = 'dead' AND ordering_key IS NULL)`. The frozen copies migrations 3 and 4
-     applied are unchanged byte for byte, and each migration builds from its frozen copy, never from
-     the live constant.
+     applied are unchanged byte for byte. Migrations 3, 4 and 5 each build from their own frozen
+     copies only and name no live constant (`kPrunableAtSql`, `kPayloadDroppableAtSql`,
+     `kOrderingBlockingStatesSql`, `kCountsTowardCapSql`), and each of migration 5's four frozen
+     copies equals its live constant byte for byte today.
   4. No audit detail or log line formats the ordering key's value: in the arguments of a log call
      (`spdlog::`), an audit write or a format call, the name `ordering_key` appears only as a
      condition (`? :`) or as `.has_value()`.
@@ -50,7 +53,14 @@ PRUNABLE = "kPrunableAtSql"
 DROPPABLE = "kPayloadDroppableAtSql"
 FROZEN_V3 = "kFrozenPrunableAtSqlV3"
 FROZEN_V4 = "kFrozenPayloadDroppableAtSqlV4"
-FROZEN_V5 = ("kFrozenPrunableAtSqlV5", "kFrozenPayloadDroppableAtSqlV5")
+COUNTS_CONST = "kCountsTowardCapSql"
+FROZEN_V5 = ("kFrozenPrunableAtSqlV5", "kFrozenPayloadDroppableAtSqlV5",
+             "kFrozenOrderingBlockingStatesSqlV5", "kFrozenCountsTowardCapSqlV5")
+# Migration 5's frozen copy of each live constant it was built from, and the file that defines it.
+V5_PAIRS = (("kFrozenPrunableAtSqlV5", PRUNABLE), ("kFrozenPayloadDroppableAtSqlV5", DROPPABLE),
+            ("kFrozenOrderingBlockingStatesSqlV5", BLOCKING_CONST),
+            ("kFrozenCountsTowardCapSqlV5", COUNTS_CONST))
+LIVE_CONSTS = (PRUNABLE, DROPPABLE, BLOCKING_CONST, COUNTS_CONST)
 # The four ended states a request can be pruned or dropped in whatever its ordering key.
 UNKEYED_ENDED = {"delivered", "cancelled", "expired", "abandoned"}
 DEAD_UNKEYED = r"\(\s*state\s*=\s*'dead'\s+AND\s+ordering_key\s+IS\s+NULL\s*\)"
@@ -150,14 +160,14 @@ def check1(files):
         probs.append(f"{STORE_HPP}: {BLOCKING_CONST} is not the five blocking states "
                      "'pending','sending','retry_wait','needs_resolution','dead'")
     spellings = blocking_spellings(files)
-    if len(spellings) != 1 or spellings[0][0] != STORE_HPP:
+    if sorted(rel for rel, _ in spellings) != sorted([STORE_HPP, STORE_CPP]):
         where = ", ".join(rel for rel, _ in spellings) or "nowhere"
         probs.append(f"the blocking states are spelled {len(spellings)} time(s) ({where}); the one "
-                     f"spelling is {BLOCKING_CONST} in {STORE_HPP}")
+                     f"live spelling is {BLOCKING_CONST} in {STORE_HPP}, and the only other is "
+                     f"migration 5's frozen copy {FROZEN_V5[2]} in {STORE_CPP}")
     cpp = tokenize(files[STORE_CPP])
     for qualified, label in (("OutboundRequestStore::claim_next", "the claim"),
-                             ("OutboundRequestStore::get", "the read of blocked_by"),
-                             ("migration_v5_sql", "migration 5")):
+                             ("OutboundRequestStore::get", "the read of blocked_by")):
         body = method_body(cpp, qualified)
         if body is None:
             probs.append(f"{STORE_CPP}: no {qualified}() definition")
@@ -240,6 +250,23 @@ def builds_from_frozen(toks, fn, frozen_names, live_names):
     return probs
 
 
+def frozen_equals_live(hvalues, cvalues):
+    """Each of migration 5's frozen copies (in the .cpp) equals the live constant (in the .hpp)
+    byte for byte today. They are equal until a new migration recreates the index."""
+    probs = []
+    for frozen, live in V5_PAIRS:
+        old = cvalues.string_of(cvalues.defs.get(frozen, []))
+        new = hvalues.string_of(hvalues.defs.get(live, []))
+        if old is None:
+            probs.append(f"{STORE_CPP}: no {frozen} string constant")
+        elif new is None:
+            probs.append(f"{STORE_HPP}: no {live} string constant")
+        elif old != new:
+            probs.append(f"{STORE_CPP}: {frozen} is not equal to {live} byte for byte; the copy "
+                         "is pinned to the constant until a new migration recreates the index")
+    return probs
+
+
 def check3(files):
     hpp = tokenize(files[STORE_HPP])
     hdefs, htypes = const_defs(hpp)
@@ -250,9 +277,10 @@ def check3(files):
     probs = expression_problems(hvalues, PRUNABLE) + expression_problems(hvalues, DROPPABLE)
     probs += frozen_problems(cvalues, STORE_CPP, FROZEN_V3, CANON_V3)
     probs += frozen_problems(cvalues, STORE_CPP, FROZEN_V4, CANON_V4)
-    probs += builds_from_frozen(cpp, "migration_v3_sql", [FROZEN_V3], [PRUNABLE, DROPPABLE])
-    probs += builds_from_frozen(cpp, "migration_v4_sql", [FROZEN_V4], [PRUNABLE, DROPPABLE])
-    probs += builds_from_frozen(cpp, "migration_v5_sql", list(FROZEN_V5), [PRUNABLE, DROPPABLE])
+    probs += builds_from_frozen(cpp, "migration_v3_sql", [FROZEN_V3], list(LIVE_CONSTS))
+    probs += builds_from_frozen(cpp, "migration_v4_sql", [FROZEN_V4], list(LIVE_CONSTS))
+    probs += builds_from_frozen(cpp, "migration_v5_sql", list(FROZEN_V5), list(LIVE_CONSTS))
+    probs += frozen_equals_live(hvalues, cvalues)
     return probs
 
 
@@ -315,7 +343,7 @@ class RealTree(unittest.TestCase):
 
     def test_the_gate_reads_real_things(self):
         files = read_real()
-        self.assertEqual(len(blocking_spellings(files)), 1)
+        self.assertEqual(sorted(rel for rel, _ in blocking_spellings(files)), [STORE_CPP, STORE_HPP])
         cpp = tokenize(files[STORE_CPP])
         for fn in ("OutboundRequestStore::claim_next", "OutboundRequestStore::get",
                    "migration_v3_sql", "migration_v4_sql", "migration_v5_sql"):
@@ -356,10 +384,15 @@ class SelfTest(unittest.TestCase):
     # check 1
     def test_a_second_spelling_of_the_blocking_states_is_flagged(self):
         got = self.mutate(STORE_CPP, lambda t: t.replace(
-            "constexpr std::string_view kCountsTowardCapSql =",
+            "constexpr std::string_view kFrozenPrunableAtSqlV3 =",
             "constexpr std::string_view kOther = \"state IN ('pending','sending','retry_wait',"
-            "'needs_resolution','dead')\";\nconstexpr std::string_view kCountsTowardCapSql =", 1))
-        self.flagged(got, "spelled 2 time(s)")
+            "'needs_resolution','dead')\";\nconstexpr std::string_view kFrozenPrunableAtSqlV3 =",
+            1))
+        self.flagged(got, "spelled 3 time(s)")
+        got = self.mutate(STORE_CPP, lambda t: replace_after(
+            t, "kFrozenOrderingBlockingStatesSqlV5 =", "\"'pending','sending','retry_wait',"
+            "'needs_resolution','dead'\"", "\"'pending'\""))
+        self.flagged(got, "spelled 1 time(s)")
 
     def test_a_changed_blocking_list_is_flagged(self):
         for old, new in (("'needs_resolution','dead'\";", "'needs_resolution'\";"),
@@ -380,17 +413,53 @@ class SelfTest(unittest.TestCase):
             "std::string{\"'pending'\"}"))
         self.flagged(got, "the read of blocked_by")
 
-    def test_migration_five_not_using_the_constant_is_flagged(self):
+    def test_migration_five_not_building_from_its_frozen_copies_is_flagged(self):
+        for frozen, old in (("kFrozenOrderingBlockingStatesSqlV5",
+                             "sql += kFrozenOrderingBlockingStatesSqlV5;"),
+                            ("kFrozenCountsTowardCapSqlV5", "sql += kFrozenCountsTowardCapSqlV5;")):
+            got = self.mutate(STORE_CPP, lambda t, o=old: replace_after(
+                t, "std::string migration_v5_sql()", o, "sql += \"'pending'\";"))
+            self.flagged(got, f"migration_v5_sql() does not build from {frozen}")
+
+    def test_migration_five_reading_a_live_constant_is_flagged(self):
+        for live, old, new in (
+                (BLOCKING_CONST, "sql += kFrozenOrderingBlockingStatesSqlV5;",
+                 "sql += kOrderingBlockingStatesSql;"),
+                (COUNTS_CONST, "sql += kFrozenCountsTowardCapSqlV5;",
+                 "sql += kCountsTowardCapSql;")):
+            got = self.mutate(STORE_CPP, lambda t, o=old, n=new: replace_after(
+                t, "std::string migration_v5_sql()", o, n))
+            self.flagged(got, f"migration_v5_sql() names the live {live}")
+
+    def test_migration_three_or_four_reading_a_live_constant_is_flagged(self):
+        for fn, live in (("migration_v3_sql", BLOCKING_CONST), ("migration_v4_sql", COUNTS_CONST)):
+            got = self.mutate(STORE_CPP, lambda t, f=fn, n=live: replace_after(
+                t, "std::string " + f + "()", "std::string sql;", "std::string sql{" + n + "};"))
+            self.flagged(got, f"{fn}() names the live {live}")
+
+    def test_a_frozen_copy_that_drifted_from_its_constant_is_flagged(self):
+        # The constant changed and the copy did not (the case a later edit makes).
+        got = self.mutate(STORE_HPP, lambda t: replace_after(
+            t, "kCountsTowardCapSql =", "ordering_key IS NOT NULL", "ordering_key IS NULL"))
+        self.flagged(got, "kFrozenCountsTowardCapSqlV5 is not equal to kCountsTowardCapSql")
+        # The copy changed and the constant did not.
         got = self.mutate(STORE_CPP, lambda t: replace_after(
-            t, "std::string migration_v5_sql()", "sql += kOrderingBlockingStatesSql;",
-            "sql += \"'pending'\";"))
-        self.flagged(got, "migration 5")
+            t, "kFrozenCountsTowardCapSqlV5 =", "ordering_key IS NOT NULL", "ordering_key IS NULL"))
+        self.flagged(got, "kFrozenCountsTowardCapSqlV5 is not equal to kCountsTowardCapSql")
+        got = self.mutate(STORE_CPP, lambda t: replace_after(
+            t, "kFrozenOrderingBlockingStatesSqlV5 =", "'needs_resolution','dead'",
+            "'needs_resolution'"))
+        self.flagged(got, "kFrozenOrderingBlockingStatesSqlV5 is not equal to "
+                          "kOrderingBlockingStatesSql")
+        got = self.mutate(STORE_CPP, lambda t: replace_after(
+            t, "kFrozenPrunableAtSqlV5 =", "AND NOT audit_owed", "AND audit_owed"))
+        self.flagged(got, "kFrozenPrunableAtSqlV5 is not equal to kPrunableAtSql")
 
     def test_a_spelling_only_in_a_comment_is_not_flagged(self):
         got = self.mutate(STORE_CPP, lambda t: t.replace(
-            "constexpr std::string_view kCountsTowardCapSql =",
+            "constexpr std::string_view kFrozenPrunableAtSqlV3 =",
             "// the list is 'pending','sending','retry_wait','needs_resolution','dead'\n"
-            "constexpr std::string_view kCountsTowardCapSql =", 1))
+            "constexpr std::string_view kFrozenPrunableAtSqlV3 =", 1))
         self.assertEqual(got, [])
 
     # check 2

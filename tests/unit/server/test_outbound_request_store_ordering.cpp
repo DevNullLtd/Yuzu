@@ -285,6 +285,36 @@ TEST_CASE("request store[pg]: migration v5 adds the ordering key, its position a
                   "'request_submitter_queue_idx') AND indexdef LIKE '%ordering_key%'") == "3");
 }
 
+TEST_CASE("request store[pg]: migration v5's frozen texts equal the live constants today",
+          "[pg][outbound_request][outbound_ordering]") {
+    // Migration 5 builds its claim index and its per-submitter queue index from frozen copies of
+    // kOrderingBlockingStatesSql and kCountsTowardCapSql, so a later edit of a constant cannot
+    // change the text it recorded. Until a new migration recreates an index, the copy and the
+    // constant stay equal: an index built here from the constant has the predicate the migration's
+    // index has.
+    Fixture f;
+    f.sql("CREATE INDEX scratch_block_idx ON outbound_request_store.request "
+          "(connection_id, submitter, ordering_key, ordering_seq) "
+          "WHERE ordering_key IS NOT NULL AND state IN (" +
+          std::string{kOrderingBlockingStatesSql} + ")");
+    f.sql("CREATE INDEX scratch_queue_idx ON outbound_request_store.request (submitter) WHERE " +
+          std::string{kCountsTowardCapSql});
+    const auto predicate = [&](const std::string& index) {
+        return f.value("SELECT pg_get_expr(i.indpred, i.indrelid) FROM pg_index i JOIN pg_class x "
+                       "ON x.oid = i.indexrelid JOIN pg_namespace n ON n.oid = x.relnamespace "
+                       "WHERE n.nspname = 'outbound_request_store' AND x.relname = '" +
+                       index + "'");
+    };
+    const std::string block = predicate("request_ordering_block_idx");
+    const std::string queue = predicate("request_submitter_queue_idx");
+    REQUIRE_FALSE(block.empty());
+    REQUIRE_FALSE(queue.empty());
+    CHECK(block == predicate("scratch_block_idx"));
+    CHECK(queue == predicate("scratch_queue_idx"));
+    // The two predicates differ from each other, so the equalities above are not vacuous.
+    CHECK(block != queue);
+}
+
 TEST_CASE("request store[pg]: the table refuses a bad ordering key and a key without its position",
           "[pg][outbound_request][outbound_ordering]") {
     Fixture f;

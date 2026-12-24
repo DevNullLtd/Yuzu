@@ -145,8 +145,9 @@ leader and are dropped by a restart or a change of leader. The
 - A pack change after a request is queued ends the request `dead`; resubmitting with the same
   caller key then conflicts, so use a new key. A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key
   for 210 days after it ended (see "Data kept").
-- A `dead` request with an ordering key keeps its row and holds queue capacity until an operator cancels
-  it; it counts toward the queue caps like a request in `needs_resolution`.
+- A `dead` request with an ordering key keeps its row until an operator cancels it, and counts toward its
+  submitter's own queue cap (2,500) until then. It does not count toward the global request cap or the
+  body-byte cap, so one submitter's unreleased keyed `dead` requests fill only that submitter's own cap.
 - One outbound pack ships ([ServiceNow](../outbound-servicenow-pack.md): create an incident, or create a
   normal change request; only normal changes are supported). Data leaves only when an account holding `OutboundConnection:Write`
   creates a connection that allows one of its definitions and a local account holding

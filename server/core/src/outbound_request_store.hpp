@@ -80,12 +80,24 @@ namespace yuzu::server::outbound {
 /// submitter and ordering key is not claimed while an earlier one is in any of them. `dead` and
 /// `needs_resolution` are in the list because neither is final for ordering: an operator ends them
 /// (a release, a resolution or, later, a replay), and until then the key is held. The one spelling
-/// of the list: the claim, the `blocked_by` read and the partial index of migration 5 take it from
-/// here, as a comma-separated list of quoted state names to put between parentheses. Migration 5
-/// reads it too, so a change to the list changes that migration's text: keep a frozen copy there
-/// first, as for the two expressions below.
+/// of the list: the claim and the `blocked_by` read take it from here, as a comma-separated list of
+/// quoted state names to put between parentheses. Migration 5 built its partial index from a frozen
+/// copy of this text and does not read this constant, so a later change here cannot move the
+/// recorded hash of that migration; a later change needs a new migration that recreates the index.
+/// A test pins the copy to this text today.
 inline constexpr const char* kOrderingBlockingStatesSql =
     "'pending','sending','retry_wait','needs_resolution','dead'";
+
+/// The rows the queue count reads: the four queued states and a `dead` request that carries an
+/// ordering key (it holds its key, and is never pruned, until an operator releases it). The four
+/// queued states count toward the global count cap, the global byte cap and their submitter's own
+/// cap; an unreleased keyed `dead` request counts toward its own submitter's cap only; an unkeyed
+/// `dead` request counts toward none. Migration 5 built the per-submitter partial index from a
+/// frozen copy of this text, which serves the per-submitter count as it is, and does not read this
+/// constant (same rule as above); a test pins the copy to this text today.
+inline constexpr const char* kCountsTowardCapSql =
+    "state IN ('pending','sending','retry_wait','needs_resolution') "
+    "OR (state = 'dead' AND ordering_key IS NOT NULL)";
 
 /// The retention timestamp of a `request` row, as SQL over its own columns, in milliseconds since
 /// the epoch of the database's clock: the last change (`updated_at`, authored by the database) of
@@ -159,8 +171,8 @@ public:
     /// final state, read in the same statement); otherwise a new `pending` request is inserted
     /// unless the queue is over its cap (QueueFull). A request with an ordering key takes the next
     /// `ordering_seq` in the same transaction, under the enqueue lock. A keyed `dead` request
-    /// counts toward the global and the per-submitter cap until it is released, as
-    /// `needs_resolution` does. Busy when the enqueue lock or a statement waited past its bound;
+    /// counts toward its own submitter's cap until it is released, and toward neither the global
+    /// count cap nor the global byte cap (the four queued states count toward all three). Busy when the enqueue lock or a statement waited past its bound;
     /// DbError when a statement failed or the answer of the insert or the COMMIT is not known (read
     /// the request to see whether it was stored).
     [[nodiscard]] Result<EnqueueOutcome> enqueue(const NewRequest& request);

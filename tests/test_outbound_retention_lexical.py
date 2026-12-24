@@ -760,10 +760,11 @@ def migration_v5_problems(toks):
              "the per-submitter queue index")):
         if want not in sql:
             found.append(f"{STORE_CPP}: {V5_FN}() does not have {what}")
-    for ident, what in (("kOrderingBlockingStatesSql", "the claim index's state list"),
-                        ("kCountsTowardCapSql", "the per-submitter queue index's predicate")):
+    for ident, what in (("kFrozenOrderingBlockingStatesSqlV5", "the claim index's state list"),
+                        ("kFrozenCountsTowardCapSqlV5", "the per-submitter queue index's predicate")):
         if ident not in names:
-            found.append(f"{STORE_CPP}: {V5_FN}() does not take {what} from {ident}")
+            found.append(f"{STORE_CPP}: {V5_FN}() does not take {what} from its frozen copy "
+                         f"{ident}")
     return found
 
 
@@ -1117,6 +1118,9 @@ namespace yuzu::server::outbound {
 /// The blocking states.
 inline constexpr const char* kOrderingBlockingStatesSql =
     "'pending','sending','retry_wait','needs_resolution','dead'";
+inline constexpr const char* kCountsTowardCapSql =
+    "state IN ('pending','sending','retry_wait','needs_resolution') "
+    "OR (state = 'dead' AND ordering_key IS NOT NULL)";
 /// The prune expression.
 inline constexpr const char* kPrunableAtSql =
     "CASE WHEN (state IN ('delivered','cancelled','expired','abandoned') "
@@ -1156,7 +1160,9 @@ constexpr std::string_view kFrozenPayloadDroppableAtSqlV5 =
     "OR (state = 'dead' AND ordering_key IS NULL)) "
     "AND payload_dropped_at IS NULL "
     "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
-constexpr std::string_view kCountsTowardCapSql =
+constexpr std::string_view kFrozenOrderingBlockingStatesSqlV5 =
+    "'pending','sending','retry_wait','needs_resolution','dead'";
+constexpr std::string_view kFrozenCountsTowardCapSqlV5 =
     "state IN ('pending','sending','retry_wait','needs_resolution') "
     "OR (state = 'dead' AND ordering_key IS NOT NULL)";
 std::string migration_v3_sql() {
@@ -1194,7 +1200,7 @@ std::string migration_v5_sql() {
            "CREATE INDEX request_ordering_block_idx ON request "
            "(connection_id, submitter, ordering_key, ordering_seq) "
            "WHERE ordering_key IS NOT NULL AND state IN (";
-    sql += kOrderingBlockingStatesSql;
+    sql += kFrozenOrderingBlockingStatesSqlV5;
     sql += ");";
     sql += "DROP INDEX IF EXISTS request_prune_idx;"
            "CREATE INDEX request_prune_idx ON request ((" +
@@ -1204,7 +1210,7 @@ std::string migration_v5_sql() {
            droppable + ")) WHERE (" + droppable + ") IS NOT NULL;";
     sql += "DROP INDEX IF EXISTS request_submitter_queue_idx;"
            "CREATE INDEX request_submitter_queue_idx ON request (submitter) WHERE ";
-    sql += kCountsTowardCapSql;
+    sql += kFrozenCountsTowardCapSqlV5;
     sql += ";";
     return sql;
 }
@@ -1842,13 +1848,13 @@ class SelfTest(unittest.TestCase):
                 ("(connection_id, submitter, ordering_key, ordering_seq)", "(connection_id, ordering_key, ordering_seq)"),
                 ("(connection_id, submitter, ordering_key, ordering_seq)", "(ordering_key, ordering_seq)"),
                 ("WHERE ordering_key IS NOT NULL AND state IN (", "WHERE state IN ("),
-                ("    sql += kOrderingBlockingStatesSql;\n", '    sql += "\'pending\'";\n'),
+                ("    sql += kFrozenOrderingBlockingStatesSqlV5;\n", '    sql += "\'pending\'";\n'),
                 ("DROP INDEX IF EXISTS request_prune_idx;", ""),
                 ("DROP INDEX IF EXISTS request_payload_drop_idx;", ""),
                 ("DROP INDEX IF EXISTS request_submitter_queue_idx;", ""),
                 ("CREATE INDEX request_submitter_queue_idx ON request (submitter) WHERE ",
                  "CREATE INDEX request_submitter_queue_idx ON request (submitter) WHERE true OR "),
-                ("    sql += kCountsTowardCapSql;\n", '    sql += "state = \'pending\'";\n')):
+                ("    sql += kFrozenCountsTowardCapSqlV5;\n", '    sql += "state = \'pending\'";\n')):
             m = dict(self.good)
             self.assertEqual(GOOD_STORE_CPP.count(old), 1, old)
             m[sc] = GOOD_STORE_CPP.replace(old, new)

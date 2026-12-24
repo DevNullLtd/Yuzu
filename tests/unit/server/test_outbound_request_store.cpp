@@ -1996,7 +1996,7 @@ TEST_CASE("request store[pg]: a write refreshes the queued gauges and leaves the
     CHECK(f.metrics.gauge("yuzu_server_outbound_queue_bytes").value() == 40);
 }
 
-// --- PR 2.3: a keyed dead request counts toward the queue caps
+// --- PR 2.3: a keyed dead request counts toward its own submitter's queue cap only
 // ------------------------------------
 
 namespace {
@@ -2019,34 +2019,36 @@ std::string bulk_insert_keyed_dead(std::int64_t n, std::int64_t body_bytes,
 
 } // namespace
 
-TEST_CASE("request store[pg]: a keyed dead request counts toward the global cap until released",
+TEST_CASE("request store[pg]: a keyed dead request does not count toward the global request cap",
           "[pg][outbound_request][outbound_ordering]") {
+    // Four submitters, each at its own cap with unreleased keyed dead requests: as many rows as the
+    // global request cap, none of them queued work.
+    const std::vector<std::string> submitters{"alice", "carol", "dave", "erin"};
+    static_assert(4 * kMaxQueuedPerSubmitter >= kMaxQueuedRequests);
     Fixture f;
-    // One short of the cap: a request still fits, and then the queue is full.
-    f.sql(bulk_insert_keyed_dead(kMaxQueuedRequests - 1, 1, "alice"));
+    for (const auto& who : submitters)
+        f.sql(bulk_insert_keyed_dead(kMaxQueuedPerSubmitter, 1, who));
+    // Each of them is refused for its own cap, and another submitter still fits.
+    for (const auto& who : submitters)
+        CHECK(error_of(f.store->has_room(who, 1)) == Err::QueueFull);
     CHECK(f.store->has_room("bob", 1).value());
-    const auto fits = f.store->enqueue(make("fits", "bob"));
-    REQUIRE(fits.has_value());
-    CHECK(error_of(f.store->has_room("bob", 1)) == Err::QueueFull);
-    CHECK(error_of(f.store->enqueue(make("full", "bob"))) == Err::QueueFull);
-    // Releasing one head (the operator cancel) frees its place.
-    const std::string head =
-        f.value("SELECT id::text FROM outbound_request_store.request WHERE ordering_key = 'cap-1'");
-    const auto released = f.store->cancel(head);
-    REQUIRE(released.has_value());
-    REQUIRE(released->applied);
-    CHECK(f.store->has_room("bob", 1).value());
-    CHECK(f.store->enqueue(make("fits-again", "bob")).has_value());
+    CHECK(f.store->enqueue(make("fits", "bob")).has_value());
+    // The control: the same number of queued requests does fill the global cap.
+    Fixture g;
+    for (const auto& who : submitters)
+        g.sql(bulk_insert(kMaxQueuedPerSubmitter, "pending", 1, who));
+    CHECK(error_of(g.store->has_room("bob", 1)) == Err::QueueFull);
+    CHECK(error_of(g.store->enqueue(make("full", "bob"))) == Err::QueueFull);
 }
 
-TEST_CASE("request store[pg]: a keyed dead request counts toward the per-submitter cap, and only "
-          "that submitter's",
+TEST_CASE("request store[pg]: a keyed dead request counts toward its own submitter's cap, and only "
+          "that submitter's, until released",
           "[pg][outbound_request][outbound_ordering]") {
     Fixture f;
     f.sql(bulk_insert_keyed_dead(kMaxQueuedPerSubmitter, 1, "alice"));
     CHECK(error_of(f.store->enqueue(make("mine"))) == Err::QueueFull);
     CHECK(error_of(f.store->has_room("alice", 1)) == Err::QueueFull);
-    // Another submitter is under the same global count and still fits.
+    // Another submitter is not affected and still fits.
     CHECK(f.store->has_room("bob", 1).value());
     CHECK(f.store->enqueue(make("bobs", "bob")).has_value());
     // Releasing one of her heads makes room for one more request of hers.
@@ -2056,16 +2058,22 @@ TEST_CASE("request store[pg]: a keyed dead request counts toward the per-submitt
     CHECK(f.store->enqueue(make("mine-now")).has_value());
 }
 
-TEST_CASE("request store[pg]: a keyed dead request's bytes count toward the byte cap",
+TEST_CASE("request store[pg]: a keyed dead request's bytes do not count toward the byte cap",
           "[pg][outbound_request][outbound_ordering]") {
+    // Bytes of a keyed dead request that would fill the byte cap if they counted.
     Fixture f;
     f.sql(bulk_insert_keyed_dead(1, kMaxQueuedBytes - 100, "other"));
-    CHECK(f.store->has_room("alice", 100).value());
-    CHECK(error_of(f.store->has_room("alice", 101)) == Err::QueueFull);
-    // The same bytes in an unkeyed dead request are not counted.
+    CHECK(f.store->has_room("alice", 101).value());
+    CHECK(f.store->has_room("alice", static_cast<std::int32_t>(kMaxQueuedBytes / 2)).value());
+    // The control: the same bytes in a queued request are counted.
     Fixture g;
-    g.sql(bulk_insert(1, "dead", kMaxQueuedBytes - 100, "other"));
-    CHECK(g.store->has_room("alice", 101).value());
+    g.sql(bulk_insert(1, "pending", kMaxQueuedBytes - 100, "other"));
+    CHECK(g.store->has_room("alice", 100).value());
+    CHECK(error_of(g.store->has_room("alice", 101)) == Err::QueueFull);
+    // The same bytes in an unkeyed dead request are not counted either.
+    Fixture h;
+    h.sql(bulk_insert(1, "dead", kMaxQueuedBytes - 100, "other"));
+    CHECK(h.store->has_room("alice", 101).value());
 }
 
 TEST_CASE("request store[pg]: an ended request that never blocked a key does not count toward "

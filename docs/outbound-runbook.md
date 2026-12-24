@@ -214,8 +214,9 @@ If you need the work done before the requests that waited, cancel those waiting 
 them again in the order you want.
 
 A keyed `dead` request that nobody releases keeps its row and its variable values at any age and counts
-toward the queue caps (10,000, and 2,500 for its submitter), so release them: a submitter with many
-unreleased keyed `dead` requests will see `queue_full` refusals.
+toward its submitter's own queue cap (2,500) and toward neither the global 10,000 nor the 64 MiB, so
+release them: a submitter with many unreleased keyed `dead` requests will see `queue_full` refusals for
+its own submits, and other submitters are not affected by them.
 
 ## Cancel
 
@@ -600,8 +601,9 @@ still owed is kept until it is written), and the audit rows already written for 
   order at the vendor while an earlier attempt may still be in flight (the vendor can act on a request
   whose outcome was unknown after you resolve it). Two submitters' requests are not ordered against each
   other.
-- An unreleased keyed `dead` request, like a request in `needs_resolution`, holds queue capacity and keeps
-  its row and variable values until an operator cancels it.
+- An unreleased keyed `dead` request keeps its row and variable values until an operator cancels it, and
+  holds its own submitter's share of the queue cap (not the global count or byte cap); one submitter's
+  unreleased keyed `dead` requests fill only that submitter's own cap.
 - A blocked key has no metric or alert of its own in this release; use the single get (`blocked_by`).
 - `needs_resolution` requests hold queue capacity until an operator acts. Nothing resolves them
   automatically.

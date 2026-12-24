@@ -228,8 +228,9 @@ request that needs an operator ([runbook](outbound-runbook.md#a-key-is-blocked))
 **Digest and refusal.** The ordering key is part of the payload the caller key is bound to (see
 [Caller key and deduplication](#caller-key-and-deduplication)). A bad ordering key is refused as
 `bad_ordering_key` (`400` over REST, an invalid-params error over MCP) with a fixed message that never
-repeats the value. The submit's audit rows say whether a key was given (`ordered=true` or `false`), never
-its value.
+repeats the value. The live `success` row of a submit says whether a key was given (`ordered=true` or
+`ordered=false`), never its value; the `attempted` and `failure` rows and a row the reconciler writes later
+do not carry it.
 
 ## Cancel and resolve
 
@@ -299,13 +300,17 @@ the mitigation is to contact the administrator of the platform).
 
 One global cap, plus a bound of 2,500 queued requests per submitter (one submitter cannot take the whole queue): at most 10,000 requests in `pending`, `sending`,
 `retry_wait` or `needs_resolution`, holding at most 64 MiB of rendered body bytes. A `dead` request that
-has an ordering key and has not been released also counts toward the 10,000, the per-submitter 2,500 and
-the 64 MiB, as a request in `needs_resolution` does: it keeps the key blocked, so it is not allowed to pile up without
-limit. A submit over
-the cap is refused as `queue_full` (retry after 30 seconds). A request waiting for an operator
-holds capacity until an operator cancels, resolves or abandons it, and so does an unreleased keyed
-`dead` request until an operator cancels it. A request that waits behind its key counts like any other
-queued request. The cap check and the insert run under one advisory lock,
+has an ordering key and has not been released also counts toward its own submitter's 2,500, and toward
+neither the 10,000 nor the 64 MiB: it keeps the key blocked, so a submitter is not allowed to pile
+them up without limit, but it is not work the sender still has to do, so it does not take room from
+other submitters. A `dead` request without an ordering key counts toward none of the three. A submit
+over the cap is refused as `queue_full` (retry after 30 seconds). A request waiting for an operator
+holds capacity until an operator cancels, resolves or abandons it. An unreleased keyed
+`dead` request holds its submitter's share until an operator cancels it. A request that waits behind its
+key counts like any other queued request. A design limit: one submitter's unreleased keyed `dead`
+requests fill only that submitter's own cap, so the submitter is then refused `queue_full` until an
+operator releases some; the total number of such rows is bounded per submitter, not globally.
+The cap check and the insert run under one advisory lock, The cap check and the insert run under one advisory lock,
 so the cap is never exceeded by concurrent submits; the cost is that submits take turns, which is
 acceptable for the rate of an administrator-only queue. A submit that cannot get the lock or run
 its statements within 2 and 5 seconds is refused as `busy`.
@@ -472,8 +477,8 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   new caller key. Until a release that can send a `dead` request again, the only way to release a keyed
   `dead` request is to cancel it.
 - **An ordering key can be blocked for a long time.** A keyed `dead` or `needs_resolution` request holds
-  its key until an operator acts, with no limit of age, and each request held by it counts toward the
-  queue caps. Requests queued behind it keep their own lifetime and end `expired` when it passes. No
+  its key until an operator acts, with no limit of age, and each keyed `dead` request counts toward its
+  submitter's own queue cap. Requests queued behind it keep their own lifetime and end `expired` when it passes. No
   metric or alert in this release reports a blocked key: a request held back for its key is still due,
   so it counts in `yuzu_server_outbound_oldest_due_age_seconds`, and when nothing else is claimed the
   sample alert `YuzuOutboundSenderStalled` can fire (see the [runbook](outbound-runbook.md#a-key-is-blocked)).
@@ -497,8 +502,8 @@ colon).
 
 A submit writes `outbound.request.submit` rows: `attempted` first, then `success` or `failure`.
 The detail names the connection id, pack, definition and the first 16
-characters of the payload digest, whether an ordering key was given (`ordered=true` or `ordered=false`, never the key), the surface (`rest` or `mcp`), the id of the API token and the approval id when there are any, and, on
-success, the state and whether the request already existed. The principal on the row is cut to 128 bytes. A submit refused before it is stored by the route (a federated principal, a malformed body) writes one `denied` row. It never holds a
+characters of the payload digest, the surface (`rest` or `mcp`), the id of the API token and the approval id when there are any, and, on
+success, the state, whether the request already existed, whether a caller key was given (`keyed`) and whether an ordering key was given (`ordered=true` or `ordered=false`, never the key). Only the live `success` row carries `ordered`: the `attempted` and `failure` rows and a row the reconciler writes later do not. The principal on the row is cut to 128 bytes. A submit refused before it is stored by the route (a federated principal, a malformed body) writes one `denied` row. It never holds a
 variable value or the caller key (only whether there was one).
 
 ## Start-up and observability

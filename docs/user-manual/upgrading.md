@@ -316,8 +316,9 @@ and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this b
   plain (not concurrent) builds, so writes to `request` wait until the migration commits; this release
   supports fresh databases only (see "Deployment contract (hard cutover)" in the Forensics section of this
   page), where the table is small. Existing rows have no key and no sequence number, so they are unkeyed and
-  behave as before. The server checks at start that the columns, the sequence, the checks and the indexes
-  exist and refuses to start without them.
+  behave as before. The server checks at start that the two columns, the sequence, the check that either both or neither
+  are set, and the indexes exist and refuses to start without them. It does not check the column's own
+  character and length check on the key; the server refuses a bad key before it is stored.
 - **Rollback and older builds:** the schema change is one-way. Migration 5 has no down-migration. A build
   without migration 5 cannot be used with a version 5 database: it is not supported (see "Deployment
   contract (hard cutover)" in the Forensics section of this page). Such a build does not refuse to start,
@@ -327,9 +328,11 @@ and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this b
 - **Retention:** a `dead` request that has an ordering key keeps its row and its variable values at any age
   until an operator cancels it; the other ended states, and a `dead` request without a key, are removed and
   deleted at 30 and 180 days as before. Once cancelled, a keyed request ages like the other ended states.
-- **Queue caps:** a `dead` request that has an ordering key and has not been cancelled counts toward the
-  global queue cap (10,000), the per-submitter cap (2,500) and the 64 MiB body-byte cap, as a request in `needs_resolution` does, until
-  an operator cancels it. Cancel unreleased keyed `dead` requests you no longer need.
+- **Queue caps:** a `dead` request that has an ordering key and has not been cancelled counts toward its
+  submitter's own cap (2,500) until an operator cancels it, and toward neither the global queue cap
+  (10,000) nor the 64 MiB body-byte cap, which still count only the four queued states. One submitter's
+  unreleased keyed `dead` requests therefore fill only that submitter's own cap. Cancel unreleased keyed
+  `dead` requests you no longer need.
 - **Cancel:** `POST /api/v1/outbound/requests/{id}/cancel` and the MCP tool `cancel_outbound_request` now
   also accept a `dead` request that has an ordering key (it moves to `cancelled`, keeps its `outcome`, and
   releases the key). The permission, MFA step-up, approval ticket and audit are unchanged. A `dead` request
@@ -339,7 +342,8 @@ and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this b
   without an ordering key has the payload digest it had before. The single get gains `has_ordering_key` and
   `blocked_by`. These are additions: no route or tool is added, renamed or removed, and a field a client does
   not read is ignored.
-- **Audit:** the `outbound.request.submit` rows gain `ordered=true` or `ordered=false` in their detail. The
+- **Audit:** the live `success` row of `outbound.request.submit` gains `ordered=true` or `ordered=false` in its
+  detail (the `attempted` and `failure` rows and a reconciled row do not carry it). The
   key itself is never written to an audit row, a log line, a metric or the view.
 - **Metrics and alerts:** none are added. A request held back by its key is still due, so it counts in
   `yuzu_server_outbound_oldest_due_age_seconds`, and `YuzuOutboundSenderStalled` can fire when nothing else

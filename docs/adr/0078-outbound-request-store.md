@@ -206,21 +206,28 @@ residual of ADR-0079), and two submitters' requests for one record are not order
    expressions stay row-local, so they remain valid index expressions. Migration 5 drops and recreates
    `request_prune_idx` and `request_payload_drop_idx` for the new expressions; migrations 3 and 4 keep their
    frozen literal text.
-6. **An unreleased keyed `dead` request counts toward the queue caps.** The global cap and the per-submitter
-   cap, and the body-byte cap, count `dead` rows with an ordering key as they count `needs_resolution`. Without it, a holder of
-   the submit permission could add unprunable rows without limit, one fresh key per rejected request. The
-   per-submitter queue index is recreated in migration 5 to match.
+6. **An unreleased keyed `dead` request counts toward its own submitter's queue cap only.** The
+   per-submitter cap counts `dead` rows with an ordering key as it counts the four queued states; the
+   global count cap and the body-byte cap count the four queued states only, as before, so the queue
+   gauges, the 80 percent alert and their texts stay true. Without a count, a holder of the submit
+   permission could add unprunable rows without limit, one fresh key per rejected request; counting them
+   against the submitter's own cap bounds that without letting one submitter's rows take room from the
+   others. A design limit: the rows are bounded per submitter, not globally. The per-submitter queue
+   index is recreated in migration 5 to match.
 7. **The key is part of the payload digest.** It is appended to the digest input only when present, so every
    unkeyed digest, stored row and dedup record is byte-identical to before. The same caller key with a
    different ordering key is a `key_conflict`, and an MCP approval is bound to the key. The view shows
    `has_ordering_key` and, for a waiting request, `blocked_by` (the id of the earliest blocking request,
-   always the same submitter's); the key value is never shown, and audit details say `ordered=true` or
+   always the same submitter's); the key value is never shown, and the live `success` submit audit row says `ordered=true` or
    `ordered=false`, never the key.
 8. **Migration 5** creates the sequence and adds the nullable `ordering_key` and `ordering_seq` columns,
    their checks (key charset and length; both or neither), the unique index on `ordering_seq` and the
    blocking-state partial index, and recreates the three indexes above. Existing rows have no key and no
-   number. The store's probe refuses to open a schema without the columns, the sequence, the checks or the
-   indexes.
+   number. The store's probe refuses to open a schema without the two columns, the sequence, the named
+   check that both or neither of the key and the number are set (validated), the unique index on
+   `ordering_seq`, the claim index (valid, four columns, a predicate present) or the three recreated
+   indexes with the ordering predicate. It does not probe the key's character and length check, nor
+   which predicate the claim index has; the C++ validators refuse a bad key before the insert.
 
 Alternatives rejected:
 
@@ -237,5 +244,5 @@ Alternatives rejected:
 
 Accepted limits: a key blocked by `dead` or `needs_resolution` stays blocked until an operator acts, and its
 later requests expire at their lifetime; an unreleased keyed `dead` request keeps its row and its variable
-values at any age and holds queue capacity; no metric or alert names a blocked key; ordering is within one
+values at any age and holds its submitter's share of the queue cap; no metric or alert names a blocked key; ordering is within one
 connection and one submitter only.

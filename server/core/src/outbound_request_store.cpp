@@ -180,11 +180,14 @@ constexpr std::string_view kFrozenPayloadDroppableAtSqlV5 =
     "AND payload_dropped_at IS NULL "
     "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
 
-/// What counts toward the queue caps: the four queued states and a `dead` request that carries an
-/// ordering key (it holds its key, and is never pruned, until an operator releases it). The count
-/// behind the caps (kCapSql) and the per-submitter partial index of migration 5 use this one text,
-/// so the index's predicate is the count's predicate.
-constexpr std::string_view kCountsTowardCapSql =
+/// The texts of `kOrderingBlockingStatesSql` and `kCountsTowardCapSql` as migration 5 applies them,
+/// frozen on the same terms: the claim index's state list and the per-submitter queue index's
+/// predicate. A test pins each copy to its constant today (the index each one built has the same
+/// predicate as one built from the constant); a later change to a constant needs a new migration
+/// that recreates the index, and leaves these two alone.
+constexpr std::string_view kFrozenOrderingBlockingStatesSqlV5 =
+    "'pending','sending','retry_wait','needs_resolution','dead'";
+constexpr std::string_view kFrozenCountsTowardCapSqlV5 =
     "state IN ('pending','sending','retry_wait','needs_resolution') "
     "OR (state = 'dead' AND ordering_key IS NOT NULL)";
 
@@ -193,8 +196,9 @@ constexpr std::string_view kCountsTowardCapSql =
 /// unique index on the sequence number, the partial index the claim's "is an earlier request of
 /// this key still holding it" probe reads, and the three indexes that follow a changed predicate,
 /// recreated: the prune and the payload-drop index (from the frozen copies of the constants, which
-/// now keep a keyed `dead` request) and the per-submitter queue index (from the text of the queue
-/// cap, and the blocking-state list of the claim index, both read from their one spelling).
+/// now keep a keyed `dead` request) and the per-submitter queue index (from the frozen copy of the
+/// text of the queue cap). The claim index's state list is a frozen copy too. Nothing here reads a
+/// live constant, so no later edit of one moves the recorded hash of this migration.
 /// Existing rows get NULL in both columns: no key, behaviour unchanged. `IF EXISTS` on the drops
 /// only so that a store whose older index is already gone ends with the new one.
 std::string migration_v5_sql() {
@@ -212,7 +216,7 @@ std::string migration_v5_sql() {
            "CREATE INDEX request_ordering_block_idx ON request "
            "(connection_id, submitter, ordering_key, ordering_seq) "
            "WHERE ordering_key IS NOT NULL AND state IN (";
-    sql += kOrderingBlockingStatesSql;
+    sql += kFrozenOrderingBlockingStatesSqlV5;
     sql += ");";
     sql += "DROP INDEX IF EXISTS request_prune_idx;"
            "CREATE INDEX request_prune_idx ON request ((" +
@@ -222,7 +226,7 @@ std::string migration_v5_sql() {
            droppable + ")) WHERE (" + droppable + ") IS NOT NULL;";
     sql += "DROP INDEX IF EXISTS request_submitter_queue_idx;"
            "CREATE INDEX request_submitter_queue_idx ON request (submitter) WHERE ";
-    sql += kCountsTowardCapSql;
+    sql += kFrozenCountsTowardCapSqlV5;
     sql += ";";
     return sql;
 }
@@ -731,13 +735,19 @@ bool statement_failed(const pg::PgResult& res, const char* step, Error& fault) {
     return false;
 }
 
-/// The queue count under the caps: the queued requests, their rendered bytes and the queued
-/// requests of one submitter ($1). One statement, so the three figures agree. A queued request is
-/// one in kCountsTowardCapSql: the four queued states and a `dead` request that carries an ordering
-/// key, which holds its key (and its payload) until an operator releases it.
+/// The queue count under the caps: the queued requests, their rendered bytes and the requests of
+/// one submitter ($1) that count toward its own cap. One statement, so the three figures agree.
+/// The rows read are those of kCountsTowardCapSql: the four queued states and a `dead` request that
+/// carries an ordering key, which holds its key (and its payload) until an operator releases it.
+/// The global count and the byte sum are over the four queued states only (`state <> 'dead'` here,
+/// since the rows read hold no other state): an unreleased keyed `dead` request is not work the
+/// sender still has to do, so it counts toward its own submitter's cap and nothing else. An unkeyed
+/// `dead` request is not read at all. The per-submitter count takes every row read for that
+/// submitter.
 const std::string& cap_sql() {
     static const std::string sql =
-        "SELECT count(*), COALESCE(sum(body_bytes), 0), "
+        "SELECT count(*) FILTER (WHERE state <> 'dead'), "
+        "COALESCE(sum(body_bytes) FILTER (WHERE state <> 'dead'), 0), "
         "count(*) FILTER (WHERE submitter = $1) FROM outbound_request_store.request WHERE " +
         std::string{kCountsTowardCapSql};
     return sql;
