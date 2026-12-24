@@ -324,11 +324,12 @@ public:
 
         // Torn-read guard: the Baseline must still exist after the member, assignment, rule and
         // census reads, and its `updated_at` and `deployed_at` must be unchanged
-        // (`updated_at` moves strictly forward on every write of the row or its members). A Baseline edited or re-deployed while the detail was being read could
-        // pair its new record with members read under the old one, so that answers a retryable
-        // degrade. Not seen: the BaselineStore::remove_rule_everywhere /
-        // remove_group_everywhere cascade deletes (they never touch `updated_at`). The detail is
-        // built from this re-read row, the latest the read saw.
+        // (`updated_at` moves strictly forward on every write of the row or its members). A
+        // Baseline edited or re-deployed while the detail was being read could pair its new record
+        // with members read under the old one, so that answers a retryable degrade. Not seen: the
+        // BaselineStore::remove_rule_everywhere / remove_group_everywhere cascade deletes (they
+        // never touch `updated_at`). The detail is built from this re-read row, the latest the
+        // read saw.
         store_ok = true;
         auto b2 = baseline_store_->get_baseline(baseline_id, &store_ok);
         if (!b2) {
