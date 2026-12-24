@@ -186,6 +186,27 @@ def _group_members(pgid: int) -> str:
     return "; ".join(sorted(members)[:20]) or "none"
 
 
+def _syncs_the_stub_cannot_shadow(script: str) -> list[int]:
+    """Lines of a shell script that name `sync` in any form but a bare `sync`
+    (with at most a comment after it), which is all HARNESS_SYNC_STUB shadows.
+    A comment line is dropped before continued lines are joined, since bash
+    does not continue a comment."""
+    offenders, logical, start = [], "", 0
+    for number, line in enumerate(script.splitlines(), 1):
+        if not logical and line.lstrip().startswith("#"):
+            continue
+        if not logical:
+            start = number
+        if line.endswith("\\"):
+            logical += line[:-1] + " "
+            continue
+        logical += line
+        if re.search(r"\bsync\b", logical) and not re.fullmatch(r"\s*sync\s*(#.*)?", logical):
+            offenders.append(start)
+        logical = ""
+    return offenders
+
+
 def run_harness(args, *, input=None, check: bool = False, capture_output: bool = False,
                 timeout: float = HARNESS_TIMEOUT, drain: float = HARNESS_DRAIN,
                 **kwargs) -> subprocess.CompletedProcess:
@@ -257,8 +278,7 @@ def run_harness(args, *, input=None, check: bool = False, capture_output: bool =
                 fate = f"could not be killed and is still running ({_process_state(process.pid)})"
             else:
                 fate = "was killed"
-            captured = process.stdout is not None or process.stderr is not None
-            if pipe_held and captured and not survived:
+            if pipe_held and not survived:  # the child is gone, so something else holds the output
                 fate += (f"; its output was still held {drain:g} s after the kill, by a process outside"
                          " its group or one the kill could not stop")
             message = (f"{case}: harness call did not return within {timeout:g} s and {fate}\n"
@@ -477,16 +497,16 @@ class HarnessRunnerTests(unittest.TestCase):
         own = run_harness(["bash", "-c", "sync() { echo mine; }\nsync"], capture_output=True, text=True)
         self.assertEqual(own.stdout, "mine\n")
         # The stub shadows the name only: `/bin/sync`, `command sync` or `env sync`
-        # would reach the real one. So any line of the installer scripts that
-        # names `sync` (continued lines joined first) must be a bare `sync`,
-        # with at most a comment after it; a comment line is skipped whole.
+        # would reach the real one, so every installer script's `sync` must be bare.
         for script in sorted((ROOT / "deploy/packaging/macos").iterdir()):
-            if not (script.is_file() and script.suffix in ("", ".sh")):
-                continue
-            joined = script.read_text(encoding="utf-8").replace("\\\n", " ")
-            for number, line in enumerate(joined.splitlines(), 1):
-                if not line.lstrip().startswith("#") and re.search(r"\bsync\b", line):
-                    self.assertRegex(line, r"^\s*sync\s*(#.*)?$", f"{script.name}, logical line {number}")
+            if script.is_file() and script.suffix in ("", ".sh"):
+                self.assertEqual(_syncs_the_stub_cannot_shadow(script.read_text(encoding="utf-8")), [], script.name)
+        # The rule itself, on the spellings it exists to catch.
+        self.assertEqual(_syncs_the_stub_cannot_shadow("a\n    sync\nsync  # flush\n# env sync\n"), [])
+        for bad in ("env sync\n", "nice -n 0 sync\n", "/bin/sync\n", "command sync\n", "env \\\nsync\n",
+                    "# a comment ending in a backslash \\\nenv sync\n"):
+            with self.subTest(spelling=bad):
+                self.assertNotEqual(_syncs_the_stub_cannot_shadow(bad), [])
 
     @posix_shell
     def test_a_hung_call_fails_its_case_naming_the_case_and_the_command(self) -> None:
@@ -504,6 +524,7 @@ class HarnessRunnerTests(unittest.TestCase):
         self.assertIn("test_a_hung_call_fails_its_case_naming_the_case_and_the_command", message)
         self.assertIn("sleep 30", message)
         self.assertIn("partial", message)
+        self.assertNotIn("output was still held", message)  # a clean group kill closes it
         if Path("/proc/self/stat").exists():
             # What was in the group when it was killed, read from /proc.
             self.assertRegex(message, r"process group before the kill [^\n]*: [^\n]* sleep ")
@@ -662,6 +683,8 @@ class HarnessRunnerTests(unittest.TestCase):
     def test_an_inherited_ignored_signal_is_left_alone(self) -> None:
         # Under `nohup` or a caller that ignores SIGTERM, importing this file must
         # not start acting on the signal; a default disposition gets the handler.
+        if signal.getsignal(signal.SIGHUP) is not _kill_live_groups_and_reraise:
+            self.skipTest("SIGHUP was not at its default when this run started (nohup?)")
         code = (self._module_loader()
                 + "print(signal.getsignal(signal.SIGTERM) is signal.SIG_IGN,"
                 " signal.getsignal(signal.SIGHUP) is module._kill_live_groups_and_reraise)\n")
