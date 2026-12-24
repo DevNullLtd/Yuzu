@@ -727,6 +727,7 @@ TEST_CASE("Bad path (unroutable DSN) yields a closed store with sentinel returns
     CHECK(bad.get_members("x").empty());
     // get_members_checked is degrade-distinguishable: unexpected, not empty.
     CHECK_FALSE(bad.get_members_checked("x").has_value());
+    CHECK_FALSE(bad.get_baseline_with_members("x").has_value()); // a degrade, not a not-found
     CHECK(bad.baselines_containing_rule("x").empty());
     CHECK(bad.remove_rule_everywhere("x") == 0);
     CHECK_FALSE(bad.set_assignment("x", {{"g1", kAssignInclude}}).has_value());
@@ -1430,4 +1431,71 @@ TEST_CASE("update_baseline_atomic: a stale token, a gone row and a taken name ro
     REQUIRE_FALSE(broken.has_value());
     CHECK(store.get_baseline(*a)->name == "A");
     CHECK(fired == 0);
+}
+
+TEST_CASE("get_baseline_with_members reads the row and its sorted members in one call",
+          "[pg][baseline_store][baseline_write]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+
+    // With members: the same row get_baseline returns, and the members in sorted order.
+    const auto a = store.create_baseline(make_baseline("A"));
+    REQUIRE(a.has_value());
+    REQUIRE(store.set_members(*a, {"r3", "r1", "r2", "r1"}).has_value());
+    auto both = store.get_baseline_with_members(*a);
+    REQUIRE(both.has_value());
+    REQUIRE(both->has_value());
+    const auto row = store.get_baseline(*a);
+    REQUIRE(row.has_value());
+    CHECK((*both)->baseline.baseline_id == *a);
+    CHECK((*both)->baseline.name == "A");
+    CHECK((*both)->baseline.updated_at == row->updated_at);
+    CHECK((*both)->baseline.lifecycle == row->lifecycle);
+    CHECK((*both)->members == std::vector<std::string>{"r1", "r2", "r3"});
+
+    // No members: one row with a NULL member, read as an empty list, never as a phantom member.
+    const auto b = store.create_baseline(make_baseline("B"));
+    REQUIRE(b.has_value());
+    auto empty = store.get_baseline_with_members(*b);
+    REQUIRE(empty.has_value());
+    REQUIRE(empty->has_value());
+    CHECK((*empty)->baseline.name == "B");
+    CHECK((*empty)->members.empty());
+
+    // Another Baseline's members never leak in.
+    CHECK((*both)->members.size() == 3);
+
+    // A genuine not-found is an empty optional, not an error.
+    auto missing = store.get_baseline_with_members("ffffffffffff");
+    REQUIRE(missing.has_value());
+    CHECK_FALSE(missing->has_value());
+
+    // A member rule id that needs escaping round-trips as stored.
+    REQUIRE(store.set_members(*b, {"a.b_c-9"}).has_value());
+    auto one = store.get_baseline_with_members(*b);
+    REQUIRE(one.has_value());
+    CHECK((*one)->members == std::vector<std::string>{"a.b_c-9"});
+}
+
+TEST_CASE("get_baseline_with_members is a degrade, not a not-found, when the read fails",
+          "[pg][baseline_store][baseline_write]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    const auto a = store.create_baseline(make_baseline("A"));
+    REQUIRE(a.has_value());
+    {
+        pg::PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult rename{PQexec(conn.get(),
+                                   "ALTER TABLE baseline_store.baseline_rules RENAME TO "
+                                   "yuzu_test_gone")};
+        REQUIRE(rename.ok());
+    }
+    auto broken = store.get_baseline_with_members(*a);
+    REQUIRE_FALSE(broken.has_value());
+    CHECK(broken.error().starts_with("query failed"));
 }

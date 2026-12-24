@@ -196,6 +196,13 @@ public:
     // deployed_snapshot, deployed_by/at, updated_by) of an existing Baseline.
     // Members + assignment are managed by their own methods. Unknown id is a
     // non-conflict error; a name collision is a kConflictPrefix error.
+    //
+    // NOT FOR PRODUCTION USE. It writes every scalar column from the caller's copy of the row,
+    // so a copy read earlier carries its old values back. Production code uses
+    // update_baseline_atomic (an edit), mark_deployed (a deploy) or delete_baseline; no
+    // production .cpp calls this, and tests/test_baseline_store_update_baseline_lexical.py keeps
+    // it that way. It stays for the store's own tests and for test fixtures that put a row into
+    // a chosen state (a stored snapshot of any text, a lifecycle).
     std::expected<void, std::string> update_baseline(const Baseline& b);
     // Narrow writers: each writes only the columns its action owns. update_baseline above
     // writes every scalar column; these two write a fixed subset.
@@ -244,14 +251,16 @@ public:
     // rows. Unknown id is a non-conflict error.
     std::expected<void, std::string> delete_baseline(const std::string& baseline_id);
 
-    /// Post-mutation hook (#5513). Called by update_baseline, rename_baseline, mark_deployed, delete_baseline and a deployed
-    /// create_baseline after the change COMMITTED and the pool lease was released: a deploy
-    /// writes the new `deployed_snapshot`, a delete tears the Baseline down, and either changes
-    /// the deployed member set the heartbeat reconcile pushes. The hook exists so a reconcile
-    /// that is already running can be told BEFORE the caller's own policy-generation bump (a
-    /// separate lease, up to its write timeout) and fan-out run. It fires on every committed
-    /// update, including edits that leave the deployed set unchanged (a rename, a draft edit):
-    /// the store does not read the old row, and an extra invalidation only costs a reload.
+    /// Post-mutation hook (#5513). Called by update_baseline, rename_baseline, mark_deployed,
+    /// delete_baseline and a deployed create_baseline after the change COMMITTED and the pool
+    /// lease was released: a deploy writes the new `deployed_snapshot`, a delete tears the
+    /// Baseline down, and either changes the deployed member set the heartbeat reconcile pushes.
+    /// The hook exists so a reconcile that is already running can be told BEFORE the caller's own
+    /// policy-generation bump (a separate lease, up to its write timeout) and fan-out run.
+    /// update_baseline, rename_baseline and delete_baseline fire on every committed change
+    /// (the store does not read the old row, and an extra invalidation only costs a reload).
+    /// update_baseline_atomic, the one write behind the REST, MCP and dashboard updates, fires
+    /// only when the row it wrote is deployed: a draft's edit changes nothing an agent enforces.
     /// Contract: called on the MUTATING thread with no pool lease held; must be cheap and
     /// non-blocking; an exception is caught and logged, never propagated (the mutation is
     /// already durable); may be empty (the default). Set once during single-threaded wiring,
@@ -285,6 +294,18 @@ public:
     // durable fleet-wide disarm of that Baseline).
     std::expected<std::vector<std::string>, std::string>
     get_members_checked(const std::string& baseline_id) const;
+    /// A Baseline row with its member rule_ids (sorted), as one consistent read.
+    struct BaselineWithMembers {
+        Baseline baseline;
+        std::vector<std::string> members;
+    };
+    /// The Baseline row and its members read in ONE statement on one lease, so the two cannot
+    /// come from different moments (two reads can straddle a write). `std::nullopt` inside the
+    /// value is a genuine not-found; `std::unexpected` is a degrade (store not open, lease
+    /// timeout, query error), never a not-found and never an empty member list. Backs the
+    /// read-back after a REST or MCP write (`guardian::read_baseline_view`).
+    std::expected<std::optional<BaselineWithMembers>, std::string>
+    get_baseline_with_members(const std::string& baseline_id) const;
     // Which Baselines list this Guard as a member? (Reverse lookup the deploy /
     // reconciliation slice needs to recompute affected agents when a Guard
     // changes.) Returns baseline_ids.
@@ -354,7 +375,8 @@ public:
     std::size_t member_count(const std::string& baseline_id) const;
     /// Degrade-distinguishable twin of member_count(): `std::unexpected` on a degrade, never 0.
     /// member_count() delegates here and keeps its zero-on-degrade contract.
-    std::expected<std::size_t, std::string> member_count_checked(const std::string& baseline_id) const;
+    std::expected<std::size_t, std::string>
+    member_count_checked(const std::string& baseline_id) const;
 
 private:
     pg::PgPool& pool_;

@@ -714,6 +714,36 @@ BaselineStore::get_members_checked(const std::string& baseline_id) const {
     return out;
 }
 
+std::expected<std::optional<BaselineStore::BaselineWithMembers>, std::string>
+BaselineStore::get_baseline_with_members(const std::string& baseline_id) const {
+    if (!open_)
+        return std::unexpected("database not open");
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return std::unexpected("no database connection: " + pool_.last_error());
+    // One statement is one snapshot: the row and its members come from the same moment. A
+    // Baseline with no member comes back as one row whose rule_id is NULL.
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT b.baseline_id, b.name, b.description, b.lifecycle, b.deployed_snapshot, "
+        "b.created_by, b.updated_by, b.deployed_by, b.created_at, b.updated_at, b.deployed_at, "
+        "r.rule_id FROM baseline_store.baselines b LEFT JOIN baseline_store.baseline_rules r "
+        "ON r.baseline_id = b.baseline_id WHERE b.baseline_id = $1 ORDER BY r.rule_id",
+        std::vector<std::string>{sanitize_pg_text(baseline_id)});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::unexpected("query failed: " + std::string(PQresultErrorMessage(res.get())));
+    const int n = PQntuples(res.get());
+    if (n == 0)
+        return std::optional<BaselineWithMembers>{};
+    BaselineWithMembers out;
+    out.baseline = read_baseline_row(res.get(), 0);
+    constexpr int kMemberCol = 11;
+    for (int i = 0; i < n; ++i)
+        if (!PQgetisnull(res.get(), i, kMemberCol))
+            out.members.push_back(text_col(res.get(), i, kMemberCol));
+    return std::optional<BaselineWithMembers>{std::move(out)};
+}
+
 std::vector<std::string>
 BaselineStore::baselines_containing_rule(const std::string& rule_id) const {
     std::vector<std::string> out;
