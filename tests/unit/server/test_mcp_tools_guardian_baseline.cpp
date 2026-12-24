@@ -1015,23 +1015,32 @@ TEST_CASE("guardian baseline mcp: authority lost after the attempted row changes
         {"create_guardian_baseline", {{"name", "N"}}},
         {"update_guardian_baseline", {{"baseline_id", id}, {"name", "N"}}}};
 
+    // Catch2 enters a SECTION once per test case run, keyed by its name: a fixed name inside this
+    // loop would run for the first tool only, so every name carries the tool.
     for (const auto& [tool, args] : calls) {
         INFO(tool);
-        SECTION("the session no longer resolves") {
+        const auto arm = [&](const char* what) { return tool + ": " + what; };
+        const auto domain_action = [&](const std::size_t i) { return t.domain.at(i).action; };
+        const std::string verb = tool == "create_guardian_baseline"
+                                     ? "guaranteed_state.baseline.create"
+                                     : "guaranteed_state.baseline.update";
+        SECTION(arm("the session no longer resolves")) {
             t.clear_audit();
             t.after_attempt = [&t] { t.session_unresolved = true; };
             const json r = t.call(tool, args);
             REQUIRE(r.contains("error"));
-            CHECK(r["error"]["code"] == mcp::kPermissionDenied);
+            CHECK(r["error"]["code"] == mcp::kPermissionDenied); // -32003
+            CHECK(r["error"]["code"] == -32003);
             CHECK(r["error"]["message"].get<std::string>().find("session is no longer valid") !=
                   std::string::npos);
             REQUIRE(t.domain.size() == 2);
+            CHECK(domain_action(0) == verb);
             CHECK(t.domain[0].result == "attempted");
             CHECK(t.domain[1].result == "denied");
             CHECK(t.domain[1].detail == "session no longer valid");
             CHECK(count_rows(t.generic_rows, "mcp." + tool + "|denied") == 1);
         }
-        SECTION("the permission is withdrawn") {
+        SECTION(arm("the permission is withdrawn")) {
             t.clear_audit();
             t.after_attempt = [&t] { t.perm_deny = "GuaranteedState:Write"; };
             auto res = t.post(json{{"jsonrpc", "2.0"},
@@ -1040,18 +1049,25 @@ TEST_CASE("guardian baseline mcp: authority lost after the attempted row changes
                                    {"params", {{"name", tool}, {"arguments", args}}}}
                                   .dump());
             REQUIRE(res);
+            // The permission gate writes its own HTTP 403 (the same refusal every MCP tool
+            // returns for a permission not held), not a JSON-RPC error body.
             CHECK(res->status == 403);
+            CHECK(res->body.find("forbidden") != std::string::npos);
             REQUIRE(t.domain.size() == 2);
+            CHECK(domain_action(0) == verb);
+            CHECK(t.domain[0].result == "attempted");
             CHECK(t.domain[1].result == "denied");
             CHECK(t.domain[1].detail == "permission no longer held");
         }
-        SECTION("the tier no longer allows it") {
+        SECTION(arm("the tier no longer allows it")) {
             t.clear_audit();
             t.after_attempt = [&t] { t.tier = "readonly"; };
             const json r = t.call(tool, args);
             REQUIRE(r.contains("error"));
-            CHECK(r["error"]["code"] == mcp::kTierDenied);
+            CHECK(r["error"]["code"] == mcp::kTierDenied); // -32004
+            CHECK(r["error"]["code"] == -32004);
             REQUIRE(t.domain.size() == 2);
+            CHECK(domain_action(0) == verb);
             CHECK(t.domain[1].result == "denied");
             CHECK(t.domain[1].detail == "tier no longer allows this operation");
         }
