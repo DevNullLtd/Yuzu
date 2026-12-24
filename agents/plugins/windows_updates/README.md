@@ -47,6 +47,9 @@ package header's install time; the dpkg database holds no install time, so the d
 time of the package's `info/<name>.list` file, which may differ from the time of the install or upgrade
 (a missing, non-regular or symlinked list file gives `-`, and the row is kept). Windows history rows come first,
 newest first; macOS and Linux rows are newest first, undated rows last.
+Measured on one bare-metal Windows 11 host (2026-12-24): 2 KBs were listed by both the QFE list and the update
+history; the history date equalled the QFE date for one and fell one day earlier for the other. A KB the history
+carries is shown once, from the history.
 
 ```mermaid
 flowchart LR
