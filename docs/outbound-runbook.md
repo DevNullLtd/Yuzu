@@ -7,15 +7,19 @@ do when one of the [outbound alerts](#alerts-and-what-to-do) fires.
 
 Background: [outbound requests](outbound-requests.md), [outbound sender](outbound-sender.md),
 [connections](outbound-connections.md), [the ServiceNow pack](outbound-servicenow-pack.md). The operator actions are
-`POST /api/v1/outbound/requests/{id}/cancel` and `POST /api/v1/outbound/requests/{id}/resolve`,
-with the MCP tools `cancel_outbound_request` and `resolve_outbound_request`.
+`POST /api/v1/outbound/requests/{id}/cancel`, `POST /api/v1/outbound/requests/{id}/resolve` and
+`POST /api/v1/outbound/requests/{id}/replay`, with the MCP tools `cancel_outbound_request`,
+`resolve_outbound_request` and `replay_outbound_request`; `GET /api/v1/outbound/requests/{id}/preview`
+(MCP `preview_outbound_request`) shows what the next send would be.
 
 ## The rule to remember
 
 **Sending a request again can deliver it twice.** If the first attempt reached the vendor, the
 vendor may already have acted on it, and a second send is a second effect (a second ticket, a second
 record). Yuzu cannot tell. The vendor in this release gives the server no way to check, so the
-decision is yours, and the server asks you to confirm it each time.
+decision is yours, and the server asks you to confirm it each time. This is the case of a request in
+`needs_resolution`. A `dead` request had no effect in its current generation, so sending it again
+([replay](#a-dead-request-is-to-be-sent-again)) asks for no such confirmation.
 
 ## What each state means, and what you can do
 
@@ -26,16 +30,17 @@ decision is yours, and the server asks you to confirm it each time.
 | `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). Nothing moves this request on its own. If it has an ordering key, the later requests of the key wait for your decision |
 | `delivered` | finished: sent, or marked delivered by an operator | none |
-| `dead` | finished: refused by the vendor or ended by a send-time check | none for a request without an ordering key. To try again, submit a new request with a new caller key. A `dead` request that has an ordering key still holds its key: `cancel` it to let the later requests of the key be sent ([A key is blocked](#a-key-is-blocked)) |
+| `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. Or submit a new request with a new caller key. A `dead` request that has an ordering key still holds its key: `replay` it, or `cancel` it to let the later requests of the key be sent ([A key is blocked](#a-key-is-blocked)) |
 | `expired` | finished undelivered: it ran out of life before it was delivered | none. Submit again with a new caller key |
 | `cancelled` | finished: an operator cancelled it before it was sent | none |
 | `abandoned` | finished: an operator decided it was not delivered and should not be sent again | none |
 
 A cancelled, abandoned, dead or expired request keeps its caller key. Submitting the same key and
 payload again returns that finished request, not a new one. Use a new caller key to send the same
-payload again.
+payload again, or replay a `dead` request as the same request.
 
-There is no replay of a `dead` request in this release.
+A `dead` request can be sent again as the same request: see [A `dead` request is to be sent
+again](#a-dead-request-is-to-be-sent-again).
 
 A request submitted with an ordering key is sent only after every earlier request of its key (same
 connection, same submitter) has ended, and a `dead` or `needs_resolution` request holds its key until you
@@ -190,14 +195,18 @@ only after every earlier request of the same connection, submitter and key has e
    | `pending`, `retry_wait` | it has not been sent yet, or is waiting out a backoff, a hold or an open breaker | nothing to do: it is sent first (see the other sections for what holds a connection), or `cancel` it if it should not be sent |
    | `sending` | being sent now | nothing: wait for the attempt to finish |
    | `needs_resolution` | the outcome is unknown | decide and `resolve` it (`delivered` or `abandon` releases the key; `send_again` keeps its place and is sent before the requests behind it) |
-   | `dead` | it was refused or ended by a check, and the order cannot skip it | `cancel` it (below); there is no replay of a `dead` request |
+   | `dead` | it was refused or ended by a check, and the order cannot skip it | `replay` it to send it again in its place, or `cancel` it (below) |
 
 3. To find keyed `dead` requests that may be blocking, list `GET /api/v1/outbound/requests?state=dead`
-   and read each one: only the single get shows `has_ordering_key`, and `accepted_actions` is `["cancel"]` for
-   a keyed `dead` request. A request that is waiting past its due
+   and read each one: only the single get shows `has_ordering_key`, and `accepted_actions` is `["cancel", "replay"]` for
+   a keyed `dead` request (and `["replay"]` for an unkeyed one). A request that is waiting past its due
    time with nothing else wrong is usually this. A blocked request is still due, so it counts in
    `yuzu_server_outbound_oldest_due_age_seconds`, and `YuzuOutboundSenderStalled` can fire when nothing else
    is being claimed. No metric or alert names a blocked key in this release.
+
+**Send a `dead` head again.** `replay` it ([A `dead` request is to be sent
+again](#a-dead-request-is-to-be-sent-again)). It goes back to `pending` with a new generation and keeps
+its place, so it is sent before the requests behind it, and they follow it.
 
 **Release a `dead` head.** `POST /api/v1/outbound/requests/{id}/cancel` (or `cancel_outbound_request`) on
 the `dead` request. It moves to `cancelled` with the reason `operator_cancelled`; its `outcome` and the
@@ -226,6 +235,51 @@ that is `sending` (`in_flight`: the attempt finishes first; if it hangs, the cla
 request goes to `needs_resolution`, where you can abandon it) and for any other state (`wrong_state`,
 with the current state), including a `dead` request that has no ordering key. Cancelling does not call
 the vendor.
+
+## A `dead` request is to be sent again
+
+A `dead` request ended without an effect in its current generation: a check refused it before a send,
+the vendor definitely rejected it, or a throttle outlasted its life. Once the cause is fixed you can send
+it again as the same request. It keeps its caller key, its submitter and, if it has one, its ordering key
+and its place in the key's order.
+
+1. Read the request: `GET /api/v1/outbound/requests/{id}`. Note `attempt_no`, the reason, and that
+   `accepted_actions` lists `replay`. A request that is not `dead` is refused (`wrong_state`).
+2. Fix the cause first. The reason says what it was: a pack or definition that is no longer allowed or
+   shipped, a removed connection, a credential that was refused, a vendor that rejected the payload (a
+   replay sends the same variables: it cannot correct them, so submit a new request for that).
+3. Preview it: `GET /api/v1/outbound/requests/{id}/preview` (or `preview_outbound_request`). Read what the
+   next send would be: the method, URL, headers and body, with personal values replaced by a stand-in
+   (`masked` names them) and the credential header named as `[credential]`. `next_generation` is the
+   generation it would send with, so the vendor sees a new idempotency key. `paused: true` means the
+   connection is paused and the request would wait. If the preview is refused as `not_replayable`, its
+   remediation names what a send would meet (for example `connection_removed` or `pack_changed`):
+   fix that and preview again. `payload_expired` means the variables were removed 30 days after the
+   request ended: submit a new request.
+4. Replay it: `POST /api/v1/outbound/requests/{id}/replay` with `expected_attempt_no` (the `attempt_no`
+   you read) and `preview_token` (from the preview), or `replay_outbound_request`. It needs
+   `OutboundRequest:Write`, MFA step-up on a browser session and, over MCP, an approval ticket from a second
+   administrator. The request is `pending` with the generation raised by one and a full default
+   lifetime (24 hours).
+
+There is no duplicate-risk confirmation, because the request had no effect to duplicate. The server
+refuses the replay when it cannot be sure of that:
+
+| Answer | What to do |
+|---|---|
+| `effect_unknown` | an earlier attempt may have reached the vendor. Do not replay: look at the vendor, then submit a new request if it is needed |
+| `preview_stale` | the request, its pack or its connection changed since the preview. Preview again and use the new token |
+| `attempt_mismatch` | the request moved on. Read it again |
+| `queue_full` | a queue cap would be passed. Retry after the wait given, or free capacity ([The queue is filling](#the-queue-is-filling)) |
+| `payload_expired`, `not_replayable`, `wrong_state` | as above: submit a new request, fix what is named, or nothing to do |
+
+A repeat of a replay that already took effect answers `200` with `repeat: true` and changes nothing. If
+the request ends `dead` again the cause was not fixed: read its reason, fix it and replay again. The
+rows `outbound.request.replay` in the audit trail show each replay and who made it.
+
+`send_again` on a `needs_resolution` request accepts the same `preview_token`, optionally: it
+makes the call refused as `preview_stale` if the request or its connection changed since the preview.
+It does not remove the duplicate-risk confirmation.
 
 ## Repeating a call
 
@@ -353,12 +407,16 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
   send for its whole life: check [The sender is not claiming](#the-sender-is-not-claiming) and the
   connection (paused, or held after a refused credential). Before you submit again, look at the
   request's `generation` and `attempt_no`. If `generation` is above 1, an operator sent it again
-  earlier: an earlier attempt may have reached the vendor, so search the vendor for the record first
+  earlier. If that was a `send_again` after an unknown outcome (the audit rows show
+  `outbound.request.resolve`), an earlier attempt may have reached the vendor, so search the vendor for the record first
   (see [How to decide: delivered or not
   delivered](#how-to-decide-delivered-or-not-delivered)). The audit rows for the request id
-  (`outbound.request.resolve`, `outbound.request.outcome`) show the earlier attempts.
+  (`outbound.request.resolve`, `outbound.request.replay`, `outbound.request.outcome`) show the earlier
+  attempts. A request that was replayed from `dead` is different: its earlier generation had no effect.
+  A `dead` request can also be sent again as the same request: [A `dead` request is to be sent
+  again](#a-dead-request-is-to-be-sent-again).
   If the `dead` request has an ordering key (`has_ordering_key` on the single get), it also holds the
-  later requests of its key until you `cancel` it, and it is never deleted before that: see [A key is
+  later requests of its key until you `replay` or `cancel` it, and it is never deleted before that: see [A key is
   blocked](#a-key-is-blocked).
 - **Resolves** 15 minutes after the last such request. One alert covers a burst.
 
@@ -562,11 +620,13 @@ when it began.
 
 ## What the audit trail records
 
-Each operator action writes an `attempted` audit row first; if that row cannot be stored, nothing
+Each operator action (cancel, resolve and replay) writes an `attempted` audit row first; if that row cannot be stored, nothing
 changes and the call answers `503`. After the change it writes the outcome row. The rows name the
 action, the request id, the generation, the state before and after, the attempt number and the
 operator. The free-text `note` you may add goes to the audit row only. The vendor reference is never
-written to the audit row (only whether one was given and its length). See the
+written to the audit row (only whether one was given and its length), and neither is the preview token of a
+replay. A refused replay writes a `denied` row with the reason (and, for `not_replayable`, the refusal).
+A preview writes no `outbound.request.*` row. See the
 [audit log](user-manual/audit-log.md).
 
 Ending a request as `expired` writes no audit row of its own; the count is logged. What stays for an
@@ -596,7 +656,13 @@ still owed is kept until it is written), and the audit rows already written for 
   hint until the row is readable or the audit debt is cleared. Mitigation: contact the administrator
   of the platform.
 - A cancelled, abandoned, dead or expired request keeps its caller key; a retry needs a new key.
-- No replay of `dead` requests. A keyed `dead` request is released only by cancelling it.
+- A replay works on a `dead` request that still holds its variables: a `dead` request without an
+  ordering key loses them 30 days after it ended (`payload_expired`), and one that has an ordering key
+  keeps them until an operator cancels it. A replay sends the stored variables, so it cannot correct
+  them. A request an earlier attempt of which may have reached the vendor is refused (`effect_unknown`).
+  There is no bulk replay.
+- A preview is what the next send would be now. It does not promise success, and it never shows a
+  personal value or the credential.
 - A key holds back later requests of the same connection and submitter only, and promises no arrival
   order at the vendor while an earlier attempt may still be in flight (the vendor can act on a request
   whose outcome was unknown after you resolve it). Two submitters' requests are not ordered against each

@@ -121,6 +121,29 @@ changes on upgrade:
   `yuzu_server_outbound_operator_actions_total`.
 - **Two new OpenAPI operations.** The document gains `postOutboundRequestsByIdCancel` and `postOutboundRequestsByIdResolve`, both typed. No existing `operationId` changed, so a generated client only gains two methods.
 
+## Behaviour change: operators can send a dead outbound request again and preview a send (REST and MCP)
+
+Administrators can now send a `dead` outbound request again (`POST /api/v1/outbound/requests/{id}/replay`,
+MCP `replay_outbound_request`) and read what the next send would be before they do
+(`GET /api/v1/outbound/requests/{id}/preview`, MCP `preview_outbound_request`). See
+[outbound requests](outbound-requests.md#replay-and-preview) and the
+[operator runbook](../outbound-runbook.md#a-dead-request-is-to-be-sent-again). What changes on upgrade:
+
+- **Nothing is sent or changed by the upgrade.** The new routes and tools act only when an operator calls
+  them, and they use the existing `OutboundRequest:Write` grant: no new securable, role or setting.
+- **A replay needs MFA step-up on a browser session** and a supervised MCP token needs an approval ticket
+  (for the preview as well). It needs no duplicate-risk confirmation, because a `dead` request had no effect
+  in its current generation; it sends with a new idempotency key.
+- **The preview masks personal values** with no way to show them, and names the credential header without
+  a value. It needs `OutboundRequest:Write`, not `Read`, because it shows rendered values.
+- **`send_again` accepts an optional `preview_token`**, checked when it is given.
+- **A `dead` request's get view lists `replay`** in `accepted_actions` (a keyed one lists `cancel` and
+  `replay`), and a replayed request carries the reason `operator_replayed`.
+- **The counter** `yuzu_server_outbound_operator_actions_total` gains the `action` values `replay` and
+  `preview`, and `yuzu_server_outbound_audit_failures_total` gains `outbound.request.replay`.
+- **Two new OpenAPI operations** (`getOutboundRequestsByIdPreview` and `postOutboundRequestsByIdReplay`, with
+  the schema `OutboundRequestPreview`). No existing `operationId` changed.
+
 ## Behaviour change: new `outbound_request_store` schema
 
 The server creates the `outbound_request_store` schema (tables `request` and `attempt`) at its first

@@ -94,12 +94,38 @@ was given, never its value.
 - A request in `needs_resolution` holds a queue slot until you act. Nothing resolves it automatically.
   A request in `needs_resolution` or `dead` with an ordering key also holds the later requests of its key.
 - A cancelled, abandoned, dead or expired request keeps its caller key; use a new key to send the
-  same payload again. There is no replay of a `dead` request.
+  same payload again, or replay a `dead` request (below).
 
 How to decide, with the ServiceNow walk-through, is in the [operator runbook](../outbound-runbook.md).
-Each action is audited as `outbound.request.cancel` or `outbound.request.resolve`; the note you
-may add and the reference you give are not shown in logs or metrics, and the reference is not
-written to the audit row.
+Each action is audited as `outbound.request.cancel`, `outbound.request.resolve` or
+`outbound.request.replay`; the note you may add and the reference you give are not shown in logs or
+metrics, and the reference is not written to the audit row.
+
+## Preview and replay
+
+- **Replay** sends a request in `dead` again, as the same request. It goes back to `pending` with a new
+  generation, so the vendor sees a new idempotency key, and a full default lifetime (24 hours). It keeps
+  its submitter, its caller key, its variables and, if it has one, its ordering key and its place in the
+  key's order. It needs no duplicate-risk confirmation, because a `dead` request had no effect in its
+  current generation, but it needs MFA step-up on a browser session and, over MCP, an approval ticket
+  (supervised tier). It counts toward the queue limits as a submit does.
+- **Preview first.** `GET /api/v1/outbound/requests/{id}/preview` (MCP `preview_outbound_request`) shows
+  what the next send would be: method, URL, headers and body, the generation, and a `preview_token`. A
+  replay must carry that token and the attempt number you read (`expected_attempt_no`). A request, pack
+  or connection that changed since the preview makes the replay `preview_stale`; read the preview again.
+  `send_again` accepts the token too, optionally.
+- **What a preview hides.** Personal values are replaced by a stand-in and listed by name in `masked`;
+  there is no way to show them. The header that would carry the credential is listed by name with the
+  value `[credential]`. A preview opens no credential, sends nothing and writes no audit row. It needs
+  `OutboundRequest:Write`, because it shows rendered values the read views never show.
+- **What a replay refuses.** A request that is not `dead` (`wrong_state`); one whose variables were removed
+  30 days after it ended (`payload_expired`); one an earlier attempt of which may have reached the vendor
+  (`effect_unknown`); one that a send would refuse again, for example because its connection was removed or
+  its pack changed (`not_replayable`, naming the cause); a full queue (`queue_full`).
+- A replay sends the stored variables: it cannot correct them. To send different values, submit a new
+  request with a new caller key.
+
+The steps are in the [operator runbook](../outbound-runbook.md#a-dead-request-is-to-be-sent-again).
 
 ## What you will see
 

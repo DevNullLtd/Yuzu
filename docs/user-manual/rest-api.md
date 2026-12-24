@@ -14787,6 +14787,8 @@ service-scoped token are refused.
 | `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` |
 | `POST /api/v1/outbound/requests/{id}/cancel` | `cancel_outbound_request` | `OutboundRequest:Write` |
 | `POST /api/v1/outbound/requests/{id}/resolve` | `resolve_outbound_request` | `OutboundRequest:Write` |
+| `GET /api/v1/outbound/requests/{id}/preview` | `preview_outbound_request` | `OutboundRequest:Write` |
+| `POST /api/v1/outbound/requests/{id}/replay` | `replay_outbound_request` | `OutboundRequest:Write` |
 
 #### `POST /api/v1/outbound/requests`
 
@@ -14863,8 +14865,8 @@ one neutral `outcome_reason`. `attempt_no` counts every claim, including claims 
 earlier attempts may be missing. It does not cover a lost submit row, which the reconciler repairs
 separately.
 
-A single get also returns `accepted_actions` (`["cancel"]` for `pending`, `retry_wait` and a `dead` request that has an ordering key; `["delivered",
-"send_again", "abandon"]` for `needs_resolution`; empty otherwise) and `resolved_by_operator` (true when
+A single get also returns `accepted_actions` (`["cancel"]` for `pending` and `retry_wait`; `["cancel", "replay"]` for a `dead` request that has an
+ordering key and `["replay"]` for one that has none; `["delivered", "send_again", "abandon"]` for `needs_resolution`; empty otherwise) and `resolved_by_operator` (true when
 an operator ended or moved the request). For a request in `needs_resolution` it returns `attempts`:
 each with `attempt_no`, `send_intent_at_ms`, `late_result` and, when set, `result` and `settled_at_ms`,
 so the operator can decide. A stored row the server cannot read answers `422` with the reason
@@ -14904,6 +14906,7 @@ repeated key is refused):
 | `expected_attempt_no` | yes | the attempt number read from the get view, an integer from 1 to 2147483647 |
 | `external_ref` | no | `delivered` only; at most 256 bytes |
 | `confirm_duplicate_risk` | `send_again` | must be `true`; refused with any other action |
+| `preview_token` | no | `send_again` only: the token of the preview just read; refused with any other action |
 | `note` | no | at most 256 bytes; audit row only |
 
 `data` is `{request_id, state, generation, repeat}` (and `audit_persisted: false` as for cancel). `delivered` ends the request `delivered`, `abandon` ends it
@@ -14922,7 +14925,84 @@ action that already took effect is `200` and changes nothing.
 | `422` `duplicate_risk_unconfirmed` | `send_again` without `confirm_duplicate_risk: true` |
 | `503` | the audit store or request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |
 
+`send_again` also accepts an optional `preview_token` (see the preview below): when it is given and the
+request, its pack or its connection changed since that preview, the call is `409` `preview_stale`; when it is absent nothing is
+checked. A `preview_token` with any other action is `400` `bad_body`.
+
 Audited as `outbound.request.resolve`. See the [operator runbook](../outbound-runbook.md).
+
+#### `GET /api/v1/outbound/requests/{id}/preview`
+
+What the next send of a request would be, as the sender would build it now, without sending anything and
+without opening a credential. The request must be `dead` or `needs_resolution` (another state is `409`
+`wrong_state`). **Permission:** `OutboundRequest:Write` (not `Read`: the preview shows rendered values that
+the read views never show); no MFA step-up and no same-site check, because it changes nothing. A service-scoped
+token, an engine principal and an MCP-tier token are refused with `403`. A preview writes no audit row. `data` is:
+
+| Field | Meaning |
+|---|---|
+| `request_id`, `state` | the request and the state it is in |
+| `next_generation` | the generation the next send would carry: it gives the vendor a new idempotency key |
+| `guarantee` | `receiver_dedup` or `none`, the definition's delivery guarantee class |
+| `method`, `url` | the method and the URL (`https`, the connection's host and port, then the path and query as rendered) |
+| `headers` | `[{name, value, credential}]` in send order; the header that would carry the connection's credential is listed by name with the value `[credential]` and `credential: true`. The credential is never read |
+| `content_type`, `body` | the rendered body, or empty when there is none or it is not shown |
+| `body_shown` | `false` when a personal variable's stand-in was refused by its own bounds: `body` is then empty and `url` shows the host only |
+| `masked` | the names of the personal variables shown as a stand-in (`[personal]`, `0` or `false`, by type); a personal value is never shown |
+| `paused` | `true` when the connection is paused: a replay is accepted and waits until the connection is resumed |
+| `preview_token` | 32 hexadecimal characters; pass it to the replay (required) or to `send_again` (optional). It changes when the request's variables, its pack, its connection or the generation changes |
+
+`body` and `url` are built from the variables the submitter gave: treat them as data. Every response is
+`Cache-Control: no-store, private`.
+
+| Status | When |
+|---|---|
+| `200` | the preview |
+| `400` | a malformed id (`bad_request`) |
+| `401`, `403` | unauthenticated; no `OutboundRequest:Write`, an engine principal, a service-scoped token or an MCP-tier token |
+| `404` | no such request (`not_found`) |
+| `409` `wrong_state` | the request is not `dead` or `needs_resolution` |
+| `409` `payload_expired` | the request's variables were removed 30 days after it ended |
+| `422` `not_replayable` | a send would be refused as it stands; the remediation names the fixed refusal token (`connection_removed`, `definition_not_allowed`, `definition_not_shipped`, `pack_changed`, `connection_invalid`, `render_fault` or `prepare_failed`). A paused connection is not a refusal |
+| `503` | the request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |
+
+#### `POST /api/v1/outbound/requests/{id}/replay`
+
+Send a `dead` request again. **Permission:** `OutboundRequest:Write` (Administrator by default), MFA step-up on a
+browser session. A token of the supervised tier or lower is refused with `403`; use `replay_outbound_request`.
+A `dead` request had no effect in its current generation (it was refused before a send, or the vendor rejected it),
+so a replay needs no duplicate-risk confirmation. The request goes back to `pending` with the generation raised by
+one (so the vendor sees a new idempotency key) and a full default lifetime. It keeps its submitter, its caller key,
+its ordering key and its place in the key's order. Read the preview first. The body (at most 4 KiB, strict JSON; an
+unknown or repeated key is refused):
+
+| Field | Required | Notes |
+|---|---|---|
+| `expected_attempt_no` | yes | the attempt number read from the get view, an integer from 1 to 2147483647 |
+| `preview_token` | yes | the `preview_token` of the preview just read, exactly as given (32 lower-case hexadecimal digits) |
+| `note` | no | at most 256 bytes; audit row only |
+
+`data` is `{request_id, state, generation, repeat}` (and `audit_persisted: false` as for cancel): `state` is
+`pending` and `generation` is one higher. A repeat of a replay that already took effect is `200` with `repeat: true` and changes
+nothing. A replay counts toward the queue limits as a submit does.
+
+| Status | When |
+|---|---|
+| `200` | replayed, or the same replay had already taken effect |
+| `400` | a malformed body (`bad_body`), or a bad id, `expected_attempt_no`, `preview_token` or `note` (`bad_request`) |
+| `401`, `403` | MFA step-up required; no `OutboundRequest:Write`, an engine principal, a service-scoped token or a lower-tier token |
+| `404` | no such request (`not_found`) |
+| `409` `wrong_state` | the request is not `dead` (the answer names the current state) |
+| `409` `attempt_mismatch` | `expected_attempt_no` is not the request's current attempt number |
+| `409` `payload_expired` | the request's variables were removed 30 days after it ended: submit a new request |
+| `409` `effect_unknown` | an earlier attempt may have reached the vendor: the request is not replayed |
+| `409` `preview_stale` | the request, its pack or its connection changed since the preview: preview again |
+| `413` | the body is over 4 KiB |
+| `422` `not_replayable` | a send would be refused as it stands; the remediation names the refusal token, as for the preview |
+| `429` `queue_full` | the queue is at a limit a submit also meets: `Retry-After: 30` and `retry_after_ms: 30000` |
+| `503` | the audit store or request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000`; nothing was changed |
+
+Audited as `outbound.request.replay`. See the [operator runbook](../outbound-runbook.md#a-dead-request-is-to-be-sent-again).
 
 ## Legacy API Endpoints
 
@@ -17627,6 +17707,7 @@ The server refuses to start (exit status `1`) if a mutating route is registered 
 - `POST /api/v1/outbound/requests` (queue an outbound request)
 - `POST /api/v1/outbound/requests/{id}/cancel` (cancel a queued outbound request)
 - `POST /api/v1/outbound/requests/{id}/resolve` (settle an outbound request whose send outcome is unknown)
+- `POST /api/v1/outbound/requests/{id}/replay` (send a `dead` outbound request again)
 - `PUT /api/v1/config/{key}` (write a runtime-configuration override; its legacy twin `PUT /api/config/{key}` is not step-up gated)
 - `POST /api/v1/crypto/revocation-sources` (register a CRL source)
 - `PUT /api/v1/crypto/revocation-sources/{id}` (replace a CRL source)
