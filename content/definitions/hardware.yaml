@@ -1036,8 +1036,9 @@ metadata:
     information structure and Linux reads the sys_vendor, product_name and
     product_version attributes under /sys/class/dmi/id; both use the product
     name, except that a Lenovo machine carries its sold name in the version
-    string, which is used when it contains a letter (a revision such as 07,
-    a filler or an empty version gives the product name). macOS reads the hw.model identifier
+    string, which is used when it contains a letter and a space (a revision
+    such as 07, a part number such as 70A5000KUK, a filler or an empty version
+    gives the product name). macOS reads the hw.model identifier
     through sysctlbyname(3). A firmware string that is filler reads "-" and the
     section is unavailable (smbios:model_name_absent or
     linux:dmi:model_name_absent); a missing /sys/class/dmi/id is unavailable
