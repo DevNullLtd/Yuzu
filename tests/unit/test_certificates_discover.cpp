@@ -6272,6 +6272,8 @@ TEST_CASE("long property: a value that changes between slices is not resumed ins
             changed = changed || (r.starts_with("coverage|m|") && r.find("|changed|") != std::string::npos);
     CHECK(changed);
     CHECK(answers.back().trailer().find("|coverage=partial|") != std::string::npos);
+    CHECK(answers.back().cursor().empty()); // the scan finishes
+    CHECK(got.value.ends_with(b));          // and the new value arrives whole, after the rows of the value it replaced
 }
 
 TEST_CASE("long property: a value that is different on every read is no_progress after three slices, never a cursor for ever",
