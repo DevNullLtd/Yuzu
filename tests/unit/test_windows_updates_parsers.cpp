@@ -339,15 +339,26 @@ TEST_CASE("installed_answer_windows: both failed is one sentinel row and UNAVAIL
           "windows_updates:wua_history:com_init,wmi_bounded:com_init_failed");
 }
 
-TEST_CASE("installed_answer_windows: a cut read is OK and PARTIAL; an empty answer is a sentinel",
+TEST_CASE("installed_answer_windows: a history cut at its cap is CONSTRAINED and PARTIAL, a QFE-only cut OK and "
+          "PARTIAL; an empty answer is a sentinel",
           "[windows_updates]") {
     auto cut = history_of({entry("Update (KB1)", "id-1")});
     cut.truncated = true;
     const auto a = installed_answer_windows(cut, qfe_of({}));
     CHECK(a.report_status);
-    CHECK(a.status == YUZU_RESULT_STATUS_OK);
+    CHECK(a.status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(a.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     CHECK(a.provenance == "windows_updates:wua_history:row_cap");
+    REQUIRE(a.lines.size() == 1);
+
+    auto qfe_cut = qfe_of({HotfixRow{"KB2", "Security Update", "9/2/2026"}});
+    qfe_cut.truncated = true;
+    const auto q = installed_answer_windows(history_of({entry("Update (KB1)", "id-1")}), qfe_cut);
+    CHECK(q.report_status);
+    CHECK(q.status == YUZU_RESULT_STATUS_OK);
+    CHECK(q.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(q.provenance == "wmi_bounded:row_cap_truncated");
+    CHECK(q.lines.size() == 2);
 
     const auto empty = installed_answer_windows(history_of({}), qfe_of({}));
     CHECK_FALSE(empty.report_status);

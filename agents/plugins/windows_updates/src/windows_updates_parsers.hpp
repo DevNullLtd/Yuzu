@@ -290,9 +290,10 @@ struct InstalledAnswer {
 
 /// Merges the two Windows sources: the history's rows first, then the QFE rows whose KB no
 /// history row carries. One source failed and the other answered: the answered rows, CONSTRAINED
-/// and PARTIAL naming the failed source. Both failed: one sentinel row, UNAVAILABLE. Either read cut
-/// at its cap: OK and PARTIAL. A read that answered with nothing is a sentinel row saying so, never
-/// a statement that nothing is installed.
+/// and PARTIAL naming the failed source. Both failed: one sentinel row. The history read cut at its
+/// entry cap is CONSTRAINED and PARTIAL (ADR-3008 D4: a read that stopped at a cap); the QFE query
+/// cut at its row cap is OK and PARTIAL. A read that answered with nothing is a sentinel row
+/// saying so, never a statement that nothing is installed.
 [[nodiscard]] inline InstalledAnswer installed_answer_windows(
     const yuzu::agent::win::UpdateHistoryRead& history, const QfeRead& qfe) {
     InstalledAnswer out;
@@ -332,11 +333,15 @@ struct InstalledAnswer {
         out.status = YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = history_failed ? history_error : qfe_error;
-    } else if (history.truncated || qfe.truncated) {
+    } else if (history.truncated) {
+        out.report_status = true;
+        out.status = YUZU_RESULT_STATUS_CONSTRAINED;
+        out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        out.provenance = "windows_updates:wua_history:row_cap";
+    } else if (qfe.truncated) {
         out.report_status = true;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
-        out.provenance = history.truncated ? "windows_updates:wua_history:row_cap"
-                                           : "wmi_bounded:row_cap_truncated";
+        out.provenance = "wmi_bounded:row_cap_truncated";
     }
 
     if (rows.empty())
