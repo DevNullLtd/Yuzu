@@ -427,6 +427,11 @@ TEST_CASE("baseline REST create: a malformed or out-of-bound body is a 400 that 
         {json{{"name", long_name}}.dump(), "name must be 1 to 200 bytes"},
         {std::string("{\"name\":\"a\\u0001b\"}"), "control characters"},
         {std::string("{\"name\":\"a\\nb\"}"), "control characters"},
+        {std::string("{\"name\":\"a\\u0000b\"}"), "control characters"},
+        {std::string("{\"name\":\"a\\u007fb\"}"), "control characters"},
+        {std::string("{\"name\":\"\\u007f\"}"), "control characters"},
+        {std::string("{\"name\":\"   \"}"), "name must not be blank"},
+        {std::string("{\"name\":\" \"}"), "name must not be blank"},
         {json{{"name", "ok"}, {"description", long_desc}}.dump(), "description must be at most"},
         {R"({"name":"ok","description":5})", "description must be a string"},
         {json{{"name", "ok"}, {"member_rule_ids", many}}.dump(), "at most 500 entries"},
@@ -1349,4 +1354,56 @@ TEST_CASE("baseline REST update: a row deleted during the request is a 404 and n
     REQUIRE(h.audit.size() == 2);
     CHECK(h.audit[1].result == "denied");
     CHECK(h.audit[1].detail == "baseline removed during the request");
+}
+
+TEST_CASE("baseline REST writes: a name with a control byte or only spaces is refused, one with a "
+          "visible character is kept as sent",
+          "[guardian][baseline_write][rest][pg]") {
+    Harness h;
+    const auto id = h.seed_baseline("B");
+    struct Case {
+        std::string name_json; // the JSON string literal, escapes included
+        std::string expect;
+    };
+    const std::vector<Case> refused = {
+        {R"("a\u0000b")", "control characters"}, {R"("a\u007fb")", "control characters"},
+        {R"("a\nb")", "control characters"},     {R"("a\tb")", "control characters"},
+        {R"("\u001fx")", "control characters"},  {R"("   ")", "name must not be blank"},
+    };
+    for (const auto& c : refused) {
+        INFO("name: " << c.name_json);
+        h.audit.clear();
+        auto create = h.create("{\"name\":" + c.name_json + "}");
+        auto update = h.update(id, "{\"name\":" + c.name_json + "}");
+        for (const auto* r : {&create, &update}) {
+            CHECK(r->status == 400);
+            CHECK(message_of(r->body).find(c.expect) != std::string::npos);
+        }
+        // Each refusal writes one denied row with the fixed detail, never the name.
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[0].detail == "invalid request body");
+        CHECK(h.audit[1].detail == "invalid request body");
+    }
+    CHECK(h.baseline_count() == 1);
+    CHECK(h.baselines->get_baseline(id)->name == "B");
+    // Leading and trailing spaces around a visible character are stored as sent.
+    auto kept = h.create(json{{"name", " padded "}});
+    REQUIRE(kept.status == 201);
+    CHECK(kept.body["data"]["name"] == " padded ");
+}
+
+TEST_CASE("baseline REST create: unknown rule ids beyond ten are counted, not all listed",
+          "[guardian][baseline_write][rest][pg]") {
+    Harness h;
+    h.seed_guard("g.a");
+    json ids = json::array({"g.a"});
+    for (int i = 0; i < 13; ++i)
+        ids.push_back("u" + std::to_string(100 + i));
+    auto r = h.create(json{{"name", "Core"}, {"member_rule_ids", ids}});
+    CHECK(r.status == 400);
+    const auto msg = message_of(r.body);
+    CHECK(msg.find("u109") != std::string::npos);
+    CHECK(msg.find("u110") == std::string::npos);
+    CHECK(msg.find("and 3 more") != std::string::npos);
+    CHECK(h.baseline_count() == 0);
 }

@@ -31,10 +31,11 @@
 //
 // Handlers. Everything up to the operation's result is the shared helper run_baseline_write; the
 // final answer, which carries the retry advice, is written in each tool's own handle_* body so
-// scripts/ci/check-mcp-retry-hints.py scans it there. Two shared helpers answer outside a
-// handler and both are non-retryable by design, each marked `// retry-hint-exempt:` on its
-// a4_error line: refuse_params (a caller-input rejection) and tier_admits (the token's tier
-// never changes).
+// scripts/ci/check-mcp-retry-hints.py scans it there. The helpers that answer outside a handler
+// (refuse_params, tier_admits, deny_fleet_wide_service_scoped, authority_still_held and the
+// refusals inside run_baseline_write) are non-retryable by design, each marked
+// `// retry-hint-exempt:` on its a4_error line with the reason: a caller-input rejection, a tier
+// or scope that never changes, a credential that no longer resolves.
 
 #include "mcp_tool_registry.hpp"
 
@@ -129,11 +130,11 @@ public:
     DomainRows(const ToolCallContext& ctx, auth::Session session, std::string action)
         : ctx_(ctx), session_(std::move(session)), role_(auth::role_to_string(auth::effective_role(session_))),
           action_(std::move(action)),
-          bound_([this](const httplib::Request& req, const std::string& action,
-                        const std::string& outcome, const std::string& target_type,
-                        const std::string& target_id, const std::string& detail) {
-              return ctx_.deps->audit_as_session_fn(req, session_, role_, action, outcome,
-                                                    target_type, target_id, detail);
+          bound_([this](const httplib::Request& request, const std::string& verb,
+                        const std::string& outcome, const std::string& type_name,
+                        const std::string& target_id, const std::string& text) {
+              return ctx_.deps->audit_as_session_fn(request, session_, role_, verb, outcome,
+                                                    type_name, target_id, text);
           }) {}
     DomainRows(const DomainRows&) = delete;
     DomainRows& operator=(const DomainRows&) = delete;
@@ -464,8 +465,9 @@ constexpr ToolRecord kToolRecords[] = {
      "deploy makes agents enforce a Baseline, and a deploy is not available over MCP yet (use the "
      "Guardian dashboard). The answer is the Baseline as stored: baseline_id, name, description, "
      "lifecycle (draft), member_rule_ids, members_changed_since_deploy and redeploy_required "
-     "(both false for a draft). name is required, 1 to 200 bytes with no control character, and "
-     "must not be used by another Baseline. description is optional, at most 2048 bytes. "
+     "(both false for a draft). name is required, 1 to 200 bytes, with no ASCII control character "
+     "(a byte below 0x20 or 0x7f), not made only of spaces, and must not be used by another "
+     "Baseline. description is optional, at most 2048 bytes. "
      "member_rule_ids is optional, at most 500 rule ids of 1 to 256 characters from A-Z, a-z, "
      "0-9, '.', '_' and '-', each naming an existing Guard (create_guardian_rule makes Guards); "
      "duplicates collapse. Every length here is in bytes, not characters. NOT idempotent: each "
@@ -476,17 +478,19 @@ constexpr ToolRecord kToolRecords[] = {
      "supervised MCP tier, and is denied outright to a service-scoped API token; no approval "
      "ticket. REST's twin applies an MFA step-up check; MCP applies none. Errors: -32602 (not "
      "retryable) for an unknown argument, a value outside its bound, member rule ids that name no "
-     "Guard (the message lists them) or a name another Baseline uses; -32603 with retry_after_ms "
-     "for an unavailable Baseline or Guard store, for an audit store that refused the attempted "
-     "row (nothing was changed), and for a Baseline that was stored but whose members could not be "
-     "saved (the message names the new baseline_id: set the members with "
-     "update_guardian_baseline). audit_persisted:false appears only when an audit row failed to "
+     "Guard (the message lists the first ten) or a name another Baseline uses; -32603 with "
+     "retry_after_ms for an unavailable Baseline or Guard store and for an audit store that "
+     "refused the attempted row (nothing was changed); -32603 without retry_after_ms for a "
+     "Baseline that was stored but whose members could not be saved (the message names the new "
+     "baseline_id: set the members with update_guardian_baseline) and for a change that was "
+     "applied but could not be read back (read it with get_guardian_baseline before changing it "
+     "again). audit_persisted:false appears only when an audit row failed to "
      "persist: on a success the change stands and a row after it is missing; on an error answer "
      "the row recording that refusal was not stored. Audited as guaranteed_state.baseline.create "
      "(an attempted row first: if it cannot be written nothing is created), plus the generic "
      "mcp.create_guardian_baseline row. Mirrors POST /api/v1/guaranteed-state/baselines.",
      R"j({"type":"object","properties":{)j"
-     R"j("name":{"type":"string","minLength":1,"maxLength":200,"description":"Unique Baseline name; at most 200 bytes (not characters), no control characters"},)j"
+     R"j("name":{"type":"string","minLength":1,"maxLength":200,"description":"Unique Baseline name; at most 200 bytes (not characters; a JSON Schema validator counts code points, the server counts bytes), no ASCII control characters, not only spaces"},)j"
      R"j("description":{"type":"string","maxLength":2048,"description":"Free text; at most 2048 bytes (not characters)"},)j"
      R"j("member_rule_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9._-]{1,256}$"},"description":"Rule ids of existing Guards (list_guardian_rules); duplicates collapse. Omitted means no members"})j"
      R"j(},"required":["name"],"additionalProperties":false})j",
@@ -503,8 +507,9 @@ constexpr ToolRecord kToolRecords[] = {
      "members have drifted from that snapshot. An ABSENT member_rule_ids leaves the members as "
      "they are; a PRESENT one replaces the whole member set (an empty array clears it), so send "
      "the full list you want. An absent name or description is kept. Each member rule id must name "
-     "an existing Guard (unknown ids are refused and listed); duplicates collapse. name is 1 to 200 "
-     "bytes with no control character and must not be used by another Baseline; description is at "
+     "an existing Guard (unknown ids are refused; the message lists the first ten); duplicates "
+     "collapse. name is 1 to 200 bytes, with no ASCII control character (a byte below 0x20 or "
+     "0x7f), not made only of spaces, and must not be used by another Baseline; description is at "
      "most 2048 bytes; member_rule_ids holds at most 500 ids of 1 to 256 characters from A-Z, a-z, "
      "0-9, '.', '_' and '-'. Every length here is in bytes, not characters. The answer is the "
      "Baseline as stored after the change: baseline_id, name, description, lifecycle, "
@@ -523,9 +528,10 @@ constexpr ToolRecord kToolRecords[] = {
      "unknown argument, nothing to update, a value outside its bound, a malformed or stale "
      "if_match, member rule ids that name no Guard, no such Baseline, or a name another Baseline "
      "uses; -32603 with retry_after_ms for "
-     "an unavailable Baseline or Guard store, for an audit store that refused the attempted row "
-     "(nothing was changed), and for a name or description that was stored whose members could "
-     "not be replaced (repeat the same call). audit_persisted:false appears only when an audit "
+     "an unavailable Baseline or Guard store and for an audit store that refused the attempted "
+     "row (nothing was changed); -32603 without retry_after_ms for a change that was applied but "
+     "could not be read back (read it with get_guardian_baseline before changing it again). An "
+     "update is one transaction: it applies whole or not at all. audit_persisted:false appears only when an audit "
      "row failed to persist: on a success the change stands and a row after it is missing; on an "
      "error answer the row recording that refusal was not stored. Audited as "
      "guaranteed_state.baseline.update (an attempted row first: if it cannot be written nothing "
@@ -534,7 +540,7 @@ constexpr ToolRecord kToolRecords[] = {
      R"j({"type":"object","properties":{)j"
      R"j("baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$","minLength":12,"maxLength":12,"description":"The Baseline to update (create_guardian_baseline or list_guardian_baselines returns it): 12 lower-case hex characters"},)j"
      R"j("if_match":{"type":"string","maxLength":24,"description":"Optional precondition: the updated_at that get_guardian_baseline (or an earlier create or update answer) returned, as digits. The update is applied only if the Baseline still carries it; a stale value is refused and nothing is changed. Omit for last-write-wins"},)j"
-     R"j("name":{"type":"string","minLength":1,"maxLength":200,"description":"New unique name; at most 200 bytes (not characters), no control characters. Omit to keep the name"},)j"
+     R"j("name":{"type":"string","minLength":1,"maxLength":200,"description":"New unique name; at most 200 bytes (not characters; a JSON Schema validator counts code points, the server counts bytes), no ASCII control characters, not only spaces. Omit to keep the name"},)j"
      R"j("description":{"type":"string","maxLength":2048,"description":"New description; at most 2048 bytes (not characters). Omit to keep it"},)j"
      R"j("member_rule_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9._-]{1,256}$"},"description":"The FULL member set to store, replacing the current one (an empty array clears it); rule ids of existing Guards. Omit to keep the members"})j"
      R"j(},"required":["baseline_id"],"additionalProperties":false})j",

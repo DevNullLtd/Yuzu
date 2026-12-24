@@ -540,6 +540,7 @@ TEST_CASE("create_guardian_baseline: every bound and every unknown field is refu
     struct Case {
         const char* what;
         json args;
+        const char* message_has; // the specific text the refusal carries
     };
     const std::string long_name(201, 'n');
     const std::string long_description(2049, 'd');
@@ -547,28 +548,42 @@ TEST_CASE("create_guardian_baseline: every bound and every unknown field is refu
     for (int i = 0; i < 501; ++i)
         too_many.push_back("r" + std::to_string(i));
     const std::vector<Case> cases = {
-        {"no name", json::object()},
-        {"empty name", {{"name", ""}}},
-        {"name not a string", {{"name", 5}}},
-        {"name 201 bytes", {{"name", long_name}}},
-        {"name with a control byte", {{"name", std::string("a\tb")}}},
-        {"description 2049 bytes", {{"name", "ok"}, {"description", long_description}}},
-        {"description not a string", {{"name", "ok"}, {"description", 7}}},
-        {"501 members", {{"name", "ok"}, {"member_rule_ids", too_many}}},
-        {"members not an array", {{"name", "ok"}, {"member_rule_ids", "r1"}}},
-        {"member id with a bad character", {{"name", "ok"}, {"member_rule_ids", json::array({"a b"})}}},
-        {"member id empty", {{"name", "ok"}, {"member_rule_ids", json::array({""})}}},
+        {"no name", json::object(), "name is required"},
+        {"empty name", {{"name", ""}}, "name must be 1 to 200 bytes"},
+        {"name not a string", {{"name", 5}}, "name must be a string"},
+        {"name 201 bytes", {{"name", long_name}}, "name must be 1 to 200 bytes"},
+        {"name with a tab", {{"name", std::string("a\tb")}}, "control characters"},
+        {"name with a line feed", {{"name", std::string("a\nb")}}, "control characters"},
+        {"name with a NUL", {{"name", std::string("a\0b", 3)}}, "control characters"},
+        {"name with DEL", {{"name", std::string("a\x7f" "b")}}, "control characters"},
+        {"name of one space", {{"name", " "}}, "name must not be blank"},
+        {"name of only spaces", {{"name", "     "}}, "name must not be blank"},
+        {"description 2049 bytes", {{"name", "ok"}, {"description", long_description}},
+         "description must be at most 2048 bytes"},
+        {"description not a string", {{"name", "ok"}, {"description", 7}},
+         "description must be a string"},
+        {"501 members", {{"name", "ok"}, {"member_rule_ids", too_many}},
+         "member_rule_ids must have at most 500 entries"},
+        {"members not an array", {{"name", "ok"}, {"member_rule_ids", "r1"}},
+         "member_rule_ids must be an array of strings"},
+        {"member id with a bad character",
+         {{"name", "ok"}, {"member_rule_ids", json::array({"a b"})}}, "each member rule id"},
+        {"member id empty", {{"name", "ok"}, {"member_rule_ids", json::array({""})}},
+         "each member rule id"},
         {"member id 257 bytes",
-         {{"name", "ok"}, {"member_rule_ids", json::array({std::string(257, 'a')})}}},
-        {"member id not a string", {{"name", "ok"}, {"member_rule_ids", json::array({1})}}},
-        {"unknown field", {{"name", "ok"}, {"bogus", 1}}},
-        {"baseline_id is an update field", {{"name", "ok"}, {"baseline_id", "0123456789ab"}}},
+         {{"name", "ok"}, {"member_rule_ids", json::array({std::string(257, 'a')})}},
+         "each member rule id"},
+        {"member id not a string", {{"name", "ok"}, {"member_rule_ids", json::array({1})}},
+         "member_rule_ids must be an array of strings"},
+        {"unknown field", {{"name", "ok"}, {"bogus", 1}}, "unknown field: bogus"},
+        {"baseline_id is an update field", {{"name", "ok"}, {"baseline_id", "0123456789ab"}},
+         "unknown field: baseline_id"},
     };
     for (const auto& c : cases) {
         INFO(c.what);
         t.clear_audit();
         const json r = t.call("create_guardian_baseline", c.args);
-        check_a4_refusal(r, "");
+        check_a4_refusal(r, c.message_has);
         CHECK(t.baseline_count() == 0);
         REQUIRE(t.domain.size() == 1);
         CHECK(t.domain[0].line() == std::string(kCreateAction) + "|denied|GuaranteedState|");
@@ -1234,6 +1249,11 @@ TEST_CASE("update_guardian_baseline: every bound is refused with -32602 and name
         {"empty name", {{"baseline_id", id}, {"name", ""}}, "name must be"},
         {"name with a NUL", {{"baseline_id", id}, {"name", std::string("a\0b", 3)}},
          "control characters"},
+        {"name with DEL", {{"baseline_id", id}, {"name", std::string("a\x7f" "b")}},
+         "control characters"},
+        {"name with a line feed", {{"baseline_id", id}, {"name", std::string("a\nb")}},
+         "control characters"},
+        {"name of only spaces", {{"baseline_id", id}, {"name", "   "}}, "name must not be blank"},
         {"description 2049 bytes",
          {{"baseline_id", id}, {"description", std::string(2049, 'd')}}, "description must be"},
         {"501 members", {{"baseline_id", id}, {"member_rule_ids", too_many}}, "at most 500"},
