@@ -1347,6 +1347,79 @@ read_package_files(const std::string& root, std::string_view name, const Limits&
     return out;
 }
 
+// ── what changed, and when ──────────────────────────────────────────────────
+
+/// One installed package and when its installed state last changed.
+struct PackageChange {
+    std::string name;
+    std::string version; ///< dpkg: the Version field; rpm: [epoch:]version-release
+    std::string arch;
+    std::optional<std::int64_t> changed_at; ///< Unix seconds; empty when the database gives none
+};
+
+/// The installed packages of the host with the time of their last install or upgrade. `failure` set
+/// means NOTHING was returned (read_host_packages' tokens verbatim, or pkgdb:timeout); `ecosystem ==
+/// none` with no failure means no dpkg or rpm database exists.
+struct PackageChanges {
+    HostPackages::Ecosystem ecosystem = HostPackages::Ecosystem::none;
+    std::string failure;
+    std::vector<PackageChange> packages;
+};
+
+namespace detail {
+/// `expired` is polled once per this many packages.
+inline constexpr std::size_t kChangesPollEvery = 256;
+} // namespace detail
+
+/// Every installed package under `root` ("/" in production) with the time it last changed: rpm's own
+/// install time, dpkg's list-file time. Reads through read_host_packages, so its failures pass
+/// through verbatim and nothing is returned on one. `expired` is polled every kChangesPollEvery
+/// packages and a lapse is pkgdb:timeout. Not bounded by a wall clock on its own: reach it through
+/// read_package_changes_bounded.
+[[nodiscard]] inline PackageChanges read_package_changes(const std::string& root, const Limits& lim,
+                                                         const std::function<bool()>& expired) {
+    PackageChanges out;
+    auto host = read_host_packages(root, lim, expired);
+    if (!host.failure.empty()) {
+        out.failure = std::move(host.failure);
+        return out;
+    }
+    const auto lapsed = [&expired](std::size_t n) {
+        return n % detail::kChangesPollEvery == 0 && expired && expired();
+    };
+    const auto timed_out = [&out] {
+        out.failure = detail::failure_token("pkgdb", PkgDbCause::timeout);
+        out.packages.clear();
+        return out;
+    };
+
+    out.ecosystem = host.ecosystem;
+    if (host.ecosystem == HostPackages::Ecosystem::dpkg) {
+        std::size_t n = 0;
+        for (auto& p : host.dpkg) {
+            if (p.status != "installed")
+                continue;
+            if (lapsed(n++))
+                return timed_out();
+            out.packages.push_back({std::move(p.name), std::move(p.version),
+                                    std::move(p.architecture), std::nullopt});
+        }
+    } else if (host.ecosystem == HostPackages::Ecosystem::rpm) {
+        std::size_t n = 0;
+        for (auto& p : host.rpm) {
+            if (lapsed(n++))
+                return timed_out();
+            std::string version = p.epoch ? std::to_string(*p.epoch) + ":" : std::string{};
+            version += p.version + "-" + p.release;
+            std::optional<std::int64_t> at;
+            if (p.install_time)
+                at = static_cast<std::int64_t>(*p.install_time);
+            out.packages.push_back({std::move(p.name), std::move(version), std::move(p.arch), at});
+        }
+    }
+    return out;
+}
+
 } // namespace yuzu::agent::pkgdb
 
 #endif // !_WIN32
