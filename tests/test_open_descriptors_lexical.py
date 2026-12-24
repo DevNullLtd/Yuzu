@@ -1760,7 +1760,7 @@ def plugin_texts() -> dict[str, str]:
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         if mentions_reader(text):
-            found[str(path.relative_to(ROOT))] = text
+            found[path.relative_to(ROOT).as_posix()] = text
     return found
 
 
