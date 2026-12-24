@@ -64,8 +64,8 @@ MUTANTS = [
     ("07-mcp-tier-refusal-removed", "outbound_connection_routes.cpp", [
         ("if (detail::deny_mcp_token_session(", "if (false && detail::deny_mcp_token_session(")]),
     ("08-host-change-not-checked", "outbound_connection_routes.cpp", [
-        ("if (body->spec.host != current->spec.host &&",
-         "if (false && body->spec.host != current->spec.host &&")]),
+        ("const bool host_moved = body->spec.host != current->spec.host;",
+         "const bool host_moved = false && body->spec.host != current->spec.host;")]),
     ("09-create-host-not-checked", "outbound_connection_routes.cpp", [
         ('if (!body || !host_admitted(req, res, kCreate, "new", body->spec))',
          'if (!body || (false && !host_admitted(req, res, kCreate, "new", body->spec)))')]),
@@ -84,8 +84,8 @@ MUTANTS = [
     ("15-quota-group-key-refused", "outbound_connection_admin.cpp", [
         ('key != "credential" && key != "quota_group" && ', 'key != "credential" && ')]),
     ("16-quota-group-not-in-view", "outbound_connection_admin.cpp", [
-        ('                {"quota_group", c.spec.quota_group},\n                {"has_credential"',
-         '                {"has_credential"')]),
+        ('              {"quota_group", c.spec.quota_group},\n              {"has_credential"',
+         '              {"has_credential"')]),
     ("17-quota-group-not-in-projection", "outbound_connection_admin.cpp", [
         ('                {"quota_group", c.spec.quota_group},\n                {"allowed_definitions"',
          '                {"allowed_definitions"')]),

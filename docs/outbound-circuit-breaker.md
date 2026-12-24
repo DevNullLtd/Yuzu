@@ -40,7 +40,7 @@ A 5xx answer to a mutation is never read as a throttle. Each send result is one 
 | A complete 429 response, or any answer the sender read as a throttle (for example a status on a mutation's not-processed list that carries a `Retry-After`) | Neutral |
 | A refusal by the sender's own policy or capacity (an invalid request, a destination the guard refused, a busy resolver, a local resource limit, a deadline that ran out before the connect) | Neutral |
 | A 2xx answer before the body was acknowledged, an unrecognised outcome, or a status outside 200 to 599 | Neutral |
-| Anything that stops a send before it starts: a paused or denied connection, an unknown authority, a claim that is too short, an unavailable audit store, a spacing or quota hold, a lost leadership, a stop request | no signal |
+| Anything that stops a send before it starts: a paused or denied connection, an unknown authority, a claim that is too short, an unavailable audit store, a spacing or quota hold, a failed token call of an OAuth connection (no access token could be had, so nothing went to the resource), a lost leadership, a stop request | no signal |
 
 What the three signals do:
 
@@ -52,7 +52,8 @@ What the three signals do:
   sender's [quota group hold](outbound-sender.md#quota-groups), not of the breaker.
 
 A `401` is counted as a Success because the vendor answered. A rejected credential already holds the
-connection through the sender's own credential hold, and counting it again would penalise it twice.
+connection through the sender's own credential hold, and counting it again would penalise it twice. The same holds for a `401` to a request sent with an OAuth access token: a refused token is
+handled by the sender's token rules, not by the breaker.
 
 ## The states
 

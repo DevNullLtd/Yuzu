@@ -211,7 +211,7 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             std::optional<ob::CredentialInput> credential;
             if (parsed->credential)
                 credential = parsed->credential->input();
-            if (const auto fault = ob::validate_credential(parsed->spec.auth, credential)) {
+            if (const auto fault = ob::validate_credential(parsed->spec, credential)) {
                 refuse_error(req, res, action, target, *fault, parsed->spec.slug);
                 return std::nullopt;
             }
@@ -234,6 +234,31 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         case ob::HostVerdict::Unresolved:
             refuse(req, res, action, target, "host_unresolved", spec.slug, 400,
                    "the host did not resolve to a public address", true, false, {});
+            return false;
+        case ob::HostVerdict::Busy:
+            break;
+        }
+        refuse(req, res, action, target, "resolver_busy", spec.slug, 503,
+               "too many host names are being looked up", false, true, {});
+        return false;
+    };
+
+    // The same check for the token endpoint of an oauth2_client_credentials connection: the
+    // client secret is sent there, so its host is held to the same rule as the connection's own.
+    const auto token_host_admitted = [this, refuse](const httplib::Request& req,
+                                                    httplib::Response& res, const Action& action,
+                                                    const std::string& target,
+                                                    const ob::ConnectionSpec& spec) {
+        switch (ob::judge_token_host(spec, deps_.lookup, deps_.resolver_pool)) {
+        case ob::HostVerdict::Allowed:
+            return true;
+        case ob::HostVerdict::Refused:
+            refuse(req, res, action, target, "token_destination_refused", spec.slug, 400,
+                   "destination refused: the token host must be a public address", true, false, {});
+            return false;
+        case ob::HostVerdict::Unresolved:
+            refuse(req, res, action, target, "token_host_unresolved", spec.slug, 400,
+                   "the token host did not resolve to a public address", true, false, {});
             return false;
         case ob::HostVerdict::Busy:
             break;
@@ -343,8 +368,8 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
              });
 
     sink.Post("/api/v1/outbound/connections",
-              [this, write_gate, store_ready, read_body, host_admitted, refuse_error, succeed,
-               reread](const httplib::Request& req, httplib::Response& res) {
+              [this, write_gate, store_ready, read_body, host_admitted, token_host_admitted,
+               refuse_error, succeed, reread](const httplib::Request& req, httplib::Response& res) {
                   const auto session = write_gate(req, res, kCreate, "new");
                   if (!session)
                       return;
@@ -355,6 +380,11 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                       return;
                   const auto body = read_body(req, res, kCreate, "new", ob::BodyMode::Create);
                   if (!body || !host_admitted(req, res, kCreate, "new", body->spec))
+                      return;
+                  // A token host equal to the host just judged is not looked up again.
+                  if (body->spec.auth == ob::AuthScheme::OAuth2ClientCredentials &&
+                      body->spec.oauth.token_host != body->spec.host &&
+                      !token_host_admitted(req, res, kCreate, "new", body->spec))
                       return;
                   std::optional<ob::CredentialInput> credential;
                   if (body->credential)
@@ -376,8 +406,9 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
               });
 
     sink.Put(R"(/api/v1/outbound/connections/([0-9]+))",
-             [this, write_gate, store_ready, read_body, target_of, host_admitted, refuse_error,
-              succeed, reread](const httplib::Request& req, httplib::Response& res) {
+             [this, write_gate, store_ready, read_body, target_of, host_admitted,
+              token_host_admitted, refuse_error, succeed,
+              reread](const httplib::Request& req, httplib::Response& res) {
                  const std::string raw = req.matches[1].str();
                  const std::string target = audit_target(raw);
                  const auto session = write_gate(req, res, kUpdate, target);
@@ -394,10 +425,22 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  const auto current = target_of(req, res, kUpdate, raw);
                  if (!current)
                      return;
+                 if (!body->credential &&
+                     ob::oauth_credential_must_be_resent(current->spec, body->spec)) {
+                     refuse_error(req, res, kUpdate, target,
+                                  ob::ConnectionError::CredentialRequired, body->spec.slug);
+                     return;
+                 }
                  // An unchanged host is not looked up again, so a name service outage blocks no
-                 // replace that keeps it.
-                 if (body->spec.host != current->spec.host &&
-                     !host_admitted(req, res, kUpdate, target, body->spec))
+                 // replace that keeps it. The token host follows the same rule, and is not looked
+                 // up a second time when it is the host that was just judged.
+                 const bool host_moved = body->spec.host != current->spec.host;
+                 if (host_moved && !host_admitted(req, res, kUpdate, target, body->spec))
+                     return;
+                 if (body->spec.auth == ob::AuthScheme::OAuth2ClientCredentials &&
+                     body->spec.oauth.token_host != current->spec.oauth.token_host &&
+                     !(host_moved && body->spec.oauth.token_host == body->spec.host) &&
+                     !token_host_admitted(req, res, kUpdate, target, body->spec))
                      return;
                  std::optional<ob::CredentialInput> credential;
                  if (body->credential)
