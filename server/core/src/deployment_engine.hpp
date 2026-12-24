@@ -92,9 +92,12 @@ using DispatchFn = std::function<yuzu::server::ConfinedDispatchOutcome(
 /// put back to `pending`/`staged`; if that write fails, the rows would stay in
 /// `staging`/`executing` for good, because no response will ever arrive for them and the
 /// candidate scan claims only `pending`/`staged`. The engine records the revert here and the
-/// next `advance` of that deployment applies it again. Safe because nothing was sent: the
-/// retried write is the same source-step-guarded transition, so a row that has moved on is not
-/// touched; it is a second CLAIM undo, never a second execution. In memory only: a server
+/// next `advance` of that deployment applies it again. Safe because nothing was sent and each
+/// owed transition carries its claim's token (`DeviceTransition::claim_token`): the retried write
+/// moves a row only while it is still in the claimed step AND still carries that claim's token.
+/// So a failed write that in fact committed, followed by a later claim of the same row (another
+/// poll, another server), leaves the owed revert matching nothing, rather than undoing a claim
+/// that was sent and letting the device be sent the action again. In memory only: a server
 /// restart forgets an owed revert, and those rows then stay claimed (a recorded residual).
 class OwedClaimReverts {
 public:

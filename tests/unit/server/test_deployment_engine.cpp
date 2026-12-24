@@ -1146,6 +1146,53 @@ TEST_CASE("deployment engine: a four-eyes refusal whose claim revert fails is re
     CHECK(step_of(store, id, "c1") == "staging");
 }
 
+// PR #10923 review (security): an owed revert is bound to the claim it undoes. If the failed
+// revert write had in fact committed and another poll then claimed the row again and sent it,
+// the owed revert must not move that row back (which would let a later poll send it again).
+TEST_CASE("deployment engine: an owed claim revert never undoes a later claim of the same device",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    const std::string id = "e-4eyes-owed-aba";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("d1")}));
+
+    // The first claim, and its revert, which committed although the engine saw it fail.
+    std::int64_t first = 0;
+    REQUIRE(store.claim_for_stage(id, {"d1"}, &first) == std::vector<std::string>{"d1"});
+    REQUIRE(first > 0);
+    const DeviceTransition undo_first{
+        .agent_id = "d1", .from_step = "staging", .to_step = "pending", .claim_token = first};
+    REQUIRE(store.apply_results(id, {undo_first}));
+    REQUIRE(step_of(store, id, "d1") == "pending");
+
+    // Another poll claims the device again (and sends it): a new token.
+    std::int64_t second = 0;
+    REQUIRE(store.claim_for_stage(id, {"d1"}, &second) == std::vector<std::string>{"d1"});
+    CHECK(second > first);
+
+    Harness h{store};
+    OwedClaimReverts owed;
+    owed.owe(id, {undo_first});
+    auto deps = h.deps();
+    deps.owed_reverts = &owed;
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    const auto r = advance(deps, id, cfg, {"d1"}, test_caller());
+    CHECK_FALSE(r.four_eyes.has_value());
+    // The owed revert matched nothing: the device stays with the later claim and is not sent
+    // the stage again by this poll.
+    CHECK(step_of(store, id, "d1") == "staging");
+    CHECK(h.dispatch_count("stage", "d1") == 0);
+    CHECK(owed.take(id).empty()); // applied (to no row), not owed again
+
+    // The same transition with the live token does move it: the guard is the token, not the step.
+    const DeviceTransition undo_second{
+        .agent_id = "d1", .from_step = "staging", .to_step = "pending", .claim_token = second};
+    REQUIRE(store.apply_results(id, {undo_second}));
+    CHECK(step_of(store, id, "d1") == "pending");
+}
+
 TEST_CASE("deployment engine: a send-time refusal for a reason other than four-eyes still fails "
           "the unsent devices",
           "[pg][deployment][engine][four_eyes]") {

@@ -10,8 +10,11 @@
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>
 
+#include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string_view>
 
 namespace yuzu::server {
@@ -75,6 +78,12 @@ const std::vector<pg::PgMigration>& migrations() {
         // not the timestamp). Small table (retention-pruned) → a plain in-txn CREATE
         // INDEX is fine (no CONCURRENTLY needed).
         {3, "CREATE INDEX IF NOT EXISTS deployments_created_at_idx ON deployments (created_at_ms);"},
+        // PR #10923 review: each stage or execute claim stamps its rows with a token drawn once
+        // per claim from this sequence, so a revert of that claim (DeviceTransition::claim_token)
+        // can never match a row a later claim has taken. 0 = no claim since the column was added.
+        {4, "CREATE SEQUENCE IF NOT EXISTS deployment_claim_token_seq;"
+            "ALTER TABLE deployment_device ADD COLUMN IF NOT EXISTS claim_token BIGINT NOT NULL "
+            "DEFAULT 0;"},
     };
     return kMigrations;
 }
@@ -146,6 +155,19 @@ std::vector<std::string> returned_ids(const pg::PgResult& res) {
     out.reserve(static_cast<std::size_t>(n));
     for (int i = 0; i < n; ++i)
         out.emplace_back(PQgetvalue(res.get(), i, 0));
+    return out;
+}
+
+/// The claim token a claim's RETURNING rows carry (column 1; one value for the whole claim), or 0
+/// when it claimed nothing or the value cannot be read.
+std::int64_t returned_claim_token(const pg::PgResult& res) {
+    if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0 || PQnfields(res.get()) < 2)
+        return 0;
+    const char* v = PQgetvalue(res.get(), 0, 1);
+    std::int64_t out = 0;
+    const auto* end = v + std::strlen(v);
+    if (std::from_chars(v, end, out).ptr != end)
+        return 0;
     return out;
 }
 
@@ -375,18 +397,20 @@ bool DeploymentRunStore::apply_results(const std::string& deployment_id,
         return false;
     if (transitions.empty())
         return true;
-    std::vector<std::string> agents, froms, tos, exits, errors;
+    std::vector<std::string> agents, froms, tos, exits, errors, tokens;
     agents.reserve(transitions.size());
     froms.reserve(transitions.size());
     tos.reserve(transitions.size());
     exits.reserve(transitions.size());
     errors.reserve(transitions.size());
+    tokens.reserve(transitions.size());
     for (const auto& t : transitions) {
         agents.push_back(t.agent_id);
         froms.push_back(t.from_step);
         tos.push_back(t.to_step);
         exits.push_back(std::to_string(t.exit_code));
         errors.push_back(t.error);
+        tokens.push_back(std::to_string(t.claim_token));
     }
     const std::string ts = std::to_string(now_ms());
     return pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
@@ -398,14 +422,16 @@ bool DeploymentRunStore::apply_results(const std::string& deployment_id,
             "UPDATE deployment_run_store.deployment_device AS d "
             "SET step = v.to_step, exit_code = v.exit_code::bigint, error = v.error, "
             "    updated_at_ms = $7::bigint "
-            "FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[]) "
-            "  AS v(agent, from_step, to_step, exit_code, error) "
-            "WHERE d.deployment_id = $1 AND d.agent_id = v.agent AND d.step = v.from_step",
-            std::vector<std::string>{deployment_id, pg::to_text_array(as_views(agents)),
-                                     pg::to_text_array(as_views(froms)),
-                                     pg::to_text_array(as_views(tos)),
-                                     pg::to_text_array(as_views(exits)),
-                                     pg::to_text_array(as_views(errors)), ts});
+            "FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $8::text[]) "
+            "  AS v(agent, from_step, to_step, exit_code, error, claim_token) "
+            "WHERE d.deployment_id = $1 AND d.agent_id = v.agent AND d.step = v.from_step "
+            // A transition that names a claim moves the row only while that claim still holds it.
+            "  AND (v.claim_token::bigint = 0 OR d.claim_token = v.claim_token::bigint)",
+            std::vector<std::string>{
+                deployment_id, pg::to_text_array(as_views(agents)),
+                pg::to_text_array(as_views(froms)), pg::to_text_array(as_views(tos)),
+                pg::to_text_array(as_views(exits)), pg::to_text_array(as_views(errors)), ts,
+                pg::to_text_array(as_views(tokens))});
         if (r.status() != PGRES_COMMAND_OK && r.status() != PGRES_TUPLES_OK) {
             spdlog::warn("DeploymentRunStore: apply_results failed (dep={}): {}", deployment_id,
                          PQerrorMessage(conn));
@@ -417,7 +443,8 @@ bool DeploymentRunStore::apply_results(const std::string& deployment_id,
 
 std::vector<std::string>
 DeploymentRunStore::claim_for_stage(const std::string& deployment_id,
-                                    const std::vector<std::string>& candidates) {
+                                    const std::vector<std::string>& candidates,
+                                    std::int64_t* claim_token) {
     if (!open_ || deployment_id.empty() || candidates.empty())
         return {};
     auto lease = pool_.try_acquire_for(kWriteTimeout);
@@ -425,18 +452,22 @@ DeploymentRunStore::claim_for_stage(const std::string& deployment_id,
         return {};
     pg::PgResult res = pg::exec_params(
         lease.get(),
+        "WITH tok AS (SELECT nextval('deployment_run_store.deployment_claim_token_seq') AS v) "
         "UPDATE deployment_run_store.deployment_device "
-        "SET step='staging', updated_at_ms=$3::bigint "
+        "SET step='staging', updated_at_ms=$3::bigint, claim_token=(SELECT v FROM tok) "
         "WHERE deployment_id=$1 AND agent_id = ANY($2::text[]) AND step='pending' "
-        "RETURNING agent_id",
+        "RETURNING agent_id, claim_token",
         std::vector<std::string>{deployment_id, pg::to_text_array(as_views(candidates)),
                                  std::to_string(now_ms())});
+    if (claim_token != nullptr)
+        *claim_token = returned_claim_token(res);
     return returned_ids(res);
 }
 
 std::vector<std::string>
 DeploymentRunStore::claim_for_exec(const std::string& deployment_id,
-                                   const std::vector<std::string>& candidates) {
+                                   const std::vector<std::string>& candidates,
+                                   std::int64_t* claim_token) {
     if (!open_ || deployment_id.empty() || candidates.empty())
         return {};
     auto lease = pool_.try_acquire_for(kWriteTimeout);
@@ -446,12 +477,15 @@ DeploymentRunStore::claim_for_exec(const std::string& deployment_id,
     // a concurrent / post-restart advance matches zero for an already-claimed row.
     pg::PgResult res = pg::exec_params(
         lease.get(),
+        "WITH tok AS (SELECT nextval('deployment_run_store.deployment_claim_token_seq') AS v) "
         "UPDATE deployment_run_store.deployment_device "
-        "SET step='executing', updated_at_ms=$3::bigint "
+        "SET step='executing', updated_at_ms=$3::bigint, claim_token=(SELECT v FROM tok) "
         "WHERE deployment_id=$1 AND agent_id = ANY($2::text[]) AND step='staged' "
-        "RETURNING agent_id",
+        "RETURNING agent_id, claim_token",
         std::vector<std::string>{deployment_id, pg::to_text_array(as_views(candidates)),
                                  std::to_string(now_ms())});
+    if (claim_token != nullptr)
+        *claim_token = returned_claim_token(res);
     return returned_ids(res);
 }
 

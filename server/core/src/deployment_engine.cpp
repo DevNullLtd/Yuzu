@@ -67,7 +67,8 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
                           const yuzu::server::ConfinedDispatchOutcome& outcome,
                           const std::string& claimed_step, const std::string& revert_step,
                           const std::string& failed_step,
-                          const yuzu::server::authz::VisibleSet& exec_visible) {
+                          const yuzu::server::authz::VisibleSet& exec_visible,
+                          std::int64_t claim_token) {
     if (claimed.empty())
         return;
 
@@ -112,9 +113,12 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
             revert.push_back({.agent_id = aid,
                               .from_step = claimed_step,
                               .to_step = revert_step,
-                              .error = ""});
+                              .error = "",
+                              .claim_token = claim_token});
         // Nothing was sent (sent == 0 for all three causes), so a revert the store could not write
-        // is owed and applied again by the next advance (OwedClaimReverts); never dropped.
+        // is owed and applied again by the next advance (OwedClaimReverts); never dropped. The
+        // revert carries this claim's token: if the failed write did commit and a later claim took
+        // a row back, the owed revert no longer matches that row, so it never undoes a sent claim.
         if (!deps.store->apply_results(deployment_id, revert)) {
             spdlog::error("deployment {}: could not undo an unsent {} claim of {} device(s); "
                           "retrying on the next advance",
@@ -181,7 +185,8 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
             reverted.push_back({.agent_id = aid,
                                 .from_step = claimed_step,
                                 .to_step = revert_step,
-                                .error = ""});
+                                .error = "",
+                                .claim_token = claim_token});
     }
 
     // Gate 4 happy-path finding, PR #3939 review round 3: an id in `claimed`
@@ -441,7 +446,8 @@ AdvanceResult advance(const EngineDeps& deps, const std::string& deployment_id,
             if (step_from_token(d.step) == Step::kPending &&
                 authorized.find(d.agent_id) != authorized.end())
                 cand.push_back(d.agent_id);
-        auto claimed = deps.store->claim_for_stage(deployment_id, cand);
+        std::int64_t claim_token = 0;
+        auto claimed = deps.store->claim_for_stage(deployment_id, cand, &claim_token);
         if (!claimed.empty()) {
             const auto outcome = deps.dispatch_fn(
                 "content_dist", "stage", claimed, "",
@@ -449,7 +455,8 @@ AdvanceResult advance(const EngineDeps& deps, const std::string& deployment_id,
                 stage_execution_id(deployment_id), pipeline_caller);
             settle_claimed_batch(deps, deployment_id, "stage", claimed, outcome,
                                  step_token(Step::kStaging), step_token(Step::kPending),
-                                 step_token(Step::kFailed), pipeline_caller.exec_visible);
+                                 step_token(Step::kFailed), pipeline_caller.exec_visible,
+                                 claim_token);
             hold_on_send_refusal(outcome);
         }
     }
@@ -463,7 +470,8 @@ AdvanceResult advance(const EngineDeps& deps, const std::string& deployment_id,
             if (step_from_token(d.step) == Step::kStaged &&
                 authorized.find(d.agent_id) != authorized.end())
                 cand.push_back(d.agent_id);
-        auto claimed = deps.store->claim_for_exec(deployment_id, cand);
+        std::int64_t claim_token = 0;
+        auto claimed = deps.store->claim_for_exec(deployment_id, cand, &claim_token);
         if (!claimed.empty()) {
             std::unordered_map<std::string, std::string> params{{"filename", cfg.filename},
                                                                 {"expected_hash", cfg.sha256}};
@@ -480,7 +488,8 @@ AdvanceResult advance(const EngineDeps& deps, const std::string& deployment_id,
             // EXECUTION of a command that was never actually dispatched.
             settle_claimed_batch(deps, deployment_id, "execute", claimed, outcome,
                                  step_token(Step::kExecuting), step_token(Step::kStaged),
-                                 step_token(Step::kFailed), pipeline_caller.exec_visible);
+                                 step_token(Step::kFailed), pipeline_caller.exec_visible,
+                                 claim_token);
             hold_on_send_refusal(outcome);
         }
     }
