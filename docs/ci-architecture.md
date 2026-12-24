@@ -5463,7 +5463,7 @@ timeout, and the timeout is deliberately not raised.
 Measured on one Windows rig (an elevated Administrator token, December 2026), at 99 cases in F (three
 more, two cause-text model cases and the W10h Windows case, made it 102, and three further model
 cases of the last review round (a cut-rules case, a wide-character case and a scenario) make it 105;
-one later Windows case (#9604) makes it 106 and the later #9604 cases (model and Windows) make it 119, totals with no timing in this paragraph;
+one later Windows case (#9604) makes it 106 and the later #9604 cases (model and Windows) make it 120, totals with no timing in this paragraph;
 the 102-case total was timed once, and the 105-case total in the two bursts of four whole-suite runs described below), under the real
 concurrent arrangement (`meson test --suite agent --num-processes 4`, the environment variable
 `YUZU_R3_REQUIRE_QUIET` unset, as CI runs it), three consecutive whole-suite runs of the final tree,
