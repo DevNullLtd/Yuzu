@@ -29,10 +29,12 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -80,6 +82,9 @@ constexpr const char* kUpdateAction = "guaranteed_state.baseline.update";
 
 struct AuditRow {
     std::string action, result, target_type, target_id, detail;
+    /// Who the row names: the session a session-bound writer was handed, or, for a row written
+    /// through the re-resolving writer, whoever the request resolves to at that moment.
+    std::string actor;
 };
 
 struct Harness {
@@ -103,13 +108,18 @@ struct Harness {
     // Audit stub.
     std::vector<AuditRow> audit;
     std::vector<std::string> audit_fail_results; // a row with one of these results is not stored
+    /// Runs right after a row with result `attempted` is stored: the window in which a session
+    /// can end, a grant can be withdrawn or another editor can change the Baseline.
+    std::function<void()> after_attempt;
+    bool session_gone{false}; // auth_fn answers nothing (and writes no status of its own)
     int mutations{0};
     int push_calls{0};
 
     RestApiV1 api;
     yuzu::server::test::TestRouteSink sink; // declared AFTER the route owner it registers
 
-    explicit Harness(bool wire_baselines = true, bool wire_closed_store = false) {
+    explicit Harness(bool wire_baselines = true, bool wire_closed_store = false,
+                     bool wire_session_audit = true) {
         if (yuzu::test::pg_admin_dsn_env() == nullptr)
             SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
         gs_db.emplace(guardianstate_tpl);
@@ -134,6 +144,8 @@ struct Harness {
 
         auto auth_fn = [this](const httplib::Request&,
                               httplib::Response&) -> std::optional<auth::Session> {
+            if (session_gone)
+                return std::nullopt;
             auth::Session s;
             s.username = session_user;
             s.role = auth::Role::admin;
@@ -155,9 +167,28 @@ struct Harness {
             if (std::find(audit_fail_results.begin(), audit_fail_results.end(), result) !=
                 audit_fail_results.end())
                 return false;
-            audit.push_back({action, result, target_type, target_id, detail});
+            audit.push_back({action, result, target_type, target_id, detail, session_user});
+            if (result == "attempted" && after_attempt)
+                after_attempt();
             return true;
         };
+        // The session-bound writer the routes use in production: the row names the session it
+        // was handed, whatever the request resolves to by then.
+        if (wire_session_audit)
+            api.set_audit_as_session_fn(
+                [this](const httplib::Request&, const auth::Session& session, const std::string&,
+                       const std::string& action, const std::string& result,
+                       const std::string& target_type, const std::string& target_id,
+                       const std::string& detail) -> bool {
+                    if (std::find(audit_fail_results.begin(), audit_fail_results.end(), result) !=
+                        audit_fail_results.end())
+                        return false;
+                    audit.push_back(
+                        {action, result, target_type, target_id, detail, session.username});
+                    if (result == "attempted" && after_attempt)
+                        after_attempt();
+                    return true;
+                });
         StepUpFn step_up = [this](const httplib::Request&, httplib::Response& res,
                                   const auth::Session&, const std::string& action) -> bool {
             step_up_actions.push_back(action);
@@ -226,23 +257,36 @@ struct Harness {
         json body;
         std::string text;
         bool audit_failed_header{false};
+        std::string etag;
     };
-    Resp send(const std::string& method, const std::string& path, const std::string& body) {
-        auto res = sink.dispatch(method, path, body);
+    Resp send(const std::string& method, const std::string& path, const std::string& body,
+              const std::unordered_map<std::string, std::string>& headers = {}) {
+        auto res = sink.dispatch(method, path, body, "application/json", headers);
         REQUIRE(res);
         Resp r;
         r.status = res->status;
         r.text = res->body;
         r.body = json::parse(res->body, nullptr, /*allow_exceptions=*/false);
         r.audit_failed_header = res->get_header_value("Sec-Audit-Failed") == "true";
+        r.etag = res->get_header_value("ETag");
         return r;
     }
     Resp create(const std::string& body) { return send("POST", kBaselines, body); }
     Resp create(const json& body) { return create(body.dump()); }
-    Resp update(const std::string& id, const std::string& body) {
-        return send("PUT", std::string(kBaselines) + "/" + id, body);
+    Resp update(const std::string& id, const std::string& body,
+                const std::unordered_map<std::string, std::string>& headers = {}) {
+        return send("PUT", std::string(kBaselines) + "/" + id, body, headers);
     }
-    Resp update(const std::string& id, const json& body) { return update(id, body.dump()); }
+    Resp update(const std::string& id, const json& body,
+                const std::unordered_map<std::string, std::string>& headers = {}) {
+        return update(id, body.dump(), headers);
+    }
+    /// The version token a read of the Baseline hands out now.
+    std::string token_of(const std::string& id) {
+        auto b = baselines->get_baseline(id);
+        REQUIRE(b.has_value());
+        return std::to_string(b->updated_at);
+    }
 
     std::size_t baseline_count() {
         auto l = baselines->list_baselines();
@@ -288,9 +332,16 @@ TEST_CASE("baseline REST create: a name alone makes a draft and answers 201 with
     CHECK(d["members_changed_since_deploy"] == false);
     CHECK(d["redeploy_required"] == false);
     CHECK_FALSE(d.contains("audit_persisted"));
+    // The version token is the stored updated_at, in the body and as the ETag.
+    auto first_stored = h.baselines->get_baseline(id);
+    REQUIRE(first_stored.has_value());
+    REQUIRE(d.contains("updated_at"));
+    CHECK(d["updated_at"].get<std::int64_t>() == first_stored->updated_at);
+    CHECK(r.etag == "\"" + std::to_string(first_stored->updated_at) + "\"");
     CHECK(r.text.find("\"data\":{\"baseline_id\":\"" + id +
                       "\",\"name\":\"Core\",\"description\":\"\",\"lifecycle\":\"draft\","
-                      "\"member_rule_ids\":[],\"members_changed_since_deploy\":false,"
+                      "\"updated_at\":" + std::to_string(first_stored->updated_at) +
+                      ",\"member_rule_ids\":[],\"members_changed_since_deploy\":false,"
                       "\"redeploy_required\":false}") != std::string::npos);
 
     // The row is stored with the session's principal; the store hook fired once; nothing pushed.
@@ -300,8 +351,10 @@ TEST_CASE("baseline REST create: a name alone makes a draft and answers 201 with
     CHECK(stored->updated_by == "alice");
     CHECK(h.push_calls == 0);
 
-    // Gates: the permission pair is exactly GuaranteedState:Write, step-up named the route.
-    CHECK(h.perm_calls == std::vector<std::string>{"GuaranteedState:Write"});
+    // Gates: the permission pair is exactly GuaranteedState:Write, asked twice (the gate, then the
+    // re-check after the attempted row); step-up named the route.
+    CHECK(h.perm_calls ==
+          std::vector<std::string>{"GuaranteedState:Write", "GuaranteedState:Write"});
     CHECK(h.step_up_actions == std::vector<std::string>{"POST /api/v1/guaranteed-state/baselines"});
 
     // Two rows: attempted before the change (no id yet), success naming the new id.
@@ -334,7 +387,8 @@ TEST_CASE("baseline REST create: description and members are stored; the view is
     REQUIRE(h.audit.size() == 2);
     CHECK(h.audit[0].detail == "name=Core description_bytes=4 members=3");
     // The success row counts the ids handed to the store (a duplicate included).
-    CHECK(h.audit[1].detail == "name=Core members=3");
+    // The request named three ids; two are distinct and two are stored.
+    CHECK(h.audit[1].detail.starts_with("name=Core members=2 members_sha256="));
     // A create never reaches agents: no push, no policy generation change.
     CHECK(h.push_calls == 0);
 }
@@ -526,7 +580,12 @@ TEST_CASE("baseline REST create: members that cannot be saved leave the draft an
     h.bl_exec("DROP TABLE baseline_store.baseline_rules");
     auto r = h.create(json{{"name", "Core"}, {"member_rule_ids", {"g.a"}}});
     CHECK(r.status == 503);
-    CHECK(r.body["error"]["retry_after_ms"] == 5000);
+    // Repeating a create would be refused as a name conflict: no retry hint, and the remediation
+    // says to set the members with a PUT.
+    CHECK(r.body["error"]["retry_after_ms"].is_null());
+    CHECK(r.body["error"]["remediation"].get<std::string>().find("PUT /api/v1/guaranteed-state/"
+                                                                 "baselines/") !=
+          std::string::npos);
     auto all = h.baselines->list_baselines();
     REQUIRE(all.size() == 1);
     CHECK(message_of(r.body).find(all[0].baseline_id) != std::string::npos);
@@ -555,7 +614,8 @@ TEST_CASE("baseline REST update: a rename answers 200, keeps absent members and 
     CHECK(h.push_calls == 0);
     CHECK(h.step_up_actions ==
           std::vector<std::string>{"PUT /api/v1/guaranteed-state/baselines/{baseline_id}"});
-    CHECK(h.perm_calls == std::vector<std::string>{"GuaranteedState:Write"});
+    CHECK(h.perm_calls ==
+          std::vector<std::string>{"GuaranteedState:Write", "GuaranteedState:Write"});
     auto stored = h.baselines->get_baseline(id);
     REQUIRE(stored.has_value());
     CHECK(stored->updated_by == "alice");
@@ -568,7 +628,7 @@ TEST_CASE("baseline REST update: a rename answers 200, keeps absent members and 
     CHECK(h.audit[0].detail == "name=New");
     CHECK(h.audit[1].result == "success");
     CHECK(h.audit[1].target_id == id);
-    CHECK(h.audit[1].detail == "name=New members=0 deployed=false");
+    CHECK(h.audit[1].detail == "name=New members=unchanged prev_name=Old deployed=false");
 }
 
 TEST_CASE("baseline REST update: a present member list replaces the set, an empty one clears it",
@@ -690,7 +750,8 @@ TEST_CASE("baseline REST update: a deployed Baseline stays deployed and needs a 
     CHECK(changed.body["data"]["lifecycle"] == "deployed");
     CHECK(changed.body["data"]["members_changed_since_deploy"] == true);
     CHECK(changed.body["data"]["redeploy_required"] == true);
-    CHECK(h.audit.back().detail == "name=B2 members=2 deployed=true");
+    CHECK(h.audit.back().detail.starts_with("name=B2 members=2 members_sha256="));
+    CHECK(h.audit.back().detail.ends_with(" prev_name=B2 deployed=true"));
 
     // What agents enforce is unchanged: the snapshot, the deploy stamps and the generation.
     auto stored = h.baselines->get_baseline(id);
@@ -889,4 +950,292 @@ TEST_CASE("baseline REST writes: a caller-chosen name reaches an audit detail on
     CHECK(h.audit[1].detail == "name=a_b_c_d members=0");
     // The stored name is exact.
     CHECK(r.body["data"]["name"] == "a b=c,d");
+}
+
+// ── audit rows bound to one session, and the re-check after the attempted row ────────────────────
+
+TEST_CASE("baseline REST writes: every row of a request names the one session the route resolved",
+          "[guardian][baseline_write][rest][audit][pg]") {
+    Harness h;
+    const auto id = h.seed_baseline("B");
+    // The credential the request resolves to changes right after the attempted row is stored.
+    // Rows written through the re-resolving writer would then name a different account.
+    h.after_attempt = [&h] { h.session_user = "mallory"; };
+    auto r = h.update(id, json{{"name", "C"}});
+    CHECK(r.status == 401);
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].result == "attempted");
+    CHECK(h.audit[1].result == "denied");
+    CHECK(h.audit[0].actor == "alice");
+    CHECK(h.audit[1].actor == "alice");
+    CHECK(h.baselines->get_baseline(id)->name == "B");
+    CHECK(h.mutations == 0);
+}
+
+TEST_CASE("baseline REST writes: with no session writer wired the rows fall back to the audit writer",
+          "[guardian][baseline_write][rest][audit][pg]") {
+    Harness h(/*wire_baselines=*/true, /*wire_closed_store=*/false, /*wire_session_audit=*/false);
+    auto r = h.create(json{{"name", "Core"}});
+    REQUIRE(r.status == 201);
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].actor == "alice"); // the re-resolving writer, who is still alice here
+}
+
+TEST_CASE("baseline REST writes: a session that ends after the attempted row changes nothing",
+          "[guardian][baseline_write][rest][authz][pg]") {
+    Harness h;
+    const auto id = h.seed_baseline("B");
+    SECTION("update") {
+        h.after_attempt = [&h] { h.session_gone = true; };
+        auto r = h.update(id, json{{"name", "C"}});
+        CHECK(r.status == 401);
+        CHECK(h.baselines->get_baseline(id)->name == "B");
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[1].result == "denied");
+        CHECK(h.audit[1].detail == "session no longer valid");
+        CHECK(h.audit[1].target_id == id);
+        CHECK(h.mutations == 0);
+    }
+    SECTION("create") {
+        h.after_attempt = [&h] { h.session_gone = true; };
+        auto r = h.create(json{{"name", "Core"}});
+        CHECK(r.status == 401);
+        CHECK(h.baseline_count() == 1); // only the seeded one
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[1].result == "denied");
+        CHECK(h.audit[1].detail == "session no longer valid");
+    }
+    SECTION("a different account's credential resolves instead") {
+        h.after_attempt = [&h] { h.session_user = "mallory"; };
+        auto r = h.create(json{{"name", "Core"}});
+        CHECK(r.status == 401);
+        CHECK(h.baseline_count() == 1);
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[1].detail == "session no longer valid");
+        CHECK(h.audit[1].actor == "alice");
+    }
+}
+
+TEST_CASE("baseline REST writes: a grant withdrawn after the attempted row changes nothing",
+          "[guardian][baseline_write][rest][authz][pg]") {
+    Harness h;
+    const auto id = h.seed_baseline("B");
+    h.after_attempt = [&h] { h.grant_perms = false; };
+    SECTION("update") {
+        auto r = h.update(id, json{{"name", "C"}});
+        CHECK(r.status == 403);
+        CHECK(h.baselines->get_baseline(id)->name == "B");
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[1].result == "denied");
+        CHECK(h.audit[1].detail == "permission no longer held");
+    }
+    SECTION("create") {
+        auto r = h.create(json{{"name", "Core"}});
+        CHECK(r.status == 403);
+        CHECK(h.baseline_count() == 1);
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[1].detail == "permission no longer held");
+    }
+    CHECK(h.mutations == 0);
+    CHECK(h.push_calls == 0);
+}
+
+// ── gate order ───────────────────────────────────────────────────────────────────────────────────
+
+TEST_CASE("baseline REST writes: the step-up refusal comes before the cross-site check",
+          "[guardian][baseline_write][rest][stepup][csrf][pg]") {
+    Harness h;
+    const auto id = h.seed_baseline("B");
+    h.session_auth_source = "local"; // a cookie session
+    h.sink.default_headers = {{"Host", "yuzu.test"}, {"Origin", "https://evil.example"}};
+    h.step_up_ok = false;
+    auto c = h.create(json{{"name", "Core"}});
+    auto u = h.update(id, json{{"name", "Core"}});
+    CHECK(c.status == 401);
+    CHECK(u.status == 401);
+    CHECK(h.step_up_actions.size() == 2);
+    CHECK(h.audit.empty()); // no csrf.denied row: that gate was not reached
+    CHECK(h.baselines->get_baseline(id)->name == "B");
+}
+
+TEST_CASE("baseline REST writes: the service-scope refusal comes before the step-up",
+          "[guardian][baseline_write][rest][stepup][authz][pg]") {
+    Harness h;
+    const auto id = h.seed_baseline("B");
+    h.session_scope_service = "printers";
+    h.step_up_ok = false;
+    CHECK(h.create(json{{"name", "Core"}}).status == 403);
+    CHECK(h.update(id, json{{"name", "Core"}}).status == 403);
+    CHECK(h.step_up_actions.empty()); // never asked
+    CHECK(h.perm_calls.empty());
+    CHECK(h.baseline_count() == 1);
+}
+
+// ── the optional If-Match precondition ───────────────────────────────────────────────────────────
+
+TEST_CASE("baseline REST update: a matching If-Match applies and the answer carries the next token",
+          "[guardian][baseline_write][rest][ifmatch][pg]") {
+    Harness h;
+    const auto id = h.seed_baseline("B");
+    const auto token = h.token_of(id);
+    for (const std::string& form : {token, "\"" + token + "\""}) {
+        INFO(form);
+        const auto current = h.token_of(id);
+        const std::string value = form == token ? current : "\"" + current + "\"";
+        auto r = h.update(id, json{{"description", "x" + form}}, {{"If-Match", value}});
+        REQUIRE(r.status == 200);
+        const auto next = h.token_of(id);
+        CHECK(next != current);
+        CHECK(r.body["data"]["updated_at"].get<std::int64_t>() == std::stoll(next));
+        CHECK(r.etag == "\"" + next + "\"");
+    }
+    // The attempted row records the precondition that was sent.
+    REQUIRE_FALSE(h.audit.empty());
+    CHECK(h.audit[0].detail.find("if_match=") != std::string::npos);
+}
+
+TEST_CASE("baseline REST update: a stale If-Match is a 412 that changes nothing and writes one denied row",
+          "[guardian][baseline_write][rest][ifmatch][pg]") {
+    Harness h;
+    h.seed_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    const auto stale = h.token_of(id);
+    // Another client edits after this client read.
+    REQUIRE(h.update(id, json{{"description", "theirs"}}).status == 200);
+    h.audit.clear();
+    h.mutations = 0;
+
+    auto r = h.update(id, json{{"name", "Mine"}, {"member_rule_ids", json::array()}},
+                      {{"If-Match", stale}});
+    CHECK(r.status == 412);
+    REQUIRE(r.body.contains("error"));
+    CHECK(r.body["error"]["code"] == 412);
+    CHECK(r.body["error"]["retry_after_ms"].is_null());
+    CHECK(r.body["error"]["remediation"].get<std::string>().find("If-Match") != std::string::npos);
+    const auto b = h.baselines->get_baseline(id);
+    CHECK(b->name == "B");
+    CHECK(b->description == "theirs");
+    CHECK(h.baselines->get_members(id) == std::vector<std::string>{"g.a"});
+    CHECK(h.mutations == 0);
+    REQUIRE(h.audit.size() == 1); // a token already stale is refused before an attempted row
+    CHECK(h.audit[0].result == "denied");
+    CHECK(h.audit[0].detail == "precondition failed");
+    CHECK(h.audit[0].target_id == id);
+}
+
+TEST_CASE("baseline REST update: a change that lands after the read is caught by the write itself",
+          "[guardian][baseline_write][rest][ifmatch][pg]") {
+    // The two clients below both read the same Baseline; the second one's write finds it moved on.
+    Harness h;
+    const auto id = h.seed_baseline("B");
+    const auto token = h.token_of(id);
+    // The window between the route's read and its first write: another editor lands a change.
+    h.after_attempt = [&] {
+        REQUIRE(h.baselines->rename_baseline(id, std::nullopt, std::string{"theirs"}, "bob")
+                    .has_value());
+        h.after_attempt = nullptr;
+    };
+    auto r = h.update(id, json{{"name", "Mine"}}, {{"If-Match", token}});
+    CHECK(r.status == 412);
+    CHECK(h.baselines->get_baseline(id)->name == "B");
+    CHECK(h.baselines->get_baseline(id)->description == "theirs");
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].result == "attempted");
+    CHECK(h.audit[1].result == "denied");
+    CHECK(h.audit[1].detail == "precondition failed");
+}
+
+TEST_CASE("baseline REST update: without If-Match the later write wins and the other column survives",
+          "[guardian][baseline_write][rest][ifmatch][pg]") {
+    Harness h;
+    const auto id = h.seed_baseline("B");
+    h.after_attempt = [&] {
+        REQUIRE(h.baselines->rename_baseline(id, std::nullopt, std::string{"theirs"}, "bob")
+                    .has_value());
+        h.after_attempt = nullptr;
+    };
+    auto r = h.update(id, json{{"name", "Mine"}});
+    CHECK(r.status == 200);
+    CHECK(h.baselines->get_baseline(id)->name == "Mine");
+    // The update sent no description, so the other editor's description is not overwritten.
+    CHECK(h.baselines->get_baseline(id)->description == "theirs");
+}
+
+TEST_CASE("baseline REST update: a malformed If-Match is a 400 with a denied row and changes nothing",
+          "[guardian][baseline_write][rest][ifmatch][pg]") {
+    Harness h;
+    const auto id = h.seed_baseline("B");
+    for (const std::string bad : {"*", "W/\"1\"", "1,2", "abc", "", "-5", "1.5"}) {
+        INFO(bad);
+        h.audit.clear();
+        auto r = h.update(id, json{{"name", "C"}}, {{"If-Match", bad}});
+        CHECK(r.status == 400);
+        CHECK(message_of(r.body).starts_with("If-Match"));
+        if (bad.size() >= 3)
+            CHECK(message_of(r.body).find(bad) == std::string::npos); // the value is never echoed
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(h.audit[0].detail == "invalid If-Match");
+    }
+    CHECK(h.baselines->get_baseline(id)->name == "B");
+    // A repeated header is handed over as a list and refused the same way.
+    h.sink.repeated_headers = {{"If-Match", h.token_of(id)}, {"If-Match", h.token_of(id)}};
+    CHECK(h.update(id, json{{"name", "C"}}).status == 400);
+    h.sink.repeated_headers.clear();
+    CHECK(h.baselines->get_baseline(id)->name == "B");
+}
+
+TEST_CASE("baseline REST create: an If-Match header is not read",
+          "[guardian][baseline_write][rest][ifmatch][pg]") {
+    Harness h;
+    auto r = h.send("POST", kBaselines, json{{"name", "Core"}}.dump(), {{"If-Match", "garbage"}});
+    CHECK(r.status == 201);
+}
+
+// ── the row vanishes between the rename and the member replace ──────────────────────────────────
+
+TEST_CASE("baseline REST update: a row removed between the rename and the member replace is a 404",
+          "[guardian][baseline_write][rest][pg]") {
+    Harness h;
+    h.seed_guard("g.a");
+    const auto id = h.seed_baseline("B");
+    // After the rename statement, before the member replace: delete the row from the same trigger
+    // that observes the rename.
+    h.bl_exec("CREATE FUNCTION baseline_store.yuzu_test_gone() RETURNS trigger LANGUAGE plpgsql "
+              "AS $$ BEGIN DELETE FROM baseline_store.baselines WHERE baseline_id = NEW.baseline_id; "
+              "RETURN NULL; END $$");
+    h.bl_exec("CREATE CONSTRAINT TRIGGER yuzu_test_gone_trg AFTER UPDATE ON baseline_store.baselines "
+              "DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION "
+              "baseline_store.yuzu_test_gone()");
+    auto r = h.update(id, json{{"name", "C"}, {"member_rule_ids", {"g.a"}}});
+    CHECK(r.status == 404);
+    CHECK(r.body["error"]["retry_after_ms"].is_null());
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[1].result == "denied");
+    CHECK(h.audit[1].detail == "baseline removed during the request");
+    CHECK(h.baseline_count() == 0);
+}
+
+// ── a change that cannot be read back ────────────────────────────────────────────────────────────
+
+TEST_CASE("baseline REST writes: a change that cannot be read back is a 503 that says to read first",
+          "[guardian][baseline_write][rest][pg]") {
+    Harness h;
+    SECTION("create") {
+        // The row read-back is refused by dropping the member table after the write: the view
+        // needs the members, so a degraded member read is a failed read-back.
+        h.audit_fail_results.clear();
+        h.after_attempt = [&h] { h.bl_exec("DROP TABLE baseline_store.baseline_rules"); };
+        auto r = h.create(json{{"name", "Core"}});
+        CHECK(r.status == 503);
+        const auto all = h.baselines->list_baselines();
+        REQUIRE(all.size() == 1);
+        CHECK(message_of(r.body).find(all[0].baseline_id) != std::string::npos);
+        CHECK(r.body["error"]["retry_after_ms"].is_null());
+        CHECK(r.body["error"]["remediation"].get<std::string>().find(
+                  "GET /api/v1/guaranteed-state/baselines/" + all[0].baseline_id) !=
+              std::string::npos);
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[1].result == "success"); // the change is recorded as made
+    }
 }

@@ -26,6 +26,7 @@
 #include "guardian_api_local.hpp"
 #include "pg/pg_pool.hpp"
 #include "rest_api_v1.hpp"
+#include "step_up_gate.hpp"
 #include "tag_store.hpp"
 #include "test_response_execution_authz_pg_helper.hpp"
 #include "test_route_sink.hpp"
@@ -104,6 +105,21 @@ struct Rig {
         register_routes();
     }
 
+    // The in-handler step-up as production wires it, for the one class of caller this rig can
+    // judge without an MFA store: an engine principal is refused by the pure decision before any
+    // store read, and every other caller is left to the (separately tested) MFA gate.
+    StepUpFn step_up_fn() {
+        return [](const httplib::Request& req, httplib::Response& res, const auth::Session& session,
+                  const std::string&) -> bool {
+            if (!session.is_engine())
+                return true;
+            const auto verdict = decide_step_up(
+                session, MfaStatusFn{}, DurableProofReadFn{}, 300, "", StepUpClass::kRequired);
+            render_step_up_refusal(req, res, verdict, StepUpSurface::kRest);
+            return false;
+        };
+    }
+
     void register_routes() {
         auto auth_fn = [this](const httplib::Request& req,
                               httplib::Response& res) -> std::optional<auth::Session> {
@@ -140,7 +156,7 @@ struct Rig {
                             /*device_token_store=*/nullptr, /*license_store=*/nullptr, &gs,
                             /*metrics_registry=*/nullptr, /*session_revoke_fn=*/{},
                             /*execution_event_bus=*/nullptr, /*result_set_store=*/nullptr,
-                            /*command_dispatch_fn=*/{}, /*step_up_fn=*/{},
+                            /*command_dispatch_fn=*/{}, step_up_fn(),
                             /*guardian_push_fn=*/{}, /*dex_perf_fn=*/{}, /*network_api=*/nullptr,
                             /*lockout_clear_fn=*/{}, &baselines, /*scoped_perm_fn=*/{},
                             /*software_inventory_store=*/nullptr, /*response_scope_fn=*/{},
@@ -361,8 +377,8 @@ TEST_CASE("baseline write REST: a token's tier must admit GuaranteedState:Write"
 }
 
 // Engine principals are default-deny and RBAC-only: no grant is a refusal, a global grant admits.
-TEST_CASE("baseline write REST: an engine principal is admitted by its RBAC grant alone",
-          "[guardian][baseline_write][authz][pg][engine_principal]") {
+TEST_CASE("baseline write REST: an engine principal is refused by the step-up even with a Write grant",
+          "[guardian][baseline_write][authz][pg][engine_principal][stepup]") {
     YUZU_REQUIRE_PG_DB_TPL(db, bl_write_tpl);
     Rig r{db.dsn()};
     EnginePrincipalStore engines{r.rig.pool};
@@ -385,9 +401,9 @@ TEST_CASE("baseline write REST: an engine principal is admitted by its RBAC gran
                              std::chrono::system_clock::now().time_since_epoch())
                              .count() +
                          3600;
-    // An engine token cannot be minted above the readonly tier, and the engine branch of the
-    // permission gate decides on the RBAC grant alone (it runs before the tier branch), so the
-    // grant is the only control: refused without one, admitted with a global one.
+    // An engine token cannot be minted above the readonly tier. The permission gate's engine
+    // branch decides on the RBAC grant alone, so the grant is what admits the engine to the
+    // handler; the step-up that follows refuses every engine principal.
     auto minted = r.rig.api_tokens->create_token("engine-readonly", "engine:bl", expires, "",
                                                  "readonly", "engine");
     REQUIRE(minted.has_value());
@@ -403,17 +419,17 @@ TEST_CASE("baseline write REST: an engine principal is admitted by its RBAC gran
         CHECK(r.audit_rows("guaranteed_state.baseline.create").empty());
         CHECK(r.audit_rows("guaranteed_state.baseline.update").empty());
     }
-    SECTION("a global Write grant admits the engine, and the rows name it") {
+    SECTION("a global Write grant gets past the permission gate and is refused by the step-up") {
         REQUIRE(r.rig.rbac.assign_role({"engine", "engine:bl", "BaselineWriterRest"}).has_value());
         auto c = r.create(*minted, "ByEngine");
-        REQUIRE(c.status == 201);
         auto u = r.update(*minted, r.existing_id, "RenamedByEngine");
-        CHECK(u.status == 200);
-        auto rows = r.audit_rows("guaranteed_state.baseline.create");
-        REQUIRE(rows.size() == 2);
-        for (const auto& row : rows)
-            CHECK(row.principal == "engine:bl");
-        CHECK(r.baselines.get_baseline(r.existing_id)->updated_by == "engine:bl");
+        CHECK(c.status == 403);
+        CHECK(u.status == 403);
+        CHECK(r.baseline_count() == 1);
+        CHECK(r.baselines.get_baseline(r.existing_id)->name == "Existing");
+        // The refusal came before any attempted row.
+        CHECK(r.audit_rows("guaranteed_state.baseline.create").empty());
+        CHECK(r.audit_rows("guaranteed_state.baseline.update").empty());
     }
 }
 
@@ -455,5 +471,17 @@ TEST_CASE("baseline write REST: with RBAC off the Baseline routes admit exactly 
         CHECK(bl.status == rules.status);
         CHECK(bl_put.status == rules.status);
     }
+    // Absolute anchors, so the comparison above cannot agree on a wrong answer: an empty body
+    // from an admitted caller is a 400 (the gate passed, the body did not), a refused one is 403.
+    // With RBAC off the legacy rule applies: an Administrator is admitted, a plain account is not.
+    REQUIRE(r.rig.auth_mgr.upsert_user("root", "correct-horse-battery-staple",
+                                        auth::Role::admin));
+    const auto root_token = r.mint("root");
+    CHECK(r.send(root_token, "POST", kBaselines, "{}").status == 400);
+    CHECK(r.send(root_token, "PUT", std::string(kBaselines) + "/" + r.existing_id, "{}").status ==
+          400);
+    CHECK(r.send(r.mint("dave"), "POST", kBaselines, "{}").status == 403);
+    CHECK(r.send(r.mint("gary"), "PUT", std::string(kBaselines) + "/" + r.existing_id, "{}")
+              .status == 403);
     CHECK(r.baseline_count() == 1);
 }

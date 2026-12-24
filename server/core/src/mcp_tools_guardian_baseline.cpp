@@ -48,6 +48,7 @@
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
+#include <yuzu/log_token.hpp>   // log_key_token (store text is never logged raw)
 #include <yuzu/server/auth.hpp> // auth::Session, effective_role, role_to_string
 
 #include <functional>
@@ -55,6 +56,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace yuzu::server::mcp {
 namespace {
@@ -71,11 +73,12 @@ constexpr const char* kOutputSchema =
     R"j("name":{"type":"string"},)j"
     R"j("description":{"type":"string"},)j"
     R"j("lifecycle":{"type":"string","enum":["draft","deployed"],"description":"draft: no agent enforces it; deployed: agents enforce the snapshot taken at the last deploy"},)j"
+    R"j("updated_at":{"type":"integer","description":"The Baseline's version token: it changes on every write (epoch seconds, but a write within the same second of the last still moves it forward, so it is not a reliable time of day). Send it as if_match on update_guardian_baseline to apply the update only if nothing changed since"},)j"
     R"j("member_rule_ids":{"type":"array","items":{"type":"string"},"description":"The Guards in the Baseline now, sorted"},)j"
     R"j("members_changed_since_deploy":{"type":"boolean","description":"True when the Baseline is deployed, its snapshot is readable and the live members differ from it"},)j"
     R"j("redeploy_required":{"type":"boolean","description":"True when members_changed_since_deploy is true, and also when the deployed snapshot cannot be read. False for a draft"},)j"
     R"j("audit_persisted":{"type":"boolean","description":"Present and false only when an audit row failed to persist; the change stands"})j"
-    R"j(},"required":["baseline_id","name","description","lifecycle","member_rule_ids","members_changed_since_deploy","redeploy_required"]})j";
+    R"j(},"required":["baseline_id","name","description","lifecycle","updated_at","member_rule_ids","members_changed_since_deploy","redeploy_required"]})j";
 
 constexpr std::string_view kAttemptRefusedMessage =
     "the audit log could not record the attempt; nothing was changed";
@@ -157,6 +160,35 @@ private:
         bound_;
 };
 
+/// The check that follows the `attempted` row, which can wait on the audit pool: the tier, the
+/// caller's session (the same account) and GuaranteedState:Write are looked at again, so a token
+/// revoked or a grant withdrawn in that window changes nothing. False = the request is over: one
+/// closing `denied` row and the generic row are written and the answer is written (by perm_fn
+/// for a missing permission).
+bool authority_still_held(const ToolCallContext& ctx, DomainRows& rows, const std::string& target) {
+    // Everything is judged on the session as it resolves now, not on the one the call started with.
+    const auto fresh = ctx.deps->session_fn(ctx.req);
+    if (!fresh || fresh->username != rows.username()) {
+        const bool row_ok = rows.write("denied", target, "session no longer valid");
+        const bool audited = ctx.audit("denied", "session no longer valid") && row_ok;
+        answer(ctx, ctx.a4_error(kPermissionDenied, "the caller's session is no longer valid; nothing was changed",
+                                 "authenticate again and repeat the call", -1, {}, audited)); // retry-hint-exempt: the credential no longer resolves; resending as sent fails identically
+        return false;
+    }
+    if (!tier_allows(fresh->mcp_tier, "GuaranteedState", "Write")) {
+        const bool row_ok = rows.write("denied", target, "tier no longer allows this operation");
+        const bool audited = ctx.audit("denied", "tier does not allow this operation") && row_ok;
+        answer(ctx, ctx.a4_error(kTierDenied, "MCP tier does not allow this operation",
+                                 kTierRemediation, -1, {}, audited)); // retry-hint-exempt: the token's tier never changes
+        return false;
+    }
+    if (!ctx.perm_fn(ctx.req, ctx.res, "GuaranteedState", "Write")) { // loud: writes its own 403
+        (void)rows.write("denied", target, "permission no longer held");
+        return false;
+    }
+    return true;
+}
+
 /// What run_baseline_write hands back to a handler, which writes the final answer.
 struct Run {
     enum class Phase {
@@ -226,6 +258,31 @@ Run run_baseline_write(const ToolCallContext& ctx, guardian_ops::BaselineWriteMo
         request_target = it->get<std::string>();
         body.erase(it);
     }
+    // The optional precondition of an update (`if_match`): not a Baseline field, so it is read out
+    // here and never reaches parse_baseline_write. A create has no such argument (its schema
+    // refuses it).
+    std::optional<std::int64_t> if_match;
+    if (!create) {
+        if (const auto m = body.find("if_match"); m != body.end()) {
+            if (!m->is_string()) {
+                refuse_params(ctx, "if_match must be a string",
+                              "send the updated_at that get_guardian_baseline returned, or omit it");
+                return run;
+            }
+            auto precondition = guardian_ops::parse_baseline_if_match(m->get<std::string>(), "if_match");
+            if (!precondition) {
+                const bool row_ok = rows.write("denied", request_target, "invalid if_match");
+                const bool audited = ctx.audit("denied", "invalid arguments") && row_ok;
+                answer(ctx, ctx.a4_error(kInvalidParams, precondition.error(),
+                                         "send the updated_at that get_guardian_baseline "
+                                         "returned, or omit if_match",
+                                         -1, {}, audited)); // retry-hint-exempt: caller-input rejection
+                return run;
+            }
+            if_match = *precondition;
+            body.erase(m);
+        }
+    }
 
     auto parsed = guardian_ops::parse_baseline_write(body, mode);
     if (!parsed) {
@@ -240,13 +297,22 @@ Run run_baseline_write(const ToolCallContext& ctx, guardian_ops::BaselineWriteMo
         return run;
     }
 
+    parsed->expected_updated_at = if_match;
+
     const std::string summary = guardian_ops::baseline_request_summary(*parsed);
+    // Set by the attempt hook when it ends the request itself (authority lost after the row).
+    bool authority_lost = false;
     const auto result = ctx.deps->guardian_baseline_write_fn(
         mode, request_target, *parsed, rows.username(),
-        [&rows, &request_target, &summary]() {
-            return rows.write("attempted", request_target, summary);
+        [&ctx, &rows, &request_target, &summary, &authority_lost]() {
+            if (!rows.write("attempted", request_target, summary))
+                return false;
+            authority_lost = !authority_still_held(ctx, rows, request_target);
+            return !authority_lost;
         });
 
+    if (authority_lost)
+        return run; // authority_still_held wrote the closing rows and the answer
     if (result.status == guardian_ops::BaselineOpStatus::AuditRefused) {
         // The attempted row was refused, so nothing was changed.
         run.phase = Run::Phase::AttemptRefused;
@@ -255,6 +321,10 @@ Run run_baseline_write(const ToolCallContext& ctx, guardian_ops::BaselineWriteMo
     }
     if (auto failure = guardian_ops::baseline_failure(guardian_ops::BaselineSurface::Mcp, mode,
                                                       request_target, result)) {
+        if (failure->kind == guardian_ops::BaselineFailureKind::StoreFault ||
+            failure->kind == guardian_ops::BaselineFailureKind::MembersFailedAfterWrite)
+            spdlog::warn("{}: {} ({})", tool, guardian_ops::baseline_op_status_name(result.status),
+                         ::yuzu::log_key_token(result.error));
         const bool row_ok = rows.write(failure->audit_result, failure->audit_target,
                                        failure->audit_detail);
         const bool generic_ok = ctx.audit(failure->audit_result, failure->audit_detail);
@@ -272,11 +342,14 @@ Run run_baseline_write(const ToolCallContext& ctx, guardian_ops::BaselineWriteMo
     if (!view || !*view) {
         spdlog::warn("{}: read-back after the change failed", tool);
         run.phase = Run::Phase::ReadBackFailed;
-        run.audited = row_ok && ctx.audit("failure", "read-back after the change failed");
+        // Evaluate the generic row first: a dropped domain row must not skip it.
+        const bool generic_ok = ctx.audit("failure", "read-back after the change failed");
+        run.audited = row_ok && generic_ok;
         return run;
     }
     run.phase = Run::Phase::Done;
-    run.audited = row_ok && ctx.audit("success", "baseline_id=" + result.baseline_id);
+    const bool generic_ok = ctx.audit("success", "baseline_id=" + result.baseline_id);
+    run.audited = row_ok && generic_ok;
     run.view = std::move(**view);
     return run;
 }
@@ -291,8 +364,17 @@ std::string success_body(const ToolCallContext& ctx, const Run& run) {
 
 std::string read_back_message(const Run& run) {
     return "the change was applied (baseline_id " + run.baseline_id +
-           ") but the Baseline could not be read back; read it with get_guardian_baseline before "
-           "changing it again";
+           ") but the Baseline could not be read back";
+}
+
+constexpr std::string_view kReadBackRemediation =
+    "read the Baseline with get_guardian_baseline before changing it again";
+
+/// The -32603 kinds; every other failure kind is a caller or lookup refusal (-32602).
+bool is_internal_failure(guardian_ops::BaselineFailureKind k) {
+    using Kind = guardian_ops::BaselineFailureKind;
+    return k == Kind::StoreFault || k == Kind::MembersFailedAfterWrite ||
+           k == Kind::ActorUnavailable;
 }
 
 // ── create_guardian_baseline ──────────────────────────────────────────────────────────────
@@ -312,20 +394,19 @@ void handle_create_guardian_baseline(const ToolCallContext& ctx) {
                                  run.audited));
         return;
     case Phase::ReadBackFailed:
-        answer(ctx, ctx.a4_error(kInternalError, read_back_message(run), "retry shortly",
-                                 /*retry_after_ms=*/static_cast<long>(kMcpStoreFaultRetryMs), {},
-                                 run.audited));
+        answer(ctx, ctx.a4_error(kInternalError, read_back_message(run),
+                                 std::string(kReadBackRemediation), -1, {}, run.audited)); // retry-hint-exempt: the change is applied; the caller reads before any repeat
         return;
     case Phase::Failed: {
         const auto& f = *run.failure;
-        if (f.kind == Kind::StoreFault || f.kind == Kind::MembersFailedAfterWrite) {
+        if (f.retryable) {
             answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation,
                                      /*retry_after_ms=*/static_cast<long>(kMcpStoreFaultRetryMs),
                                      {}, run.audited));
-        } else if (f.kind == Kind::ActorUnavailable) {
-            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves; resending as sent fails identically
+        } else if (is_internal_failure(f.kind)) {
+            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves, or the Baseline was created without its members; resending as sent fails or repeats (set the members with update_guardian_baseline)
         } else {
-            answer(ctx, ctx.a4_error(kInvalidParams, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: input, unknown rule ids or a name conflict; resending fails identically
+            answer(ctx, ctx.a4_error(kInvalidParams, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: input, unknown rule ids, no such Baseline or a name conflict; resending fails identically
         }
         return;
     }
@@ -352,20 +433,19 @@ void handle_update_guardian_baseline(const ToolCallContext& ctx) {
                                  run.audited));
         return;
     case Phase::ReadBackFailed:
-        answer(ctx, ctx.a4_error(kInternalError, read_back_message(run), "retry shortly",
-                                 /*retry_after_ms=*/static_cast<long>(kMcpStoreFaultRetryMs), {},
-                                 run.audited));
+        answer(ctx, ctx.a4_error(kInternalError, read_back_message(run),
+                                 std::string(kReadBackRemediation), -1, {}, run.audited)); // retry-hint-exempt: the change is applied; the caller reads before any repeat
         return;
     case Phase::Failed: {
         const auto& f = *run.failure;
-        if (f.kind == Kind::StoreFault || f.kind == Kind::MembersFailedAfterWrite) {
+        if (f.retryable) {
             answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation,
                                      /*retry_after_ms=*/static_cast<long>(kMcpStoreFaultRetryMs),
                                      {}, run.audited));
-        } else if (f.kind == Kind::ActorUnavailable) {
+        } else if (is_internal_failure(f.kind)) {
             answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves; resending as sent fails identically
         } else {
-            answer(ctx, ctx.a4_error(kInvalidParams, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: input, unknown rule ids, no such Baseline or a name conflict; resending fails identically
+            answer(ctx, ctx.a4_error(kInvalidParams, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: input, unknown rule ids, no such Baseline, a name conflict or a stale if_match; resending fails identically
         }
         return;
     }
@@ -430,13 +510,19 @@ constexpr ToolRecord kToolRecords[] = {
      "Baseline as stored after the change: baseline_id, name, description, lifecycle, "
      "member_rule_ids, members_changed_since_deploy and redeploy_required. Destructive to the "
      "stored name, description and member set it replaces, and idempotent: the same input twice "
-     "stores the same Baseline (the updated-by stamp is refreshed). Fleet-wide configuration: "
+     "stores the same Baseline (the updated-by stamp is refreshed). OPTIONAL if_match: the "
+     "updated_at that get_guardian_baseline or an earlier answer returned. When given, the "
+     "update is applied only if the Baseline still carries it (checked atomically with the first "
+     "write), otherwise -32602 and nothing is changed: read the Baseline again and repeat with its "
+     "current updated_at. When omitted the update applies whatever the Baseline holds now (last "
+     "write wins). Fleet-wide configuration: "
      "requires GuaranteedState:Write held outright (a management-group-scoped grant alone does "
      "not pass) at the supervised MCP tier, and is denied outright to a service-scoped API token; "
      "no approval ticket. REST's twin applies an MFA step-up check; MCP applies none. Errors: "
      "-32602 (not retryable) for a baseline_id that is not 12 lower-case hex characters, an "
-     "unknown argument, nothing to update, a value outside its bound, member rule ids that name "
-     "no Guard, no such Baseline, or a name another Baseline uses; -32603 with retry_after_ms for "
+     "unknown argument, nothing to update, a value outside its bound, a malformed or stale "
+     "if_match, member rule ids that name no Guard, no such Baseline, or a name another Baseline "
+     "uses; -32603 with retry_after_ms for "
      "an unavailable Baseline or Guard store, for an audit store that refused the attempted row "
      "(nothing was changed), and for a name or description that was stored whose members could "
      "not be replaced (repeat the same call). audit_persisted:false appears only when an audit "
@@ -447,6 +533,7 @@ constexpr ToolRecord kToolRecords[] = {
      "/api/v1/guaranteed-state/baselines/{baseline_id}.",
      R"j({"type":"object","properties":{)j"
      R"j("baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$","minLength":12,"maxLength":12,"description":"The Baseline to update (create_guardian_baseline or list_guardian_baselines returns it): 12 lower-case hex characters"},)j"
+     R"j("if_match":{"type":"string","maxLength":24,"description":"Optional precondition: the updated_at that get_guardian_baseline (or an earlier create or update answer) returned, as digits. The update is applied only if the Baseline still carries it; a stale value is refused and nothing is changed. Omit for last-write-wins"},)j"
      R"j("name":{"type":"string","minLength":1,"maxLength":200,"description":"New unique name; at most 200 bytes (not characters), no control characters. Omit to keep the name"},)j"
      R"j("description":{"type":"string","maxLength":2048,"description":"New description; at most 2048 bytes (not characters). Omit to keep it"},)j"
      R"j("member_rule_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9._-]{1,256}$"},"description":"The FULL member set to store, replacing the current one (an empty array clears it); rule ids of existing Guards. Omit to keep the members"})j"

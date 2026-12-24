@@ -113,6 +113,9 @@ struct Twin {
     int session_calls{0};
     bool session_unresolved{false};
     bool read_fails{false}; // the read closure answers a degraded read
+    bool read_empty{false}; // the read closure answers "no such Baseline"
+    std::function<void()> after_attempt; // runs after the attempted domain row is stored
+    std::string principal_kind{"human"};
     std::string username{"tester"};
     std::string tier{"supervised"};
     std::string scope_service;
@@ -158,6 +161,8 @@ struct Twin {
                                   role});
                 if (domain_audit_throws && result != "attempted")
                     throw std::runtime_error("audit sink blew up");
+                if (result == "attempted" && after_attempt)
+                    after_attempt();
                 return result != domain_fail_result;
             };
         if (o.wire_session)
@@ -168,6 +173,7 @@ struct Twin {
                 auth::Session s;
                 s.username = username;
                 s.role = auth::Role::admin;
+                s.mcp_tier = tier;
                 return s;
             };
         // The per-row resolving sink the write tools must NOT use for their domain rows.
@@ -197,6 +203,8 @@ struct Twin {
                 -> std::expected<std::optional<gops::BaselineView>, std::string> {
                 if (read_fails)
                     return std::unexpected(std::string("store down"));
+                if (read_empty)
+                    return std::optional<gops::BaselineView>{};
                 gops::BaselineOpsDeps ops;
                 ops.baselines = baselines.get();
                 ops.guards = guards.get();
@@ -211,6 +219,7 @@ struct Twin {
             s.role = auth::Role::admin;
             s.mcp_tier = tier;
             s.token_scope_service = scope_service;
+            s.principal_kind = principal_kind;
             return s;
         };
         auto perm_fn = [this](const httplib::Request&, httplib::Response& res,
@@ -357,6 +366,18 @@ void check_retryable(const json& r, std::string_view message_has) {
     CHECK(r["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
 }
 
+/// An internal error that offers no retry: repeating the call as sent is not the way forward, and
+/// `remediation_has` names what is.
+void check_internal_no_retry(const json& r, std::string_view message_has,
+                             std::string_view remediation_has) {
+    REQUIRE(r.contains("error"));
+    CHECK(r["error"]["code"] == mcp::kInternalError);
+    CHECK(r["error"]["message"].get<std::string>().find(message_has) != std::string::npos);
+    CHECK(r["error"]["data"]["retry_after_ms"].is_null());
+    CHECK(r["error"]["data"]["remediation"].get<std::string>().find(remediation_has) !=
+          std::string::npos);
+}
+
 } // namespace
 
 // ───────────────────────── registration ─────────────────────────────────────────
@@ -397,11 +418,12 @@ TEST_CASE("guardian baseline mcp: both tools are served with their security rows
         CHECK(in["properties"]["member_rule_ids"]["items"]["maxLength"] == 256);
         // The output schema is the typed view, never the free-form placeholder.
         const json& out = tool["outputSchema"];
-        for (const char* key : {"baseline_id", "name", "description", "lifecycle", "member_rule_ids",
+        for (const char* key : {"baseline_id", "name", "description", "lifecycle", "updated_at",
+                                "member_rule_ids",
                                 "members_changed_since_deploy", "redeploy_required",
                                 "audit_persisted"})
             CHECK(out["properties"].contains(key));
-        CHECK(out["required"].size() == 7);
+        CHECK(out["required"].size() == 8);
     }
     const json create = t.tool_listing("create_guardian_baseline");
     CHECK(create["inputSchema"]["required"] == json::array({"name"}));
@@ -458,12 +480,14 @@ TEST_CASE("create_guardian_baseline: a supervised token creates a draft, audits 
     CHECK(t.domain[0].line() == std::string(kCreateAction) + "|attempted|GuaranteedState|");
     CHECK(t.domain[0].detail == "name=Core description_bytes=11 members=3");
     CHECK(t.domain[1].line() == std::string(kCreateAction) + "|success|GuaranteedState|" + id);
-    CHECK(t.domain[1].detail == "name=Core members=3");
+    // Two distinct ids are stored: the repeated one counts once.
+    CHECK(t.domain[1].detail.starts_with("name=Core members=2 members_sha256="));
     t.check_rows_stamped_as_session();
     CHECK(count_rows(t.generic_rows, "mcp.create_guardian_baseline|success") == 1);
-    // Two session resolutions: the handler's service-scope check, then the one the audit writer
-    // binds to; the gate pair is tier (central) then the handler's loud RBAC check.
-    CHECK(t.session_calls == 2);
+    // Three session resolutions: the handler's service-scope check, the one the audit writer
+    // binds to and the re-check after the attempted row; the gate pair is tier (central) then the
+    // handler's loud RBAC check.
+    CHECK(t.session_calls == 3);
     CHECK(count_rows(t.perm_calls, "GuaranteedState:Write") >= 1);
     // A draft create enforces nothing and fires no reconcile hook.
     CHECK(t.mutations == 0);
@@ -588,7 +612,7 @@ TEST_CASE("update_guardian_baseline: a rename keeps the members, a present list 
         CHECK(t.domain[0].line() == std::string(kUpdateAction) + "|attempted|GuaranteedState|" + id);
         CHECK(t.domain[0].detail == "name=New description_bytes=1");
         CHECK(t.domain[1].line() == std::string(kUpdateAction) + "|success|GuaranteedState|" + id);
-        CHECK(t.domain[1].detail == "name=New members=0 deployed=false");
+        CHECK(t.domain[1].detail == "name=New members=unchanged prev_name=Old deployed=false");
         t.check_rows_stamped_as_session();
         CHECK(count_rows(t.generic_rows, "mcp.update_guardian_baseline|success") == 1);
     }
@@ -613,7 +637,13 @@ TEST_CASE("update_guardian_baseline: a rename keeps the members, a present list 
         const json b = t.call("update_guardian_baseline", args);
         REQUIRE_FALSE(a.contains("error"));
         REQUIRE_FALSE(b.contains("error"));
-        CHECK(a["result"]["structuredContent"] == b["result"]["structuredContent"]);
+        // The version token moves on every write, so the two answers differ in it alone.
+        json first = a["result"]["structuredContent"];
+        json second = b["result"]["structuredContent"];
+        CHECK(second["updated_at"].get<std::int64_t>() > first["updated_at"].get<std::int64_t>());
+        first.erase("updated_at");
+        second.erase("updated_at");
+        CHECK(first == second);
     }
 }
 
@@ -638,7 +668,8 @@ TEST_CASE("update_guardian_baseline: a deployed Baseline keeps its snapshot and 
     CHECK(row->lifecycle == "deployed");
     CHECK(row->deployed_snapshot == R"(["r1"])");
     CHECK(row->deployed_by == "deployer");
-    CHECK(t.domain.back().detail == "name=Live members=2 deployed=true");
+    CHECK(t.domain.back().detail.starts_with("name=Live members=2 members_sha256="));
+    CHECK(t.domain.back().detail.ends_with(" prev_name=Live deployed=true"));
 }
 
 TEST_CASE("update_guardian_baseline: an unknown id, a malformed id, nothing to update and a "
@@ -863,8 +894,7 @@ TEST_CASE("guardian baseline mcp: a refused Baseline write is a retryable store 
     CHECK(count_rows(t.generic_rows, "mcp.create_guardian_baseline|failure") == 1);
 }
 
-TEST_CASE("guardian baseline mcp: a Baseline stored without its members is a retryable error "
-          "that names the baseline",
+TEST_CASE("guardian baseline mcp: a Baseline stored without its members names the baseline",
           "[mcp][guardian_baseline_mcp][fault]") {
     Twin t;
     t.seed_guard("r1");
@@ -874,7 +904,9 @@ TEST_CASE("guardian baseline mcp: a Baseline stored without its members is a ret
     SECTION("create") {
         const json r = t.call("create_guardian_baseline",
                               {{"name", "N"}, {"member_rule_ids", json::array({"r1"})}});
-        check_retryable(r, "update_guardian_baseline");
+        // Repeating a create would be refused as a name conflict: no retry hint, and the
+        // remediation says to set the members with an update.
+        check_internal_no_retry(r, "could not be saved", "update_guardian_baseline");
         const auto row = t.baselines->get_baseline_by_name("N");
         REQUIRE(row.has_value());
         CHECK(r["error"]["message"].get<std::string>().find(row->baseline_id) != std::string::npos);
@@ -895,13 +927,13 @@ TEST_CASE("guardian baseline mcp: a Baseline stored without its members is a ret
     }
 }
 
-TEST_CASE("guardian baseline mcp: a change that cannot be read back is a retryable error naming "
-          "the baseline_id",
+TEST_CASE("guardian baseline mcp: a change that cannot be read back names the baseline_id and "
+          "says to read first",
           "[mcp][guardian_baseline_mcp][fault]") {
     Twin t;
     t.read_fails = true;
     const json r = t.call("create_guardian_baseline", {{"name", "N"}});
-    check_retryable(r, "could not be read back");
+    check_internal_no_retry(r, "could not be read back", "get_guardian_baseline");
     CHECK(t.baseline_count() == 1);
     const auto row = t.baselines->get_baseline_by_name("N");
     REQUIRE(row.has_value());
@@ -953,4 +985,231 @@ TEST_CASE("guardian baseline mcp: an unwired closure or an unresolved caller ans
         t.session_unresolved = true;
         check_unwired(t);
     }
+}
+
+// ───────────────────────── the authority held after the attempted row ──────────────────────────
+
+TEST_CASE("guardian baseline mcp: authority lost after the attempted row changes nothing and closes "
+          "the audit",
+          "[mcp][guardian_baseline_mcp][gate][baseline_write]") {
+    Twin t;
+    const std::string id = t.seed_baseline("A");
+    const std::vector<std::pair<std::string, json>> calls{
+        {"create_guardian_baseline", {{"name", "N"}}},
+        {"update_guardian_baseline", {{"baseline_id", id}, {"name", "N"}}}};
+
+    for (const auto& [tool, args] : calls) {
+        INFO(tool);
+        SECTION("the session no longer resolves") {
+            t.clear_audit();
+            t.after_attempt = [&t] { t.session_unresolved = true; };
+            const json r = t.call(tool, args);
+            REQUIRE(r.contains("error"));
+            CHECK(r["error"]["code"] == mcp::kPermissionDenied);
+            CHECK(r["error"]["message"].get<std::string>().find("session is no longer valid") !=
+                  std::string::npos);
+            REQUIRE(t.domain.size() == 2);
+            CHECK(t.domain[0].result == "attempted");
+            CHECK(t.domain[1].result == "denied");
+            CHECK(t.domain[1].detail == "session no longer valid");
+            CHECK(count_rows(t.generic_rows, "mcp." + tool + "|denied") == 1);
+        }
+        SECTION("the permission is withdrawn") {
+            t.clear_audit();
+            t.after_attempt = [&t] { t.perm_deny = "GuaranteedState:Write"; };
+            auto res = t.post(json{{"jsonrpc", "2.0"},
+                                   {"method", "tools/call"},
+                                   {"id", 7},
+                                   {"params", {{"name", tool}, {"arguments", args}}}}
+                                  .dump());
+            REQUIRE(res);
+            CHECK(res->status == 403);
+            REQUIRE(t.domain.size() == 2);
+            CHECK(t.domain[1].result == "denied");
+            CHECK(t.domain[1].detail == "permission no longer held");
+        }
+        SECTION("the tier no longer allows it") {
+            t.clear_audit();
+            t.after_attempt = [&t] { t.tier = "readonly"; };
+            const json r = t.call(tool, args);
+            REQUIRE(r.contains("error"));
+            CHECK(r["error"]["code"] == mcp::kTierDenied);
+            REQUIRE(t.domain.size() == 2);
+            CHECK(t.domain[1].result == "denied");
+            CHECK(t.domain[1].detail == "tier no longer allows this operation");
+        }
+        CHECK(t.baseline_count() == 1);
+        CHECK(t.baselines->get_baseline(id)->name == "A");
+        CHECK(t.mutations == 0);
+        t.session_unresolved = false;
+        t.perm_deny.clear();
+        t.tier = "supervised";
+        t.after_attempt = nullptr;
+    }
+}
+
+TEST_CASE("guardian baseline mcp: an engine principal is refused by the tier before anything runs",
+          "[mcp][guardian_baseline_mcp][gate][baseline_write]") {
+    Twin t;
+    const std::string id = t.seed_baseline("A");
+    t.principal_kind = "engine";
+    t.tier = "readonly"; // the only tier an engine token can hold
+    const json c = t.call("create_guardian_baseline", {{"name", "N"}});
+    const json u = t.call("update_guardian_baseline", {{"baseline_id", id}, {"name", "N"}});
+    for (const json* r : {&c, &u}) {
+        REQUIRE(r->contains("error"));
+        CHECK((*r)["error"]["code"] == mcp::kTierDenied);
+    }
+    CHECK(t.domain.empty());
+    CHECK(t.baseline_count() == 1);
+    CHECK(t.baselines->get_baseline(id)->name == "A");
+}
+
+// ───────────────────────── the optional if_match precondition ──────────────────────────────────
+
+TEST_CASE("guardian baseline mcp: if_match applies on a match and refuses a stale token",
+          "[mcp][guardian_baseline_mcp][ifmatch][baseline_write]") {
+    Twin t;
+    const std::string id = t.seed_baseline("A");
+    const auto token = t.baselines->get_baseline(id)->updated_at;
+
+    SECTION("a matching token applies, quoted or bare, and the answer carries the next one") {
+        for (const bool quoted : {false, true}) {
+            const auto cur = t.baselines->get_baseline(id)->updated_at;
+            const std::string v = quoted ? "\"" + std::to_string(cur) + "\"" : std::to_string(cur);
+            const json r = t.call("update_guardian_baseline",
+                                  {{"baseline_id", id}, {"description", quoted ? "q" : "b"},
+                                   {"if_match", v}});
+            REQUIRE(r.contains("result"));
+            const json sc = r["result"]["structuredContent"];
+            CHECK(sc["updated_at"].get<std::int64_t>() ==
+                  t.baselines->get_baseline(id)->updated_at);
+            CHECK(sc["updated_at"].get<std::int64_t>() > cur);
+        }
+    }
+    SECTION("a stale token is refused before the attempted row and changes nothing") {
+        REQUIRE(t.baselines->rename_baseline(id, std::nullopt, std::string{"theirs"}, "bob")
+                    .has_value());
+        t.clear_audit();
+        const json r = t.call("update_guardian_baseline",
+                              {{"baseline_id", id}, {"name", "Mine"},
+                               {"if_match", std::to_string(token)}});
+        check_a4_refusal(r, "changed since it was read");
+        CHECK(r["error"]["data"]["remediation"].get<std::string>().find("if_match") !=
+              std::string::npos);
+        CHECK(t.baselines->get_baseline(id)->name == "A");
+        CHECK(t.baselines->get_baseline(id)->description == "theirs");
+        REQUIRE(t.domain.size() == 1);
+        CHECK(t.domain[0].result == "denied");
+        CHECK(t.domain[0].detail == "precondition failed");
+        CHECK(t.mutations == 1); // only the competing rename
+    }
+    SECTION("a change that lands after the attempted row is caught by the write") {
+        t.after_attempt = [&] {
+            REQUIRE(t.baselines->rename_baseline(id, std::nullopt, std::string{"theirs"}, "bob")
+                        .has_value());
+            t.after_attempt = nullptr;
+        };
+        const json r = t.call("update_guardian_baseline",
+                              {{"baseline_id", id}, {"name", "Mine"},
+                               {"if_match", std::to_string(token)}});
+        check_a4_refusal(r, "changed since it was read");
+        CHECK(t.baselines->get_baseline(id)->name == "A");
+        REQUIRE(t.domain.size() == 2);
+        CHECK(t.domain[1].result == "denied");
+        CHECK(t.domain[1].detail == "precondition failed");
+    }
+    SECTION("without if_match the later write wins") {
+        t.after_attempt = [&] {
+            REQUIRE(t.baselines->rename_baseline(id, std::nullopt, std::string{"theirs"}, "bob")
+                        .has_value());
+            t.after_attempt = nullptr;
+        };
+        const json r = t.call("update_guardian_baseline", {{"baseline_id", id}, {"name", "Mine"}});
+        REQUIRE(r.contains("result"));
+        CHECK(t.baselines->get_baseline(id)->name == "Mine");
+        CHECK(t.baselines->get_baseline(id)->description == "theirs");
+    }
+}
+
+TEST_CASE("guardian baseline mcp: a malformed if_match is refused with a denied row and no change",
+          "[mcp][guardian_baseline_mcp][ifmatch][baseline_write]") {
+    Twin t;
+    const std::string id = t.seed_baseline("A");
+    for (const char* bad : {"*", "W/\"1\"", "1,2", "abc", "", "-5"}) {
+        INFO(bad);
+        t.clear_audit();
+        const json r = t.call("update_guardian_baseline",
+                              {{"baseline_id", id}, {"name", "N"}, {"if_match", bad}});
+        check_a4_refusal(r, "if_match");
+        REQUIRE(t.domain.size() == 1);
+        CHECK(t.domain[0].result == "denied");
+        CHECK(t.domain[0].detail == "invalid if_match");
+    }
+    // A non-string value is a parameter refusal.
+    const json r = t.call("update_guardian_baseline",
+                          {{"baseline_id", id}, {"name", "N"}, {"if_match", 5}});
+    REQUIRE(r.contains("error"));
+    CHECK(r["error"]["code"] == mcp::kInvalidParams);
+    CHECK(t.baselines->get_baseline(id)->name == "A");
+}
+
+// ───────────────────────── update outcomes the caller must be able to tell apart ───────────────
+
+TEST_CASE("guardian baseline mcp: an update of a vanished Baseline is a refusal, not a fault",
+          "[mcp][guardian_baseline_mcp][fault][baseline_write]") {
+    Twin t;
+    const std::string id = t.seed_baseline("A");
+    SECTION("never existed") {
+        const json r = t.call("update_guardian_baseline",
+                              {{"baseline_id", "ffffffffffff"}, {"name", "N"}});
+        check_a4_refusal(r, "baseline not found");
+    }
+    SECTION("removed after the attempted row") {
+        t.after_attempt = [&] { REQUIRE(t.baselines->delete_baseline(id).has_value()); };
+        const json r = t.call("update_guardian_baseline", {{"baseline_id", id}, {"name", "N"}});
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["code"] == mcp::kInvalidParams);
+        CHECK(r["error"]["data"]["retry_after_ms"].is_null());
+        REQUIRE(t.domain.size() == 2);
+        CHECK(t.domain[1].result == "denied");
+        CHECK(t.domain[1].detail == "baseline removed during the request");
+    }
+}
+
+TEST_CASE("guardian baseline mcp: a refused update write is a retryable store fault",
+          "[mcp][guardian_baseline_mcp][fault][baseline_write]") {
+    Twin t;
+    const std::string id = t.seed_baseline("A");
+    t.db_exec("CREATE FUNCTION baseline_store.yuzu_test_refuse() RETURNS trigger LANGUAGE plpgsql "
+              "AS $$ BEGIN RAISE EXCEPTION 'yuzu_test_refused'; END $$");
+    t.db_exec("CREATE TRIGGER yuzu_test_refuse_trg BEFORE UPDATE ON baseline_store.baselines "
+              "FOR EACH ROW EXECUTE FUNCTION baseline_store.yuzu_test_refuse()");
+    const json r = t.call("update_guardian_baseline", {{"baseline_id", id}, {"name", "N"}});
+    check_retryable(r, "store unavailable");
+    CHECK(r["error"]["message"].get<std::string>().find("yuzu_test_refused") == std::string::npos);
+    CHECK(t.baselines->get_baseline(id)->name == "A");
+    REQUIRE(t.domain.size() == 2);
+    CHECK(t.domain[1].result == "failure");
+    CHECK(t.domain[1].detail == "store unavailable");
+}
+
+TEST_CASE("guardian baseline mcp: a degraded Baseline read before an update is a retryable fault",
+          "[mcp][guardian_baseline_mcp][fault][baseline_write]") {
+    Twin t;
+    const std::string id = t.seed_baseline("A");
+    t.bl_db->drop_now();
+    const json r = t.call("update_guardian_baseline", {{"baseline_id", id}, {"name", "N"}});
+    REQUIRE(r.contains("error"));
+    CHECK(r["error"]["code"] == mcp::kInternalError);
+    CHECK(r["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
+}
+
+TEST_CASE("guardian baseline mcp: a read-back that finds no row is a failed read-back",
+          "[mcp][guardian_baseline_mcp][fault][baseline_write]") {
+    Twin t;
+    t.read_empty = true;
+    const json r = t.call("create_guardian_baseline", {{"name", "N"}});
+    check_internal_no_retry(r, "could not be read back", "get_guardian_baseline");
+    CHECK(t.baseline_count() == 1);
 }
