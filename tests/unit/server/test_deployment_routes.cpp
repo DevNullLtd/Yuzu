@@ -1001,6 +1001,91 @@ TEST_CASE("deployment routes: four-eyes P2: GET /api/v1/deployments/{id} names t
     CHECK(rig.dispatches == 0); // a read never advances the engine
 }
 
+TEST_CASE("deployment routes: four-eyes P2: a deployment held on its first tick is audited at "
+          "creation and at resume, not only from the first poll",
+          "[pg][deployment][routes][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(depdb, deprun_routes_tpl);
+    YUZU_REQUIRE_PG_DB_TPL(predb, preflight_routes_tpl);
+    PgPool dep_pool{{.conninfo = depdb.dsn(), .size = 4}};
+    PgPool pre_pool{{.conninfo = predb.dsn(), .size = 4}};
+    DeploymentRunStore deploy_store(dep_pool);
+    PreflightRunStore preflight_store(pre_pool);
+    REQUIRE(deploy_store.is_open());
+    REQUIRE(preflight_store.is_open());
+    const std::string run_id = "run-4eyes-create";
+    auto run = make_run(run_id, "alice", now_ms());
+    run.go = 1;
+    REQUIRE(preflight_store.create_run(run, {{"agent-1", "host-1", "windows"}}));
+    PreflightRunDeviceRow go_row;
+    go_row.agent_id = "agent-1";
+    go_row.hostname = "host-1";
+    go_row.os = "windows";
+    go_row.bucket = "go";
+    go_row.updated_at_ms = now_ms();
+    REQUIRE(preflight_store.persist_grid(run_id, {go_row}, /*total=*/1, /*go=*/1, /*warn=*/0,
+                                         /*nogo=*/0, /*inc=*/0));
+
+    auto okAuth = [](const httplib::Request&, httplib::Response&) {
+        auth::Session s;
+        s.username = "alice";
+        return std::optional<auth::Session>(s);
+    };
+    auto okPerm = [](const httplib::Request&, httplib::Response&, const std::string&,
+                     const std::string&) { return true; };
+    auto devices = [](const std::string&) {
+        DeviceRow d;
+        d.agent_id = "agent-1";
+        return std::vector<DeviceRow>{d};
+    };
+    int sends = 0;
+    auto dispatch = [&](const std::string&, const std::string&, const std::vector<std::string>&,
+                        const std::string&, const std::unordered_map<std::string, std::string>&,
+                        const std::string&,
+                        const yuzu::server::DispatchCaller&) -> yuzu::server::ConfinedDispatchOutcome {
+        ++sends;
+        return {.sent = 1, .command_id = "cmd-1"};
+    };
+    auto poll = [](const std::string&) {
+        return std::unordered_map<std::string, deployment::AgentResponse>{};
+    };
+    std::vector<std::string> audits;
+    auto audit = [&](const httplib::Request&, const std::string& a, const std::string& r,
+                     const std::string&, const std::string&, const std::string& d) {
+        audits.push_back(a + "|" + r + "|" + d.substr(0, d.find(' ')));
+        return true;
+    };
+
+    DeploymentRoutes routes;
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    routes.set_four_eyes_refusal(
+        [](const std::string&, const std::string&) -> std::optional<Reason> {
+            return Reason::SecondPersonRequired;
+        },
+        nullptr);
+    yuzu::server::test::TestRouteSink sink;
+    routes.register_routes(sink, okAuth, okPerm, devices, dispatch, poll, audit, &preflight_store,
+                           &deploy_store);
+
+    const std::string cfg = "&url=https%3A%2F%2Frepo.lan%2Fpkg.msi&filename=pkg.msi&sha256=" +
+                            std::string(64, 'a');
+    auto created = sink.Post("/fragments/auto/deploy/run?run=" + run_id + cfg, "",
+                             "application/x-www-form-urlencoded");
+    REQUIRE(created);
+    CHECK(sends == 0);
+    REQUIRE(audits.size() == 2);
+    CHECK(audits[0] == "deployment.create|success|run=" + run_id);
+    CHECK(audits[1] == "deployment.advance|held|reason=second_person_required");
+
+    // Reopening resumes the running deployment: its first tick is held and audited too.
+    auto resumed = sink.Post("/fragments/auto/deploy/run?run=" + run_id + cfg, "",
+                             "application/x-www-form-urlencoded");
+    REQUIRE(resumed);
+    CHECK(sends == 0);
+    REQUIRE(audits.size() == 4);
+    CHECK(audits[2] == "deployment.create|resumed|run=" + run_id);
+    CHECK(audits[3] == "deployment.advance|held|reason=second_person_required");
+}
+
 TEST_CASE("deployment routes: four-eyes P2: the deploy result page says why a held run sends "
           "nothing, and sends nothing",
           "[pg][deployment][routes][four_eyes]") {

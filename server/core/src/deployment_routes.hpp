@@ -261,6 +261,12 @@ private:
     advance_and_render(const std::string& deployment_id, const yuzu::server::DispatchCaller& caller,
                        int attempt,
                        std::optional<detail::DispatchDenialReason>* four_eyes_held = nullptr);
+
+    /// The creation route's first tick: `advance_and_render`, plus a `deployment.advance`
+    /// `held` row when four-eyes held that tick, so a held deployment is audited from its
+    /// first tick and not only from the first poll of the deploy page (PR #10923 review).
+    std::string advance_first_tick(const httplib::Request& req, const std::string& deployment_id,
+                                   const yuzu::server::DispatchCaller& caller);
 };
 
 } // namespace yuzu::server

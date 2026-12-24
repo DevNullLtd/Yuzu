@@ -263,6 +263,18 @@ DeploymentRoutes::caller_from_session(const auth::Session& session) const {
         .principal_is_admin = auth::effective_role(session) == auth::Role::admin};
 }
 
+std::string DeploymentRoutes::advance_first_tick(const httplib::Request& req,
+                                                 const std::string& deployment_id,
+                                                 const yuzu::server::DispatchCaller& caller) {
+    std::optional<detail::DispatchDenialReason> held;
+    std::string html = advance_and_render(deployment_id, caller, /*attempt=*/0, &held);
+    // Only a held tick adds a row: the route has already written its `deployment.create` row.
+    if (held && audit_fn_)
+        audit_fn_(req, "deployment.advance", "held", "SoftwareDeployment", deployment_id,
+                  "reason=" + std::string(detail::to_string(*held)));
+    return html;
+}
+
 std::string
 DeploymentRoutes::advance_and_render(const std::string& deployment_id,
                                      const yuzu::server::DispatchCaller& caller, int attempt,
@@ -466,8 +478,7 @@ void DeploymentRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, Perm
             if (audit_fn_)
                 audit_fn_(req, "deployment.create", "resumed", "SoftwareDeployment", *existing,
                           "run=" + run_id);
-            res.set_content(advance_and_render(*existing, caller_from_session(*session),
-                                                /*attempt=*/0),
+            res.set_content(advance_first_tick(req, *existing, caller_from_session(*session)),
                             "text/html; charset=utf-8");
             return;
         }
@@ -520,8 +531,7 @@ void DeploymentRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, Perm
             // A concurrent create won the partial unique index race — resume the
             // winner rather than error (#governance security HIGH-1 backstop).
             if (auto existing = deploy_store_->find_running_for_run(run_id, session->username)) {
-                res.set_content(advance_and_render(*existing, caller_from_session(*session),
-                                                    /*attempt=*/0),
+                res.set_content(advance_first_tick(req, *existing, caller_from_session(*session)),
                                 "text/html; charset=utf-8");
                 return;
             }
@@ -538,9 +548,8 @@ void DeploymentRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, Perm
 
         // First advance (stage dispatch) + render — advance_and_render re-resolves
         // the live authorized set and ticks the engine once.
-        res.set_content(
-            advance_and_render(dep.deployment_id, caller_from_session(*session), /*attempt=*/0),
-            "text/html; charset=utf-8");
+        res.set_content(advance_first_tick(req, dep.deployment_id, caller_from_session(*session)),
+                        "text/html; charset=utf-8");
     });
 
     // ── Result poll: advance one tick, render (owner-scoped) ─────────────────
