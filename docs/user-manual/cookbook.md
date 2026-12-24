@@ -1001,7 +1001,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `device.software_actions.installed_count` | count | Q | WLM | *(none)* | count:int32 |
 | `windows.software.msi.list` | msi list | Q | W | *(none)* | product_code:guid, name:string, version:string |
 | `windows.software.msi.product_codes` | msi codes | Q | W | *(none)* | product_code:guid, name:string |
-| `device.windows_updates.installed` | installed updates | Q | WLM | *(none)* | identifier:string, description:string, install_date:string |
+| `device.windows_updates.installed` | installed updates | Q | WLM | *(none)* | identifier:string, description:string, install_date:string, source:string |
 | `device.windows_updates.missing` | missing updates | Q | WLM | *(none)* | title:string, severity:string |
 | `device.windows_updates.pending_reboot` | pending reboot | Q | WLM | *(none)* | source:string, pending:bool, detail:string |
 
