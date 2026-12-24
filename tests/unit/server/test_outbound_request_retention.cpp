@@ -1,10 +1,12 @@
 /**
- * test_outbound_request_retention.cpp -- PR 1.10 (outbound REST engine): the clock-guarded prunes
- * of the request store (outbound_request_retention.hpp). A request that ended is deleted 30 days
- * after it ended, with its attempts, and leaves a dedup tombstone when it carried a caller key; a
- * tombstone is deleted 30 days after that. A request that has not ended, or whose audit row is
- * still owed, is never selected. The guard cases pin the parts the retention doc names: a missing
- * anchor, a clock step, a would-wipe, an unusable reading, the cap, the lock and the shared anchor.
+ * test_outbound_request_retention.cpp -- the clock-guarded passes of the request store
+ * (outbound_request_retention.hpp). A request that ended loses its variable values 30 days after it
+ * ended (the payload pass, an UPDATE that keeps every other column) and is deleted, with its
+ * attempts, 180 days after it ended (the request pass), leaving a dedup tombstone when it carried a
+ * caller key; a tombstone is deleted 30 days after that. A request that has not ended is never
+ * selected by any pass, and the request pass also keeps one whose audit row is still owed. The
+ * guard cases run on each of the three passes: a missing anchor, a clock step of either direction,
+ * a would-wipe, an unusable reading, the cap, the lock and the shared anchor.
  *
  * The [pg] cases skip when YUZU_TEST_POSTGRES_DSN is unset and fail when it is set but broken
  * (docs/postgres-store-playbook.md section 7). The cases without that tag need no database.
@@ -12,6 +14,7 @@
 #include "outbound_request_retention.hpp"
 
 #include "outbound_request_store.hpp"
+#include "outbound_sha256.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 
@@ -24,11 +27,14 @@
 #include <libpq-fe.h>
 #include <yuzu/metrics.hpp>
 
+#include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::server::outbound;
@@ -42,7 +48,12 @@ namespace {
 
 constexpr const char* kPasses = "yuzu_server_outbound_retention_passes_total";
 constexpr const char* kDeleted = "yuzu_server_outbound_retention_deleted_total";
+constexpr const char* kPayloadsDropped = "yuzu_server_outbound_retention_payloads_dropped_total";
+constexpr const char* kDeclines = "yuzu_server_outbound_retention_declines_total";
 constexpr const char* kTombstones = "yuzu_server_outbound_tombstones";
+constexpr const char* kPayloadsOverdue = "yuzu_server_outbound_retention_payloads_overdue";
+constexpr const char* kNeedsResolution = "yuzu_server_outbound_needs_resolution";
+constexpr const char* kReadDegrade = "yuzu_server_outbound_request_read_degrade_total";
 constexpr const char* kDepth = "yuzu_server_outbound_queue_depth";
 constexpr std::int64_t kDayMs = 86'400'000;
 
@@ -133,6 +144,20 @@ struct Fixture {
     [[nodiscard]] double deleted_total(const char* target) {
         return metrics.counter(kDeleted, {{"target", target}}).value();
     }
+    [[nodiscard]] double payloads_dropped_total() {
+        return metrics.counter(kPayloadsDropped).value();
+    }
+    [[nodiscard]] double declines(const char* target, const char* reason) {
+        return metrics.counter(kDeclines, {{"target", target}, {"reason", reason}}).value();
+    }
+    /// Every decline counted, over all targets and reasons.
+    [[nodiscard]] double all_declines() {
+        double total = 0;
+        for (const char* target : {"payload", "request", "tombstone"})
+            for (const char* reason : {"no_anchor", "wipe", "step", "bad_state"})
+                total += declines(target, reason);
+        return total;
+    }
     [[nodiscard]] std::int64_t now_ms() const {
         return std::stoll(value("SELECT (EXTRACT(EPOCH FROM now()) * 1000)::bigint"));
     }
@@ -144,8 +169,8 @@ struct Fixture {
         return value("SELECT value FROM outbound_request_store.retention_meta WHERE key = " +
                      quote(key));
     }
-    /// Past the first-pass decline, with a fresh anchor: the next pass of `prefix` ("request" or
-    /// "tombstone") classifies on the rows alone.
+    /// Past the first-pass decline, with a fresh anchor: the next pass of `prefix` ("payload",
+    /// "request" or "tombstone") classifies on the rows alone.
     void settle(const std::string& prefix, std::int64_t anchor_offset_ms = 0) const {
         set_meta(prefix + "_prune_settled", "1");
         set_meta(prefix + "_prune_anchor", std::to_string(now_ms() + anchor_offset_ms));
@@ -154,12 +179,13 @@ struct Fixture {
 
 struct Row {
     std::string state = "delivered";
-    int age_days = 31;   ///< how long ago the row last changed (its `updated_at`)
-    std::string key;     ///< caller key; empty = none
+    int age_days = 31; ///< how long ago the row last changed (its `updated_at`)
+    std::string key;   ///< caller key; empty = none
     bool audit_owed = false;
     bool submit_audit_owed = false;
     std::string external_ref; ///< empty = none
     std::string variables = "variables-text";
+    bool payload_dropped = false; ///< the payload pass had run: empty variables, the stamp set
 };
 
 std::string insert_row_sql(const Row& r) {
@@ -169,22 +195,25 @@ std::string insert_row_sql(const Row& r) {
     return "INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
            "pack_digest, definition_id, submitter, namespace_key, caller_key, payload_digest, "
            "variables, body_bytes, state, attempt_token, claim_expires_at, expires_at, created_at, "
-           "updated_at, outcome, outcome_reason, external_ref, audit_owed, submit_audit_owed) "
+           "updated_at, outcome, outcome_reason, external_ref, audit_owed, submit_audit_owed, "
+           "payload_dropped_at) "
            "VALUES (7, 'example_api', 1, decode(repeat('aa', 32), 'hex'), 'create_record', "
            "'alice', decode(repeat('bb', 32), 'hex'), " +
            (r.key.empty() ? std::string{"NULL"} : quote(r.key)) +
-           ", decode(repeat('cc', 32), 'hex'), convert_to(" + quote(r.variables) +
-           ", 'UTF8'), 10, " + quote(r.state) + ", " +
+           ", decode(repeat('cc', 32), 'hex'), convert_to(" +
+           quote(r.payload_dropped ? "" : r.variables) + ", 'UTF8'), 10, " + quote(r.state) + ", " +
            (sending ? "gen_random_uuid()" : "NULL") + ", " +
            (sending ? "now() + interval '1 hour'" : "NULL") + ", now() + interval '1 day', " + at +
            ", " + at + ", " + (terminal ? "'ok'" : "NULL") + ", " +
            (terminal ? "'seeded_reason'" : "NULL") + ", " +
            (r.external_ref.empty() ? std::string{"NULL"} : quote(r.external_ref)) + ", " +
            (r.audit_owed ? "true" : "false") + ", " + (r.submit_audit_owed ? "true" : "false") +
-           ") RETURNING id";
+           ", " + (r.payload_dropped ? "now() - interval '1 day'" : "NULL") + ") RETURNING id";
 }
 
-std::string add(const Fixture& f, const Row& row) { return f.value(insert_row_sql(row)); }
+std::string add(const Fixture& f, const Row& row) {
+    return f.value(insert_row_sql(row));
+}
 
 /// `n` keyed `delivered` requests last changed `age_days` ago, keys `<tag>-1` .. `<tag>-n`.
 void add_bulk_requests(const Fixture& f, int n, int age_days, const std::string& tag) {
@@ -194,7 +223,8 @@ void add_bulk_requests(const Fixture& f, int n, int age_days, const std::string&
           "variables, body_bytes, state, expires_at, created_at, updated_at, outcome_reason) "
           "SELECT 7, 'example_api', 1, decode(repeat('aa', 32), 'hex'), 'create_record', 'alice', "
           "decode(repeat('bb', 32), 'hex'), '" +
-          tag + "-' || g, decode(repeat('cc', 32), 'hex'), '\\x00', 10, 'delivered', "
+          tag +
+          "-' || g, decode(repeat('cc', 32), 'hex'), '\\x00', 10, 'delivered', "
           "now() + interval '1 day', " +
           at + ", " + at + ", 'seeded_reason' FROM generate_series(1, " + std::to_string(n) +
           ") g");
@@ -205,10 +235,102 @@ void add_bulk_tombstones(const Fixture& f, int n, int age_days, const std::strin
     f.sql("INSERT INTO outbound_request_store.dedup_tombstone (namespace_key, caller_key, "
           "payload_digest, request_id, state, pruned_at_ms) SELECT decode(repeat('bb', 32), "
           "'hex'), '" +
-          tag + "-' || g, decode(repeat('cc', 32), 'hex'), gen_random_uuid(), 'delivered', "
+          tag +
+          "-' || g, decode(repeat('cc', 32), 'hex'), gen_random_uuid(), 'delivered', "
           "(EXTRACT(EPOCH FROM now()) * 1000)::bigint - " +
           std::to_string(static_cast<std::int64_t>(age_days) * kDayMs) +
           " FROM generate_series(1, " + std::to_string(n) + ") g");
+}
+
+/// The three passes, for the cases that run the same checks over each.
+enum class Stage { Payload, Request, Tombstone };
+
+const char* stage_name(Stage s) {
+    return s == Stage::Payload ? "payload" : s == Stage::Request ? "request" : "tombstone";
+}
+
+int run_stage(const Fixture& f, Stage s) {
+    return s == Stage::Payload   ? f.retention->run_payload_pass()
+           : s == Stage::Request ? f.retention->run_request_pass()
+                                 : f.retention->run_tombstone_pass();
+}
+
+/// `n` rows or tombstones a pass of `s` may change, one day past its window.
+void seed_due(const Fixture& f, Stage s, int n) {
+    if (s == Stage::Tombstone)
+        add_bulk_tombstones(f, n, 31, std::string{stage_name(s)} + "-due");
+    else
+        add_bulk_requests(f, n, s == Stage::Payload ? 31 : 181,
+                          std::string{stage_name(s)} + "-due");
+}
+
+/// One row or tombstone of `s` that is far inside its window: the survivor that keeps a table
+/// from being a would-wipe.
+void seed_recent(const Fixture& f, Stage s) {
+    if (s == Stage::Tombstone)
+        add_bulk_tombstones(f, 1, 1, std::string{stage_name(s)} + "-recent");
+    else
+        add_bulk_requests(f, 1, 1, std::string{stage_name(s)} + "-recent");
+}
+
+/// How many of the seeded due rows or tombstones of `s` are still unchanged.
+std::string still_due(const Fixture& f, Stage s) {
+    if (s == Stage::Payload)
+        return f.requests("payload_dropped_at IS NULL AND updated_at < now() - interval '20 days'");
+    if (s == Stage::Request)
+        return f.requests("updated_at < now() - interval '100 days'");
+    return f.tombstones("pruned_at_ms < " + std::to_string(f.now_ms() - 20 * kDayMs));
+}
+
+/// Every column the payload pass may or may not change, the attempts and the tombstones, as one
+/// string: equal before and after exactly when a pass changed nothing.
+std::string snapshot(const Fixture& f) {
+    return f.value("SELECT md5(coalesce(string_agg(concat_ws('|', id::text, "
+                   "encode(variables, 'hex'), payload_dropped_at::text, updated_at::text, state), "
+                   "';' ORDER BY id), '')) FROM outbound_request_store.request") +
+           "/" + f.tombstones() + "/" + f.attempts();
+}
+
+/// Every column of every request except `variables` and `payload_dropped_at`: what a payload drop
+/// must leave as it was.
+std::string kept_columns(const Fixture& f) {
+    return f.value("SELECT coalesce(string_agg(concat_ws('|', id::text, connection_id::text, pack, "
+                   "pack_version::text, encode(pack_digest, 'hex'), definition_id, submitter, "
+                   "encode(namespace_key, 'hex'), caller_key, encode(payload_digest, 'hex'), "
+                   "body_bytes::text, state, generation::text, attempt_no::text, "
+                   "next_attempt_at::text, expires_at::text, created_at::text, updated_at::text, "
+                   "outcome, outcome_reason, external_ref, audit_owed::text, "
+                   "submit_audit_owed::text), ';' ORDER BY id), '') FROM "
+                   "outbound_request_store.request");
+}
+
+void add_attempt(const Fixture& f, const std::string& request_id) {
+    f.sql("INSERT INTO outbound_request_store.attempt (request_id, attempt_token, attempt_no) "
+          "VALUES ('" +
+          request_id + "', gen_random_uuid(), 1)");
+}
+
+Sha256Digest digest_of(std::uint8_t byte) {
+    Sha256Digest d{};
+    d.fill(byte);
+    return d;
+}
+
+/// A submit that the seeded rows of `add` answer: same namespace key, key and payload digest.
+NewRequest resubmit(const std::string& key) {
+    NewRequest r;
+    r.connection_id = 7;
+    r.pack = "example_api";
+    r.pack_version = 1;
+    r.pack_digest = digest_of(0xaa);
+    r.definition_id = "create_record";
+    r.submitter = "alice";
+    r.namespace_key = digest_of(0xbb);
+    r.caller_key = key;
+    r.payload_digest = digest_of(0xcc);
+    r.variables = "";
+    r.body_bytes = 10;
+    return r;
 }
 
 } // namespace
@@ -216,13 +338,36 @@ void add_bulk_tombstones(const Fixture& f, int n, int age_days, const std::strin
 // --- no database ---------------------------------------------------------------------------------
 
 TEST_CASE("retention: the windows and caps are the documented ones", "[outbound_retention]") {
-    STATIC_REQUIRE(kRowRetentionMs == 30 * kDayMs);
+    STATIC_REQUIRE(kPayloadRetentionMs == 30 * kDayMs);
+    STATIC_REQUIRE(kRowRetentionMs == 180 * kDayMs);
     STATIC_REQUIRE(kTombstoneRetentionMs == 30 * kDayMs);
+    STATIC_REQUIRE(kPayloadDropCapPerPass == 1000);
     STATIC_REQUIRE(kRowPruneCapPerPass == 1000);
     STATIC_REQUIRE(kTombstonePruneCapPerPass == 5000);
-    STATIC_REQUIRE(kPruneDrainPasses == 12);
+    STATIC_REQUIRE(kPruneDrainPasses == 240);
+    STATIC_REQUIRE(kPruneDrainBudget == std::chrono::minutes{5});
+    STATIC_REQUIRE(kPayloadOverdueAfter == std::chrono::hours{24 * 31});
+    STATIC_REQUIRE(kPayloadOverdueAfterMs == 31 * kDayMs);
+    // The payload goes no later than the row.
+    STATIC_REQUIRE(kRowRetention >= kPayloadRetention);
     // A key is answered from its tombstone for as long as a receiver may still dedup it.
     STATIC_REQUIRE(kTombstoneRetention >= kMaxDedupWindow);
+}
+
+TEST_CASE("retention: a drain is out of budget at five minutes and not before",
+          "[outbound_retention]") {
+    using std::chrono::minutes;
+    using std::chrono::nanoseconds;
+    CHECK_FALSE(drain_budget_spent(nanoseconds{0}));
+    CHECK_FALSE(drain_budget_spent(minutes{4}));
+    CHECK_FALSE(drain_budget_spent(minutes{5} - nanoseconds{1}));
+    CHECK(drain_budget_spent(minutes{5}));
+    CHECK(drain_budget_spent(minutes{60}));
+    // The count of statements and the budget are two bounds. This pins that 240 statements of the
+    // payload cap reach at least 230,400 rows an hour, which is 4 times 4 workers at 4 sends a
+    // second each over an hour: the figure the count is sized from, not a bound on every way a
+    // request ends.
+    STATIC_REQUIRE(kPruneDrainPasses * kPayloadDropCapPerPass >= 4 * (4 * 4 * 3600));
 }
 
 TEST_CASE("retention: every guard outcome maps to one result label", "[outbound_retention]") {
@@ -261,6 +406,28 @@ TEST_CASE("retention: every guard outcome maps to one result label", "[outbound_
     CHECK(std::string{retention_result_label(failed)} == "error");
 }
 
+TEST_CASE("retention: a declined pass maps its anomaly to one decline reason",
+          "[outbound_retention]") {
+    // Each of the guard's four anomalies has its own reason, so a quiet-table wipe is told apart
+    // from a backward clock step.
+    const std::pair<Anomaly, const char*> reasons[] = {{Anomaly::NoAnchor, "no_anchor"},
+                                                       {Anomaly::Wipe, "wipe"},
+                                                       {Anomaly::Step, "step"},
+                                                       {Anomaly::BadState, "bad_state"}};
+    for (const auto& [anomaly, reason] : reasons) {
+        ClockGuardedPruneOutcome o;
+        o.declined = true;
+        o.anomaly = anomaly;
+        REQUIRE(retention_decline_reason(o) != nullptr);
+        CHECK(std::string{retention_decline_reason(o)} == reason);
+    }
+    // A pass that did not decline has no reason, whatever anomaly an identical repeat carried.
+    ClockGuardedPruneOutcome drained;
+    drained.anomaly = Anomaly::Wipe;
+    CHECK(retention_decline_reason(drained) == nullptr);
+    CHECK(retention_decline_reason(ClockGuardedPruneOutcome{}) == nullptr);
+}
+
 TEST_CASE("retention: a store that did not open is refused and counted", "[outbound_retention]") {
     PgPool pool{{.conninfo = "this is not a conninfo string"}};
     OutboundRequestStore store{pool};
@@ -269,8 +436,9 @@ TEST_CASE("retention: a store that did not open is refused and counted", "[outbo
     OutboundRequestRetention retention{pool, store};
     retention.set_metrics(&metrics);
 
-    // The series are pre-seeded at zero: 2 targets x 7 results, 2 deleted totals and the gauge,
-    // and every help text is ASCII.
+    // The series are pre-seeded at zero: 3 targets x 7 results, 3 targets x 4 decline reasons,
+    // the deleted totals of the two passes that delete, the payload counter and the gauge, and
+    // every help text is ASCII.
     const std::string text = metrics.serialize();
     const auto occurrences = [&](const std::string& needle) {
         std::size_t n = 0;
@@ -278,28 +446,151 @@ TEST_CASE("retention: a store that did not open is refused and counted", "[outbo
             ++n;
         return n;
     };
-    CHECK(occurrences(std::string{kPasses} + "{") == 14);
+    CHECK(occurrences(std::string{kPasses} + "{") == 21);
     CHECK(occurrences(std::string{kDeleted} + "{") == 2);
+    CHECK(occurrences(std::string{kDeclines} + "{") == 12);
+    CHECK(text.find(std::string{kPayloadsDropped} + " 0") != std::string::npos);
     CHECK(text.find(std::string{kTombstones} + " 0") != std::string::npos);
     bool ascii = true;
     for (const char c : text)
         ascii = ascii && static_cast<unsigned char>(c) < 0x80;
     CHECK(ascii);
 
+    CHECK(retention.run_payload_pass() == -1);
     CHECK(retention.run_request_pass() == -1);
     CHECK(retention.run_tombstone_pass() == -1);
+    CHECK(metrics.counter(kPasses, {{"target", "payload"}, {"result", "error"}}).value() == 1);
     CHECK(metrics.counter(kPasses, {{"target", "request"}, {"result", "error"}}).value() == 1);
     CHECK(metrics.counter(kPasses, {{"target", "tombstone"}, {"result", "error"}}).value() == 1);
     CHECK(metrics.counter(kDeleted, {{"target", "request"}}).value() == 0);
+    CHECK(metrics.counter(kPayloadsDropped).value() == 0);
 }
 
-// --- the request pass ----------------------------------------------------------------------------
+// --- the three passes, the same guard cases on each ---------------------------------------------
 
-TEST_CASE("request retention[pg]: an ended request goes 30 days after it ended, with its attempts",
+TEST_CASE("retention[pg]: a fresh store and a store with nothing due are not declined",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    // One request of each terminal state last changed 31 days ago, each with a caller key and an
-    // attempt record; one 29 days ago and one yesterday stay.
+    const Stage stage = GENERATE(Stage::Payload, Stage::Request, Stage::Tombstone);
+    INFO("pass: " << stage_name(stage));
+    // No rows and no anchor at all: nothing is expired, so there is nothing to hold back.
+    CHECK(run_stage(f, stage) == 0);
+    CHECK(f.passes(stage_name(stage), "nothing_due") == 1);
+    CHECK(f.passes(stage_name(stage), "declined_bootstrap") == 0);
+    seed_recent(f, stage);
+    CHECK(run_stage(f, stage) == 0);
+    CHECK(f.passes(stage_name(stage), "nothing_due") == 2);
+    CHECK(f.all_declines() == 0);
+}
+
+TEST_CASE("retention[pg]: every pass declines on each anomaly, changes nothing, then drains",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const Stage stage = GENERATE(Stage::Payload, Stage::Request, Stage::Tombstone);
+    // A missing anchor; a stored reading ahead of the database clock (a backward step of the shared
+    // clock), a negative one and an implausibly early one; a step of two days; and a table in
+    // which every datable row is due.
+    const std::string kind =
+        GENERATE(as<std::string>{}, "no_anchor", "future", "negative", "early", "step", "wipe");
+    INFO("pass: " << stage_name(stage) << ", anomaly: " << kind);
+    const std::string name = stage_name(stage);
+    const bool wipe = kind == "wipe";
+    const int due = wipe ? 2 : 1;
+    seed_due(f, stage, due);
+    if (!wipe)
+        seed_recent(f, stage);
+    if (kind != "no_anchor")
+        f.settle(name, kind == "future" ? 3'600'000 : kind == "step" ? -2 * kDayMs : 0);
+    if (kind == "negative")
+        f.set_meta(name + "_prune_anchor", "-5");
+    if (kind == "early")
+        f.set_meta(name + "_prune_anchor", "123");
+    const char* reason = kind == "no_anchor" ? "no_anchor"
+                         : kind == "step"    ? "step"
+                         : kind == "wipe"    ? "wipe"
+                                             : "bad_state";
+    const char* result = kind == "no_anchor" ? "declined_bootstrap" : "declined_clock";
+
+    const std::string before = snapshot(f);
+    CHECK(run_stage(f, stage) == 0);
+    // The declined pass changed nothing: every variable byte, stamp, `updated_at`, state, attempt
+    // and tombstone is as it was, and every seeded row or tombstone is still due.
+    CHECK(snapshot(f) == before);
+    CHECK(still_due(f, stage) == std::to_string(due));
+    CHECK(f.passes(name.c_str(), result) == 1);
+    CHECK(f.declines(name.c_str(), reason) == 1);
+    CHECK(f.all_declines() == 1); // exactly one decline, of one reason, of this pass
+    // Only this pass's own anchor, settled marker and facts were written.
+    CHECK(
+        f.value("SELECT count(*) FROM outbound_request_store.retention_meta WHERE key NOT LIKE '" +
+                name + "\\_prune\\_%'") == "0");
+    CHECK(f.meta(name + "_prune_settled") == "1");
+    CHECK(f.value("SELECT (value::bigint BETWEEN " + std::to_string(f.now_ms() - 60'000) + " AND " +
+                  std::to_string(f.now_ms() + 60'000) +
+                  ")::text FROM "
+                  "outbound_request_store.retention_meta WHERE key = '" +
+                  name + "_prune_anchor'") == "true");
+
+    // The decline re-anchored at the database clock, so the next pass reads a usable one and
+    // drains.
+    CHECK(run_stage(f, stage) == due);
+    CHECK(snapshot(f) != before);
+    CHECK(still_due(f, stage) == "0");
+    CHECK(f.passes(name.c_str(), result) == 1);
+    CHECK(f.all_declines() == 1);
+    CHECK(f.passes(name.c_str(), "deleted") == 1);
+}
+
+TEST_CASE("retention[pg]: a step below the floor does not decline any pass",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const Stage stage = GENERATE(Stage::Payload, Stage::Request, Stage::Tombstone);
+    INFO("pass: " << stage_name(stage));
+    seed_due(f, stage, 1);
+    seed_recent(f, stage);
+    f.settle(stage_name(stage), -3'600'000); // an hour back, the cadence
+    CHECK(run_stage(f, stage) == 1);
+    CHECK(f.passes(stage_name(stage), "declined_clock") == 0);
+    CHECK(f.all_declines() == 0);
+}
+
+TEST_CASE("retention[pg]: the three passes keep their own anchor, markers and locks",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    // A first pass of each declines on its own missing anchor; the other two are not marked.
+    for (const Stage stage : {Stage::Payload, Stage::Request, Stage::Tombstone}) {
+        seed_due(f, stage, 1);
+        seed_recent(f, stage);
+    }
+    CHECK(f.retention->run_payload_pass() == 0);
+    CHECK(f.value("SELECT count(*) FROM outbound_request_store.retention_meta WHERE key LIKE "
+                  "'request\\_prune\\_%' OR key LIKE 'tombstone\\_prune\\_%'") == "0");
+    CHECK(f.passes("payload", "declined_bootstrap") == 1);
+    // The payload pass's decline leaves the request pass its own first decline, and so on.
+    CHECK(f.retention->run_request_pass() == 0);
+    CHECK(f.passes("request", "declined_bootstrap") == 1);
+    CHECK(f.value("SELECT count(*) FROM outbound_request_store.retention_meta WHERE key LIKE "
+                  "'tombstone\\_prune\\_%'") == "0");
+    CHECK(f.retention->run_tombstone_pass() == 0);
+    CHECK(f.passes("tombstone", "declined_bootstrap") == 1);
+    for (const char* name : {"payload", "request", "tombstone"})
+        CHECK(f.meta(std::string{name} + "_prune_settled") == "1");
+    // Each then drains on its own. The request pass's row is old enough for the payload pass too,
+    // so the payload pass takes both rows; the request pass then deletes the one it was seeded
+    // with.
+    CHECK(f.retention->run_payload_pass() == 2);
+    CHECK(f.retention->run_request_pass() == 1);
+    CHECK(f.retention->run_tombstone_pass() == 1);
+}
+
+// --- the payload pass ----------------------------------------------------------------------------
+
+TEST_CASE("payload retention[pg]: an ended request loses its variables 30 days after it ended and "
+          "nothing else",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    // One request of each ended state last changed 31 days ago, each with a caller key, a vendor
+    // reference and an attempt record; one 29 days ago, one yesterday and one that has not ended.
     std::vector<std::string> old_ids;
     for (const char* state : kTerminalStates)
         old_ids.push_back(add(f, {.state = state,
@@ -308,11 +599,498 @@ TEST_CASE("request retention[pg]: an ended request goes 30 days after it ended, 
                                   .external_ref = std::string{"ref-"} + state}));
     const std::string young = add(f, {.age_days = 29, .key = "young-29"});
     const std::string recent = add(f, {.age_days = 1, .key = "recent-1"});
+    const std::string queued = add(f, {.state = "pending", .age_days = 31, .key = "queued-31"});
     for (const std::string& id : old_ids)
-        f.sql("INSERT INTO outbound_request_store.attempt (request_id, attempt_token, attempt_no) "
-              "VALUES ('" + id + "', gen_random_uuid(), 1)");
-    f.sql("INSERT INTO outbound_request_store.attempt (request_id, attempt_token, attempt_no) "
-          "VALUES ('" + recent + "', gen_random_uuid(), 1)");
+        add_attempt(f, id);
+    add_attempt(f, recent);
+    f.settle("payload");
+    const std::string kept_before = kept_columns(f);
+
+    CHECK(f.retention->run_payload_pass() == 5);
+
+    // The values are gone and the drop is stamped, on exactly the five.
+    CHECK(f.requests("payload_dropped_at IS NOT NULL") == "5");
+    CHECK(f.requests("payload_dropped_at IS NOT NULL AND length(variables) = 0") == "5");
+    for (const std::string& id : old_ids)
+        CHECK(f.requests("id = '" + id + "' AND payload_dropped_at IS NOT NULL") == "1");
+    // The stamp is the database's own clock.
+    CHECK(f.requests("payload_dropped_at IS NOT NULL AND abs(extract(epoch from now() - "
+                     "payload_dropped_at)) < 60") == "5");
+    // Everything else is as it was, `updated_at` included: the drop does not restart the evidence
+    // window. Attempts stay, no tombstone is written and no row is deleted.
+    CHECK(kept_columns(f) == kept_before);
+    CHECK(f.requests() == "8");
+    CHECK(f.attempts() == "6");
+    CHECK(f.tombstones() == "0");
+    // The 29-day request, the recent one and the one that has not ended keep their values.
+    for (const std::string& id : {young, recent, queued})
+        CHECK(f.requests("id = '" + id +
+                         "' AND payload_dropped_at IS NULL AND "
+                         "convert_from(variables, 'UTF8') = 'variables-text'") == "1");
+
+    CHECK(f.passes("payload", "deleted") == 1);
+    CHECK(f.payloads_dropped_total() == 5);
+    // The payload pass deletes nothing, so the delete totals do not move.
+    CHECK(f.deleted_total("request") == 0);
+    CHECK(f.deleted_total("tombstone") == 0);
+    CHECK(f.meta("payload_prune_settled") == "1");
+}
+
+TEST_CASE("payload retention[pg]: a request whose payload was dropped is still read and answered",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const std::string id = add(f, {.age_days = 31, .key = "k-dropped"});
+    add(f, {.age_days = 1, .key = "k-recent"});
+    f.settle("payload");
+    CHECK(f.retention->run_payload_pass() == 1);
+
+    const auto rec = f.store->get(id);
+    REQUIRE(rec.has_value());
+    CHECK(rec->id == id);
+    CHECK(rec->state == RequestState::Delivered);
+    CHECK(rec->payload_digest_hex == std::string(64, 'c'));
+    CHECK(rec->caller_key == "k-dropped");
+    CHECK(rec->body_bytes == 10);
+    const auto with_variables = f.store->get(id, true);
+    REQUIRE(with_variables.has_value());
+    REQUIRE(with_variables->variables.has_value());
+    CHECK(with_variables->variables->empty());
+
+    // The key still answers from the live row, with its digest.
+    const auto hit = f.store->find_by_key(digest_of(0xbb), "k-dropped");
+    REQUIRE(hit.has_value());
+    REQUIRE(hit->has_value());
+    CHECK((*hit)->id == id);
+    CHECK((*hit)->state == RequestState::Delivered);
+    CHECK((*hit)->payload_digest_hex == std::string(64, 'c'));
+    const auto again = f.store->enqueue(resubmit("k-dropped"));
+    REQUIRE(again.has_value());
+    CHECK(again->existing);
+    CHECK(again->id == id);
+    CHECK(f.requests() == "2");
+}
+
+TEST_CASE(
+    "payload retention[pg]: a second pass finds nothing and does not select a dropped row again",
+    "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    // A keyless request, a dead one, one with an audit row still owed and one with the submit
+    // audit row owed: the pass removes values, and an owed audit row does not hold them back.
+    const std::string keyless = add(f, {.age_days = 31});
+    add(f, {.state = "dead", .age_days = 40, .key = "k-dead"});
+    add(f, {.age_days = 50, .key = "k-audit-owed", .audit_owed = true});
+    add(f, {.age_days = 60, .key = "k-submit-owed", .submit_audit_owed = true});
+    add(f, {.age_days = 1, .key = "k-recent"});
+    f.settle("payload");
+
+    CHECK(f.retention->run_payload_pass() == 4);
+    CHECK(f.requests("payload_dropped_at IS NOT NULL") == "4");
+    CHECK(f.requests("id = '" + keyless + "' AND length(variables) = 0") == "1");
+    CHECK(f.requests("audit_owed OR submit_audit_owed") == "2"); // the flags are not touched
+    const std::string dropped_at =
+        f.value("SELECT string_agg(payload_dropped_at::text, ',' ORDER BY id) FROM "
+                "outbound_request_store.request WHERE payload_dropped_at IS NOT NULL");
+
+    // The stamp makes the row's payload expression NULL: nothing is due, and the stamps stay.
+    CHECK(f.retention->run_payload_pass() == 0);
+    CHECK(f.passes("payload", "nothing_due") == 1);
+    CHECK(f.value("SELECT string_agg(payload_dropped_at::text, ',' ORDER BY id) FROM "
+                  "outbound_request_store.request WHERE payload_dropped_at IS NOT NULL") ==
+          dropped_at);
+    CHECK(f.payloads_dropped_total() == 4);
+    CHECK(f.passes("payload", "deleted") == 1);
+}
+
+TEST_CASE("payload retention[pg]: a request that has not ended keeps its variables at any age",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    // Each held back by its state, 400 days old; plus one ended request that may be dropped and a
+    // recent one that makes the table more than a would-wipe.
+    const std::vector<std::string> kept = {
+        add(f, {.state = "pending", .age_days = 400, .key = "k-pending"}),
+        add(f, {.state = "sending", .age_days = 400, .key = "k-sending"}),
+        add(f, {.state = "retry_wait", .age_days = 400, .key = "k-retry"}),
+        add(f, {.state = "needs_resolution", .age_days = 400, .key = "k-resolve"}),
+    };
+    const std::string goes = add(f, {.age_days = 400, .key = "k-goes"});
+    add(f, {.age_days = 1, .key = "k-recent"});
+    f.settle("payload");
+
+    CHECK(f.retention->run_payload_pass() == 1);
+    CHECK(f.retention->run_payload_pass() == 0);
+    CHECK(f.retention->run_payload_pass() == 0);
+    for (const std::string& id : kept)
+        CHECK(f.requests("id = '" + id +
+                         "' AND payload_dropped_at IS NULL AND "
+                         "convert_from(variables, 'UTF8') = 'variables-text'") == "1");
+    CHECK(f.requests("id = '" + goes + "' AND payload_dropped_at IS NOT NULL") == "1");
+    CHECK(f.requests("payload_dropped_at IS NOT NULL") == "1");
+    CHECK(f.requests() == "6");
+}
+
+TEST_CASE("payload retention[pg]: the database refuses a stamp on a request that has not ended",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    // The pass never selects such a row; the constraint is the second line, so a path that
+    // makes a dropped request claimable again fails instead of sending empty variables.
+    const std::string id = add(f, {.state = "pending", .age_days = 1, .key = "k-pending"});
+    PgConn conn{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult stamp{PQexec(conn.get(), ("UPDATE outbound_request_store.request SET "
+                                       "payload_dropped_at = now() WHERE id = '" +
+                                       id + "'")
+                                          .c_str())};
+    CHECK_FALSE(stamp.ok());
+    CHECK(std::string{PQresultErrorMessage(stamp.get())}.find("request_payload_drop_needs_end") !=
+          std::string::npos);
+    const std::string ended = add(f, {.age_days = 31, .key = "k-dropped-then-replayed"});
+    f.settle("payload");
+    add(f, {.age_days = 1, .key = "k-recent"});
+    CHECK(f.retention->run_payload_pass() == 1);
+    PgResult replay{PQexec(conn.get(), ("UPDATE outbound_request_store.request SET "
+                                        "state = 'pending', outcome = NULL, outcome_reason = NULL "
+                                        "WHERE id = '" +
+                                        ended + "'")
+                                           .c_str())};
+    CHECK_FALSE(replay.ok());
+    CHECK(std::string{PQresultErrorMessage(replay.get())}.find("request_payload_drop_needs_end") !=
+          std::string::npos);
+    CHECK(f.requests("id = '" + ended + "' AND state = 'delivered'") == "1");
+}
+
+TEST_CASE("payload retention[pg]: a dead request is dropped and pruned like the others until "
+          "ordered delivery exists",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    // Pinned on purpose: no request can block a key yet, so a dead request is not held back.
+    // Ordered delivery has to change this test when it keeps a blocking dead request.
+    const std::string dead = add(f, {.state = "dead", .age_days = 181, .key = "k-dead"});
+    add(f, {.age_days = 1, .key = "k-recent"});
+    f.settle("payload");
+    f.settle("request");
+    CHECK(f.retention->run_payload_pass() == 1);
+    CHECK(f.requests("id = '" + dead + "' AND payload_dropped_at IS NOT NULL") == "1");
+    CHECK(f.retention->run_request_pass() == 1);
+    CHECK(f.requests("id = '" + dead + "'") == "0");
+    CHECK(f.tombstones("caller_key = 'k-dead' AND state = 'dead'") == "1");
+}
+
+TEST_CASE("payload retention[pg]: the drop does not restart the evidence window",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const std::string id = add(f, {.age_days = 31, .key = "k-evidence"});
+    add(f, {.age_days = 1, .key = "k-recent"});
+    f.settle("payload");
+    const std::string updated_at = f.value(
+        "SELECT updated_at::text FROM outbound_request_store.request WHERE id = '" + id + "'");
+
+    CHECK(f.retention->run_payload_pass() == 1);
+    CHECK(f.value("SELECT updated_at::text FROM outbound_request_store.request WHERE id = '" + id +
+                  "'") == updated_at);
+
+    // 179 days after it ended: it stays, though the drop was 148 days ago.
+    f.sql("UPDATE outbound_request_store.request SET updated_at = updated_at - interval '148 days' "
+          "WHERE id = '" +
+          id + "'");
+    f.settle("request");
+    CHECK(f.retention->run_request_pass() == 0);
+    CHECK(f.requests("id = '" + id + "'") == "1");
+    // 181 days after it ended: it goes, the drop being counted from nothing.
+    f.sql("UPDATE outbound_request_store.request SET updated_at = updated_at - interval '2 days' "
+          "WHERE id = '" +
+          id + "'");
+    CHECK(f.retention->run_request_pass() == 1);
+    CHECK(f.requests("id = '" + id + "'") == "0");
+    CHECK(f.tombstones("caller_key = 'k-evidence'") == "1");
+}
+
+TEST_CASE("payload retention[pg]: a pass drops at most the cap and the next takes the rest",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    add_bulk_requests(f, static_cast<int>(kPayloadDropCapPerPass) + 1, 31, "bulk");
+    add(f, {.age_days = 1, .key = "k-recent"});
+    f.settle("payload");
+
+    CHECK(f.retention->run_payload_pass() == kPayloadDropCapPerPass);
+    CHECK(f.requests("payload_dropped_at IS NOT NULL") == std::to_string(kPayloadDropCapPerPass));
+    CHECK(f.retention->run_payload_pass() == 1);
+    CHECK(f.requests("payload_dropped_at IS NOT NULL") ==
+          std::to_string(kPayloadDropCapPerPass + 1));
+    CHECK(f.retention->run_payload_pass() == 0);
+    CHECK(f.requests() == std::to_string(kPayloadDropCapPerPass + 2));
+    CHECK(f.passes("payload", "deleted") == 2);
+    CHECK(f.passes("payload", "nothing_due") == 1);
+    CHECK(f.payloads_dropped_total() == static_cast<double>(kPayloadDropCapPerPass + 1));
+}
+
+TEST_CASE("payload retention[pg]: a failed pass changes nothing and the next one drops",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const std::string id = add(f, {.age_days = 31, .key = "k-old"});
+    add_attempt(f, id);
+    add(f, {.age_days = 1, .key = "k-recent"});
+    f.settle("payload");
+    const std::string before = snapshot(f);
+    // A stamp the table refuses: the update fails, and the pass stands undone whole.
+    f.sql("ALTER TABLE outbound_request_store.request ADD CONSTRAINT refuse_stamp "
+          "CHECK (payload_dropped_at IS NULL) NOT VALID");
+
+    CHECK(f.retention->run_payload_pass() == -1);
+    CHECK(snapshot(f) == before);
+    CHECK(f.requests("payload_dropped_at IS NOT NULL") == "0");
+    CHECK(f.passes("payload", "error") == 1);
+    CHECK(f.payloads_dropped_total() == 0);
+
+    f.sql("ALTER TABLE outbound_request_store.request DROP CONSTRAINT refuse_stamp");
+    CHECK(f.retention->run_payload_pass() == 1);
+    CHECK(f.requests("id = '" + id + "' AND length(variables) = 0") == "1");
+    CHECK(f.attempts() == "1");
+}
+
+TEST_CASE("payload retention[pg]: a held pass lock skips; the other passes have their own locks",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    seed_due(f, Stage::Payload, 1);
+    seed_recent(f, Stage::Payload);
+    seed_due(f, Stage::Request, 1);
+    f.settle("payload");
+    f.settle("request");
+
+    PgConn holder{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    PgResult lock{PQexec(holder.get(), "SELECT pg_advisory_lock(hashtextextended("
+                                       "'outbound_request_store:retention_payload', 0))")};
+    REQUIRE(lock.ok());
+    const std::string before = snapshot(f);
+    CHECK(f.retention->run_payload_pass() == 0);
+    CHECK(f.passes("payload", "skipped_lock") == 1);
+    CHECK(snapshot(f) == before); // the holder won the tick
+    // The request pass is not held by the payload pass's lock.
+    CHECK(f.retention->run_request_pass() == 1);
+    CHECK(f.passes("request", "skipped_lock") == 0);
+
+    PgResult unlock{PQexec(holder.get(), "SELECT pg_advisory_unlock(hashtextextended("
+                                         "'outbound_request_store:retention_payload', 0))")};
+    CHECK(unlock.ok());
+    CHECK(f.retention->run_payload_pass() == 1);
+    CHECK(f.requests("payload_dropped_at IS NOT NULL") == "1");
+}
+
+TEST_CASE("payload retention[pg]: a second replica's pass finds the anchor the first one stored",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    seed_due(f, Stage::Payload, 2);
+    seed_recent(f, Stage::Payload);
+    PgPool other_pool{{.conninfo = f.dsn(), .size = 2}};
+    REQUIRE(other_pool.valid());
+    OutboundRequestRetention other{other_pool, *f.store};
+
+    CHECK(f.retention->run_payload_pass() == 0); // the first pass of the fleet declines
+    CHECK(other.run_payload_pass() == 2);        // the anchor is shared, so the second does not
+    CHECK(f.requests("payload_dropped_at IS NOT NULL") == "2");
+}
+
+TEST_CASE("payload retention[pg]: the payload index serves the guard's probe",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    add_bulk_requests(f, 50, 31, "idx");
+    PgConn conn{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult off{PQexec(conn.get(), "SET enable_seqscan = off")};
+    REQUIRE(off.ok());
+    const std::string probe = "SELECT EXISTS(SELECT 1 FROM outbound_request_store.request WHERE " +
+                              std::string{kPayloadDroppableAtSql} + " < 1000)";
+    PgResult plan{PQexec(conn.get(), ("EXPLAIN " + probe).c_str())};
+    REQUIRE(plan.ok());
+    std::string text;
+    for (int i = 0; i < PQntuples(plan.get()); ++i)
+        text += std::string{PQgetvalue(plan.get(), i, 0)} + "\n";
+    INFO(text);
+    CHECK(text.find("request_payload_drop_idx") != std::string::npos);
+}
+
+TEST_CASE("payload retention[pg]: a backlog above 12,000 rows drains within the drain bound",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    // More than 12,000 rows (12 statements of the cap) and not a multiple of the cap, so the
+    // drain runs past 12 statements and the last statement is a partial one that ends it.
+    const int backlog = static_cast<int>(kPayloadDropCapPerPass) * 12 + 500;
+    add_bulk_requests(f, backlog, 31, "backlog");
+    add(f, {.age_days = 1, .key = "k-recent"});
+    f.settle("payload");
+
+    // The drain loop of the server, with its stops: a result below the cap, kPruneDrainPasses
+    // statements, or the budget (the loop itself is pinned in server.cpp by the lexical gate).
+    int statements = 0;
+    int dropped_total = 0;
+    const auto start = std::chrono::steady_clock::now();
+    for (int drain = 0;
+         drain < kPruneDrainPasses && !drain_budget_spent(std::chrono::steady_clock::now() - start);
+         ++drain) {
+        const int dropped = f.retention->run_payload_pass();
+        ++statements;
+        REQUIRE(dropped >= 0);
+        dropped_total += dropped;
+        if (dropped != kPayloadDropCapPerPass)
+            break;
+    }
+    CHECK(statements == 13);
+    CHECK(dropped_total == backlog);
+    CHECK(f.requests("payload_dropped_at IS NULL AND updated_at < now() - interval '20 days'") ==
+          "0");
+    CHECK(f.requests("payload_dropped_at IS NOT NULL") == std::to_string(backlog));
+    CHECK(f.payloads_dropped_total() == static_cast<double>(backlog));
+}
+
+TEST_CASE("payload retention[pg]: a row another transaction holds is left, the pass drops the rest",
+          "[pg][outbound_request][outbound_retention][skip-locked]") {
+    Fixture f;
+    const std::string held = add(f, {.age_days = 40, .key = "k-held"});
+    add(f, {.age_days = 40, .key = "k-b"});
+    add(f, {.age_days = 40, .key = "k-c"});
+    add(f, {.age_days = 1, .key = "k-recent"});
+    f.settle("payload");
+
+    // A second pool whose connections give up a lock wait after 1.5 s, so that a pass that waited
+    // for the held row would fail here instead of waiting out the default.
+    PgPool short_wait{{.conninfo = f.dsn(), .size = 2, .lock_timeout_ms = 1500}};
+    REQUIRE(short_wait.valid());
+    OutboundRequestRetention other{short_wait, *f.store};
+
+    PgConn holder{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    PgResult begin{PQexec(holder.get(), "BEGIN")};
+    REQUIRE(begin.ok());
+    PgResult lock{PQexec(
+        holder.get(),
+        ("SELECT id FROM outbound_request_store.request WHERE id = '" + held + "' FOR UPDATE")
+            .c_str())};
+    REQUIRE(lock.ok());
+
+    CHECK(other.run_payload_pass() == 2);
+    CHECK(f.requests("payload_dropped_at IS NOT NULL") == "2");
+    CHECK(f.requests("id = '" + held +
+                     "' AND payload_dropped_at IS NULL AND "
+                     "convert_from(variables, 'UTF8') = 'variables-text'") == "1");
+
+    PgResult done{PQexec(holder.get(), "COMMIT")};
+    REQUIRE(done.ok());
+    // The held row is taken by a later pass.
+    CHECK(other.run_payload_pass() == 1);
+    CHECK(f.requests("id = '" + held + "' AND payload_dropped_at IS NOT NULL") == "1");
+}
+
+TEST_CASE("payload retention[pg]: the overdue gauge counts only ended requests that still hold "
+          "their variables past 31 days",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    CHECK(f.metrics.gauge(kPayloadsOverdue).value() == 0);
+    add(f, {.age_days = 40, .key = "k-over-40"});
+    add(f, {.age_days = 32, .key = "k-over-32"});
+    add(f, {.state = "dead", .age_days = 100, .key = "k-over-dead"});
+    // None of these counts: payload already dropped, variables already empty, inside the window,
+    // past the window but inside the day of slack, and not ended at any age.
+    add(f, {.age_days = 40, .key = "k-dropped", .payload_dropped = true});
+    add(f, {.age_days = 40, .key = "k-empty", .variables = ""});
+    add(f, {.age_days = 20, .key = "k-inside"});
+    add(f, {.age_days = 30, .key = "k-slack"});
+    add(f, {.state = "pending", .age_days = 400, .key = "k-pending"});
+    add(f, {.state = "needs_resolution", .age_days = 400, .key = "k-resolve"});
+
+    f.store->refresh_depth_gauges();
+    CHECK(f.metrics.gauge(kPayloadsOverdue).value() == 3);
+
+    // The payload pass drops them and the next refresh sees none.
+    f.settle("payload");
+    // The three overdue rows, the empty one (stamped, it has nothing to drop) and the 30 day row.
+    CHECK(f.retention->run_payload_pass() == 5);
+    f.store->refresh_depth_gauges();
+    CHECK(f.metrics.gauge(kPayloadsOverdue).value() == 0);
+}
+
+TEST_CASE("payload retention[pg]: a failed overdue read keeps the gauge and counts the degrade",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    add(f, {.age_days = 40, .key = "k-keep-1"});
+    add(f, {.age_days = 40, .key = "k-keep-2"});
+    f.store->refresh_depth_gauges();
+    REQUIRE(f.metrics.gauge(kPayloadsOverdue).value() == 2);
+    const auto degrades = [&] {
+        return f.metrics.counter(kReadDegrade, {{"reason", "query_error"}}).value();
+    };
+    // Only the overdue count reads this column, so only that read fails; the queue counts and the
+    // resolution read still answer.
+    f.sql("ALTER TABLE outbound_request_store.request "
+          "RENAME COLUMN payload_dropped_at TO payload_dropped_at_renamed");
+    const double before = degrades();
+    f.store->refresh_depth_gauges();
+    // The gauge keeps its last value (it is not set to 0) and the failure is counted once.
+    CHECK(f.metrics.gauge(kPayloadsOverdue).value() == 2);
+    CHECK(degrades() - before == 1);
+}
+
+TEST_CASE("payload retention[pg]: the resolution gauge refreshes when the all-state count fails",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    add(f, {.state = "needs_resolution", .age_days = 1, .key = "k-nr-1"});
+    f.store->refresh_depth_gauges();
+    REQUIRE(f.metrics.gauge(kNeedsResolution).value() == 1);
+    // A second request waits for an operator, and a row holds a state the count does not know, so
+    // the count of every state fails on it. The read of the waiting requests does not.
+    add(f, {.state = "needs_resolution", .age_days = 1, .key = "k-nr-2"});
+    f.sql("ALTER TABLE outbound_request_store.request DROP CONSTRAINT request_state_check");
+    add(f, {.state = "unknown_state", .age_days = 1, .key = "k-odd"});
+    const auto degrades = [&] {
+        return f.metrics.counter(kReadDegrade, {{"reason", "query_error"}}).value();
+    };
+    const double before = degrades();
+    f.store->refresh_depth_gauges();
+    CHECK(degrades() - before == 1);
+    CHECK(f.metrics.gauge(kNeedsResolution).value() == 2);
+}
+
+TEST_CASE("payload retention[pg]: the payload index serves the overdue count",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    add_bulk_requests(f, 50, 40, "overdue-idx");
+    PgConn conn{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult off{PQexec(conn.get(), "SET enable_seqscan = off")};
+    REQUIRE(off.ok());
+    // The statement the gauge runs, with its one parameter put in as a literal.
+    std::string sql = payload_overdue_count_sql();
+    const std::string param = "$1";
+    const auto at = sql.find(param);
+    REQUIRE(at != std::string::npos);
+    sql.replace(at, param.size(), std::to_string(kPayloadOverdueAfterMs));
+    CHECK(sql.find("$") == std::string::npos);
+    PgResult plan{PQexec(conn.get(), ("EXPLAIN " + sql).c_str())};
+    REQUIRE(plan.ok());
+    std::string text;
+    for (int i = 0; i < PQntuples(plan.get()); ++i)
+        text += std::string{PQgetvalue(plan.get(), i, 0)} + "\n";
+    INFO(text);
+    CHECK(text.find("request_payload_drop_idx") != std::string::npos);
+}
+
+// --- the request pass ----------------------------------------------------------------------------
+
+TEST_CASE("request retention[pg]: an ended request goes 180 days after it ended, with its attempts",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    // One request of each terminal state last changed 181 days ago, each with a caller key and an
+    // attempt record; one 179 days ago and one yesterday stay.
+    std::vector<std::string> old_ids;
+    for (const char* state : kTerminalStates)
+        old_ids.push_back(add(f, {.state = state,
+                                  .age_days = 181,
+                                  .key = std::string{"old-"} + state,
+                                  .external_ref = std::string{"ref-"} + state}));
+    const std::string young = add(f, {.age_days = 179, .key = "young-179"});
+    const std::string recent = add(f, {.age_days = 1, .key = "recent-1"});
+    for (const std::string& id : old_ids)
+        add_attempt(f, id);
+    add_attempt(f, recent);
     f.settle("request");
 
     CHECK(f.retention->run_request_pass() == 5);
@@ -323,7 +1101,7 @@ TEST_CASE("request retention[pg]: an ended request goes 30 days after it ended, 
     // Every keyed request left its tombstone (the row trigger of the store runs in the same
     // statement as the delete): the ones that stayed left none.
     CHECK(f.tombstones() == "5");
-    CHECK(f.tombstones("caller_key IN ('young-29', 'recent-1')") == "0");
+    CHECK(f.tombstones("caller_key IN ('young-179', 'recent-1')") == "0");
     for (std::size_t i = 0; i < old_ids.size(); ++i) {
         const std::string state = kTerminalStates[i];
         CHECK(f.value("SELECT concat_ws('|', request_id::text, state, outcome, outcome_reason, "
@@ -338,13 +1116,32 @@ TEST_CASE("request retention[pg]: an ended request goes 30 days after it ended, 
 
     CHECK(f.passes("request", "deleted") == 1);
     CHECK(f.deleted_total("request") == 5);
+    CHECK(f.payloads_dropped_total() == 0); // the request pass drops no payload
+}
+
+TEST_CASE(
+    "request retention[pg]: a request goes at 180 days whether or not its payload was dropped",
+    "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const std::string kept_payload = add(f, {.age_days = 181, .key = "k-kept-payload"});
+    const std::string dropped =
+        add(f, {.age_days = 182, .key = "k-dropped", .payload_dropped = true});
+    const std::string dropped_young =
+        add(f, {.age_days = 100, .key = "k-dropped-young", .payload_dropped = true});
+    add(f, {.age_days = 1, .key = "k-recent"});
+    f.settle("request");
+
+    CHECK(f.retention->run_request_pass() == 2);
+    CHECK(f.requests("id IN ('" + kept_payload + "', '" + dropped + "')") == "0");
+    CHECK(f.requests("id = '" + dropped_young + "'") == "1"); // dropped, but not yet 180 days
+    CHECK(f.tombstones() == "2");
 }
 
 TEST_CASE("request retention[pg]: a request without a caller key leaves no tombstone",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    add(f, {.age_days = 31});
-    add(f, {.state = "dead", .age_days = 31});
+    add(f, {.age_days = 181});
+    add(f, {.state = "dead", .age_days = 181});
     add(f, {.age_days = 1});
     f.settle("request");
     CHECK(f.retention->run_request_pass() == 2);
@@ -390,86 +1187,10 @@ TEST_CASE("request retention[pg]: a request that has not ended is never selected
     CHECK(f.requests("state IN ('delivered', 'dead', 'cancelled', 'expired', 'abandoned')") == "1");
 }
 
-TEST_CASE("request retention[pg]: a fresh store and a store with nothing due are not declined",
-          "[pg][outbound_request][outbound_retention]") {
-    Fixture f;
-    // No rows and no anchor at all: nothing is expired, so there is nothing to hold back.
-    CHECK(f.retention->run_request_pass() == 0);
-    CHECK(f.passes("request", "nothing_due") == 1);
-    CHECK(f.passes("request", "declined_bootstrap") == 0);
-    add(f, {.age_days = 1, .key = "k-recent"});
-    CHECK(f.retention->run_request_pass() == 0);
-    CHECK(f.passes("request", "nothing_due") == 2);
-    CHECK(f.requests() == "1");
-}
-
-TEST_CASE("request retention[pg]: a first pass with data and no anchor declines, the next deletes",
-
-          "[pg][outbound_request][outbound_retention]") {
-    Fixture f;
-    add(f, {.age_days = 31, .key = "k-old-1"});
-    add(f, {.age_days = 32, .key = "k-old-2"});
-    add(f, {.age_days = 1, .key = "k-recent"});
-
-    CHECK(f.retention->run_request_pass() == 0);
-    CHECK(f.requests() == "3");
-    CHECK(f.tombstones() == "0");
-    CHECK(f.passes("request", "declined_bootstrap") == 1);
-    CHECK(f.passes("request", "declined_clock") == 0);
-    CHECK(f.meta("request_prune_settled") == "1");
-    CHECK(f.meta("request_prune_anchor") != "");
-
-    CHECK(f.retention->run_request_pass() == 2);
-    CHECK(f.requests() == "1");
-    CHECK(f.passes("request", "deleted") == 1);
-    CHECK(f.deleted_total("request") == 2);
-}
-
-TEST_CASE("request retention[pg]: a clock step declines once, then the identical repeat drains",
-          "[pg][outbound_request][outbound_retention]") {
-    Fixture f;
-    add(f, {.age_days = 31, .key = "k-old"});
-    add(f, {.age_days = 1, .key = "k-recent"});
-    f.settle("request", -2 * kDayMs); // the last reading is two days back: a step of two days
-
-    CHECK(f.retention->run_request_pass() == 0);
-    CHECK(f.requests() == "2");
-    CHECK(f.passes("request", "declined_clock") == 1);
-    // The pass re-anchored, so the next pass sees no step and deletes.
-    CHECK(f.retention->run_request_pass() == 1);
-    CHECK(f.requests() == "1");
-    CHECK(f.passes("request", "deleted") == 1);
-}
-
-TEST_CASE("request retention[pg]: a step below the floor does not decline",
-          "[pg][outbound_request][outbound_retention]") {
-    Fixture f;
-    add(f, {.age_days = 31, .key = "k-old"});
-    add(f, {.age_days = 1, .key = "k-recent"});
-    f.settle("request", -3'600'000); // an hour back, the cadence
-    CHECK(f.retention->run_request_pass() == 1);
-    CHECK(f.passes("request", "declined_clock") == 0);
-}
-
-TEST_CASE("request retention[pg]: a table of only expired rows declines once, then drains",
-          "[pg][outbound_request][outbound_retention]") {
-    Fixture f;
-    add(f, {.age_days = 31, .key = "k-old-1"});
-    add(f, {.state = "dead", .age_days = 90, .key = "k-old-2"});
-    f.settle("request");
-
-    CHECK(f.retention->run_request_pass() == 0); // would wipe every datable row
-    CHECK(f.requests() == "2");
-    CHECK(f.passes("request", "declined_clock") == 1);
-    CHECK(f.retention->run_request_pass() == 2);
-    CHECK(f.requests() == "0");
-    CHECK(f.passes("request", "declined_clock") == 1);
-}
-
 TEST_CASE("request retention[pg]: a row stamped far ahead does not disarm the would-wipe check",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    add(f, {.age_days = 31, .key = "k-old"});
+    add(f, {.age_days = 181, .key = "k-old"});
     // Ten days ahead of the database clock is skew, not a survivor: the bound is one day, not
     // the window.
     f.sql("INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
@@ -487,34 +1208,10 @@ TEST_CASE("request retention[pg]: a row stamped far ahead does not disarm the wo
     CHECK(f.requests() == "1");
 }
 
-TEST_CASE("request retention[pg]: an unusable reading declines once, then the next pass drains",
-          "[pg][outbound_request][outbound_retention]") {
-    Fixture f;
-    add(f, {.age_days = 31, .key = "k-old"});
-    add(f, {.age_days = 1, .key = "k-recent"});
-    // A reading in the future (a backward step of the shared clock), a negative one and an
-    // implausibly early one are each an anomaly, never a quiet reset.
-    const std::string kind =
-        GENERATE(std::string{"future"}, std::string{"negative"}, std::string{"early"});
-    INFO("stored reading: " << kind);
-    f.settle("request", kind == "future" ? 3'600'000 : 0);
-    if (kind == "negative")
-        f.set_meta("request_prune_anchor", "-5");
-    if (kind == "early")
-        f.set_meta("request_prune_anchor", "123");
-
-    CHECK(f.retention->run_request_pass() == 0);
-    CHECK(f.passes("request", "declined_clock") == 1);
-    CHECK(f.requests() == "2");
-    // The decline re-anchored at the database clock, so the next pass reads a usable one.
-    CHECK(f.retention->run_request_pass() == 1);
-    CHECK(f.requests() == "1");
-}
-
 TEST_CASE("request retention[pg]: a pass deletes at most the cap and the next takes the rest",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    add_bulk_requests(f, static_cast<int>(kRowPruneCapPerPass) + 1, 31, "bulk");
+    add_bulk_requests(f, static_cast<int>(kRowPruneCapPerPass) + 1, 181, "bulk");
     add(f, {.age_days = 1, .key = "k-recent"});
     f.settle("request");
 
@@ -531,9 +1228,8 @@ TEST_CASE("request retention[pg]: a pass deletes at most the cap and the next ta
 TEST_CASE("request retention[pg]: a failed pass deletes nothing and writes no tombstone",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    const std::string id = add(f, {.age_days = 31, .key = "k-old"});
-    f.sql("INSERT INTO outbound_request_store.attempt (request_id, attempt_token, attempt_no) "
-          "VALUES ('" + id + "', gen_random_uuid(), 1)");
+    const std::string id = add(f, {.age_days = 181, .key = "k-old"});
+    add_attempt(f, id);
     add(f, {.age_days = 1, .key = "k-recent"});
     f.settle("request");
     // A tombstone that cannot be written: the delete may not stand without it.
@@ -557,7 +1253,7 @@ TEST_CASE("request retention[pg]: a failed pass deletes nothing and writes no to
 TEST_CASE("request retention[pg]: a held pass lock skips; the tombstone pass has its own lock",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    add(f, {.age_days = 31, .key = "k-old"});
+    add(f, {.age_days = 181, .key = "k-old"});
     add(f, {.age_days = 1, .key = "k-recent"});
     f.settle("request");
     add_bulk_tombstones(f, 2, 31, "tomb-old");
@@ -566,9 +1262,8 @@ TEST_CASE("request retention[pg]: a held pass lock skips; the tombstone pass has
 
     PgConn holder{PQconnectdb(f.dsn().c_str())};
     REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
-    PgResult lock{PQexec(holder.get(),
-                         "SELECT pg_advisory_lock(hashtextextended("
-                         "'outbound_request_store:retention_request', 0))")};
+    PgResult lock{PQexec(holder.get(), "SELECT pg_advisory_lock(hashtextextended("
+                                       "'outbound_request_store:retention_request', 0))")};
     REQUIRE(lock.ok());
 
     CHECK(f.retention->run_request_pass() == 0);
@@ -578,31 +1273,28 @@ TEST_CASE("request retention[pg]: a held pass lock skips; the tombstone pass has
     CHECK(f.retention->run_tombstone_pass() == 2);
     CHECK(f.passes("tombstone", "skipped_lock") == 0);
 
-    PgResult unlock{PQexec(holder.get(),
-                           "SELECT pg_advisory_unlock(hashtextextended("
-                           "'outbound_request_store:retention_request', 0))")};
+    PgResult unlock{PQexec(holder.get(), "SELECT pg_advisory_unlock(hashtextextended("
+                                         "'outbound_request_store:retention_request', 0))")};
     CHECK(unlock.ok());
     CHECK(f.retention->run_request_pass() == 1);
 
     // And the other way round.
     add_bulk_tombstones(f, 1, 31, "tomb-old2");
-    PgResult lock2{PQexec(holder.get(),
-                          "SELECT pg_advisory_lock(hashtextextended("
-                          "'outbound_request_store:retention_tombstone', 0))")};
+    PgResult lock2{PQexec(holder.get(), "SELECT pg_advisory_lock(hashtextextended("
+                                        "'outbound_request_store:retention_tombstone', 0))")};
     REQUIRE(lock2.ok());
     CHECK(f.retention->run_tombstone_pass() == 0);
     CHECK(f.passes("tombstone", "skipped_lock") == 1);
-    PgResult unlock2{PQexec(holder.get(),
-                            "SELECT pg_advisory_unlock(hashtextextended("
-                            "'outbound_request_store:retention_tombstone', 0))")};
+    PgResult unlock2{PQexec(holder.get(), "SELECT pg_advisory_unlock(hashtextextended("
+                                          "'outbound_request_store:retention_tombstone', 0))")};
     CHECK(unlock2.ok());
 }
 
 TEST_CASE("request retention[pg]: a second replica's pass finds the anchor the first one stored",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    add(f, {.age_days = 31, .key = "k-old-1"});
-    add(f, {.age_days = 31, .key = "k-old-2"});
+    add(f, {.age_days = 181, .key = "k-old-1"});
+    add(f, {.age_days = 181, .key = "k-old-2"});
     add(f, {.age_days = 1, .key = "k-recent"});
     PgPool other_pool{{.conninfo = f.dsn(), .size = 2}};
     REQUIRE(other_pool.valid());
@@ -616,7 +1308,7 @@ TEST_CASE("request retention[pg]: a second replica's pass finds the anchor the f
 TEST_CASE("request retention[pg]: the prune index serves the guard's probe",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    add_bulk_requests(f, 50, 31, "idx");
+    add_bulk_requests(f, 50, 181, "idx");
     PgConn conn{PQconnectdb(f.dsn().c_str())};
     REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
     PgResult off{PQexec(conn.get(), "SET enable_seqscan = off")};
@@ -632,31 +1324,52 @@ TEST_CASE("request retention[pg]: the prune index serves the guard's probe",
     CHECK(text.find("request_prune_idx") != std::string::npos);
 }
 
-TEST_CASE("request retention[pg]: a pass lowers the terminal-state gauges of the store",
+// Kills: a request pass that reads the depth gauges itself, after each deleting statement (the
+// gauge would be 1 straight after the pass), a finish_request_drain that never reads them, and one
+// that reads them after a drain in which no pass deleted rows.
+TEST_CASE("request retention[pg]: the terminal-state gauges are read when the drain ends, not "
+          "after each pass",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    add(f, {.age_days = 31, .key = "k-old-1"});
-    add(f, {.age_days = 31, .key = "k-old-2"});
+    add(f, {.age_days = 181, .key = "k-old-1"});
+    add(f, {.age_days = 181, .key = "k-old-2"});
     add(f, {.age_days = 1, .key = "k-recent"});
     f.settle("request");
     f.store->refresh_depth_gauges();
     CHECK(f.metrics.gauge(kDepth, {{"state", "delivered"}}).value() == 3);
 
+    // The pass deletes two rows and reads no gauge.
     CHECK(f.retention->run_request_pass() == 2);
+    CHECK(f.metrics.gauge(kDepth, {{"state", "delivered"}}).value() == 3);
+    // The end of the drain reads them once.
+    f.retention->finish_request_drain();
+    CHECK(f.metrics.gauge(kDepth, {{"state", "delivered"}}).value() == 1);
+
+    // A second end of drain with no deleting pass since reads nothing: a row added behind the
+    // gauge's back stays unread.
+    add(f, {.age_days = 1, .key = "k-recent-2"});
+    f.retention->finish_request_drain();
+    CHECK(f.metrics.gauge(kDepth, {{"state", "delivered"}}).value() == 1);
+    // A pass that deletes nothing sets no read either.
+    CHECK(f.retention->run_request_pass() == 0);
+    f.retention->finish_request_drain();
     CHECK(f.metrics.gauge(kDepth, {{"state", "delivered"}}).value() == 1);
 }
 
-TEST_CASE("request retention[pg]: no request value reaches the log",
+TEST_CASE("retention[pg]: no request value reaches the log",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    add(f, {.age_days = 31,
+    add(f, {.age_days = 181,
             .key = "secret-caller-key",
             .external_ref = "secret-vendor-ref",
             .variables = "secret-variable-text"});
     add(f, {.age_days = 1, .key = "k-recent"});
     {
         yuzu::test::LogCapture capture;
-        // The passes that complete: a decline, a delete and two with nothing due.
+        // The passes that complete: a decline and a drop of the payload, then a decline, a delete
+        // and two with nothing due of the request pass, and a decline of the tombstone pass.
+        CHECK(f.retention->run_payload_pass() == 0);
+        CHECK(f.retention->run_payload_pass() == 1);
         CHECK(f.retention->run_request_pass() == 0);
         CHECK(f.retention->run_request_pass() == 1);
         CHECK(f.retention->run_request_pass() == 0);
@@ -665,6 +1378,9 @@ TEST_CASE("request retention[pg]: no request value reaches the log",
         capture.stop();
         const std::string log = capture.text();
         CHECK_FALSE(log.empty());
+        // A declined pass is named with its stage and reason, and nothing else.
+        CHECK(log.find("payload pass declined: no_anchor") != std::string::npos);
+        CHECK(log.find("request pass declined: no_anchor") != std::string::npos);
         CHECK(log.find("secret-caller-key") == std::string::npos);
         CHECK(log.find("secret-vendor-ref") == std::string::npos);
         CHECK(log.find("secret-variable-text") == std::string::npos);
@@ -726,16 +1442,4 @@ TEST_CASE("tombstone retention[pg]: a pass deletes at most its cap",
     CHECK(f.tombstones() == "2");
     CHECK(f.retention->run_tombstone_pass() == 1);
     CHECK(f.tombstones() == "1");
-}
-
-TEST_CASE("tombstone retention[pg]: a clock step declines the tombstone pass too",
-          "[pg][outbound_request][outbound_retention]") {
-    Fixture f;
-    add_bulk_tombstones(f, 1, 31, "tomb-old");
-    add_bulk_tombstones(f, 1, 1, "tomb-recent");
-    f.settle("tombstone", -2 * kDayMs);
-    CHECK(f.retention->run_tombstone_pass() == 0);
-    CHECK(f.passes("tombstone", "declined_clock") == 1);
-    CHECK(f.tombstones() == "2");
-    CHECK(f.retention->run_tombstone_pass() == 1);
 }
