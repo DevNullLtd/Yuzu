@@ -125,7 +125,11 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       gated in tests/test_open_descriptors_lexical.py;
   (w) over agent-core's own src/pkgdb_changes_read.cpp (not plugins): the bounded read goes through
       bounded_run::run_bounded_read, the shell that writes the late-return log line (ADR-3008 D2), and the file calls
-      no bounded_single_flight( of its own, so the read cannot drift back to a copy of that shell.
+      no bounded_single_flight( of its own, so the read cannot drift back to a copy of that shell;
+  (x) over agent-core's own win_update_history.hpp and win_update_history.cpp, and pkgdb_changes_read.hpp and
+      pkgdb_changes_read.cpp (not plugins): the production signatures of read_update_history and
+      read_package_changes_bounded take no std::function and no default argument (ADR-3008 D5), and the files exist,
+      so the exports cannot be moved out from under the gate.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -351,6 +355,12 @@ KEYCHAIN_UNIT = ("src/keychain_read.cpp",)
 CHANGES_READ_UNIT = ("src/pkgdb_changes_read.cpp",)
 CHANGES_SHELL_CALL = re.compile(r"\bbounded_run::run_bounded_read\s*<")
 CHANGES_DRIVER_CALL = re.compile(r"\bbounded_single_flight\s*[<(]")
+# (x): agent-core's update history read and package-changes read, relative to agents/core. The _for_test seams take a
+# std::function: each pattern ends the name at the open parenthesis, so it matches the production function only.
+UPDATE_HISTORY_UNIT = ("include/yuzu/agent/win_update_history.hpp", "src/win_update_history.cpp")
+UPDATE_HISTORY_SIGNATURE = re.compile(r"\bread_update_history\s*\([^)]*(std::function|=)")
+PACKAGE_CHANGES_UNIT = ("include/yuzu/agent/pkgdb_changes_read.hpp", "src/pkgdb_changes_read.cpp")
+PACKAGE_CHANGES_SIGNATURE = re.compile(r"\bread_package_changes_bounded\s*\([^)]*(std::function|=)")
 # (t): the bounded driver, relative to agents/core. The late-return hook runs where the worker releases the slot.
 DRIVER_UNIT = ("include/yuzu/agent/bounded_single_flight.hpp",)
 ON_LATE_NOTHROW = re.compile(r"static_assert\s*\(\s*std::is_nothrow_move_constructible_v<OnLate>\s*&&\s*"
@@ -562,7 +572,8 @@ def keychain_problems(rel, code):
 def core_sources():
     core = ROOT / "agents" / "core"
     return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *FILE_EA_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT,
-                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *CHANGES_READ_UNIT, *WALK_TAG_FILES)}
+                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *CHANGES_READ_UNIT, *UPDATE_HISTORY_UNIT, *PACKAGE_CHANGES_UNIT,
+                        *WALK_TAG_FILES)}
 
 
 def outside_sources():
@@ -652,10 +663,11 @@ def file_ea_problems(core_srcs):
 def core_problems(core_srcs):
     """(j) and (l): what the handle hash unit and the tag attribute unit in agent-core must not spell. (p): the profile
     list read's signature. (r): the action slot's signatures. (t): the driver's late-return hook. (u): the descriptor
-    hash's signature."""
+    hash's signature. (w): the package-changes read's shell. (x): the update history and package-changes signatures."""
     found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
-             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT,
-                         *DESCRIPTOR_HASH_UNIT, *CHANGES_READ_UNIT)
+             for rel in dict.fromkeys((*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT,
+                                       *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *CHANGES_READ_UNIT, *UPDATE_HISTORY_UNIT,
+                                       *PACKAGE_CHANGES_UNIT))
              if rel not in core_srcs]
     found += file_ea_problems(core_srcs)
     for rel in sorted(core_srcs):
@@ -710,6 +722,14 @@ def core_problems(core_srcs):
         if rel in ACTION_SLOT_UNIT:
             for m in ACTION_SLOT_SIGNATURE.finditer(code):
                 found.append(f"{rel}: the action slot takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in UPDATE_HISTORY_UNIT:
+            for m in UPDATE_HISTORY_SIGNATURE.finditer(code):
+                found.append(f"{rel}: read_update_history takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in PACKAGE_CHANGES_UNIT:
+            for m in PACKAGE_CHANGES_SIGNATURE.finditer(code):
+                found.append(f"{rel}: read_package_changes_bounded takes {m[1]!r}: an exported production function "
                              "takes no std::function and no default argument (ADR-3008 D5)")
         if rel in KEYCHAIN_UNIT:
             found += keychain_problems(rel, code)
@@ -1145,6 +1165,32 @@ class BoundedOsCall(unittest.TestCase):
         self.assertEqual(core_problems({**self.core, header: self.core[header] + "\n" + seam + "\n"}), [])
         # a missing file is flagged
         self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
+
+    def test_selftest_the_update_history_and_package_changes_reads_take_no_default_or_function(self):
+        for unit, name, seam in (
+            (UPDATE_HISTORY_UNIT, "read_update_history", "YUZU_EXPORT UpdateHistoryRead read_update_history_for_test("
+                                                         "int d, const std::function<int()>& r);"),
+            (PACKAGE_CHANGES_UNIT, "read_package_changes_bounded",
+             "YUZU_EXPORT PackageChangesRead read_package_changes_bounded_for_test(int d, "
+             "const std::function<int()>& r, int n = 1);"),
+        ):
+            header, source = unit
+            for rel, line, needle in (
+                (header, f"YUZU_EXPORT Read {name}(std::function<int()> f);", "std::function"),
+                (header, f"YUZU_EXPORT Read {name}(std::chrono::milliseconds d = 5s);", "'='"),
+                (source, f"Read {name}(std::chrono::milliseconds d, int n = 1) {{ return {{}}; }}", "'='"),
+            ):
+                with self.subTest(line=line):
+                    got = core_problems({**self.core, rel: self.core[rel] + "\n" + line + "\n"})
+                    self.assertEqual(len(got), 1, got)
+                    self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
+            # the seam may take a std::function and a default: it is not the production function
+            self.assertEqual(core_problems({**self.core, header: self.core[header] + "\n" + seam + "\n"}), [])
+            for rel in unit:  # a missing file is flagged
+                with self.subTest(missing=rel):
+                    got = core_problems({k: v for k, v in self.core.items() if k != rel})
+                    self.assertEqual(len(got), 1, got)
+                    self.assertTrue(got[0].startswith(rel + ":") and "missing" in got[0], got)
 
     def test_selftest_the_action_slot_takes_no_default_or_function(self):
         header, source = ACTION_SLOT_UNIT
