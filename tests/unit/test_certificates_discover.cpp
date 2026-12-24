@@ -6296,6 +6296,32 @@ TEST_CASE("long property: a value that is different on every read is no_progress
     CHECK(coverage_by_source(answers.back()).at("m")[2].find("no_progress") != std::string::npos);
 }
 
+TEST_CASE("pieces: a property that changes while the first piece is half written says changed, and the object ends whole",
+          "[certificates_discover][pieces]") {
+    const auto whole = std::make_shared<const PieceBytes>(grown_cert(kPieced));
+    const cd::Source inner = piece_source("p", {whole}, every_piece(*whole));
+    auto reads = std::make_shared<int>(0);
+    cd::Source s = inner;
+    s.read = [inner, reads](const std::string& position, std::size_t items, std::size_t bytes) {
+        cd::Chunk c = inner.read(position, items, bytes);
+        const std::string v = (*reads)++ == 0 ? "before" : "after"; // the store changes after the first read
+        for (auto& it : c.items)
+            it.occ.props.push_back({"win.prop.1", sc::FieldType::text, v, v.size(), false, false});
+        return c;
+    };
+    std::vector<cd::Source> plan = {s};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, 2u << 20, 512u << 10), {}, 60);
+    CHECK(answers.back().cursor().empty());
+    bool changed = false;
+    for (const auto& an : answers)
+        for (const auto& r : an.rows)
+            changed = changed || (r.starts_with("coverage|p|") && r.find("|changed|") != std::string::npos);
+    CHECK(changed);
+    CHECK(answers.back().trailer().find("|coverage=partial|") != std::string::npos);
+    CHECK(rows_of_kind(answers, "occ") >= 1);
+}
+
 TEST_CASE("long property: a carried item is charged for its raw value, and a carried run delivers it whole",
           "[certificates_discover][props][carry]") {
     const std::string value = bytes_pattern(100u * 1024);

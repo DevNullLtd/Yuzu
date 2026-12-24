@@ -2880,7 +2880,7 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
         const std::string occ_hex = sc::occ_id(rec.id, item.occ);
         const auto occ_bytes = pending_key(occ_hex, item.occ);
         const bool resuming = !detail::all_zero(at.pending) && at.pending == occ_bytes;
-        if (!resuming && !detail::all_zero(at.pending) && !item.over_object_bound && !window) {
+        if (!resuming && !detail::all_zero(at.pending) && !item.over_object_bound && !(window && item.piece_offset != 0)) {
             // the rows the pending row counted are not these: restart at row 0 (a later piece is refused below, and says it there)
             run.tally.add(CoverageState::partial, "changed");
             s.pending_restarted = true;
