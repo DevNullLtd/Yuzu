@@ -40,7 +40,8 @@
 
 namespace yuzu::server::outbound {
 
-/// Version of this vocabulary. A change to any enum below or to a bound raises it. Version 2 (PR
+/// Version of this vocabulary. A change to any enum below or to a bound raises it, except an
+/// `AuthScheme` enumerator: no pack can name one, so adding one does not raise it. Version 2 (PR
 /// 1.1c-1) added the three bounds that follow kMaxTemplateEntries and widened what
 /// kMaxRequestBodyBytes bounds. Version 3 (PR 1.1c-2) added kMaxResponseBodyBytes and
 /// kMaxExtractedBytes. Version 4 (PR 1.2) added the pack bounds, EvidenceSource and more reserved
@@ -55,8 +56,17 @@ enum class Effect : std::uint8_t { Read, Mutation, kCount };
 enum class HttpMethod : std::uint8_t { Get, Post, Put, Patch, Delete, Head, kCount };
 
 /// How the connection's credential is attached. `None` is no auth. A definition never names a
-/// credential: the connection supplies it.
-enum class AuthScheme : std::uint8_t { None, Basic, BearerStatic, ApiKeyHeader, kCount };
+/// credential: the connection supplies it. `OAuth2ClientCredentials` sends a short-lived bearer
+/// token that the engine fetches from a token endpoint named on the connection, with the
+/// connection's client id and client secret. No pack names a scheme.
+enum class AuthScheme : std::uint8_t {
+    None,
+    Basic,
+    BearerStatic,
+    ApiKeyHeader,
+    OAuth2ClientCredentials,
+    kCount
+};
 
 /// The body encoding. Only JSON, content type application/json.
 enum class BodyEncoding : std::uint8_t { Json, kCount };
@@ -150,7 +160,8 @@ template <class E, std::size_t N> struct NameTable {
     return NameTable<HttpMethod, 6>{{"get", "post", "put", "patch", "delete", "head"}}(v);
 }
 [[nodiscard]] constexpr std::string_view name(AuthScheme v) noexcept {
-    return NameTable<AuthScheme, 4>{{"none", "basic", "bearer_static", "api_key_header"}}(v);
+    return NameTable<AuthScheme, 5>{
+        {"none", "basic", "bearer_static", "api_key_header", "oauth2_client_credentials"}}(v);
 }
 [[nodiscard]] constexpr std::string_view name(BodyEncoding v) noexcept {
     return NameTable<BodyEncoding, 1>{{"json"}}(v);
