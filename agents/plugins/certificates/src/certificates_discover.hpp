@@ -39,7 +39,8 @@
 // text never is.
 //
 // STALLS. A slice that ends where the cursor it was given stood (the stage, the source, the position, the half-written
-// object and the miss flag as they were) moved nothing, and the cursor counts it. At kMaxSliceStalls such slices in a row
+// object and the miss flag as they were) moved nothing, and the cursor counts it. A slice that rewrote the held object from row 0 (its
+// key did not match) and ended at the same position moved nothing either, whatever key and row it ends with. At kMaxSliceStalls such slices in a row
 // the source ends with `no_progress` before any read and the cursor moves one source on. A slice the device's load cut
 // that way (SliceEnv::yield_reason) answers `busy` with the cursor it was given and counts none.
 //
@@ -2685,6 +2686,7 @@ struct SliceRun {
     std::string unanswered;
     bool read_returned = false; ///< a read of this slice, in some source, has returned
     bool restarted = false;     ///< a read restarted, or the cursor's source was told from its twin by a restart
+    bool pending_restarted = false; ///< an object restarted at row 0 because the key the cursor held was not the object's
     bool ended = false;
     CursorState next; // the state the cursor row will carry when the slice ends inside the plan
     KdfLedger kdf;    // the scan's derivation work: the cursor's count, and what this slice's parses add to it
@@ -2716,10 +2718,12 @@ inline void end_in_source(SliceRun& s, SourceRun& run, std::size_t si, std::stri
 /// True when a slice that ends with cursor `next` (in plan index `next_index`) moved nothing past the cursor `cur` it was given:
 /// the stage, the source (its key, and the digest of the keys before it), the position, the half-written object and the miss
 /// flag are as they were. A first slice, or one resumed between two stages, began at the start of its stage's first source.
-[[nodiscard]] inline bool unmoved(const CursorState& next, std::size_t next_index, const CursorState& cur) {
+/// `restarted`: the slice rewrote the held object from row 0 because its key did not match; the key and row it ends with are
+/// then new each time, and only the stage, the source, the position and the miss flag say whether it moved.
+[[nodiscard]] inline bool unmoved(const CursorState& next, std::size_t next_index, const CursorState& cur, bool restarted = false) {
     const bool same_source = cur.key.empty() ? next_index == 0 : next.key == cur.key && next.done_digest == cur.done_digest;
-    return next.stage == cur.stage && same_source && next.position == cur.position && next.pending_occ == cur.pending_occ &&
-           next.pending_row == cur.pending_row && next.missed == cur.missed;
+    return next.stage == cur.stage && same_source && next.position == cur.position &&
+           (restarted || (next.pending_occ == cur.pending_occ && next.pending_row == cur.pending_row)) && next.missed == cur.missed;
 }
 
 /// A busy answer sends the request's own cursor back, so the tail the slice holds for it (the one it was served, or the one
@@ -2876,8 +2880,11 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
         const std::string occ_hex = sc::occ_id(rec.id, item.occ);
         const auto occ_bytes = pending_key(occ_hex, item.occ);
         const bool resuming = !detail::all_zero(at.pending) && at.pending == occ_bytes;
-        if (!resuming && !detail::all_zero(at.pending) && !window && !item.over_object_bound)
-            run.tally.add(CoverageState::partial, "changed"); // the rows the pending row counted are not these: restart at row 0
+        if (!resuming && !detail::all_zero(at.pending) && !item.over_object_bound && !window) {
+            // the rows the pending row counted are not these: restart at row 0 (a later piece is refused below, and says it there)
+            run.tally.add(CoverageState::partial, "changed");
+            s.pending_restarted = true;
+        }
         if (window) {
             // ADMISSION. The first piece is written only when the object's opening reads as the kind the source offered; a
             // later piece only when the cursor holds the occurrence the first piece was written for, so the pieces of one
@@ -3174,7 +3181,7 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
         s.next.generation = 0;
     s.next.sequence = cur.sequence + 1;
     if (s.ended) {
-        s.next.stalls = unmoved(s.next, s.next_index, cur) ? static_cast<std::uint8_t>(cur.stalls + 1) : 0;
+        s.next.stalls = unmoved(s.next, s.next_index, cur, s.pending_restarted) ? static_cast<std::uint8_t>(cur.stalls + 1) : 0;
         const std::string token = encode_cursor(s.next, s.env.key.value, s.env.cursor);
         if (token.empty()) { // a position too long to seal: refuse rather than loop
             ans.trailer("internal_error", "cursor_unavailable", cur.sequence);

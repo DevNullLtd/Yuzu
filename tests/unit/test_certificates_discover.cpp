@@ -6274,6 +6274,28 @@ TEST_CASE("long property: a value that changes between slices is not resumed ins
     CHECK(answers.back().trailer().find("|coverage=partial|") != std::string::npos);
 }
 
+TEST_CASE("long property: a value that is different on every read is no_progress after three slices, never a cursor for ever",
+          "[certificates_discover][props][pieces][stall]") {
+    const std::size_t n = 100u * 1024;
+    auto reads = std::make_shared<int>(0);
+    cd::Source s;
+    s.id = "m";
+    s.kind = "machine";
+    s.read = [reads, n](const std::string& position, std::size_t items, std::size_t bytes) {
+        const std::string v(n, static_cast<char>('A' + (*reads)++ % 26)); // a new value on each read
+        return prop_source({{"win.prop.7", sc::FieldType::bytes, v, v.size(), true, true}}).read(position, items, bytes);
+    };
+    std::vector<cd::Source> plan = {s};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, 120u << 10, 20u << 10), {}, 20);
+    // slice 1 writes part of the value; slices 2-4 restart it and end where the cursor stood; slice 5 ends the source
+    REQUIRE(answers.size() == 5);
+    CHECK(answers.back().cursor().empty());
+    CHECK(answers.back().count("propbytes") == 0);
+    CHECK(coverage_by_source(answers.back()).at("m")[1] == "partial");
+    CHECK(coverage_by_source(answers.back()).at("m")[2].find("no_progress") != std::string::npos);
+}
+
 TEST_CASE("long property: a carried item is charged for its raw value, and a carried run delivers it whole",
           "[certificates_discover][props][carry]") {
     const std::string value = bytes_pattern(100u * 1024);
