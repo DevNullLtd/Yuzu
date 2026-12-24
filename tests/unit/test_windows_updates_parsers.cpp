@@ -472,6 +472,12 @@ TEST_CASE("installed_answer_linux: rows, a failed read, no database", "[windows_
               std::string("package|none|package database unavailable: pkgdb:") + c.cause + "|-|-");
     }
 
+    // A completed read that lists no package is a sentinel row, never zero rows.
+    const auto empty = installed_answer_linux(packages_of("dpkg", {}));
+    CHECK_FALSE(empty.report_status);
+    REQUIRE(empty.lines.size() == 1);
+    CHECK(empty.lines[0] == "package|none|no packages reported|-|-");
+
     // A read that never ran (the default answer) is a failed read, never "no database".
     const auto unset = installed_answer_linux(yuzu::agent::PackageChangesRead{});
     CHECK(unset.status == YUZU_RESULT_STATUS_CONSTRAINED);
