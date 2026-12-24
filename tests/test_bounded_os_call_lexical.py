@@ -10,7 +10,7 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       argument, so a call pattern would not see it);
   (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
-      pkgdb_files_read.hpp, binary_version_read.hpp, efi_variable_read.hpp, macos_firmlinks_read.hpp,
+      pkgdb_files_read.hpp, pkgdb_changes_read.hpp, binary_version_read.hpp, efi_variable_read.hpp, macos_firmlinks_read.hpp,
       walk_read.hpp or
       agents/core/src/device_load_read.hpp, agents/core/src/open_descriptor_hash_seam.hpp or
       agents/core/src/win_held_file.hpp (hash_file_handle_with_cache_for_test);
@@ -24,7 +24,7 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       which hands read_volumes' answer to its portable half; and mgmt_posture's Windows leg, which
       hands the bounded join and registry answers to its portable decision;
   (e) no `.detach(`: a thread detached by plugin code can outlive the plugin;
-  (f) no spelling of `read_package_files` or `read_host_packages`
+  (f) no spelling of `read_package_files`, `read_host_packages` or `read_package_changes`
       (agents/core/include/yuzu/agent/pkgdb_read.hpp): neither reader has a wall-clock bound of its
       own, so a plugin reaches them only through a bounded agent-core function. The one spelling
       allowed is the HostReader default of read_host_packages_bounded in installed_apps, and a
@@ -295,7 +295,7 @@ SITE = re.compile(r"\bbounded_call\w*\s*\(")
 BANNED_CALL = re.compile(r"\b(" + "|".join(BANNED) + r")\s*\(")
 BANNED_CODE = re.compile(r"\b(" + "|".join(BANNED_CODES) + r")\b")
 DETACH = re.compile(r"\.\s*detach\s*\(")
-UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages)\b")
+UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages|read_package_changes)\b")
 CONTENT_READ = re.compile(r"\b(read_file_content_chunk)\b")
 CONTENT_WRITE = re.compile(r"\b(write_file_content)\b")
 # (o): the one file that writes, and the spellings of a write that would bypass the bounded function.
@@ -442,7 +442,8 @@ def seams():
     headers = core / "include" / "yuzu" / "agent"
     return {name
             for p in (*headers.glob("win_*.hpp"), headers / "proc_snapshot_read.hpp",
-                      headers / "pkgdb_files_read.hpp", headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
+                      headers / "pkgdb_files_read.hpp", headers / "pkgdb_changes_read.hpp",
+                      headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
                       headers / "file_content_write.hpp",
                       headers / "efi_variable_read.hpp", headers / "macos_firmlinks_read.hpp",
                       headers / "walk_read.hpp",
@@ -755,6 +756,7 @@ class BoundedOsCall(unittest.TestCase):
         self.assertIn("read_binary_version_for_test", self.seams)  # the file_search header read's seam
         self.assertIn("set_device_load_for_test", self.seams)
         self.assertIn("read_package_files_bounded_for_test", self.seams)
+        self.assertIn("read_package_changes_bounded_for_test", self.seams)
         self.assertIn("set_file_content_for_test", self.seams)
         self.assertIn("set_dataless_guard_failure_for_test", self.seams)
         self.assertIn("set_file_write_for_test", self.seams)
@@ -801,6 +803,9 @@ class BoundedOsCall(unittest.TestCase):
             (new, "auto r = read_binary_version_for_test(q, d, f);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_device_load_for_test(f, true);", "seam for test binaries"),
             (new, "auto r = read_package_files_bounded_for_test(n, d, f);", "seam for test binaries"),
+            (new, "auto r = read_package_changes_bounded_for_test(d, f);", "seam for test binaries"),
+            (new, "auto r = yuzu::agent::pkgdb::read_package_changes(root, lim, {});",
+             "names read_package_changes"),
             (new, "yuzu::agent::detail::set_file_content_for_test(f, true);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_dataless_guard_failure_for_test(true);", "seam for test binaries"),
             (new, "void f(std::thread t) { t.detach(); }", "detaches a thread"),
@@ -1408,6 +1413,8 @@ class BoundedOsCall(unittest.TestCase):
                 '// IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS\nauto x = "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS";\n'
                 '// read_package_files(r, n, l, e)\nauto u = "read_package_files(";\n'
                 'void g() { read_package_files_bounded(); }\n'
+                '// read_package_changes(r, l, e)\nauto uc = "read_package_changes(";\n'
+                'void gc() { read_package_changes_bounded(); }\n'
                 '// read_host_packages(r, l, e)\nauto v = "read_host_packages(";\n'
                 'void h() { read_host_packages_bounded(); }\n'
                 '// read_file_content_chunk(p, {}, 0, 4, d)\nauto w = "read_file_content_chunk(";\n'
