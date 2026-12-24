@@ -31,8 +31,7 @@ TEST_CASE("read_update_history_for_test returns the injected answer",
           "[bounded_os_call][update_history][agent]") {
     const auto r = read_update_history_for_test(5000ms, [] {
         UpdateHistoryRead out;
-        out.total = 1;
-        out.entries.push_back({"Update (KB1)", "id-1", 46357.5, 1, 2, 0});
+        out.entries.push_back({"Update (KB1)", "id-1", 46357.5, 1, 2});
         return out;
     });
     REQUIRE(r.status == BoundedStatus::Completed);

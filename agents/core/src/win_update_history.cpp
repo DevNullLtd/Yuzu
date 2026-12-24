@@ -92,7 +92,6 @@ UpdateHistoryRead read_raw() {
     hr = searcher->GetTotalHistoryCount(&total);
     if (FAILED(hr) || total < 0)
         return fail(UpdateHistoryStage::count, FAILED(hr) ? hr : E_UNEXPECTED);
-    out.total = static_cast<std::uint32_t>(total);
     if (total == 0)
         return out;
 
@@ -118,14 +117,12 @@ UpdateHistoryRead read_raw() {
         UpdateHistoryEntry e;
         UpdateOperation op = uoInstallation;
         OperationResultCode rc = orcNotStarted;
-        LONG entry_hr = 0;
         DATE date = 0.0;
         if (FAILED(hr = item->get_Operation(&op)) || FAILED(hr = item->get_ResultCode(&rc)) ||
-            FAILED(hr = item->get_HResult(&entry_hr)) || FAILED(hr = item->get_Date(&date)))
+            FAILED(hr = item->get_Date(&date)))
             return fail(UpdateHistoryStage::entry, hr);
         e.operation = static_cast<std::uint32_t>(op);
         e.result_code = static_cast<std::uint32_t>(rc);
-        e.hresult = static_cast<std::int32_t>(entry_hr);
         e.date = date;
 
         e.title = bstr_text(item.get(), &IUpdateHistoryEntry::get_Title, hr);

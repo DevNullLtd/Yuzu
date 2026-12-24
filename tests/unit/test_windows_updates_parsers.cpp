@@ -240,7 +240,7 @@ using yuzu::agent::win::UpdateHistoryStage;
 // 46357 = 2026-12-01 in OLE days; operation 1 = installation, result 2 = succeeded.
 UpdateHistoryEntry entry(std::string title, std::string id, double date = 46357.5,
                          std::uint32_t op = 1, std::uint32_t result = 2) {
-    return {std::move(title), std::move(id), date, op, result, 0};
+    return {std::move(title), std::move(id), date, op, result};
 }
 
 UpdateHistoryRead history_of(std::vector<UpdateHistoryEntry> entries) {

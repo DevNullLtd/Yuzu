@@ -35,7 +35,6 @@ struct UpdateHistoryEntry {
     double date = 0.0;           ///< the API's OLE automation date, UTC
     std::uint32_t operation = 0; ///< UpdateOperation (1 installation, 2 uninstallation)
     std::uint32_t result_code = 0; ///< OperationResultCode (2 succeeded, 3 succeeded with errors)
-    std::int32_t hresult = 0;
 };
 
 /// The step of the walk that failed.
@@ -54,8 +53,7 @@ struct UpdateHistoryRead {
     bool api_available = true; ///< false: no Windows Update Agent in this build (not Windows)
     UpdateHistoryStage stage = UpdateHistoryStage::none; ///< the failed step, or none
     std::int32_t hresult = 0;  ///< HRESULT of the failed step; 0 for com_init
-    std::uint32_t total = 0;   ///< entries the service reports
-    bool truncated = false;    ///< total exceeds kMaxUpdateHistoryEntries; the newest are kept
+    bool truncated = false;    ///< the service reports more than kMaxUpdateHistoryEntries; the newest are kept
     std::vector<UpdateHistoryEntry> entries; ///< newest first (index 0 of the history is the newest)
 };
 
