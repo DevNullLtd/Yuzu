@@ -46,7 +46,7 @@ sends. There is no dashboard page. The rules of the queue are described for deve
 
 Fields, states, answers and retry hints are in [REST API](rest-api.md#outbound-requests). The
 body is `connection_id`, `pack`, `definition_id`, `variables` (string values) and optionally
-`caller_key`, `ordering_key` and `ttl_seconds`. A caller key makes a repeated submit safe to repeat; it is not a
+`caller_key`, `ordering_key` and `ttl_seconds` (an `ordering_key` needs a `caller_key`). A caller key makes a repeated submit safe to repeat; it is not a
 complete duplicate guard (a fresh key queues a second request). A `429` (queue full) and a `503`
 carry `Retry-After`; a queue held by stuck requests needs an operator, not a retry. A `503` with
 `outcome_unknown` means the request may be queued: repeat it with the same caller key only.
@@ -61,15 +61,17 @@ was given, never its value.
 - **The guarantee.** Yuzu does not start sending a keyed request until every earlier request with the same
   key, from the same account and on the same connection, has ended (`delivered`, `cancelled`, `expired` or
   `abandoned`). A request that ended `dead`, and one in `needs_resolution`, holds the key until an operator
-  acts, so a later request never overtakes a failed or unknown one.
+  acts, so a later request is not sent ahead of a failed or unknown one. A request that passes its lifetime
+  and ends `expired`, never sent, also releases the key: the next request of the key is then sent. The
+  lifetime you chose is the bound on how long a request can hold up the ones behind it.
 - **What it does not promise.** Arrival order at the vendor is not promised while an earlier attempt may
   still be in flight (its outcome unknown). Two accounts' requests for one record are not ordered against
   each other, because the key belongs to one account and one connection. Requests without an ordering key
   are not ordered at all.
-- **Always send a caller key with an ordering key.** Over MCP the caller key is mandatory. Over REST a
-  keyed submit without one is accepted, but if its answer is lost and you submit it again, the repeat
-  is a new request: it queues behind any later request of the key, so the vendor can see the work
-  twice and out of order. With a caller key the repeat answers the request already stored.
+- **An ordering key needs a caller key.** Over MCP the caller key is mandatory. Over REST a body with an
+  ordering key and no caller key is refused `400` `ordering_key_needs_caller_key`. With a caller key, if the
+  answer to a submit is lost and you submit it again, the repeat answers the request already stored instead of
+  queuing a second one behind later requests of the key.
 - **The order is the order requests were stored.** A request's place is taken when its submit is stored.
   Over MCP that is when the approved submit is stored, so the send order of a key is the order the
   submits were approved, not the order they were proposed: if the approver approves the second ticket

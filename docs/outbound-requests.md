@@ -107,7 +107,7 @@ earlier attempts may be missing. It is advisory and is not a delivery state.
 |---|---|---|
 | `202` | queued (`existing: false`) | |
 | `200` | the same caller key and payload returned the first request (`existing: true`), from the request itself or, after it was deleted, from its dedup record (see [Retention](#retention)) | |
-| `400` | a caller fault: a malformed body (`bad_body`), a bad query, unknown definition, bad variables, bad key, bad ordering key (`bad_ordering_key`), bad lifetime, unknown connection (a reason token says which) | fix the request |
+| `400` | a caller fault: a malformed body (`bad_body`), a bad query, unknown definition, bad variables, bad key, bad ordering key (`bad_ordering_key`), an ordering key without a caller key (`ordering_key_needs_caller_key`), bad lifetime, unknown connection (a reason token says which) | fix the request |
 | `413` | the body is over 1 MiB | |
 | `403` | the caller lacks `OutboundRequest:Execute`, is a federated principal (`federated_principal`), or is a lower-tier token | |
 | `404` | no such request (get); a request that was deleted by retention also answers `404` | |
@@ -149,7 +149,7 @@ sender](outbound-sender.md#what-is-checked-at-send-time)). Nothing here opens a 
 
 ## Caller key and deduplication
 
-A caller key is optional over REST and mandatory over MCP. It is scoped to the submitter, the connection and the definition, so two
+A caller key is optional over REST, unless the submit carries an ordering key (then it is required), and mandatory over MCP. It is scoped to the submitter, the connection and the definition, so two
 submitters can use the same key, and one cannot learn that another used it. A request with a key
 is bound to its payload: the pack name, version and a SHA-256 of the pack document, the definition,
 the connection, the registry version, the canonical variable bytes and, when one was given, the ordering key.
@@ -179,7 +179,10 @@ the connection, the registry version, the canonical variable bytes and, when one
 ## Ordering key
 
 An ordering key is optional on a submit (REST and MCP), 1 to 128 characters of letters, digits and
-`. _ : -`, the same rule as a caller key. Use one when requests about the same record must reach the
+`. _ : -`, the same rule as a caller key. A submit that carries one must carry a caller key too: over REST a
+body with an ordering key and no caller key is refused `400` `ordering_key_needs_caller_key`, and over MCP the
+caller key is always required. Without the caller key a repeat of a submit whose answer was lost could not
+find the first request, and would queue a copy behind later requests of the key. Use one when requests about the same record must reach the
 vendor in the order they were queued, for example a create followed by an update of one record. A
 request without an ordering key is not ordered against anything and behaves as it always did.
 
@@ -187,8 +190,10 @@ request without an ordering key is not ordered against anything and behaves as i
 key, on the same connection and from the same submitter, has ended. A request has ended when it is
 `delivered`, `cancelled`, `expired` or `abandoned`. A request in `pending`, `sending`, `retry_wait`,
 `needs_resolution` or `dead` has not ended for this purpose: `dead` and `needs_resolution` hold the key
-until an operator acts (see below), so a later request never overtakes an earlier one that failed or whose
-outcome is unknown. "Earlier" means queued earlier: a request's place is taken when its submit is stored,
+until an operator acts (see below), so a later request is not sent ahead of an earlier one that failed or
+whose outcome is unknown. An earlier request that passes its expiry unsent ends `expired` and releases the
+key, so the next request of the key is then sent: the expiry is the bound the submitter chose for how long
+a request may wait. "Earlier" means queued earlier: a request's place is taken when its submit is stored,
 under the same lock that keeps the queue cap, so the order is the order of the commits. Over MCP the
 place is taken when the approved submit is stored, not when the ticket was created.
 
@@ -224,6 +229,10 @@ as for the caller key) and, for a request that is waiting because of its key, `b
 the earliest request ahead of it that has not ended. It is always a request of the same submitter. A
 request that is the head of its key, or that can be sent, has no `blocked_by`. Follow `blocked_by` to the
 request that needs an operator ([runbook](outbound-runbook.md#a-key-is-blocked)).
+
+**Whose key it is.** The key belongs to the submitting account: a token acts as the account that minted it,
+so every token of one account shares that account's keys, and two integrations that use one account's tokens
+share them too. That is a design choice; use separate accounts where two integrations must not share a key.
 
 **Digest and refusal.** The ordering key is part of the payload the caller key is bound to (see
 [Caller key and deduplication](#caller-key-and-deduplication)). A bad ordering key is refused as

@@ -105,6 +105,9 @@ MUTANTS = [
          "    if (!granted)\n        return AuthorityVerdict::Permitted;\n")]),
     ("16-topology-floor-entry-removed", "authz_topology_floor.hpp", [
         ('    {"OutboundRequest", "Read"},\n', "")]),
+    ("17-ordering-key-without-caller-key-accepted", "outbound_request_routes.cpp", [
+        ("if (out.ordering_key && !out.caller_key)",
+         "if (false && out.ordering_key && !out.caller_key)")]),
 ]
 
 

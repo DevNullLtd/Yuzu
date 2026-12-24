@@ -748,6 +748,8 @@ def migration_v5_problems(toks):
              "'^[A-Za-z0-9._:-]{1,128}$');", "request.ordering_key TEXT with the caller key's "
              "charset and length CHECK"),
             ("ALTERTABLErequestADDCOLUMNordering_seqBIGINT;", "request.ordering_seq BIGINT"),
+            ("ALTERSEQUENCErequest_ordering_seqOWNEDBYrequest.ordering_seq;",
+             "the sequence owned by request.ordering_seq"),
             ("ALTERTABLErequestADDCONSTRAINTrequest_ordering_seq_with_keyCHECK("
              "(ordering_keyISNULL)=(ordering_seqISNULL));",
              "the CHECK that a key and its sequence number come together"),
@@ -1276,6 +1278,7 @@ std::string migration_v5_sql() {
            "ALTER TABLE request ADD COLUMN ordering_key TEXT "
            "CHECK (ordering_key IS NULL OR ordering_key ~ '^[A-Za-z0-9._:-]{1,128}$');"
            "ALTER TABLE request ADD COLUMN ordering_seq BIGINT;"
+           "ALTER SEQUENCE request_ordering_seq OWNED BY request.ordering_seq;"
            "ALTER TABLE request ADD CONSTRAINT request_ordering_seq_with_key "
            "CHECK ((ordering_key IS NULL) = (ordering_seq IS NULL));"
            "CREATE UNIQUE INDEX request_ordering_seq_idx ON request (ordering_seq) "
@@ -1939,6 +1942,8 @@ class SelfTest(unittest.TestCase):
                 ("ordering_key ~ '^[A-Za-z0-9._:-]{1,128}$'", "ordering_key ~ '^.*$'"),
                 ("ordering_key ~ '^[A-Za-z0-9._:-]{1,128}$'", "ordering_key ~ '^[A-Za-z0-9._:-]{1,256}$'"),
                 ("ALTER TABLE request ADD COLUMN ordering_seq BIGINT;", ""),
+                ("ALTER SEQUENCE request_ordering_seq OWNED BY request.ordering_seq;", ""),
+                ("OWNED BY request.ordering_seq", "OWNED BY request.ordering_key"),
                 ("ADD COLUMN ordering_seq BIGINT", "ADD COLUMN ordering_seq INTEGER"),
                 ("request_ordering_seq_with_key", "request_ordering_seq_ok"),
                 ("CHECK ((ordering_key IS NULL) = (ordering_seq IS NULL))", "CHECK (true)"),

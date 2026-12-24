@@ -184,6 +184,14 @@ residual of ADR-0079), and two submitters' requests for one record are not order
    order. The store checks the cache size when it opens and refuses to start if it has been changed. An
    unkeyed request has neither a key nor a number (a check constraint ties the two columns together), so a
    request submitted without a key behaves as before.
+   The sequence is owned by the column `request.ordering_seq`, so a dump of the table can carry it. A
+   restore of the request table alone, or a manual change of the sequence, can still leave the sequence behind
+   the stored numbers: the next keyed submit would then collide with a stored number, or take a place before
+   requests that were queued earlier. So at start, after the schema check and before it reports open, the store
+   takes the enqueue lock and, when the sequence's next number is not greater than the highest stored
+   `ordering_seq`, moves the sequence forward so that the next number is one past it, and logs one warning
+   with the next number before and after (numbers only). The sequence is never moved backward. If that step
+   fails, the store does not open.
    Over MCP the number is taken when the approved submit is stored, not when the ticket was created.
 2. **Claim predicate.** The claim statement skips a keyed request while any request of the same connection,
    submitter and key with a smaller `ordering_seq` is in one of the blocking states, which one constant
@@ -194,11 +202,14 @@ residual of ADR-0079), and two submitters' requests for one record are not order
    and still expires at its own `expires_at`: a key blocked for longer than its requests' lifetimes loses
    its later requests.
 3. **Scope is connection, submitter and key.** The submitter is the root principal that submitted (never an
-   approver). A connection-wide scope was rejected: any account that may submit could stall another account's
+   approver). A token acts as the account that minted it, so the key scope is that account, shared by every
+   token the account mints: two integrations that use one account's tokens share their keys. That is a design
+   choice, documented for operators. A connection-wide scope was rejected: any account that may submit could stall another account's
    key by queuing a request that ends `dead`. The cost is accepted and documented: requests for one record
    from two principals are not ordered against each other.
-4. **`dead` holds the key, and an operator releases it by cancel.** Skipping a request that never happened
-   would break the order, so `dead` blocks. There is no replay of `dead` in this release, so the existing
+4. **`dead` holds the key, and an operator releases it by cancel.** Skipping a request that failed or whose
+   outcome is unknown would break the order, so `dead` blocks. A request that expires unsent releases the
+   key, because its lifetime is the bound the caller chose for how long it may wait. There is no replay of `dead` in this release, so the existing
    operator cancel (same permission, step-up and audit as for a queued request) also accepts a `dead` request
    that has an ordering key and moves it to `cancelled` with the reason `operator_cancelled`, keeping the
    `outcome` of the failure; the transition table gains `dead -> cancelled` and the store enforces it only
@@ -221,7 +232,10 @@ residual of ADR-0079), and two submitters' requests for one record are not order
    index is recreated in migration 5 to match.
 7. **The key is part of the payload digest.** It is appended to the digest input only when present, so every
    unkeyed digest, stored row and dedup record is byte-identical to before. The same caller key with a
-   different ordering key is a `key_conflict`, and an MCP approval is bound to the key. The view shows
+   different ordering key is a `key_conflict`, and an MCP approval is bound to the key. A submit with an
+   ordering key must also carry a caller key (MCP already requires one; REST refuses the body with the reason
+   `ordering_key_needs_caller_key`): a repeat of a submit whose answer was lost then finds the first request
+   instead of queuing a second one behind later requests of the key. The view shows
    `has_ordering_key` and, for a waiting request, `blocked_by` (the id of the earliest blocking request,
    always the same submitter's); the key value is never shown, and the live `success` submit audit row says `ordered=true` or
    `ordered=false`, never the key.
@@ -237,8 +251,8 @@ residual of ADR-0079), and two submitters' requests for one record are not order
 Alternatives rejected:
 
 - **A connection-wide key scope.** Rejected for the stall risk in item 3.
-- **`dead` does not block until replay exists.** Smaller, but it gives up the rule that a later request never
-  overtakes one that failed; with a key blocked on `dead`, the order stays right and an operator decides.
+- **`dead` does not block until replay exists.** Smaller, but it gives up the rule that a later request is not
+  sent ahead of one that failed; with a key blocked on `dead`, the order stays right and an operator decides.
 - **A separate "release" verb.** More surface (a route, a tool, a permission decision) for the same effect as
   cancelling a request that will not be sent; the cancel already carries the right permission, step-up and
   audit.

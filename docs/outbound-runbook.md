@@ -174,6 +174,10 @@ only after every earlier request of the same connection, submitter and key has e
   flight: a request in `needs_resolution` may have reached the vendor, and the vendor may still act on it
   after you resolve it and a later request is sent.
 - Two submitters' requests for one record are not ordered against each other.
+- A request at the head of a key that is still `pending` or `retry_wait` when its lifetime ends becomes
+  `expired`, never sent. That releases the key, and the next request of the key is sent at the sender's
+  next pass; the lifetime the submitter chose is the bound on how long a request can hold up the ones
+  behind it. A head that is `dead` or in `needs_resolution` does not expire and keeps holding the key.
 - A waiting request keeps its own lifetime. A key that stays blocked loses its later requests when they
   expire (`expired`, never sent): act on the head before that, or submit the later requests again.
 
@@ -543,6 +547,14 @@ when it began.
   definition migration 4 gives it (the migration text is in the source,
   `server/core/src/outbound_request_store.cpp`), then start the server again. Migration 4 has no
   down-migration (see [upgrading](user-manual/upgrading.md)).
+- **After a restore of the request table alone, or a manual change of the ordering sequence.** The
+  sequence `request_ordering_seq` is owned by the column `request.ordering_seq`, but a table-only restore
+  can still leave it behind the numbers the restored requests hold. At the next start the server moves
+  the sequence forward so that the next number is greater than every stored one, and logs one warning,
+  `the ordering sequence was behind the stored requests and was moved forward`, with the next number
+  before and after. Nothing else is needed. If the repair statement fails the server does not start and
+  the log names the failed step; fix the database error and start again. Until the server has started
+  again, do not submit a keyed request against the restored table.
 
 ### Variable values are overdue
 

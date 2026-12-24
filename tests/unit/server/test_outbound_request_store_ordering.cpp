@@ -287,6 +287,9 @@ TEST_CASE("request store[pg]: migration v5 adds the ordering key, its position a
     CHECK(f.value("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                   "WHERE n.nspname = 'outbound_request_store' AND c.relname = "
                   "'request_ordering_seq' AND c.relkind = 'S'") == "1");
+    // The sequence belongs to the column, so a dump of the table can carry it.
+    CHECK(f.value("SELECT pg_get_serial_sequence('outbound_request_store.request', "
+                  "'ordering_seq')") == "outbound_request_store.request_ordering_seq");
     // The position is unique, and the claim's probe has its own partial index on the states that
     // hold a key.
     CHECK(f.value("SELECT indexdef LIKE 'CREATE UNIQUE INDEX%' AND indexdef LIKE '% WHERE %' FROM "
@@ -384,6 +387,85 @@ TEST_CASE("request store[pg]: a store whose ordering objects are damaged does no
     f.sql(sabotage);
     OutboundRequestStore damaged{*f.pool};
     CHECK_FALSE(damaged.is_open());
+}
+
+// --- the sequence at start
+// ---------------------------------------------------------------------------
+
+namespace {
+constexpr const char* kOrderingSeq = "outbound_request_store.request_ordering_seq";
+} // namespace
+
+TEST_CASE("request store[pg]: starting the store moves a sequence that is behind the stored "
+          "positions past them",
+          "[pg][outbound_request][outbound_ordering]") {
+    const std::string seq = kOrderingSeq;
+    const std::string highest = "(SELECT max(ordering_seq) FROM outbound_request_store.request)";
+    // What a table-only restore or a manual change can leave: the sequence at its start, so that
+    // the next number is one a request holds; the next number equal to the highest stored one;
+    // and positions all above a sequence that is far behind them (no collision, but a new request
+    // would take a place before every queued one).
+    const std::string behind = GENERATE_COPY(
+        as<std::string>{}, "SELECT setval('" + seq + "', 1, false)",
+        "SELECT setval('" + seq + "', " + highest + ", false)",
+        "SELECT setval('" + seq + "', " + highest + " - 1)",
+        "UPDATE outbound_request_store.request SET ordering_seq = ordering_seq + 100");
+    Fixture f;
+    INFO(behind);
+    std::vector<std::string> queued;
+    for (const char* key : {"k1", "k2", "k3"})
+        queued.push_back(f.enqueue(key, "order-a"));
+    f.sql(behind);
+    const std::string stored_highest = f.value("SELECT max(ordering_seq) FROM "
+                                               "outbound_request_store.request");
+
+    // The store starts again, as the server does after a restore.
+    f.store = std::make_unique<OutboundRequestStore>(*f.pool);
+    REQUIRE(f.store->is_open());
+    f.store->set_metrics(&f.metrics);
+
+    // The next position is greater than every stored one, so the new request is ordered last and
+    // is claimed only after the earlier requests of its key have ended, in the order submitted.
+    const auto later = f.enqueue("k4", "order-a");
+    CHECK(std::stoll(f.column(later, "ordering_seq")) > std::stoll(stored_highest));
+    CHECK(f.value("SELECT count(*) FROM outbound_request_store.request WHERE ordering_seq >= " +
+                  f.column(later, "ordering_seq")) == "1");
+    queued.push_back(later);
+    for (const auto& id : queued) {
+        f.claim_exactly(id);
+        f.end_by_sql(id);
+    }
+}
+
+TEST_CASE("request store[pg]: starting the store leaves a sequence that is ahead, or has nothing "
+          "to stay ahead of, where it is",
+          "[pg][outbound_request][outbound_ordering]") {
+    Fixture f;
+    const std::string state =
+        "SELECT last_value || ':' || is_called FROM " + std::string{kOrderingSeq};
+    // No keyed request: the sequence is at its start and stays there.
+    CHECK(f.value(state) == "1:f");
+    f.store = std::make_unique<OutboundRequestStore>(*f.pool);
+    REQUIRE(f.store->is_open());
+    CHECK(f.value(state) == "1:f");
+
+    f.enqueue("k1", "order-a");
+    f.enqueue("k2", "order-a");
+    // A sequence far ahead of the stored positions is not pulled back.
+    f.sql("SELECT setval('" + std::string{kOrderingSeq} + "', 500)");
+    f.store = std::make_unique<OutboundRequestStore>(*f.pool);
+    REQUIRE(f.store->is_open());
+    CHECK(f.value(state) == "500:t");
+    const auto next = f.enqueue("k3", "order-a");
+    CHECK(f.column(next, "ordering_seq") == "501");
+
+    // A sequence whose next number is the one after the highest stored number is also left alone.
+    f.sql("SELECT setval('" + std::string{kOrderingSeq} +
+          "', (SELECT max(ordering_seq) FROM outbound_request_store.request))");
+    const std::string at_highest = f.value(state);
+    f.store = std::make_unique<OutboundRequestStore>(*f.pool);
+    REQUIRE(f.store->is_open());
+    CHECK(f.value(state) == at_highest);
 }
 
 // --- the position

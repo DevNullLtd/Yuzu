@@ -186,6 +186,14 @@ std::expected<SubmitBody, SubmitBodyFault> parse_submit_body(std::string_view bo
                 ob::SubmitBodyFault{"ordering_key must be a string", "bad_ordering_key"});
         out.ordering_key = *key;
     }
+    // An ordering key without a caller key is refused: a repeat of a submit whose answer was lost
+    // carries no key to find the first request by, so it would queue a copy behind later requests
+    // of the same ordering key.
+    if (out.ordering_key && !out.caller_key)
+        return std::unexpected(ob::SubmitBodyFault{
+            "ordering_key needs a caller_key, so that a repeat of the submit finds the first "
+            "request",
+            "ordering_key_needs_caller_key"});
     if (const auto it = doc.find("ttl_seconds"); it != doc.end()) {
         // Wide enough that the service, not the parser, names an out-of-range lifetime.
         const auto ttl = integer_in(*it, std::numeric_limits<std::int32_t>::min(),

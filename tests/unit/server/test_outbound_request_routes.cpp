@@ -582,6 +582,26 @@ TEST_CASE("parse_submit_body: an ordering key that is not a string answers bad_o
     CHECK(other.error().reason == "bad_body");
 }
 
+TEST_CASE("parse_submit_body: an ordering key without a caller key answers "
+          "ordering_key_needs_caller_key",
+          "[outbound_request_routes][parser][outbound_ordering]") {
+    auto b = valid_body();
+    b["ordering_key"] = "record:42";
+    b.erase("caller_key");
+    const auto refused = parse_submit_body(b.dump());
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().reason == "ordering_key_needs_caller_key");
+    // The text names the field, never the key's value.
+    CHECK_FALSE(has(std::string{refused.error().message}, "record:42"));
+    // With a caller key, or with neither key, the body is read.
+    b["caller_key"] = "key-1";
+    CHECK(parse_submit_body(b.dump()).has_value());
+    b.erase("ordering_key");
+    CHECK(parse_submit_body(b.dump()).has_value());
+    b.erase("caller_key");
+    CHECK(parse_submit_body(b.dump()).has_value());
+}
+
 TEST_CASE("parse_submit_body: a duplicate key is refused at any depth",
           "[outbound_request_routes][parser]") {
     CHECK_FALSE(
@@ -736,6 +756,31 @@ TEST_CASE("submit: an ordering key that is not a string is 400 bad_ordering_key,
     CHECK(h.audit[0].result == "denied");
     CHECK(has(h.audit[0].detail, "reason=bad_ordering_key"));
     CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"bad_request\"} 1"));
+}
+
+TEST_CASE("submit: an ordering key without a caller key is 400 ordering_key_needs_caller_key, "
+          "audited once, never submitted",
+          "[outbound_request_routes][submit][outbound_ordering]") {
+    Harness h;
+    h.start();
+    auto b = valid_body();
+    b["ordering_key"] = "record:42";
+    b.erase("caller_key");
+    const auto res = h.post(b.dump());
+    CHECK(res->status == 400);
+    CHECK(body_of(*res)["error"]["reason"] == "ordering_key_needs_caller_key");
+    CHECK_FALSE(has(res->body, "record:42"));
+    CHECK(h.submitted.empty());
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "denied");
+    CHECK(has(h.audit[0].detail, "reason=ordering_key_needs_caller_key"));
+    CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"bad_request\"} 1"));
+    // The same body with a caller key is queued.
+    b["caller_key"] = "key-1";
+    CHECK(h.post(b.dump())->status == 202);
+    REQUIRE(h.submitted.size() == 1);
+    CHECK(h.submitted[0].ordering_key == "record:42");
+    CHECK(h.submitted[0].caller_key == "key-1");
 }
 
 TEST_CASE("submit: the same key and payload again is 200 with existing true",

@@ -317,7 +317,12 @@ and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this b
   page), where the table is small. A request submitted without a key has no key and no sequence number and
   behaves as before. The server checks at start that the two columns, the sequence (and that it hands out one number at a time,
   with a cache of 1), the check that either both or neither are set, and the indexes exist and refuses to
-  start without them. It does not check the column's own
+  start without them. The sequence is owned by the column `request.ordering_seq`. After that check the server
+  also makes sure that the sequence's next number is greater than the highest stored `ordering_seq`, and moves
+  the sequence forward when it is not (with one warning in the log that gives the next number before and
+  after). That repairs a database restored from a dump of the `request` table alone, or a sequence that was
+  changed by hand, at the next start; if the check cannot run, the server does not start. The sequence is
+  never moved backward. It does not check the column's own
   character and length check on the key; the server refuses a bad key before it is stored.
 - **Rollback and older builds:** the schema change is one-way. Migration 5 has no down-migration. A build
   without migration 5 cannot be used with a version 5 database: it is not supported (see "Deployment
@@ -337,7 +342,8 @@ and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this b
   also accept a `dead` request that has an ordering key (it moves to `cancelled`, keeps its `outcome`, and
   releases the key). The permission, MFA step-up, approval ticket and audit are unchanged. A `dead` request
   without an ordering key is refused as before.
-- **API:** the submit body gains `ordering_key` and a new `400` code `bad_ordering_key`. The same caller key
+- **API:** the submit body gains `ordering_key` and two new `400` codes, `bad_ordering_key` and
+  `ordering_key_needs_caller_key` (a body with an ordering key must also carry a caller key). The same caller key
   with a different ordering key (or with none, or one where there was none) is a `key_conflict`; a request
   without an ordering key has the payload digest it had before. The single get gains `has_ordering_key` and
   `blocked_by`. These are additions: no route or tool is added, renamed or removed, and a field a client does

@@ -268,7 +268,7 @@ void rewind_to_version_4(const Fixture& f) {
         "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
     f.sql("ALTER TABLE outbound_request_store.request DROP COLUMN ordering_key;"
           "ALTER TABLE outbound_request_store.request DROP COLUMN ordering_seq;"
-          "DROP SEQUENCE outbound_request_store.request_ordering_seq;"
+          "DROP SEQUENCE IF EXISTS outbound_request_store.request_ordering_seq;"
           "CREATE INDEX request_prune_idx ON outbound_request_store.request ((" +
           prunable + ")) WHERE (" + prunable +
           ") IS NOT NULL;"
