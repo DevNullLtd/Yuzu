@@ -102,16 +102,6 @@ inline void put_be(std::string& out, std::uint64_t v, int bytes) {
     return v;
 }
 
-[[nodiscard]] inline std::array<unsigned char, 16> occ_raw(const std::string& occ_hex) {
-    std::array<unsigned char, 16> out{};
-    for (std::size_t i = 0; i < 16 && 2 * i + 1 < occ_hex.size(); ++i) {
-        unsigned v = 0; // occ_id is lowercase hex; from_chars never throws, and a non-digit reads as 0
-        std::from_chars(occ_hex.data() + 2 * i, occ_hex.data() + 2 * i + 2, v, 16);
-        out[i] = static_cast<unsigned char>(v);
-    }
-    return out;
-}
-
 template <std::size_t N>
 [[nodiscard]] inline bool all_zero(const std::array<unsigned char, N>& a) noexcept {
     return std::ranges::all_of(a, [](unsigned char c) { return c == 0; });

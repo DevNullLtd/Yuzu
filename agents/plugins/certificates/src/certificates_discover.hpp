@@ -2913,7 +2913,7 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
             at.pending_row = 0;
             return;
         }
-        if (resuming) {
+        if (!detail::all_zero(at.pending)) { // resumed or restarted: the object is whole, the held key is spent
             at.pending = {};
             at.pending_row = 0;
         }
