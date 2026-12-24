@@ -59,8 +59,11 @@ def check(files):
                      r"extra\.ok\(\)\) return extra; \} auto slot = pbkdf2_budget_\.try_acquire\(cls,", flat_a):
         errs.append("acquire_pbkdf2 must try the reserved lane for a reserved login / recovery hash, "
                     "then fall back to the class")
-    if not re.search(r"resolve_login_client_key\(\s*req\s*,\s*client_key_cfg_\s*\)", a):
+    if not re.search(r"const auto client = client_key::resolve_login_client_key\(\s*req\s*,\s*client_key_cfg_\s*\);", a):
         errs.append("acquire_pbkdf2 must resolve through resolve_login_client_key(req, client_key_cfg_)")
+    # #10879: the password lockout's source (reserve / refund, and the recognised-address mark).
+    if len(re.findall(r"source = client_key::resolve_login_client_key\(req, client_key_cfg_\)\.key;", a)) != 2:
+        errs.append("the lockout source must be the resolved login client key at both sites")
     if not re.search(r"try_acquire\(\s*cls\s*,\s*client\.key\s*,", a):
         errs.append("acquire_pbkdf2 must key the budget on client.key")
     if re.search(r"try_acquire\([^;]*remote_addr", a):
@@ -165,7 +168,8 @@ def main():
     if sites != ["auth_routes.cpp", "client_key_http.hpp"]:
         errs.append(f"resolve_login_client_key must be called from exactly auth_routes.cpp and client_key_http.hpp, got {sites}")
     mutants = {
-        "acquire resolves the raw peer": ("auth_routes.cpp", "resolve_login_client_key(req, client_key_cfg_)", "req.remote_addr"),
+        "acquire resolves the raw peer": ("auth_routes.cpp", "const auto client = client_key::resolve_login_client_key(req, client_key_cfg_);", "const auto client = req.remote_addr;"),
+        "lockout keyed on the raw peer": ("auth_routes.cpp", "const std::string source = client_key::resolve_login_client_key(req, client_key_cfg_).key;", "const std::string source = req.remote_addr;"),
         "budget keyed on the peer": ("auth_routes.cpp", "cls, client.key,", "cls, req.remote_addr,"),
         "admission dropped": ("server.cpp", "client_key::admit_rate_limit(rate_limiters, req, is_login, client_key_cfg_);", "{};"),
         "set out of order": ("server.cpp", "reserved_login_rate_limiter_,\n                                                       reserved_api_rate_limiter_};", "reserved_api_rate_limiter_,\n                                                       reserved_login_rate_limiter_};"),

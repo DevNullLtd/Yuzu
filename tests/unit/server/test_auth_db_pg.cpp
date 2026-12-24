@@ -1622,7 +1622,7 @@ TEST_CASE("AuthDB migrates v1 -> v2: clean enrollment/pending shape + import_met
     REQUIRE(adb.is_open()); // the v2 and v3 steps applied
 
     PgConn conn = connect(db.dsn());
-    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "5");
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "6");
 
     // v1 dead shapes gone, clean shape present (no `is_used`, has `max_uses`/`token_id`).
     CHECK(scalar(conn.get(), "SELECT count(*) FROM auth.enrollment_tokens") == "0");
@@ -3050,8 +3050,8 @@ TEST_CASE("AuthDB migrates v3 -> v4: the MFA budget columns are added with inert
                         "DROP COLUMN idp_admin_group, DROP COLUMN idp_admin_asserted_at");
     run_sql(conn.get(), "UPDATE public.schema_meta SET version = 3 WHERE store = 'auth'");
     run_sql(conn.get(), "INSERT INTO auth.users (username) VALUES ('seed_v3')");
-    CHECK(second_store_opens(db.dsn())); // applies v4 and v5
-    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "5");
+    CHECK(second_store_opens(db.dsn())); // applies v4, v5 and v6
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "6");
     CHECK(scalar(conn.get(), "SELECT mfa_failed_count FROM auth.users WHERE username='seed_v3'") ==
           "0");
     CHECK(scalar(conn.get(),
@@ -3082,8 +3082,8 @@ TEST_CASE("AuthDB migrates v4 -> v5: the administrator-group columns are added a
     run_sql(conn.get(), "INSERT INTO auth.users (username, role, identity_source) VALUES "
                         "('oidc:https://idp#seed_v4', 'admin', 'oidc'), ('seed_local_v4', "
                         "'admin', 'local')");
-    CHECK(second_store_opens(db.dsn())); // applies v5
-    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "5");
+    CHECK(second_store_opens(db.dsn())); // applies v5 and v6
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "6");
     CHECK(scalar(conn.get(),
                  "SELECT count(*) FROM auth.users WHERE idp_admin_group IS NULL AND "
                  "idp_admin_asserted_at IS NULL AND username IN ('oidc:https://idp#seed_v4', "
@@ -3112,7 +3112,7 @@ TEST_CASE(
         REQUIRE(first.is_open());
     }
     PgConn conn = connect(db.dsn());
-    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "5");
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "6");
 
     // Rewind to the v2 shape (also drop the v4 MFA-budget and v5 administrator-group columns,
     // which a v2 database lacks): no column, no trigger, schema_meta at 2.
@@ -3126,8 +3126,8 @@ TEST_CASE(
     run_sql(conn.get(), "INSERT INTO auth.users (username, mfa_enrolled_at) VALUES "
                         "('seed_enrolled', now()), ('seed_never', NULL)");
 
-    CHECK(second_store_opens(db.dsn())); // applies v3, v4 and v5
-    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "5");
+    CHECK(second_store_opens(db.dsn())); // applies v3 to v6
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "6");
     // No seed: a row that was already enrolled when the migration ran reads generation 0, which
     // every gate refuses until the account is re-enrolled (the cutover starts from a fresh
     // database). The next enrolment change assigns it a fresh value.

@@ -529,7 +529,7 @@ const std::vector<pg::PgMigration>& migrations() {
         // account-wide columns on `users` are the account threshold.
         {6,
          "SET LOCAL lock_timeout = '3s'; "
-         "CREATE TABLE login_source_attempts ("
+         "CREATE TABLE IF NOT EXISTS login_source_attempts ("
          "  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
          "  source TEXT NOT NULL,"
          "  failed_count INTEGER NOT NULL DEFAULT 0,"
