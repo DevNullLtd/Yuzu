@@ -1193,6 +1193,212 @@ TEST_CASE("deployment engine: an owed claim revert never undoes a later claim of
     CHECK(step_of(store, id, "d1") == "pending");
 }
 
+// PR #10923 governance: a device the send did not deliver (offline) is reverted on its own. If
+// that write fails, it is owed like a whole-claim revert, so the device is claimed and sent again
+// on the next advance instead of staying in 'staging' for good.
+TEST_CASE("deployment engine: a not-delivered device whose revert cannot be written is reverted on "
+          "the next advance",
+          "[pg][deployment][engine]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    const std::string id = "e-notsent-revert-fails";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("n1"), tgt("n2")}));
+    Harness h{store};
+    OwedClaimReverts owed;
+    auto deps = h.deps();
+    deps.owed_reverts = &owed;
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    const std::unordered_set<std::string> authorized{"n1", "n2"};
+    const auto exec_sql = [&](const std::string& sql) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res =
+            yuzu::server::pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{});
+        INFO(PQresultErrorMessage(res.get()));
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    };
+    exec_sql("CREATE FUNCTION deployment_run_store.refuse_revert() RETURNS trigger "
+             "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'revert refused by test'; END $$");
+    exec_sql("CREATE TRIGGER refuse_revert BEFORE UPDATE ON "
+             "deployment_run_store.deployment_device FOR EACH ROW WHEN (NEW.step = 'pending') "
+             "EXECUTE FUNCTION deployment_run_store.refuse_revert()");
+    h.offline_agents = {"n2"};
+    advance(deps, id, cfg, authorized, test_caller());
+    CHECK(step_of(store, id, "n1") == "staging"); // sent
+    CHECK(step_of(store, id, "n2") == "staging"); // not delivered; the revert could not be written
+
+    exec_sql("DROP TRIGGER refuse_revert ON deployment_run_store.deployment_device");
+    h.offline_agents.clear();
+    advance(deps, id, cfg, authorized, test_caller());
+    CHECK(owed.take(id).empty());
+    CHECK(step_of(store, id, "n2") == "staging"); // reverted, then claimed and sent again
+    CHECK(h.dispatch_count("stage", "n2") == 2);
+    CHECK(h.dispatch_count("stage", "n1") == 1);
+}
+
+// PR #10923 governance: the execute claim carries its own token, and an execute claim refused
+// for four-eyes whose revert cannot be written is owed with that token and applied next advance.
+TEST_CASE("deployment engine: a refused execute claim whose revert cannot be written is reverted on "
+          "the next advance, under the execute claim's token",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const std::string id = "e-4eyes-exec-revert-fails";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("s1")}));
+    std::int64_t stage_token = 0;
+    REQUIRE(store.claim_for_stage(id, {"s1"}, &stage_token) == std::vector<std::string>{"s1"});
+    REQUIRE(store.apply_results(id, {{.agent_id = "s1", .from_step = "staging", .to_step = "staged"}}));
+    REQUIRE(step_of(store, id, "s1") == "staged");
+
+    Harness h{store};
+    OwedClaimReverts owed;
+    auto deps = h.deps();
+    deps.owed_reverts = &owed;
+    deps.four_eyes_refusal = [](const std::string&, const std::string&) {
+        return std::optional<Reason>{};
+    };
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    const auto exec_sql = [&](const std::string& sql) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res =
+            yuzu::server::pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{});
+        INFO(PQresultErrorMessage(res.get()));
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    };
+    exec_sql("CREATE FUNCTION deployment_run_store.refuse_revert() RETURNS trigger "
+             "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'revert refused by test'; END $$");
+    exec_sql("CREATE TRIGGER refuse_revert BEFORE UPDATE ON "
+             "deployment_run_store.deployment_device FOR EACH ROW WHEN (NEW.step = 'staged') "
+             "EXECUTE FUNCTION deployment_run_store.refuse_revert()");
+    h.send_denial = Reason::SecondPersonRequired;
+    auto r = advance(deps, id, cfg, {"s1"}, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(step_of(store, id, "s1") == "executing");
+    auto held = owed.take(id);
+    REQUIRE(held.size() == 1);
+    CHECK(held[0].from_step == "executing");
+    CHECK(held[0].to_step == "staged");
+    CHECK(held[0].claim_token > stage_token); // the execute claim's own token
+    owed.owe(id, std::move(held));
+
+    exec_sql("DROP TRIGGER refuse_revert ON deployment_run_store.deployment_device");
+    r = advance(deps, id, cfg, {"s1"}, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(step_of(store, id, "s1") == "staged");
+    CHECK(owed.take(id).empty());
+}
+
+// PR #10923 governance: a claim whose token cannot be read is never retried, because without the
+// token the retry could match a row a later claim took.
+TEST_CASE("deployment engine: a failed revert of a claim with no token is not owed",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const std::string id = "e-4eyes-no-token";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("z1")}));
+    Harness h{store};
+    OwedClaimReverts owed;
+    auto deps = h.deps();
+    deps.owed_reverts = &owed;
+    deps.four_eyes_refusal = [](const std::string&, const std::string&) {
+        return std::optional<Reason>{};
+    };
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    const auto exec_sql = [&](const std::string& sql) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res =
+            yuzu::server::pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{});
+        INFO(PQresultErrorMessage(res.get()));
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    };
+    // The claim's token is forced to 0, and the revert is refused.
+    exec_sql("CREATE FUNCTION deployment_run_store.zero_token() RETURNS trigger "
+             "LANGUAGE plpgsql AS $$ BEGIN NEW.claim_token := 0; RETURN NEW; END $$");
+    exec_sql("CREATE TRIGGER zero_token BEFORE UPDATE ON deployment_run_store.deployment_device "
+             "FOR EACH ROW WHEN (NEW.step = 'staging') "
+             "EXECUTE FUNCTION deployment_run_store.zero_token()");
+    exec_sql("CREATE FUNCTION deployment_run_store.refuse_revert() RETURNS trigger "
+             "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'revert refused by test'; END $$");
+    exec_sql("CREATE TRIGGER refuse_revert BEFORE UPDATE ON "
+             "deployment_run_store.deployment_device FOR EACH ROW WHEN (NEW.step = 'pending') "
+             "EXECUTE FUNCTION deployment_run_store.refuse_revert()");
+    h.send_denial = Reason::SecondPersonRequired;
+    const auto r = advance(deps, id, cfg, {"z1"}, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(step_of(store, id, "z1") == "staging");
+    CHECK(owed.take(id).empty());
+}
+
+// PR #10923 governance: the store's claim token, at the store seam.
+TEST_CASE("deployment run store: each claim stamps a fresh token and a move made under it clears it",
+          "[pg][deployment][store]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    const std::string id = "s-claim-token";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("t1"), tgt("t2")}));
+    const auto exec_sql = [&](const std::string& sql) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res =
+            yuzu::server::pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{});
+        INFO(PQresultErrorMessage(res.get()));
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    };
+
+    std::int64_t a = 0;
+    REQUIRE(store.claim_for_stage(id, {"t1", "t2"}, &a).size() == 2);
+    REQUIRE(a > 0);
+    // A wrong token moves nothing; the claim's own token moves its rows.
+    CHECK(store.apply_results(
+        id, {{.agent_id = "t1", .from_step = "staging", .to_step = "pending", .claim_token = a + 1}}));
+    CHECK(step_of(store, id, "t1") == "staging");
+    const DeviceTransition undo_t1{
+        .agent_id = "t1", .from_step = "staging", .to_step = "pending", .claim_token = a};
+    REQUIRE(store.apply_results(id, {undo_t1}));
+    CHECK(step_of(store, id, "t1") == "pending");
+
+    // A result transition (token 0) still applies under a later claim.
+    std::int64_t b = 0;
+    REQUIRE(store.claim_for_stage(id, {"t1"}, &b) == std::vector<std::string>{"t1"});
+    CHECK(b > a);
+    REQUIRE(store.apply_results(id, {{.agent_id = "t1", .from_step = "staging", .to_step = "staged"}}));
+    CHECK(step_of(store, id, "t1") == "staged");
+
+    // A claim written without a token (a server that does not stamp one) leaves the row's token
+    // as it was. The revert above cleared it, so that revert, retried now, matches nothing.
+    REQUIRE(store.apply_results(id, {{.agent_id = "t2", .from_step = "staging", .to_step = "pending",
+                                      .claim_token = a}}));
+    exec_sql("UPDATE deployment_run_store.deployment_device SET step = 'staging' "
+             "WHERE deployment_id = 's-claim-token' AND agent_id = 't2'");
+    REQUIRE(store.apply_results(id, {{.agent_id = "t2", .from_step = "staging", .to_step = "pending",
+                                      .claim_token = a}}));
+    CHECK(step_of(store, id, "t2") == "staging");
+}
+
+TEST_CASE("deployment engine: owed claim settlements are kept per deployment", "[deployment][engine]") {
+    OwedClaimReverts owed;
+    owed.owe("dep-a", {{.agent_id = "x", .from_step = "staging", .to_step = "pending", .claim_token = 7}});
+    CHECK(owed.take("dep-b").empty());
+    owed.owe("dep-a", {{.agent_id = "y", .from_step = "staging", .to_step = "pending", .claim_token = 7}});
+    const auto a = owed.take("dep-a");
+    REQUIRE(a.size() == 2);
+    CHECK(a[0].agent_id == "x");
+    CHECK(a[1].agent_id == "y");
+    CHECK(owed.take("dep-a").empty());
+}
+
 TEST_CASE("deployment engine: a send-time refusal for a reason other than four-eyes still fails "
           "the unsent devices",
           "[pg][deployment][engine][four_eyes]") {

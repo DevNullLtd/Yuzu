@@ -2221,7 +2221,11 @@ TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2: an unreadable four-eyes stat
     auto loop = fx.make_delivery(probe, /*arming_allow=*/true, &metrics,
                                  yuzu::kMaxOutboxRedeliveryHorizonCommands, nullptr, {},
                                  four_eyes_seam(mode));
-    CHECK(cause_value() == 0.0); // pre-seeded with its sibling causes (PR #10923 review)
+    // Pre-seeded with its sibling causes (PR #10923 review): the series is exported before any
+    // refusal, read from the exposition rather than through counter(), which would create it.
+    CHECK(metrics.serialize().find(
+              "yuzu_server_command_outbox_deliver_retry_cause_total{cause=\"four_eyes_state_unknown\"} 0") !=
+          std::string::npos);
     loop.tick();
     CHECK(probe.calls == 1);
     CHECK(fx.raw_state("occ-4u") == "pending"); // rescheduled with back-off (retryable)

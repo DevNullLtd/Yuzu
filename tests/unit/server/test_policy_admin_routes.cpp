@@ -2813,7 +2813,7 @@ TEST_CASE("POST /api/policies/:id/remediate (four-eyes P2): enforcing answers 40
     CHECK(audit->detail == "reason=fix_blocked_four_eyes");
 }
 
-TEST_CASE("POST /api/policies/:id/remediate (four-eyes P2): a second-person refusal about another "
+TEST_CASE("POST /api/policies/:id/remediate (four-eyes P2): a four-eyes refusal about another "
           "pair (the fix was repointed between the two reads) is the changed-instruction 409, and "
           "nothing is written",
           "[pg][policy][admin][four_eyes]") {
@@ -2834,6 +2834,25 @@ TEST_CASE("POST /api/policies/:id/remediate (four-eyes P2): a second-person refu
         r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
             InstructionAuthority a = refused_authority(403, "second person required");
             a.denial_reason = "second_person_required";
+            return a;
+        });
+    }
+    // PR #10923 governance: the operator's read found the four-eyes state unreadable while the
+    // evaluator's own read found it enforcing. That refusal is about another pair too, so it is
+    // not taken as authority over the fix and nothing is written.
+    SECTION("an unreadable-state refusal names another pair") {
+        r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+            InstructionAuthority a = refused_authority(503, "four-eyes state unknown");
+            a.denial_reason = "four_eyes_state_unknown";
+            a.plugin = "agent_actions";
+            a.action = "set_log_level";
+            return a;
+        });
+    }
+    SECTION("an unreadable-state refusal names no pair") {
+        r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+            InstructionAuthority a = refused_authority(503, "four-eyes state unknown");
+            a.denial_reason = "four_eyes_state_unknown";
             return a;
         });
     }
