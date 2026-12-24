@@ -455,8 +455,8 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
 - **A caller key is stored in the clear**, on the request and then on its dedup record. A caller key
   must not carry personal data.
 - **The payload digest has no secret key.** It is a SHA-256 over the pack, its version and digest,
-  the definition, the connection, the registry version and the values, and it is kept on the request
-  and on its dedup record. A reader of the database or of a backup who already holds a candidate set
+  the definition, the connection, the registry version and the values, and the ordering key when
+  the request has one, and it is kept on the request and on its dedup record. A reader of the database or of a backup who already holds a candidate set
   of values can check whether it matches, so for a short or guessable value the digest is not a
   pseudonym. Keep database and backup access to the people who may see the values themselves.
   Keying the digest is tracked in #10961.
