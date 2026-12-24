@@ -7,6 +7,7 @@
 /// file) can include it without reaching a store header.
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -55,6 +56,10 @@ enum class BaselineOpStatus {
     ActorUnavailable,
     /// The attempt hook reported that its audit row was not recorded. Nothing was written.
     AuditRefused,
+    /// An update carried `expected_updated_at` and the Baseline has moved on since the caller read
+    /// it (compared against the row read for the operation, and again inside the first write's own
+    /// statement). Nothing was written.
+    PreconditionFailed,
 };
 
 /// What the caller asks a create or an update to write. `member_rule_ids` present means "replace
@@ -64,6 +69,10 @@ struct BaselineWriteInput {
     std::optional<std::string> name;
     std::optional<std::string> description;
     std::optional<std::vector<std::string>> member_rule_ids;
+    /// Update only: the `updated_at` token the caller read (the If-Match value). Present means the
+    /// update is applied only if the Baseline still carries it; absent means the update applies
+    /// whatever the Baseline holds now.
+    std::optional<std::int64_t> expected_updated_at;
 };
 
 struct BaselineOpResult {
@@ -73,16 +82,22 @@ struct BaselineOpResult {
     /// unmodified.
     std::string error;
     std::string baseline_id;
-    /// Create: the name written. Update: the name written (the stored name when the input had
-    /// none). Deploy and delete: the name of the Baseline as read before the write.
+    /// Create: the name written. Update: the name written, or the name read before the write when
+    /// the input had none. Deploy and delete: the name of the Baseline as read before the write.
     std::string name;
-    /// The Baseline was in the deployed lifecycle when the operation read it (update, delete).
+    /// Update: the name the Baseline held when the operation read it (empty for the others).
+    std::string prev_name;
+    /// The Baseline was in the deployed lifecycle when the operation read it (update, delete; a
+    /// deploy reports the lifecycle it found, so a re-deploy reads true).
     bool was_deployed{false};
-    /// Create and update: the number of member ids handed to the store, duplicates included (the
-    /// store keeps one of each). Deploy: the stored member count read after the push.
+    /// Create and update: the number of distinct member ids stored (duplicates collapse), 0 when
+    /// none were written. Deploy: the stored member count read after the push.
     std::size_t member_count{0};
     /// Update: the member set was replaced. Create: members were supplied.
     bool members_written{false};
+    /// Create and update, when members were written: the lower-case SHA-256 hex of the distinct
+    /// member ids, sorted, joined by LF. Empty when no members were written or the digest failed.
+    std::string members_sha256;
     /// Deploy and delete of a deployed Baseline: what the fleet push returned (agent count, -1
     /// push not wired or failed, -2 a store read degraded). -1 when no push ran.
     int push_result{-1};
@@ -102,6 +117,10 @@ struct BaselineView {
     std::string description;
     std::string lifecycle;                    // "draft" | "deployed"
     std::vector<std::string> member_rule_ids; // sorted
+    /// The Baseline's version token: it changes on every write, and an update's `If-Match` carries
+    /// it back. Epoch seconds, but a write within the same second of the last still moves it
+    /// forward, so it is not a reliable time of day.
+    std::int64_t updated_at{0};
     bool members_changed_since_deploy{false};
     bool redeploy_required{false};
 };
@@ -131,6 +150,8 @@ constexpr std::string_view baseline_op_status_name(BaselineOpStatus s) noexcept 
         return "actor_unavailable";
     case BaselineOpStatus::AuditRefused:
         return "audit_refused";
+    case BaselineOpStatus::PreconditionFailed:
+        return "precondition_failed";
     }
     return "unknown";
 }

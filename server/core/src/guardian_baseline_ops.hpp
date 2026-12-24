@@ -31,6 +31,7 @@
 
 #include <nlohmann/json_fwd.hpp>
 
+#include <cstdint>
 #include <expected>
 #include <functional>
 #include <optional>
@@ -67,9 +68,12 @@ BaselineOpResult create_baseline(const BaselineOpsDeps& deps, const BaselineWrit
 /// Update a Baseline's name, description and members. Writes only the columns of the update
 /// (`BaselineStore::rename_baseline`), so a deployed Baseline keeps its snapshot, lifecycle and
 /// deploy stamps; changed members reach agents only after a deploy. An absent name keeps the
-/// stored name (the row read just before is written back as the name); an absent description
-/// keeps the stored description; an absent member list keeps the members. Input with no name,
-/// description or member list (and no resolver) is `Invalid`.
+/// stored name, an absent description keeps the stored description and an absent member list keeps
+/// the members: none of them is written. Input with no name, description or member list (and no
+/// resolver) is `Invalid`. When `input.expected_updated_at` is set the update is applied only if
+/// the Baseline still carries that `updated_at`: a stale token is `PreconditionFailed` and nothing
+/// is written (the compare also runs inside the first write's statement, so a change that lands
+/// after the read is caught too; it does not cover the member replace that follows).
 BaselineOpResult update_baseline(const BaselineOpsDeps& deps, const std::string& baseline_id,
                                  const BaselineWriteInput& input);
 
@@ -102,6 +106,15 @@ nlohmann::ordered_json baseline_view_json(const BaselineView& view);
 std::expected<BaselineWriteInput, std::string> parse_baseline_write(const nlohmann::json& body,
                                                                     BaselineWriteMode mode);
 
+/// Parse the precondition an update carries: the `updated_at` a read of the Baseline returned,
+/// as decimal digits, optionally inside ONE pair of double quotes (REST `If-Match`; MCP
+/// `if_match`). `field` names the caller's own spelling in the refusal text. Refuses an empty
+/// value, `*`, a weak validator (`W/`), a list, a sign, non-digits and a value over 18 digits;
+/// the text never echoes the value. The REST route hands a repeated header over joined with ","
+/// so a repeat is refused exactly as a list is.
+[[nodiscard]] std::expected<std::int64_t, std::string>
+parse_baseline_if_match(std::string_view raw, std::string_view field = "If-Match");
+
 /// True for an id the store mints: exactly 12 lower-case hexadecimal characters. A twin checks it
 /// before any audit row or store read, so a malformed id never reaches either.
 bool baseline_id_is_wellformed(std::string_view id) noexcept;
@@ -110,12 +123,13 @@ bool baseline_id_is_wellformed(std::string_view id) noexcept;
 enum class BaselineSurface { Rest, Mcp };
 
 /// How a twin refuses a create or an update that did not succeed. The kinds are the answers a
-/// twin gives (REST: 400, 404, 409, 503, 500, 503; MCP: -32602 for the first three, -32603 for
-/// the others); `retryable` kinds are the ones that carry `retry_after_ms`.
+/// twin gives (REST: 400, 404, 409, 412, 503, 500, 503; MCP: -32602 for the first four, -32603
+/// for the others); a failure with `retryable` set is one that carries `retry_after_ms`.
 enum class BaselineFailureKind {
     InvalidInput,
     NotFound,
     Conflict,
+    PreconditionFailed,
     StoreFault,
     ActorUnavailable,
     MembersFailedAfterWrite,
@@ -132,14 +146,19 @@ struct BaselineFailure {
     std::string audit_result;
     std::string audit_target;
     std::string audit_detail;
+    /// True when repeating the request as sent can succeed (a store fault; an update whose members
+    /// were not replaced): the answer then carries `retry_after_ms`.
+    bool retryable{false};
 };
 
 /// What the `attempted` audit row says was asked for: the fields present and their sizes, with
 /// the name passed through `audit_token`.
 std::string baseline_request_summary(const BaselineWriteInput& input);
 
-/// The detail of a `success` closing row: name, member count and, for an update, whether the
-/// Baseline was deployed.
+/// The detail of a `success` closing row, in this order: `name=<token>`, `members=<N>` (the
+/// distinct ids stored; `unchanged` for an update that sent no member list), `members_sha256=<hex>`
+/// (only when members were written), and for an update `prev_name=<token>` and
+/// `deployed=true|false`.
 std::string baseline_success_detail(BaselineWriteMode mode, const BaselineOpResult& result);
 
 /// Describe a create or update result that is neither `Ok` nor `AuditRefused` (the attempt hook

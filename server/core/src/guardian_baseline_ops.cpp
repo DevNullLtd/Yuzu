@@ -3,12 +3,14 @@
 #include "baseline_store.hpp"
 #include "guaranteed_state_store.hpp"
 #include "guardian_baseline_model.hpp"
+#include "sha256_hex.hpp"
 #include "store_errors.hpp"
 #include "web_utils.hpp" // audit_token
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <unordered_set>
 #include <utility>
 
@@ -32,12 +34,39 @@ BaselineOpResult store_unavailable() {
                   std::string(kBaselineStoreUnavailableMessage));
 }
 
-// A write refused by the store: the name collision is its own status, every other refusal is a
-// store failure. The text is the store's, unmodified.
+// A write refused by the store: the name collision and the stale version token are their own
+// statuses, every other refusal is a store failure. The text is the store's, unmodified.
 BaselineOpResult write_refused(std::string error) {
-    const auto status =
-        is_conflict_error(error) ? BaselineOpStatus::Conflict : BaselineOpStatus::StoreFailure;
+    auto status = BaselineOpStatus::StoreFailure;
+    if (is_conflict_error(error))
+        status = BaselineOpStatus::Conflict;
+    else if (error.starts_with(kBaselineStalePrefix))
+        status = BaselineOpStatus::PreconditionFailed;
     return refuse(status, std::move(error));
+}
+
+// The distinct ids of a member list, sorted: what the store keeps (it collapses duplicates), so
+// the count and the digest an operation reports describe the stored set, not the request.
+std::vector<std::string> distinct_sorted(const std::vector<std::string>& ids) {
+    std::vector<std::string> out = ids;
+    std::ranges::sort(out);
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+// Fill the member fields of a result after the members were stored.
+void note_members_written(BaselineOpResult& r, const std::vector<std::string>& ids) {
+    const auto distinct = distinct_sorted(ids);
+    r.members_written = true;
+    r.member_count = distinct.size();
+    std::string joined;
+    for (const auto& id : distinct) {
+        if (!joined.empty())
+            joined += '\n';
+        joined += id;
+    }
+    if (auto digest = sha256_hex(joined))
+        r.members_sha256 = std::move(*digest);
 }
 
 // Settle the member set an operation will write. Fills `out` and returns std::nullopt on
@@ -151,9 +180,8 @@ BaselineOpResult create_baseline(const BaselineOpsDeps& d, const BaselineWriteIn
             r.error = std::move(m.error());
             return r;
         }
-        r.members_written = true;
+        note_members_written(r, *members);
     }
-    r.member_count = members ? members->size() : 0;
     return r;
 }
 
@@ -166,6 +194,12 @@ BaselineOpResult update_baseline(const BaselineOpsDeps& d, const std::string& ba
         return std::move(b.error());
     if (in.name && in.name->empty())
         return refuse(BaselineOpStatus::Invalid, std::string(kBaselineNameRequiredMessage));
+    // A token that is already stale is refused before any audit row is spent on it; the same
+    // compare runs again, atomically, inside the first write (rename_baseline below).
+    if (in.expected_updated_at && *in.expected_updated_at != b->updated_at)
+        return refuse(BaselineOpStatus::PreconditionFailed,
+                      std::string(kBaselineStalePrefix) + " baseline_id '" + baseline_id +
+                          "' changed since it was read");
     std::optional<std::vector<std::string>> members;
     if (auto bad = settle_members(d, in, members))
         return std::move(*bad);
@@ -176,12 +210,16 @@ BaselineOpResult update_baseline(const BaselineOpsDeps& d, const std::string& ba
     if (!actor)
         return std::move(actor.error());
 
-    const std::string name = in.name ? *in.name : b->name;
-    if (auto rn = d.baselines->rename_baseline(baseline_id, name, in.description, *actor); !rn)
+    // Only what the caller sent is written: an absent name or description leaves its column
+    // alone, so an update never writes back a value it read.
+    if (auto rn = d.baselines->rename_baseline(baseline_id, in.name, in.description, *actor,
+                                               in.expected_updated_at);
+        !rn)
         return write_refused(std::move(rn.error()));
     BaselineOpResult r;
     r.baseline_id = baseline_id;
-    r.name = name;
+    r.prev_name = b->name;
+    r.name = in.name ? *in.name : b->name;
     r.was_deployed = b->lifecycle == kBaselineDeployed;
     if (members) {
         if (auto m = d.baselines->set_members(baseline_id, *members); !m) {
@@ -189,8 +227,7 @@ BaselineOpResult update_baseline(const BaselineOpsDeps& d, const std::string& ba
             r.error = std::move(m.error());
             return r;
         }
-        r.members_written = true;
-        r.member_count = members->size();
+        note_members_written(r, *members);
     }
     return r;
 }
@@ -276,6 +313,7 @@ read_baseline_view(const BaselineOpsDeps& d, const std::string& baseline_id) {
     v.name = b->name;
     v.description = b->description;
     v.lifecycle = b->lifecycle;
+    v.updated_at = b->updated_at;
     v.member_rule_ids = std::move(*members);
     std::ranges::sort(v.member_rule_ids);
     v.member_rule_ids.erase(std::unique(v.member_rule_ids.begin(), v.member_rule_ids.end()),
@@ -294,6 +332,7 @@ nlohmann::ordered_json baseline_view_json(const BaselineView& v) {
     j["name"] = v.name;
     j["description"] = v.description;
     j["lifecycle"] = v.lifecycle;
+    j["updated_at"] = v.updated_at;
     j["member_rule_ids"] = v.member_rule_ids;
     j["members_changed_since_deploy"] = v.members_changed_since_deploy;
     j["redeploy_required"] = v.redeploy_required;
@@ -369,19 +408,36 @@ std::expected<BaselineWriteInput, std::string> parse_baseline_write(const nlohma
     return out;
 }
 
-namespace {
-
-// The text of a `rename_baseline` refusal when the row is gone between the operation's read and
-// its write (baseline_store.cpp). It is the only StoreFailure of an update that proves the row is
-// absent, so only that prefix is an absent-Baseline answer; any other store failure is a fault.
-constexpr std::string_view kBaselineRowGonePrefix = "not found: baseline_id";
-
-} // namespace
-
 bool baseline_id_is_wellformed(std::string_view id) noexcept {
     return id.size() == 12 && std::all_of(id.begin(), id.end(), [](char c) {
                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
            });
+}
+
+std::expected<std::int64_t, std::string> parse_baseline_if_match(std::string_view raw,
+                                                                 std::string_view field) {
+    using Err = std::unexpected<std::string>;
+    const std::string f(field);
+    const auto b = raw.find_first_not_of(" \t");
+    if (b == std::string_view::npos)
+        return Err(f + " must not be empty");
+    auto v = raw.substr(b, raw.find_last_not_of(" \t") - b + 1);
+    if (v == "*")
+        return Err(f + ": * is not supported; send the updated_at a read of the Baseline returned");
+    if (v.starts_with("W/"))
+        return Err(f + ": a weak validator is not supported; send the updated_at a read of the "
+                       "Baseline returned");
+    if (v.find(',') != std::string_view::npos)
+        return Err(f + ": send exactly one updated_at");
+    if (v.size() >= 2 && v.front() == '"' && v.back() == '"')
+        v = v.substr(1, v.size() - 2);
+    if (v.empty() || v.size() > 18 || v.find_first_not_of("0123456789") != std::string_view::npos)
+        return Err(f + ": expected the updated_at a read of the Baseline returned (1 to 18 digits)");
+    std::int64_t n = 0;
+    const auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+    if (ec != std::errc{} || ptr != v.data() + v.size())
+        return Err(f + ": expected the updated_at a read of the Baseline returned (1 to 18 digits)");
+    return n;
 }
 
 std::string baseline_request_summary(const BaselineWriteInput& in) {
@@ -397,14 +453,25 @@ std::string baseline_request_summary(const BaselineWriteInput& in) {
         add("description_bytes=" + std::to_string(in.description->size()));
     if (in.member_rule_ids)
         add("members=" + std::to_string(in.member_rule_ids->size()));
+    if (in.expected_updated_at)
+        add("if_match=" + std::to_string(*in.expected_updated_at));
     return out;
 }
 
 std::string baseline_success_detail(BaselineWriteMode mode, const BaselineOpResult& result) {
-    return "name=" + audit_token(result.name) + " members=" + std::to_string(result.member_count) +
-           (mode == BaselineWriteMode::Create ? ""
-                                              : (result.was_deployed ? " deployed=true"
-                                                                     : " deployed=false"));
+    const bool create = mode == BaselineWriteMode::Create;
+    // An update that sent no member list left the members alone and says so: a count of 0 would
+    // read as "cleared".
+    std::string out = "name=" + audit_token(result.name) + " members=" +
+                      (!create && !result.members_written ? std::string("unchanged")
+                                                          : std::to_string(result.member_count));
+    if (!result.members_sha256.empty())
+        out += " members_sha256=" + result.members_sha256;
+    if (!create) {
+        out += " prev_name=" + audit_token(result.prev_name);
+        out += result.was_deployed ? " deployed=true" : " deployed=false";
+    }
+    return out;
 }
 
 std::optional<BaselineFailure> baseline_failure(BaselineSurface surface, BaselineWriteMode mode,
@@ -440,6 +507,17 @@ std::optional<BaselineFailure> baseline_failure(BaselineSurface surface, Baselin
         f.audit_result = "denied";
         f.audit_detail = "no such baseline";
         return f;
+    case BaselineOpStatus::PreconditionFailed:
+        f.kind = BaselineFailureKind::PreconditionFailed;
+        f.message = "the Baseline changed since it was read; nothing was changed";
+        f.remediation = rest ? "read the Baseline with GET "
+                               "/api/v1/guaranteed-state/baselines/{baseline_id}, then repeat the "
+                               "PUT with the updated_at it returns as If-Match"
+                             : "read the Baseline with get_guardian_baseline, then repeat the call "
+                               "with the updated_at it returns as if_match";
+        f.audit_result = "denied";
+        f.audit_detail = "precondition failed";
+        return f;
     case BaselineOpStatus::Conflict:
         f.kind = BaselineFailureKind::Conflict;
         f.message = std::string(strip_conflict_prefix(result.error));
@@ -463,6 +541,7 @@ std::optional<BaselineFailure> baseline_failure(BaselineSurface surface, Baselin
         f.kind = BaselineFailureKind::StoreFault;
         f.message = "Guardian Baseline store unavailable; nothing was changed";
         f.remediation = "retry shortly";
+        f.retryable = true;
         f.audit_result = "failure";
         f.audit_detail = "store unavailable";
         return f;
@@ -473,20 +552,34 @@ std::optional<BaselineFailure> baseline_failure(BaselineSurface surface, Baselin
         f.audit_detail = "acting principal unavailable";
         return f;
     case BaselineOpStatus::MembersFailedAfterWrite:
-        f.kind = BaselineFailureKind::MembersFailedAfterWrite;
-        f.remediation = "retry shortly";
-        f.audit_result = "failure";
         f.audit_target = result.baseline_id;
+        if (result.error.starts_with(kBaselineRowGonePrefix)) {
+            // The Baseline was removed between its write and the member write: it is not there to
+            // retry against.
+            f.kind = BaselineFailureKind::NotFound;
+            f.message = create ? "Baseline " + result.baseline_id +
+                                     " was created but no longer exists; its members were not saved"
+                               : "baseline not found";
+            f.audit_result = "denied";
+            f.audit_detail = "baseline removed during the request";
+            return f;
+        }
+        f.kind = BaselineFailureKind::MembersFailedAfterWrite;
+        f.audit_result = "failure";
         if (create) {
+            // A repeated create would be refused as a name conflict, so the way on is an update.
             f.message = "Baseline " + result.baseline_id +
-                        " was created but its members could not be saved; set them with " +
-                        (rest ? "PUT /api/v1/guaranteed-state/baselines/" + result.baseline_id
-                              : std::string("update_guardian_baseline"));
+                        " was created but its members could not be saved";
+            f.remediation = rest ? "set the members with PUT /api/v1/guaranteed-state/baselines/" +
+                                       result.baseline_id
+                                 : "set the members with update_guardian_baseline";
             f.audit_detail = "created without members";
         } else {
             f.message = std::string("the Baseline's name and description were updated but its "
                                     "members were not replaced; repeat the ") +
                         (rest ? "PUT" : "update_guardian_baseline call") + ", which is idempotent";
+            f.remediation = "retry shortly";
+            f.retryable = true;
             f.audit_detail = "members not replaced";
         }
         return f;

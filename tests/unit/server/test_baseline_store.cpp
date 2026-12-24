@@ -1228,3 +1228,91 @@ TEST_CASE("rename_baseline and mark_deployed on a closed store are errors, not s
     CHECK_FALSE(store.rename_baseline("x", "y", std::nullopt, "carol").has_value());
     CHECK_FALSE(store.mark_deployed("x", "[]", "bob").has_value());
 }
+
+// ── rename_baseline: the name is optional, and updated_at is a version token ─────────────────────
+
+TEST_CASE("rename_baseline with no name leaves the name column alone",
+          "[pg][baseline_store][narrow_writes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    auto created = store.create_baseline(make_baseline("kept"));
+    REQUIRE(created.has_value());
+    REQUIRE(store.rename_baseline(*created, std::nullopt, std::string{"only text"}, "carol")
+                .has_value());
+    auto got = store.get_baseline(*created);
+    REQUIRE(got.has_value());
+    CHECK(got->name == "kept");
+    CHECK(got->description == "only text");
+    CHECK(got->updated_by == "carol");
+    // Nothing named at all still records who touched the row, and still needs the row to exist.
+    REQUIRE(store.rename_baseline(*created, std::nullopt, std::nullopt, "dave").has_value());
+    CHECK(store.get_baseline(*created)->updated_by == "dave");
+    CHECK(store.get_baseline(*created)->name == "kept");
+    auto gone = store.rename_baseline("ffffffffffff", std::nullopt, std::nullopt, "dave");
+    REQUIRE_FALSE(gone.has_value());
+    CHECK(gone.error().starts_with(kBaselineRowGonePrefix));
+}
+
+TEST_CASE("every write moves updated_at strictly forward, even within one second",
+          "[pg][baseline_store][narrow_writes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    auto created = store.create_baseline(make_baseline("tok"));
+    REQUIRE(created.has_value());
+    const std::string id = *created;
+    std::int64_t last = store.get_baseline(id)->updated_at;
+    const auto advanced = [&]() {
+        const auto now = store.get_baseline(id)->updated_at;
+        const bool ok = now > last;
+        last = now;
+        return ok;
+    };
+    REQUIRE(store.rename_baseline(id, std::string{"tok2"}, std::nullopt, "u").has_value());
+    CHECK(advanced());
+    REQUIRE(store.rename_baseline(id, std::nullopt, std::string{"d"}, "u").has_value());
+    CHECK(advanced());
+    REQUIRE(store.set_members(id, {"r1"}).has_value());
+    CHECK(advanced());
+    REQUIRE(store.set_assignment(id, {}).has_value());
+    CHECK(advanced());
+    REQUIRE(store.mark_deployed(id, R"(["r1"])", "u").has_value());
+    CHECK(advanced());
+    auto b = store.get_baseline(id);
+    REQUIRE(b.has_value());
+    REQUIRE(store.update_baseline(*b).has_value());
+    CHECK(advanced());
+}
+
+TEST_CASE("rename_baseline with a token writes only when the row still carries it",
+          "[pg][baseline_store][narrow_writes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    int fired = 0;
+    store.set_on_baseline_mutation([&] { ++fired; });
+    auto created = store.create_baseline(make_baseline("first"));
+    REQUIRE(created.has_value());
+    const std::string id = *created;
+    const auto token = store.get_baseline(id)->updated_at;
+    fired = 0;
+
+    REQUIRE(store.rename_baseline(id, std::string{"second"}, std::nullopt, "u", token).has_value());
+    CHECK(fired == 1);
+    // The same token again is stale now: refused, nothing written, no hook.
+    auto stale = store.rename_baseline(id, std::string{"third"}, std::nullopt, "u", token);
+    REQUIRE_FALSE(stale.has_value());
+    CHECK(stale.error().starts_with(kBaselineStalePrefix));
+    CHECK(store.get_baseline(id)->name == "second");
+    CHECK(fired == 1);
+    // A token against a row that does not exist is the row-gone refusal, not a stale one.
+    auto gone = store.rename_baseline("ffffffffffff", std::string{"x"}, std::nullopt, "u", token);
+    REQUIRE_FALSE(gone.has_value());
+    CHECK(gone.error().starts_with(kBaselineRowGonePrefix));
+    // set_members moves the token as well, so a token read before it is stale after it.
+    const auto before_members = store.get_baseline(id)->updated_at;
+    REQUIRE(store.set_members(id, {"r1"}).has_value());
+    CHECK_FALSE(store.rename_baseline(id, std::string{"fourth"}, std::nullopt, "u", before_members)
+                    .has_value());
+}

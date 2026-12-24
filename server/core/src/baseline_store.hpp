@@ -95,6 +95,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -107,6 +108,14 @@ namespace yuzu::server {
 // Lifecycle states for a Baseline.
 inline constexpr const char* kBaselineDraft = "draft";
 inline constexpr const char* kBaselineDeployed = "deployed";
+
+/// Start of the refusal text of a write whose Baseline row is absent (an unknown id, or a row
+/// deleted since the caller read it). The shared operations read it to tell an absent row from a
+/// store fault; every producer in this store builds its text from it.
+inline constexpr std::string_view kBaselineRowGonePrefix = "not found: baseline_id";
+/// Start of the refusal text of a write whose `expected_updated_at` no longer matches the row: it
+/// changed since the caller read it. Nothing was written.
+inline constexpr std::string_view kBaselineStalePrefix = "precondition failed:";
 
 // Disposition of a management group within a Baseline's assignment.
 inline constexpr const char* kAssignInclude = "include";
@@ -188,19 +197,21 @@ public:
     // Members + assignment are managed by their own methods. Unknown id is a
     // non-conflict error; a name collision is a kConflictPrefix error.
     std::expected<void, std::string> update_baseline(const Baseline& b);
-    // Narrow writers: each writes only the columns its action owns, so one action never
-    // writes back a value another action set. update_baseline above writes every scalar
-    // column from a previously read row; these two do not read the row first.
+    // Narrow writers: each writes only the columns its action owns. update_baseline above
+    // writes every scalar column; these two write a fixed subset.
     //
-    // rename_baseline writes `name`, `updated_by` and `updated_at`, plus `description` when
-    // one is given (nullopt leaves the stored description alone). It never touches
-    // lifecycle, deployed_snapshot, deployed_by or deployed_at. An empty name, an unknown id
-    // (non-conflict "not found:" error) and a name collision (kConflictPrefix error) behave
-    // as in update_baseline, and a committed rename fires the mutation hook.
-    std::expected<void, std::string> rename_baseline(const std::string& baseline_id,
-                                                     const std::string& name,
-                                                     const std::optional<std::string>& description,
-                                                     const std::string& updated_by);
+    // rename_baseline writes `updated_by` and `updated_at`, plus `name` and `description` when
+    // each is given (nullopt leaves the stored column alone). It never touches lifecycle,
+    // deployed_snapshot, deployed_by or deployed_at. An empty name, an unknown id
+    // (kBaselineRowGonePrefix error) and a name collision (kConflictPrefix error) behave as in
+    // update_baseline, and a committed rename fires the mutation hook. `updated_at` moves strictly
+    // forward on every write of this store, so it is a version token: when `expected_updated_at`
+    // is set the write happens only if the row still carries it (compared in the same statement),
+    // and a row that has moved on is a kBaselineStalePrefix error with nothing written.
+    std::expected<void, std::string>
+    rename_baseline(const std::string& baseline_id, const std::optional<std::string>& name,
+                    const std::optional<std::string>& description, const std::string& updated_by,
+                    std::optional<std::int64_t> expected_updated_at = std::nullopt);
     // mark_deployed writes `lifecycle` (deployed), `deployed_snapshot`, `deployed_by`,
     // `deployed_at` (now), `updated_by` (the same principal) and `updated_at`. It never
     // touches name or description. An unknown id is a non-conflict "not found:" error, and a

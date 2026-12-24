@@ -17,6 +17,7 @@
 #include "guaranteed_state_store.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
+#include "sha256_hex.hpp"
 #include "store_errors.hpp"
 #include "../test_helpers.hpp"
 
@@ -319,8 +320,9 @@ TEST_CASE("create_baseline writes a draft with members and stamps the actor",
     REQUIRE(r.status == Status::Ok);
     CHECK(r.baseline_id.size() == 12);
     CHECK(r.name == "Core");
-    CHECK(r.member_count == 3); // handed to the store, duplicates included
+    CHECK(r.member_count == 2); // the distinct ids the store keeps; the repeated g1 counts once
     CHECK(r.members_written);
+    CHECK(r.members_sha256.size() == 64);
     const auto b = h.baselines->get_baseline(r.baseline_id);
     REQUIRE(b.has_value());
     CHECK(b->lifecycle == kBaselineDraft);
@@ -835,7 +837,13 @@ TEST_CASE("read_baseline_view: a draft reads back with sorted members and no red
     CHECK_FALSE((*v)->members_changed_since_deploy);
     CHECK_FALSE((*v)->redeploy_required);
 
-    const auto j = baseline_view_json(**v);
+    auto j = baseline_view_json(**v);
+    // The version token is a stamp of the moment the row was written: pinned as present and equal
+    // to the stored one, then taken out of the byte-for-byte comparison.
+    REQUIRE(j.contains("updated_at"));
+    CHECK(j["updated_at"].get<std::int64_t>() == (*v)->updated_at);
+    CHECK((*v)->updated_at > 0);
+    j.erase("updated_at");
     CHECK(j.dump() ==
           std::string(R"({"baseline_id":")") + id +
               R"(","name":"Core","description":"seed","lifecycle":"draft",)" +
@@ -901,4 +909,329 @@ TEST_CASE("read_baseline_view: unknown id, unwired store and a degraded read",
     h.bl_db->drop_now();
     auto degraded = read_baseline_view(h.deps(), id);
     REQUIRE_FALSE(degraded.has_value());
+}
+
+// ── update_baseline writes only what the input names ────────────────────────────────────────────
+
+TEST_CASE("update_baseline: an update that sends no name leaves the name column alone",
+          "[pg][guardian_baseline_ops][update][baseline_write]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Old");
+    // Between the operation's read and its write another editor renames the Baseline. The update
+    // below sends no name, so it must not write the name it read.
+    auto d = h.deps();
+    d.attempt_fn = [&]() {
+        REQUIRE(h.baselines->rename_baseline(id, std::string{"Other"}, std::nullopt, "bob")
+                    .has_value());
+        return true;
+    };
+    BaselineWriteInput in;
+    in.description = "new text";
+    const auto r = update_baseline(d, id, in);
+    REQUIRE(r.status == Status::Ok);
+    const auto b = h.baselines->get_baseline(id);
+    REQUIRE(b.has_value());
+    CHECK(b->name == "Other");
+    CHECK(b->description == "new text");
+    CHECK(b->updated_by == "alice");
+    CHECK(r.prev_name == "Old"); // the name read before the write
+}
+
+TEST_CASE("update_baseline: a name that was never sent cannot collide with another Baseline",
+          "[pg][guardian_baseline_ops][update][baseline_write]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Old");
+    h.seed_baseline("Taken");
+    // The row read holds "Old"; another editor takes it over to "Moved" and a third Baseline then
+    // claims "Old". An update that sends only a description writes no name, so it cannot conflict.
+    auto d = h.deps();
+    d.attempt_fn = [&]() {
+        REQUIRE(h.baselines->rename_baseline(id, std::string{"Moved"}, std::nullopt, "bob")
+                    .has_value());
+        h.seed_baseline("Old");
+        return true;
+    };
+    BaselineWriteInput in;
+    in.description = "d";
+    CHECK(update_baseline(d, id, in).status == Status::Ok);
+    CHECK(h.baselines->get_baseline(id)->name == "Moved");
+}
+
+// ── reported counts and the member digest ───────────────────────────────────────────────────────
+
+TEST_CASE("update_baseline: the count is the distinct ids stored and an untouched list is not a count",
+          "[pg][guardian_baseline_ops][update][baseline_write]") {
+    OpsHarness h;
+    h.seed_guard("g.a");
+    h.seed_guard("g.b");
+    const auto id = h.seed_baseline("B", {"g.a"});
+
+    BaselineWriteInput in;
+    in.description = "no members sent";
+    auto r = update_baseline(h.deps(), id, in);
+    REQUIRE(r.status == Status::Ok);
+    CHECK_FALSE(r.members_written);
+    CHECK(r.members_sha256.empty());
+    CHECK(baseline_success_detail(BaselineWriteMode::Update, r).find("members=unchanged") !=
+          std::string::npos);
+
+    in = {};
+    in.member_rule_ids = std::vector<std::string>{"g.b", "g.a", "g.b", "g.a", "g.b"};
+    r = update_baseline(h.deps(), id, in);
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.members_written);
+    CHECK(r.member_count == 2);
+    const auto digest = yuzu::server::sha256_hex("g.a\ng.b");
+    REQUIRE(digest.has_value());
+    CHECK(r.members_sha256 == *digest);
+    CHECK(baseline_success_detail(BaselineWriteMode::Update, r) ==
+          "name=B members=2 members_sha256=" + *digest + " prev_name=B deployed=false");
+
+    in = {};
+    in.member_rule_ids = std::vector<std::string>{};
+    r = update_baseline(h.deps(), id, in);
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.members_written);
+    CHECK(r.member_count == 0); // an explicit clear is a count of zero, not "unchanged"
+    CHECK(baseline_success_detail(BaselineWriteMode::Update, r).find("members=0 ") !=
+          std::string::npos);
+}
+
+// ── the optional version precondition ───────────────────────────────────────────────────────────
+
+TEST_CASE("parse_baseline_if_match accepts the digits, quoted or bare, and nothing else",
+          "[guardian_baseline_ops][parse][baseline_write]") {
+    CHECK(parse_baseline_if_match("1798118401").value() == 1798118401);
+    CHECK(parse_baseline_if_match("\"1798118401\"").value() == 1798118401);
+    CHECK(parse_baseline_if_match("  42 ").value() == 42);
+    for (const char* bad : {"", "   ", "*", "W/\"5\"", "1,2", "\"1\",\"2\"", "-1", "+1", "1.5", "abc",
+                            "\"\"", "1234567890123456789", "0x10", "\"5"}) {
+        INFO(bad);
+        auto r = parse_baseline_if_match(bad);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with("If-Match"));
+    }
+    // The text never echoes the value, and the field name is the caller's own spelling.
+    auto r = parse_baseline_if_match("secret-token", "if_match");
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().starts_with("if_match"));
+    CHECK(r.error().find("secret-token") == std::string::npos);
+}
+
+TEST_CASE("update_baseline: a matching If-Match applies, a stale one is refused before any hook",
+          "[pg][guardian_baseline_ops][update][baseline_write]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Old");
+    const auto token = h.baselines->get_baseline(id)->updated_at;
+
+    auto in = named("New");
+    in.expected_updated_at = token + 100; // not the stored stamp
+    auto r = update_baseline(h.deps(), id, in);
+    CHECK(r.status == Status::PreconditionFailed);
+    CHECK(r.error.starts_with(kBaselineStalePrefix));
+    CHECK(h.events.empty()); // no actor lookup and no attempted row was spent on it
+    CHECK(h.baselines->get_baseline(id)->name == "Old");
+    CHECK(h.mutations == 0);
+
+    in.expected_updated_at = token;
+    r = update_baseline(h.deps(), id, in);
+    CHECK(r.status == Status::Ok);
+    CHECK(h.baselines->get_baseline(id)->name == "New");
+    // The token moved: the same token is now stale.
+    CHECK(h.baselines->get_baseline(id)->updated_at > token);
+    r = update_baseline(h.deps(), id, in);
+    CHECK(r.status == Status::PreconditionFailed);
+}
+
+TEST_CASE("update_baseline: the compare is part of the first write, so a change after the read is refused",
+          "[pg][guardian_baseline_ops][update][baseline_write]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    const auto id = h.seed_baseline("Old", {"g1"});
+    const auto token = h.baselines->get_baseline(id)->updated_at;
+    // The read sees the token the caller holds; between the read and the write another editor
+    // lands a change. The check made at the read passes, so only the write's own compare can
+    // refuse this one.
+    auto d = h.deps();
+    d.attempt_fn = [&]() {
+        h.events.push_back("attempt");
+        REQUIRE(h.baselines->rename_baseline(id, std::nullopt, std::string{"theirs"}, "bob")
+                    .has_value());
+        return true;
+    };
+    auto in = named("Mine");
+    in.member_rule_ids = std::vector<std::string>{}; // would clear the members if it got through
+    in.expected_updated_at = token;
+    const auto r = update_baseline(d, id, in);
+    CHECK(r.status == Status::PreconditionFailed);
+    CHECK(r.error.starts_with(kBaselineStalePrefix));
+    const auto b = h.baselines->get_baseline(id);
+    REQUIRE(b.has_value());
+    CHECK(b->name == "Old");             // nothing of the refused update was written
+    CHECK(b->description == "theirs");   // the other editor's change stands
+    CHECK(h.baselines->get_members(id) == std::vector<std::string>{"g1"});
+}
+
+TEST_CASE("update_baseline: without If-Match the later write wins and keeps the other editor's columns",
+          "[pg][guardian_baseline_ops][update][baseline_write]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Old");
+    auto d = h.deps();
+    d.attempt_fn = [&]() {
+        REQUIRE(h.baselines->rename_baseline(id, std::nullopt, std::string{"theirs"}, "bob")
+                    .has_value());
+        return true;
+    };
+    const auto r = update_baseline(d, id, named("Mine")); // no precondition
+    CHECK(r.status == Status::Ok);
+    const auto b = h.baselines->get_baseline(id);
+    CHECK(b->name == "Mine");
+    CHECK(b->description == "theirs"); // a column this update did not send is not written
+}
+
+TEST_CASE("update_baseline: a row deleted after the read is NotFound with or without If-Match",
+          "[pg][guardian_baseline_ops][update][baseline_write]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Old");
+    const auto token = h.baselines->get_baseline(id)->updated_at;
+    auto d = h.deps();
+    d.attempt_fn = [&]() {
+        REQUIRE(h.baselines->delete_baseline(id).has_value());
+        return true;
+    };
+    auto in = named("New");
+    in.expected_updated_at = token;
+    const auto r = update_baseline(d, id, in);
+    CHECK(r.status == Status::StoreFailure);
+    CHECK(r.error.starts_with(kBaselineRowGonePrefix));
+    const auto f = baseline_failure(BaselineSurface::Rest, BaselineWriteMode::Update, id, r);
+    REQUIRE(f.has_value());
+    CHECK(f->kind == BaselineFailureKind::NotFound);
+}
+
+// ── baseline_failure: every status on both surfaces, and each store error string ────────────────
+
+namespace {
+
+BaselineOpResult result_with(Status s, std::string error = {}) {
+    BaselineOpResult r;
+    r.status = s;
+    r.error = std::move(error);
+    r.baseline_id = "0123456789ab";
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("baseline_failure: each status maps to one kind, row result and retry flag on both surfaces",
+          "[guardian_baseline_ops][failure][baseline_write]") {
+    struct Row {
+        Status status;
+        std::string error;
+        std::optional<BaselineFailureKind> kind; // nullopt: no failure to describe
+        const char* audit_result;
+        bool retryable;
+    };
+    using K = BaselineFailureKind;
+    const std::vector<Row> rows{
+        {Status::Ok, "", std::nullopt, "", false},
+        {Status::AuditRefused, "", std::nullopt, "", false},
+        {Status::Invalid, "Name is required.", K::InvalidInput, "denied", false},
+        {Status::NotFound, "no such baseline", K::NotFound, "denied", false},
+        {Status::PreconditionFailed, "precondition failed: x", K::PreconditionFailed, "denied", false},
+        {Status::Conflict, std::string(kConflictPrefix) + " baseline name 'x' already exists",
+         K::Conflict, "failure", false},
+        {Status::StoreFailure, "update failed: boom", K::StoreFault, "failure", true},
+        {Status::StoreUnavailable, "database not open", K::StoreFault, "failure", true},
+        {Status::ReadDegraded, "baseline read degraded", K::StoreFault, "failure", true},
+        {Status::MemberReadDegraded, "query failed", K::StoreFault, "failure", true},
+        {Status::ActorUnavailable, "no acting principal", K::ActorUnavailable, "failure", false},
+    };
+    for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
+        for (const auto mode : {BaselineWriteMode::Create, BaselineWriteMode::Update}) {
+            for (const auto& row : rows) {
+                INFO(baseline_op_status_name(row.status));
+                const auto f = baseline_failure(surface, mode, "0123456789ab",
+                                                result_with(row.status, row.error));
+                if (!row.kind) {
+                    CHECK_FALSE(f.has_value());
+                    continue;
+                }
+                REQUIRE(f.has_value());
+                CHECK(f->kind == *row.kind);
+                CHECK(f->audit_result == row.audit_result);
+                CHECK(f->retryable == row.retryable);
+                CHECK_FALSE(f->message.empty());
+                CHECK_FALSE(f->audit_detail.empty());
+            }
+        }
+    }
+}
+
+TEST_CASE("baseline_failure: the row-gone text is NotFound for an update only and never a fault",
+          "[guardian_baseline_ops][failure][baseline_write]") {
+    const std::string gone = std::string(kBaselineRowGonePrefix) + " '0123456789ab'";
+    for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
+        const auto upd = baseline_failure(surface, BaselineWriteMode::Update, "0123456789ab",
+                                          result_with(Status::StoreFailure, gone));
+        REQUIRE(upd.has_value());
+        CHECK(upd->kind == BaselineFailureKind::NotFound);
+        CHECK(upd->audit_detail == "baseline removed during the request");
+        // Any other store text is a fault, including one that merely mentions the prefix.
+        const auto other = baseline_failure(surface, BaselineWriteMode::Update, "0123456789ab",
+                                            result_with(Status::StoreFailure, "x " + gone));
+        REQUIRE(other.has_value());
+        CHECK(other->kind == BaselineFailureKind::StoreFault);
+        // A members step that finds the row gone is NotFound too, never a retryable fault.
+        for (const auto mode : {BaselineWriteMode::Create, BaselineWriteMode::Update}) {
+            const auto m = baseline_failure(surface, mode, "0123456789ab",
+                                            result_with(Status::MembersFailedAfterWrite, gone));
+            REQUIRE(m.has_value());
+            CHECK(m->kind == BaselineFailureKind::NotFound);
+            CHECK_FALSE(m->retryable);
+        }
+        const auto boom = baseline_failure(surface, BaselineWriteMode::Update, "0123456789ab",
+                                           result_with(Status::MembersFailedAfterWrite, "delete failed"));
+        REQUIRE(boom.has_value());
+        CHECK(boom->kind == BaselineFailureKind::MembersFailedAfterWrite);
+        CHECK(boom->retryable);
+        const auto created = baseline_failure(surface, BaselineWriteMode::Create, "",
+                                              result_with(Status::MembersFailedAfterWrite, "delete failed"));
+        REQUIRE(created.has_value());
+        CHECK_FALSE(created->retryable);
+        CHECK(created->remediation.find(surface == BaselineSurface::Rest ? "PUT" : "update_guardian_baseline") !=
+              std::string::npos);
+    }
+}
+
+TEST_CASE("the store's own refusal texts classify the way the operations read them",
+          "[pg][guardian_baseline_ops][failure][baseline_write]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("A");
+    h.seed_baseline("B");
+    // Each store error string the update path can meet, produced by the store itself.
+    SECTION("unknown id") {
+        auto rn = h.baselines->rename_baseline("ffffffffffff", std::string{"x"}, std::nullopt, "u");
+        REQUIRE_FALSE(rn.has_value());
+        CHECK(rn.error().starts_with(kBaselineRowGonePrefix));
+        auto ms = h.baselines->set_members("ffffffffffff", {});
+        REQUIRE_FALSE(ms.has_value());
+        CHECK(ms.error().starts_with(kBaselineRowGonePrefix));
+        auto mk = h.baselines->mark_deployed("ffffffffffff", "[]", "u");
+        REQUIRE_FALSE(mk.has_value());
+        CHECK(mk.error().starts_with(kBaselineRowGonePrefix));
+        CHECK(h.baselines->delete_baseline("ffffffffffff").error().starts_with(kBaselineRowGonePrefix));
+    }
+    SECTION("name collision") {
+        auto rn = h.baselines->rename_baseline(id, std::string{"B"}, std::nullopt, "u");
+        REQUIRE_FALSE(rn.has_value());
+        CHECK(is_conflict_error(rn.error()));
+    }
+    SECTION("stale token") {
+        auto rn = h.baselines->rename_baseline(id, std::string{"C"}, std::nullopt, "u",
+                                               h.baselines->get_baseline(id)->updated_at + 5);
+        REQUIRE_FALSE(rn.has_value());
+        CHECK(rn.error().starts_with(kBaselineStalePrefix));
+        CHECK_FALSE(is_conflict_error(rn.error()));
+    }
 }

@@ -3188,10 +3188,10 @@ TEST_CASE("baseline create (fragment): a name with markup is escaped in the card
     CHECK(h.audit_log[0].detail == "<b>one</b> (members=0, draft)");
 }
 
-TEST_CASE("baseline create (fragment): a repeated Guard counts twice in the audit row, once in the store",
+TEST_CASE("baseline create (fragment): a repeated Guard counts once in the card, the audit row and the store",
           "[pg][guardian_routes][baseline][create][characterization]") {
-    // As it stands: the member count in the card and the audit detail is the number of posted
-    // names (blank entries skipped), while the store collapses a repeated rule id to one row.
+    // The member count in the card and the audit detail is the number of distinct Guards stored:
+    // the store collapses a repeated rule id to one row and the count says so.
     // (httplib drops a pair repeated byte for byte, so the second spelling is percent-encoded.)
     Harness h;
     h.seed_guard("g1", "GuardOne");
@@ -3202,8 +3202,8 @@ TEST_CASE("baseline create (fragment): a repeated Guard counts twice in the audi
     REQUIRE(bl.has_value());
     CHECK(h.baselines->get_members(bl->baseline_id).size() == 1);
     REQUIRE(h.audit_log.size() == 1);
-    CHECK(h.audit_log[0].detail == "BL1 (members=2, draft)");
-    CHECK(res->body == created_card("BL1", 2) + baselines_oob(h));
+    CHECK(h.audit_log[0].detail == "BL1 (members=1, draft)");
+    CHECK(res->body == created_card("BL1", 1) + baselines_oob(h));
 }
 
 TEST_CASE("baseline create (fragment): a missing name re-renders the form, writes nothing, audits nothing",

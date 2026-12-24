@@ -59,6 +59,12 @@ std::string format_conflict(std::string_view detail) {
     return std::string(kConflictPrefix) + " " + std::string(detail);
 }
 
+// The refusal text of a write whose row is absent. It starts with kBaselineRowGonePrefix, which
+// the shared operations read to tell an absent row from a store fault.
+std::string row_gone_text(const std::string& baseline_id) {
+    return std::string(kBaselineRowGonePrefix) + " '" + baseline_id + "'";
+}
+
 // Same treatment as CustomPropertiesStore/RbacStore/TagStore (ADR-0041/0045/0050):
 // scrub invalid UTF-8 to U+FFFD, then replace any embedded NUL the scrub leaves
 // behind — PostgreSQL TEXT can't store NUL and libpq's text-format bind
@@ -362,7 +368,8 @@ std::expected<void, std::string> BaselineStore::update_baseline(const Baseline& 
         conn,
         "UPDATE baseline_store.baselines SET name = $1, description = $2, lifecycle = $3, "
         "deployed_snapshot = $4, updated_by = $5, deployed_by = $6, deployed_at = $7::bigint, "
-        "updated_at = $8::bigint WHERE baseline_id = $9 RETURNING baseline_id",
+        "updated_at = GREATEST($8::bigint, updated_at + 1) WHERE baseline_id = $9 "
+        "RETURNING baseline_id",
         std::vector<std::string>{sanitize_pg_text(b.name), sanitize_pg_text(b.description),
                                  b.lifecycle, sanitize_pg_text(b.deployed_snapshot),
                                  sanitize_pg_text(b.updated_by), sanitize_pg_text(b.deployed_by),
@@ -375,19 +382,20 @@ std::expected<void, std::string> BaselineStore::update_baseline(const Baseline& 
         return std::unexpected("update failed: " + std::string(PQresultErrorMessage(res.get())));
     }
     if (PQntuples(res.get()) == 0)
-        return std::unexpected("not found: baseline_id '" + b.baseline_id + "'");
+        return std::unexpected(row_gone_text(b.baseline_id));
     lease.reset(); // no pool lease held while the hook runs
     notify_baseline_mutation();
     return {};
 }
 
 std::expected<void, std::string>
-BaselineStore::rename_baseline(const std::string& baseline_id, const std::string& name,
+BaselineStore::rename_baseline(const std::string& baseline_id, const std::optional<std::string>& name,
                                const std::optional<std::string>& description,
-                               const std::string& updated_by) {
+                               const std::string& updated_by,
+                               std::optional<std::int64_t> expected_updated_at) {
     if (!open_)
         return std::unexpected("database not open");
-    if (name.empty())
+    if (name && name->empty())
         return std::unexpected("baseline name cannot be empty");
     auto lease = pool_.try_acquire_for(kWriteTimeout);
     if (!lease)
@@ -395,26 +403,53 @@ BaselineStore::rename_baseline(const std::string& baseline_id, const std::string
     PGconn* conn = lease.get();
     const int64_t now = now_epoch();
 
-    // Only the columns a rename owns; RETURNING carries the affected-row test (CLAUDE.md #1033).
-    std::vector<std::string> params{sanitize_pg_text(name), sanitize_pg_text(updated_by),
-                                    std::to_string(now), sanitize_pg_text(baseline_id)};
-    std::string sql = "UPDATE baseline_store.baselines SET name = $1, updated_by = $2, "
-                      "updated_at = $3::bigint";
-    if (description) {
-        sql += ", description = $5";
-        params.push_back(sanitize_pg_text(*description));
+    // Only the columns a rename owns: the name and the description when each is given, plus the
+    // stamp. The stamp moves strictly forward on every write (as the instruction definitions'
+    // does), so it can serve as a version token. RETURNING carries the affected-row test
+    // (CLAUDE.md #1033). The compare against the caller's token is part of this statement.
+    std::vector<std::string> params{sanitize_pg_text(updated_by), std::to_string(now),
+                                    sanitize_pg_text(baseline_id)};
+    std::string sql = "UPDATE baseline_store.baselines SET updated_by = $1, "
+                      "updated_at = GREATEST($2::bigint, updated_at + 1)";
+    if (name) {
+        params.push_back(sanitize_pg_text(*name));
+        sql += ", name = $" + std::to_string(params.size());
     }
-    sql += " WHERE baseline_id = $4 RETURNING baseline_id";
+    if (description) {
+        params.push_back(sanitize_pg_text(*description));
+        sql += ", description = $" + std::to_string(params.size());
+    }
+    sql += " WHERE baseline_id = $3";
+    if (expected_updated_at) {
+        params.push_back(std::to_string(*expected_updated_at));
+        sql += " AND updated_at = $" + std::to_string(params.size()) + "::bigint";
+    }
+    sql += " RETURNING baseline_id";
     pg::PgResult res = pg::exec_params(conn, sql.c_str(), params);
     if (res.status() != PGRES_TUPLES_OK) {
         const char* sqlstate_p = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
         const std::string sqlstate = sqlstate_p ? sqlstate_p : "";
         if (sqlstate == "23505")
-            return std::unexpected(format_conflict("baseline name '" + name + "' already exists"));
+            return std::unexpected(format_conflict("baseline name '" + name.value_or("") +
+                                                   "' already exists"));
         return std::unexpected("update failed: " + std::string(PQresultErrorMessage(res.get())));
     }
-    if (PQntuples(res.get()) == 0)
-        return std::unexpected("not found: baseline_id '" + baseline_id + "'");
+    if (PQntuples(res.get()) == 0) {
+        if (expected_updated_at) {
+            // Zero rows is either "gone" or "changed since the caller read it"; tell them apart
+            // on the same lease. A failed probe is a fault, never a "gone" or a "changed".
+            pg::PgResult exists = pg::exec_params(
+                conn, "SELECT 1 FROM baseline_store.baselines WHERE baseline_id = $1",
+                std::vector<std::string>{sanitize_pg_text(baseline_id)});
+            if (exists.status() != PGRES_TUPLES_OK)
+                return std::unexpected("existence probe failed: " +
+                                       std::string(PQresultErrorMessage(exists.get())));
+            if (PQntuples(exists.get()) > 0)
+                return std::unexpected(std::string(kBaselineStalePrefix) + " baseline_id '" +
+                                       baseline_id + "' changed since it was read");
+        }
+        return std::unexpected(row_gone_text(baseline_id));
+    }
     lease.reset(); // no pool lease held while the hook runs
     notify_baseline_mutation();
     return {};
@@ -436,14 +471,15 @@ std::expected<void, std::string> BaselineStore::mark_deployed(const std::string&
     pg::PgResult res = pg::exec_params(
         conn,
         "UPDATE baseline_store.baselines SET lifecycle = $1, deployed_snapshot = $2, "
-        "deployed_by = $3, deployed_at = $4::bigint, updated_by = $3, updated_at = $4::bigint "
-        "WHERE baseline_id = $5 RETURNING baseline_id",
+        "deployed_by = $3, deployed_at = $4::bigint, updated_by = $3, "
+        "updated_at = GREATEST($4::bigint, updated_at + 1) WHERE baseline_id = $5 "
+        "RETURNING baseline_id",
         std::vector<std::string>{kBaselineDeployed, sanitize_pg_text(deployed_snapshot), by,
                                  std::to_string(now), sanitize_pg_text(baseline_id)});
     if (res.status() != PGRES_TUPLES_OK)
         return std::unexpected("update failed: " + std::string(PQresultErrorMessage(res.get())));
     if (PQntuples(res.get()) == 0)
-        return std::unexpected("not found: baseline_id '" + baseline_id + "'");
+        return std::unexpected(row_gone_text(baseline_id));
     lease.reset(); // no pool lease held while the hook runs
     notify_baseline_mutation();
     return {};
@@ -463,7 +499,7 @@ std::expected<void, std::string> BaselineStore::delete_baseline(const std::strin
     if (res.status() != PGRES_TUPLES_OK)
         return std::unexpected("delete failed: " + std::string(PQresultErrorMessage(res.get())));
     if (PQntuples(res.get()) == 0)
-        return std::unexpected("not found: baseline_id '" + baseline_id + "'");
+        return std::unexpected(row_gone_text(baseline_id));
     lease.reset(); // no pool lease held while the hook runs
     notify_baseline_mutation();
     return {};
@@ -513,7 +549,7 @@ BaselineStore::set_members(const std::string& baseline_id_in,
         // rows here, same result) — no window remains.
         pg::PgResult touch = pg::exec_params(
             c,
-            "UPDATE baseline_store.baselines SET updated_at = $1::bigint "
+            "UPDATE baseline_store.baselines SET updated_at = GREATEST($1::bigint, updated_at + 1) "
             "WHERE baseline_id = $2 RETURNING baseline_id",
             std::vector<std::string>{std::to_string(now_epoch()), baseline_id});
         if (touch.status() != PGRES_TUPLES_OK) {
@@ -551,7 +587,7 @@ BaselineStore::set_members(const std::string& baseline_id_in,
         return true;
     });
     if (not_found)
-        return std::unexpected("not found: baseline_id '" + baseline_id + "'");
+        return std::unexpected(row_gone_text(baseline_id));
     if (!ok)
         return std::unexpected(error.empty() ? "transaction failed" : error);
     return {};
@@ -653,7 +689,7 @@ BaselineStore::set_assignment(const std::string& baseline_id_in,
         // clear() report success against a since-deleted baseline.
         pg::PgResult touch = pg::exec_params(
             c,
-            "UPDATE baseline_store.baselines SET updated_at = $1::bigint "
+            "UPDATE baseline_store.baselines SET updated_at = GREATEST($1::bigint, updated_at + 1) "
             "WHERE baseline_id = $2 RETURNING baseline_id",
             std::vector<std::string>{std::to_string(now_epoch()), baseline_id});
         if (touch.status() != PGRES_TUPLES_OK) {
@@ -685,7 +721,7 @@ BaselineStore::set_assignment(const std::string& baseline_id_in,
         return true;
     });
     if (not_found)
-        return std::unexpected("not found: baseline_id '" + baseline_id + "'");
+        return std::unexpected(row_gone_text(baseline_id));
     if (!ok)
         return std::unexpected(error.empty() ? "transaction failed" : error);
     return {};
