@@ -694,6 +694,17 @@ int main(int argc, char* argv[]) {
         ->check(CLI::Range(0, 16))
         ->envname("YUZU_AUTH_TRUSTED_PROXY_COUNT");
 
+    app.add_option("--auth-reserved-source-cidr", cfg.auth_reserved_source_cidrs,
+                   "Addresses that keep login capacity of their own when other sources have filled "
+                   "the rate limiters and password-hash lanes: a separate rate-limit budget (same "
+                   "rate) and 2 extra hash slots. This is how break-glass stays reachable during a "
+                   "flood. It skips no authentication, lockout, MFA or audit. Default: "
+                   "127.0.0.0/8,::1/128. A list REPLACES the default; 'none' reserves nothing. "
+                   "Ranges wider than /16 (IPv4) or /48 (IPv6) are refused, except inside "
+                   "127.0.0.0/8. Repeatable or comma-separated.")
+        ->delimiter(',')
+        ->envname("YUZU_AUTH_RESERVED_SOURCE_CIDRS");
+
     // JIT admin elevation — SOC 2 CC6.3/CC6.6. See docs/auth-architecture.md.
     app.add_option("--jit-max-elevation-secs", cfg.jit_max_elevation_secs,
                    "Maximum lifetime (seconds) of a time-boxed admin elevation granted via "
@@ -1473,6 +1484,11 @@ int main(int argc, char* argv[]) {
             cfg.auth_trusted_proxy_cidrs, cfg.auth_trusted_proxy_count);
         !tp.has_value()) {
         std::cerr << "Invalid login client-key configuration: " << tp.error() << "\n";
+        return EXIT_FAILURE;
+    }
+    if (auto rs = yuzu::server::client_key::ReservedSources::make(cfg.auth_reserved_source_cidrs);
+        !rs.has_value()) {
+        std::cerr << "Invalid login client-key configuration: " << rs.error() << "\n";
         return EXIT_FAILURE;
     }
 
