@@ -4142,8 +4142,9 @@ test('macOS Endpoint Security app packaging',
   _python3_test,
   args: [files('test_macos_app_packaging.py')],
   suite: 'agent',
-  # 159 cases: 45 s measured on a Mac at load average 6, and 86 s with 157 cases at load average 22; the
-  # bound leaves room for a loaded CI runner.
+  # 45 s measured on a Mac at load average 6 with 159 cases, and 86 s with 157 cases at load average 22.
+  # #10962 added 9 cases, harness self-tests that spend about 13 s in deliberate timeouts. The bound
+  # leaves room for a loaded CI runner.
   timeout: 240,
 )
 # The user-session bridge's Objective-C++ targets must carry the project's deployment target (their

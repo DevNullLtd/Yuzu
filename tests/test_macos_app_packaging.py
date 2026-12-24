@@ -47,7 +47,7 @@ PKG_SHELL = "/bin/bash" if Path("/bin/bash").is_file() else "bash"
 HARNESS_TIMEOUT = 30.0
 # After this many timeouts in one run, later calls fail at once, so the file
 # still reaches unittest's summary (which prints the tracebacks) inside the
-# meson limit: 240 s here, doubled under the sanitizer legs.
+# meson limit (the timeout in tests/meson.build, doubled under the sanitizer legs).
 HARNESS_TIMEOUT_BUDGET = 3
 # A `-c` harness gets a no-op `sync` first. The installer scripts call the real
 # one (a whole-system flush) after removing a recovery pointer; no case can
@@ -62,9 +62,10 @@ class HarnessTimeout(AssertionError):
 
 
 _harness_timeouts = 0
-# Process groups of children still running, so a SIGTERM to this process (meson's
-# timeout, a cancelled job) takes them down too: each child leads its own group,
-# outside the one meson kills.
+# Children still running, so a SIGTERM or SIGHUP to this process (meson's timeout,
+# a cancelled job) takes their groups down too: each child leads its own group,
+# outside the one meson kills. A bare SIGKILL to this process cannot be caught,
+# so it leaves a running harness child behind; meson sends SIGTERM first.
 _live_harness_children: set[subprocess.Popen] = set()
 
 
@@ -122,7 +123,7 @@ def _command_summary(args) -> str:
     if _is_shell_script(args):
         script = str(args[2])
         tail = script if len(script) <= 400 else "..." + script[-400:]
-        return f"{args[0]} {args[1]} <script, last lines:>\n{tail}"
+        return f"{args[0]} {args[1]} (script tail):\n{tail}"
     return " ".join(str(part) for part in args) if isinstance(args, (list, tuple)) else str(args)
 
 
@@ -140,7 +141,8 @@ def run_harness(args, *, input=None, check: bool = False, capture_output: bool =
     global _harness_timeouts
     case = _current_case()
     if _harness_timeouts >= HARNESS_TIMEOUT_BUDGET:
-        raise HarnessTimeout(f"{case}: not run, {_harness_timeouts} harness calls in this run already timed out")
+        raise HarnessTimeout(f"{case}: not run, {_harness_timeouts} harness calls in this run already timed out "
+                             "(see the first HARNESS TIMEOUT above)")
     if _is_shell_script(args):
         args = [args[0], args[1], HARNESS_SYNC_STUB + args[2], *args[3:]]
     if capture_output:
@@ -165,6 +167,8 @@ def run_harness(args, *, input=None, check: bool = False, capture_output: bool =
                 for pipe in (process.stdin, process.stdout, process.stderr):
                     if pipe is not None:
                         pipe.close()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=5)  # reap the killed child, but never wait on it unbounded
             message = (f"{case}: harness call did not return within {timeout:g} s and was killed\n"
                        f"command: {_command_summary(args)}\n"
                        f"stdout so far:\n{_text(stdout)[-2000:]}\n"
@@ -175,7 +179,10 @@ def run_harness(args, *, input=None, check: bool = False, capture_output: bool =
             raise HarnessTimeout(message) from None
     finally:
         # No child outlives its call: anything it left running in its group goes
-        # too, as it would have under meson's own group kill.
+        # too, as it would have under meson's own group kill. By now the leader is
+        # usually reaped; a group that still has members keeps its id, and an
+        # empty one answers ESRCH. The one residual is the id being reused by a
+        # new group leader in between, which needs the pid space to wrap first.
         _kill_group(process)
         _live_harness_children.discard(process)
     completed = subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
@@ -298,7 +305,10 @@ class HarnessRunnerTests(unittest.TestCase):
         _harness_timeouts = self._saved_timeouts
 
     def _reap_later(self, pidfile: Path) -> None:
-        """Kill a pid the case recorded, whatever the case concluded."""
+        """Kill a pid the case recorded if the case did not prove it gone first.
+
+        A case that proves the process exited removes the pidfile, so a passing
+        case never signals a pid number the system may already have reused."""
         def reap() -> None:
             try:
                 os.kill(int(pidfile.read_text().split()[0]), signal.SIGKILL)
@@ -306,7 +316,7 @@ class HarnessRunnerTests(unittest.TestCase):
                 pass
         self.addCleanup(reap)
 
-    def _assert_all_writers_gone(self, read_end: int, within: float = 10.0) -> None:
+    def _assert_all_writers_gone(self, read_end: int, pidfile: Path, within: float = 10.0) -> None:
         """EOF on a pipe is the proof every holder of its write end has exited:
         unlike a pid probe it cannot be fooled by a zombie or a reused pid."""
         deadline = time.monotonic() + within
@@ -315,6 +325,7 @@ class HarnessRunnerTests(unittest.TestCase):
             self.assertGreater(remaining, 0, "a process still holds the pipe's write end")
             readable, _, _ = select.select([read_end], [], [], remaining)
             if readable and os.read(read_end, 4096) == b"":
+                pidfile.unlink(missing_ok=True)  # proved gone: nothing left for the cleanup to kill
                 return
 
     def _pipe(self) -> tuple[int, int]:
@@ -331,8 +342,9 @@ class HarnessRunnerTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError) as raised:
             run_harness(["bash", "-c", "exit 3"], check=True)
         self.assertEqual(raised.exception.returncode, 3)
-        # No stdin is inherited, so a stray read ends at once rather than waiting on a terminal.
-        self.assertEqual(run_harness(["bash", "-c", "cat; echo done"], capture_output=True, text=True).stdout, "done\n")
+        # No stdin is inherited: the child reads /dev/null, whatever this process's stdin is.
+        probe = '[ /dev/stdin -ef /dev/null ] && echo devnull || echo other'
+        self.assertEqual(run_harness(["bash", "-c", probe], capture_output=True, text=True).stdout, "devnull\n")
 
     @posix_shell
     def test_a_shell_script_gets_a_no_op_sync_its_own_definition_overrides(self) -> None:
@@ -351,6 +363,7 @@ class HarnessRunnerTests(unittest.TestCase):
         # The group is killed at the timeout, so the output drain ends at once
         # and never waits out its own 5 s bound.
         self.assertLess(time.monotonic() - started, 7.5)
+        self.assertEqual(_harness_timeouts, 1)  # counted against the run's budget
         message = str(raised.exception)
         # Said at once as well as raised: unittest only prints tracebacks at the end of the run.
         self.assertIn("HARNESS TIMEOUT " + message, printed.getvalue())
@@ -370,7 +383,7 @@ class HarnessRunnerTests(unittest.TestCase):
                             pass_fds=(write_end,), timeout=3)
         finally:
             os.close(write_end)
-        self._assert_all_writers_gone(read_end)
+        self._assert_all_writers_gone(read_end, pidfile)
 
     @posix_shell
     def test_a_returning_call_leaves_nothing_running_behind_it(self) -> None:
@@ -382,7 +395,7 @@ class HarnessRunnerTests(unittest.TestCase):
         finally:
             os.close(write_end)
         self.assertEqual(result.returncode, 0)
-        self._assert_all_writers_gone(read_end)
+        self._assert_all_writers_gone(read_end, pidfile)
 
     @posix_shell
     def test_a_pipe_held_outside_the_group_does_not_hold_the_timeout(self) -> None:
@@ -397,8 +410,9 @@ class HarnessRunnerTests(unittest.TestCase):
                 "time.sleep(30)\n")
         started = time.monotonic()
         with self.assertRaises(HarnessTimeout), contextlib.redirect_stderr(io.StringIO()):
-            run_harness([sys.executable, "-c", code], capture_output=True, text=True, timeout=2)
+            run_harness([sys.executable, "-c", code], capture_output=True, text=True, timeout=4)
         self.assertLess(time.monotonic() - started, 15)
+        self.assertTrue(pidfile.exists(), "the child was killed before it started the escaped sleeper")
 
     @posix_shell
     def test_sigterm_to_the_test_process_takes_the_running_child_group_with_it(self) -> None:
@@ -408,29 +422,44 @@ class HarnessRunnerTests(unittest.TestCase):
         pidfile, ready = self.root / "sleeper.pid", self.root / "ready"
         self._reap_later(pidfile)
         this_file = str(Path(__file__).resolve())
-        sleeper = f"sleep 30 & echo $! > {pidfile}; wait"
-        code = ("import importlib.util, os, pathlib, sys\n"
+        sleeper = f'sleep 30 & echo $! > "{pidfile}"; wait'
+        # The child says it is ready only once its harness child is registered,
+        # and keeps its main thread free to take the signal.
+        code = ("import importlib.util, os, pathlib, sys, threading, time\n"
                 f"spec = importlib.util.spec_from_file_location('packaging_under_test', {this_file!r})\n"
                 "module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)\n"
+                f"call = lambda: module.run_harness(['bash', '-c', {sleeper!r}], pass_fds=({write_end},))\n"
+                "worker = threading.Thread(target=call, daemon=True)\n"
+                "worker.start()\n"
+                "while not module._live_harness_children:\n"
+                "    time.sleep(0.01)\n"
                 f"pathlib.Path({str(ready)!r}).write_text(str(os.getpid()))\n"
-                f"module.run_harness(['bash', '-c', {sleeper!r}], pass_fds=({write_end},))\n")
+                "while worker.is_alive():\n"
+                "    worker.join(0.1)\n")
+        # No pipe on the child's output: the sleeper would inherit it and hold
+        # this call open whether or not the handler ran. Only the pipe below
+        # tells the two apart, and it must close within 5 s of the signal, not
+        # when the sleeper's 30 s run out.
+        child_stderr = self.root / "child.stderr"
         outcome: list = []
-        runner = threading.Thread(target=lambda: outcome.append(
-            run_harness([sys.executable, "-c", code], pass_fds=(write_end,), capture_output=True, text=True,
-                        timeout=40)))
-        runner.start()
-        try:
-            deadline = time.monotonic() + 20
-            while not (ready.exists() and pidfile.exists() and pidfile.read_text().strip()):
-                self.assertLess(time.monotonic(), deadline, "the child never started its sleeper")
-                time.sleep(0.05)
-            os.kill(int(ready.read_text()), signal.SIGTERM)
-        finally:
-            os.close(write_end)
-            runner.join(45)
+        with child_stderr.open("w") as stderr_file:
+            runner = threading.Thread(target=lambda: outcome.append(
+                run_harness([sys.executable, "-c", code], pass_fds=(write_end,), stdout=subprocess.DEVNULL,
+                            stderr=stderr_file, timeout=40)))
+            runner.start()
+            try:
+                deadline = time.monotonic() + 20
+                while not (ready.exists() and pidfile.exists() and pidfile.read_text().strip()):
+                    self.assertLess(time.monotonic(), deadline, "the child never started its sleeper")
+                    time.sleep(0.05)
+                os.kill(int(ready.read_text()), signal.SIGTERM)
+            finally:
+                os.close(write_end)
+            self._assert_all_writers_gone(read_end, pidfile, within=5)
+            runner.join(10)
         self.assertFalse(runner.is_alive())
-        self.assertEqual(outcome[0].returncode, -signal.SIGTERM, outcome[0].stderr)
-        self._assert_all_writers_gone(read_end)
+        self.assertTrue(outcome, child_stderr.read_text())
+        self.assertEqual(outcome[0].returncode, -signal.SIGTERM, child_stderr.read_text())
 
     def test_after_the_budget_of_timeouts_a_call_fails_at_once(self) -> None:
         global _harness_timeouts
@@ -447,7 +476,10 @@ class HarnessRunnerTests(unittest.TestCase):
         spawners |= {("os", name) for name in ("system", "popen", "posix_spawn", "posix_spawnp", "fork",
                                                "spawnv", "spawnve", "spawnvp", "spawnvpe", "spawnl", "spawnle",
                                                "spawnlp", "spawnlpe", "execv", "execve", "execvp", "execvpe")}
-        tree = ast.parse(Path(__file__).read_text())
+        spawners |= {("os", "forkpty"), ("pty", "spawn"), ("pty", "fork"),
+                     ("asyncio", "create_subprocess_exec"), ("asyncio", "create_subprocess_shell")}
+        spawning_modules = {module for module, _ in spawners} | {"multiprocessing"}
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
         allowed = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name == "run_harness":
@@ -457,6 +489,19 @@ class HarnessRunnerTests(unittest.TestCase):
                      if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                      and isinstance(node.func.value, ast.Name)
                      and (node.func.value.id, node.func.attr) in spawners and id(node) not in allowed]
+        # The check reads `module.name(...)` calls, so a spawner must not be
+        # reachable under another name: no `from subprocess import run`, no
+        # `import subprocess as sp`, no multiprocessing.
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module in spawning_modules - {"os"}:
+                offenders.append(node.lineno)
+            elif isinstance(node, ast.ImportFrom) and node.module == "os" and any(
+                    ("os", alias.name) in spawners for alias in node.names):
+                offenders.append(node.lineno)
+            elif isinstance(node, ast.Import) and any(
+                    alias.name.split(".")[0] in spawning_modules
+                    and (alias.asname is not None or alias.name == "multiprocessing") for alias in node.names):
+                offenders.append(node.lineno)
         self.assertEqual(offenders, [], "start children through run_harness, which bounds them (#10962)")
 
 
