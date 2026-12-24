@@ -28,9 +28,11 @@ namespace yuzu::hardware::estate {
 
 // -- processors ---------------------------------------------------------------------------------
 
-/// One `cpu` row per processor package, cores and threads divided between them. A package count
-/// that was not read, or that does not divide both counts, gives ONE row carrying the totals and
-/// says so. `brand` is the raw sysctl string.
+/// One `cpu` row per processor package, cores and threads divided between them. An input that was
+/// not read says so: the first of unread cores, unread threads, an empty brand, then an unread or
+/// uneven package count, in that order, is the one token reported, and the row cells keep what
+/// was read. A package count that was not read, or that does not divide both counts, gives ONE
+/// row carrying the totals. `brand` is the raw sysctl string.
 [[nodiscard]] inline Report cpu_report_macos(std::string_view brand,
                                              std::optional<std::int32_t> packages,
                                              std::optional<std::int32_t> cores,
@@ -39,16 +41,25 @@ namespace yuzu::hardware::estate {
     const int c = cores.value_or(0);
     const int t = threads.value_or(0);
     Report r;
+    const auto note = [&r](std::string_view token) {
+        if (r.token.empty()) {
+            r.outcome = Outcome::constrained;
+            r.token = token;
+        }
+    };
+    if (!cores || *cores < 1)
+        note("macos:sysctl_hw_physicalcpu:unread");
+    if (!threads || *threads < 1)
+        note("macos:sysctl_hw_logicalcpu:unread");
+    if (brand.empty())
+        note("macos:sysctl_machdep_cpu_brand_string:unread");
     int n = 1;
-    if (!packages || *packages < 1) {
-        r.outcome = Outcome::constrained;
-        r.token = "macos:sysctl_hw_packages:unread";
-    } else if (c % *packages != 0 || t % *packages != 0) {
-        r.outcome = Outcome::constrained;
-        r.token = "macos:sysctl_hw_packages:uneven";
-    } else {
+    if (!packages || *packages < 1)
+        note("macos:sysctl_hw_packages:unread");
+    else if (c % *packages != 0 || t % *packages != 0)
+        note("macos:sysctl_hw_packages:uneven");
+    else
         n = *packages;
-    }
     for (int i = 0; i < n; ++i)
         r.rows.push_back(format_cpu_row_sampled(i, model, c / n, t / n, mhz));
     return r;

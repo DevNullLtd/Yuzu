@@ -59,7 +59,10 @@ struct BodyFault {
 };
 
 /// Read `body` strictly (no duplicate keys, no unknown keys, no wrong types). It checks shape
-/// only; validate_connection and validate_credential judge the values.
+/// only; validate_connection and validate_credential judge the values. The `oauth` object is read
+/// into `spec.oauth` when, and only when, the scheme is oauth2_client_credentials; its
+/// `token_host` defaults to the connection's host and its `token_port` to 443, so a parsed spec
+/// always holds explicit values.
 [[nodiscard]] std::expected<ConnectionRequest, BodyFault>
 parse_connection_body(std::string_view body, BodyMode mode);
 
@@ -88,19 +91,35 @@ enum class HostVerdict : std::uint8_t {
 [[nodiscard]] HostVerdict judge_host(const ConnectionSpec& spec, net::LookupFn lookup,
                                      const std::shared_ptr<net::ResolverPool>& pool);
 
-/// The full view (REST reads and write replies). No secret, user name or sealed blob.
+/// Judge `https://token_host:token_port` of `spec.oauth` exactly as judge_host judges the
+/// connection's own destination. Only meaningful for oauth2_client_credentials.
+[[nodiscard]] HostVerdict judge_token_host(const ConnectionSpec& spec, net::LookupFn lookup,
+                                           const std::shared_ptr<net::ResolverPool>& pool);
+
+/// Does a replace that omits the credential have to send it again? True when the stored and the
+/// new spec are both oauth2_client_credentials and the client authentication moves to `basic`:
+/// the stored secret cannot be re-judged against the unreserved-character rule without the caller
+/// sending it.
+[[nodiscard]] bool oauth_credential_must_be_resent(const ConnectionSpec& stored,
+                                                   const ConnectionSpec& replacement) noexcept;
+
+/// The full view (REST reads and write replies). No secret, user name or sealed blob. For
+/// oauth2_client_credentials it also carries `oauth`: token_host, token_port, token_path,
+/// client_auth, scope and extra_fields. The client id and secret are never part of a view.
 [[nodiscard]] nlohmann::json connection_view(const Connection& connection,
                                              const DefinitionCatalogue& catalogue);
 
 /// The MCP projection: id, slug, paused, auth_scheme, origin (scheme, host, port) and the allowed
-/// definitions. No path prefix, header name or has_credential.
+/// definitions. No path prefix, header name, has_credential or token endpoint.
 [[nodiscard]] nlohmann::json connection_projection(const Connection& connection);
 
 /// What a write did to the credential.
 enum class CredentialChange : std::uint8_t { Set, Kept, None };
 
 /// The detail of an attempted, success or failure row. With `before` (a replace) it also names
-/// the definitions added and removed, bounded. It holds no secret, user name or raw path prefix.
+/// the definitions added and removed, bounded. For oauth2_client_credentials it also names the
+/// token endpoint (scheme, host and port, plus a fingerprint of the whole URL) and the client
+/// authentication. It holds no secret, user name, scope, extra field or raw path prefix.
 [[nodiscard]] std::string connection_audit_detail(std::string_view cid, const ConnectionSpec& spec,
                                                   CredentialChange credential,
                                                   const ConnectionSpec* before = nullptr);
