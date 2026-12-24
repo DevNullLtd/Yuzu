@@ -439,12 +439,12 @@ when it began.
 - **If the server will not start with a schema refusal.** The server checks the request store at
   start and refuses to start, naming the cause in the log, when the `payload_dropped_at` column is
   missing, the check `request_payload_drop_needs_end` is missing or not validated, the index
-  `request_payload_drop_idx` is missing, invalid or not partial, or one of the earlier objects of the
+  `request_payload_drop_idx` is missing, invalid or not partial, or one of the other objects of the
   store (the dedup record table, its trigger, the cascade, the retention index) is missing. Nothing is
-  changed for you. Restore the database from a backup, or recreate the named object with the
+  repaired for you. Restore the database from a backup, or recreate the named object with the
   definition migration 4 gives it (the migration text is in the source,
-  `server/core/src/outbound_request_store.cpp`), then start the server again. Do not start an older
-  build against this database (see [upgrading](user-manual/upgrading.md)).
+  `server/core/src/outbound_request_store.cpp`), then start the server again. Migration 4 has no
+  down-migration (see [upgrading](user-manual/upgrading.md)).
 
 ### Variable values are overdue
 

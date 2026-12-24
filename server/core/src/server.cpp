@@ -21604,6 +21604,9 @@ private:
                             if (pruned != outbound::kRowPruneCapPerPass)
                                 break;
                         }
+                        // The store's depth gauges are read once per drain, here, when the
+                        // drain deleted rows.
+                        outbound_request_retention_->finish_request_drain();
                         const auto tombstone_drain_start = std::chrono::steady_clock::now();
                         for (int drain = 0;
                              drain < outbound::kPruneDrainPasses &&

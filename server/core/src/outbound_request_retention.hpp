@@ -50,6 +50,7 @@
 /// logs the database's error text for that statement. A declined pass is logged here with the
 /// stage and the reason only.
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 
@@ -127,8 +128,9 @@ retention_decline_reason(const pg::ClockGuardedPruneOutcome& outcome) noexcept;
 
 class OutboundRequestRetention {
 public:
-    /// `store` is read for its open state and, after a pass that deleted requests, to refresh its
-    /// depth gauges. It must outlive this object.
+    /// `store` is read for its open state and, from `finish_request_drain` after a drain in which
+    /// the request pass deleted requests, to refresh its depth gauges. It must outlive this
+    /// object.
     OutboundRequestRetention(pg::PgPool& pool, const OutboundRequestStore& store);
 
     OutboundRequestRetention(const OutboundRequestRetention&) = delete;
@@ -152,6 +154,12 @@ public:
     /// One guarded pass over tombstones. Same return values.
     [[nodiscard]] int run_tombstone_pass();
 
+    /// Called once when a drain of the request pass ends. When a request pass since the last call
+    /// deleted rows, reads the store's whole-state depth gauges once; otherwise reads nothing. The
+    /// request pass itself reads no gauge, so a drain of up to kPruneDrainPasses statements costs
+    /// one read.
+    void finish_request_drain();
+
 private:
     int finish_pass(const char* target, const pg::ClockGuardedPruneOutcome& outcome);
     void refresh_tombstone_gauge();
@@ -160,6 +168,9 @@ private:
     pg::PgPool& pool_;
     const OutboundRequestStore& store_;
     yuzu::MetricsRegistry* metrics_{nullptr};
+    /// A request pass deleted rows since the depth gauges were last read. Atomic, so that a
+    /// second thread that runs a pass or ends a drain cannot race it.
+    std::atomic<bool> request_rows_deleted_{false};
 };
 
 } // namespace yuzu::server::outbound

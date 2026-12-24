@@ -1281,7 +1281,11 @@ TEST_CASE("request retention[pg]: the prune index serves the guard's probe",
     CHECK(text.find("request_prune_idx") != std::string::npos);
 }
 
-TEST_CASE("request retention[pg]: a pass lowers the terminal-state gauges of the store",
+// Kills: a request pass that reads the depth gauges itself, after each deleting statement (the
+// gauge would be 1 straight after the pass), a finish_request_drain that never reads them, and one
+// that reads them after a drain in which no pass deleted rows.
+TEST_CASE("request retention[pg]: the terminal-state gauges are read when the drain ends, not "
+          "after each pass",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
     add(f, {.age_days = 181, .key = "k-old-1"});
@@ -1291,7 +1295,21 @@ TEST_CASE("request retention[pg]: a pass lowers the terminal-state gauges of the
     f.store->refresh_depth_gauges();
     CHECK(f.metrics.gauge(kDepth, {{"state", "delivered"}}).value() == 3);
 
+    // The pass deletes two rows and reads no gauge.
     CHECK(f.retention->run_request_pass() == 2);
+    CHECK(f.metrics.gauge(kDepth, {{"state", "delivered"}}).value() == 3);
+    // The end of the drain reads them once.
+    f.retention->finish_request_drain();
+    CHECK(f.metrics.gauge(kDepth, {{"state", "delivered"}}).value() == 1);
+
+    // A second end of drain with no deleting pass since reads nothing: a row added behind the
+    // gauge's back stays unread.
+    add(f, {.age_days = 1, .key = "k-recent-2"});
+    f.retention->finish_request_drain();
+    CHECK(f.metrics.gauge(kDepth, {{"state", "delivered"}}).value() == 1);
+    // A pass that deletes nothing sets no read either.
+    CHECK(f.retention->run_request_pass() == 0);
+    f.retention->finish_request_drain();
     CHECK(f.metrics.gauge(kDepth, {{"state", "delivered"}}).value() == 1);
 }
 

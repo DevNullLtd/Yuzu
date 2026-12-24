@@ -77,7 +77,8 @@ schema change.
 ## Update: retention
 
 Ended requests lose their variable values, then are deleted, and the dedup record of a deleted keyed
-request is kept in the `dedup_tombstone` table.
+request is kept in the `dedup_tombstone` table. Owner approval given for this decision: the 30-day and
+180-day windows, the 210-day dedup horizon and the three guarded passes below.
 
 1. **Two stages: values at 30 days, the row at 180.** Both are counted from the last update of the
    row, which for an ended request is the moment it ended. At 30 days a request in `delivered`,
@@ -103,9 +104,9 @@ request is kept in the `dedup_tombstone` table.
    state, the namespace, caller key, payload digest, request id, state, reason and vendor reference
    into `dedup_tombstone` (primary key namespace and caller key; a conflict does nothing). The
    delete and the insert are one statement in one transaction, so a failed pass keeps both the row
-   and its attempt records, and no pass deletes a keyed request without leaving its record. The
-   shared prune helper only deletes and its two hooks cannot see the deleted rows, so a trigger is
-   the one way to write the record with that helper unchanged. The record holds no variable values,
+   and its attempt records, and no pass deletes a keyed request without leaving its record. In
+   delete mode the shared prune helper only deletes and its two hooks cannot see the deleted rows, so a
+   trigger is the one way to write the record from that helper. The record holds no variable values,
    submitter, token id or connection id. A keyless request leaves nothing, because nothing can
    deduplicate against it. A hand deletion of a request that has not ended writes no record and is
    not refused. The store's probe refuses to open a schema whose trigger is missing, disabled or not
@@ -132,16 +133,16 @@ request is kept in the `dedup_tombstone` table.
    run or 5 minutes have passed since its first statement) are decided and recorded in the adoption register of
    `docs/clock-guarded-retention.md`; a missing stored clock reading declines the first pass that finds
    rows due, and the next pass drains (or the one after it when every dated row is due).
-6. **Counters.** `yuzu_server_outbound_retention_passes_total{target,result}` (`target` gains
-   `payload`), `yuzu_server_outbound_retention_deleted_total{target}`,
+6. **Counters.** `yuzu_server_outbound_retention_passes_total{target,result}` (`target` is `payload`,
+   `request` or `tombstone`), `yuzu_server_outbound_retention_deleted_total{target}`,
    `yuzu_server_outbound_retention_payloads_dropped_total`,
    `yuzu_server_outbound_retention_declines_total{target,reason}` (`reason` is `no_anchor`, `wipe`,
    `step` or `bad_state`, so an operator can tell a quiet table from a clock that stepped back) and
-   the gauge `yuzu_server_outbound_tombstones`, all per replica, pre-seeded at 0. Two sample alert rules (`docs/prometheus/yuzu-alerts.yml`, not loaded by anything shipped) read the pass counter; no rule reads the other series.
+   the gauge `yuzu_server_outbound_tombstones`, all per replica, pre-seeded at 0. Four sample alert rules (`docs/prometheus/yuzu-alerts.yml`, not loaded by anything shipped) cover retention: three read the pass counter and one reads the gauge of ended requests that still hold their values past 31 days; no rule reads the deleted counter, the payloads dropped counter, the declines counter or the tombstones gauge.
    No audit row is written per pass: a pass is a system job, and the audit store keeps its own
    `outbound.request.*` rows, which outlive the request.
 
-7. **The payload drop is an update through the shared helper.** The helper gained one optional
+7. **The payload drop is an update through the shared helper.** The helper has one optional
    field, `update_set_sql`: when set, its capped statement is an `UPDATE ... SET <that list>` over the
    same `ctid` sub-select instead of the `DELETE`, and the lock, the clock reading, the probes, the
    decision and the cap are the helper's own. The alternatives were to run the update in the helper's
@@ -158,9 +159,9 @@ request is kept in the `dedup_tombstone` table.
    refuses to open a schema without the column, the validated check or the index.
 9. **The queue gauges are split.** Keeping ended rows for 180 days makes a count over the whole table
    on every claim and settle more expensive, so the write paths read only the four queued states and
-   the queued bytes again (`refresh_queued_gauges`; the statement's predicate on the state matches the leading column of the claim index, so the claim index can serve it; no plan was measured). The depth gauges for
-   the five ended states are read again about every 30 seconds and after a retention pass that
-   deleted requests.
+   the queued bytes (`refresh_queued_gauges`; the statement's predicate on the state matches the leading column of the claim index, so the claim index can serve it; no plan was measured). The depth gauges for
+   the five ended states are read from the database about every 30 seconds and once when an hourly run
+   of request statements ends after it deleted requests.
 
 Accepted limits: the identity fields and the payload digest stay on a request for 180 days after it
 ended, 150 days longer than its variable values; a request id is readable for 180 days; removed values and deleted rows remain in database backups and write-ahead log until those expire, and PostgreSQL keeps the earlier version of an updated row until vacuum reclaims it; a caller

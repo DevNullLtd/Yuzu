@@ -309,7 +309,7 @@ int OutboundRequestRetention::run_payload_pass() {
         outcome = pg::ClockGuardedPruneOutcome{};
         outcome.error = true;
     }
-    // A drop changes no state, so the store's depth gauges are unchanged and are not read again.
+    // A drop changes no state that the depth gauges count, so the payload pass reads none.
     return finish_pass(kTargetPayload, outcome);
 }
 
@@ -327,10 +327,16 @@ int OutboundRequestRetention::run_request_pass() {
         outcome.error = true;
     }
     const int deleted = finish_pass(kTargetRequest, outcome);
-    // Rows left the terminal-state gauges of the store, so read them again.
+    // Rows left the terminal-state gauges of the store; they are read once, when the drain ends
+    // (finish_request_drain), not after each statement.
     if (deleted > 0)
-        store_.refresh_depth_gauges();
+        request_rows_deleted_.store(true, std::memory_order_release);
     return deleted;
+}
+
+void OutboundRequestRetention::finish_request_drain() {
+    if (request_rows_deleted_.exchange(false, std::memory_order_acq_rel))
+        store_.refresh_depth_gauges();
 }
 
 int OutboundRequestRetention::run_tombstone_pass() {

@@ -172,6 +172,23 @@ def remove_budget_check(name):
                     r"\s*-\s*" + name + r"_drain_start\s*\)", "")
 
 
+# The result variable and the cap of each drain loop's break in server.cpp.
+DRAIN_BREAKS = (("payload", "dropped", "kPayloadDropCapPerPass"),
+                ("request", "pruned", "kRowPruneCapPerPass"),
+                ("tombstone", "pruned", "kTombstonePruneCapPerPass"))
+
+
+def break_not_equal_flipped(var, cap):
+    """The `!=` of one drain loop's `if (<var> != outbound::<cap>) break;` made `==`."""
+    return sub_once(r"(if\s*\(\s*" + var + r"\s*)!=(\s*outbound::" + cap + r"\s*\))", r"\1==\2")
+
+
+def break_condition_removed(var, cap):
+    """The condition of one drain loop's break removed: the loop ends after its first statement."""
+    return sub_once(r"if\s*\(\s*" + var + r"\s*!=\s*outbound::" + cap + r"\s*\)\s*break\s*;",
+                    "break;")
+
+
 def _spec_field(text, target, field):
     """The value tokens of .field of the one spec whose .store_label is `target`."""
     toks = G.tokenize(text)
@@ -450,6 +467,25 @@ MUTANTS = [
     ("53-enqueue-refreshes-every-state", [
         ((STORE_CPP,), sub_once(ENQUEUE_REFRESH, r"\1refresh_depth_gauges();"), True)]),
 
+    # --- the depth gauges are read once, when the request drain ends (PR 2.5 review) ---
+    # 54 the request pass reads the gauges after each statement (the whole table is counted each
+    # time); killed by the case that reads the gauge straight after a deleting pass
+    ("54-request-pass-reads-the-gauges-per-statement", [
+        ((RET_CPP,), replace_once("request_rows_deleted_.store(true, std::memory_order_release);",
+                                  "store_.refresh_depth_gauges();"), True)]),
+    # 55 the end of the drain reads nothing
+    ("55-drain-end-reads-no-gauges", [
+        ((RET_CPP,), replace_once("        store_.refresh_depth_gauges();", "        (void)0;"), True)]),
+    # 56 the end of the drain reads the gauges whether or not a pass deleted rows
+    ("56-drain-end-always-reads-the-gauges", [
+        ((RET_CPP,), replace_once("if (request_rows_deleted_.exchange(false, std::memory_order_acq_rel))",
+                                  "request_rows_deleted_.exchange(false, std::memory_order_acq_rel);\n"
+                                  "    if (true)"), True)]),
+    # 57 the end of the drain does not clear the mark, so every later drain reads the gauges
+    ("57-drain-end-keeps-the-mark", [
+        ((RET_CPP,), replace_once("request_rows_deleted_.exchange(false, std::memory_order_acq_rel)",
+                                  "request_rows_deleted_.load(std::memory_order_acquire)"), True)]),
+
     # --- the drain bound, the row lock and the overdue gauge ---
     # 70 the drain ceiling back at 12 statements
     ("70-drain-ceiling-back-to-12", [((RET_HPP, RET_CPP), set_const("kPruneDrainPasses", "12"), True)]),
@@ -542,6 +578,27 @@ LEXICAL_MUTANTS = [
     ("19f-payload-drain-without-the-budget", [(G.SERVER_CPP, remove_budget_check("payload"))]),
     ("19g-request-drain-without-the-budget", [(G.SERVER_CPP, remove_budget_check("request"))]),
     ("19h-tombstone-drain-without-the-budget", [(G.SERVER_CPP, remove_budget_check("tombstone"))]),
+    # 19k-m the break of one drain loop turned from `!=` into `==`; 19n-p its condition removed
+    ("19k-payload-drain-breaks-on-equal", [
+        (G.SERVER_CPP, break_not_equal_flipped("dropped", "kPayloadDropCapPerPass"))]),
+    ("19l-request-drain-breaks-on-equal", [
+        (G.SERVER_CPP, break_not_equal_flipped("pruned", "kRowPruneCapPerPass"))]),
+    ("19m-tombstone-drain-breaks-on-equal", [
+        (G.SERVER_CPP, break_not_equal_flipped("pruned", "kTombstonePruneCapPerPass"))]),
+    ("19n-payload-drain-break-condition-removed", [
+        (G.SERVER_CPP, break_condition_removed("dropped", "kPayloadDropCapPerPass"))]),
+    ("19o-request-drain-break-condition-removed", [
+        (G.SERVER_CPP, break_condition_removed("pruned", "kRowPruneCapPerPass"))]),
+    ("19p-tombstone-drain-break-condition-removed", [
+        (G.SERVER_CPP, break_condition_removed("pruned", "kTombstonePruneCapPerPass"))]),
+    # 19q the request drain does not end with the one gauge read
+    ("19q-request-drain-without-the-gauge-read", [
+        (G.SERVER_CPP, sub_once(r"outbound_request_retention_\s*->\s*finish_request_drain\s*\(\s*\)\s*;",
+                                ""))]),
+    # 54L again, as text: the request pass reads the gauges after each statement
+    ("54L-request-pass-reads-the-gauges", [
+        (G.RETENTION_CPP, replace_once("request_rows_deleted_.store(true, std::memory_order_release);",
+                                       "store_.refresh_depth_gauges();"))]),
     # 19i the drain ceiling back at 12 (70 as text)
     ("19i-drain-ceiling-back-to-12", [(G.RETENTION_HPP, set_const("kPruneDrainPasses", "12"))]),
     # 19j the budget test made inert (71 as text)

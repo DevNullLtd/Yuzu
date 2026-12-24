@@ -252,8 +252,8 @@ are never changed or deleted.
   or `abandoned` has its variable values replaced by an empty value 30 days after it ended, and the
   time of the removal is recorded on the row. Nothing else on the row changes: its state, outcome,
   reason, vendor reference, submitter, token id, caller key, connection, definition, payload digest and
-  attempt records stay until the row is deleted. The removal does not restart the 180 days. The
-  values were never returned by REST or MCP, so no read changes. A request whose values were removed
+  attempt records stay until the row is deleted. The removal does not restart the 180 days. REST
+  and MCP do not return the variable values. A request whose values were removed
   cannot be sent again: the store refuses to move it back to a queued state.
 - **What is deleted, and when.** The same ended states are deleted 180 days after they ended,
   together with their attempt records.
@@ -275,9 +275,9 @@ are never changed or deleted.
   declare (30 days). After it, the same key and payload queue a new request.
 - **Reads.** A request id stays readable on `GET /api/v1/outbound/requests/{id}` and
   `get_outbound_request`, and stays in the list, until the request is deleted at 180 days; a request
-  whose values were removed reads as before. A request id that was deleted answers `404` and not
-  found, and the list no longer holds it. A repeat submit with the caller key still returns that id
-  and its final state. The dedup record is not readable by id.
+  whose values were removed reads with the same fields as any other ended request. A request id that was
+  deleted answers `404` and not found, and the list does not hold it. A repeat submit with the caller key
+  returns that id and its final state. The dedup record is not readable by id.
 - **How it runs.** Three passes run every hour on every replica, in this order: one removes variable
   values, one deletes requests and one deletes dedup records. They run through the shared clock guard
   ([clock-guarded retention](clock-guarded-retention.md), which records the part-by-part decisions in
@@ -332,7 +332,7 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   reason, vendor reference and payload digest. A request that has not ended keeps everything,
   however old. For a request submitted with a caller key, a small record (the key, the payload digest,
   the final state and reason, the vendor reference and the request id) is kept for another 30 days, so
-  a repeat of the same key and payload within 210 days of the request ending still returns the
+  a repeat of the same key and payload within 210 days of the request ending returns the
   original answer. A request id read after deletion answers not found. Variables can hold
   `Personal`-class values, and they are not encrypted at rest. A credential is never in them: it is
   injected at send time.
@@ -360,9 +360,9 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   the request is kept beyond 180 days, without its variable values; the
   `yuzu_server_outbound_audit_owed` gauge shows it.
 - **The ended-state depth gauges are not updated on every event.** The queue depth gauges for the
-  four queued states and the queue bytes are read again after each change to a request. The gauges
-  for the five ended states are read again about every 30 seconds on each replica and after a
-  retention pass that deleted requests.
+  four queued states and the queue bytes are read from the database after each change to a request. The gauges
+  for the five ended states are read from the database about every 30 seconds on each replica and once
+  when an hourly run of request statements ends after it deleted requests.
 - **Queued requests of a deleted connection** are not removed with it (there is no foreign key
   between the two stores). The sender ends each as `dead` with the reason `connection_removed`.
 - **Submit checks are advisory** (above).
@@ -422,7 +422,7 @@ connection, pack or definition): `yuzu_server_outbound_requests_total{state}`,
 `yuzu_server_outbound_oldest_due_age_seconds` (seconds the oldest due, unexpired `pending` or
 `retry_wait` request has waited, 0 when none; it is how a sender that is not claiming shows) and the counter
 `yuzu_server_outbound_operator_actions_total{action,result}`. The queue depth gauges and the three gauges above
-are read again every 30 seconds on each replica, and so are the depth gauges of the five ended
+are read from the database every 30 seconds on each replica, and so are the depth gauges of the five ended
 states (see Known limits) and the gauge `yuzu_server_outbound_retention_payloads_overdue` (below). A
 read of the store that fails (`get`, `list_by_state`, `count_queue`) is counted in
 `yuzu_server_outbound_request_read_degrade_total{reason}` (`store_not_open`, `pool_acquire_timeout`
@@ -454,5 +454,5 @@ series are created at 0 at start-up.
   (`wipe`) from a clock stepping back (`bad_state`).
 - `yuzu_server_outbound_tombstones`: dedup records held, read after each dedup-record pass.
 
-Two sample alert rules read the pass counter (see the [runbook](outbound-runbook.md#alerts-and-what-to-do)); no rule reads the other series. After a retention pass that deletes requests, the
-`yuzu_server_outbound_queue_depth{state}` gauges for the ended states are read again and fall.
+Four sample alert rules cover retention (see the [runbook](outbound-runbook.md#alerts-and-what-to-do)): three read the pass counter (`YuzuOutboundRetentionPassFailed`, `YuzuOutboundRetentionDeclined` and `YuzuOutboundRetentionLockHeld`) and one, `YuzuOutboundRetentionPayloadsOverdue`, reads the payloads overdue gauge. No rule reads the deleted counter, the payloads dropped counter, the declines counter or the tombstones gauge. When the hourly run of request statements ends after it deleted requests, the
+`yuzu_server_outbound_queue_depth{state}` gauges for the ended states are read once from the database and fall.
