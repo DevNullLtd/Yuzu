@@ -4758,7 +4758,16 @@ TEST_CASE("policy remediate (four-eyes P2): an operator refused for another reas
     CHECK(rr.caller_refusal->status == 403);
     CHECK(h.status_of(f.pid, "agentA") == "non_compliant");
 
+    // The state unreadable: the forbidden operator still gets its own 403, not the retryable 503.
     mode = yuzu::server::FourEyesMode::StateUnknown;
+    rr = ev.remediate(f.pid, {"agentA"}, forbidden);
+    CHECK_FALSE(rr.ok);
+    CHECK_FALSE(rr.degraded);
+    CHECK_FALSE(rr.four_eyes.has_value());
+    REQUIRE(rr.caller_refusal.has_value());
+    CHECK(rr.caller_refusal->status == 403);
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant");
+
     PolicyEvaluator::RemediateCaller allowed;
     allowed.visible = std::nullopt;
     allowed.authorize = [](const std::string&, const std::string&,
@@ -5061,9 +5070,13 @@ TEST_CASE("policy remediate (four-eyes P2): a fix the dispatch seam refuses keep
 
 // ── Four-eyes P2 adversarial review (C1/K1): the authorised-pair snapshot outranks four-eyes ───
 TEST_CASE("policy remediate (four-eyes P2, C1): a repointed or snapshotless fix is refused under "
-          "the snapshot reason while enforcing, counted, with the approved pair audited",
+          "the snapshot reason while enforcing or with the state unreadable, counted, with the "
+          "approved pair audited",
           "[pg][policy][evaluator][four_eyes][snapshot]") {
-    for (const bool missing : {false, true}) {
+    using Mode = yuzu::server::FourEyesMode;
+    for (const auto& [mode, missing] :
+         {std::pair{Mode::Enforcing, false}, std::pair{Mode::Enforcing, true},
+          std::pair{Mode::StateUnknown, false}, std::pair{Mode::StateUnknown, true}}) {
         YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
         PgPool pool{{.conninfo = db.dsn(), .size = 4}};
         Harness h(pool);
@@ -5072,10 +5085,11 @@ TEST_CASE("policy remediate (four-eyes P2, C1): a repointed or snapshotless fix 
         REQUIRE(audit.is_open());
         yuzu::MetricsRegistry metrics;
         can_non_compliant(h, "echo");
-        INFO("snapshot " << (missing ? "missing" : "mismatched"));
+        INFO("snapshot " << (missing ? "missing" : "mismatched") << ", state "
+                           << (mode == yuzu::server::FourEyesMode::Enforcing ? "enforcing"
+                                                                             : "unreadable"));
         // The fix is tags.set today; the snapshot approved tags.delete_tag for it.
         const auto f = author_fix_flow(h, "tags", "set", "tags", "delete_tag");
-        const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
         auto deps = h.deps();
         deps.metrics = &metrics;
         deps.audit_store = &audit;
@@ -5100,6 +5114,7 @@ TEST_CASE("policy remediate (four-eyes P2, C1): a repointed or snapshotless fix 
 
         auto rr = ev.remediate(f.pid, {}, caller);
         CHECK_FALSE(rr.ok);
+        CHECK_FALSE(rr.degraded); // the 409, never the retryable four-eyes 503
         CHECK_FALSE(rr.four_eyes.has_value()); // the route answers its 409, not the four-eyes 403
         REQUIRE(rr.denial.has_value());
         const std::string reason = missing ? "snapshot_missing" : "instruction_pair_mismatch";
@@ -5114,6 +5129,11 @@ TEST_CASE("policy remediate (four-eyes P2, C1): a repointed or snapshotless fix 
                   .counter(
                       std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
                       {{"automation", "policy_remediation"}, {"reason", "second_person_required"}})
+                  .value() == 0.0);
+        CHECK(metrics
+                  .counter(
+                      std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                      {{"automation", "policy_remediation"}, {"reason", "four_eyes_state_unknown"}})
                   .value() == 0.0);
         const auto rows = audit_rows(audit, "policy.dispatch");
         bool found = false;
@@ -5188,12 +5208,10 @@ TEST_CASE("policy remediate (four-eyes P2, Gate 8): a repointed fix is counted e
 
         const auto rr = ev.remediate(f.pid, {"agentA"}, caller);
         CHECK_FALSE(rr.ok);
-        if (state_unknown) {
-            CHECK(rr.degraded);
-        } else {
-            REQUIRE(rr.caller_refusal.has_value());
-            CHECK(rr.caller_refusal->status == 403);
-        }
+        // The operator's own refusal wins over an unreadable state too (PR #10923 review).
+        CHECK_FALSE(rr.degraded);
+        REQUIRE(rr.caller_refusal.has_value());
+        CHECK(rr.caller_refusal->status == 403);
         CHECK(phase_count(metrics, kPairMismatchTotal, "fix") == 1);
         CHECK(phase_count(metrics, kSnapshotMissingTotal, "fix") == 0);
         CHECK(h.status_of(f.pid, "agentA") == "non_compliant"); // nothing written on either exit

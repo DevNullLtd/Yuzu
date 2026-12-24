@@ -137,7 +137,8 @@ When the server cannot read its four-eyes state (`four_eyes_state_unknown`), no 
 no device status is written: a schedule is held for 90 seconds and then asked again, without moving on
 (a warning names it in the server log; there is no audit row), a queued occurrence is retried with
 back-off (and is not counted below), a remediation answers a retryable `503` (its
-`policy.remediate` row is `error`), a scheduled or forced policy check that changes a device is held and its
+`policy.remediate` row is `error`; an operator who may not run the fix, or a fix whose action no
+longer matches the approved one, still gets that answer instead), a scheduled or forced policy check that changes a device is held and its
 earlier verdict stays (the interval is used up, so it is asked again at its next due check, not at
 the next tick; `/evaluate` answers a retryable `503` and can be retried at once), a held post-fix
 check leaves its devices `fixing` until the stranded-fixing sweep returns them to `unknown`, and a

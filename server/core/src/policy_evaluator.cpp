@@ -1503,8 +1503,9 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
     const auto& def = **def_result;
     // The G01 dispatch seam first: a fix it refuses (gated, destructive, reserved, an approval
     // mode other than auto, ...) is refused by the dispatch path under that reason, whether or
-    // not four-eyes enforces. Four-eyes would not lift it, so reporting it as fix_blocked_four_eyes would say
-    // it returns once four-eyes allows it, which is false. An unwired registry is that path's too.
+    // not four-eyes enforces. Four-eyes would not lift it, so reporting it as fix_blocked_four_eyes
+    // would say it returns once four-eyes allows it, which is false. An unwired registry is that
+    // path's too.
     if (!d_.capability_registry || !authorize_policy_dispatch(*d_.capability_registry, def.plugin,
                                                               def.action, def.approval_mode))
         return std::nullopt;
@@ -1523,19 +1524,15 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
 
     RemediateResult out;
     out.four_eyes = *four_eyes;
-    if (*four_eyes == detail::DispatchDenialReason::FourEyesStateUnknown) {
-        // A failed read of the four-eyes state, not a verdict on the fix: nothing is written.
-        count_four_eyes_automation_refusal(d_.metrics, "policy_remediation", *four_eyes);
-        out.degraded = true;
-        out.error = "the four-eyes state could not be read, so the fix was not sent; try again";
-        return out;
-    }
-    // The operator first: a refusal for any other reason keeps its own answer, and an operator
-    // who may not run the fix causes no status write. While four-eyes is enforcing the dry run
-    // itself answers `second_person_required` for an operator who holds the grant, unless the
-    // kill switch was read as off for the fix on every OS (then it answers `kill_switched`). An
-    // operator caller with no authoriser wired fails closed (503, not retryable), as
-    // dispatch_instruction does.
+    // The operator first, then the snapshot, then an unreadable four-eyes state (PR #10923
+    // review): a caller the fix is forbidden to, or a repointed fix, gets its own final answer
+    // even while the state cannot be read, and only a fix that would otherwise run is held
+    // with the retryable answer. The operator first: a refusal for any other reason keeps its own
+    // answer, and an operator who may not run the fix causes no status write. While four-eyes is
+    // enforcing the dry run itself answers `second_person_required` for an operator who holds the
+    // grant, unless the kill switch was read as off for the fix on every OS (then it answers
+    // `kill_switched`). An operator caller with no authoriser wired fails closed (503, not
+    // retryable), as dispatch_instruction does.
     if (caller && !caller->authorize) {
         out.four_eyes.reset();
         out.caller_refusal = CallerRefusal{503, "operator authorization is not available", false};
@@ -1544,8 +1541,11 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
     }
     if (caller) {
         if (auto refusal = caller->authorize(fix_instruction, def.plugin, def.action);
-            refusal && refusal->denial_reason !=
-                           detail::to_string(detail::DispatchDenialReason::SecondPersonRequired)) {
+            refusal &&
+            refusal->denial_reason !=
+                detail::to_string(detail::DispatchDenialReason::SecondPersonRequired) &&
+            refusal->denial_reason !=
+                detail::to_string(detail::DispatchDenialReason::FourEyesStateUnknown)) {
             out.four_eyes.reset();
             out.caller_refusal = std::move(*refusal);
             out.error = "operator not authorized for the fix instruction";
@@ -1557,6 +1557,14 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
     // fragment has no snapshot) would not run once four-eyes allows it either, so it is refused
     // under the snapshot reason (counted above) and its audit row names the approved pair,
     // exactly as dispatch_instruction does.
+    if (snapshot_state == SnapshotState::Match &&
+        *four_eyes == detail::DispatchDenialReason::FourEyesStateUnknown) {
+        // A failed read of the four-eyes state, not a verdict on the fix: nothing is written.
+        count_four_eyes_automation_refusal(d_.metrics, "policy_remediation", *four_eyes);
+        out.degraded = true;
+        out.error = "the four-eyes state could not be read, so the fix was not sent; try again";
+        return out;
+    }
     DispatchInstructionResult r;
     r.denied_plugin = def.plugin;
     r.denied_action = def.action;
