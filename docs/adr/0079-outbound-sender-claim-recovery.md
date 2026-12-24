@@ -129,8 +129,10 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
     reconciler writes one row from the stored columns with the earlier attempt's reason; the
     attempt number is the later claim's and the earlier attempt gets no row of its own. A later
     claim that ends `dead` or `needs_resolution` writes its own reason, and the row describes that
-    outcome. Delivered, dead and needs-resolution rows are never claimed again, so their rows are
-    exact, and no send and no state change follows.
+    outcome. The sender never claims a delivered, dead or needs-resolution request again (only an
+    operator's replay of a `dead` request or `send_again` of a `needs_resolution` one queues it
+    again, as a new generation, after any owed row is written), so their rows are exact, and no
+    send and no state change follows.
 14. **The settle stores the vendor's reference** (`external_ref`, at most 256 bytes) on a delivery.
     The audit row says whether a reference is held, never its value.
 

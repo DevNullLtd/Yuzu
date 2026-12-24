@@ -282,7 +282,8 @@ std::optional<std::string> build_operator_ticket_subject(std::string_view tool_n
                                                  bytes(note),
                                                  flag(ref),
                                                  bytes(ref)};
-    // A call with no preview token binds the fields it always did, so its subject is unchanged.
+    // A call with no preview token adds no token field to the binding and no `preview_token` line
+    // to the subject.
     if (token) {
         binding_fields.emplace_back("preview_token");
         binding_fields.emplace_back(*token);

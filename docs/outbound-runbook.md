@@ -253,7 +253,7 @@ and its place in the key's order.
    (`masked` names them) and the credential header named as `[credential]`. `next_generation` is the
    generation it would send with, so the vendor sees a new idempotency key. `paused: true` means the
    connection is paused and the request would wait. If the preview is refused as `not_replayable`, its
-   remediation names what a send would meet (for example `connection_removed` or `pack_changed`):
+   remediation names the check that failed (for example `connection_removed` or `pack_changed`):
    fix that and preview again. `payload_expired` means the variables were removed 30 days after the
    request ended: submit a new request.
 4. Replay it: `POST /api/v1/outbound/requests/{id}/replay` with `expected_attempt_no` (the `attempt_no`
@@ -268,7 +268,7 @@ refuses the replay when it cannot be sure of that:
 | Answer | What to do |
 |---|---|
 | `effect_unknown` | an earlier attempt may have reached the vendor. Do not replay: look at the vendor, then submit a new request if it is needed |
-| `preview_stale` | the request, its pack or its connection changed since the preview. Preview again and use the new token |
+| `preview_stale` | the request, its pack or its connection's settings (revision) changed since the preview. Preview again and use the new token |
 | `attempt_mismatch` | the request moved on. Read it again |
 | `queue_full` | a queue cap would be passed. Retry after the wait given, or free capacity ([The queue is filling](#the-queue-is-filling)) |
 | `payload_expired`, `not_replayable`, `wrong_state` | as above: submit a new request, fix what is named, or nothing to do |
@@ -278,7 +278,7 @@ the request ends `dead` again the cause was not fixed: read its reason, fix it a
 rows `outbound.request.replay` in the audit trail show each replay and who made it.
 
 `send_again` on a `needs_resolution` request accepts the same `preview_token`, optionally: it
-makes the call refused as `preview_stale` if the request or its connection changed since the preview.
+makes the call refused as `preview_stale` if the request, its pack or its connection's settings (revision) changed since the preview.
 It does not remove the duplicate-risk confirmation.
 
 ## Repeating a call
@@ -625,9 +625,12 @@ changes and the call answers `503`. After the change it writes the outcome row. 
 action, the request id, the generation, the state before and after, the attempt number and the
 operator. The free-text `note` you may add goes to the audit row only. The vendor reference is never
 written to the audit row (only whether one was given and its length), and neither is the preview token of a
-replay. A refused replay writes a `denied` row with the reason (and, for `not_replayable`, the refusal).
-A preview writes no audit row, except the `outbound.request.preview` denied row that an engine
-principal's refused call writes. See the
+replay. A replay refused as `wrong_state`, `attempt_mismatch`, `payload_expired`, `effect_unknown`,
+`not_replayable` (with the refusal) or `preview_stale` writes an `attempted` row and then a `denied`
+row with the reason. A replay refused as `queue_full` writes `attempted` and then a `failure` row
+(`reason=queue_full`). A request that does not exist when it is first read, and a request store that is not open, write no row; a
+malformed body writes one `denied` row. A preview writes no `outbound.request.*` audit row, except
+the `outbound.request.preview` denied row that an engine principal's refused call writes. The system also writes the rows it writes for any call: over MCP the generic `mcp.preview_outbound_request` row, and over REST the standard `auth.permission_required` denied row when the permission gate refuses the caller (`auth.approval_required` for a supervised MCP-tier token). See the
 [audit log](user-manual/audit-log.md).
 
 Ending a request as `expired` writes no audit row of its own; the count is logged. What stays for an
@@ -662,8 +665,9 @@ still owed is kept until it is written), and the audit rows already written for 
   keeps them until an operator cancels it. A replay sends the stored variables, so it cannot correct
   them. A request an earlier attempt of which may have reached the vendor is refused (`effect_unknown`).
   There is no bulk replay.
-- A preview is what the next send would be now. It does not promise success, and it never shows a
-  personal value or the credential.
+- A preview is what the next send would be now. It does not promise success: it does not run the
+  submitter's re-authorisation, spacing, the circuit breaker, quota, the credential or the transport
+  checks, so a send can still be refused or held. It never shows a personal value or the credential.
 - A key holds back later requests of the same connection and submitter only, and promises no arrival
   order at the vendor while an earlier attempt may still be in flight (the vendor can act on a request
   whose outcome was unknown after you resolve it). Two submitters' requests are not ordered against each

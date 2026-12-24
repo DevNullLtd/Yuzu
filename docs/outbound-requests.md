@@ -317,7 +317,7 @@ next send of a `dead` or `needs_resolution` request would be, as the sender woul
 `url` (`https`, the connection's host and port, then the path and query), `headers`, `content_type`,
 `body`, the `next_generation` the send would carry, the `guarantee` class of the definition, `paused` (the
 connection is paused, so the request would wait), `masked` and a `preview_token`. A preview opens no
-credential, resolves no name and sends nothing, and it writes no `outbound.request.*` audit row.
+credential, resolves no name and sends nothing, and it writes no `outbound.request.*` audit row of its own (see [Audit](#audit)).
 
 - **Personal values are masked.** A variable whose data class is personal is replaced by a stand-in of its
   type (`[personal]` for a string, `0` for an integer, `false` for a boolean), and `masked` lists the
@@ -325,10 +325,14 @@ credential, resolves no name and sends nothing, and it writes no `outbound.reque
   sets `body_shown` to `false`, leaves `body` empty and shows the method and the host only.
 - **The credential is never shown.** The header that would carry the connection's credential is listed
   by name with the value `[credential]` and `credential: true`. The preview never reads the credential.
-- **The preview refuses what the sender would refuse.** The checks run in the sender's order: the payload
-  is still held, the connection exists, it allows the definition, the pack is still shipped and unchanged,
-  the connection is still valid for the definition, and the stored variables still render. A preview that
-  fails answers `payload_expired` (the variables were removed when retention ended) or `not_replayable`,
+- **The preview runs the sender's connection and pack checks, not all of the sender's checks.** It runs, in
+  this order (the sender's order for the steps they share): the payload is still held, the connection
+  exists, the connection allows the definition, the definition and its pack are still shipped, the pack is
+  unchanged, the connection is still valid for the definition, the stored variables decode, and the request
+  renders and is prepared. It does not run the submitter's re-authorisation (a submitter who is no longer
+  permitted, a federated submitter, an authority that cannot be asked), the connection's spacing, the
+  circuit breaker, quota admission, opening the credential, the fence or the transport's checks, so a
+  preview that passes can still be refused or held when the sender sends. A preview that fails answers `payload_expired` (the variables were removed when retention ended) or `not_replayable`,
   whose remediation names one fixed refusal token: `connection_removed`, `definition_not_allowed`,
   `definition_not_shipped`, `pack_changed`, `connection_invalid`, `render_fault` or `prepare_failed`. A
   paused connection is not a refusal. A request in another state is `409` `wrong_state`.
@@ -343,7 +347,7 @@ request. The body is strict JSON, at most 4 KiB (an unknown or repeated key is r
 | Field | Required | Meaning |
 |---|---|---|
 | `expected_attempt_no` | yes | the attempt number the operator read in the request view; a different current value is `409` `attempt_mismatch` and nothing changes |
-| `preview_token` | yes | the token of the preview the operator just read; a request, pack or connection that changed since is `409` `preview_stale` |
+| `preview_token` | yes | the token of the preview the operator just read; a request, its pack or its connection's settings (revision) that changed since is `409` `preview_stale` |
 | `note` | no | free text, at most 256 bytes; stored in the audit row only |
 
 A replay moves the request from `dead` back to `pending`, reason `operator_replayed`:
@@ -379,7 +383,7 @@ The refusals of a replay, in the order they are made (the first that applies is 
 | `payload_expired` | `409` | the request's variables were removed 30 days after it ended; submit a new request |
 | `effect_unknown` | `409` | an earlier attempt may have reached the vendor |
 | `not_replayable` | `422` | the preview would be refused (a fixed refusal token is named) |
-| `preview_stale` | `409` | the token does not match the request, its pack or its connection as they are now |
+| `preview_stale` | `409` | the token does not match the request, its pack or its connection's settings (revision) as they are now |
 | `queue_full` | `429` | a queue cap would be passed; `Retry-After: 30` |
 | `unavailable` | `503` | the request store or the audit store is unavailable: nothing was changed |
 
@@ -607,11 +611,21 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
 ## Audit
 
 Cancel, resolve and replay write `outbound.request.cancel`, `outbound.request.resolve` and
-`outbound.request.replay` rows: `attempted` first, then the outcome (`success`, or `denied` when the
-request is refused, with the reason and, for `not_replayable`, the fixed refusal token). The detail names the request id, generation, the states before and after, the
-attempt number, the surface and the note; it holds whether a reference was given and its length,
-never the reference. A replay's row names the same fields and never the preview token. A preview writes no audit row, except the
-`outbound.request.preview` denied row that an engine principal's refused call writes. A failure to store the outcome row after the change is counted in
+`outbound.request.replay` rows. A body that does not parse writes one `denied` row and nothing else.
+Otherwise the service writes an `attempted` row first (if it cannot be stored, nothing changes and the
+call answers `503`), then one outcome row:
+
+- `success` when the change was applied;
+- `denied` when the request is refused because of what it is or what the caller sent: `wrong_state`,
+  `attempt_mismatch`, `in_flight`, and, for a replay, `payload_expired`, `effect_unknown`,
+  `not_replayable` (with the fixed refusal token) and `preview_stale`, with the reason;
+- `failure` when the store fails, or when a replay is refused as `queue_full` (the row names
+  `reason=queue_full`).
+
+A request that does not exist when it is first read (`not_found`) and a request store that is not open write no row.
+The detail names the request id, generation, the states before and after, the attempt number, the surface
+and the note; it holds whether a reference was given and its length, never the reference. A replay's row
+names the same fields and never the preview token. A preview writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row that an engine principal's refused call writes. The system also writes the rows it writes for any call: over MCP the generic `mcp.preview_outbound_request` row, and over REST the standard `auth.permission_required` denied row when the permission gate refuses the caller (`auth.approval_required` for a supervised MCP-tier token). A failure to store the outcome row after the change is counted in
 `yuzu_server_outbound_audit_failures_total` and does not undo the change.
 
 The REST and MCP surfaces, not the service, refuse a federated principal (an id containing a

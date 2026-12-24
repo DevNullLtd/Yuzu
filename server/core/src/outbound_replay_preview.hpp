@@ -4,13 +4,18 @@
 /// The preview of the next send of a request (PR 2.4): what the sender would put on the wire for a
 /// `dead` or `needs_resolution` request if an operator replayed or sent it again, shown before the
 /// operator decides. Pure: no store, no clock, no transport call and no credential. The one call,
-/// `build_preview`, runs the sender's pre-send steps on the stored row in the sender's order:
-/// the connection's pause flag, the allowed list, the shipped definition, the pack digest, the
-/// connection re-validated with only this definition, the stored variables decoded, the wire key
-/// of the NEXT generation derived, the request rendered and prepared with `https` and the
-/// connection's host and port. A refusal here is therefore the refusal the sender would give for
-/// the same row. It leaves out what the sender does with the quota group, the credential, the
-/// fence and the transport.
+/// `build_preview`, runs these checks on the stored row, in this order: the payload is still held,
+/// the connection exists, the connection allows the definition, the definition and its pack are
+/// shipped, the pack digest is unchanged, the connection is valid with only this definition, the
+/// stored variables decode, the wire key of the NEXT generation derives, and the request renders
+/// and prepares with `https` and the connection's host and port. The connection's pause flag is
+/// reported, not refused. For these steps the order is the sender's.
+///
+/// The sender runs more before a send, and the preview does not: the submitter's
+/// re-authorisation (a federated or no-longer-permitted submitter, an authority that cannot be
+/// asked), the connection's spacing, the circuit breaker, quota admission, opening the
+/// credential, the fence and the transport. A preview that passes can therefore still be refused
+/// or held when the sender runs.
 ///
 /// Nothing here opens a credential. The header that would carry one is listed by name with the
 /// value `[credential]`, never a real value.

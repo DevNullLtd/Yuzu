@@ -1226,10 +1226,11 @@ TEST_CASE("AuthRoutes::require_permission - a supervised MCP token cannot submit
     }
 }
 
-// PR 1.9: OutboundRequest:Write (cancel and resolve) is on the same list. A supervised MCP-tier
-// token held by an administrator must not end or resolve a request over REST with no ticket; an
-// operator or readonly MCP-tier token never reaches Write; a service-scoped token is refused by
-// the service-scope default-deny. The submit permission (Execute) and the reads keep their rules.
+// PR 1.9: OutboundRequest:Write (cancel, resolve, replay and preview) is on the same list. A
+// supervised MCP-tier token held by an administrator must not end or resolve a request over REST
+// with no ticket; an operator or readonly MCP-tier token never reaches Write; a service-scoped
+// token is refused by the service-scope default-deny. The submit permission (Execute) and the reads
+// keep their rules.
 TEST_CASE("AuthRoutes::require_permission - MCP-tier and service-scoped tokens cannot cancel or "
           "resolve an outbound request over REST",
           "[pg][auth_routes][scope][mcp]") {
@@ -1257,6 +1258,8 @@ TEST_CASE("AuthRoutes::require_permission - MCP-tier and service-scoped tokens c
             CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Write"));
             CHECK(res.status == 403);
             CHECK(res.body.find("approval") != std::string::npos);
+            // The three action routes do not point at the preview tool.
+            CHECK(res.body.find("preview_outbound_request") == std::string::npos);
         }
         for (const auto* raw : {&*op, &*ro, &*svc}) {
             auto req = request_with_header("Authorization", "Bearer " + *raw);
@@ -1266,6 +1269,19 @@ TEST_CASE("AuthRoutes::require_permission - MCP-tier and service-scoped tokens c
             CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Write"));
             CHECK(res.status == 403);
         }
+    }
+    // The preview route (a GET) has its own tool: its 403 names that tool, and not the three
+    // operator-action tools.
+    {
+        auto req = request_with_header("Authorization", "Bearer " + *sup);
+        req.method = "GET";
+        req.path = "/api/v1/outbound/requests/0b9b1f0e-6f0a/preview";
+        httplib::Response res;
+        CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Write"));
+        CHECK(res.status == 403);
+        CHECK(res.body.find("approval") != std::string::npos);
+        CHECK(res.body.find("preview_outbound_request") != std::string::npos);
+        CHECK(res.body.find("cancel_outbound_request") == std::string::npos);
     }
 }
 

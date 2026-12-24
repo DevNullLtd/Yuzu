@@ -240,8 +240,8 @@ submits committed. A request without an ordering key is not checked and is claim
 
 - **Only the ended states release a key.** A key is free for the next request once the earlier ones are
   `delivered`, `cancelled`, `expired` or `abandoned`. `dead` and `needs_resolution` hold it until an
-  operator acts: a `dead` request is released by cancelling it, a `needs_resolution` request by resolving
-  it ([operator runbook](outbound-runbook.md#a-key-is-blocked)). An operator's `send_again` returns the request to
+  operator acts: a `dead` request is released by cancelling it or sent again by replaying it, a `needs_resolution`
+  request by resolving it ([operator runbook](outbound-runbook.md#a-key-is-blocked)). An operator's `send_again` returns the request to
   `pending` with the position it had, so it is sent before the requests queued after it.
 - **A request that is not sent yet holds the key too.** A `retry_wait` request waits out its backoff, and
   the later requests of its key wait with it. A held connection, an open circuit breaker or a quota group
@@ -382,8 +382,10 @@ expiry of the request (it becomes `expired`) keep the stored reason while the fl
 the earlier attempt's reason; the attempt number on it is the later claim's, and the earlier attempt
 gets no row of its own. A later claim that ends `dead` or `needs_resolution` writes its own reason,
 and the row describes that outcome.
-Delivered, dead and needs-resolution rows are never claimed again, so their rows are exact, and no
-send and no state change follows from the reconciler. The `attempt` rows keep every attempt's result.
+The sender never claims a delivered, dead or needs-resolution request again. Only an operator can
+move a `dead` request (replay) or a `needs_resolution` request (`send_again`) back to `pending` as a
+new generation, and any owed outcome row is written before that change, so these rows are
+exact, and no send and no state change follows from the reconciler. The `attempt` rows keep every attempt's result.
 
 ## Recovery
 

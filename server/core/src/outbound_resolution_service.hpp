@@ -40,13 +40,15 @@
 /// (fail closed), then the request is checked in this order, and a refusal writes its `denied` row
 /// (a failed read, its `failure` row) and changes nothing: the request is `dead`, the attempt
 /// number is the one the caller saw, the payload is still held, the attempt of its latest claim
-/// left no unknown effect, the request could be sent as it stands (the preview, which refuses what
-/// the sender would refuse; a paused connection is not a refusal, the request waits), and the token
-/// matches the request as it is now. Then the owed row, one guarded store change (a new generation,
-/// so a new wire key) and the outcome row. A replay does not ask for a duplicate-risk confirmation:
-/// a `dead` request had no effect in its current generation. `send_again` accepts the same token
-/// and checks it the same way when it is given. A preview writes no audit row here; the REST route
-/// writes only the denied row of an engine principal's refused call.
+/// left no unknown effect, the request passes the preview's checks (the connection-and-pack checks
+/// of outbound_replay_preview.hpp, not all of the sender's; a paused connection is not a refusal,
+/// the request waits), and the token matches the request as it is now. Then the owed row, one
+/// guarded store change (a new generation, so a new wire key) and the outcome row. A replay that
+/// the store refuses as `queue_full` writes its `attempted` row and then a `failure` row. A replay
+/// does not ask for a duplicate-risk confirmation: a `dead` request had no effect in its current
+/// generation. `send_again` accepts the same token and checks it the same way when it is given. The
+/// service writes no audit row for a preview; the REST route writes only the denied
+/// `outbound.request.preview` row of an engine principal's refused call.
 ///
 /// DUPLICATE RISK. `send_again` is the one place the engine knowingly allows a second effect: the
 /// vendor may already have acted on the earlier send. It is refused unless the caller sets
@@ -205,7 +207,8 @@ enum class ResolutionError : std::uint8_t {
         return "the request's payload is no longer held, so it cannot be sent again: submit a "
                "new request";
     case ResolutionError::PreviewStale:
-        return "the request or its connection has changed since the preview: preview it again";
+        return "the request, its pack or its connection's settings (revision) has changed since "
+               "the preview: preview it again";
     case ResolutionError::NotReplayable:
         return "the request could not be sent as it stands: see the refusal";
     case ResolutionError::QueueFull:
@@ -234,7 +237,7 @@ enum class ResolutionError : std::uint8_t {
 
 /// A refused operator action. `current_state` is set for WrongState, AttemptMismatch and InFlight
 /// (the state the request is in now), so a surface can show it. `refusal` is set for NotReplayable:
-/// the fixed token of what the sender would refuse (preview_refusal_name).
+/// the fixed token of the preview check that failed (preview_refusal_name).
 struct ResolutionFailure {
     ResolutionError error = ResolutionError::Unavailable;
     std::optional<RequestState> current_state;
@@ -411,8 +414,8 @@ public:
     /// What the next send of request `id` would be, with personal values masked, and the token a
     /// replay or `send_again` must carry. Works on a `dead` or `needs_resolution` request (any
     /// other state is WrongState). A request that could not be sent as it stands is NotReplayable
-    /// (PayloadExpired when its payload is gone); a paused connection is not a refusal. Writes no
-    /// audit row and counts the action `preview`.
+    /// (PayloadExpired when its payload is gone); a paused connection is not a refusal. The service
+    /// writes no audit row and counts the action `preview`.
     [[nodiscard]] Result<ReplayPreview> preview(const Actor& actor, std::string_view id);
 
 private:

@@ -194,7 +194,7 @@ residual of ADR-0079), and two submitters' requests for one record are not order
    key by queuing a request that ends `dead`. The cost is accepted and documented: requests for one record
    from two principals are not ordered against each other.
 4. **`dead` holds the key, and an operator releases it by cancel.** Skipping a request that never happened
-   would break the order, so `dead` blocks. A later change lets an operator send a `dead` head again (a
+   would break the order, so `dead` blocks. An operator can also send a `dead` head again by replay (a
    replay keeps its place in the order); the operator cancel (same permission, step-up and audit as for a queued request) also accepts a `dead` request
    that has an ordering key and moves it to `cancelled` with the reason `operator_cancelled`, keeping the
    `outcome` of the failure; the transition table gains `dead -> cancelled` and the store enforces it only

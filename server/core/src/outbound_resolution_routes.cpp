@@ -486,8 +486,10 @@ void OutboundResolutionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         });
 
     // The preview is a read of what the next send would be: no step-up, no same-site check, no
-    // body, and no audit row of its own except the denied row an engine principal's refused call
-    // writes in `gate` (the service counts the preview).
+    // body, and no `outbound.request.*` audit row of its own except the denied row an engine
+    // principal's refused call writes in `gate` (a permission refusal also writes the standard
+    // `auth.permission_required` row, or `auth.approval_required` for a supervised MCP-tier token;
+    // the service counts the preview).
     sink.Get(
         R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/preview)",
         [this, gate, gate_tail, actor_of](const httplib::Request& req, httplib::Response& res) {

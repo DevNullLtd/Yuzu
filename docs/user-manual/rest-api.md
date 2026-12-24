@@ -14926,7 +14926,7 @@ action that already took effect is `200` and changes nothing.
 | `503` | the audit store or request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |
 
 `send_again` also accepts an optional `preview_token` (see the preview below): when it is given and the
-request, its pack or its connection changed since that preview, the call is `409` `preview_stale`; when it is absent nothing is
+request, its pack or its connection's settings (revision) changed since that preview, the call is `409` `preview_stale`; when it is absent nothing is
 checked. A `preview_token` with any other action is `400` `bad_body`.
 
 Audited as `outbound.request.resolve`. See the [operator runbook](../outbound-runbook.md).
@@ -14934,10 +14934,10 @@ Audited as `outbound.request.resolve`. See the [operator runbook](../outbound-ru
 #### `GET /api/v1/outbound/requests/{id}/preview`
 
 What the next send of a request would be, as the sender would build it now, without sending anything and
-without opening a credential. The request must be `dead` or `needs_resolution` (another state is `409`
+without opening a credential. It runs the sender's connection and pack checks and renders the request; it does not run the submitter's re-authorisation, spacing, the circuit breaker, quota, the credential or the transport checks, so a send of a request that passes can still be refused or held. The request must be `dead` or `needs_resolution` (another state is `409`
 `wrong_state`). **Permission:** `OutboundRequest:Write` (not `Read`: the preview shows rendered values that
 the read views never show); no MFA step-up and no same-site check, because it changes nothing. A service-scoped
-token, an engine principal and an MCP-tier token are refused with `403`. A preview writes no audit row, except the `outbound.request.preview` denied row that an engine principal's refused call writes. `data` is:
+token, an engine principal and an MCP-tier token are refused with `403`. A preview writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row that an engine principal's refused call writes; a caller refused by the permission gate gets the standard `auth.permission_required` denied row (`auth.approval_required` for a supervised MCP-tier token) (over MCP the call writes the generic `mcp.preview_outbound_request` row). `data` is:
 
 | Field | Meaning |
 |---|---|
@@ -14950,7 +14950,7 @@ token, an engine principal and an MCP-tier token are refused with `403`. A previ
 | `body_shown` | `false` when a personal variable's stand-in was refused by its own bounds: `body` is then empty and `url` shows the host only |
 | `masked` | the names of the personal variables shown as a stand-in (`[personal]`, `0` or `false`, by type); a personal value is never shown |
 | `paused` | `true` when the connection is paused: a replay is accepted and waits until the connection is resumed |
-| `preview_token` | 32 hexadecimal characters; pass it to the replay (required) or to `send_again` (optional). It changes when the request's variables, its pack, its connection or the generation changes |
+| `preview_token` | 32 hexadecimal characters; pass it to the replay (required) or to `send_again` (optional). It changes when the request's variables, its attempt or generation, its pack or its connection's settings (revision) changes; pausing or resuming the connection does not change it |
 
 `body` and `url` are built from the variables the submitter gave: treat them as data. Every response is
 `Cache-Control: no-store, private`.
@@ -14963,7 +14963,7 @@ token, an engine principal and an MCP-tier token are refused with `403`. A previ
 | `404` | no such request (`not_found`) |
 | `409` `wrong_state` | the request is not `dead` or `needs_resolution` |
 | `409` `payload_expired` | the request's variables were removed 30 days after it ended |
-| `422` `not_replayable` | a send would be refused as it stands; the remediation names the fixed refusal token (`connection_removed`, `definition_not_allowed`, `definition_not_shipped`, `pack_changed`, `connection_invalid`, `render_fault` or `prepare_failed`). A paused connection is not a refusal |
+| `422` `not_replayable` | the request fails a check the preview runs; the remediation names the fixed refusal token (`connection_removed`, `definition_not_allowed`, `definition_not_shipped`, `pack_changed`, `connection_invalid`, `render_fault` or `prepare_failed`). A paused connection is not a refusal |
 | `503` | the request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |
 
 #### `POST /api/v1/outbound/requests/{id}/replay`
@@ -14996,9 +14996,9 @@ nothing. A replay counts toward the queue limits as a submit does.
 | `409` `attempt_mismatch` | `expected_attempt_no` is not the request's current attempt number |
 | `409` `payload_expired` | the request's variables were removed 30 days after it ended: submit a new request |
 | `409` `effect_unknown` | an earlier attempt may have reached the vendor: the request is not replayed |
-| `409` `preview_stale` | the request, its pack or its connection changed since the preview: preview again |
+| `409` `preview_stale` | the request, its pack or its connection's settings (revision) changed since the preview: preview again |
 | `413` | the body is over 4 KiB |
-| `422` `not_replayable` | a send would be refused as it stands; the remediation names the refusal token, as for the preview |
+| `422` `not_replayable` | the request fails a check the preview runs; the remediation names the refusal token, as for the preview |
 | `429` `queue_full` | the queue is at a limit a submit also meets: `Retry-After: 30` and `retry_after_ms: 30000` |
 | `503` | the audit store or request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000`; nothing was changed |
 
@@ -17675,7 +17675,7 @@ curl -s -X POST https://yuzu.example.com/login/mfa/stepup \
 
 #### Step-up envelope on high-risk endpoints
 
-A fresh MFA proof is required on 52 named high-risk routes (listed below; 50 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 51 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
+A fresh MFA proof is required on 52 named high-risk routes (listed below; 50 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 52 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
 
 Other outcomes of that check:
 

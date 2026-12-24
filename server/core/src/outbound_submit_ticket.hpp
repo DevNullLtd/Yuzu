@@ -152,7 +152,8 @@ inline constexpr std::string_view kOperatorSubjectHeader = "outbound_operator v1
 /// present or absent and a length in bytes; `preview_token` appears as present or absent. The
 /// ticket binds the exact bytes of all three through one SHA-256 digest line, so a call that
 /// changes any of them does not match (a call with another preview token is another approval). A
-/// subject of a call with no preview token is the text it had before the token existed.
+/// call with no preview token adds no token field to the binding and no `preview_token` line to
+/// the subject.
 /// `approval_id` is control-plane and is not part of the subject. Deterministic: the same arguments
 /// give the same text. nullopt when `arguments` is not an object or the digest provider fails.
 [[nodiscard]] std::optional<std::string>

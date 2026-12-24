@@ -111,17 +111,18 @@ metrics, and the reference is not written to the audit row.
   (supervised tier). It counts toward the queue limits as a submit does.
 - **Preview first.** `GET /api/v1/outbound/requests/{id}/preview` (MCP `preview_outbound_request`) shows
   what the next send would be: method, URL, headers and body, the generation, and a `preview_token`. A
-  replay must carry that token and the attempt number you read (`expected_attempt_no`). A request, pack
-  or connection that changed since the preview makes the replay `preview_stale`; read the preview again.
-  `send_again` accepts the token too, optionally.
+  replay must carry that token and the attempt number you read (`expected_attempt_no`). A change to the request, its pack or its connection's settings (revision) since the preview makes the replay `preview_stale`; read the preview again. Pausing or resuming the connection does not.
+  `send_again` accepts the token too, optionally. The preview runs the sender's connection and pack checks and renders the request; it does not run the submitter's re-authorisation, spacing, the circuit breaker, quota, the credential or the transport checks, so a send of a request that passes can still be refused or held.
 - **What a preview hides.** Personal values are replaced by a stand-in and listed by name in `masked`;
   there is no way to show them. The header that would carry the credential is listed by name with the
-  value `[credential]`. A preview opens no credential, sends nothing and writes no audit row, except the denied row that an engine principal's refused call
-  writes. It needs
+  value `[credential]`. A preview opens no credential, sends nothing and writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row
+  that an engine principal's refused call writes. Over MCP the generic `mcp.preview_outbound_request`
+  row is written as for any MCP call, and over REST a refused permission writes the standard
+  `auth.permission_required` row (`auth.approval_required` for a supervised MCP-tier token). It needs
   `OutboundRequest:Write`, because it shows rendered values the read views never show.
 - **What a replay refuses.** A request that is not `dead` (`wrong_state`); one whose variables were removed
   30 days after it ended (`payload_expired`); one an earlier attempt of which may have reached the vendor
-  (`effect_unknown`); one that a send would refuse again, for example because its connection was removed or
+  (`effect_unknown`); one that fails a check the preview runs, for example because its connection was removed or
   its pack changed (`not_replayable`, naming the cause); a full queue (`queue_full`).
 - A replay sends the stored variables: it cannot correct them. To send different values, submit a new
   request with a new caller key.

@@ -174,7 +174,8 @@ struct ResolutionRefusal {
         return fault(409, "the request's data was removed when its retention period ended, so it "
                           "cannot be sent again; submit a new request");
     case ResolutionError::PreviewStale:
-        return fault(409, "the request or its connection changed after the preview was made; read "
+        return fault(409, "the request, its pack or its connection's settings (revision) changed "
+                          "after the preview was made; read "
                           "the preview again and replay with the new preview_token");
     case ResolutionError::NotReplayable:
         return fault(422, "read the preview of the request, correct what it names, then read the "
