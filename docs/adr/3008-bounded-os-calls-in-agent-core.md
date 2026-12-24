@@ -98,7 +98,7 @@ call together.
   closes the duplicate (D3): closing one can block for as long as the operation that holds the object
   (a pipe or a socket with a read pending, a file another process locked), which the agent cannot bound.
   That was measured on duplicates of a probe program's own handles, with the longest wait ending when the
-  owning process ended; it was not measured on a duplicate the reader made. The listing's worker
+  owning process ended; on a duplicate the reader made, a pipe end with a read pending kept exactly one parked probe through four listings of the process in a row: the first listing parked it, and the next three started no second probe (Measurement for `hash_open_descriptor`). The listing's worker
   releases the slot as usual. This is an exception to "at most one thread per function is ever
   abandoned" for this function only.
 - Update (2026-12-18, ADR-3012): `hash_open_descriptor` on Windows runs one more kind of job on that
@@ -109,7 +109,7 @@ call together.
   the parked threads and the asks in flight are counted together under the registry's lock, so two lanes
   cannot park past the cap. The stall wait `kDescriptorReopenStall` is 1000 ms and is held under
   `kDescriptorHashBaseDeadline` by a `static_assert`, so a reopen that does not answer reads `stalled`, not a
-  driver timeout; it has not yet been measured alone (D6). A handle with the same process id, creation stamp and
+  driver timeout; the reopen is bounded by the measurement below (D6). A handle with the same process id, creation stamp and
   value as one a parked probe holds is not duplicated again and reads `stalled`; another value of the same object
   is duplicated, compared with the parked probes' duplicates on the probe thread and closed there, and reads
   `stalled` when a stuck probe holds that object. The exception above covers this function too.
@@ -574,7 +574,7 @@ distinct change times. Whole-second rule on a loop-mounted ext3 image: a 1 MiB f
 read `changed` three times out of three.
 
 macOS (Apple M4, 10 cores, 32 GiB, macOS 27.2.1, unoptimised debug build, run unprivileged, file warm in the page cache, 10 calls per size on a quiet host): worst healthy call 14.1 ms for 1 MiB, 907.5 ms for 64 MiB and 7141 ms for 512 MiB (about 72 MB/s); each deadline is at least 18 times the worst.
-Windows: the healthy call times for 1 MiB, 64 MiB and 512 MiB and the reopen alone are not measured; the Windows deadlines rest on the Linux and macOS rates; any figure is for the token the run used, and LocalSystem and a service account are not measured.
+Windows (2026-12-24, one Windows 11 host, OS build 26300.10251, an NTFS volume on an NVMe SSD, MSVC debug build, idle, the files written just before the call so the pages were cached, a fresh file and no action token for every call, `descriptor_hash_deadline(size)` as the deadline; a throwaway case not committed, run under three tokens: an elevated administrator, LocalSystem and the virtual service account `NT SERVICE\YuzuAgent`): a 1 KiB file (the whole call: hand-off, duplicate, reopen, one block) took at most 17.1, 22.0 and 17.1 ms; a 1 MiB file took at most 29.9, 29.9 and 33.3 ms; a 64 MiB file at most 926.0, 1060.3 and 967.4 ms; a 512 MiB file at most 8697.5, 8017.6 and 7371.7 ms (15, 15, 5 and 3 calls per size and token; every call answered `ok`). The worst 512 MiB call is about 59 MiB/s. Against the worst of the three tokens the four ratios are: base deadline 2000 ms over the slowest 1 MiB call, 60 times; the 18 s deadline of 64 MiB over its slowest call, 17 times; the 130 s ceiling over the slowest 512 MiB call, 14.9 times; the floor rate of 4 MiB/s is 6.8 percent of the slowest measured rate; `kDescriptorReopenStall` (1000 ms) over the slowest whole 1 KiB call, which holds the reopen, 45 times. Each is past the margin D6 asks for, so no constant changes. The reopen alone is not timed apart from the call, so the last ratio is a lower bound on the stall's margin. A cold file, a spinning disk and a loaded volume are not covered. The kind of handle was a pipe end with a read pending on another thread in the same process: the first listing took 278 to 285 ms and parked one probe, and three further listings took 20 to 25 ms each, reported that handle as an unreadable `other` row and left the parked count at one, so a listing that finds a handle already parked starts no second probe, under all three tokens.
 Stamp resolution on APFS: 20,000 same-size rewrites gave 20,000 distinct modification times and 20,000 distinct change times, the smallest step 1166 ns. On NTFS it is not measured.
 
 D6 needs `kDescriptorHashBaseDeadline` to be at least four times the slowest healthy 1 MiB call, the floor rate at most a
