@@ -56,12 +56,13 @@ and resume have no body and must still send `Content-Length: 0`.
 | `host` | required | required |
 | `port` | default 443 | required |
 | `path_prefix` | default `""` | required |
-| `auth_scheme` (`none`, `basic`, `bearer_static`, `api_key_header`) | required | required |
+| `auth_scheme` (`none`, `basic`, `bearer_static`, `api_key_header`, `oauth2_client_credentials`) | required | required |
 | `api_key_header` | required for `api_key_header`, otherwise absent | same |
+| `oauth` (object, see below) | required for `oauth2_client_credentials`, otherwise absent | same |
 | `allowed_definitions` (list of `{pack, definition_id}`) | default `[]` | required |
 | `quota_group` | default `""` | optional; leaving it out sets it to `""` |
 | `revision` | not accepted | required |
-| `credential` (`{secret, user?}`) | required unless `none` | optional |
+| `credential` (`{secret, user?}`) | required unless `none`; for `oauth2_client_credentials` `user` is the client id and is required | optional |
 
 Unknown fields and duplicate keys are refused. The rules for each value are in
 [outbound-connections.md](../outbound-connections.md). Example:
@@ -78,7 +79,53 @@ Unknown fields and duplicate keys are refused. The rules for each value are in
 ```
 
 The credential is write-only. A replace that omits it keeps the stored one, which is allowed only
-when host, port, path prefix, scheme and key header are unchanged; `none` drops it.
+when host, port, path prefix, scheme and key header (and, for `oauth2_client_credentials`, the token
+host, token port and token path) are unchanged and, for `oauth2_client_credentials`, `client_auth`
+does not move to `basic`; `none` drops it.
+
+### OAuth 2.0 client credentials
+
+With `auth_scheme` `oauth2_client_credentials`, Yuzu fetches an access token from a token endpoint
+and sends it as a bearer token ([how it works](../outbound-connections.md#oauth-20-client-credentials)).
+The client id is the credential's `user` and the client secret its `secret`. The `oauth` object
+names the token endpoint:
+
+| `oauth` key | Rule |
+|---|---|
+| `token_path` | required; a path that starts with `/`, no query, at most 1024 bytes |
+| `token_host` | optional; default the connection's `host`. The stored value is always explicit |
+| `token_port` | optional; default 443 |
+| `client_auth` | required; `basic` or `form` |
+| `scope` | optional; space-separated scope tokens, at most 256 bytes |
+| `extra_fields` | optional; at most 8 `{name, value}` pairs of public constants, sent as extra form fields |
+
+Unknown keys inside `oauth` are refused, as is an `oauth` object on any other scheme or a missing
+one on this scheme. With `basic`, the client id and secret may hold only `A-Z a-z 0-9 - . _ ~`; use
+`form` for any other character. **Extra fields are stored and returned in the clear: never put a
+secret in one.** The names the server reserves are listed in
+[outbound-connections.md](../outbound-connections.md#oauth-20-client-credentials).
+
+```json
+{
+  "slug": "ticketing_oauth",
+  "host": "api.example.com",
+  "auth_scheme": "oauth2_client_credentials",
+  "oauth": {
+    "token_path": "/oauth/token",
+    "client_auth": "basic",
+    "scope": "tickets.write"
+  },
+  "allowed_definitions": [],
+  "credential": { "user": "client-id", "secret": "..." }
+}
+```
+
+A read and a write reply return the same `oauth` object (with explicit `token_host` and
+`token_port`) for this scheme. They never return the client id, the client secret or an access
+token. Yuzu makes no token call when a connection is created or changed; the first token call is
+made when a request for the connection is first sent, so a wrong client id or token path shows as a
+held request ([runbook](../outbound-runbook.md#the-token-endpoint-refuses-or-is-down)), not as an
+error on the write.
 
 `quota_group` names the vendor account that connections share. It is empty (the connection stands
 alone) or a lower-case letter followed by up to 63 lower-case letters, digits or underscores; any
@@ -99,7 +146,8 @@ credential and moves the revision like any other replace. Limits to know when yo
   connections has only the throttle hold and no request budget.
 
 A read and a write reply return `id`, `slug`, `host`, `port`, `path_prefix`, `auth_scheme`,
-`api_key_header`, `quota_group` (`""` when none), `has_credential`, `paused`, `revision`,
+`api_key_header`, `quota_group` (`""` when none), `oauth` (for `oauth2_client_credentials` only),
+`has_credential`, `paused`, `revision`,
 `allowed_definitions` (each with
 `available`, false once this build no longer ships it), `created_at` and `updated_at` (seconds since
 the epoch). No secret, user name or sealed value is returned. If a write was stored but cannot be
@@ -110,7 +158,8 @@ connection again. Pause and resume do not move it.
 
 ### The host check
 
-When a connection is created, or a replace changes its host, the host must be public:
+When a connection is created, or a replace changes its host (or, for `oauth2_client_credentials`, its
+token host), the host must be public:
 
 - an IP literal is judged as written;
 - a DNS name is looked up once (at most three seconds, at most four such lookups at a time) and is
@@ -118,7 +167,7 @@ When a connection is created, or a replace changes its host, the host must be pu
   address or class was refused.
 
 A server with no working name resolution cannot create a connection to a named host. A replace that
-keeps the host, and pause, resume and delete, look nothing up. **The check is advisory**: it catches
+keeps the host (and the token host), and pause, resume and delete, look nothing up. **The check is advisory**: it catches
 mistakes and obvious internal names when a connection is written. A name can resolve differently
 later; a sender must judge every address again when it sends.
 
@@ -126,7 +175,7 @@ later; a sender must judge every address again when it sends.
 
 | Status | When |
 |---|---|
-| `400` | a bad body or value, an unknown definition, a changed slug, a missing credential, a refused destination |
+| `400` | a bad body or value, an unknown definition, a changed slug, a missing credential, a refused destination, `oauth` settings that do not fit the scheme or fail their rules |
 | `401` | not authenticated, or MFA step-up required |
 | `403` | missing permission, service-scoped or MCP-tier token, cross-site cookie write |
 | `404` | no such connection |
@@ -137,9 +186,9 @@ later; a sender must judge every address again when it sends.
 ## MCP
 
 `list_outbound_connections` and `get_outbound_connection` only. Each returns `id`, `slug`,
-`paused`, `auth_scheme`, `origin` (scheme, host and port), `quota_group` and `allowed_definitions`.
-No path prefix,
-header name, `has_credential` or credential. MCP has no tool that creates, changes, pauses or deletes
+`paused`, `auth_scheme` (which may be `oauth2_client_credentials`), `origin` (scheme, host and port),
+`quota_group` and `allowed_definitions`. No path prefix, header name, `has_credential`, token
+endpoint or credential. MCP has no tool that creates, changes, pauses or deletes
 a connection (recorded in the ADR-1005 exception ledger).
 
 ## Audit
@@ -151,8 +200,10 @@ destination or id before that writes one `denied` or `failure` row; the permissi
 step-up gates write their own rows, and a `413` or a store that is not open writes none. The detail
 of an attempted or success row holds the correlation id, slug, destination origin with a
 fingerprint of the full URL, scheme name, whether the credential was set, kept or absent, the number
-of definitions, the quota group (`quota_group=<name>`, empty when there is none) and, on a replace, up to eight added and eight removed. It never holds a secret, a
-user name or the path prefix in clear. If a success row is lost the reply keeps its status, with
+of definitions, the quota group (`quota_group=<name>`, empty when there is none) and, on a replace, up to eight added and eight removed. For an
+`oauth2_client_credentials` connection it also holds the token endpoint's origin with a fingerprint
+of its full URL and the client authentication style. It never holds a secret, a user name, the path
+prefix in clear, a scope or an extra field. If a success row is lost the reply keeps its status, with
 `Sec-Audit-Failed: true` and `audit_persisted: false`. Successful REST reads write no row; each MCP
 call writes its `mcp.<tool>` row.
 
@@ -161,7 +212,12 @@ call writes its `mcp.<tool>` row.
 - Public HTTPS destinations only; no private-network approval and no proxy.
 - The host check at write time is advisory, as above.
 - No MCP create or replace, and API tokens skip MFA.
-- No test call. Requests are submitted through [outbound requests](outbound-requests.md).
+- No test call. Requests are submitted through [outbound requests](outbound-requests.md). This
+  includes the token call of an `oauth2_client_credentials` connection, which is made when a request
+  is first sent.
+- OAuth access tokens are held in the server's memory only, per connection and per process; a
+  restart or a change of leader costs one token call per connection (see
+  [OAuth 2.0 client credentials](../outbound-connections.md#oauth-20-client-credentials)).
 - **The plaintext credential stays in memory after a write.** A create or replace body arrives as
   the HTTP library's request buffer, which the server does not wipe, and the JSON parser may have
   copied it while reading. The server copies the user name and secret into wiping buffers and zeroes

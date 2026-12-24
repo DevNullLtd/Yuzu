@@ -330,6 +330,7 @@ TEST_CASE("T-SWEEP auth scheme: every scheme injects", "[outbound_injection]") {
         {AuthScheme::Basic, 1, "Authorization", "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="},
         {AuthScheme::BearerStatic, 1, "Authorization", "Bearer open-sesame"},
         {AuthScheme::ApiKeyHeader, 1, "X-Service-Key", "open-sesame"},
+        {AuthScheme::OAuth2ClientCredentials, 1, "Authorization", "Bearer open-sesame"},
     };
     static_assert(std::size(want) == static_cast<std::size_t>(AuthScheme::kCount));
     const auto failed = yuzu::server::outbound::test::sweep_failures<AuthScheme>([&](AuthScheme s) {
@@ -354,6 +355,10 @@ TEST_CASE("T-AUTH auth scheme: refusals per scheme", "[outbound_injection]") {
     check_refused(AuthScheme::Basic, "a", "", "", Fault::BadCredentialBytes);
     // BearerStatic: a space in the secret.
     check_refused(AuthScheme::BearerStatic, "", "a b", "", Fault::BadCredentialBytes);
+    // OAuth2ClientCredentials: the access token is the secret, and a space or an empty token is
+    // refused like a bearer secret.
+    check_refused(AuthScheme::OAuth2ClientCredentials, "", "a b", "", Fault::BadCredentialBytes);
+    check_refused(AuthScheme::OAuth2ClientCredentials, "", "", "", Fault::BadCredentialBytes);
     // ApiKeyHeader: a reserved name.
     check_refused(AuthScheme::ApiKeyHeader, "", "k", "Authorization", Fault::BadHeaderName);
     // None refuses nothing, whatever it is given.
@@ -415,6 +420,9 @@ TEST_CASE("T-AUTH a credential whose header value is over kMaxHeaderValueBytes i
     };
     accepted(AuthScheme::BearerStatic, "", a(4089), "", 4096);
     check_refused(AuthScheme::BearerStatic, "", a(4090), "", Fault::BadCredentialBytes);
+    // An access token: "Bearer " and the token, the same limit.
+    accepted(AuthScheme::OAuth2ClientCredentials, "", a(4089), "", 4096);
+    check_refused(AuthScheme::OAuth2ClientCredentials, "", a(4090), "", Fault::BadCredentialBytes);
     accepted(AuthScheme::ApiKeyHeader, "", a(4096), "X-Service-Key", 4096);
     check_refused(AuthScheme::ApiKeyHeader, "", a(4097), "X-Service-Key",
                   Fault::BadCredentialBytes);

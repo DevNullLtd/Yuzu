@@ -80,8 +80,8 @@
     }
   ],
   "caveats": [
-    "**`indexing|state|active` means the store is open and inside its budget.** It does not say the baseline has finished: the walk and the digest pass run in the background and only while the device is not busy, and the entry count grows as slices commit. A volume reads `building` for the baseline, `reconciling` for the length of every later pass (once a day, 24 hours after the last pass ended) and `current` only after a pass that ended with nothing left out (no gap, failed, evicted or unadmitted row, no directory marked for removal); `current` does not say the index holds a name created after the pass listed its directory. Files waiting for a hash make an answer partial and never change a state. No action returns the state or the verdict in this build; the agent log carries the verdict each time a digest pass ends, and the change feed that would keep the index current is not part of this plugin.",
-    "**The switch is local to the device.** `enabled=false` stops index writes, the walk, the hashing and maintenance on that device only, from its next step: nothing is stored after it, but a file already being hashed is read on to its end or its deadline (up to about an hour) and holds the worker, budget eviction included, until then. The server kill switch (`PUT /api/v1/plugin-config/imprint/kill-switch?action=configure`) stops the server sending `configure`; it does not turn the index off.",
+    "**`indexing|state|active` means the store is open and inside its budget.** It does not say the baseline has finished: the walk and the digest pass run in the background and only while the device is not busy, and the entry count grows as slices commit. A volume reads `building` for the baseline, `reconciling` for the length of every later pass (once a day, 24 hours after the last pass ended) and `current` only after a pass that ended with nothing left out (no gap, failed, evicted or unadmitted row, no directory marked for removal); `current` does not say the index holds a name created after the pass listed its directory. Files waiting for a hash make an answer partial and never change a state. `status` returns the indexing state, each volume's state with the scopes it does not cover and a `coverage` row that reads complete or partial; the agent log also carries the verdict each time a digest pass ends. The change feed that would keep the index current is not part of this plugin.",
+    "**The switch is local to the device.** `enabled=false` stops index writes, the walk, the hashing and maintenance on that device only, from its next step: nothing is stored after it, and a file being hashed ends at its next read (a read stalled in the operating system is left behind after the agent's give-up grace). The server kill switch (`PUT /api/v1/plugin-config/imprint/kill-switch?action=configure`) stops the server sending `configure`; it does not turn the index off.",
     "**Only proven corruption moves the store.** A store that fails the integrity check or is not a database is set aside beside itself as `imprint.db.corrupt-<time>` and an empty store is built. Any other open failure (busy, I/O, permission, cannot open) fails closed and moves nothing.",
     "**The budget evicts and does not restore.** A budget under 64 MiB is stored, stops admission (the baseline stores nothing) and still evicts to the budget: the state reads `disabled_budget_too_small` until the budget is raised, and at 16 MiB or less (0 included) every directory below a volume root is evicted. Lowering the budget evicts the coldest directories first, and raising it again does not bring them back. `enabled=false` is how to stop indexing and keep the index.",
     "**What the walk cannot see or does not walk.** A stamp is a file's identity, size and times: a file rewritten after its digest was recorded keeps the old digest until a pass over its volume lists it again, a day after the last pass ended plus the time the pass takes to reach it. The walk is not a snapshot: a name created behind a pass's position (between two slices, or between two pages of a directory) can be missing from the index until the next pass, and a name removed behind it stays until then. A file is told unchanged by its device, file id, creation time where the filesystem reports one (Linux through `statx`, macOS always, Windows from the file's basic information) and its size, modification time and change time; where there is no creation time the answer rests on the id and the times alone (`times_only`), and a file replaced by another that took the same id, size and times is not told apart. A listing or stamp that does not answer in its deadline drops its slice and the walk position stands; at the third deadline passed in a row the slice is kept with a `failed` coverage row for what did not answer, and the walk goes on. A call that never returns holds up its own volume only, until it returns or the agent restarts (on Windows each volume has a second slot for the handle hash, so a file read that never returns holds up its own volume's hashing only); a mount table read or volume list that never returns stops the whole walk. A shutdown ends the wait for a stalled listing, stamp, hash, mount table read or free-space probe within two seconds. The store's own calls wait for the store lock and run their statements under a 30 s deadline (the integrity check of an open under 120 s plus 120 s for each GiB of the file); a stop that arrives while `init` opens the store waits for the open, because the integrity check is not interrupted. A system call that itself blocks inside SQLite or the file system, the file checks of an open and the close of the store are not bounded. Merging coverage rows at their ceiling also removes the parent's remaining names; the next pass lists them again and stores what the budget admits. A directory is listed again from its start by each slice that works in it, and a directory that lost many names is cleared one batch (at most 500 names) a slice. The FAT family and, on Windows, any volume that is not NTFS have no stable file ids; a Windows drive that is not fixed is not walked, and a Windows volume reached only through a folder has no volume row (the volume that holds the folder carries one `excluded` row for it); a plan holds at most 64 volumes in byte order of the mount path, and on a Linux or macOS device with more, the rest are not walked and the first volume walked carries one `plan_partial` gap row; a mount table the reader cannot read whole (more than 16,384 mounts) is not walked, and a volume it does not name is not reported detached; a filesystem that reports no creation time for a volume's root cannot show that the volume was replaced by another at the same mount point. A Windows placeholder row carries no size and no time, because the file is never opened, and a file whose hash timed out stays pending and is retried by the hourly rule. A stored name that names another object by the time its file is hashed (a file replaced by a rename-save or a package update) stays pending as `identity_mismatch` and is not read; the next pass over its volume lists the name and stores the other object. On Windows a junction and a file symbolic link at a file's name are both `link`. The pass length on a large volume, the store-call deadline on a default-budget store and the deadlines on a rotating disk and on a Windows cold cache are unmeasured."
@@ -92,7 +92,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Reads or sets Imprint's local switch, byte budget and excluded directories on a device. With no parameter it changes nothing and answers the current settings, the indexing state, the store's size and its entry count. With one or more parameters it checks every one first; if any is malformed the call stops with exit code 1 and an error| line and none of the request is stored. Otherwise all of them are stored together and the maintenance worker is woken. Imprint is on by default, and with the switch on the device walks its local volumes and hashes their files by itself, yielding to the device's load. Setting enabled to false stops all index writes, walking, hashing and maintenance on that device (the indexing state reads off); nothing is stored after it, but a file already being hashed is read on to its deadline (up to about an hour) and holds maintenance until then. The store file and its contents stay on disk. Lowering budget_bytes below what the store holds makes the next maintenance passes evict the coldest directories until the store fits; the state reads budget_reduction_pending until it does, and evicted entries are not restored by raising the budget again. A budget under 67108864 (64 MiB) is accepted, stops admission and reads disabled_budget_too_small; the store is still trimmed to it, so at 16777216 (16 MiB) or less every directory below a volume root is evicted, and enabled=false is how to stop indexing and keep the index. If the store could not be opened the call answers an error| line (store_unavailable) and exit code 1.",
+      "description": "Reads or sets Imprint's local switch, byte budget and excluded directories on a device. With no parameter it changes nothing and answers the current settings, the indexing state, the store's size and its entry count. With one or more parameters it checks every one first; if any is malformed the call stops with exit code 1 and an error| line and none of the request is stored. Otherwise all of them are stored together and the maintenance worker is woken. Imprint is on by default, and with the switch on the device walks its local volumes and hashes their files by itself, yielding to the device's load. Setting enabled to false stops all index writes, walking, hashing and maintenance on that device (the indexing state reads off); nothing is stored after it, and a file being hashed ends at its next read (a read stalled in the operating system is left behind after the agent's give-up grace). The store file and its contents stay on disk. Lowering budget_bytes below what the store holds makes the next maintenance passes evict the coldest directories until the store fits; the state reads budget_reduction_pending until it does, and evicted entries are not restored by raising the budget again. A budget under 67108864 (64 MiB) is accepted, stops admission and reads disabled_budget_too_small; the store is still trimmed to it, so at 16777216 (16 MiB) or less every directory below a volume root is evicted, and enabled=false is how to stop indexing and keep the index. If the store could not be opened the call answers an error| line (store_unavailable) and exit code 1.",
       "display_name": "Configure Imprint",
       "execute_roles": [
         "endpoint-admin"
@@ -155,7 +155,7 @@
       },
       "default": null,
       "definition_id": "crossplatform.imprint.configure",
-      "description": "\"true\" (default) keeps Imprint on; \"false\" stops every index write and all maintenance on the device, except that a file already being hashed is read on to its deadline (up to about an hour) and holds maintenance until then. Valid: \"true\" | \"false\".\n",
+      "description": "\"true\" (default) keeps Imprint on; \"false\" stops every index write and all maintenance on the device. A committed change to it, and a shutdown, set the cancel flag of the step in flight: a hash ends at its next read, and a read stalled in the operating system is left behind after the agent's give-up grace. Valid: \"true\" | \"false\".\n",
       "name": "enabled",
       "required": false,
       "type": "string"
@@ -246,7 +246,7 @@
       },
       "default": null,
       "definition_id": "crossplatform.imprint.find",
-      "description": "Optional, \"true\" or \"false\" (default \"false\"). With \"true\" the device reads each file the index holds under a digest asked for again before it reports the file, under the same bounds, the same exclusions and the same load rules as the index's own hashing, within the same 30 seconds of the lookup's 60. A file read again to the digest it was found under is a match row marked verified; any other is an unverified row naming why, with no size, and the coverage row reads partial. A file that is read again returns to waiting for a hash until the device has hashed it and, if the lookup is cut short, until the device's own pass does. Any other value is refused with a find row reading invalid and bad_rehash, before the store is read.\n",
+      "description": "Optional, \"true\" or \"false\" (default \"false\"). With \"true\" the device reads each file the index holds under a digest asked for again before it reports the file, under the same bounds, the same exclusions and the same load rules as the index's own hashing, within the same 30 seconds of the lookup's 60. A file read again to the digest it was found under is a match row marked verified; any other is an unverified row naming why, with no size, and the coverage row reads partial. A file that is read again returns to waiting for a hash until the device has hashed it. When the lookup is cut short, the file it ended on is hashed at the worker's next free step; at most 32 such files are held, a file beyond that waits for the device's own pass, and a restart leaves them to the pass. Any other value is refused with a find row reading invalid and bad_rehash, before the store is read.\n",
       "name": "rehash",
       "required": false,
       "type": "string"
@@ -321,6 +321,7 @@
           "values": [
             "match",
             "unverified",
+            "resume",
             "volume",
             "gap",
             "volumes_dropped",
@@ -331,7 +332,7 @@
           ]
         },
         {
-          "description": "match and unverified: the SHA-256 of the file, 64 lower-case hex digits. volume: the mount point. gap: the scope not covered. volumes_dropped and gaps_dropped: how many rows were left out. not_indexed: other_streams, the content streams beside the default data stream that filesystems on the device keep and the index does not hold. coverage: complete or partial. find: ok, invalid or failed.",
+          "description": "match, unverified and resume: the SHA-256 of the file (resume: of the digest it continues), 64 lower-case hex digits. volume: the mount point. gap: the scope not covered. volumes_dropped and gaps_dropped: how many rows were left out. not_indexed: other_streams, the content streams beside the default data stream that filesystems on the device keep and the index does not hold. coverage: complete or partial. find: ok, invalid or failed.",
           "example": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
           "name": "field_1",
           "platforms": [
@@ -343,7 +344,7 @@
           "values": null
         },
         {
-          "description": "match and unverified: the path of the file, with each byte outside well-formed printable UTF-8 and each % | \\ written as %XX; empty when the path does not fit a row, in which case at= finds it. volume: the filesystem type. gap: the reason. coverage: the reasons with their counts, or \"-\". find: the reason, a closed token, or \"-\".",
+          "description": "match and unverified: the path of the file, with each byte outside well-formed printable UTF-8 and each % | \\ written as %XX; empty when the path does not fit a row, in which case at= finds it. resume: empty. volume: the filesystem type. gap: the reason. coverage: the reasons with their counts, or \"-\". find: the reason, a closed token, or \"-\".",
           "example": "/srv/data/report-2026.pdf",
           "name": "field_2",
           "platforms": [
@@ -355,7 +356,7 @@
           "values": null
         },
         {
-          "description": "match: the size in bytes as stored. unverified: -. volume: the volume state. gap: entries=<n> or entries=unknown. find: digests=<n>.",
+          "description": "match: the size in bytes as stored. unverified and resume: -. volume: the volume state. gap: entries=<n> or entries=unknown. find: digests=<n>.",
           "example": "48213",
           "name": "field_3",
           "platforms": [
@@ -367,7 +368,7 @@
           "values": null
         },
         {
-          "description": "match: the time the file was hashed, in seconds since the epoch. unverified: -. volume: gen=<n>, the volume coverage generation. find: matches=<n>.",
+          "description": "match: the time the file was hashed, in seconds since the epoch. unverified and resume: -. volume: gen=<n>, the volume coverage generation. find: matches=<n>.",
           "example": "1763251200",
           "name": "field_4",
           "platforms": [
@@ -379,7 +380,7 @@
           "values": null
         },
         {
-          "description": "match and unverified: vol=<id>, the volume the file is on. volume: reconciled=<time>. find: unverified=<n>.",
+          "description": "match and unverified: vol=<id>, the volume the file is on. resume: -. volume: reconciled=<time>. find: unverified=<n>.",
           "example": "vol=1",
           "name": "field_5",
           "platforms": [
@@ -391,7 +392,7 @@
           "values": null
         },
         {
-          "description": "match and unverified: gen=<n>, the generation of that volume when the answer was read. volume: changed=<time>. find: cut=<n>, the digests whose last shown row carries more=1.",
+          "description": "match and unverified: gen=<n>, the generation of that volume when the answer was read. resume: -. volume: changed=<time>. find: cut=<n>, the digests whose last shown row carries more=1, a resume row counted.",
           "example": "gen=3",
           "name": "field_6",
           "platforms": [
@@ -403,7 +404,7 @@
           "values": null
         },
         {
-          "description": "match and unverified: at=<file row>.<path row>, the position of this name in the index, passed back as after= with that digest alone to read the names that follow it. find: unnamed=<n>, the match rows whose path is empty.",
+          "description": "match, unverified and resume: at=<file row>.<path row>, the position of this name (resume: the last row read) in the index, passed back as after= with that digest alone to read the names that follow it. find: unnamed=<n>, the match rows whose path is empty.",
           "example": "at=412.1",
           "name": "field_7",
           "platforms": [
@@ -415,7 +416,7 @@
           "values": null
         },
         {
-          "description": "match: indexed, the digest is the one the index stored, or verified, the device read the file again to that digest. unverified: why it could not (mismatch, unstable, unreadable, busy, timeout, volume_not_attached, scope_unavailable, excluded, budget, interrupted or not_running). find: volumes=<n>, the volume rows.",
+          "description": "match: indexed, the digest is the one the index stored, or verified, the device read the file again to that digest. unverified: why it could not (mismatch, unstable, unreadable, busy, timeout, volume_not_attached, scope_unavailable, excluded, budget, interrupted or not_running; not_running also answers a lookup posted to a closed queue). resume: excluded, an exclusion hid every row read. find: volumes=<n>, the volume rows.",
           "example": "indexed",
           "name": "field_8",
           "platforms": [
@@ -427,7 +428,7 @@
           "values": null
         },
         {
-          "description": "match and unverified: more=1 on the last shown row of a digest that has further stored names, else more=0. find: gaps=<n>, the gap rows.",
+          "description": "match and unverified: more=1 on the last shown row of a digest that has further stored names, else more=0. resume: more=1. find: gaps=<n>, the gap rows.",
           "example": "more=0",
           "name": "field_9",
           "platforms": [
@@ -885,7 +886,8 @@
       "changelog.d/20261214-imprint-baseline.added.md",
       "changelog.d/20261217-imprint-reconcile-coverage.added.md",
       "changelog.d/20261219-imprint-digest-lookup.added.md",
-      "changelog.d/20261221-imprint-windows-file-tag.added.md"
+      "changelog.d/20261221-imprint-windows-file-tag.added.md",
+      "changelog.d/20261222-imprint-followups.fixed.md"
     ],
     "definitions": [
       "content/definitions/imprint.yaml"
