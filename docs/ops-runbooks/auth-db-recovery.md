@@ -563,10 +563,13 @@ endpoints.
 
 ## Account lockout recovery
 
-An operator is locked out by failed-login lockout
-(`--auth-lockout-threshold`, default 5 within `--auth-lockout-window-secs`,
-default 900). The window auto-expires, so the first question is whether you
-need to act at all — waiting it out is the zero-risk path.
+An operator is locked out by failed-login lockout. There are two locks: one
+address locked out of one account (`auth.login_source_attempts`,
+`--auth-lockout-threshold`, default 5) and an account refusing the addresses it
+does not recognise (`auth.users`, `--auth-lockout-account-threshold`, default
+100), each for `--auth-lockout-window-secs` (default 900). The window
+auto-expires, so the first question is whether you need to act at all: waiting it
+out is the zero-risk path.
 
 **Preferred — admin API** (audited, no database access needed):
 
@@ -586,11 +589,20 @@ exists. This writes no audit row; record it in your change-management system, as
 # Inspect first.
 psql "$YUZU_POSTGRES_DSN" -c \
   "SELECT username, failed_login_count, locked_until, mfa_failed_count, mfa_locked_until FROM auth.users WHERE username = 'alice';"
-
-# Clear one account.
 psql "$YUZU_POSTGRES_DSN" -c \
-  "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, locked_until = NULL,
-   mfa_failed_count = 0, mfa_locked_until = NULL, mfa_last_attempt_at = NULL WHERE username = 'alice';"
+  "SELECT s.source, s.failed_count, s.locked_until, s.known_at FROM auth.login_source_attempts s
+   JOIN auth.users u ON u.id = s.user_id WHERE u.username = 'alice' ORDER BY s.source;"
+
+# Clear one account. The users UPDATE comes first: it takes the row lock every
+# write to the address rows is made under.
+psql "$YUZU_POSTGRES_DSN" <<'SQL'
+BEGIN;
+UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, locked_until = NULL,
+  mfa_failed_count = 0, mfa_locked_until = NULL, mfa_last_attempt_at = NULL WHERE username = 'alice';
+UPDATE auth.login_source_attempts SET failed_count = 0, locked_until = NULL
+  WHERE user_id = (SELECT id FROM auth.users WHERE username = 'alice');
+COMMIT;
+SQL
 ```
 
 Mass-unlock is a threshold-misconfiguration remedy only (e.g. someone deployed
@@ -598,33 +610,22 @@ Mass-unlock is a threshold-misconfiguration remedy only (e.g. someone deployed
 you will be back:
 
 ```bash
-psql "$YUZU_POSTGRES_DSN" -c \
-  "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, locked_until = NULL,
-   mfa_failed_count = 0, mfa_locked_until = NULL, mfa_last_attempt_at = NULL;"
+psql "$YUZU_POSTGRES_DSN" <<'SQL'
+BEGIN;
+UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, locked_until = NULL,
+  mfa_failed_count = 0, mfa_locked_until = NULL, mfa_last_attempt_at = NULL;
+UPDATE auth.login_source_attempts SET failed_count = 0, locked_until = NULL;
+COMMIT;
+SQL
 ```
 
-**Bulk unlock after an auth-store blip.** Before #5342 a login whose account
-row could not be read was answered as a wrong password and counted a lockout
-strike, so a Postgres blip during busy sign-in traffic could lock many
-legitimate accounts at once. A server on this release answers those logins
-`503` with no strike, but a wave of `auth.lockout.applied` audit rows clustered
-around a store outage can still happen (a server not yet upgraded, or
-automation retrying a stale password through the outage). Unlock only the
-accounts whose last failure falls inside the outage window, after confirming
-from the audit log that the window is right:
+To see which accounts have address locks:
 
 ```bash
-# Inspect: accounts locked by a failure inside the window (UTC).
 psql "$YUZU_POSTGRES_DSN" -c \
-  "SELECT username, failed_login_count, last_failed_login_at, locked_until FROM auth.users
-   WHERE locked_until > now()
-     AND last_failed_login_at BETWEEN '2026-10-04 09:00:00+00' AND '2026-10-04 09:20:00+00';"
-
-# Clear exactly those.
-psql "$YUZU_POSTGRES_DSN" -c \
-  "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, locked_until = NULL
-   WHERE locked_until > now()
-     AND last_failed_login_at BETWEEN '2026-10-04 09:00:00+00' AND '2026-10-04 09:20:00+00';"
+  "SELECT u.username, s.source, s.failed_count, s.last_attempt_at, s.locked_until
+   FROM auth.login_source_attempts s JOIN auth.users u ON u.id = s.user_id
+   WHERE s.locked_until > now() ORDER BY u.username, s.source;"
 ```
 
 Like the single-account fallback, this writes no audit row; record it. The
