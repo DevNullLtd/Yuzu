@@ -66,6 +66,17 @@ was given, never its value.
   still be in flight (its outcome unknown). Two accounts' requests for one record are not ordered against
   each other, because the key belongs to one account and one connection. Requests without an ordering key
   are not ordered at all.
+- **Always send a caller key with an ordering key.** Over MCP the caller key is mandatory. Over REST a
+  keyed submit without one is accepted, but if its answer is lost and you submit it again, the repeat
+  is a new request: it queues behind any later request of the key, so the vendor can see the work
+  twice and out of order. With a caller key the repeat answers the request already stored.
+- **The order is the order requests were stored.** A request's place is taken when its submit is stored.
+  Over MCP that is when the approved submit is stored, so the send order of a key is the order the
+  submits were approved, not the order they were proposed: if the approver approves the second ticket
+  first, the second request is sent first.
+- **The key belongs to the submitting account.** Tokens minted by one account share its keys, so two
+  integrations that use one account's tokens and the same ordering key on one connection are ordered
+  against each other (and one can hold up the other). A different account never shares the key.
 - **Waiting requests still expire.** A request held back by its key keeps its own lifetime (24 hours by
   default, at most 7 days) and ends `expired`, never sent, when it passes. A key that stays blocked loses
   its later requests.
@@ -81,7 +92,8 @@ was given, never its value.
 - **Cancel** ends a queued request (`pending` or `retry_wait`) before it is sent. A request that is
   being sent cannot be cancelled; wait for the attempt to finish. Cancel also ends a `dead` request that
   has an ordering key: that releases the key, so the requests waiting behind it can be sent. A `dead`
-  request without an ordering key cannot be cancelled.
+  request without an ordering key cannot be cancelled. To resubmit work whose earlier request ended `dead`
+  with an ordering key, cancel that request first: a new request on the same key queues behind it.
 - **Resolve** acts on a request in `needs_resolution` (the outcome is unknown). Choose `delivered`
   (you found the record in the vendor; give its reference if you have it), `send_again` or `abandon`.
   Every resolve names the attempt number you read (`expected_attempt_no`), so a request that has moved
@@ -148,6 +160,8 @@ leader and are dropped by a restart or a change of leader. The
 - A `dead` request with an ordering key keeps its row until an operator cancels it, and counts toward its
   submitter's own queue cap (2,500) until then. It does not count toward the global request cap or the
   body-byte cap, so one submitter's unreleased keyed `dead` requests fill only that submitter's own cap.
+  The worst case for one submitter is 2,500 held rows, each holding variable values of up to 262,144
+  bytes: up to 625 MiB of variable values.
 - One outbound pack ships ([ServiceNow](../outbound-servicenow-pack.md): create an incident, or create a
   normal change request; only normal changes are supported). Data leaves only when an account holding `OutboundConnection:Write`
   creates a connection that allows one of its definitions and a local account holding
@@ -169,7 +183,9 @@ key, connection, definition and payload digest) and its attempt records are kept
 deleted, 180 days after it ended. A request whose variable values were removed cannot be sent again.
 A request that has not ended is never changed or deleted, however old; a `dead` request that has an
 ordering key counts as not ended until an operator cancels it, and keeps its variable values and its row
-until then. For a request submitted with
+until then. So the variable values of a held request cannot be erased before its key is released: cancel
+the request, and the 30 and 180 day windows run from the cancel. No alert reports the age of a held
+key. For a request submitted with
 a caller key, a small record (the key, the payload digest, the final state and reason, the vendor
 reference and the request id) is kept for another 30 days after the request is deleted, so a repeat
 of the same key and payload within 210 days of the request ending returns the original answer.

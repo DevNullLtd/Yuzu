@@ -309,7 +309,9 @@ holds capacity until an operator cancels, resolves or abandons it. An unreleased
 `dead` request holds its submitter's share until an operator cancels it. A request that waits behind its
 key counts like any other queued request. A design limit: one submitter's unreleased keyed `dead`
 requests fill only that submitter's own cap, so the submitter is then refused `queue_full` until an
-operator releases some; the total number of such rows is bounded per submitter, not globally.
+operator releases some; the total number of such rows is bounded per submitter, not globally. The worst
+case is up to 2,500 held rows for each submitter, each holding variable values of up to 262,144 bytes
+(`kMaxVariablesBytes`), which is up to 625 MiB of variable values for one submitter.
 The cap check and the insert run under one advisory lock,
 so the cap is never exceeded by concurrent submits; the cost is that submits take turns, which is
 acceptable for the rate of an administrator-only queue. A submit that cannot get the lock or run

@@ -10499,7 +10499,8 @@ groups:
           description: >-
             One or more outbound requests ended dead in the last 15 minutes. A dead request is not
             sent again. Read them with GET /api/v1/outbound/requests?state=dead for the reason, then
-            decide whether to submit a new request.
+            decide whether to submit a new request. A dead request that has an ordering key holds
+            its key: a new request on that key queues behind it, so cancel the dead request first.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundRequestExpiredUnsent
@@ -10624,7 +10625,9 @@ groups:
         # gauge keeps its last value, so this rule may not fire for that. It overlaps YuzuLeaderNoLeader on purpose (that one says why, this
         # one says the effect); the runbook says to check leadership first. The due-age gauge
         # counts only due, unexpired work, so a paused connection or an authentication hold does
-        # not raise it.
+        # not raise it. A request held back by its ordering key is due and does raise it, until the
+        # key is released or the waiting request expires (a keyed dead request holds its key until
+        # an operator cancels it).
         expr: |
           max by (job) (yuzu_server_outbound_oldest_due_age_seconds) > 300
           and on (job)
@@ -10637,7 +10640,9 @@ groups:
           description: >-
             Outbound work has been due for {{ $value | printf "%.0f" }} seconds and nothing has been
             claimed for sending in 5 minutes. Check yuzu_server_leader_is_leader and
-            YuzuLeaderNoLeader first, then the server log for the sender.
+            YuzuLeaderNoLeader first, then the server log for the sender. If the leader and the
+            sender are healthy, look for a request held back by its ordering key (blocked_by on the
+            single get): a dead request that has an ordering key holds its key until it is cancelled.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundAuditOwed

@@ -216,7 +216,29 @@ them again in the order you want.
 A keyed `dead` request that nobody releases keeps its row and its variable values at any age and counts
 toward its submitter's own queue cap (2,500) and toward neither the global 10,000 nor the 64 MiB, so
 release them: a submitter with many unreleased keyed `dead` requests will see `queue_full` refusals for
-its own submits, and other submitters are not affected by them.
+its own submits, and other submitters are not affected by them. The worst case is bounded per submitter,
+not globally: up to 2,500 held rows for each submitter, each holding variable values of up to 262,144
+bytes, which is up to 625 MiB of variable values for one submitter. A submitter is a local account that
+holds `OutboundRequest:Execute`, so the number of submitters is small. No metric or alert reports the
+age of a held key. The variable values of a held request are never removed while its key is held; after
+the cancel, the 30 and 180 day retention windows run from the cancel.
+
+**A new request does not clear a held key.** A request submitted with the same ordering key, from the
+same account and on the same connection, queues behind the `dead` head and waits for it. To make the
+work go out, cancel the `dead` head first. Submitting another request is not the fix for a keyed `dead`
+head.
+
+**A removed connection.** The sender ends a request for a removed connection as `dead` when it claims it.
+For each keyed request that is claimed this way the `dead` request holds its key, and the next waiting
+request of the key is claimed after you cancel it and ends `dead` the same way, so clearing a key
+whose connection is gone takes one cancel for each waiting request of the key; waiting requests that
+you leave expire unsent.
+
+**A leader change.** A request that was being sent when its claim ran out (for example when the leader
+stopped) moves to `needs_resolution` if the send had started, and to `retry_wait` if it had not. If
+it was the head of a key and moved to `needs_resolution`, it holds the key: the requests behind it wait
+for your decision and end `expired` unsent if no one acts before their lifetime ends. No alert names a
+held key.
 
 ## Cancel
 
@@ -308,7 +330,8 @@ repository does either for you. Without the rules file, the metrics in
 starting points: change them in your copy of the file if your traffic differs.
 
 A request that ends `dead` is not sent again: read it, decide, and submit a new request with a new
-caller key if it should still happen. Every alert is a count or a gauge over all replicas of one
+caller key if it should still happen. If the `dead` request has an ordering key, cancel it first: a
+new request on the same key queues behind it ([A key is blocked](#a-key-is-blocked)). Every alert is a count or a gauge over all replicas of one
 server job; none names a request, a connection or a submitter. Read the requests themselves for
 the detail: `GET /api/v1/outbound/requests?state=<state>` (or `list_outbound_requests`), then
 `GET /api/v1/outbound/requests/{id}`.
@@ -349,7 +372,8 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
   ends (see [What the audit trail records](#what-the-audit-trail-records)).
 - **Do.** Decide whether the action still matters. If it does, fix the cause (a refused
   credential, a definition that is no longer allowed, a vendor that rejects the payload) and submit
-  a new request with a new caller key. A request that expired usually means the sender could not
+  a new request with a new caller key (for a `dead` request that has an ordering key, `cancel` it
+  first: the new request would queue behind it). A request that expired usually means the sender could not
   send for its whole life: check [The sender is not claiming](#the-sender-is-not-claiming) and the
   connection (paused, or held after a refused credential). Before you submit again, look at the
   request's `generation` and `attempt_no`. If `generation` is above 1, an operator sent it again
@@ -393,8 +417,9 @@ when it began.
 `YuzuOutboundQueueNearCap` and `YuzuOutboundSubmitsRefusedQueueFull`.
 
 - **Meaning.** The queue holds at most 10,000 requests in the states `pending`, `sending`,
-  `retry_wait` and `needs_resolution` (and a `dead` request with an unreleased ordering key), and 2,500
-  per submitter, holding at most 64 MiB of rendered
+  `retry_wait` and `needs_resolution`, and 2,500 per submitter (a `dead` request with an unreleased
+  ordering key counts toward its submitter's 2,500 only, not toward the 10,000 or the byte cap),
+  holding at most 64 MiB of rendered
   body bytes. The near-cap alert fires above 8,000 requests on one replica's reading of the table.
   The refused alert fires when any submit was refused as `queue_full` (the global request cap, one
   submitter's cap, or the 64 MiB body-byte cap, which can be reached with fewer requests); the
@@ -408,7 +433,9 @@ when it began.
   A large `pending` or `retry_wait` count with a working sender means more is being submitted than
   the sender can send (one request is in flight per connection, with a minimum interval between
   sends); look at the submitter, or at a paused or credential-held connection. A refused submit is not queued: the submitter retries after the
-  `queue_full` answer's wait.
+  `queue_full` answer's wait. If one submitter alone is refused, look for its `dead` requests with an
+  ordering key: they count toward its 2,500 until an operator cancels them, so the wait the answer names
+  does not end the refusal (see [A key is blocked](#a-key-is-blocked)).
 
 ### The sender is not claiming
 
@@ -432,8 +459,9 @@ when it began.
   longer than its threshold. To tell the two apart, check that `yuzu_server_outbound_throttled_total`
   and `yuzu_server_outbound_quota_group_holds_total` have risen and that the hold ends within 72 hours
   (see "When the vendor throttles"). A request held back by its ordering key is also due and also counts
-  toward the oldest due age: when the age rises and nothing else is claimed, check whether the request
-  that is not moving has a `blocked_by` (see [A key is blocked](#a-key-is-blocked)).
+  toward the oldest due age, until the key is released or the waiting request expires: when the age rises and nothing else is
+  claimed, check whether the request that is not moving has a `blocked_by` (see [A key is
+  blocked](#a-key-is-blocked)).
 
 ### The audit trail is behind
 

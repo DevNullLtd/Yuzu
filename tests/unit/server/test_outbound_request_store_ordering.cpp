@@ -252,6 +252,23 @@ constexpr const char* kBlocking[] = {"pending", "sending", "retry_wait", "needs_
                                      "dead"};
 constexpr const char* kEnded[] = {"delivered", "cancelled", "expired", "abandoned"};
 
+/// Joins every thread it holds on every exit path, including the exception a failed REQUIRE
+/// throws: a std::thread destroyed while joinable calls std::terminate, which would abort the whole
+/// test binary and hide every other result. Declare it after every local the threads use, so the
+/// joins run before those locals are destroyed. (std::jthread is not used: it is not available in
+/// every supported libc++.)
+struct ThreadJoinGuard {
+    std::vector<std::thread>& threads;
+    ThreadJoinGuard(const ThreadJoinGuard&) = delete;
+    ThreadJoinGuard& operator=(const ThreadJoinGuard&) = delete;
+    explicit ThreadJoinGuard(std::vector<std::thread>& t) : threads(t) {}
+    ~ThreadJoinGuard() {
+        for (auto& t : threads)
+            if (t.joinable())
+                t.join();
+    }
+};
+
 } // namespace
 
 // --- the schema
@@ -426,7 +443,9 @@ TEST_CASE("request store[pg]: the position is taken while the enqueue lock is he
                                           "'outbound_request_store:enqueue', 0))")}
                 .ok());
     std::string late_id;
-    std::thread waiter([&] {
+    std::vector<std::thread> threads;
+    ThreadJoinGuard join_guard{threads};
+    threads.emplace_back([&] {
         NewRequest r;
         r.connection_id = 7;
         r.pack = "example_api";
@@ -447,8 +466,13 @@ TEST_CASE("request store[pg]: the position is taken while the enqueue lock is he
     // Wait until the enqueue is queued on the lock.
     bool waiting = false;
     for (int i = 0; i < 150 && !waiting; ++i) {
+        // Scoped to this database and to the enqueue lock's own key (a bigint advisory key is
+        // split into classid, the high 32 bits, and objid, the low 32 bits), so a lock wait of
+        // another session or database is not counted.
         waiting = f.value("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT "
-                          "granted") == "1";
+                          "granted AND database = (SELECT oid FROM pg_database WHERE datname = "
+                          "current_database()) AND objid = (hashtextextended("
+                          "'outbound_request_store:enqueue', 0) & 4294967295)::oid") == "1";
         if (!waiting)
             std::this_thread::sleep_for(std::chrono::milliseconds{10});
     }
@@ -457,7 +481,7 @@ TEST_CASE("request store[pg]: the position is taken while the enqueue lock is he
     const bool took = waiting && taken.ok() && PQntuples(taken.get()) == 1;
     const std::string held_position = took ? PQgetvalue(taken.get(), 0, 0) : "0";
     PgResult commit{PQexec(holder.get(), "COMMIT")};
-    waiter.join();
+    threads.front().join();
     REQUIRE(waiting);
     REQUIRE(took);
     REQUIRE(commit.ok());
@@ -474,6 +498,7 @@ TEST_CASE("request store[pg]: concurrent enqueues get positions in the order the
     std::atomic<bool> go{false};
     std::atomic<int> failures{0};
     std::vector<std::thread> threads;
+    ThreadJoinGuard join_guard{threads};
     for (int t = 0; t < kThreads; ++t) {
         threads.emplace_back([&, t] {
             while (!go.load())

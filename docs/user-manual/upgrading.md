@@ -184,7 +184,10 @@ turn the prune off. What this build does:
   `abandoned`) has its variable values removed 30 days after it ended and is deleted, with its
   attempt records, 180 days after it ended. A request in `pending`, `sending`, `retry_wait` or
   `needs_resolution` is never deleted, however old, and neither is an ended request whose audit row
-  is still owed.
+  is still owed. A `dead` request that has an ordering key counts as not ended: it keeps its variable
+  values and its row, at any age, until an operator cancels it, and its windows then run from the
+  cancel. Erasing the payload of such a held request therefore needs its key released by a cancel
+  first, and there is no age alert for a held key.
 - **Caller keys:** for a request submitted with a caller key, a record of the key, the payload
   digest, the final state and reason, the vendor reference and the request id is kept for another 30
   days after the request is deleted. A repeat of the same key and payload within 210 days of the
@@ -225,7 +228,9 @@ There is nothing to configure and no switch. What this build does:
 
 - **Windows:** the variable values of an ended request are removed 30 days after it ended. The
   request, with its attempt records, is deleted 180 days after it ended. The dedup record of a keyed
-  request is kept 30 days after that. A request that has not ended is never changed or deleted.
+  request is kept 30 days after that. A request that has not ended is never changed or deleted; a
+  `dead` request that has an ordering key counts as not ended until an operator cancels it, so
+  erasing its payload needs its key released by a cancel first. There is no age alert for a held key.
 - **What a request keeps after its values are removed:** its state, outcome, reason, vendor
   reference, submitter, token id, caller key, connection, definition, payload digest and attempt
   records, until the request is deleted at 180 days. A request whose values were removed cannot be
