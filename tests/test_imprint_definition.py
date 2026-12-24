@@ -20,6 +20,10 @@ FRAGMENT = (
     REPO_ROOT / "server" / "core" / "src" / "capability_decls" / "plugin_action_catalogue_imprint.hpp"
 )
 BUDGET = REPO_ROOT / "agents" / "plugins" / "imprint" / "src" / "imprint_budget.hpp"
+ROWS = REPO_ROOT / "agents" / "plugins" / "imprint" / "src" / "imprint_rows.hpp"
+RESPONSE_STORE_HPP = REPO_ROOT / "server" / "core" / "src" / "response_store.hpp"
+RESPONSE_STORE_CPP = REPO_ROOT / "server" / "core" / "src" / "response_store.cpp"
+SERVER_HPP = REPO_ROOT / "server" / "core" / "include" / "yuzu" / "server" / "server.hpp"
 
 ALL_OSES = ["windows", "linux", "darwin"]
 DEFINITION_ID = "crossplatform.imprint.configure"
@@ -32,8 +36,8 @@ BOOL_PATTERN = "^(true|false)$"
 BYTES_PATTERN = "^[0-9]+$"
 COLUMNS = ["row_kind", "name", "value"]
 FIND_COLUMNS = ["row_kind"] + [f"field_{n}" for n in range(1, 11)]
-FIND_ROW_KINDS = ["match", "unverified", "volume", "gap", "volumes_dropped", "gaps_dropped", "not_indexed", "coverage",
-                  "find"]
+FIND_ROW_KINDS = ["match", "unverified", "resume", "volume", "gap", "volumes_dropped", "gaps_dropped", "not_indexed",
+                  "coverage", "find"]
 MAX_DIGESTS = 64
 
 
@@ -182,6 +186,42 @@ class ImprintDefinition(unittest.TestCase):
         for phrase in ("previously", "no longer", "legacy", "used to", "older agent"):
             with self.subTest(phrase=phrase):
                 self.assertNotIn(phrase, raw)
+
+
+def _cap_of(path: Path, pattern: str, name: str) -> int:
+    """The integer a source line gives `name` (a product of integer literals): no match fails by name."""
+    found = re.search(pattern, path.read_text(encoding="utf-8"))
+    if not found:
+        raise AssertionError(f"{name}: no line of {path.name} matches {pattern!r}")
+    value = 1
+    for factor in found.group(1).split("*"):
+        literal = re.fullmatch(r"\s*(\d+)(?:ull|ul|u|l)?\s*", factor, re.IGNORECASE)
+        if not literal:
+            raise AssertionError(f"{name}: {found.group(1)!r} in {path.name} is not a product of integer literals")
+        value *= int(literal.group(1))
+    return value
+
+
+class ImprintStoredRowCaps(unittest.TestCase):
+    """The plugin sizes its answer to the server's stored-row caps, so a cap that moves on one side fails here."""
+
+    def test_the_rows_per_agent_cap_is_the_servers_default_and_the_server_setting(self):
+        plugin = _cap_of(ROWS, r"kStoreRowsPerAgent\s*=\s*([^;]+);", "kStoreRowsPerAgent")
+        self.assertEqual(
+            plugin, _cap_of(RESPONSE_STORE_HPP, r"kDefaultResponseMaxRowsPerAgent\s*=\s*([^;]+);",
+                            "kDefaultResponseMaxRowsPerAgent"))
+        self.assertEqual(
+            plugin, _cap_of(SERVER_HPP, r"\bint\s+response_max_rows_per_agent\s*\{([^}]+)\}",
+                            "response_max_rows_per_agent"))
+
+    def test_the_bytes_per_row_cap_is_the_servers_ingest_cap(self):
+        self.assertEqual(
+            _cap_of(ROWS, r"kStoreBytesPerRow\s*=\s*([^;]+);", "kStoreBytesPerRow"),
+            _cap_of(RESPONSE_STORE_CPP, r"\bkMaxIngestBytes\s*=\s*([^;]+);", "kMaxIngestBytes"))
+
+    def test_a_line_that_does_not_match_fails_by_name(self):
+        with self.assertRaisesRegex(AssertionError, "kNoSuchCap"):
+            _cap_of(ROWS, r"kNoSuchCap\s*=\s*([^;]+);", "kNoSuchCap")
 
 
 if __name__ == "__main__":

@@ -159,7 +159,7 @@ struct TempDir {
 /// executable over the cap) use it, and so do the descriptor hash's cases that need a trusted filesystem stamp or
 /// alternate data streams. The Linux, macOS and Windows unit-test steps of ci.yml set it.
 inline bool oversize_image_tests_required() noexcept {
-    const char* req = std::getenv("YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS");
+    const char* req = yuzu::test::get_env("YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS");
     return req != nullptr && req[0] != '\0' && std::string_view{req} != "0";
 }
 

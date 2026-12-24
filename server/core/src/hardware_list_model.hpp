@@ -483,6 +483,11 @@ enum class HardwareCiRead {
 /// (a blank or "unknown" value is null; a v2 scalar the agent could not read is null), WITHOUT
 /// `sections`. `hardware_ci_json` builds `ci` from this plus `sections`, and the bulk CI page
 /// (`hardware_ci_page_model.hpp`) uses it alone, so the two cannot disagree on a field.
+/// Eight derived keys are always present (null when no rule or table row produced the value):
+/// `device_type`, `cpu_family`, `cpu_generation` (an integer) and `marketing_name`, each with a
+/// `<name>_source` that is `derived` exactly when the value is non-null. They are computed here
+/// at read time from the served `chassis_type`, `model` and `cpu_model`; they are not stored, not
+/// covered by `content_hash` or `changed_at`, and never read or change a section.
 [[nodiscard]] nlohmann::json hardware_ci_scalars_json(const DeviceCiRecord& ci);
 
 /// `ci.sections` of `hardware_ci_json`: one `{kind, status, reason, source, complete, rows}` entry
