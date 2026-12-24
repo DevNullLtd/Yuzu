@@ -1374,11 +1374,21 @@ inline constexpr std::size_t kChangesPollEvery = 256;
 /// Every installed package under `root` ("/" in production) with the time it last changed: rpm's own
 /// install time, dpkg's list-file time. Reads through read_host_packages, so its failures pass
 /// through verbatim and nothing is returned on one. `expired` is polled every kChangesPollEvery
-/// packages and a lapse is pkgdb:timeout. Not bounded by a wall clock on its own: reach it through
-/// read_package_changes_bounded.
+/// packages and a lapse is pkgdb:timeout. dpkg's version comes from the status text and its time from
+/// a separate list file, which can disagree while dpkg runs, so the dpkg read is bracketed as
+/// read_package_files is (see the file comment): the roster identity is taken before the status read
+/// and again after the last list file, and a journal record at the end is dpkg_updates:locked, a
+/// different status identity dpkg_status:changed_during_read and a different status.d identity
+/// dpkg_status_d:changed_during_read, with no packages on any of them. Not bounded by a wall clock on
+/// its own: reach it through read_package_changes_bounded.
 [[nodiscard]] inline PackageChanges read_package_changes(const std::string& root, const Limits& lim,
                                                          const std::function<bool()>& expired) {
     PackageChanges out;
+    const auto before = detail::stamp_dpkg_roster(root, lim, expired);
+    if (!before) {
+        out.failure = before.error();
+        return out;
+    }
     auto host = read_host_packages(root, lim, expired);
     if (!host.failure.empty()) {
         out.failure = std::move(host.failure);
@@ -1432,6 +1442,24 @@ inline constexpr std::size_t kChangesPollEvery = 256;
             out.packages.push_back({std::move(p.name), std::move(p.version),
                                     std::move(p.architecture), at});
         }
+
+        // The closing half of the bracket: a journal record, or a different roster identity, means
+        // dpkg ran since the status read, so a version above may not belong to the list time beside it.
+        const auto changed = [&out](std::string token) {
+            out.failure = std::move(token);
+            out.packages.clear();
+            return out;
+        };
+        PkgDbBudget clock{.expired = expired};
+        if (auto journal = detail::dpkg_updates_failure(root, lim, clock); !journal.empty())
+            return changed(std::move(journal));
+        const auto after = detail::stamp_dpkg_roster(root, lim, expired);
+        if (!after)
+            return changed(after.error());
+        if (after->status != before->status)
+            return changed(detail::failure_token("dpkg_status", PkgDbCause::changed_during_read));
+        if (after->status_d_dir != before->status_d_dir || after->status_d != before->status_d)
+            return changed(detail::failure_token("dpkg_status_d", PkgDbCause::changed_during_read));
     } else if (host.ecosystem == HostPackages::Ecosystem::rpm) {
         std::size_t n = 0;
         for (auto& p : host.rpm) {

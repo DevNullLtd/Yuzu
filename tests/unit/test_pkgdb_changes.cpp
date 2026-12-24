@@ -11,6 +11,9 @@
  *     time (fedora41's list.txt and inventory.tsv are the oracle: the old path's own output).
  *   - the read is all or nothing: a failure of read_host_packages passes through verbatim with no
  *     packages, and a clock that lapses after the host read is pkgdb:timeout with none.
+ *   - dpkg bracket: a status file rewritten, a journal record written, or a status.d directory created
+ *     between the status read and the last list file refuses the read with its token and no packages
+ *     (the test acts on the first clock poll after the host read, so nothing waits or races).
  *
  * Fixtures: the rpm databases are the real captures of tests/unit/fixtures/software-estate/pkgdb, copied
  * into a yuzu_test_ scratch root first. No test spawns a process, sleeps or touches the network.
@@ -34,6 +37,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <string>
@@ -123,6 +127,23 @@ constexpr RpmCapture kRpm[] = {
 
 void install(const Root& root, const RpmCapture& c) {
     root.put(std::string{c.rel_dir} + "/" + c.file, fixture(c.name, c.file));
+}
+
+/// Reads `root` and runs `act` on the first clock poll after read_host_packages' own polls, that is,
+/// between the status read and the list files; the clock never lapses.
+pkgdb::PackageChanges read_acting_after_host_read(const Root& root, const std::function<void()>& act) {
+    std::size_t host_polls = 0;
+    const auto counted = pkgdb::read_host_packages(root.str(), pkgdb::Limits{}, [&host_polls] {
+        ++host_polls;
+        return false;
+    });
+    REQUIRE(counted.failure.empty());
+    std::size_t seen = 0;
+    return pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, [&seen, host_polls, &act] {
+        if (++seen == host_polls + 1)
+            act();
+        return false;
+    });
 }
 
 const pkgdb::PackageChange* find(const pkgdb::PackageChanges& got, std::string_view name) {
@@ -273,6 +294,37 @@ TEST_CASE("package changes, dpkg: an info directory that cannot be opened fails 
     const auto bad = pkgdb::read_package_changes(file.str(), pkgdb::Limits{}, {});
     CHECK(bad.failure == "dpkg_list:not_regular");
     CHECK(bad.packages.empty());
+}
+
+TEST_CASE("package changes, dpkg: a status file rewritten after the host read is refused",
+          "[pkgdb][changes]") {
+    const Root root;
+    fill_deb_root(root, false);
+    const auto got = read_acting_after_host_read(root, [&root] {
+        std::ofstream(root.at("var/lib/dpkg/status"), std::ios::binary | std::ios::app) << "\n";
+    });
+    CHECK(got.failure == "dpkg_status:changed_during_read");
+    CHECK(got.packages.empty());
+}
+
+TEST_CASE("package changes, dpkg: a journal record written after the host read is dpkg_updates:locked",
+          "[pkgdb][changes]") {
+    const Root root;
+    fill_deb_root(root, false);
+    const auto got = read_acting_after_host_read(
+        root, [&root] { root.put_text("var/lib/dpkg/updates/0001", ""); });
+    CHECK(got.failure == "dpkg_updates:locked");
+    CHECK(got.packages.empty());
+}
+
+TEST_CASE("package changes, dpkg: a status.d directory created after the host read is refused",
+          "[pkgdb][changes]") {
+    const Root root;
+    fill_deb_root(root, false);
+    const auto got = read_acting_after_host_read(
+        root, [&root] { fs::create_directories(root.at("var/lib/dpkg/status.d")); });
+    CHECK(got.failure == "dpkg_status_d:changed_during_read");
+    CHECK(got.packages.empty());
 }
 
 #endif // !_WIN32
