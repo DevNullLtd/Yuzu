@@ -499,3 +499,61 @@ TEST_CASE("installed_answer_linux: rows, a failed read, no database", "[windows_
     REQUIRE(none.lines.size() == 1);
     CHECK(none.lines[0] == "package|none|no dpkg or rpm database found|-|-");
 }
+
+// ── installed rows, macOS ───────────────────────────────────────────────────
+
+TEST_CASE("parse_install_history_json: the verified shape, newest first, then by name", "[windows_updates]") {
+    const auto got = parse_install_history_json(R"({
+      "SPInstallHistoryDataType" : [
+        { "_name" : "macOS 26.5.1", "install_date" : "2026-07-18T00:41:38Z",
+          "install_version" : "26.5.1", "package_source" : "package_source_apple" },
+        { "_name" : "XProtect", "install_date" : "2026-12-01T10:00:00Z", "install_version" : "5300" },
+        { "_name" : "Gatekeeper", "install_date" : "2026-12-01T10:00:00Z", "install_version" : "9" }
+      ]
+    })");
+    REQUIRE(got.has_value());
+    CHECK_FALSE(got->truncated);
+    REQUIRE(got->lines.size() == 3);
+    CHECK(got->lines[0] == "update|Gatekeeper|9|2026-12-01T10:00:00Z|install_history");
+    CHECK(got->lines[1] == "update|XProtect|5300|2026-12-01T10:00:00Z|install_history");
+    CHECK(got->lines[2] == "update|macOS 26.5.1|26.5.1|2026-07-18T00:41:38Z|install_history");
+}
+
+TEST_CASE("parse_install_history_json: a cut or foreign document is a failure, an empty array is not",
+          "[windows_updates]") {
+    CHECK_FALSE(parse_install_history_json(R"({"SPInstallHistoryDataType":[{"_name":"a","install_da)").has_value());
+    CHECK_FALSE(parse_install_history_json("").has_value());
+    CHECK_FALSE(parse_install_history_json("[]").has_value());
+    CHECK_FALSE(parse_install_history_json(R"({"SPSoftwareDataType":[]})").has_value());
+    CHECK_FALSE(parse_install_history_json(R"({"SPInstallHistoryDataType":{}})").has_value());
+    const auto empty = parse_install_history_json(R"({"SPInstallHistoryDataType":[]})");
+    REQUIRE(empty.has_value());
+    CHECK(empty->lines.empty());
+}
+
+TEST_CASE("parse_install_history_json: a non-ISO date is `-`, an entry without a name is no row",
+          "[windows_updates]") {
+    const auto got = parse_install_history_json(R"({"SPInstallHistoryDataType":[
+        {"_name":"a","install_date":"Sat Jul 18 2026","install_version":"1"},
+        {"_name":"b","install_version":"2"},
+        {"install_date":"2026-07-18T00:41:38Z"},
+        {"_name":"c","install_date":"2026-07-18T00:41:38Z"},
+        "text", 5 ]})");
+    REQUIRE(got.has_value());
+    REQUIRE(got->lines.size() == 3);
+    CHECK(got->lines[0] == "update|c||2026-07-18T00:41:38Z|install_history");
+    CHECK(got->lines[1] == "update|a|1|-|install_history");
+    CHECK(got->lines[2] == "update|b|2|-|install_history");
+}
+
+TEST_CASE("parse_install_history_json: the row cap keeps the newest and says so", "[windows_updates]") {
+    std::string doc = R"({"SPInstallHistoryDataType":[)";
+    for (std::size_t i = 0; i < kMaxInstallHistoryRows + 5; ++i)
+        doc += std::format(R"({}{{"_name":"p{:05}","install_date":"2026-01-01T00:{:02}:{:02}Z"}})", i ? "," : "",
+                           i, (i / 60) % 60, i % 60);
+    doc += "]}";
+    const auto got = parse_install_history_json(doc);
+    REQUIRE(got.has_value());
+    CHECK(got->truncated);
+    CHECK(got->lines.size() == kMaxInstallHistoryRows);
+}

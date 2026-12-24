@@ -17,6 +17,7 @@
  * calling in, and this file compiles and is tested on every platform.
  */
 
+#include <nlohmann/json.hpp>
 #include <yuzu/plugin.h>          // YuzuResultStatus / YuzuResultCompleteness (portable, C ABI)
 #include <yuzu/string_utils.hpp>  // yuzu::util::safe_output_field (BR-07)
 #include <yuzu/agent/pkgdb_changes_read.hpp> // the package-changes read model (types only; portable)
@@ -564,6 +565,69 @@ namespace detail {
     if (!current_name.empty()) {
         out.push_back(std::format("update|{}|-", safe_output_field(current_name)));
     }
+    return out;
+}
+
+// ── installed (macOS: system_profiler SPInstallHistoryDataType -json) ───────
+
+/// What the macOS install-history document held: the rows, newest first, and whether the cap cut them.
+struct InstallHistory {
+    std::vector<std::string> lines;
+    bool truncated{false};
+};
+
+inline constexpr std::size_t kMaxInstallHistoryRows = 2000;
+
+/// `YYYY-MM-DDTHH:MM:SSZ`, digits where a date has them.
+[[nodiscard]] inline bool is_iso_utc_shape(std::string_view d) {
+    constexpr std::string_view kShape = "dddd-dd-ddTdd:dd:ddZ";
+    if (d.size() != kShape.size())
+        return false;
+    for (std::size_t i = 0; i < d.size(); ++i) {
+        const bool digit = d[i] >= '0' && d[i] <= '9';
+        if (kShape[i] == 'd' ? !digit : d[i] != kShape[i])
+            return false;
+    }
+    return true;
+}
+
+/// Parses `system_profiler SPInstallHistoryDataType -json` into
+/// `update|name|version|install_date|install_history` rows, newest first (an ISO date sorts as text),
+/// then by name, at most kMaxInstallHistoryRows. nullopt when the text is not that document (cut
+/// mid-object, another shape): a failed read is never zero rows. An empty array is a document with
+/// no entries. An entry without a string `_name` is not a row; a date that is not the ISO shape is `-`.
+[[nodiscard]] inline std::optional<InstallHistory> parse_install_history_json(std::string_view text) {
+    const auto doc = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
+    if (doc.is_discarded() || !doc.is_object())
+        return std::nullopt;
+    const auto list = doc.find("SPInstallHistoryDataType");
+    if (list == doc.end() || !list->is_array())
+        return std::nullopt;
+
+    const auto text_of = [](const nlohmann::json& entry, const char* key) {
+        const auto it = entry.find(key);
+        return it != entry.end() && it->is_string() ? it->get<std::string>() : std::string{};
+    };
+    std::vector<InstalledRow> rows;
+    for (const auto& entry : *list) {
+        if (!entry.is_object() || text_of(entry, "_name").empty())
+            continue;
+        auto date = text_of(entry, "install_date");
+        rows.push_back({"update", text_of(entry, "_name"), text_of(entry, "install_version"),
+                        is_iso_utc_shape(date) ? std::move(date) : "-", "install_history"});
+    }
+    std::ranges::sort(rows, [](const InstalledRow& a, const InstalledRow& b) {
+        // "-" is below every digit, so an undated row sorts last in this descending order.
+        return a.install_date != b.install_date ? a.install_date > b.install_date
+                                                : a.identifier < b.identifier;
+    });
+    InstallHistory out;
+    out.truncated = rows.size() > kMaxInstallHistoryRows;
+    if (out.truncated)
+        rows.resize(kMaxInstallHistoryRows);
+    out.lines.reserve(rows.size());
+    for (const auto& r : rows)
+        out.lines.push_back(format_installed_row(r));
     return out;
 }
 
