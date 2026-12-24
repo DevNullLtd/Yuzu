@@ -470,3 +470,64 @@ TEST_CASE("format_installed_row: a pipe in any cell is escaped", "[windows_updat
     const auto row = format_installed_row({"update", "KB1", "a|b", "-", "qfe"});
     CHECK(row == "update|KB1|a\\|b|-|qfe");
 }
+
+// ── installed rows, Linux ───────────────────────────────────────────────────
+
+namespace {
+
+yuzu::agent::PackageChangesRead packages_of(std::string ecosystem,
+                                            std::vector<yuzu::agent::PackageChangeRow> rows) {
+    yuzu::agent::PackageChangesRead r;
+    r.status = BoundedStatus::Completed;
+    r.ecosystem = std::move(ecosystem);
+    r.packages = std::move(rows);
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("package_change_rows: newest first, then by name, undated last", "[windows_updates]") {
+    const auto rows = package_change_rows(
+        {{"zlib", "1.3", "arm64", 1796126400},
+         {"acl", "2.3", "arm64", 1796126400},
+         {"old", "1.0", "all", 86400},
+         {"nodate", "9", "all", std::nullopt},
+         {"alpha", "1", "all", std::nullopt}},
+        "dpkg");
+    REQUIRE(rows.size() == 5);
+    CHECK(rows[0] == "package|acl|2.3|2026-12-01T12:00:00Z|dpkg");
+    CHECK(rows[1] == "package|zlib|1.3|2026-12-01T12:00:00Z|dpkg");
+    CHECK(rows[2] == "package|old|1.0|1970-01-02T00:00:00Z|dpkg");
+    CHECK(rows[3] == "package|alpha|1|-|dpkg");
+    CHECK(rows[4] == "package|nodate|9|-|dpkg");
+}
+
+TEST_CASE("package_change_rows: a pipe in a name is escaped and an empty list is empty", "[windows_updates]") {
+    const auto rows = package_change_rows({{"a|b", "1", "all", 0}}, "rpm");
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0] == "package|a\\|b|1|1970-01-01T00:00:00Z|rpm");
+    CHECK(package_change_rows({}, "rpm").empty());
+}
+
+TEST_CASE("installed_answer_linux: rows, a failed read, no database", "[windows_updates]") {
+    const auto ok = installed_answer_linux(packages_of("rpm", {{"bash", "5.2-1", "x86_64", 100}}));
+    CHECK_FALSE(ok.report_status);
+    REQUIRE(ok.lines.size() == 1);
+    CHECK(ok.lines[0] == "package|bash|5.2-1|1970-01-01T00:01:40Z|rpm");
+
+    yuzu::agent::PackageChangesRead failed;
+    failed.status = BoundedStatus::Completed;
+    failed.failure = "dpkg_list:unreadable";
+    const auto bad = installed_answer_linux(failed);
+    CHECK(bad.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(bad.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(bad.provenance == "windows_updates:dpkg_list:unreadable");
+    REQUIRE(bad.lines.size() == 1);
+    CHECK(bad.lines[0] == "package|none|package database unavailable: dpkg_list:unreadable|-|-");
+
+    const auto none = installed_answer_linux(packages_of("none", {}));
+    CHECK(none.status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(none.provenance == "windows_updates:pkgdb:no_database");
+    REQUIRE(none.lines.size() == 1);
+    CHECK(none.lines[0] == "package|none|no dpkg or rpm database found|-|-");
+}

@@ -19,6 +19,7 @@
 
 #include <yuzu/plugin.h>          // YuzuResultStatus / YuzuResultCompleteness (portable, C ABI)
 #include <yuzu/string_utils.hpp>  // yuzu::util::safe_output_field (BR-07)
+#include <yuzu/agent/pkgdb_changes_read.hpp> // the package-changes read model (types only; portable)
 #include <yuzu/agent/win_update_history.hpp> // the history read model (types only; portable)
 
 #include <algorithm>
@@ -363,6 +364,56 @@ struct UpdateRow {
     for (const auto& r : rows) {
         out.push_back(std::format("available|{}|{}", safe_output_field(r.title),
                                   safe_output_field(r.msrc_severity)));
+    }
+    return out;
+}
+
+// ── installed (Linux: the dpkg and rpm databases) ───────────────────────────
+
+/// `package|name|version|iso|dpkg-or-rpm` for every package, the most recently changed first, then by
+/// name; a package with no date comes last. The caller's `ecosystem` names the database.
+[[nodiscard]] inline std::vector<std::string> package_change_rows(
+    const std::vector<yuzu::agent::PackageChangeRow>& packages, std::string_view ecosystem) {
+    std::vector<const yuzu::agent::PackageChangeRow*> order;
+    order.reserve(packages.size());
+    for (const auto& p : packages)
+        order.push_back(&p);
+    std::ranges::sort(order, [](const auto* a, const auto* b) {
+        if (a->changed_at.has_value() != b->changed_at.has_value())
+            return a->changed_at.has_value();
+        if (a->changed_at != b->changed_at)
+            return *a->changed_at > *b->changed_at;
+        return a->name < b->name;
+    });
+    std::vector<std::string> out;
+    out.reserve(order.size());
+    for (const auto* p : order)
+        out.push_back(format_installed_row({"package", p->name, p->version,
+                                            p->changed_at ? iso_utc(*p->changed_at) : "-",
+                                            std::string(ecosystem)}));
+    return out;
+}
+
+/// The Linux answer: every installed package, or one sentinel row naming why not. A read that
+/// failed is CONSTRAINED and PARTIAL with the reader's own token; no database at all is
+/// UNAVAILABLE. Never a list a failed read cut short.
+[[nodiscard]] inline InstalledAnswer installed_answer_linux(const yuzu::agent::PackageChangesRead& read) {
+    InstalledAnswer out;
+    if (!read.failure.empty()) {
+        out.report_status = true;
+        out.status = YUZU_RESULT_STATUS_CONSTRAINED;
+        out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        out.provenance = "windows_updates:" + read.failure;
+        out.lines.push_back(
+            installed_sentinel("package", "package database unavailable: " + read.failure));
+    } else if (read.ecosystem != "dpkg" && read.ecosystem != "rpm") {
+        out.report_status = true;
+        out.status = YUZU_RESULT_STATUS_UNAVAILABLE;
+        out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        out.provenance = "windows_updates:pkgdb:no_database";
+        out.lines.push_back(installed_sentinel("package", "no dpkg or rpm database found"));
+    } else {
+        out.lines = package_change_rows(read.packages, read.ecosystem);
     }
     return out;
 }
