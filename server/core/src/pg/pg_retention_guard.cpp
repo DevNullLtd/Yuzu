@@ -316,10 +316,10 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
         // Part 5 — cap unconditionally (Postgres has no DELETE ... LIMIT; the
         // ctid-subselect is the standard capped-delete idiom). In update mode the same shape
         // carries an UPDATE ... SET in place of the DELETE; the cap, the cutoff and the statement's
-        // place in the pass are unchanged, except that the update-mode subselect also takes
+        // place in the pass are the delete's, except that the update-mode subselect also takes
         // FOR UPDATE SKIP LOCKED: a row another transaction holds is skipped this pass and taken
         // on a later one, so a held row cannot stall the pass for the whole lock wait. The delete
-        // statement is byte-identical to what every other adopter has always run.
+        // statement carries no row-lock clause.
         const std::string verb =
             update_mode ? "UPDATE " + q(spec.target_table) + " SET " + q(spec.update_set_sql)
                         : "DELETE FROM " + q(spec.target_table);

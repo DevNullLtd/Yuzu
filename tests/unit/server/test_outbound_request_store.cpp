@@ -1678,9 +1678,9 @@ TEST_CASE("request store[pg]: an unreadable store keeps the oldest due age and c
 
 namespace {
 
-/// SHA-256 of the whole text of migration 3 as it was applied by the build that introduced it,
-/// computed from that build's source, not from this one's. The migration runner refuses to start
-/// on a database that recorded another hash for the version, so this text must never change.
+/// SHA-256 of the whole text of migration 3, pinned here as a literal. The migration runner
+/// refuses to start on a database whose recorded hash for a version differs from the text it
+/// holds, so the text of migration 3 must never change.
 constexpr const char* kMigration3Sha256 =
     "af373a4d1d1d81f687762112f2a33fbe59bcc60eebaf1bcb52bbbebd7d54b520";
 
@@ -1810,7 +1810,7 @@ TEST_CASE("request store[pg]: the payload drop expression selects exactly the en
     CHECK(f.value("SELECT " + expr +
                   " FROM outbound_request_store.request WHERE submitter = "
                   "'delivered'") == "1796119205250");
-    // A request whose payload was dropped is no longer selected, so the drop pass ends.
+    // A request whose payload was dropped is not selected, so the drop pass ends.
     f.sql("UPDATE outbound_request_store.request SET variables = ''::bytea, payload_dropped_at = "
           "now() WHERE submitter IN ('delivered', 'dead')");
     CHECK(f.count("(" + expr + ") IS NOT NULL") == "5");
@@ -1867,8 +1867,8 @@ TEST_CASE("request store[pg]: a dropped payload is held to an ended state by the
                                        std::string{state} + "' WHERE id = '" + gone->id + "'"));
 }
 
-TEST_CASE("request store[pg]: a request whose payload was dropped answers by id and by key as "
-          "before",
+TEST_CASE("request store[pg]: a request whose payload was dropped answers by id and by key with "
+          "its identity fields, outcome and digest",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
     const auto req = make("dropped-1");
@@ -1922,13 +1922,11 @@ TEST_CASE("request store[pg]: a request whose payload was dropped answers by id 
     CHECK(ended->size() == 1);
 }
 
-TEST_CASE(
-    "request store[pg]: a store that was at version 3 upgrades to the latest version and keeps "
-    "its rows",
-    "[pg][outbound_request][outbound_retention]") {
+TEST_CASE("request store[pg]: migrations 4 and 5 applied to a store that holds rows keep them",
+          "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    // Rewind the database to what a build with migration 3 left: no column, check or index of
-    // migrations 4 and 5, the recorded version 3 and no recorded hash for versions 4 and 5.
+    // Remove what migrations 4 and 5 add (their columns, checks, sequence and indexes) and their
+    // recorded versions and hashes, so the next open applies both to a store that holds rows.
     rewind_to_version_4(f);
     f.sql("DROP INDEX outbound_request_store.request_payload_drop_idx;"
           "ALTER TABLE outbound_request_store.request DROP CONSTRAINT "
@@ -1937,7 +1935,7 @@ TEST_CASE(
           "UPDATE public.schema_meta SET version = 3 WHERE store = 'outbound_request_store';"
           "DELETE FROM public.yuzu_schema_migrations WHERE store = 'outbound_request_store' AND "
           "version = 4");
-    // Ended requests of 40 days and a queued one, as that build would have kept them.
+    // Ended requests of 40 days and a queued one, held at schema version 3.
     f.sql(bulk_insert(2, "delivered", 4, "old-ended"));
     f.sql(bulk_insert(1, "dead", 4, "old-dead"));
     f.sql(bulk_insert(1, "pending", 4, "queued"));

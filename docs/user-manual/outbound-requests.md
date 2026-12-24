@@ -172,7 +172,7 @@ ordering key counts as not ended until an operator cancels it, and keeps its var
 until then. For a request submitted with
 a caller key, a small record (the key, the payload digest, the final state and reason, the vendor
 reference and the request id) is kept for another 30 days after the request is deleted, so a repeat
-of the same key and payload within 210 days of the request ending still returns the original answer.
+of the same key and payload within 210 days of the request ending returns the original answer.
 A request id stays readable until the request is deleted and then answers not found. No sooner than
 210 days after the request ended the same caller key is free again; the hourly pass, a declined pass
 or a backlog can make it later.
