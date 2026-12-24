@@ -277,6 +277,7 @@ call together.
 | `read_smb_sessions` | `win_session_enum.hpp` | `kSmbSessionsDeadline` | 5000 ms | `g_smb_slot` | all pages at one level |
 | `read_share_page` | `win_share_enum.hpp` | `kShareEnumDeadline` | 5000 ms | `g_share_slot` | one page |
 | `read_vss_snapshots` | `win_vss_snapshots.hpp` | `kVssDeadline` | 15000 ms | `g_vss_slot` | the whole walk, up to 1,024 entries |
+| `read_update_history` | `win_update_history.hpp` | `kUpdateHistoryDeadline` | 20000 ms | `g_history_slot` (the seam has its own, `g_history_test_slot`) | the whole walk: the update session, the searcher, the count of history entries and one `QueryHistory` for the newest up to 2,000, each entry copied out (title, update id, date, operation, result); the first call can start the update service |
 | `read_wts_sessions` | `win_wts_sessions.hpp` | `kWtsSessionsDeadline` | 5000 ms | `g_wts_slot` | the list and its queries, up to 4,096 sessions |
 | `read_account_sids` | `win_account_sid.hpp` | `kAccountSidDeadline` | 5000 ms | `g_account_sid_slot` | one lookup call for up to 64 account names |
 | `run_session_task` | `win_session_task.hpp` (agent-core `src/`, not in the include directory a plugin sees) | `kSessionTaskRunDeadline` | 10000 ms | `g_run_slot` | one start of the helper task in one session |
@@ -294,6 +295,13 @@ Three macOS reads of the certificates `discover` action (`yuzu::agent`, `keychai
 | `read_keychain_page_bounded` | `kKeychainPageDeadline` | 15000 ms | `g_keychain_page_slot` | the open and status of one keychain, the certificate query with attributes, the attributes-only query of its private keys (a public key hash each, no key read), and the copy of one page, up to 20,000 certificates looked at |
 | `read_keychain_search_list_bounded` | `kKeychainListDeadline` | 5000 ms | `g_keychain_list_slot` | the system and common domain search lists, up to 64 keychains |
 | `read_trust_settings_page_bounded` | `kTrustSettingsDeadline` | 15000 ms | `g_trust_settings_slot` | the certificates with trust settings in one domain and the settings of one page, up to 20,000 certificates looked at |
+
+Two Linux reads of the package databases (`yuzu::agent`) run on the driver, each on its own slot, with the seam on a slot of its own:
+
+| Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|---|
+| `read_package_files_bounded` | `pkgdb_files_read.hpp` | `kPackageFilesDeadline` | 9500 ms | `g_package_files_slot` | the wait for the slot and the file lists of one package name from the dpkg and rpm databases |
+| `read_package_changes_bounded` | `pkgdb_changes_read.hpp` | `kPackageChangesDeadline` | 20000 ms | `g_changes_slot` (the seam has its own, `g_changes_test_slot`) | the wait for the slot, the roster of every installed package from the dpkg status files or the rpm database, and for dpkg one no-follow `fstatat` of each package's list file; the reader polls the deadline every 256 packages |
 
 One macOS read of the file search (`yuzu::agent`, `macos_firmlinks_read.hpp`, the all-volumes root and the root `/`) runs on the driver on its own slot:
 
