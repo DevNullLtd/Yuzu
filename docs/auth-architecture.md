@@ -367,11 +367,14 @@ Defaults T = 5 (source), A = 100 (account), up to 16 recognised addresses.
 - Each admitted attempt keeps the newest A unrecognised rows of the account
   (deleting at most 64 per attempt); a sign-in keeps the newest 16 recognised.
   An account therefore holds at most A + 16 rows.
-- Eviction is count-based. No sweeper deletes by wall clock, so
-  `docs/clock-guarded-retention.md` does not apply. The consequence: a stored
-  address stays until it is evicted or cleared; the 30 days bound how long it is
-  **recognised**, not how long the row exists. A database clock step ends locks
-  early or ages recognition.
+- Every password attempt on an account, admitted or refused, deletes that
+  account's rows whose last attempt and recognition are both older than 30 days
+  and which hold no live lock. No background job deletes rows, so an account
+  nobody signs in to keeps its rows until it is cleared or deactivated.
+- That age delete carries no `docs/clock-guarded-retention.md` guard, by
+  decision: it reaches one account's bounded set of throttle rows. A forward
+  database clock step ends locks early and makes an account forget its
+  recognised addresses.
 - Evicting a locked source row is harmless: its next attempts still count
   against the account threshold.
 

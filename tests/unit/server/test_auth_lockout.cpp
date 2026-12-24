@@ -142,6 +142,36 @@ TEST_CASE_METHOD(LockoutFixture,
 }
 
 TEST_CASE_METHOD(LockoutFixture,
+                 "an attempt deletes the account's rows older than 30 days, keeping locked ones",
+                 "[pg][auth][lockout][source]") {
+    for (const char* source : {"stale", "stale-locked", "fresh"})
+        REQUIRE(db->reserve_password_attempt("alice", source, kPolicy)->reserved);
+    REQUIRE(db->mark_source_known("alice", "stale-known").has_value());
+    REQUIRE(db->mark_source_known("alice", "me").has_value());
+    const auto age = [&] {
+        scalar(db.dsn(), "UPDATE auth.login_source_attempts SET "
+                         "last_attempt_at = now() - interval '31 days', "
+                         "known_at = known_at - interval '31 days' WHERE source <> 'fresh'");
+        scalar(db.dsn(), "UPDATE auth.login_source_attempts SET "
+                         "locked_until = now() + interval '1 hour' WHERE source = 'stale-locked'");
+    };
+    const auto sources = [&] {
+        return scalar(db.dsn(), "SELECT string_agg(source, ',' ORDER BY source) "
+                                "FROM auth.login_source_attempts");
+    };
+    age();
+    REQUIRE(db->reserve_password_attempt("alice", "me", kPolicy)->reserved);
+    CHECK(sources() == "fresh,me,stale-locked");
+    // The attempting source's own expired recognition is cleared with it.
+    CHECK(scalar(db.dsn(), "SELECT count(*) FROM auth.login_source_attempts "
+                           "WHERE known_at IS NOT NULL") == "0");
+    // A refused attempt deletes too.
+    age();
+    CHECK_FALSE(db->reserve_password_attempt("alice", "stale-locked", kPolicy)->reserved);
+    CHECK(sources() == "fresh,stale-locked");
+}
+
+TEST_CASE_METHOD(LockoutFixture,
                  "a success gives back only its own source's attempts; a fault gives back one",
                  "[pg][auth][lockout][source]") {
     for (int i = 0; i < 2; ++i)

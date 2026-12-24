@@ -304,10 +304,16 @@ inline constexpr const char* kLockUserRowSql =
 /// never extended), and arms its lock (DB `now()`, #3715) when it reaches its threshold.
 ///
 /// Eviction keeps the newest $4 unrecognised rows of the account (this source included),
-/// deleting at most 64 per call. It is count-based: no wall-clock sweeper deletes rows, so
-/// docs/clock-guarded-retention.md does not apply. With at most 16 recognised rows
-/// (`kTrimKnownSourcesSql`) an account holds at most $4 + 16 rows. Evicting a locked source
-/// is harmless: its next attempts still count against the account threshold.
+/// deleting at most 64 per call. With at most 16 recognised rows (`kTrimKnownSourcesSql`) an
+/// account holds at most $4 + 16 rows. Evicting a locked source is harmless: its next attempts
+/// still count against the account threshold.
+///
+/// Every attempt, admitted or refused, also deletes this account's rows whose newest timestamp
+/// (last attempt or recognition) is older than $6 days and which hold no live lock; an admitted
+/// attempt clears an expired recognition on its own row. This wall-clock delete carries no
+/// docs/clock-guarded-retention.md guard by decision: it reaches one account's bounded row set,
+/// only while that account is being signed in to, and what it removes is throttle state. A
+/// forward database clock step makes the account forget its recognised addresses.
 inline constexpr const char* kReservePasswordAttemptSql =
     "WITH u AS (SELECT id, failed_login_count AS c0, last_failed_login_at AS t0, "
     "           locked_until AS lu0 FROM auth.users WHERE id = $1::bigint), "
@@ -338,12 +344,19 @@ inline constexpr const char* kReservePasswordAttemptSql =
     "         CASE WHEN src_next >= $3::int THEN now() + make_interval(secs => $5::int) END "
     "  FROM d WHERE admitted "
     "  ON CONFLICT (user_id, source) DO UPDATE SET failed_count = EXCLUDED.failed_count, "
-    "    last_attempt_at = EXCLUDED.last_attempt_at, locked_until = EXCLUDED.locked_until), "
-    "ev AS (DELETE FROM auth.login_source_attempts WHERE user_id = $1::bigint AND source IN ("
+    "    last_attempt_at = EXCLUDED.last_attempt_at, locked_until = EXCLUDED.locked_until, "
+    "    known_at = CASE WHEN login_source_attempts.known_at > now() - make_interval(days => "
+    "                    $6::int) THEN login_source_attempts.known_at END), "
+    "ag AS (SELECT a.source FROM auth.login_source_attempts a, d "
+    "  WHERE a.user_id = d.id AND (a.source <> $2 OR NOT d.admitted) "
+    "    AND GREATEST(a.last_attempt_at, a.known_at) <= now() - make_interval(days => $6::int) "
+    "    AND (a.locked_until IS NULL OR a.locked_until <= now())), "
+    "ev AS (DELETE FROM auth.login_source_attempts WHERE user_id = $1::bigint AND (source IN ("
+    "  SELECT source FROM ag) OR source IN ("
     "  SELECT a.source FROM auth.login_source_attempts a, d "
     "  WHERE d.admitted AND a.user_id = d.id AND a.source <> $2 "
     "    AND (a.known_at IS NULL OR a.known_at <= now() - make_interval(days => $6::int)) "
-    "  ORDER BY a.last_attempt_at DESC, a.source OFFSET GREATEST($4::int - 1, 0) LIMIT 64)) "
+    "  ORDER BY a.last_attempt_at DESC, a.source OFFSET GREATEST($4::int - 1, 0) LIMIT 64))) "
     "SELECT CASE WHEN admitted THEN src_next ELSE sc0 END, "
     "       CASE WHEN admitted THEN acct_next ELSE c0 END, "
     "       admitted, src_locked, "
