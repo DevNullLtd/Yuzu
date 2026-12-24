@@ -172,8 +172,17 @@ that a note is present and well formed; whether it is true is a matter for revie
 `registry_version` must equal the server's `kOutboundRegistryVersion`: a higher one is
 `registry_version_too_new`, a lower one `registry_version_too_old` (the pack must be revised for
 the new registry). A change to any registry enum or bound, or to the list of statuses that may be
-read as "the vendor did not act", raises the version. `pack_format` and `registry_version` are
+read as "the vendor did not act", raises the version. The one exception is `AuthScheme`: a pack has
+no key that names an authentication scheme, so an `AuthScheme` enumerator does not raise it. `pack_format` and `registry_version` are
 judged before the unknown-key check, so a later format reports its version, not a key.
+
+A pack never carries an authentication scheme, a token URL or a credential: the connection holds
+them. A pack whose vendor uses OAuth access tokens
+([connections](outbound-connections.md#oauth-20-client-credentials)) declares its `401` answer as
+`auth_failed` with a rule (a rule with `status_lo` and `status_hi` 401), so the sender can tell a
+token the vendor stopped accepting from an answer the status table decided; see
+[outbound sender](outbound-sender.md#a-rejected-token). Without such a rule an OAuth connection's
+`401` keeps the 15-minute hold.
 
 A definition is identified by its pack's name and its id: ids are unique within a pack only.
 
