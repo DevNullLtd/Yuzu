@@ -144,6 +144,10 @@ TEST_CASE("estate: model_name_from_system uses the version for Lenovo, the produ
     // a ThinkSystem server carries a revision, not a name, in the version field
     CHECK(est::model_name_from_system("Lenovo", "ThinkSystem SR650 -[7X06CTO1WW]-", "07") ==
           "ThinkSystem SR650 -[7X06CTO1WW]-");
+    // a ThinkServer carries a part number, not a name, in the version field
+    CHECK(est::model_name_from_system("LENOVO", "ThinkServer TS140", "70A5000KUK") == "ThinkServer TS140");
+    // a ThinkSystem tower carries its name in the version field and a machine-type code in the product
+    CHECK(est::model_name_from_system("LENOVO", "7Y48CTO1WW", "ThinkSystem ST50") == "ThinkSystem ST50");
     // a placeholder version falls to the product
     CHECK(est::model_name_from_system("LENOVO", "21HM0001US", "To Be Filled By O.E.M.") == "21HM0001US");
     CHECK(est::model_name_from_system("LENOVO", "21HM0001US", "") == "21HM0001US");

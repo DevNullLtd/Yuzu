@@ -256,9 +256,9 @@ inline void note_walk_fault(const yuzu::shared::smbios::SmbiosTable& table, Repo
 /// `sys_vendor` / `product_name` / `product_version` attributes). Each is cleaned first, so a
 /// placeholder or empty string is `-`. A LENOVO machine (ASCII case-insensitive) carries the sold
 /// name ("ThinkPad X1 Carbon Gen 11") in the version field and a part number in the product field,
-/// so the version wins when it reads as a name (it contains a letter); a revision such as the "07" a
-/// ThinkSystem server carries there, a filler or an empty version gives the product field, as does
-/// every other vendor.
+/// so the version wins when it reads as a name (it contains a letter and a space); a revision such as
+/// the "07" a ThinkSystem server carries there, a part number such as the "70A5000KUK" a ThinkServer
+/// carries, a filler or an empty version gives the product field, as does every other vendor.
 // ponytail: one vendor rule; add a vendor when a capture shows its product field is not the sold name.
 [[nodiscard]] inline std::string model_name_from_system(std::string_view manufacturer,
                                                         std::string_view product,
@@ -267,8 +267,9 @@ inline void note_walk_fault(const yuzu::shared::smbios::SmbiosTable& table, Repo
     std::ranges::transform(vendor, vendor.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     const std::string ver = clean_identity(version);
-    const bool name_like = std::ranges::any_of(
-        ver, [](unsigned char c) { return std::isalpha(c) != 0; });
+    const bool name_like =
+        std::ranges::any_of(ver, [](unsigned char c) { return std::isalpha(c) != 0; }) &&
+        ver.find(' ') != std::string::npos;
     return vendor == "lenovo" && name_like ? ver : clean_identity(product);
 }
 
