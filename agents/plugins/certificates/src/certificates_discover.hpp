@@ -3189,11 +3189,11 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
     s.next.sequence = cur.sequence + 1;
     if (s.ended) {
         s.next.stalls = unmoved(s.next, s.next_index, cur, s.pending_restarted) ? static_cast<std::uint8_t>(cur.stalls + 1) : 0;
-        // the count of restarts of the held object: progress inside the object keeps it, the object finishing or the source ending clears it
-        s.next.restarts = detail::all_zero(s.next.pending_occ)
-                              ? 0
-                              : static_cast<std::uint8_t>((same_source(s.next, s.next_index, cur) ? cur.restarts : 0) +
-                                                          (s.pending_restarted ? 1 : 0));
+        // the count of restarts of the one held object: it counts while the slice ends at the position the cursor held (the object
+        // restarts there); a slice that ends at another position holds another object, which starts at none
+        s.next.restarts = !detail::all_zero(s.next.pending_occ) && unmoved(s.next, s.next_index, cur, true)
+                              ? static_cast<std::uint8_t>(cur.restarts + (s.pending_restarted ? 1 : 0))
+                              : 0;
         const std::string token = encode_cursor(s.next, s.env.key.value, s.env.cursor);
         if (token.empty()) { // a position too long to seal: refuse rather than loop
             ans.trailer("internal_error", "cursor_unavailable", cur.sequence);
