@@ -314,3 +314,56 @@ TEST_CASE("parse_install_history_macos: matched-line cap stops at 100", "[window
     CHECK(out[0] == "update|Update0|1/1/2026");
     CHECK(out[49] == "update|Update49|50/1/2026");
 }
+
+// ── ISO dates ───────────────────────────────────────────────────────────────
+
+TEST_CASE("iso_utc: a fixed instant, the epoch and the out-of-range cases", "[windows_updates]") {
+    CHECK(iso_utc(1796126400) == "2026-12-01T12:00:00Z");
+    CHECK(iso_utc(0) == "1970-01-01T00:00:00Z");
+    CHECK(iso_utc(kMaxIsoUnix) == "9999-12-31T23:59:59Z");
+    CHECK(iso_utc(-1) == "-");
+    CHECK(iso_utc(kMaxIsoUnix + 1) == "-");
+}
+
+TEST_CASE("ole_date_to_unix: the 1899-12-30 epoch, a fractional day, out-of-range values",
+          "[windows_updates]") {
+    // 46357 days after 1899-12-30 is 2026-12-01; a 1900-01-01 epoch would read it as 2026-11-29.
+    REQUIRE(ole_date_to_unix(46357.0).has_value());
+    CHECK(iso_utc(*ole_date_to_unix(46357.0)) == "2026-12-01T00:00:00Z");
+    CHECK(iso_utc(*ole_date_to_unix(46357.5)) == "2026-12-01T12:00:00Z");
+    CHECK(*ole_date_to_unix(25569.0) == 0);
+    CHECK_FALSE(ole_date_to_unix(0.0).has_value());
+    CHECK_FALSE(ole_date_to_unix(-5.0).has_value());
+    CHECK_FALSE(ole_date_to_unix(1e12).has_value());
+    CHECK_FALSE(ole_date_to_unix(std::nan("")).has_value());
+}
+
+TEST_CASE("qfe_date_iso: M/D/YYYY is month first, an impossible day is refused",
+          "[windows_updates]") {
+    CHECK(qfe_date_iso("9/1/2026") == "2026-09-01");
+    CHECK(qfe_date_iso("12/31/2026") == "2026-12-31");
+    CHECK(qfe_date_iso("13/1/2026") == "-");
+    CHECK(qfe_date_iso("2/30/2026") == "-");
+    CHECK(qfe_date_iso("0/5/2026") == "-");
+    CHECK(qfe_date_iso("9/1/26") == "-");
+    CHECK(qfe_date_iso("9/1/1969") == "-");
+}
+
+TEST_CASE("qfe_date_iso: a 16-digit hex FILETIME, a trailing CR, free text and empty",
+          "[windows_updates]") {
+    CHECK(qfe_date_iso("01DCAB949BB34980") == "2026-03-04T05:06:07Z");
+    CHECK(qfe_date_iso("9/1/2026\r") == "2026-09-01");
+    CHECK(qfe_date_iso("0000000000000000") == "-");
+    CHECK(qfe_date_iso("01DCAB949BB3498G") == "-");
+    CHECK(qfe_date_iso("yesterday") == "-");
+    CHECK(qfe_date_iso("") == "-");
+}
+
+TEST_CASE("kb_from_title: present, absent, at the end of the text, KB without digits",
+          "[windows_updates]") {
+    CHECK(kb_from_title("2026-09 Cumulative Update for Windows 11 (KB5043080)") == "KB5043080");
+    CHECK(kb_from_title("Definition Update") == "");
+    CHECK(kb_from_title("Update KB123") == "KB123");
+    CHECK(kb_from_title("KB then KB777 and KB888") == "KB777");
+    CHECK(kb_from_title("") == "");
+}

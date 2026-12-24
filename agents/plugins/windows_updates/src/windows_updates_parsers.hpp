@@ -21,7 +21,10 @@
 #include <yuzu/string_utils.hpp>  // yuzu::util::safe_output_field (BR-07)
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <format>
 #include <optional>
 #include <string>
@@ -54,6 +57,93 @@ struct TargetPlan {
 }
 
 using yuzu::util::safe_output_field;
+
+// ── dates: every `installed` row carries ISO 8601 UTC or `-` ────────────────
+
+inline constexpr std::int64_t kMaxIsoUnix = 253402300799; // 9999-12-31T23:59:59Z
+
+/// `YYYY-MM-DDTHH:MM:SSZ` for a Unix time in [0, 9999-12-31T23:59:59Z]; `-` outside it.
+[[nodiscard]] inline std::string iso_utc(std::int64_t unix_s) {
+    if (unix_s < 0 || unix_s > kMaxIsoUnix)
+        return "-";
+    namespace c = std::chrono;
+    const auto days = unix_s / 86400;
+    const auto rem = unix_s % 86400;
+    const c::year_month_day ymd{c::sys_days{c::days{days}}};
+    return std::format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", static_cast<int>(ymd.year()),
+                       static_cast<unsigned>(ymd.month()), static_cast<unsigned>(ymd.day()),
+                       rem / 3600, rem % 3600 / 60, rem % 60);
+}
+
+/// A COM/OLE automation date (days since 1899-12-30, fraction = time of day, UTC as the WUA
+/// history API returns it) as Unix seconds. nullopt for a value outside 1970-01-01..9999-12-31
+/// or not finite: a date is never guessed.
+[[nodiscard]] inline std::optional<std::int64_t> ole_date_to_unix(double ole) {
+    constexpr double kUnixEpochOle = 25569.0;   // 1970-01-01
+    constexpr double kMaxOle = 2958465.999999;  // 9999-12-31
+    if (!std::isfinite(ole) || ole < kUnixEpochOle || ole > kMaxOle)
+        return std::nullopt;
+    return std::llround((ole - kUnixEpochOle) * 86400.0);
+}
+
+namespace detail {
+// Whole-string unsigned parse in `base`; false on an empty string, a stray character or overflow.
+[[nodiscard]] inline bool parse_uint(std::string_view s, unsigned long long& out, int base = 10) {
+    if (s.empty())
+        return false;
+    const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), out, base);
+    return ec == std::errc{} && end == s.data() + s.size();
+}
+} // namespace detail
+
+/// The InstalledOn text of Win32_QuickFixEngineering as an ISO date. Accepts exactly
+/// `M/D/YYYY` (a real calendar day, year 1970 or later; `YYYY-MM-DD`) or a 16-digit hex
+/// FILETIME (`YYYY-MM-DDTHH:MM:SSZ`); anything else is `-`.
+[[nodiscard]] inline std::string qfe_date_iso(std::string_view text) {
+    while (!text.empty() && (text.back() == '\r' || text.back() == '\n' || text.back() == ' '))
+        text.remove_suffix(1);
+    while (!text.empty() && text.front() == ' ')
+        text.remove_prefix(1);
+    unsigned long long v = 0;
+    if (text.size() == 16 && detail::parse_uint(text, v, 16)) {
+        constexpr unsigned long long kTicksPerSecond = 10'000'000ULL;
+        constexpr unsigned long long kUnixEpochFiletimeSeconds = 11'644'473'600ULL;
+        const auto seconds = v / kTicksPerSecond;
+        if (seconds < kUnixEpochFiletimeSeconds)
+            return "-";
+        return iso_utc(static_cast<std::int64_t>(seconds - kUnixEpochFiletimeSeconds));
+    }
+    const auto s1 = text.find('/');
+    const auto s2 = s1 == std::string_view::npos ? s1 : text.find('/', s1 + 1);
+    if (s2 == std::string_view::npos)
+        return "-";
+    const auto ms = text.substr(0, s1);
+    const auto ds = text.substr(s1 + 1, s2 - s1 - 1);
+    const auto ys = text.substr(s2 + 1);
+    unsigned long long m = 0, d = 0, y = 0;
+    if (ms.size() > 2 || ds.size() > 2 || ys.size() != 4 || !detail::parse_uint(ms, m) ||
+        !detail::parse_uint(ds, d) || !detail::parse_uint(ys, y) || y < 1970)
+        return "-";
+    namespace c = std::chrono;
+    const c::year_month_day ymd{c::year{static_cast<int>(y)}, c::month{static_cast<unsigned>(m)},
+                                c::day{static_cast<unsigned>(d)}};
+    if (!ymd.ok())
+        return "-";
+    return std::format("{:04}-{:02}-{:02}", static_cast<int>(ymd.year()),
+                       static_cast<unsigned>(ymd.month()), static_cast<unsigned>(ymd.day()));
+}
+
+/// The first `KB<digits>` in an update title (`KB5034441`), or empty when it has none.
+[[nodiscard]] inline std::string kb_from_title(std::string_view title) {
+    for (auto at = title.find("KB"); at != std::string_view::npos; at = title.find("KB", at + 1)) {
+        auto end = at + 2;
+        while (end < title.size() && title[end] >= '0' && title[end] <= '9')
+            ++end;
+        if (end > at + 2)
+            return std::string(title.substr(at, end - at));
+    }
+    return {};
+}
 
 // ── installed (Windows: WMI Win32_QuickFixEngineering) ─────────────────────
 
