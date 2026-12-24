@@ -3,6 +3,10 @@
  * installed packages of a scratch root with the time each last changed.
  *
  * What this pins:
+ *   - dpkg: each installed package of the real debian12 status file carries the mtime of its info list
+ *     (set with utimensat, so it differs from the file's ctime), the multiarch `<package>:<arch>.list`
+ *     leaf, a missing list giving no date and keeping the row, a symlinked list not followed, and an
+ *     info directory that cannot be opened failing the read with its token.
  *   - rpm: for each committed capture the packages, their [epoch:]version-release and rpm's own install
  *     time (fedora41's list.txt and inventory.tsv are the oracle: the old path's own output).
  *   - the read is all or nothing: a failure of read_host_packages passes through verbatim with no
@@ -22,13 +26,19 @@
 
 #include "test_helpers.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace fs = std::filesystem;
 namespace pkgdb = yuzu::agent::pkgdb;
@@ -58,7 +68,47 @@ struct Root {
         fs::create_directories(at(rel).parent_path());
         fs::copy_file(src, at(rel), fs::copy_options::overwrite_existing);
     }
+    void put_text(std::string_view rel, const std::string& text) const {
+        fs::create_directories(at(rel).parent_path());
+        std::ofstream(at(rel), std::ios::binary) << text;
+    }
 };
+
+/// Sets only the modification time, so the file's ctime stays the moment of this call.
+void set_mtime(const fs::path& p, std::int64_t unix_s) {
+    const timespec times[2] = {{.tv_sec = 1, .tv_nsec = 0}, {.tv_sec = unix_s, .tv_nsec = 0}};
+    REQUIRE(::utimensat(AT_FDCWD, p.c_str(), times, 0) == 0);
+}
+
+// The installed packages of the debian12 status file: name, architecture, Multi-Arch: same.
+struct DebPackage {
+    const char* name;
+    const char* arch;
+    bool multi_arch_same;
+};
+constexpr DebPackage kDeb[] = {
+    {"debconf", "all", false},   {"hostname", "arm64", false}, {"libacl1", "arm64", true},
+    {"libattr1", "arm64", true}, {"libaudit-common", "all", false}, {"libgmp10", "arm64", true},
+    {"libtinfo6", "arm64", true}, {"login", "arm64", false},    {"sed", "arm64", false},
+    {"tzdata", "all", false},
+};
+constexpr std::int64_t kBase = 1'700'000'000;
+
+std::string leaf_of(const DebPackage& p, bool multiarch) {
+    return std::string{p.name} + (multiarch && p.multi_arch_same ? std::string{":"} + p.arch : "") + ".list";
+}
+
+/// Fills `root` as a debian12 root whose every package has a list file with mtime kBase + 3600 * index.
+void fill_deb_root(const Root& root, bool multiarch) {
+    root.put("var/lib/dpkg/status", fixture("debian12", "status"));
+    if (multiarch)
+        root.put_text("var/lib/dpkg/info/format", "1\n");
+    for (std::size_t i = 0; i < std::size(kDeb); ++i) {
+        const auto rel = "var/lib/dpkg/info/" + leaf_of(kDeb[i], multiarch);
+        root.put_text(rel, "/.\n");
+        set_mtime(root.at(rel), kBase + 3600 * static_cast<std::int64_t>(i));
+    }
+}
 
 struct RpmCapture {
     const char* name;
@@ -148,6 +198,81 @@ TEST_CASE("package changes: a clock that lapses after the host read is pkgdb:tim
                                                  [&seen, polls] { return ++seen > polls; });
     CHECK(got.failure == "pkgdb:timeout");
     CHECK(got.packages.empty());
+}
+
+TEST_CASE("package changes, dpkg: each installed package carries the mtime of its list file",
+          "[pkgdb][changes]") {
+    const Root root;
+    fill_deb_root(root, false);
+    const auto got = pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, {});
+    REQUIRE(got.failure.empty());
+    CHECK(got.ecosystem == Eco::dpkg);
+    REQUIRE(got.packages.size() == std::size(kDeb));
+    for (std::size_t i = 0; i < std::size(kDeb); ++i) {
+        INFO(kDeb[i].name);
+        const auto* p = find(got, kDeb[i].name);
+        REQUIRE(p != nullptr);
+        CHECK(p->arch == kDeb[i].arch);
+        CHECK(p->changed_at == kBase + 3600 * static_cast<std::int64_t>(i));
+    }
+    CHECK(find(got, "sed")->version == "4.9-1+deb12u1"); // the Version field of the stanza
+}
+
+TEST_CASE("package changes, dpkg: a missing list file gives no date and keeps the row", "[pkgdb][changes]") {
+    const Root root;
+    fill_deb_root(root, false);
+    fs::remove(root.at("var/lib/dpkg/info/sed.list"));
+    const auto got = pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, {});
+    REQUIRE(got.failure.empty());
+    REQUIRE(got.packages.size() == std::size(kDeb));
+    CHECK_FALSE(find(got, "sed")->changed_at.has_value());
+    CHECK(find(got, "login")->changed_at.has_value());
+}
+
+TEST_CASE("package changes, dpkg: a multiarch info database names a Multi-Arch: same list <package>:<arch>.list",
+          "[pkgdb][changes]") {
+    const Root root;
+    fill_deb_root(root, true);
+    // A bare list of the same package is not the one dpkg would read: it must not date it.
+    root.put_text("var/lib/dpkg/info/libacl1.list", "/.\n");
+    set_mtime(root.at("var/lib/dpkg/info/libacl1.list"), kBase - 99999);
+    const auto got = pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, {});
+    REQUIRE(got.failure.empty());
+    for (std::size_t i = 0; i < std::size(kDeb); ++i) {
+        INFO(kDeb[i].name);
+        CHECK(find(got, kDeb[i].name)->changed_at == kBase + 3600 * static_cast<std::int64_t>(i));
+    }
+}
+
+TEST_CASE("package changes, dpkg: a symlinked list file is not followed and gives no date",
+          "[pkgdb][changes]") {
+    const Root root;
+    fill_deb_root(root, false);
+    const auto target = root.at("elsewhere.list");
+    root.put_text("elsewhere.list", "/.\n");
+    set_mtime(target, kBase + 5);
+    fs::remove(root.at("var/lib/dpkg/info/login.list"));
+    fs::create_symlink(target, root.at("var/lib/dpkg/info/login.list"));
+    const auto got = pkgdb::read_package_changes(root.str(), pkgdb::Limits{}, {});
+    REQUIRE(got.failure.empty());
+    REQUIRE(got.packages.size() == std::size(kDeb));
+    CHECK_FALSE(find(got, "login")->changed_at.has_value());
+}
+
+TEST_CASE("package changes, dpkg: an info directory that cannot be opened fails the read with its token",
+          "[pkgdb][changes]") {
+    Root absent;
+    absent.put("var/lib/dpkg/status", fixture("debian12", "status"));
+    const auto none = pkgdb::read_package_changes(absent.str(), pkgdb::Limits{}, {});
+    CHECK(none.failure == "dpkg_list:unreadable");
+    CHECK(none.packages.empty());
+
+    Root file;
+    file.put("var/lib/dpkg/status", fixture("debian12", "status"));
+    file.put_text("var/lib/dpkg/info", "not a directory");
+    const auto bad = pkgdb::read_package_changes(file.str(), pkgdb::Limits{}, {});
+    CHECK(bad.failure == "dpkg_list:not_regular");
+    CHECK(bad.packages.empty());
 }
 
 #endif // !_WIN32

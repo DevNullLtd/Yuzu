@@ -1395,14 +1395,42 @@ inline constexpr std::size_t kChangesPollEvery = 256;
 
     out.ecosystem = host.ecosystem;
     if (host.ecosystem == HostPackages::Ecosystem::dpkg) {
+        // dpkg rewrites a package's info/<leaf>.list on every install and upgrade, so that file's
+        // mtime is the package's last change. The list is stat'ed relative to the opened info
+        // directory and never followed: a link, a missing file or a non-file gives no date, never a
+        // failure. The directory itself must open: without it no package could be dated.
+        const std::string info_path = detail::join(root, "var/lib/dpkg/info");
+        auto info = yuzu::shared::open_dir_no_follow(info_path);
+        if (!info.opened()) {
+            out.failure = detail::failure_token(
+                "dpkg_list", info.err == ENOENT ? PkgDbCause::unreadable
+                                                : detail::dir_open_cause(info_path, info.err));
+            out.packages.clear();
+            return out;
+        }
+        const auto format = detail::read_infodb_format(info.dir.fd());
+        if (!format) {
+            out.failure = detail::failure_token("dpkg_list", format.error());
+            out.packages.clear();
+            return out;
+        }
         std::size_t n = 0;
         for (auto& p : host.dpkg) {
             if (p.status != "installed")
                 continue;
             if (lapsed(n++))
                 return timed_out();
+            std::optional<std::int64_t> at;
+            if (const auto leaf = yuzu::shared::dpkg_list_leaf(
+                    p.name, p.architecture,
+                    p.multi_arch_same && *format == yuzu::shared::DpkgInfodbFormat::multiarch)) {
+                struct stat st {};
+                if (::fstatat(info.dir.fd(), leaf->c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                    S_ISREG(st.st_mode))
+                    at = static_cast<std::int64_t>(st.st_mtime);
+            }
             out.packages.push_back({std::move(p.name), std::move(p.version),
-                                    std::move(p.architecture), std::nullopt});
+                                    std::move(p.architecture), at});
         }
     } else if (host.ecosystem == HostPackages::Ecosystem::rpm) {
         std::size_t n = 0;
