@@ -5,9 +5,9 @@
 |---|---|
 | **What it does** | Process listing — enumerate and query running processes |
 | **Version** | 0.1.0 |
-| **Kind** | Collector · read-only · gathered (crossplatform.process.list, crossplatform.process.query, crossplatform.process.detail) |
+| **Kind** | Collector · read-only · gathered (crossplatform.process.list, crossplatform.process.query, crossplatform.process.detail, crossplatform.process.list_hashed, crossplatform.process.list_tree, crossplatform.process.open_files) |
 | **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
-| **Actions** | `detail` (definition `crossplatform.process.detail`) · `list` (definition `crossplatform.process.list`) · `list_hashed` · `list_tree` · `query` (definition `crossplatform.process.query`) |
+| **Actions** | `detail` (definition `crossplatform.process.detail`) · `list` (definition `crossplatform.process.list`) · `list_hashed` (definition `crossplatform.process.list_hashed`) · `list_tree` (definition `crossplatform.process.list_tree`) · `open_files` (definition `crossplatform.process.open_files`) · `query` (definition `crossplatform.process.query`) |
 | **Security** | securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None |
 | **Roles** | execute: endpoint-admin, endpoint-operator · author: content-author |
 <!-- END GENERATED -->
@@ -43,6 +43,7 @@ flowchart LR
 | `list` | ✅ supported · rung 1 · CreateToolhelp32Snapshot | ✅ supported · rung 1 · sysctl(KERN_PROC_ALL) | ✅ supported · rung 1 · /proc enumeration |
 | `list_hashed` | ✅ supported · rung 1 · CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256 | ✅ supported · rung 1 · sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256 | ✅ supported · rung 1 · /proc enumeration + readlink(/proc/<pid>/exe) + SHA-256 |
 | `list_tree` | ✅ supported · rung 1 · CreateToolhelp32Snapshot + QueryFullProcessImageNameW + SHA-256 | ✅ supported · rung 1 · sysctl(KERN_PROC_ALL) + proc_pidpath + SHA-256 | ✅ supported · rung 1 · /proc enumeration + readlink(/proc/<pid>/exe) + SHA-256 |
+| `open_files` | ✅ supported · rung 1 · the handle snapshot (File-object handles only) and the volume names through agent core's bounded reads + the bounded descriptor hash | ✅ supported · rung 1 · libproc through agent core's bounded descriptor read + the bounded descriptor hash | ✅ supported · rung 1 · /proc/<pid>/fd and /proc/net tables through agent core's bounded descriptor read + the bounded descriptor hash |
 | `query` | ✅ supported · rung 1 · CreateToolhelp32Snapshot | ✅ supported · rung 1 · sysctl(KERN_PROC_ALL) | ✅ supported · rung 1 · /proc enumeration |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
@@ -52,16 +53,19 @@ flowchart LR
 - **`detail` / Linux** — arch, integrity_rid and elevated are unsupported; io and handles of another user's process need CAP_SYS_PTRACE; CONSTRAINED/PARTIAL when a field is refused: processes:detail:permission_denied
 - **`list` / Windows** — CONSTRAINED/PARTIAL when the OS gave no listing: processes:not_listed:<cause>
 - **`list` / macOS** — CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>
-- **`list` / Linux** — CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>
+- **`list` / Linux** — CONSTRAINED/PARTIAL when a name filter cannot be checked against a process: processes:filter_unevaluated, which reads processes:exe_unreadable,filter_unevaluated when the cause is another user's /proc/<pid>/exe of a cut name (no CAP_SYS_PTRACE); when the OS gave no listing: processes:not_listed:<cause>
 - **`list_hashed` / Windows** — CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>
 - **`list_hashed` / macOS** — CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>
 - **`list_hashed` / Linux** — CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no CAP_SYS_PTRACE): processes:exe_unreadable; when a filter cannot be checked against a process: processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>
 - **`list_tree` / Windows** — CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>
 - **`list_tree` / macOS** — CONSTRAINED/PARTIAL when a filter cannot be checked against a process: processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>
 - **`list_tree` / Linux** — CONSTRAINED/PARTIAL when another user's /proc/<pid>/exe is unreadable (no CAP_SYS_PTRACE): processes:exe_unreadable; when a filter cannot be checked against a process: processes:filter_unevaluated; when the OS gave no listing: processes:not_listed:<cause>
+- **`open_files` / Windows** — CONSTRAINED/PARTIAL when a listing, process, handle, hash or filter could not be read or judged, or the answer is cut: processes:open_files:<list_causes>; when the OS gave no listing: processes:open_files:not_listed:<cause>
+- **`open_files` / macOS** — CONSTRAINED/PARTIAL when a listing, process, descriptor, hash or filter could not be read or judged, or the answer is cut: processes:open_files:<list_causes>; when the OS gave no listing: processes:open_files:not_listed:<cause>
+- **`open_files` / Linux** — CONSTRAINED/PARTIAL when a listing, process, descriptor, hash or filter could not be read or judged, or the answer is cut: processes:open_files:<list_causes>; when the OS gave no listing: processes:open_files:not_listed:<cause>
 - **`query` / Windows** — when the OS gave no listing: CONSTRAINED/PARTIAL with error|not_listed|<cause>: processes:not_listed:<cause>
 - **`query` / macOS** — when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a match, error|filter_unevaluated|name with none: processes:filter_unevaluated; when the OS gave no listing: CONSTRAINED/PARTIAL with error|not_listed|<cause>: processes:not_listed:<cause>
-- **`query` / Linux** — when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a match, error|filter_unevaluated|name with none: processes:filter_unevaluated; when the OS gave no listing: CONSTRAINED/PARTIAL with error|not_listed|<cause>: processes:not_listed:<cause>
+- **`query` / Linux** — when the name filter cannot be checked against a process: CONSTRAINED/PARTIAL beside a match, error|filter_unevaluated|name with none: processes:filter_unevaluated, which reads processes:exe_unreadable,filter_unevaluated beside a match when the cause is another user's /proc/<pid>/exe of a cut name (no CAP_SYS_PTRACE); when the OS gave no listing: CONSTRAINED/PARTIAL with error|not_listed|<cause>: processes:not_listed:<cause>
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
@@ -98,12 +102,24 @@ Account-name lookups go through the OS resolver (`getpwuid_r`, `LookupAccountSid
 | Definition | Parameter | Type | Required | Default | Constraints | Description |
 |---|---|---|---|---|---|---|
 | `crossplatform.process.detail` | `pid` | int64 | no | - | minimum 0 · maximum 4294967295 | Only the process with this numeric identifier, e.g. 1936. |
-| `crossplatform.process.detail` | `name` | string | no | - | maxLength 256 | Only processes whose name contains this text, compared without regard to ASCII case, e.g. "sshd". On Linux and macOS the kernel cuts a long name (on Linux to 15 bytes). A process whose name may have been cut, and ends with the start of this text ("systemd-resolve" for "resolved"), is left out and counted as unevaluated. Text that lies wholly after the cut is not matched. |
-| `crossplatform.process.detail` | `user` | string | no | - | maxLength 512 | Only processes owned by this account: a decimal uid or an account name on Linux and macOS, a SID, DOMAIN\name or name on Windows. Names are compared exactly on Linux and macOS and without regard to ASCII case on Windows. An id is compared by its value. Under an account name, a process whose owner has no name is counted as unevaluated, so a host with owners that no account has reads partial. |
+| `crossplatform.process.detail` | `name` | string | no | - | maxLength 256 | Only processes whose name contains this text, compared without regard to ASCII case, e.g. "sshd". On Linux and macOS the kernel cuts a long name (on Linux to 15 bytes), so the agent reads the whole name from the process's image path when it can and matches against that. A process whose name may have been cut, whose image path cannot be read, and whose cut name ends with the start of this text ("systemd-resolve" for "resolved"), is left out and counted as unevaluated. Text that lies wholly after the cut of such a name is not matched. On Windows the name is compared without regard to ASCII case by the OS's own ordinal comparison. |
+| `crossplatform.process.detail` | `user` | string | no | - | maxLength 512 | Only processes owned by this account: a decimal uid or an account name on Linux and macOS, a SID, DOMAIN\name or name on Windows. An id is compared by its value. A name is resolved once to the account's id, and processes are compared by that id (on Windows by its SID, for a bare name and for DOMAIN\name alike). A name that no account has is compared with each owner's name instead: exactly on Linux and macOS, without regard to ASCII case on Windows. A process whose owner has no name is then counted as unevaluated, so a host with owners that no account has reads partial. A value over 512 bytes is refused. |
 | `crossplatform.process.detail` | `min_age` | int64 | no | - | minimum 0 | Only processes that started at least this many seconds ago, e.g. 3600. |
 | `crossplatform.process.list` | `pid` | int64 | no | - | minimum 0 · maximum 4294967295 | Only the process with this numeric identifier, e.g. 1936. Unset lists every process. |
-| `crossplatform.process.list` | `name` | string | no | - | maxLength 256 | Only processes whose name contains this text, compared without regard to ASCII case, e.g. "svchost". Unset lists every process. On Linux and macOS the kernel cuts a long name (on Linux to 15 bytes). A process whose name may have been cut, and ends with the start of this text ("systemd-resolve" for "resolved"), is left out and makes the answer partial. Text that lies wholly after the cut is not matched. |
-| `crossplatform.process.query` | `name` | string | yes | - | minLength 1 · maxLength 256 | Case-insensitive substring to match against process names, 1-256 characters, e.g. "svchost" or "launchd". All processes whose name contains this string are returned; an empty string is rejected by the plugin as a missing parameter. On Linux and macOS the kernel cuts a long name (on Linux to 15 bytes). A process whose name may have been cut, and ends with the start of this text ("systemd-resolve" for "systemd-resolved"), cannot be judged: beside a match the answer is partial, and with no match it is the one row error\|filter_unevaluated\|name. So on Linux a value longer than 15 bytes is answered that way while the process it names runs. Text that lies wholly after the cut is not matched. |
+| `crossplatform.process.list` | `name` | string | no | - | maxLength 256 | Only processes whose name contains this text, compared without regard to ASCII case, e.g. "svchost". Unset lists every process. On Linux and macOS the kernel cuts a long name (on Linux to 15 bytes), so the agent reads the whole name from the process's image path when it can and matches against that. A process whose name may have been cut, whose image path cannot be read, and whose cut name ends with the start of this text ("systemd-resolve" for "resolved"), is left out and makes the answer partial; on Linux, when the image path of another user's process was refused, the provenance reads processes:exe_unreadable,filter_unevaluated. Text that lies wholly after the cut of such a name is not matched. |
+| `crossplatform.process.list_hashed` | `pid` | int64 | no | - | minimum 0 · maximum 4294967295 | Only the process with this numeric identifier, e.g. 1936. Unset lists every process. |
+| `crossplatform.process.list_hashed` | `name` | string | no | - | maxLength 256 | Only processes whose name contains this text, compared without regard to ASCII case, e.g. "svchost". The agent reads the whole name from the process's image path when it can; a process whose cut name cannot be judged is left out and makes the answer partial. |
+| `crossplatform.process.list_hashed` | `path` | string | no | - | maxLength 4096 | Only processes whose image path contains this text, compared without regard to ASCII case, e.g. "/usr/sbin". A process whose image path cannot be read is left out and makes the answer partial. |
+| `crossplatform.process.list_hashed` | `sha256` | string | no | - | pattern: ^[0-9A-Fa-f]{64}$ | Only processes whose image has this SHA-256, 64 hexadecimal digits in either case. A process whose image could not be hashed is left out and makes the answer partial. |
+| `crossplatform.process.list_tree` | `pid` | int64 | no | - | minimum 0 · maximum 4294967295 | Only the process with this numeric identifier, e.g. 1936. Unset lists every process. |
+| `crossplatform.process.list_tree` | `name` | string | no | - | maxLength 256 | Only processes whose name contains this text, compared without regard to ASCII case, e.g. "svchost". The agent reads the whole name from the process's image path when it can; a process whose cut name cannot be judged is left out and makes the answer partial. |
+| `crossplatform.process.list_tree` | `path` | string | no | - | maxLength 4096 | Only processes whose image path contains this text, compared without regard to ASCII case, e.g. "/usr/sbin". A process whose image path cannot be read is left out and makes the answer partial. |
+| `crossplatform.process.list_tree` | `sha256` | string | no | - | pattern: ^[0-9A-Fa-f]{64}$ | Only processes whose image has this SHA-256, 64 hexadecimal digits in either case. A process whose image could not be hashed is left out and makes the answer partial. |
+| `crossplatform.process.open_files` | `pid` | int64 | no | - | minimum 0 · maximum 4294967295 | Only the descriptors of the process with this numeric identifier, e.g. 1936. Unset covers every process. |
+| `crossplatform.process.open_files` | `path` | string | no | - | maxLength 4096 | Only descriptors whose path contains this text, compared without regard to ASCII case, e.g. "/var/log". A descriptor whose path could not be read is left out and makes the answer partial. |
+| `crossplatform.process.open_files` | `sha256` | string | no | - | pattern: ^[0-9A-Fa-f]{64}$ | Only regular files whose content has this SHA-256, 64 hexadecimal digits in either case. Anonymous memory and objects that are not regular files never match. A file whose content could not be hashed is left out and makes the answer partial. |
+| `crossplatform.process.open_files` | `kind` | string | no | - | enum: file, directory, pipe, socket, device, other | Only descriptors of this kind: file, directory, pipe, socket, device or other. Any other value is refused. |
+| `crossplatform.process.query` | `name` | string | yes | - | minLength 1 · maxLength 256 | Case-insensitive substring to match against process names, 1-256 characters, e.g. "svchost" or "launchd". All processes whose name contains this string are returned; an empty string is rejected by the plugin as a missing parameter. On Linux and macOS the kernel cuts a long name (on Linux to 15 bytes), so the agent reads the whole name from the process's image path when it can and matches against that. A process whose name may have been cut, whose image path cannot be read, and whose cut name ends with the start of this text ("systemd-resolve" for "systemd-resolved"), cannot be judged: beside a match the answer is partial, and with no match it is the one row error\|filter_unevaluated\|name; beside a match on Linux, when the image path of another user's process was refused, the provenance reads processes:exe_unreadable,filter_unevaluated. Text that lies wholly after the cut of such a name is not matched. |
 <!-- END GENERATED -->
 
 `list_hashed` and `list_tree` each have a definition (`crossplatform.process.list_hashed` and `crossplatform.process.list_tree`) with the `pid`, `name`, `path` and `sha256` filters. The two server callers, the device page's live `processes` and `process_tree` reads, send an empty parameter object, so each lists and hashes every process (see *Where the data goes*).
@@ -179,6 +195,52 @@ Pipe-delimited rows via `write_output()`, one line per process (or, for `query`,
 |---|---|---|---|---|---|
 | `pid` | int64 | - | Windows, Linux, macOS | `1936` | The process's numeric identifier, as assigned by the OS kernel at process creation. Values: integer. |
 | `name` | string | - | Windows, Linux, macOS | `svchost.exe` | The process's short name (Windows: PROCESSENTRY32W.szExeFile, the image filename only, no path; Linux: /proc/<pid>/status Name:, kernel-truncated to 15 bytes; macOS: the resolved on-disk executable path when it starts with '/', else the 16-byte-truncated p_comm). '\|', CR and LF are replaced with a space and a trailing backslash with '/' before the row is emitted. Values: free text. |
+
+**`crossplatform.process.list_hashed` — `pid|name|sha256|path`**
+
+| Field | Type | Values | Available | Example | Description |
+|---|---|---|---|---|---|
+| `pid` | int64 | - | Windows, Linux, macOS | `1936` | The process's numeric identifier, as assigned by the OS kernel at process creation. Values: integer. |
+| `name` | string | - | Windows, Linux, macOS | `sshd` | The process's short name, as the list action gives it. '\|', CR and LF are replaced with a space before the row is emitted. Values: free text. |
+| `sha256` | string | - | Windows, Linux, macOS | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` | SHA-256 of the process's on-disk image, lowercase hex. Empty when the image path could not be resolved or the file is gone. Values: 64 hex digits, empty, or hash_unavailable:<cause> (timeout, skipped, too_large, changed, unverifiable_filesystem, pid_reused, pid_unverified, pid_exited). |
+| `path` | string | - | Windows, Linux, macOS | `/usr/sbin/sshd` | The process's resolved image path. Empty when it could not be read. Values: free text. |
+
+**`crossplatform.process.list_tree` — `pid|ppid|name|sha256|path`**
+
+| Field | Type | Values | Available | Example | Description |
+|---|---|---|---|---|---|
+| `pid` | int64 | - | Windows, Linux, macOS | `1936` | The process's numeric identifier, as assigned by the OS kernel at process creation. Values: integer. |
+| `ppid` | int64 | - | Windows, Linux, macOS | `1` | The parent process's identifier; 0 for a root or a parent that could not be read. Values: integer. |
+| `name` | string | - | Windows, Linux, macOS | `sshd` | The process's short name, as the list action gives it. '\|', CR and LF are replaced with a space before the row is emitted. Values: free text. |
+| `sha256` | string | - | Windows, Linux, macOS | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` | SHA-256 of the process's on-disk image, lowercase hex. Empty when the image path could not be resolved or the file is gone. Values: 64 hex digits, empty, or hash_unavailable:<cause> (timeout, skipped, too_large, changed, unverifiable_filesystem, pid_reused, pid_unverified, pid_exited). |
+| `path` | string | - | Windows, Linux, macOS | `/usr/sbin/sshd` | The process's resolved image path. Empty when it could not be read. Values: free text. |
+
+**`crossplatform.process.open_files` — `row_kind|pid|descriptor|kind|path|link_state|sha256|endpoint_state|proto|local_addr|local_port|remote_addr|remote_port|tcp_state|verdict|list_causes|processes|processes_unread|descriptors|descriptors_unread|hash_unavailable|filter_unevaluated`**
+
+| Field | Type | Values | Available | Example | Description |
+|---|---|---|---|---|---|
+| `row_kind` | string | `descriptor` `summary` | Windows, Linux, macOS | `descriptor` | Row shape discriminator (the wire row's leading tag). Values: descriptor (one per open descriptor that passed the filters, and one per socket endpoint Windows could not tie to a handle), summary (exactly one, always last). Both kinds have every column: a descriptor row leaves the summary columns empty and the summary row leaves the descriptor columns empty. |
+| `pid` | int64 | - | Windows, Linux, macOS | `1936` | descriptor rows: the identifier of the process that holds the descriptor. Values: integer; empty on the summary row. |
+| `descriptor` | string | - | Windows, Linux, macOS | `3` | descriptor rows: the descriptor number (Linux and macOS) or the handle value (Windows). Values: integer; empty on a socket row Windows could not tie to one handle and on the summary row. |
+| `kind` | string | - | Windows, Linux, macOS | `file` | descriptor rows: what the descriptor refers to. Values: file, directory, pipe, socket, device, other; empty on the summary row. |
+| `path` | string | - | Windows, Linux, macOS | `/var/log/syslog` | descriptor rows: the object's path as the OS names it (on Windows under its drive letter when a volume maps it, otherwise in device form). When the path was not read this carries the cause token of the field (permission_denied, resource_exhausted, oversized, budget_exhausted, unreadable). Values: free text; empty on the summary row. |
+| `link_state` | string | - | Windows, Linux, macOS | `linked` | descriptor rows: whether the file the descriptor names has a directory entry. Values: linked, unlinked, unknown; empty on the summary row. |
+| `sha256` | string | - | Windows, Linux, macOS | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` | descriptor rows of kind file: SHA-256 of the file's content, lowercase hex, taken only for a regular file on a trusted filesystem. Values: 64 hex digits, empty when the row was not hashed, or hash_unavailable:<cause> where <cause> is one of exited, exited_or_hidden, pid_reused, descriptor_closed, descriptor_reused, permission_denied, not_regular, memfd, named_stream, unverifiable_filesystem, too_large, changed, timeout, read_failed, path_unavailable, sharing_violation, stalled, placeholder, unsupported, failed, skipped, deadline_exceeded, call_in_progress, abandoned_call_pending. Empty on the summary row. |
+| `endpoint_state` | string | - | Windows, Linux, macOS | `none` | descriptor rows: how a socket was tied to its endpoint. Values: none (not a socket), joined, not_ip, not_in_tables, unavailable, pid_only (Windows: the process owns the endpoint and no one handle is tied to it); empty on the summary row. |
+| `proto` | string | - | Windows, Linux, macOS | `tcp` | socket rows: the transport. Values: free text such as tcp or udp; empty when the descriptor is no joined socket and on the summary row. |
+| `local_addr` | string | - | Windows, Linux, macOS | `10.0.0.5` | socket rows: the local address. Values: free text; empty when the descriptor is no joined socket and on the summary row. Personal data. |
+| `local_port` | int64 | - | Windows, Linux, macOS | `22` | socket rows: the local port. Values: integer; empty when the descriptor is no joined socket and on the summary row. |
+| `remote_addr` | string | - | Windows, Linux, macOS | `10.0.0.9` | socket rows: the remote address; a listening socket reads the zero address of its family and its remote port is 0. Values: free text; empty when the descriptor is no joined socket and on the summary row. Personal data. |
+| `remote_port` | int64 | - | Windows, Linux, macOS | `51234` | socket rows: the remote port. Values: integer; empty when the descriptor is no joined socket and on the summary row. |
+| `tcp_state` | string | - | Windows, Linux, macOS | `ESTABLISHED` | socket rows: the TCP state of the endpoint. Values: free text such as ESTABLISHED or LISTEN; the names are per OS (Linux spells the closed state CLOSE, macOS and Windows CLOSED, and only Windows has DELETE_TCB), so compare within one OS; empty when the descriptor is no joined socket and on the summary row. |
+| `verdict` | string | - | Windows, Linux, macOS | `complete` | summary row: whether the answer is whole. Values: complete, partial (see list_causes), not_listed (no process could be listed). Empty on descriptor rows. |
+| `list_causes` | string | - | Windows, Linux, macOS | - | summary row: why the answer is partial or not listed, comma-joined; empty when complete and on descriptor rows. Values: list_process_cap, list_row_cap, list_time_budget, processes_not_read, descriptors_vanished, descriptors_refused, handles_stalled, endpoint_tables, hash_unavailable, hash_budget, byte_budget, filter_unevaluated, volume_names, process_descriptor_cap, process_row_cap, process_time_budget, process_enumeration_error, process_name_cap, process_refused, process_exited, process_changed, process_leader_exited, process_unreadable, and for not_listed not_listed:<cause>. |
+| `processes` | int64 | - | Windows, Linux, macOS | `212` | summary row: processes the listing returned, before filters. Values: integer; empty on descriptor rows. |
+| `processes_unread` | int64 | - | Windows, Linux, macOS | `0` | summary row: processes the OS gave no descriptor list for. Values: integer; empty on descriptor rows. |
+| `descriptors` | int64 | - | Windows, Linux, macOS | `1840` | summary row: descriptors the listing returned, before filters. Values: integer; empty on descriptor rows. |
+| `descriptors_unread` | int64 | - | Windows, Linux, macOS | `0` | summary row: descriptors the OS gave no row for. Values: integer; empty on descriptor rows. |
+| `hash_unavailable` | int64 | - | Windows, Linux, macOS | `0` | summary row: file rows whose digest could not be obtained. Values: integer; empty on descriptor rows. |
+| `filter_unevaluated` | int64 | - | Windows, Linux, macOS | `0` | summary row: rows a set filter could not be checked against; they have no row. Values: integer; empty on descriptor rows. |
 
 **`crossplatform.process.query` — `found|pid|name`**
 
@@ -324,7 +386,7 @@ The plugin declares a typed status in five cases: on every OS, `list`, `list_has
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id · leg-hash 85509cd48634
+**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-24, interactive user (elevated), one process of a system service, so it holds no personal name or id · leg-hash 3834bd119f7b
 
 ```
 == action=list
@@ -395,9 +457,18 @@ proc|2456|svchost.exe
 process|9400|7204|winlogon.exe|S-1-5-18|NT AUTHORITY\SYSTEM|ok|unsupported|1796980802822|528464|sleeping|11875000|15265792|2703360|4|279|20480|0|2|unsupported|16384|true|x64|134414544028220911|||||||||||
 summary||||||||||||||||||||||||complete||226|1|1|0|0|0|0|0|0
 [result_status] UNDECLARED / UNKNOWN
+
+== action=open_files pid=9400
+descriptor|9400|88|directory|C:\Windows\System32|linked||none||||||||||||||
+descriptor|9400|552|device|\Device\CNG|unknown||none||||||||||||||
+descriptor|9400|568|device|\Device\KsecDD|unknown||none||||||||||||||
+descriptor|9400|872|device|\Device\KsecDD|unknown||none||||||||||||||
+descriptor|9400|952|file|C:\Windows\System32\en-US\user32.dll.mui|linked|d976de1dd1704b48f0ae28ba6c2ec3e0c47fa4aacdbd25f2320dae86c4eecd21|none||||||||||||||
+summary||||||||||||||complete||1|0|5|0|0|0
+[result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders · leg-hash 85509cd48634
+**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-24, euid 501, with a home-directory path replaced by a placeholder · leg-hash 3834bd119f7b
 
 ```
 == action=list
@@ -457,9 +528,17 @@ proc|1|/sbin/launchd
 process|3828|3813|plugin-capture|1000|jsmith|ok|1000|1797508592971|0|running|2654735|41664512|13435432|2|3|34177024|0|3800|0|unsupported|unsupported|arm64|43341415393751|||||||||||
 summary||||||||||||||||||||||||complete||874|1|1|0|0|0|0|0|0
 [result_status] UNDECLARED / UNKNOWN
+
+== action=open_files pid=69654
+descriptor|69654|0|device|/dev/null|linked||none||||||||||||||
+descriptor|69654|1|file|/Users/jsmith/work/capture.log|linked|9668450724d8550fa6a581777f05d393783a80ef5b7700dd0aba031e41b50b1c|none||||||||||||||
+descriptor|69654|2|file|/Users/jsmith/work/capture.log|linked|9668450724d8550fa6a581777f05d393783a80ef5b7700dd0aba031e41b50b1c|none||||||||||||||
+descriptor|69654|3|file|/private/etc/hosts|linked|c7dd0e2ed261ce76d76f852596c5b54026b9a894fa481381ffd399b556c0e2da|none||||||||||||||
+summary||||||||||||||complete||1|0|4|0|0|0
+[result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders · leg-hash 85509cd48634
+**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-24, euid 0, with the lane's log and working paths replaced by placeholders · leg-hash 3834bd119f7b
 
 ```
 == action=list
@@ -488,6 +567,20 @@ process|2|1|sleep|<uid>|<account>|ok|<uid>|<start-ms>|0|sleeping|0|8208384|12943
 process|3|1|plugin-capture|<uid>|<account>|ok|<uid>|<start-ms>|0|sleeping|400000|66273280|3608576|2|9|7843840|0|0|34816|unsupported|unsupported|unsupported|<start-token>|||||||||||
 summary||||||||||||||||||||||||complete||3|3|3|0|0|0|0|0|0
 [result_status] UNDECLARED / UNKNOWN
+
+== action=open_files pid=8683
+descriptor|8683|0|pipe|pipe:[95617677]|linked||none||||||||||||||
+descriptor|8683|1|file|/mnt/c/lane/capture.log|linked|hash_unavailable:unverifiable_filesystem|none||||||||||||||
+descriptor|8683|2|file|/mnt/c/lane/capture.log|linked|hash_unavailable:unverifiable_filesystem|none||||||||||||||
+descriptor|8683|3|file|/var/tmp/capture/held.log|linked|ba8b22dd0d5397b17ffd605cde668d40929fced62697b44d90beaac07459c0f7|none||||||||||||||
+descriptor|8683|4|pipe|/var/tmp/capture/fifo|linked||none||||||||||||||
+descriptor|8683|5|socket|socket:[95617682]|linked||joined|tcp|127.0.0.1|33583|0.0.0.0|0|LISTEN||||||||
+descriptor|8683|6|socket|socket:[95617683]|linked||not_in_tables||||||||||||||
+descriptor|8683|7|file|net:[4026531833]|linked|hash_unavailable:unverifiable_filesystem|none||||||||||||||
+descriptor|8683|8|file|mnt:[4026532213]|linked|hash_unavailable:unverifiable_filesystem|none||||||||||||||
+descriptor|8683|9|file|/root/lane.lock|linked|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|none||||||||||||||
+summary||||||||||||||partial|hash_unavailable|1|0|10|0|4|0
+[result_status] CONSTRAINED / PARTIAL / processes:open_files:hash_unavailable
 ```
 <!-- END GENERATED -->
 
@@ -502,10 +595,10 @@ summary||||||||||||||||||||||||complete||3|3|3|0|0|0|0|0|0
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/processes/src/processes_detail_answer.hpp` · `agents/plugins/processes/src/processes_detail_rows.hpp` · `agents/plugins/processes/src/processes_filters.hpp` · `agents/plugins/processes/src/processes_plugin.cpp` · `agents/plugins/processes/src/processes_rows.hpp`
+- Plugin: `agents/plugins/processes/src/processes_detail_answer.hpp` · `agents/plugins/processes/src/processes_detail_rows.hpp` · `agents/plugins/processes/src/processes_filters.hpp` · `agents/plugins/processes/src/processes_name_equal_win.hpp` · `agents/plugins/processes/src/processes_open_files_answer.hpp` · `agents/plugins/processes/src/processes_open_files_rows.hpp` · `agents/plugins/processes/src/processes_plugin.cpp` · `agents/plugins/processes/src/processes_rows.hpp`
 - Definitions: `content/definitions/processes.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_b.hpp`
-- Tests: `tests/test_processes_definition.py` · `tests/unit/test_processes_detail_answer.cpp` · `tests/unit/test_processes_detail_rows.cpp` · `tests/unit/test_processes_filters.cpp` · `tests/unit/test_processes_local_dispatcher.cpp`
+- Tests: `tests/test_processes_definition.py` · `tests/unit/test_processes_detail_answer.cpp` · `tests/unit/test_processes_detail_rows.cpp` · `tests/unit/test_processes_filters.cpp` · `tests/unit/test_processes_local_dispatcher.cpp` · `tests/unit/test_processes_open_files_answer.cpp` · `tests/unit/test_processes_open_files_rows.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
-- Changelog: `changelog.d/2026-12-16-processes-detail-and-filters.added.md` · `changelog.d/2026-12-16-processes-filter-refusals.changed.md` · `changelog.d/2026-12-17-processes-list-cut-names.changed.md` · `changelog.d/2026-12-17-processes-query-cut-names.fixed.md` · `changelog.d/2026-12-20-processes-failed-listing.fixed.md`
+- Changelog: `changelog.d/2026-12-16-processes-detail-and-filters.added.md` · `changelog.d/2026-12-16-processes-filter-refusals.changed.md` · `changelog.d/2026-12-17-processes-list-cut-names.changed.md` · `changelog.d/2026-12-17-processes-query-cut-names.fixed.md` · `changelog.d/2026-12-20-processes-failed-listing.fixed.md` · `changelog.d/2026-12-22-processes-filter-judging.fixed.md` · `changelog.d/2026-12-22-processes-open-descriptors-action.added.md`
 <!-- END GENERATED -->
