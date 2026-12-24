@@ -1070,7 +1070,7 @@ TEST_CASE("deployment routes: four-eyes P2: the deploy result page says why a he
     CHECK(audits[1] == "deployment.advance|held|reason=four_eyes_state_unknown");
     CHECK(sends == 0);
 
-    // Nothing holds it: the tick sends and the row reads success, as before P2.
+    // Nothing holds it: the tick sends and the row reads success.
     answer.reset();
     REQUIRE(sink.Get("/fragments/auto/deploy/result?dep=" + dep_id + "&n=3"));
     REQUIRE(audits.size() == 3);

@@ -4524,7 +4524,7 @@ TEST_CASE("policy remediate (four-eyes P2, B1): a refused fix never overwrites a
     REQUIRE(rr.denial.has_value());
     CHECK(h.status_of(f.pid, "agentA") == "non_compliant");
 
-    // Below the cap and unclaimed: written blocked, as before.
+    // Below the cap and unclaimed: written blocked.
     exec_policy_sql(db.dsn(),
                     "UPDATE policy_store.policy_status SET fix_attempt_count = 2 "
                     "WHERE policy_id = $1 AND agent_id = 'agentA'",
@@ -4639,7 +4639,7 @@ TEST_CASE("policy remediate (four-eyes P2, R8c-1): a refused fix whose blocked w
 }
 
 TEST_CASE("policy remediate (four-eyes P2): while enforcing, the fix takes no claim, sends nothing "
-          "and writes blocked with fix_blocked_four_eyes; not enforcing it runs as before",
+          "and writes blocked with fix_blocked_four_eyes; not enforcing it runs",
           "[pg][policy][evaluator][four_eyes]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -4717,7 +4717,7 @@ TEST_CASE("policy remediate (four-eyes P2): while enforcing, the fix takes no cl
     CHECK_FALSE(unchecked->has_value()); // no row was inserted for a device never checked
     CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
 
-    // Not enforcing: the same request runs as before P2 (the blocked row is a status, not a
+    // Not enforcing: the same request runs (the blocked row is a status, not a
     // claim, so nothing is in flight).
     mode = yuzu::server::FourEyesMode::NotEnforcing;
     make_non_compliant(h, ev, f.pid);
@@ -4787,7 +4787,7 @@ TEST_CASE("policy evaluator (four-eyes P2): a check that only reads is dispatche
     auto deps = h.deps();
     deps.four_eyes_refusal = four_eyes_seam_pe(mode);
     PolicyEvaluator ev(deps);
-    make_non_compliant(h, ev, f.pid); // the read-only check is dispatched and scored as before
+    make_non_compliant(h, ev, f.pid); // the read-only check is dispatched and scored
     CHECK(pair_was_dispatched(h, "echo.status"));
 }
 
@@ -4839,7 +4839,7 @@ TEST_CASE("policy evaluator (four-eyes P2, CA-M1): a check that changes a device
                        {{"reason", "check_blocked_four_eyes"}})
               .value() == 1.0);
 
-    // Not enforcing: the same check is dispatched as before P2.
+    // Not enforcing: the same check is dispatched.
     mode = yuzu::server::FourEyesMode::NotEnforcing;
     REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
     CHECK(pair_was_dispatched(h, "tags.set"));

@@ -921,7 +921,7 @@ TEST_CASE("deployment engine: four-eyes P2 holds the stage and execute claims, s
                        {{"automation", "deployment"}, {"reason", "second_person_required"}})
               .value() == 1.0);
 
-    // Not refusing: stage goes out as before.
+    // Not refusing: stage goes out.
     answer.reset();
     r = advance(deps, id, cfg, authorized, test_caller());
     CHECK_FALSE(r.four_eyes.has_value());
@@ -1013,7 +1013,7 @@ TEST_CASE("deployment engine: four-eyes P2 is not asked when nothing is left to 
 // Four-eyes P2 adversarial review (C2/K8): four-eyes passes advance()'s hold check but the
 // send-time chokepoint refuses (the state went unreadable, or enforcing began, in between). The
 // unsent claim is undone, the run is held for this poll, and it resumes later; a refusal for any
-// other reason still fails the devices as before.
+// other reason fails the devices.
 TEST_CASE("deployment engine: a four-eyes refusal at send time undoes the unsent claim and holds "
           "the run; other send-time refusals still fail the devices",
           "[pg][deployment][engine][four_eyes]") {

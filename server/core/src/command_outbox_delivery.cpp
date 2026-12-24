@@ -263,7 +263,7 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
     //     the typed cause; without this check the chokepoint refuses at send and the row settles
     //     as "no agents reached". `four_eyes_state_unknown` is not handled here: it falls through
     //     to the send, where the chokepoint refuses it without sending and the row is
-    //     rescheduled with back-off (a failed read, retryable), exactly as before P2. The mode
+    //     rescheduled with back-off (a failed read, retryable), like any retryable refusal. The mode
     //     is read again at the send, so a state that becomes readable and enforcing in between
     //     is refused there as `second_person_required`; step 5 settles that answer through the
     //     same `refuse_for_four_eyes`, never as "no agents reached".

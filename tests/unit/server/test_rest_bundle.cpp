@@ -618,7 +618,7 @@ TEST_CASE("POST /api/v1/bundles: while four-eyes is enforcing, a three-step bund
         CHECK(j["error"]["reason"] == "second_person_required");
         CHECK(h.calls.empty());
     }
-    SECTION("not enforcing: the same bundle sends all three steps, as before P2") {
+    SECTION("not enforcing: the same bundle sends all three steps") {
         YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
         PgPool pool{{.conninfo = db.dsn(), .size = 4}};
         BundleHarness h(pool);

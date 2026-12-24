@@ -43,7 +43,7 @@ The refusal has its own reason:
 
 Both are counted in `yuzu_server_dispatch_denied_total{reason}`. The REST dry run, the MCP dry
 run, the workflow pre-check and the send itself all answer by cause, with the reason token in the
-body; the workflow pre-check no longer reports them as a plain `dispatch_denied`. When the action
+body; the workflow pre-check reports them by that token, not as a plain `dispatch_denied`. When the action
 is also switched off for every OS by its kill switch, the shared dry run answers `kill_switched`
 instead: four-eyes allowing the action would not make it run. That dry run is read by
 `POST /api/v1/commands`, the instruction execute routes, MCP `execute_instruction`, bundles,
@@ -123,7 +123,7 @@ needs a new approval. A later release changes the order.
 While four-eyes is enforcing, the five automations below stop before they claim or send an action
 that changes a device, and each says why. They return in a later release, which records a second
 person's approval for an automated run. A step, check or schedule that only reads still runs, and
-with four-eyes not enforcing all five behave as before.
+with four-eyes not enforcing the seam is never asked and all five run.
 
 | Automation | What stops | Where the cause shows |
 |---|---|---|

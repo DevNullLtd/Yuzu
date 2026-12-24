@@ -5006,7 +5006,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         // The pre-check (#10614): every authorization the pack needs, before the first document is
         // stored. Only an authorization answer (a refusal, an outage, a misconfiguration) stops the
         // install here; any other fault of a document is left to install_fn, which reports it as
-        // that document's error as before (#3479). A Policy whose fragment is in the pack is asked
+        // that document's error (#3479). A Policy whose fragment is in the pack is asked
         // over the pairs the pre-check just authorized for it (a fragment's id is its YAML `id:`;
         // a fragment with none gets a generated id no Policy can name).
         std::unordered_map<std::string, std::string> pack_fragment_pairs;

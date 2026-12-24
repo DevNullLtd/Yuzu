@@ -2164,7 +2164,7 @@ TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2: a row enqueued BEFORE enforc
 }
 
 TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2: a read-only row is still sent while enforcing, "
-          "and an in-scope row is sent as before when not enforcing",
+          "and an in-scope row is sent when not enforcing",
           "[command_outbox][pg][delivery][four_eyes]") {
     DeliveryPg fx;
     yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
@@ -2215,7 +2215,7 @@ TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2: an unreadable four-eyes stat
                                  four_eyes_seam(mode));
     loop.tick();
     CHECK(probe.calls == 1);
-    CHECK(fx.raw_state("occ-4u") == "pending"); // rescheduled, as before P2
+    CHECK(fx.raw_state("occ-4u") == "pending"); // rescheduled with back-off (retryable)
 }
 
 namespace {

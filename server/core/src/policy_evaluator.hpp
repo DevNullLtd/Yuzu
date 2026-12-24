@@ -168,8 +168,8 @@ public:
         const CommandCapabilityRegistry* capability_registry{nullptr};
         /// Four-eyes P2: the refusal the fix instruction's pair meets while four-eyes is enforcing
         /// (four_eyes_automation.hpp), asked by `remediate` before any claim is taken. Unset =
-        /// never asked: a remediation behaves as before P2 and the chokepoint still refuses at
-        /// send.
+        /// never asked: a remediation takes its claim and sends, and the chokepoint still refuses
+        /// at send.
         FourEyesRefusalFn four_eyes_refusal;
         /// Optional forensic sink for the `policy.dispatch` / `denied` audit rows written when a
         /// dispatch is refused. Borrowed, nullable (a harness without one writes none), same
@@ -540,7 +540,7 @@ private:
                          bool* send_started = nullptr);
 
     /// Four-eyes P2: the refusal of a remediation whose fix four-eyes refuses, decided before any
-    /// claim is taken, or `nullopt` to go on as before P2. An operator `caller` is asked first,
+    /// claim is taken, or `nullopt` to take the claim and send. An operator `caller` is asked first,
     /// so a refusal for any other reason (no grant, a kill switch) keeps its own answer and an
     /// operator who may not run the fix causes no status write. A fix whose authorised-pair
     /// `snapshot` does not match (or is missing) is refused under that snapshot reason instead,

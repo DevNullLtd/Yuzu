@@ -550,7 +550,7 @@ struct RefusalRoutes {
     bool perm_allows{true};
     /// An audit row with this `result` reports that it was not stored (empty: every row is).
     std::string audit_fail_result;
-    /// Four-eyes P2: the mode the evaluator's seam answers for (NotEnforcing = as before P2).
+    /// Four-eyes P2: the mode the evaluator's seam answers for (NotEnforcing = never refuses).
     yuzu::server::FourEyesMode four_eyes_mode{yuzu::server::FourEyesMode::NotEnforcing};
     /// Four-eyes P2: a refusal the send gate makes after the early check admitted (the state
     /// changed between the two reads). Set: the dispatch reaches nobody and carries this denial.
@@ -3046,7 +3046,7 @@ TEST_CASE("POST /api/policies/:id/evaluate (four-eyes P2, CA-M1): a check that c
 }
 
 TEST_CASE("POST /api/policies/:id/remediate (four-eyes P2): an unreadable four-eyes state is a "
-          "retryable 503 and writes nothing; not enforcing is 202 as before",
+          "retryable 503 and writes nothing; not enforcing is 202",
           "[pg][policy][admin][four_eyes]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
     RefusalRoutes r(db.dsn(), &route_full_registry());

@@ -1496,14 +1496,14 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
     if (!d_.four_eyes_refusal || !d_.instruction_store)
         return std::nullopt;
     // A failed read or a deleted instruction is left to the dispatch path, which reports both
-    // exactly as before P2 (degraded, or `instruction_missing`).
+    // with its own answer (degraded, or `instruction_missing`); four-eyes plays no part in it.
     auto def_result = d_.instruction_store->get_definition(fix_instruction);
     if (!def_result || !*def_result)
         return std::nullopt;
     const auto& def = **def_result;
     // The G01 dispatch seam first: a fix it refuses (gated, destructive, reserved, an approval
-    // mode other than auto, ...) is refused by the dispatch path under that reason, exactly as
-    // before P2. Four-eyes would not lift it, so reporting it as fix_blocked_four_eyes would say
+    // mode other than auto, ...) is refused by the dispatch path under that reason, whether or
+    // not four-eyes enforces. Four-eyes would not lift it, so reporting it as fix_blocked_four_eyes would say
     // it returns once four-eyes allows it, which is false. An unwired registry is that path's too.
     if (!d_.capability_registry || !authorize_policy_dispatch(*d_.capability_registry, def.plugin,
                                                               def.action, def.approval_mode))

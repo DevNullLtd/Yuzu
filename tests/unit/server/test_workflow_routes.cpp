@@ -10513,7 +10513,7 @@ TEST_CASE("workflow execute (four-eyes P2): a three-step workflow whose third st
 }
 
 TEST_CASE("workflow execute (four-eyes P2): with the pre-check not refusing, the same workflow "
-          "runs as before",
+          "runs",
           "[pg][workflow][executions][execute][four_eyes]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
