@@ -650,6 +650,7 @@ void handle_resolve_outbound_request(const ToolCallContext& ctx) {
     command.expected_attempt_no = body->expected_attempt_no;
     command.external_ref = std::move(body->external_ref);
     command.confirm_duplicate_risk = body->confirm_duplicate_risk;
+    command.preview_token = std::move(body->preview_token);
     command.note = std::move(body->note);
     const auto done =
         deps->outbound_resolve_fn(actor_of(ctx, *session, split->approval_id), command);

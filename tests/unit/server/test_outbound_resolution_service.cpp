@@ -958,8 +958,9 @@ TEST_CASE("resolution service: a replay is refused effect_unknown when the lates
         Harness h;
         h.make_dead();
         h.backend.attempts = {Harness::settled(1, "rejected"), latest};
-        h.backend.conn.reset(); // would be not_replayable
-        const auto r = h.service.replay(h.actor, h.replay_command());
+        const auto command = h.replay_command(); // the token needs the connection
+        h.backend.conn.reset();                  // would be not_replayable
+        const auto r = h.service.replay(h.actor, command);
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error().error == Err::EffectUnknown);
         CHECK(h.events ==

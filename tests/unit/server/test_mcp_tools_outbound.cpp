@@ -2290,7 +2290,8 @@ TEST_CASE("outbound replay tools: the schemas and descriptions answer the agenti
     CHECK(schema["additionalProperties"] == false);
     CHECK(schema["required"] == json::array({"id", "expected_attempt_no", "preview_token"}));
     CHECK(schema["properties"]["expected_attempt_no"]["minimum"] == 1);
-    CHECK(schema["properties"]["preview_token"]["maxLength"] == 64);
+    CHECK(schema["properties"]["preview_token"]["minLength"] == 32);
+    CHECK(schema["properties"]["preview_token"]["maxLength"] == 32);
     CHECK(schema["properties"]["note"]["maxLength"] == 256);
     CHECK(schema["properties"]["approval_id"]["type"] == "string");
     CHECK_FALSE(schema["properties"].contains("action"));
@@ -2551,12 +2552,16 @@ TEST_CASE("outbound replay[pg]: every refusal of the service maps to a fixed ans
             CHECK((!data.contains("retry_after_ms") || data["retry_after_ms"].is_null() ||
                    data["retry_after_ms"] == -1));
         }
-        const std::string remediation = data["remediation"].get<std::string>();
-        if (c.current)
-            CHECK(remediation.find(std::string{ob::state_name(*c.current)}) != std::string::npos);
-        if (c.refusal)
-            CHECK(remediation.find(std::string{ob::preview_refusal_name(*c.refusal)}) !=
-                  std::string::npos);
+        // A refusal with no fixed remediation (a request that was not found) answers null.
+        if (c.current || c.refusal) {
+            const std::string remediation = data["remediation"].get<std::string>();
+            if (c.current)
+                CHECK(remediation.find(std::string{ob::state_name(*c.current)}) !=
+                      std::string::npos);
+            if (c.refusal)
+                CHECK(remediation.find(std::string{ob::preview_refusal_name(*c.refusal)}) !=
+                      std::string::npos);
+        }
         CHECK(e.dump().find(kNoteMarker) == std::string::npos);
         CHECK(e.dump().find(kPreviewToken) == std::string::npos);
     }
@@ -2708,9 +2713,12 @@ TEST_CASE("outbound preview[pg]: the credential header never shows a value and t
     CHECK(named);
 }
 
-TEST_CASE("outbound preview: bad arguments are invalid params and the service is not asked",
-          "[mcp][outbound_replay][preview]") {
-    Harness h;
+TEST_CASE("outbound preview[pg]: bad arguments are invalid params, mint no ticket and the "
+          "service is not asked",
+          "[pg][mcp][outbound_replay][preview]") {
+    // Arguments are checked before the approval gate mints a ticket, as for cancel and resolve;
+    // with no approval manager a supervised call would be refused first.
+    Supervised s;
     const std::vector<json> bad{json::object(),
                                 json{{"id", 5}},
                                 json{{"id", ""}},
@@ -2721,9 +2729,10 @@ TEST_CASE("outbound preview: bad arguments are invalid params and the service is
                                 json{{"id", kRequestId}, {"approval_id", 7}}};
     for (const auto& args : bad) {
         INFO(args.dump());
-        CHECK(error_of(h.call(kPreview, args))["code"] == kInvalidParams);
+        CHECK(error_of(s.h.call(kPreview, args))["code"] == kInvalidParams);
     }
-    CHECK(h.preview_calls == 0);
+    CHECK(s.pending() == 0);
+    CHECK(s.h.preview_calls == 0);
 }
 
 TEST_CASE("outbound preview[pg]: every refusal of the service maps to a fixed answer",
