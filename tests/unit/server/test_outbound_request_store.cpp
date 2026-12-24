@@ -4,7 +4,7 @@
  * global cap under concurrency, bounded waits), expire_due, reads, metrics and a scan for leaked
  * request values in the log. PR 1.10 adds migration 3 (the dedup tombstone, the trigger that
  * writes it inside a delete, the cascade of attempts, the prune index), the key answer from a
- * tombstone and the schema probe's refusals for each of those. PR 2.5 adds migration 4 (the
+ * tombstone and the schema probe's refusals for each of those. It also covers migration 4 (the
  * payload-drop marker, its CHECK and its partial index), the pinned text of migration 3 and the
  * split of the gauge refresh: a write re-reads only the queued states.
  *
@@ -1670,7 +1670,7 @@ TEST_CASE("request store[pg]: an unreadable store keeps the oldest due age and c
     CHECK(f.metrics.gauge(kOldestDue).value() == before);
 }
 
-// --- PR 2.5: migration 4, the payload drop marker and the split gauge refresh --------------------
+// --- migration 4, the payload drop marker and the split gauge refresh ----------------------------
 
 namespace {
 

@@ -405,18 +405,20 @@ when it began.
   ended requests; `request`, which deletes ended requests; `tombstone`, which deletes dedup records)
   ended `error` (it rolled back and nothing was changed), or the clock guard declined it
   (`declined_clock`, or `declined_bootstrap` when there was no stored clock reading yet). A declined
-  pass changes nothing and the next identical pass runs. A decline is expected after a first pass
-  with no stored clock reading, and on a quiet table: when no request has ended for 30 days, every
-  request that still holds its variable values is already due, so the `payload` pass declines once
-  (`wipe`) and the next hour's pass runs. A decline that repeats hour after hour, or one with the
-  reason `bad_state`, means the clock readings look wrong (see Read).
+  pass changes nothing and the next identical pass runs. A decline is expected on a first pass that
+  finds requests already due with no stored clock reading, and on a quiet table: when no request has
+  ended for 30 days, every request that still holds its variable values is already due, so the
+  `payload` pass declines once (`wipe`) and the next hour's pass runs. A decline that repeats hour
+  after hour, or one with the reason `bad_state`, means the clock readings look wrong (see Read).
 - **Read.** `yuzu_server_outbound_retention_passes_total{target,result}`,
   `yuzu_server_outbound_retention_deleted_total{target}`,
   `yuzu_server_outbound_retention_payloads_dropped_total`,
   `yuzu_server_outbound_retention_declines_total{target,reason}` and
   `yuzu_server_outbound_tombstones`; the server log of the replica that counted it, which names the
   pass and the reason of each decline. The `reason` tells what the guard saw:
-  - `no_anchor`: no stored clock reading yet. Expected on a first pass.
+  - `no_anchor`: no stored clock reading while requests are due. Expected only on a first pass
+    that finds requests already due. On a fresh database the first passes find nothing due, store
+    the reading and do not decline, so a later `no_anchor` means the stored reading was lost.
   - `wipe`: every dated row was due at once, as after a quiet table. Expected once, then the next
     pass runs.
   - `step`: a day or more passed since the previous pass while rows were due. Expected after the
@@ -463,13 +465,14 @@ when it began.
   a repeated decline, go to the section for that result. If no replica is running at all, nothing
   removes values.
 - **Do.** Fix the cause the series name. A pass drains up to 240 statements of 1,000 requests each
-  hour, in at most 5 minutes (checked between statements, so a statement that has started is not
-  cut short). That is a design bound, not a measurement. The paced sender completes at most about
-  57,600 requests an hour by sending (at most 4 workers, each connection paced at 250 ms between
-  sends), but requests also end without a send (expiry by the sender's housekeeping pass, at most
-  20 requests per pass, denial and operator cancel), so the bound does not cover every way a
-  request ends. If values fall behind for any reason (a slow database, a failing pass, a high rate
-  of ended requests), the overdue gauge and this alert are the signal.
+  hour, in at most 5 minutes (checked between statements, so a statement that has started is not cut
+  short). That is a design bound, not a measurement. The sender runs at most 4 workers and paces
+  each connection at 250 ms between sends, so its rate is bounded by those workers and by how
+  quickly each vendor answers, not by a fixed figure, and requests also end without a send (expiry
+  by the sender's housekeeping pass, at most 20 requests per pass, denial and operator cancel); the
+  drain ceiling is therefore not a bound on how fast requests end. If values fall behind for any
+  reason (a slow database, a failing pass, a high rate of ended requests), the overdue gauge and
+  this alert are the signal.
 
 ### Retention is waiting on a locked row
 
@@ -478,10 +481,15 @@ when it began.
 - **Meaning.** A retention pass ended `lock_held`: a statement of the pass waited for a row lock
   that another transaction held, ran out the pool's lock wait, and the pass rolled back whole. The
   `payload` pass selects its batch with `FOR UPDATE SKIP LOCKED`, so a request row that another
-  transaction holds is skipped and taken on a later pass; a locked request row does not produce
-  this result for that pass. The `request` and `tombstone` passes have no such skip and wait on a
-  locked row. One occasional `lock_held`, for example while another
-  replica's pass overlaps, is not an alarm: the alert fires only when passes of one target end `lock_held` at least five times in 6 hours. A drain ends at its first failed pass, so one replica records at most one such result an hour for a target. The rule sums over replicas, so that per-hour reasoning holds per replica: with one blocked replica, five in 6 hours means nearly every hourly pass of that target on it is blocked for the same reason, and with several blocked replicas the alert fires sooner (for example two replicas blocked three times each in 6 hours).
+  transaction holds is skipped and taken on a later pass; a locked request row does not produce this
+  result for that pass. The `request` and `tombstone` passes have no such skip and wait on a locked
+  row. One occasional `lock_held`, for example while another replica's pass overlaps, is not an
+  alarm: the alert fires only when passes of one target end `lock_held` at least five times in 6
+  hours. A drain ends at its first failed pass, so one replica records at most one such result an
+  hour for a target. The rule sums over replicas, so that per-hour reasoning holds per replica: with
+  one blocked replica, five in 6 hours means nearly every hourly pass of that target on it is
+  blocked for the same reason, and with several blocked replicas the alert fires sooner (for example
+  two replicas blocked three times each in 6 hours).
 - **Read.** `yuzu_server_outbound_retention_passes_total{target,result="lock_held"}` by `target`;
   the server log line of the replica that counted it, which names the stage and how long the lock
   was held. In the database, `pg_stat_activity` and `pg_locks` show the transaction holding the
@@ -502,7 +510,8 @@ written to the audit row (only whether one was given and its length). See the
 Ending a request as `expired` writes no audit row of its own; the count is logged. What stays for an
 expired request is its record in the store, whose variable values are removed 30 days after it ended
 and which is deleted 180 days after it ended (with its attempt records; a request whose audit row is
-still owed is kept until it is written), and the audit rows already written for it (its submit row, and the rows of any attempt that was made).
+still owed is kept until it is written), and the audit rows already written for it (its submit row,
+and the rows of any attempt that was made).
 
 ## Who to ask
 

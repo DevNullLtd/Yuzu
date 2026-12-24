@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mutation suite for the outbound request retention (PR 1.10, extended by PR 2.5): the three
+"""Mutation suite for the outbound request retention: the three
 guarded passes (payload drop, request prune, tombstone prune), the shared helper's update mode, the
 two timestamp expressions, the migrations, the dedup tombstone trigger, the key lookup that answers
 from it and the queue gauge refresh.
@@ -170,6 +170,25 @@ def remove_budget_check(name):
     """The `&& !outbound::drain_budget_spent(... <name>_drain_start)` term of one drain loop."""
     return sub_once(r"\s*&&\s*!\s*outbound::drain_budget_spent\(\s*std::chrono::steady_clock::now\(\)"
                     r"\s*-\s*" + name + r"_drain_start\s*\)", "")
+
+
+def drain_header(name, **edits):
+    """One drain loop's header `for (int drain = 0; drain < kPruneDrainPasses && !stop_requested_...
+    && !drain_budget_spent(... <name>_drain_start); ++drain)` with one of its parts replaced: `start`
+    (the 0), `cmp` (the `<`), `join` (the first `&&`), `bang` (the `!` of the stop check) or `inc`
+    (the `++drain`)."""
+    pattern = (r"(for\s*\(\s*int\s+drain\s*=\s*)(0)(\s*;\s*drain\s*)(<)(\s*outbound::kPruneDrainPasses\s*)"
+               r"(&&)(\s*)(!)(\s*stop_requested_\s*\.\s*load\s*\(\s*std::memory_order_acquire\s*\)\s*"
+               r"&&\s*!\s*outbound::drain_budget_spent\s*\(\s*std::chrono::steady_clock::now\s*\(\s*\)"
+               r"\s*-\s*" + name + r"_drain_start\s*\)\s*;\s*)(\+\+drain)(\s*\))")
+    parts = {2: "start", 4: "cmp", 6: "join", 8: "bang", 10: "inc"}  # group number -> part
+    unknown = set(edits) - set(parts.values())
+    if unknown:
+        raise ValueError(f"unknown part {unknown}")
+
+    def repl(m):
+        return "".join(edits.get(parts.get(i), g) for i, g in enumerate(m.groups(), 1))
+    return sub_once(pattern, repl)
 
 
 # The result variable and the cap of each drain loop's break in server.cpp.
@@ -384,7 +403,7 @@ MUTANTS = [
     ("18-advisory-keys-equal", [
         ((RET_CPP,), copy_field(TOMB, "advisory_lock_key", REQ), True)]),
 
-    # --- the payload pass and the windows (PR 2.5) ---
+    # --- the payload pass and the windows ---
     # 21 the payload window shortened to one day: a request that ended a week ago loses its payload
     ("21-payload-window-1-day", [
         ((RET_HPP, RET_CPP), set_const("kPayloadRetention", "std::chrono::hours{24}"), True)]),
@@ -436,7 +455,7 @@ MUTANTS = [
                               "finish_pass(kTargetRequest, outcome);\n}\n\nint "
                               "OutboundRequestRetention::run_request_pass"), True)]),
 
-    # --- the shared helper's update mode (PR 2.5) ---
+    # --- the shared helper's update mode ---
     # 41 update mode builds the DELETE
     ("41-helper-update-mode-builds-the-delete", [
         ((GUARD_CPP,), replace_once('update_mode ? "UPDATE "', 'false ? "UPDATE "'), True)]),
@@ -456,7 +475,7 @@ MUTANTS = [
         ((GUARD_CPP,), replace_once("if (del.status() != PGRES_TUPLES_OK)",
                                     "if (!update_mode && del.status() != PGRES_TUPLES_OK)"), True)]),
 
-    # --- the gauge refresh after a write (PR 2.5) ---
+    # --- the gauge refresh after a write ---
     # 51 the queued refresh sets the ended-state gauges too (to the 0 the queued read gives them)
     ("51-queued-refresh-sets-the-ended-gauges", [
         ((STORE_CPP,), drop_queued_state_filter, True)]),
@@ -467,7 +486,7 @@ MUTANTS = [
     ("53-enqueue-refreshes-every-state", [
         ((STORE_CPP,), sub_once(ENQUEUE_REFRESH, r"\1refresh_depth_gauges();"), True)]),
 
-    # --- the depth gauges are read once, when the request drain ends (PR 2.5 review) ---
+    # --- the depth gauges are read once, when the request drain ends ---
     # 54 the request pass reads the gauges after each statement (the whole table is counted each
     # time); killed by the case that reads the gauge straight after a deleting pass
     ("54-request-pass-reads-the-gauges-per-statement", [
@@ -507,8 +526,27 @@ MUTANTS = [
         ((RET_HPP,), neutralise_assert("kPayloadOverdueAfter"), True)]),
     # 73d the overdue gauge is never refreshed
     ("73d-overdue-gauge-not-refreshed", [
-        ((STORE_CPP,), replace_once("    refresh_payload_overdue_gauge();\n    const auto counts = count_queue();",
-                                    "    const auto counts = count_queue();"), True)]),
+        ((STORE_CPP,), replace_once("    refresh_payload_overdue_gauge();\n    refresh_resolution_gauges();\n"
+                                    "    const auto counts = count_queue();",
+                                    "    refresh_resolution_gauges();\n    const auto counts = count_queue();"),
+         True)]),
+    # 73e a failed overdue read sets the gauge to 0 (a backlog would read as none)
+    ("73e-overdue-gauge-zeroed-on-failure", [
+        ((STORE_CPP,), replace_once('failure(res, "overdue payload count failed"));',
+                                    'failure(res, "overdue payload count failed"));\n'
+                                    "        metrics_->gauge(kPayloadsOverdueMetric).set(0);"), True)]),
+    # 73f the resolution gauges are read only when the all-state count answered
+    ("73f-resolution-gauges-only-after-the-count", [
+        ((STORE_CPP,), replace_once("    refresh_payload_overdue_gauge();\n    refresh_resolution_gauges();\n"
+                                    "    const auto counts = count_queue();",
+                                    "    refresh_payload_overdue_gauge();\n    const auto counts = count_queue();"),
+         True),
+        ((STORE_CPP,), replace_once(
+            "    metrics_->gauge(kBytesMetric).set(static_cast<double>(counts->queued_bytes));\n}\n\n"
+            "void OutboundRequestStore::refresh_payload_overdue_gauge",
+            "    metrics_->gauge(kBytesMetric).set(static_cast<double>(counts->queued_bytes));\n"
+            "    refresh_resolution_gauges();\n}\n\n"
+            "void OutboundRequestStore::refresh_payload_overdue_gauge"), True)]),
 ]
 
 # Judged by the retention gate on patched text. (name, [(file, patch)]).
@@ -591,6 +629,18 @@ LEXICAL_MUTANTS = [
         (G.SERVER_CPP, break_condition_removed("pruned", "kRowPruneCapPerPass"))]),
     ("19p-tombstone-drain-break-condition-removed", [
         (G.SERVER_CPP, break_condition_removed("pruned", "kTombstonePruneCapPerPass"))]),
+    # 19r-v one drain loop's header with an operator or the increment changed: three of them make
+    # the loop never run, so retention would silently stop
+    ("19r-payload-drain-counts-the-wrong-way", [
+        (G.SERVER_CPP, drain_header("payload", cmp=">"))]),
+    ("19s-payload-drain-joins-its-conditions-with-or", [
+        (G.SERVER_CPP, drain_header("payload", join="||"))]),
+    ("19t-payload-drain-runs-only-once-stopped", [
+        (G.SERVER_CPP, drain_header("payload", bang=""))]),
+    ("19u-payload-drain-without-the-increment", [
+        (G.SERVER_CPP, drain_header("payload", inc=""))]),
+    ("19v-payload-drain-starts-past-the-ceiling", [
+        (G.SERVER_CPP, drain_header("payload", start="100000"))]),
     # 19q the request drain does not end with the one gauge read
     ("19q-request-drain-without-the-gauge-read", [
         (G.SERVER_CPP, sub_once(r"outbound_request_retention_\s*->\s*finish_request_drain\s*\(\s*\)\s*;",

@@ -78,7 +78,8 @@ schema change.
 
 Ended requests lose their variable values, then are deleted, and the dedup record of a deleted keyed
 request is kept in the `dedup_tombstone` table. Owner approval given for this decision: the 30-day and
-180-day windows, the 210-day dedup horizon and the three guarded passes below.
+180-day windows, the 210-day dedup horizon and the three guarded passes below. The retention is
+tracked in #10780 and #10950.
 
 1. **Two stages: values at 30 days, the row at 180.** Both are counted from the last update of the
    row, which for an ended request is the moment it ended. At 30 days a request in `delivered`,
@@ -118,27 +119,32 @@ request is kept in the `dedup_tombstone` table. Owner approval given for this de
    id and state; another payload is `key_conflict`. The answer is given before the queue cap check,
    as for a live row. A request id read after deletion is not found: the record is not readable by id.
 4. **Windows.** The record is deleted 30 days after it was written, and it is written when the
-   request row is deleted at day 180. The dedup horizon of a keyed request is therefore 210 days from
-   the moment it ended (the request row answers the key for 180 days, its record for 30 more). It is
-   at least the longest receiver dedup
-   window a pack may declare (30 days), and a compile-time check ties the record's window to that
-   limit. After the horizon the same key and payload queue a new request. The windows are
-   compile-time constants; there is no setting and no switch to turn the prune off.
+   request row is deleted at day 180. The dedup horizon of a keyed request is therefore 210 days
+   from the moment it ended (the request row answers the key for 180 days, its record for 30 more).
+   It is at least the longest receiver dedup window a pack may declare (30 days), and a compile-time
+   check ties the record's window to that limit. After the horizon the same key and payload queue a
+   new request. The windows are compile-time constants; there is no setting and no switch to turn
+   the prune off.
 5. **Three guarded passes**, one for the payload drop, one for requests and one for the dedup
    records, through the shared clock-guarded prune helper, hourly on every replica, in that order
    (the helper takes a transaction-scoped advisory lock and reads the Postgres clock in the
-   statement). Each has its own stored clock reading, fact set and advisory lock, so a decline in one
-   never marks another. The seven parts and the caps (1,000, 1,000 and 5,000 rows a statement; each hour a pass runs
-   statements until one changes fewer rows than its cap, the server is stopping, 240 statements have
-   run or 5 minutes have passed since its first statement) are decided and recorded in the adoption register of
-   `docs/clock-guarded-retention.md`; a missing stored clock reading declines the first pass that finds
-   rows due, and the next pass drains (or the one after it when every dated row is due).
-6. **Counters.** `yuzu_server_outbound_retention_passes_total{target,result}` (`target` is `payload`,
-   `request` or `tombstone`), `yuzu_server_outbound_retention_deleted_total{target}`,
+   statement). Each has its own stored clock reading, fact set and advisory lock, so a decline in
+   one never marks another. The seven parts and the caps (1,000, 1,000 and 5,000 rows a statement;
+   each hour a pass runs statements until one changes fewer rows than its cap, the server is
+   stopping, 240 statements have run or 5 minutes have passed since its first statement) are decided
+   and recorded in the adoption register of `docs/clock-guarded-retention.md`; a missing stored
+   clock reading declines the first pass that finds rows due, and the next pass drains (or the one
+   after it when every dated row is due).
+6. **Counters.** `yuzu_server_outbound_retention_passes_total{target,result}` (`target` is
+   `payload`, `request` or `tombstone`), `yuzu_server_outbound_retention_deleted_total{target}`,
    `yuzu_server_outbound_retention_payloads_dropped_total`,
    `yuzu_server_outbound_retention_declines_total{target,reason}` (`reason` is `no_anchor`, `wipe`,
    `step` or `bad_state`, so an operator can tell a quiet table from a clock that stepped back) and
-   the gauge `yuzu_server_outbound_tombstones`, all per replica, pre-seeded at 0. Four sample alert rules (`docs/prometheus/yuzu-alerts.yml`, not loaded by anything shipped) cover retention: three read the pass counter and one reads the gauge of ended requests that still hold their values past 31 days; no rule reads the deleted counter, the payloads dropped counter, the declines counter or the tombstones gauge.
+   the gauge `yuzu_server_outbound_tombstones`, all per replica, pre-seeded at 0. Four sample alert
+   rules (`docs/prometheus/yuzu-alerts.yml`, not loaded by anything shipped) cover retention: three
+   read the pass counter and one reads the gauge of ended requests that still hold their values past
+   31 days; no rule reads the deleted counter, the payloads dropped counter, the declines counter or
+   the tombstones gauge.
    No audit row is written per pass: a pass is a system job, and the audit store keeps its own
    `outbound.request.*` rows, which outlive the request.
 

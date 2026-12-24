@@ -151,10 +151,9 @@ stored in a request. Reads never return the variables.
 
 Three passes run every hour on every replica: one removes variable values, one deletes requests and
 one deletes dedup records. Each pass handles up to 1,000 requests (5,000 dedup records) at a time, up
-to 240 times an hour or 5 minutes, whichever comes first. The sender completes at most about
-57,600 requests an hour by sending (a design figure from its worker count and pacing, not a
-measurement), but requests also end without a send (expiry, denial, operator cancel), so the limit
-is not a bound on every way a request ends. If values fall behind for any reason, the overdue gauge
+to 240 times an hour or 5 minutes, whichever comes first. The sender is paced per
+connection and has no fixed hourly rate, and requests also end without a send (expiry, denial,
+operator cancel), so the limit is not a bound on how fast requests end. If values fall behind for any reason, the overdue gauge
 and its alert are the signal. When a pass has no stored clock reading, or after the server was stopped
 for a day or more with requests then due, the first pass can decline with a warning in the log and
 change nothing; the next pass runs, or the one after it when every ended request (one whose audit

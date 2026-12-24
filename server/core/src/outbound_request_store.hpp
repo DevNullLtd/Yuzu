@@ -238,7 +238,7 @@ public:
                                                         std::chrono::seconds min_age) const;
 
     /// Re-reads the queue counts and sets the depth gauges of all nine states and the byte gauge,
-    /// then the resolution gauges (refresh_resolution_gauges), and sets the overdue-payload gauge
+    /// sets the resolution gauges (refresh_resolution_gauges), and sets the overdue-payload gauge
     /// yuzu_server_outbound_retention_payloads_overdue (ended requests that still hold their
     /// variables more than kPayloadOverdueAfter after they ended; each read is separate, and a
     /// read that fails leaves its own gauge as it was: a store that is not open or a pool that

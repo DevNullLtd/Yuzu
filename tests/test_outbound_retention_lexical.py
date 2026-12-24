@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lexical gate for the outbound request retention (PR 1.10, extended by PR 2.5): the payload drop,
+"""Lexical gate for the outbound request retention: the payload drop,
 the row prune, the dedup tombstone prune and the clock guard under all three.
 
 What it reads: server/core/src/outbound_request_retention.{hpp,cpp} (the three guarded passes),
@@ -851,8 +851,55 @@ def _drain_loop_problems(toks, call):
         if "stop_requested_" in ids and ids.index("drain_budget_spent") < ids.index(
                 "stop_requested_"):
             found.append(f"{who} checks the budget before the stop request")
+    found += _drain_header_problems(header, who)
     found += _drain_break_problems(toks, call, body, who, name)
     return found
+
+
+def _split_top_level(part, sep):
+    """`part` cut at every top-level token `sep` (brackets are not entered)."""
+    pieces, cur, depth = [], [], 0
+    for t in part:
+        if t.kind == "op" and t.text in _OPEN:
+            depth += 1
+        elif t.kind == "op" and t.text in _CLOSE:
+            depth -= 1
+        if depth == 0 and t.kind == "op" and t.text == sep:
+            pieces.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    pieces.append(cur)
+    return pieces
+
+
+def _drain_header_problems(header, who):
+    """The loop header is `int <v> = 0; <v> < kPruneDrainPasses && !stop_requested_.load(...) &&
+    !drain_budget_spent(...); ++<v>`: the operators, the joins and the increment are pinned, not
+    only the names."""
+    shape = f"{who} does not have the header `int <i> = 0; <i> < kPruneDrainPasses && "
+    shape += "!stop_requested_.load(...) && !drain_budget_spent(...); ++<i>`"
+    parts = _split_top_level(header, ";")
+    if len(parts) != 3:
+        return [shape]
+    init, cond, inc = ([t.text for t in p] for p in parts)
+    if len(init) != 4 or init[0] != "int" or init[2:] != ["=", "0"] \
+            or not re.fullmatch(r"[A-Za-z_]\w*", init[1]):
+        return [f"{who} does not start its counter at 0 (`int <i> = 0`)"]
+    var = init[1]
+    if inc != ["+", "+", var]:
+        return [f"{who} does not end its header with `++{var}`"]
+    terms = _split_top_level(parts[1], "&&")
+    if len(terms) != 3 or any(t.kind == "op" and t.text == "||" for t in parts[1]):
+        return [f"{who} does not join its three conditions with `&&`"]
+    count, stop, spent = ([t.text for t in term] for term in terms)
+    if len(count) != 3 or count[0] != var or count[1] != "<" or base(count[2]) != "kPruneDrainPasses":
+        return [f"{who} does not test `{var} < kPruneDrainPasses`"]
+    if len(stop) < 2 or stop[0] != "!" or base(stop[1]) != "stop_requested_":
+        return [f"{who} does not test `!stop_requested_`"]
+    if len(spent) < 2 or spent[0] != "!" or base(spent[1]) != "drain_budget_spent":
+        return [f"{who} does not test `!drain_budget_spent(...)`"]
+    return []
 
 
 def _drain_break_problems(toks, call, body, who, name):
@@ -1846,6 +1893,50 @@ class SelfTest(unittest.TestCase):
         self.assertTrue(problems(m))
         m[ss] = GOOD_SERVER_CPP.replace("d < outbound::kPruneDrainPasses &&", "d < 1000 &&", 1)
         self.assertTrue(problems(m))
+
+    def test_each_drain_loop_header_pins_its_operators_and_its_increment(self):
+        ss = SERVER_CPP
+        text = GOOD_SERVER_CPP
+        stop = "!stop_requested_.load(std::memory_order_acquire)"
+        heads = [m.start() for m in re.finditer(r"for \(int d = 0; ", text)]
+        self.assertEqual(len(heads), 3)
+        edits = (
+            ("d < outbound::kPruneDrainPasses", "d > outbound::kPruneDrainPasses"),
+            ("d < outbound::kPruneDrainPasses", "d <= outbound::kPruneDrainPasses"),
+            ("d < outbound::kPruneDrainPasses &&\n                                    " + stop,
+             "d < outbound::kPruneDrainPasses ||\n                                    " + stop),
+            (stop + " &&", stop[1:] + " &&"),  # the `!` of the stop check gone
+            ("++d) {", ") {"),  # no increment
+            ("++d) {", "d++) {"),
+            ("for (int d = 0; ", "for (int d = 100000; "),
+            ("for (int d = 0; ", "for (int d = 1; "),
+            ("for (int d = 0; ", "for (long d = 0; "),
+        )
+        for old, new in edits:
+            for n, head in enumerate(heads):
+                end = text.index("{", head)
+                segment = text[head:end + 1]
+                self.assertEqual(segment.count(old.split("\n")[0]), 1, (n, old))
+                if old not in segment:
+                    self.fail(f"{old!r} not in loop {n}")
+                m = dict(self.good)
+                m[ss] = text[:head] + segment.replace(old, new) + text[end + 1:]
+                self.assertNotEqual(m[ss], text)
+                self.assertTrue(problems(m), (n, old, new))
+        # the one without `!` on the budget check
+        m = dict(self.good)
+        m[ss] = text.replace("&&\n                                    !outbound::drain_budget_spent",
+                             "&&\n                                    outbound::drain_budget_spent", 1)
+        self.assertNotEqual(m[ss], text)
+        self.assertTrue(problems(m))
+        # the unchanged text, and a loop counter with another name, stay clean
+        self.assertEqual(problems(self.good), [])
+        m = dict(self.good)
+        loop = text[heads[0]:text.index("{", heads[0]) + 1]
+        m[ss] = text.replace(loop, loop.replace("int d = 0", "int drain = 0")
+                             .replace("d < outbound", "drain < outbound").replace("++d", "++drain"))
+        self.assertNotEqual(m[ss], text)
+        self.assertEqual(problems(m), [])
 
     def test_the_break_may_test_the_call_itself(self):
         # a loop whose break tests the pass call in the condition is the same loop

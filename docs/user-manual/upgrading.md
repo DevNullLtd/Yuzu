@@ -273,10 +273,11 @@ There is nothing to configure and no switch. What this build does:
   above is non-zero for 6 hours) and `YuzuOutboundRetentionLockHeld` (passes ended `lock_held`); see
   [Alerts and what to do](../outbound-runbook.md#alerts-and-what-to-do).
 - **Depth gauges:** the `yuzu_server_outbound_queue_depth{state}` gauges for the four queued states
-  and `yuzu_server_outbound_queue_bytes` are read from the database after each change to a request. The
-  gauges for the five ended states (`delivered`, `dead`, `cancelled`, `expired`, `abandoned`) are
-  read from the database about every 30 seconds on each replica and once when an hourly run of
-  request statements ends after it deleted requests, not after each event, so a dashboard that reads them can lag a settled request by up to 30 seconds.
+  and `yuzu_server_outbound_queue_bytes` are read from the database after each change to a request.
+  The gauges for the five ended states (`delivered`, `dead`, `cancelled`, `expired`, `abandoned`)
+  are read from the database about every 30 seconds on each replica and once when an hourly run of
+  request statements ends after it deleted requests, not after each event, so a dashboard that reads
+  them can lag a settled request by up to 30 seconds.
 - **Background job:** the hourly job `outbound_request_store.run_retention_prune` runs
   three passes in a row (values, requests, dedup records). Each pass runs statements of at most 1,000
   requests (5,000 dedup records) until one changes fewer than its cap, the server is stopping, 240

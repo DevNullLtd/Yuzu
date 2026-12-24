@@ -292,12 +292,12 @@ are never changed or deleted.
   below).
 - **The ceiling, as a design statement.** Each hour a pass changes at most 240 statements of 1,000
   requests (240,000 requests), or fewer when the 5 minute budget is spent first; this holds for each
-  of the two request passes. The sender completes at most about 57,600 requests an hour by sending
-  (at most 4 sender workers, each connection paced at 250 ms between sends); that is the paced
-  sender's reachable maximum only. A request also ends without a send, by expiry in the sender's
-  housekeeping pass (at most 20 requests per pass), by denial, or by operator cancel, and the
-  figure does not bound those, so the ceiling is not a bound on every way a request ends. This is
-  arithmetic from the constants, not a measurement. The gauge
+  of the two request passes. The sender runs at most 4 workers and paces each connection at 250 ms
+  between sends, so its rate is bounded by those workers and by how quickly each vendor answers,
+  not by a fixed figure; requests to many connections can together end faster than that ceiling.
+  A request also ends without a send, by expiry in the sender's housekeeping pass (at most 20
+  requests per pass), by denial, or by operator cancel, so the ceiling is not a bound on every way
+  a request ends. This is arithmetic from the constants, not a measurement. The gauge
   `yuzu_server_outbound_retention_payloads_overdue` is the signal if values fall behind for any
   reason, such as a slow database, a failing pass or a high rate of ended requests: it counts ended requests that still hold their variable values more
   than 31 days after they ended, and the sample alert `YuzuOutboundRetentionPayloadsOverdue` reads

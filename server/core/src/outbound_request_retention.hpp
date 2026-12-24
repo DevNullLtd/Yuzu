@@ -33,14 +33,17 @@
 /// cap, a stop is requested, kPruneDrainPasses statements have run or kPruneDrainBudget has passed.
 ///
 /// The drain ceiling is a design statement, not a measurement. A pass can change 240 statements of
-/// 1000 rows an hour (240,000 rows), or fewer when the 5 minute budget is spent first. The sender
-/// runs at most 4 workers, and each connection is paced at 250 ms between sends, so the most
-/// requests it can complete by sending is 4 workers at 4 sends a second, 16 a second, about 57,600
-/// an hour. That is the paced sender's reachable maximum only: a request also ends without a send
-/// (expiry by the sender's housekeeping pass, which expires at most 20 requests per pass, a denial,
-/// and an operator cancel), and none of those is paced or bounded by that figure, so the ceiling
-/// is not a bound on every way a request ends. The time budget keeps one hourly tick from holding
-/// the background thread when the database is slow; what a drain leaves is taken on the next hour.
+/// 1000 rows an hour (240,000 rows), or fewer when the 5 minute budget is spent first, on each
+/// replica. The sender runs at most 4 workers and paces each connection at 250 ms between sends,
+/// so its rate is bounded by those workers and by how quickly each vendor answers, not by a fixed
+/// figure, and requests to many connections can together end faster than the drain ceiling. A
+/// request also ends without a send (expiry by the sender's housekeeping pass, which expires at
+/// most 20 requests per pass, a denial, and an operator cancel), so the ceiling is not a bound on
+/// every way a request ends. The time budget keeps a drain from holding the background thread
+/// when the database is slow; what a drain leaves is taken on the next hour. The budget is per
+/// drain, and one hourly tick runs the three drains one after another on
+/// `preflight_runner_thread_`, so a tick with a backlog on all three can hold that thread for
+/// about 15 minutes plus up to three passes, which delays the other jobs that share it.
 /// The gauge yuzu_server_outbound_retention_payloads_overdue counts the requests whose variables
 /// are still held a day past the payload window, and its alert is the signal that values are
 /// falling behind, whatever the cause.
@@ -101,8 +104,9 @@ inline constexpr std::int64_t kTombstonePruneCapPerPass = 5000;
 /// above this is 240,000 payload drops or request deletes and 1,200,000 tombstone deletes an hour.
 inline constexpr int kPruneDrainPasses = 240;
 /// Longest one drain runs, counted from the start of its first statement. The caller measures it
-/// on a steady clock and asks drain_budget_spent between statements; a statement that has started
-/// is never cut short, so a drain can end up to one statement timeout past the budget.
+/// on a steady clock and asks drain_budget_spent between passes; a pass that has started (several
+/// statements, after a wait for a pool connection) is never cut short, so a drain can end up to
+/// one pass past the budget.
 inline constexpr std::chrono::milliseconds kPruneDrainBudget{std::chrono::minutes{5}};
 
 /// Whether a drain that has run for `elapsed` has used its time budget. The drain loop of the
