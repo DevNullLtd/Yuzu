@@ -341,7 +341,9 @@ scope here.
 Defaults T = 5 (source), A = 100 (account), up to 16 recognised addresses.
 
 - A locked source adds nothing to the account counter, so one address
-  contributes at most T per window.
+  contributes at most T per window while no sign-in from it succeeds. A success
+  gives back that address's attempts, so a guesser sharing an address with a
+  user who keeps signing in gets up to T - 1 more after each sign-in.
 - Unrecognised sources together get at most A attempts, then the account refuses
   them all for one window.
 - Each recognised source gets at most T per window, and becoming recognised
@@ -370,7 +372,9 @@ Defaults T = 5 (source), A = 100 (account), up to 16 recognised addresses.
 - Every password attempt on an account, admitted or refused, deletes that
   account's rows whose last attempt and recognition are both older than 30 days
   and which hold no live lock. No background job deletes rows, so an account
-  nobody signs in to keeps its rows until it is cleared or deactivated.
+  nobody signs in to keeps its rows until a password reset or change, or
+  deactivation. With lockout off (`--auth-lockout-threshold=0`) no attempt is
+  recorded and none is deleted by age.
 - That age delete carries no `docs/clock-guarded-retention.md` guard, by
   decision: it reaches one account's bounded set of throttle rows. A forward
   database clock step ends locks early and makes an account forget its
@@ -393,11 +397,13 @@ Defaults T = 5 (source), A = 100 (account), up to 16 recognised addresses.
    the table lives in `auth_db_sql_helpers.hpp`.
 2. The reserve is the lock statement followed by ONE statement. No client-side
    branching decides anything under the lock.
-3. Recognition is set at the session mint, never at the password step, and never
-   for `unattributed`.
+3. Recognition is set at the session mint, or by a self-service password change
+   for the address making it; never at the password step, and never for
+   `unattributed`.
 4. Every path that clears a lockout reaches the source rows: admin unlock
-   (counts and locks, recognition kept); password reset and self-change,
-   reactivation and soft delete (rows deleted).
+   (counts and locks, recognition kept); password reset, reactivation and soft
+   delete (rows deleted); self-change (every row deleted but the one for the
+   address making it).
 
 ### Evidence
 
@@ -461,8 +467,8 @@ verified hash (`VerifiedCredential::hash_hex`, from the lockout-accounted
 `verify_password` — no second PBKDF2) no longer the stored one → `409
 conflict`. Then one guarded `UPDATE auth.users` (new hash/salt, `updated_at`,
 the provisional TOTP secret wiped, and, on an admin reset, the account lockout
-columns cleared); every `auth.login_source_attempts` row of the account is
-deleted (reset and self-change); `DELETE FROM session_store.sessions WHERE username=$1`
+columns cleared); the account's `auth.login_source_attempts` rows are deleted
+(a reset deletes all; a self-change keeps the one for the address making it); `DELETE FROM session_store.sessions WHERE username=$1`
 (`session_store_sql_helpers.hpp`, the ONE copy, shared with
 `SessionStore::invalidate_user` and `MfaDisableOwner`); the success audit row(s) via
 `AuditStore::log_in_txn` — `user.password_change` / `user.password_reset`

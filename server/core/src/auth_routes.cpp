@@ -2640,7 +2640,11 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
                           ::yuzu::log_key_token(username));
         }
         emit_event("auth.lockout.applied", req,
-                   {{"source_ip", req.remote_addr}, {"username", username}}, {}, Severity::kWarn);
+                   {{"source_ip", req.remote_addr},
+                    {"username", username},
+                    {"scope", scope},
+                    {"source", source}},
+                   {}, Severity::kWarn);
         if (auto* m = auth_mgr_.metrics_registry())
             m->counter("yuzu_auth_lockout_applied_total", {{"scope", scope}}).increment();
         spdlog::warn("Account '{}' locked after {} failed login attempts, scope={} (source {})",
@@ -2816,7 +2820,11 @@ void AuthRoutes::mark_login_source_known(const std::string& username,
     if (cfg_.auth_lockout_threshold <= 0 || exempt || !db)
         return;
     const auto source = client_key::resolve_login_client_key(req, client_key_cfg_).key;
-    if (auto r = db->mark_source_known(username, source, verified_hash_hex); !r) {
+    auto r = db->mark_source_known(username, source, verified_hash_hex);
+    // One retry on contention: the account being sprayed is when recognition matters.
+    if (!r && (r.error() == AuthDBError::StoreBusy || r.error() == AuthDBError::RowLockTimeout))
+        r = db->mark_source_known(username, source, verified_hash_hex);
+    if (!r) {
         spdlog::warn("mark_source_known failed for '{}': error={} - this source stays "
                      "unrecognised",
                      ::yuzu::log_key_token(username), static_cast<int>(r.error()));
