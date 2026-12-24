@@ -1117,11 +1117,14 @@ TEST_CASE("deployment engine: a four-eyes refusal whose claim revert fails is re
     // After the claim commits, any move back to 'pending' fails, so the revert write fails.
     exec_sql("CREATE FUNCTION deployment_run_store.refuse_revert() RETURNS trigger "
              "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'revert refused by test'; END $$");
+    bool trigger_made = false; // once: the closure never resets itself while it runs
     h.before_send = [&] {
+        if (trigger_made)
+            return;
+        trigger_made = true;
         exec_sql("CREATE TRIGGER refuse_revert BEFORE UPDATE ON "
                  "deployment_run_store.deployment_device FOR EACH ROW WHEN (NEW.step = 'pending') "
                  "EXECUTE FUNCTION deployment_run_store.refuse_revert()");
-        h.before_send = nullptr;
     };
     h.send_denial = Reason::SecondPersonRequired;
     auto r = advance(deps, id, cfg, authorized, test_caller());
