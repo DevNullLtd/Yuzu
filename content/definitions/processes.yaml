@@ -1,6 +1,6 @@
 ## Process Listing Definitions
 ## Enumerates and queries running processes on any platform.
-## Plugin: processes | Actions: list, list_hashed, list_tree, query, detail
+## Plugin: processes | Actions: list, list_hashed, list_tree, query, detail, open_files
 
 ---
 apiVersion: yuzu.io/v1alpha1
