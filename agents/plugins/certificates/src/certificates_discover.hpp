@@ -3192,8 +3192,10 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
     if (s.ended) {
         s.next.stalls = unmoved(s.next, s.next_index, cur, s.pending_restarted) ? static_cast<std::uint8_t>(cur.stalls + 1) : 0;
         // the count of restarts of the one held object: it counts while the slice ends holding the object the cursor held (it
-        // restarts at the position it held); an object that ended whole, or a slice that ends elsewhere, leaves the next one none
-        s.next.restarts = !s.held_done && !detail::all_zero(s.next.pending_occ) && unmoved(s.next, s.next_index, cur, true)
+        // restarts at the position it held); an object that ended whole, or a slice that ends elsewhere, leaves the next one none.
+        // A read that did not answer (the miss flag) does not end the object's count: only the object finishing does
+        s.next.restarts = !s.held_done && !detail::all_zero(s.next.pending_occ) && s.next.stage == cur.stage &&
+                                  same_source(s.next, s.next_index, cur) && s.next.position == cur.position
                               ? static_cast<std::uint8_t>(cur.restarts + (s.pending_restarted ? 1 : 0))
                               : 0;
         const std::string token = encode_cursor(s.next, s.env.key.value, s.env.cursor);

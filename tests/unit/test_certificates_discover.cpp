@@ -6302,15 +6302,19 @@ namespace {
 
 /// A 500 KiB property whose value changes on every `every`-th read: the slices in between resume it and move on, so only a count of
 /// the restarts of the one object ends the source.
-std::vector<Answer> run_property_changing_every(std::size_t every) {
+std::vector<Answer> run_property_changing_every(std::size_t every, std::size_t unanswered_every = 0) {
     const std::size_t n = 500u * 1024;
     auto reads = std::make_shared<std::size_t>(0);
     cd::Source s;
     s.id = "m";
     s.kind = "machine";
-    s.read = [reads, n, every](const std::string& position, std::size_t items, std::size_t bytes) {
-        const std::string v(n, static_cast<char>('A' + (*reads)++ / every % 26));
-        return prop_source({{"win.prop.7", sc::FieldType::bytes, v, v.size(), true, true}}).read(position, items, bytes);
+    s.read = [reads, n, every, unanswered_every](const std::string& position, std::size_t items, std::size_t bytes) {
+        const std::size_t r = (*reads)++;
+        const std::string v(n, static_cast<char>('A' + r / every % 26));
+        cd::Chunk c = prop_source({{"win.prop.7", sc::FieldType::bytes, v, v.size(), true, true}}).read(position, items, bytes);
+        if (unanswered_every != 0 && r % unanswered_every == unanswered_every - 1)
+            c.unanswered = "deadline_exceeded"; // this read did not answer: the next slice asks it again
+        return c;
     };
     std::vector<cd::Source> plan = {s};
     const auto req = request_of();
@@ -6327,6 +6331,17 @@ TEST_CASE("long property: a value that changes on every second read ends no_prog
     CHECK(answers.back().cursor().empty());
     CHECK(coverage_by_source(answers.back()).at("m")[1] == "partial");
     CHECK(coverage_by_source(answers.back()).at("m")[2].find("no_progress") != std::string::npos);
+}
+
+TEST_CASE("long property: reads that do not answer do not clear the restarts counted, so the source still ends no_progress",
+          "[certificates_discover][props][pieces][stall]") {
+    for (const std::size_t unanswered_every : {4u, 6u}) {
+        const auto answers = run_property_changing_every(2, unanswered_every);
+        INFO("unanswered every " << unanswered_every);
+        REQUIRE(answers.size() < 40);
+        CHECK(answers.back().cursor().empty());
+        CHECK(coverage_by_source(answers.back()).at("m")[2].find("no_progress") != std::string::npos);
+    }
 }
 
 TEST_CASE("long property: a value that changes on every third read ends no_progress at the third restart, never a cursor for ever",
