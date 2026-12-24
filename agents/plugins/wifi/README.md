@@ -100,7 +100,7 @@ Neither action takes parameters.
 Rows are pipe-delimited. `list_networks` emits zero or more `wifi|...` rows, or a single `wifi|info|...`, `wifi|error|...` or `wifi|scan_output|...` row when the scan could not enumerate real access points; `connected` emits one `connected|...` row (Windows emits one per connected adapter), always seven cells after the key: `connected|ssid|signal|security|bssid|<interface, adapter description or channel>|channel|noise_dbm`. Cell five is the Linux interface name, the Windows adapter description and the macOS channel number; the `channel` cell is the 802.11 channel on every OS and the `noise_dbm` cell is the CoreWLAN noise floor on macOS and `-` elsewhere, so on macOS the channel number is in both cell five and the `channel` cell. A missing channel or noise is `-`; every status row (`none`, `unknown`) carries `|-|-` so the width never changes. The dashboard's live card shows the first five cells. The fourth and fifth `list_networks` columns mean different things per OS (see the table below), and the `wifi|scan_output|<blob>` fallback, the raw `iwlist` text after ESSID, Quality and Encryption filtering, fills none of the declared columns and is one opaque field. Every free-text field (SSID, security, BSSID, raw scan text) is escaped through `safe_output_field` at the emission site, because `wifi` is not a key-value plugin on the server and an unescaped `|` or newline in an attacker-controlled SSID would shift columns or fabricate a row.
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
-**`device.wifi.connected` — `ssid|signal|security|bssid|interface_or_channel`**
+**`device.wifi.connected` — `ssid|signal|security|bssid|interface_or_channel|channel|noise_dbm`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
@@ -109,6 +109,8 @@ Rows are pipe-delimited. `list_networks` emits zero or more `wifi|...` rows, or 
 | `security` | string | - | Windows, Linux, macOS | `0` | Security type of the connected access point; "unknown" on the Linux iwconfig blob fallback; "0" on the disconnected/undetermined sentinel. Values: free text, unknown, or 0. |
 | `bssid` | string | - | Windows, Linux, macOS | `none` | Connected access point's MAC address; - or none when not associated or unknown. Values: MAC address, -, or none. |
 | `interface_or_channel` | string | - | Windows, Linux, macOS | `none` | Wireless interface name on Linux/Windows (e.g. wlan0, an adapter description); 802.11 channel number on macOS; none when undetermined. Values: interface name string, channel number, or none. |
+| `channel` | string | - | Windows, Linux, macOS | `36` | The 802.11 channel number of the connected access point: from WlanQueryInterface on Windows, from the access point frequency on the Linux D-Bus leg and the nmcli CHAN field on the nmcli leg, and from CoreWLAN on macOS; - when the read gave none (the iwconfig leg never carries one, and a failed or zero Windows channel read is -). Values: channel number, or -. |
+| `noise_dbm` | string | - | macOS | `-92` | Noise floor in dBm from CoreWLAN on macOS, shown only when negative; - on Windows and Linux, which read none, and on macOS when the read gave none. Values: negative integer, or -. |
 
 **`device.wifi.list_networks` — `ssid|signal|security|channel_or_type|bssid_or_connected`**
 
@@ -153,18 +155,19 @@ Rows are pipe-delimited. `list_networks` emits zero or more `wifi|...` rows, or 
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash 08531a51b9d2
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-24 · administrator, adapter present and not associated · leg-hash 743da65ed2a5
 
 ```
 == action=list_networks
-[result_status] UNDECLARED / UNKNOWN
+wifi|error|Wi-Fi scan failed on every wireless interface|0|0|none
+[result_status] UNAVAILABLE / PARTIAL / wifi:wlan_get_available_network_list_failed
 
 == action=connected
-connected|none|Not connected|0|none|none
+connected|none|Not connected|0|none|none|-|-
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash 08531a51b9d2
+**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-24 · euid 501 · leg-hash 743da65ed2a5
 
 ```
 == action=list_networks
@@ -172,11 +175,11 @@ wifi|info|wi-fi scan unavailable; airport removed in macOS 14+ and system_profil
 [result_status] CONSTRAINED / PARTIAL / wifi:macos_scan_requires_location_services
 
 == action=connected
-connected|none|Not connected|0|none|none
+connected|none|Not connected|0|none|none|-|-
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash 08531a51b9d2
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-23 · euid 0 · leg-hash 743da65ed2a5
 
 ```
 == action=list_networks
@@ -184,7 +187,7 @@ wifi|error|No wireless tools available (nmcli/iw)|0|0|none
 [result_status] UNAVAILABLE / PARTIAL / subprocess_runner:spawn_error
 
 == action=connected
-connected|unknown|Wi-Fi connection state could not be determined (NetworkManager unreachable; nmcli and iwconfig both failed)|0|none|none
+connected|unknown|Wi-Fi connection state could not be determined (NetworkManager unreachable; nmcli and iwconfig both failed)|0|none|none|-|-
 [result_status] UNAVAILABLE / PARTIAL / subprocess_runner:spawn_error
 ```
 <!-- END GENERATED -->
@@ -200,9 +203,10 @@ connected|unknown|Wi-Fi connection state could not be determined (NetworkManager
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/wifi/src/wifi_corewlan.hpp` · `agents/plugins/wifi/src/wifi_corewlan.mm` · `agents/plugins/wifi/src/wifi_parsers.hpp` · `agents/plugins/wifi/src/wifi_plugin.cpp`
+- Plugin: `agents/plugins/wifi/src/wifi_corewlan.hpp` · `agents/plugins/wifi/src/wifi_corewlan.mm` · `agents/plugins/wifi/src/wifi_parsers.hpp` · `agents/plugins/wifi/src/wifi_plugin.cpp` · `agents/plugins/wifi/src/wifi_win.hpp`
 - Definitions: `content/definitions/wifi.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_c.hpp`
-- Tests: `tests/unit/test_wifi_corewlan.cpp` · `tests/unit/test_wifi_local_dispatcher.cpp` · `tests/unit/test_wifi_parsers.cpp`
+- Tests: `tests/unit/test_wifi_corewlan.cpp` · `tests/unit/test_wifi_local_dispatcher.cpp` · `tests/unit/test_wifi_parsers.cpp` · `tests/unit/test_wifi_win.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
+- Changelog: `changelog.d/2026-12-22-wifi-channel-noise.changed.md` · `changelog.d/6577-wifi-windows-failures-and-wpa3.fixed.md`
 <!-- END GENERATED -->
