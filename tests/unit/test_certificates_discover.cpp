@@ -6298,6 +6298,46 @@ TEST_CASE("long property: a value that is different on every read is no_progress
     CHECK(coverage_by_source(answers.back()).at("m")[2].find("no_progress") != std::string::npos);
 }
 
+namespace {
+
+/// A 500 KiB property whose value changes on every `every`-th read: the slices in between resume it and move on, so only a count of
+/// the restarts of the one object ends the source.
+std::vector<Answer> run_property_changing_every(std::size_t every) {
+    const std::size_t n = 500u * 1024;
+    auto reads = std::make_shared<std::size_t>(0);
+    cd::Source s;
+    s.id = "m";
+    s.kind = "machine";
+    s.read = [reads, n, every](const std::string& position, std::size_t items, std::size_t bytes) {
+        const std::string v(n, static_cast<char>('A' + (*reads)++ / every % 26));
+        return prop_source({{"win.prop.7", sc::FieldType::bytes, v, v.size(), true, true}}).read(position, items, bytes);
+    };
+    std::vector<cd::Source> plan = {s};
+    const auto req = request_of();
+    return run_all(env_for(req, &plan, 120u << 10, 20u << 10), {}, 40);
+}
+
+} // namespace
+
+TEST_CASE("long property: a value that changes on every second read ends no_progress at the third restart, never a cursor for ever",
+          "[certificates_discover][props][pieces][stall]") {
+    const auto answers = run_property_changing_every(2);
+    // restarts come on slices 3, 5 and 7 (each resumed once in between); slice 8 ends the source
+    REQUIRE(answers.size() == 8);
+    CHECK(answers.back().cursor().empty());
+    CHECK(coverage_by_source(answers.back()).at("m")[1] == "partial");
+    CHECK(coverage_by_source(answers.back()).at("m")[2].find("no_progress") != std::string::npos);
+}
+
+TEST_CASE("long property: a value that changes on every third read ends no_progress at the third restart, never a cursor for ever",
+          "[certificates_discover][props][pieces][stall]") {
+    const auto answers = run_property_changing_every(3);
+    // restarts come on slices 4, 7 and 10; slice 11 ends the source
+    REQUIRE(answers.size() == 11);
+    CHECK(answers.back().cursor().empty());
+    CHECK(coverage_by_source(answers.back()).at("m")[2].find("no_progress") != std::string::npos);
+}
+
 TEST_CASE("pieces: a property that changes while the first piece is half written says changed, and the object ends whole",
           "[certificates_discover][pieces]") {
     const auto whole = std::make_shared<const PieceBytes>(grown_cert(kPieced));

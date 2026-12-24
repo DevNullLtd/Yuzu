@@ -2715,14 +2715,18 @@ inline void end_in_source(SliceRun& s, SourceRun& run, std::size_t si, std::stri
     s.ended = true;
 }
 
+/// True when the slice that ends with cursor `next` (in plan index `next_index`) ends in the source the cursor `cur` stood in.
+[[nodiscard]] inline bool same_source(const CursorState& next, std::size_t next_index, const CursorState& cur) {
+    return cur.key.empty() ? next_index == 0 : next.key == cur.key && next.done_digest == cur.done_digest;
+}
+
 /// True when a slice that ends with cursor `next` (in plan index `next_index`) moved nothing past the cursor `cur` it was given:
 /// the stage, the source (its key, and the digest of the keys before it), the position, the half-written object and the miss
 /// flag are as they were. A first slice, or one resumed between two stages, began at the start of its stage's first source.
 /// `restarted`: the slice rewrote the held object from row 0 because its key did not match; the key and row it ends with are
 /// then new each time, and only the stage, the source, the position and the miss flag say whether it moved.
 [[nodiscard]] inline bool unmoved(const CursorState& next, std::size_t next_index, const CursorState& cur, bool restarted = false) {
-    const bool same_source = cur.key.empty() ? next_index == 0 : next.key == cur.key && next.done_digest == cur.done_digest;
-    return next.stage == cur.stage && same_source && next.position == cur.position &&
+    return next.stage == cur.stage && same_source(next, next_index, cur) && next.position == cur.position &&
            (restarted || (next.pending_occ == cur.pending_occ && next.pending_row == cur.pending_row)) && next.missed == cur.missed;
 }
 
@@ -2941,7 +2945,9 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         at.pending = resume->pending_occ;
         at.pending_row = resume->pending_row;
     }
-    if (resume && resume->stalls >= kMaxSliceStalls) { // slices in a row moved nothing here: the source ends, the cursor moves on
+    // slices in a row moved nothing here, or one object was rewritten from row 0 kMaxSliceStalls times without finishing (a
+    // value that changes under the read, whatever the slices in between wrote): the source ends, the cursor moves on
+    if (resume && (resume->stalls >= kMaxSliceStalls || resume->restarts >= kMaxSliceStalls)) {
         run.tally.add(CoverageState::partial, "no_progress");
         return;
     }
@@ -3108,6 +3114,7 @@ inline void park_before_stage(SliceRun& s, std::size_t sg) {
     s.next.done_digest = {};
     s.next.plan_digest = {};
     s.next.stalls = 0;
+    s.next.restarts = 0;
     s.next.position.clear();
     s.next.pending_occ = {};
     s.next.pending_row = 0;
@@ -3182,6 +3189,11 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
     s.next.sequence = cur.sequence + 1;
     if (s.ended) {
         s.next.stalls = unmoved(s.next, s.next_index, cur, s.pending_restarted) ? static_cast<std::uint8_t>(cur.stalls + 1) : 0;
+        // the count of restarts of the held object: progress inside the object keeps it, the object finishing or the source ending clears it
+        s.next.restarts = detail::all_zero(s.next.pending_occ)
+                              ? 0
+                              : static_cast<std::uint8_t>((same_source(s.next, s.next_index, cur) ? cur.restarts : 0) +
+                                                          (s.pending_restarted ? 1 : 0));
         const std::string token = encode_cursor(s.next, s.env.key.value, s.env.cursor);
         if (token.empty()) { // a position too long to seal: refuse rather than loop
             ans.trailer("internal_error", "cursor_unavailable", cur.sequence);
@@ -3271,6 +3283,7 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
                 cur.pending_occ = {};
                 cur.pending_row = 0;
                 cur.stalls = 0; // what the stalls and the miss counted was the other source
+                cur.restarts = 0;
                 cur.missed = false;
                 s.next.generation = cur.generation + 1;
                 s.restarted = true;
