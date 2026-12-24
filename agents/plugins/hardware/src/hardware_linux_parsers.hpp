@@ -40,6 +40,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yuzu::hardware::linuxutil {
@@ -300,18 +301,23 @@ namespace detail {
     std::map<int, CpuPackage> packages;
     auto flush = [&](Block& b) {
         if (b.has_data) {
-            const int id = b.physical_id ? static_cast<int>(*b.physical_id) : 0;
+            // A value outside the target type reads as absent, never as a wrapped number.
+            const int id = (b.physical_id && std::in_range<int>(*b.physical_id))
+                               ? static_cast<int>(*b.physical_id)
+                               : 0;
             auto [it, fresh] = packages.try_emplace(id);
             CpuPackage& p = it->second;
             if (fresh) {
                 p.physical_id = id;
-                p.first_cpu = b.processor ? static_cast<int>(*b.processor) : 0;
+                p.first_cpu = (b.processor && std::in_range<int>(*b.processor))
+                                  ? static_cast<int>(*b.processor)
+                                  : 0;
             }
             if (p.model.empty())
                 p.model = b.model;
-            if (p.cores == 0 && b.cores)
+            if (p.cores == 0 && b.cores && std::in_range<unsigned>(*b.cores))
                 p.cores = static_cast<unsigned>(*b.cores);
-            if (p.threads == 0 && b.threads)
+            if (p.threads == 0 && b.threads && std::in_range<unsigned>(*b.threads))
                 p.threads = static_cast<unsigned>(*b.threads);
             if (p.stepping.empty())
                 p.stepping = b.stepping;
@@ -361,6 +367,12 @@ namespace detail {
     return out;
 }
 
+/// The largest clock, in MHz, any rung of `nominal_clock_mhz` accepts; no CPU is near it. A larger
+/// value is refused before any arithmetic on it.
+inline constexpr std::uint64_t kSaneMaxMhz = 100'000;
+/// The same bound in kHz, the unit of the two cpufreq files.
+inline constexpr std::uint64_t kSaneMaxKhz = kSaneMaxMhz * 1000;
+
 /// The package's nominal clock in MHz, by this order: (1) the "@ 2.60GHz" / "@ 2600MHz" token in the
 /// model name, (2) cpufreq `base_frequency` (kHz), (3) cpufreq `cpuinfo_max_freq` (kHz), (4) 0. The
 /// token is static and the same on metal and in a VM; the two sysfs values are hardware limits, not
@@ -369,14 +381,12 @@ namespace detail {
 [[nodiscard]] inline std::uint32_t nominal_clock_mhz(std::string_view model_name,
                                                      std::string_view base_frequency_khz,
                                                      std::string_view cpuinfo_max_freq_khz) {
-    constexpr std::uint64_t kSaneMaxMhz = 100'000; // refuses a corrupt value; no CPU is near this
     if (const auto at = model_name.rfind('@'); at != std::string_view::npos) {
         std::string_view v = detail::trim_blanks(model_name.substr(at + 1));
         std::uint64_t whole = 0;
         const auto [wp, wec] = std::from_chars(v.data(), v.data() + v.size(), whole);
         if (wec == std::errc{}) {
             v.remove_prefix(static_cast<std::size_t>(wp - v.data()));
-            const std::uint64_t whole_ghz_mhz = whole * 1000;
             std::uint64_t frac_mhz = 0;
             bool dotted = false;
             if (!v.empty() && v.front() == '.') {
@@ -399,8 +409,8 @@ namespace detail {
                 return true;
             };
             std::uint64_t mhz = 0;
-            if (ieq(v, "ghz"))
-                mhz = whole_ghz_mhz + frac_mhz;
+            if (ieq(v, "ghz") && whole <= kSaneMaxMhz / 1000)
+                mhz = whole * 1000 + frac_mhz;
             else if (ieq(v, "mhz") && !dotted)
                 mhz = whole;
             if (mhz > 0 && mhz <= kSaneMaxMhz)
@@ -409,7 +419,7 @@ namespace detail {
     }
     for (const auto khz_text : {base_frequency_khz, cpuinfo_max_freq_khz}) {
         const auto khz = detail::parse_uint(khz_text);
-        if (khz && *khz > 0 && (*khz + 500) / 1000 <= kSaneMaxMhz)
+        if (khz && *khz > 0 && *khz <= kSaneMaxKhz)
             return static_cast<std::uint32_t>((*khz + 500) / 1000);
     }
     return 0;

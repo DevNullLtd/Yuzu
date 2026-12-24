@@ -23,7 +23,7 @@ decision is yours, and the server asks you to confirm it each time.
 |---|---|---|
 | `pending` | queued, not yet claimed | `cancel` if it should not be sent |
 | `sending` | the sender holds it and is sending now | none. `cancel` is refused (`in_flight`); wait for the attempt to finish |
-| `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential) |
+| `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). Nothing moves this request on its own |
 | `delivered` | finished: sent, or marked delivered by an operator | none |
 | `dead` | finished: refused by the vendor or ended by a send-time check | none. To try again, submit a new request with a new caller key |
@@ -36,6 +36,65 @@ payload again returns that finished request, not a new one. Use a new caller key
 payload again.
 
 There is no replay of a `dead` request in this release.
+
+## When the vendor throttles
+
+A throttled answer (HTTP `429`, or a Retry-After on an answer that otherwise had no effect) puts the
+request in `retry_wait` with the reason `throttled`. It is due again after the larger of the retry
+backoff and the wait the vendor states. If the vendor's wait is longer than the request's
+remaining life or longer than 72 hours, whichever is shorter, or the answer came after the
+request's own expiry, the request ends `dead` with the reason `throttle_beyond_horizon`.
+
+The throttle also holds the connection's **quota group**: every connection with the same
+`quota_group` (a connection with none is its own group) for the same time, never more than 72 hours.
+What that looks like:
+
+- The requests of a held connection are left alone. They stay in `pending` or `retry_wait` with the
+  due time they had, nothing is written for them, and their attempt count does not move, until the
+  hold ends. This is not a stuck queue, and there is no cause to fix. Because they stay due, they
+  count toward `yuzu_server_outbound_oldest_due_age_seconds`, so `YuzuOutboundSenderStalled` can fire
+  during a hold that lasts longer than the alert's threshold when nothing else is claimed (see "The
+  sender is not claiming").
+- A claim that is given back by a hold or a used-up budget it met at admission is a `retry_wait`
+  with the reason `paced`, due when the wait ends.
+- To tell a hold from a stuck queue, look at the counters in [metrics](user-manual/metrics.md):
+  `yuzu_server_outbound_throttled_total` and `yuzu_server_outbound_quota_group_holds_total` rise when
+  a vendor throttles, and `yuzu_server_outbound_quota_deferred_total{reason}` counts the given-back
+  claims by reason (`group_held`, `budget_exhausted`, `learning`). The requests left alone are not
+  counted there.
+- There is no operator action that ends a hold early. `cancel` works on a waiting request as usual.
+  The holds are kept in memory on the leader: a restart or a change of leader drops them (a request
+  already given back keeps its due time), and the first answers then learn the vendor's state again.
+
+## When a connection's breaker is open
+
+After five consecutive failed sends to one connection (the vendor is unreachable, times out, resets
+or answers 5xx), the sender stops sending that connection's queued requests for 30 seconds, then
+sends one request to test the vendor. A failed test doubles the wait, up to 240 seconds. The queued
+requests stay `pending` or `retry_wait`, with their attempt number and reason as they were, and no
+audit or `attempt` row is written for them. A throttle answer (429) does not count. A token endpoint that is down or refuses the client does not count either: that
+is a hold before anything is sent to the vendor.
+
+What you see: the gauge `yuzu_server_outbound_circuit_connections{state="open"}` above 0, the
+`warn` log line "circuit open" with the connection id, and an `outbound.request.circuit_opened` audit
+row unless the same connection already wrote one in the last 5 minutes. The age of the oldest due
+request does not show it. The gauge counts a circuit as `open` until
+the connection's next claim finds its wait over, so a connection with nothing queued can keep it
+above 0. The log line is not throttled and shows each time the circuit opened. What to do:
+
+1. Find the connection from the audit row or the log line, and check the vendor.
+2. Fix the cause (the vendor's outage, the network path, the connection's host). Nothing needs
+   resetting: the next test that gets an answer closes the breaker (`outbound.request.circuit_closed`)
+   and the queue is sent at the connection's usual pace. There is no manual reset, and pausing,
+   resuming or editing the connection does not reset the breaker.
+3. A request that is still queued when its own expiry passes ends `expired`, and until then it holds
+   a queue slot. A long outage can fill the queue, and new submits are then refused.
+4. The test is a real request. If it fails with an ambiguous answer (a timeout or a reset after the
+   request may have been written) it waits in `needs_resolution` for you like any ambiguous send;
+   at the longest wait that is at most about 360 tests a day. A restart or a change of leader starts
+   the breaker closed, so up to five more requests can go to a vendor that was already failing.
+
+See [outbound circuit breaker](outbound-circuit-breaker.md).
 
 ## Why a request waits in needs_resolution
 
@@ -139,6 +198,44 @@ for an operator**; Yuzu never decides it for you.
 
 When a later release adds lookups for this pack (class C), a probe will answer step 4 for you. Until
 then it is manual.
+
+## The token endpoint refuses or is down
+
+This applies to a connection whose `auth_scheme` is `oauth2_client_credentials`
+([connections](outbound-connections.md#oauth-20-client-credentials)). Before a request is sent, Yuzu
+needs an access token from the connection's token endpoint. When it cannot get one, **nothing is sent
+to the destination**, the request is not ambiguous, and it has no `attempt` row: it stays `retry_wait`
+(with the claim given back) until the token call works or the request expires. You do not need to
+`resolve` it. Nothing was sent, so there is no duplicate risk.
+
+| Hold | What it means | What to do |
+|---|---|---|
+| `token_unavailable` | the token endpoint was unreachable, timed out, answered `5xx`, `408`, `425` or `429`, or answered `200` with something that is not a usable token (not JSON, no `access_token`, a `token_type` other than bearer, a bad `expires_in`), a `2xx` other than `200`, or a redirect | Check that the endpoint is up and the token host, port and path are right. Yuzu retries after a random backoff wait whose ceiling starts at 5 seconds and doubles up to 15 minutes; when the endpoint answered `5xx`, `408`, `425` or `429` with a `Retry-After`, the wait is at least that long. Nothing to resolve |
+| `token_refused` | the token endpoint answered `401`, `403` or another `4xx` to the client | The client id, the client secret, the client authentication style (`basic` or `form`), the scope or an extra field is wrong, or the vendor's policy refuses this client. Fix the connection (replace it with the right credential or settings). Replacing the connection does not clear the hold the sender placed on it for this fault, so the fixed connection is used once that hold ends, up to 15 minutes later. A hold that a `Retry-After` set on `token_unavailable` is not cleared by a replace either. Yuzu waits 15 minutes between calls while the endpoint keeps refusing. A stored credential that the connection's `client_auth` cannot send (for example a client id or secret with a character `basic` does not allow) gives `token_refused` and the same 15-minute hold with no token call, so it adds nothing to `token_fetches_total` |
+
+**A `401` can be a policy and not a wrong password.** Some vendors answer `401` with the same body
+for a wrong password and for an access policy that blocks the client, so Yuzu decides on the status
+and ignores the vendor's error text. When the credential is right and the refusal persists, look at
+the vendor's access policies, authentication profiles and which APIs the client is allowed to call.
+On ServiceNow see [use OAuth with ServiceNow](outbound-servicenow-pack.md#use-oauth-with-servicenow).
+
+Where to look:
+
+- `yuzu_server_outbound_authorization_refused_total{reason="token_unavailable"}` and
+  `{reason="token_refused"}` count the holds; `yuzu_server_outbound_token_fetches_total{result}`
+  counts the token calls by `ok`, `refused`, `unavailable` and `invalid_response`;
+  `yuzu_server_outbound_token_cache_total{result}` and `yuzu_server_outbound_tokens_cached` show
+  cache use. See [metrics](user-manual/metrics.md).
+- The audit log has one `outbound.request.token_fetch` row per token call (failures are throttled to
+  one per connection and result per window): the connection id, the result and the status class.
+  No token, client id, secret or vendor text is recorded, and none is logged.
+- A queue of requests behind a failing token endpoint makes one token call, not one per request: the
+  connection is held for the wait and the other requests are given back unsent.
+
+A token that was accepted and then refused with a `401` (a revoked token, or one the vendor expired
+early) is dropped, and a request whose pack rule declares that `401` as `auth_failed` is tried again
+after about a second with a new token. If the new token is refused too, the request waits 15 minutes
+as for any refused credential ([outbound sender](outbound-sender.md#a-rejected-token)).
 
 ## Alerts and what to do
 
@@ -258,9 +355,13 @@ when it began.
   gauge `yuzu_server_outbound_oldest_due_age_seconds` (seconds the oldest due, unexpired
   `pending` or `retry_wait` request has waited, 0 when none) and the server log of the leader.
 - **Do.** Restore leadership or the store first. The sender then claims again by itself; a
-  request whose life ran out meanwhile ends `expired` (see above). A due request is not counted while its connection is paused or
-  held after a throttle or a refused credential (it is dated in the future), so a paused connection
-  does not raise this alert.
+  request whose life ran out meanwhile ends `expired` (see above). A request is not counted while its connection is paused or
+  held after a refused credential (it is dated in the future), so those do not raise this alert.
+  During a quota group hold the queued requests of the held connections stay due, so they count
+  toward the oldest due age. If nothing else is claimed, this alert can fire during a hold that lasts
+  longer than its threshold. To tell the two apart, check that `yuzu_server_outbound_throttled_total`
+  and `yuzu_server_outbound_quota_group_holds_total` have risen and that the hold ends within 72 hours
+  (see "When the vendor throttles").
 
 ### The audit trail is behind
 

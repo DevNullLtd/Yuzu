@@ -39,6 +39,7 @@
 #include <chrono>
 #include <expected>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -154,9 +155,13 @@ public:
     /// per connection is ever `sending`: the claim takes a short transaction under a claim lock
     /// (Busy when that wait or a statement passes its bound). A `sending` row whose claim has
     /// expired still counts, because its sender may still be sending: the connection is used
-    /// again only after `reclaim_expired` has resolved it.
+    /// again only after `reclaim_expired` has resolved it. A request of a connection id in
+    /// `excluded_connections` is never claimed, so it keeps its `attempt_no` and its place; an
+    /// empty set excludes nothing. The caller names the connections it is holding work back for;
+    /// the store applies no policy of its own to them.
     [[nodiscard]] Result<std::optional<RequestRecord>>
-    claim_next(const LeaderFence& fence, std::chrono::seconds ttl = kClaimTtl);
+    claim_next(const LeaderFence& fence, std::chrono::seconds ttl = kClaimTtl,
+               std::span<const std::int64_t> excluded_connections = {});
     /// Makes the send intent durable: inserts the `attempt` row of this claim. true means the row
     /// was inserted and the send may follow; false means the token is not current, the claim has
     /// expired or the fence is lost, so nothing may be sent. This insert is the authoritative
@@ -257,8 +262,10 @@ public:
 
 private:
     /// Sets the oldest-due-age gauge. Only `pending` and `retry_wait` requests whose
-    /// next_attempt_at has passed and whose expires_at has not count: a held connection's or a
-    /// paused connection's requests are dated in the future, and an expired one is not work.
+    /// next_attempt_at has passed and whose expires_at has not count: a paused connection's
+    /// requests and a request given back after a throttle or a refused credential are dated in
+    /// the future, and an expired one is not work. The queued requests of a connection held by a
+    /// quota group hold keep their due time and are counted.
     void refresh_due_gauge() const;
 
     pg::PgPool& pool_;
