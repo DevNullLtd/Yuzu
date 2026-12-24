@@ -293,6 +293,11 @@ def drop_queued_state_filter(text):
 ENQUEUE_REFRESH = (r'(state_name\(outcome\.state\)\}\}\}\)\s*\.increment\(\);\s*)'
                    r'refresh_queued_gauges\(\);')
 
+# The whole state filter of a prune or payload-drop expression: the ended-state list and the `dead`
+# arm that holds a request with an ordering key back (PR 2.3), with the AND that follows them.
+STATE_FILTER_RE = (r"\(\s*state\s+IN\s*\([^)]*\)\s*OR\s*\(\s*state\s*=\s*'dead'\s+AND\s+"
+                   r"ordering_key\s+IS\s+NULL\s*\)\s*\)\s*AND\s+")
+
 # name, [(candidate files under server/core/src, patch, required)]
 MUTANTS = [
     # 1 the row window shortened to one day (a row would then be deleted before its payload is
@@ -303,7 +308,7 @@ MUTANTS = [
     # 2 the state filter removed from the prune expression: a request that has not ended is prunable
     ("02-state-filter-removed", [
         ((STORE_HPP,), edit_sql_const(
-            "kPrunableAtSql", lambda s: re.sub(r"state\s+IN\s*\([^)]*\)\s*AND\s+", "", s, count=1)),
+            "kPrunableAtSql", lambda s: re.sub(STATE_FILTER_RE, "", s, count=1)),
          True)]),
     # 3 an ended request whose audit row is owed is prunable
     ("03-audit-owed-not-excluded", [
@@ -376,7 +381,7 @@ MUTANTS = [
     ("22-payload-state-filter-removed", [
         ((STORE_HPP,), edit_sql_const(
             "kPayloadDroppableAtSql",
-            lambda s: re.sub(r"state\s+IN\s*\([^)]*\)\s*AND\s+", "", s, count=1)), True)]),
+            lambda s: re.sub(STATE_FILTER_RE, "", s, count=1)), True)]),
     # 23 a request whose payload is already dropped is selected again, for ever
     ("23-payload-already-dropped-reselected", [
         ((STORE_HPP,), edit_sql_const(
@@ -531,8 +536,9 @@ LEXICAL_MUTANTS = [
                                    "const std::string droppable{kPayloadDroppableAtSql};"))]),
     # 67 a frozen copy that has drifted from its constant
     ("67-frozen-copy-drifts-from-the-constant", [
-        (G.STORE_CPP, replace_once("AND payload_dropped_at IS NULL \"\n    \"THEN",
-                                   "AND payload_dropped_at IS NULL AND true \"\n    \"THEN"))]),
+        (G.STORE_CPP, sub_once(
+            r"(kFrozenPayloadDroppableAtSqlV4 =[^;]*?AND payload_dropped_at IS NULL )(\"\s*\"THEN)",
+            r"\1AND true \2", re.S))]),
     # 68 migration 4 without its CHECK
     ("68-migration-4-without-the-check", [
         (G.STORE_CPP, replace_once('"(payload_dropped_at IS NULL OR state IN "',
