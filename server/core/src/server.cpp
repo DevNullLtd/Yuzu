@@ -27957,8 +27957,10 @@ private:
             // the deployment has no runtime-config store; the tools then answer an internal
             // error.
             // The write tools resolve the caller's session once and stamp every domain row
-            // from it, as the REST PUT/DELETE do (audit_as_session_fn, #6065 PR-Q). The DEX
-            // score policy tools and the Guardian Baseline write tools both use the pair.
+            // from it, as the REST PUT/DELETE do (audit_as_session_fn, #6065 PR-Q). The pair is
+            // wired unconditionally, ahead of the score policy block below: the Guardian Baseline
+            // write tools use it too, and they exist whether or not the runtime-config store does.
+            // tests/test_dex_score_policy_key_writer_tripwire.py pins both placements.
             tool_deps.session_fn = [this](const httplib::Request& req)
                 -> std::optional<auth::Session> { return auth_routes_->resolve_session(req); };
             tool_deps.audit_as_session_fn = auth_routes_->audit_as_session_fn();
