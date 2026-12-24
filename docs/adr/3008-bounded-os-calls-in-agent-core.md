@@ -687,9 +687,13 @@ cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is 
   `/var/db/.AppleSetupDone` stat. They are files of the kernel or the base system, not network mounts, so the
   residual is the one #4875 tracks for a hang on a local filesystem. `os-release`, `timezone` and `proc/stat`
   go through the byte-capped shared readers (`read_file`, `read_file_no_follow`); the `proc/version`,
-  `proc/uptime` and `SystemVersion.plist` reads are plain stream reads with no byte cap. A new fixed-path
-  read of the same kind joins this entry only when the file belongs to the kernel or the base system and no
-  path comes from a caller; any other path needs its own agent-core function (D1).
+  `proc/uptime` and `SystemVersion.plist` reads are plain stream reads with no byte cap. The `hardware`
+  plugin's reads of the attributes under `/sys/class/dmi/id` are of this kind: the directory is the
+  kernel's, each attribute name is a literal, no path comes from a caller, and each is one no-follow read
+  capped at 256 bytes (`read_file_no_follow_at`); `model_name` reads `sys_vendor`, `product_name` and
+  `product_version` this way. A new fixed-path read of the same kind joins this entry only when the file
+  belongs to the kernel or the base system and no path comes from a caller; any other path needs its own
+  agent-core function (D1).
 - The `device_identity` reads of `/etc/sssd/sssd.conf` on Linux, on the plugin's action thread with no
   deadline. `domain` reads it through `read_file_no_follow`, capped at 64 KiB, with links refused; `ou` reads
   it with a plain stream, with no byte cap and following links. The path is fixed and no caller names it, but

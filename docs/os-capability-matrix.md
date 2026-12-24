@@ -562,6 +562,9 @@ implementation is.
 | hardware | swap | linux | supported | 1 | /proc/swaps | - |
 | hardware | swap | macos | supported | 1 | sysctlbyname(vm.swapusage) | - |
 | hardware | swap | windows | supported | 1 | WMI Win32_PageFileUsage + Win32_PageFileSetting | - |
+| hardware | model_name | linux | supported | 1 | /sys/class/dmi/id/{sys_vendor,product_name,product_version} | - |
+| hardware | model_name | macos | supported | 1 | sysctlbyname(hw.model) | - |
+| hardware | model_name | windows | supported | 1 | GetSystemFirmwareTable('RSMB') SMBIOS type 1 via the shared SMBIOS walker | - |
 | hardware | machine_id | linux | supported | 1 | HMAC-SHA256 (fixed public label) of /etc/machine-id | - |
 | hardware | machine_id | macos | unsupported | - | - | no OS machine identifier beyond the hardware UUID `system` already reports: one unsupported status row, macos:os_machine_id:absent |
 | hardware | machine_id | windows | supported | 1 | HMAC-SHA256 (fixed public label) of the registry MachineGuid | - |
