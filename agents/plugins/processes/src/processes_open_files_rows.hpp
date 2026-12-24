@@ -7,7 +7,7 @@
  * descriptor columns empty. A closed column with no value carries a token no value of that column
  * can spell; a path that was not read carries the cause token of the field (field_cause_token),
  * since a path is the OS's text and never a bare word. Names are the target's own text and are
- * written through row_field, so a pipe, CR or LF in one cannot add a column or a row.
+ * written through row_field, so a pipe, NUL, CR or LF in one cannot add a column or a row.
  *
  * A row of a socket Windows could not tie to one handle (`endpoint_state` pid_only) is one row per
  * endpoint the process owns, with no descriptor number.
