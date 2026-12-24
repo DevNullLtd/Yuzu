@@ -6313,7 +6313,13 @@ std::vector<Answer> run_property_changing_every(std::size_t every, std::size_t u
         const std::string v(n, static_cast<char>('A' + r / every % 26));
         cd::Chunk c = prop_source({{"win.prop.7", sc::FieldType::bytes, v, v.size(), true, true}}).read(position, items, bytes);
         if (unanswered_every != 0 && r % unanswered_every == unanswered_every - 1)
-            c.unanswered = "deadline_exceeded"; // this read did not answer: the next slice asks it again
+        { // no answer: nothing read, and the read is asked again at the next slice from the same place
+            cd::Chunk none;
+            none.finished = false;
+            none.end_position = position;
+            none.unanswered = "deadline_exceeded";
+            return none;
+        }
         return c;
     };
     std::vector<cd::Source> plan = {s};
