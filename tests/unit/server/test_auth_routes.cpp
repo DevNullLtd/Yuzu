@@ -1246,7 +1246,8 @@ TEST_CASE("AuthRoutes::require_permission - MCP-tier and service-scoped tokens c
     REQUIRE(svc.has_value());
 
     for (const auto* path : {"/api/v1/outbound/requests/0b9b1f0e-6f0a/cancel",
-                             "/api/v1/outbound/requests/0b9b1f0e-6f0a/resolve"}) {
+                             "/api/v1/outbound/requests/0b9b1f0e-6f0a/resolve",
+                             "/api/v1/outbound/requests/0b9b1f0e-6f0a/replay"}) {
         INFO(path);
         {
             auto req = request_with_header("Authorization", "Bearer " + *sup);

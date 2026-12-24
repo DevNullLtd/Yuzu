@@ -339,6 +339,10 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // tools, so at the supervised tier each is approval-gated; the operator tier is refused.
     {"cancel_outbound_request", "OutboundRequest", "Write", false},
     {"resolve_outbound_request", "OutboundRequest", "Write", false},
+    // PR 2.4: twins of GET /api/v1/outbound/requests/{id}/preview and POST .../replay. Both hold
+    // Write, so both are write tools, and at the supervised tier each is approval-gated.
+    {"preview_outbound_request", "OutboundRequest", "Write", false},
+    {"replay_outbound_request", "OutboundRequest", "Write", false},
 };
 
 } // namespace yuzu::server::twin_table

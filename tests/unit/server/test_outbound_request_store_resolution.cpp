@@ -1,7 +1,8 @@
 /**
  * test_outbound_request_store_resolution.cpp -- PR 1.9 (outbound REST engine): the operator writes
  * of the Postgres request store (outbound_request_store.hpp): cancel, resolve_delivered,
- * resolve_send_again, resolve_abandon, head_of, attempts_for and the needs_resolution gauges.
+ * resolve_send_again, resolve_abandon, head_of, attempts_for and the needs_resolution gauges, and
+ * (PR 2.4) replay_dead and payload_dropped.
  *
  * The [pg] cases skip when YUZU_TEST_POSTGRES_DSN is unset and fail when it is set but broken
  * (docs/postgres-store-playbook.md section 7).
@@ -149,6 +150,50 @@ struct Fixture {
         REQUIRE(got.has_value());
         REQUIRE(got->has_value());
         return **got;
+    }
+    /// A request that may carry an ordering key, on `connection`, of `submitter`.
+    std::string enqueue_ordered(const std::string& key, const std::optional<std::string>& ordering,
+                                std::int64_t connection, const std::string& submitter = "alice") {
+        NewRequest r;
+        r.connection_id = connection;
+        r.pack = "example_api";
+        r.pack_version = 1;
+        r.pack_digest = *sha256_bytes("pack-bytes");
+        r.definition_id = "create_record";
+        r.submitter = submitter;
+        r.namespace_key = *namespace_key(submitter, connection, "create_record");
+        r.caller_key = key;
+        r.ordering_key = ordering;
+        std::optional<std::string_view> ordering_view;
+        if (ordering)
+            ordering_view = std::string_view{*ordering};
+        r.payload_digest = *payload_digest("example_api", 1, r.pack_digest, "create_record",
+                                           connection, 4, "payload-" + key, ordering_view);
+        r.variables = std::string{"\0\0\0\1x", 5} + key;
+        r.body_bytes = 10;
+        const auto out = store->enqueue(r);
+        REQUIRE(out.has_value());
+        return out->id;
+    }
+    /// Takes request `id` to `dead` the way a definite rejection leaves it: attempt number
+    /// `attempt_no`, no claim, nothing owed.
+    void make_dead(const std::string& id, int attempt_no = 1) const {
+        sql("UPDATE outbound_request_store.request SET state = 'dead', outcome = 'rejected', "
+            "outcome_reason = 'rejected_by_vendor', attempt_no = " +
+            std::to_string(attempt_no) + ", audit_owed = false WHERE id = '" + id + "'");
+    }
+    /// `n` rows in state `pending` of `submitter`, `body_bytes` each: queue filler.
+    void fill_pending(std::int64_t n, std::int64_t body_bytes, const std::string& submitter) const {
+        sql("INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
+            "pack_digest, definition_id, submitter, namespace_key, payload_digest, variables, "
+            "body_bytes, state, expires_at) SELECT 1, 'p', 1, decode(repeat('00', 32), 'hex'), "
+            "'d', '" +
+            submitter +
+            "', decode(repeat('01', 32), 'hex'), decode(repeat('02', 32), 'hex'), '\\x00', " +
+            std::to_string(body_bytes) +
+            ", 'pending', now() + interval '1 day' FROM "
+            "generate_series(1, " +
+            std::to_string(n) + ")");
     }
     /// A request that was sent once and whose claim was lost after the send intent: it waits in
     /// `needs_resolution` with attempt number 1. `token` receives the attempt's token.
@@ -618,4 +663,319 @@ TEST_CASE("request store[pg]: an operator-resolved request still gets the sender
         CHECK(row.detail.find("attempt=1") != std::string::npos);
     }
     CHECK(outcome_rows == 1);
+}
+
+// --- PR 2.4: replay of a dead request ------------------------------------------------------------
+
+TEST_CASE("request store[pg]: replay of a dead request bumps the generation, resets the lifetime "
+          "and keeps the ordering position",
+          "[pg][outbound_request][outbound_resolution][outbound_replay]") {
+    Fixture f;
+    const auto id = f.enqueue_ordered("k-replay", "order-a", 7);
+    f.make_dead(id);
+    // The request's own lifetime has passed: without a reset the expiry pass would end it.
+    f.sql("UPDATE outbound_request_store.request SET expires_at = now() - interval '1 second', "
+          "created_at = now() - interval '1 hour' WHERE id = '" +
+          id + "'");
+    const auto key_before = f.column(id, "caller_key");
+    const auto digest_before = f.column(id, "payload_digest");
+    const auto variables_before = f.column(id, "variables");
+    const auto ordering_key_before = f.column(id, "ordering_key");
+    const auto ordering_seq_before = f.column(id, "ordering_seq");
+    REQUIRE(ordering_key_before == "order-a");
+    REQUIRE_FALSE(ordering_seq_before.empty());
+    const auto wire_before = derive_wire_key(id, 1);
+    const auto pending_before =
+        f.metrics.counter("yuzu_server_outbound_requests_total", {{"state", "pending"}}).value();
+
+    const auto out = f.store->replay_dead(id, 1, std::chrono::seconds{3600});
+    REQUIRE(out.has_value());
+    CHECK(out->applied);
+    CHECK(out->state_after == S::Pending);
+    CHECK(out->generation == 2);
+    CHECK(f.column(id, "state") == "pending");
+    CHECK(f.column(id, "generation") == "2");
+    CHECK(f.column(id, "outcome_reason") == "operator_replayed");
+    CHECK(f.column(id, "attempt_no") == "1");
+    CHECK(f.value("SELECT (attempt_token IS NULL AND claim_expires_at IS NULL)::int FROM "
+                  "outbound_request_store.request WHERE id = '" +
+                  id + "'") == "1");
+    // due now, and expires an hour after the database's now()
+    CHECK(f.value("SELECT (next_attempt_at <= now())::int FROM outbound_request_store.request "
+                  "WHERE id = '" +
+                  id + "'") == "1");
+    CHECK(f.value("SELECT (abs(extract(epoch FROM (expires_at - now())) - 3600) < 5)::int FROM "
+                  "outbound_request_store.request WHERE id = '" +
+                  id + "'") == "1");
+    // the ordering position, the caller key, the payload digest and the variables are untouched
+    CHECK(f.column(id, "ordering_key") == ordering_key_before);
+    CHECK(f.column(id, "ordering_seq") == ordering_seq_before);
+    CHECK(f.column(id, "caller_key") == key_before);
+    CHECK(f.column(id, "payload_digest") == digest_before);
+    CHECK(f.column(id, "variables") == variables_before);
+    // the vendor would see another key
+    const auto wire_after = derive_wire_key(id, out->generation);
+    REQUIRE(wire_before.has_value());
+    REQUIRE(wire_after.has_value());
+    CHECK(*wire_before != *wire_after);
+    // the metric counts the state entered
+    CHECK(
+        f.metrics.counter("yuzu_server_outbound_requests_total", {{"state", "pending"}}).value() ==
+        pending_before + 1.0);
+
+    const auto expired = f.store->expire_due(10);
+    REQUIRE(expired.has_value());
+    CHECK(expired->empty());
+    CHECK(f.column(id, "state") == "pending");
+
+    // The sender claims it again: a new attempt number and the new generation.
+    const auto rec = f.claim();
+    CHECK(rec.id == id);
+    CHECK(rec.generation == 2);
+    CHECK(rec.attempt_no == 2);
+
+    // An unkeyed request replays the same way and has no ordering position to keep.
+    const auto plain = f.enqueue("k-replay-plain");
+    f.make_dead(plain, 3);
+    const auto again = f.store->replay_dead(plain, 3, kDefaultTtl);
+    REQUIRE(again.has_value());
+    CHECK(again->applied);
+    CHECK(again->generation == 2);
+    CHECK(f.value("SELECT (ordering_key IS NULL AND ordering_seq IS NULL)::int FROM "
+                  "outbound_request_store.request WHERE id = '" +
+                  plain + "'") == "1");
+}
+
+TEST_CASE("request store[pg]: replay works only on a dead request with the attempt number the "
+          "caller saw",
+          "[pg][outbound_request][outbound_resolution][outbound_replay]") {
+    Fixture f;
+    const auto id = f.enqueue("k-guard-dead");
+    f.make_dead(id, 2);
+    // Wrong attempt number: zero rows, nothing changed.
+    for (const int wrong : {0, 1, 3}) {
+        const auto out = f.store->replay_dead(id, wrong, kDefaultTtl);
+        REQUIRE(out.has_value());
+        CHECK_FALSE(out->applied);
+    }
+    CHECK(f.column(id, "state") == "dead");
+    CHECK(f.column(id, "generation") == "1");
+    CHECK(f.column(id, "outcome_reason") == "rejected_by_vendor");
+
+    // Wrong state, with the attempt number the row has: needs_resolution, sending, pending and the
+    // ended states other than dead are refused, and nothing about them changes. (The two that need
+    // a claim are made first, while each is the only request waiting.)
+    const auto held = f.needs_resolution("k-guard-held");
+    CHECK_FALSE(f.store->replay_dead(held, 1, kDefaultTtl)->applied);
+    CHECK(f.column(held, "state") == "needs_resolution");
+    CHECK(f.column(held, "generation") == "1");
+
+    const auto sending = f.enqueue("k-guard-sending");
+    const auto claimed = f.claim();
+    REQUIRE(claimed.id == sending);
+    CHECK_FALSE(f.store->replay_dead(sending, 1, kDefaultTtl)->applied);
+    CHECK(f.column(sending, "state") == "sending");
+    CHECK(f.column(sending, "attempt_token") == *claimed.attempt_token);
+
+    const auto pending = f.enqueue("k-guard-pending");
+    CHECK_FALSE(f.store->replay_dead(pending, 0, kDefaultTtl)->applied);
+    CHECK(f.column(pending, "state") == "pending");
+    CHECK(f.column(pending, "generation") == "1");
+
+    for (const char* state : {"delivered", "cancelled", "expired", "abandoned"}) {
+        const auto other = f.enqueue(std::string{"k-guard-"} + state);
+        f.sql(std::string{"UPDATE outbound_request_store.request SET state = '"} + state +
+              "', outcome_reason = 'x' WHERE id = '" + other + "'");
+        CHECK_FALSE(f.store->replay_dead(other, 0, kDefaultTtl)->applied);
+        CHECK(f.column(other, "state") == state);
+        CHECK(f.column(other, "generation") == "1");
+    }
+
+    // A replayed request is `pending` and is not replayed a second time.
+    CHECK(f.store->replay_dead(id, 2, kDefaultTtl)->applied);
+    CHECK_FALSE(f.store->replay_dead(id, 2, kDefaultTtl)->applied);
+    CHECK(f.column(id, "generation") == "2");
+
+    // Arguments the store refuses before it runs a statement, and an unknown id.
+    CHECK(error_of(f.store->replay_dead("x", 2, kDefaultTtl)) == Err::BadId);
+    CHECK(error_of(f.store->replay_dead(id, -1, kDefaultTtl)) == Err::DbError);
+    CHECK(error_of(f.store->replay_dead(id, 2, std::chrono::seconds{0})) == Err::BadTtl);
+    CHECK(error_of(f.store->replay_dead(id, 2, kMaxTtl + std::chrono::seconds{1})) == Err::BadTtl);
+    CHECK(error_of(f.store->replay_dead("00000000-0000-0000-0000-000000000000", 0, kDefaultTtl)) ==
+          Err::NotFound);
+}
+
+TEST_CASE("request store[pg]: a dead request whose payload was dropped is not replayed and is "
+          "left as it was",
+          "[pg][outbound_request][outbound_resolution][outbound_replay]") {
+    Fixture f;
+    const auto keyed = f.enqueue_ordered("k-dropped-keyed", "order-d", 7);
+    const auto plain = f.enqueue("k-dropped-plain");
+    f.make_dead(keyed);
+    f.make_dead(plain);
+    CHECK_FALSE(f.store->payload_dropped(keyed).value());
+    CHECK_FALSE(f.store->payload_dropped(plain).value());
+    // The retention pass drops an unkeyed request's payload; a keyed head is not dropped by it, but
+    // the store's own guard must hold for any row that carries the marker.
+    for (const auto& id : {keyed, plain}) {
+        f.sql("UPDATE outbound_request_store.request SET payload_dropped_at = now(), variables = "
+              "'\\x' WHERE id = '" +
+              id + "'");
+        CHECK(f.store->payload_dropped(id).value());
+        const auto before_updated = f.column(id, "updated_at");
+        const auto out = f.store->replay_dead(id, 1, kDefaultTtl);
+        REQUIRE(out.has_value());
+        CHECK_FALSE(out->applied);
+        CHECK(f.column(id, "state") == "dead");
+        CHECK(f.column(id, "generation") == "1");
+        CHECK(f.column(id, "outcome_reason") == "rejected_by_vendor");
+        CHECK(f.column(id, "updated_at") == before_updated);
+        CHECK(f.store->payload_dropped(id).value());
+    }
+    // The queue is untouched: nothing became pending.
+    CHECK(f.value("SELECT count(*) FROM outbound_request_store.request WHERE state = 'pending'") ==
+          "0");
+
+    CHECK(error_of(f.store->payload_dropped("x")) == Err::BadId);
+    CHECK(error_of(f.store->payload_dropped("00000000-0000-0000-0000-000000000000")) ==
+          Err::NotFound);
+}
+
+TEST_CASE("request store[pg]: replay obeys the global request cap, for a keyed and an unkeyed "
+          "request",
+          "[pg][outbound_request][outbound_resolution][outbound_replay]") {
+    for (const bool keyed : {false, true}) {
+        for (const bool at_limit : {false, true}) {
+            INFO("keyed " << keyed << ", at the limit " << at_limit);
+            Fixture f;
+            const auto id = f.enqueue_ordered(
+                "k-cap-global", keyed ? std::optional<std::string>{"order-g"} : std::nullopt, 7);
+            f.make_dead(id);
+            // Another submitter's queued work: one short of the cap, or at it. A dead request
+            // (keyed or not) is not queued work, so only the filler counts.
+            f.fill_pending(at_limit ? kMaxQueuedRequests : kMaxQueuedRequests - 1, 1, "bulk");
+            const auto out = f.store->replay_dead(id, 1, kDefaultTtl);
+            if (at_limit) {
+                CHECK(error_of(out) == Err::QueueFull);
+                CHECK(f.column(id, "state") == "dead");
+                CHECK(f.column(id, "generation") == "1");
+                CHECK(f.column(id, "outcome_reason") == "rejected_by_vendor");
+            } else {
+                REQUIRE(out.has_value());
+                CHECK(out->applied);
+                CHECK(f.column(id, "state") == "pending");
+                CHECK(f.value("SELECT count(*) FROM outbound_request_store.request WHERE state = "
+                              "'pending'") == std::to_string(kMaxQueuedRequests));
+            }
+        }
+    }
+}
+
+TEST_CASE("request store[pg]: replay obeys the byte cap, for a keyed and an unkeyed request",
+          "[pg][outbound_request][outbound_resolution][outbound_replay]") {
+    for (const bool keyed : {false, true}) {
+        for (const bool at_limit : {false, true}) {
+            INFO("keyed " << keyed << ", at the limit " << at_limit);
+            Fixture f;
+            const auto id = f.enqueue_ordered(
+                "k-cap-bytes", keyed ? std::optional<std::string>{"order-b"} : std::nullopt, 7);
+            f.make_dead(id); // rendered body of 10 bytes
+            // Another submitter holds the rest of the bytes: the replayed request's 10 bytes fit
+            // exactly, or are one over.
+            f.fill_pending(1, kMaxQueuedBytes - (at_limit ? 9 : 10), "bulk");
+            const auto out = f.store->replay_dead(id, 1, kDefaultTtl);
+            if (at_limit) {
+                CHECK(error_of(out) == Err::QueueFull);
+                CHECK(f.column(id, "state") == "dead");
+                CHECK(f.column(id, "generation") == "1");
+            } else {
+                REQUIRE(out.has_value());
+                CHECK(out->applied);
+                CHECK(f.column(id, "state") == "pending");
+            }
+        }
+    }
+}
+
+TEST_CASE("request store[pg]: replay obeys the per-submitter cap and counts a keyed request once",
+          "[pg][outbound_request][outbound_resolution][outbound_replay]") {
+    for (const bool keyed : {false, true}) {
+        for (const bool at_limit : {false, true}) {
+            INFO("keyed " << keyed << ", at the limit " << at_limit);
+            Fixture f;
+            const auto id = f.enqueue_ordered(
+                "k-cap-mine", keyed ? std::optional<std::string>{"order-m"} : std::nullopt, 7);
+            f.make_dead(id);
+            // The submitter's other queued work: one short of its cap, or at it. A keyed dead
+            // request already counts toward the submitter's figure; the replay must not count it
+            // again, so one short of the cap still admits it, keyed or not.
+            f.fill_pending(at_limit ? kMaxQueuedPerSubmitter : kMaxQueuedPerSubmitter - 1, 1,
+                           "alice");
+            const auto out = f.store->replay_dead(id, 1, kDefaultTtl);
+            if (at_limit) {
+                CHECK(error_of(out) == Err::QueueFull);
+                CHECK(f.column(id, "state") == "dead");
+                CHECK(f.column(id, "generation") == "1");
+            } else {
+                REQUIRE(out.has_value());
+                CHECK(out->applied);
+                CHECK(f.column(id, "state") == "pending");
+                // exactly at the cap now, and a further enqueue of the submitter is refused
+                CHECK(error_of(f.store->has_room("alice", 1)) == Err::QueueFull);
+            }
+            // Another submitter is not held back by alice's cap.
+            if (!at_limit)
+                CHECK(f.store->has_room("bob", 1).value());
+        }
+    }
+}
+
+TEST_CASE("request store[pg]: a replayed keyed head is claimed before the request waiting behind "
+          "it",
+          "[pg][outbound_request][outbound_resolution][outbound_replay]") {
+    Fixture f;
+    const auto head = f.enqueue_ordered("k-order-head", "order-1", 7);
+    const auto behind = f.enqueue_ordered("k-order-next", "order-1", 7);
+    f.make_dead(head);
+    // The dead head holds its key: the request behind it is not claimed.
+    const auto held = f.store->claim_next(fence());
+    REQUIRE(held.has_value());
+    CHECK_FALSE(held->has_value());
+
+    const auto out = f.store->replay_dead(head, 1, kDefaultTtl);
+    REQUIRE(out.has_value());
+    CHECK(out->applied);
+    CHECK(f.value("SELECT (h.ordering_seq < b.ordering_seq)::int FROM "
+                  "outbound_request_store.request h, outbound_request_store.request b WHERE h.id = "
+                  "'" +
+                  head + "' AND b.id = '" + behind + "'") == "1");
+    // The head is next in line again, although it was made due after the request behind it.
+    const auto first = f.claim();
+    CHECK(first.id == head);
+    CHECK(first.generation == 2);
+}
+
+TEST_CASE("request store[pg]: two replays of one dead request race and one wins",
+          "[pg][outbound_request][outbound_resolution][outbound_replay]") {
+    Fixture f(24);
+    const auto id = f.enqueue_ordered("k-replay-race", "order-r", 7);
+    f.make_dead(id);
+    std::atomic<int> start{0};
+    std::atomic<int> applied{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&] {
+            while (start.load() == 0)
+                std::this_thread::yield();
+            const auto out = f.store->replay_dead(id, 1, kDefaultTtl);
+            if (out && out->applied)
+                applied.fetch_add(1);
+        });
+    }
+    start.store(1);
+    for (auto& t : threads)
+        t.join();
+    CHECK(applied.load() == 1);
+    CHECK(f.column(id, "state") == "pending");
+    CHECK(f.column(id, "generation") == "2");
 }

@@ -265,7 +265,8 @@ std::string approval_gated_remediation(std::string_view securable_type, std::str
                "ticket for the same arguments, or mints a new one";
     if (securable_type == "OutboundRequest" && operation == "Write")
         return "this operation is approval-gated for the supervised MCP tier; call the MCP "
-               "cancel_outbound_request or resolve_outbound_request tool (POST /mcp/v1/): the "
+               "cancel_outbound_request, resolve_outbound_request or replay_outbound_request "
+               "tool (POST /mcp/v1/): the "
                "first call returns an approval_id, and once a second administrator with MFA "
                "approves it, repeat the same call with that approval_id. The approval covers "
                "the operator action on the request; a call without the approval_id returns the "

@@ -6,9 +6,13 @@
 #include <spdlog/spdlog.h>
 
 #include <array>
+#include <expected>
 #include <utility>
+#include <vector>
 
 #include "outbound_audit_reconciler.hpp" // build_outcome_row: the one owed-row builder
+#include "outbound_connection_store.hpp"
+#include "outbound_pack.hpp"
 #include "outbound_request_store.hpp"
 #include "outbound_url_policy.hpp" // url_has_control_bytes: the one C0/DEL rule
 #include "web_utils.hpp"           // audit_token
@@ -17,8 +21,8 @@ namespace yuzu::server::outbound {
 
 namespace {
 
-constexpr std::array<std::string_view, 4> kActionLabels = {"cancel", "delivered", "send_again",
-                                                           "abandon"};
+constexpr std::array<std::string_view, 6> kActionLabels = {"cancel",  "delivered", "send_again",
+                                                           "abandon", "replay",    "preview"};
 constexpr std::array<std::string_view, 4> kResultLabels = {"applied", "repeat", "refused",
                                                            "failed"};
 
@@ -36,6 +40,109 @@ bool looks_like_uuid(std::string_view text) {
         }
     }
     return true;
+}
+
+/// The preview token's shape: 32 lower-case hex digits.
+bool looks_like_token(std::string_view text) {
+    if (text.size() != 32)
+        return false;
+    for (const char c : text) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            return false;
+    }
+    return true;
+}
+
+/// Equal tokens, compared without stopping at the first difference.
+bool tokens_equal(std::string_view a, std::string_view b) {
+    if (a.size() != b.size())
+        return false;
+    unsigned char diff = 0;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    return diff == 0;
+}
+
+/// The result labels the sender gives an attempt whose effect on the vendor is unknown.
+constexpr std::string_view kAmbiguousAttemptResult = "ambiguous";
+constexpr std::string_view kExceptionAttemptResult = "exception";
+
+/// Does the latest attempt leave an effect the engine cannot rule out? True when that attempt has
+/// no settled result, arrived late, or ended ambiguous or by an exception. No attempt at all (a
+/// request refused before any send) is false.
+bool effect_unknown(const std::vector<AttemptEvidence>& attempts) {
+    const AttemptEvidence* latest = nullptr;
+    for (const auto& attempt : attempts) {
+        if (latest == nullptr || attempt.attempt_no >= latest->attempt_no)
+            latest = &attempt;
+    }
+    if (latest == nullptr)
+        return false;
+    return !latest->result || !latest->settled_at_ms || latest->late_result ||
+           *latest->result == kAmbiguousAttemptResult || *latest->result == kExceptionAttemptResult;
+}
+
+/// A read failure of the store as the service reports it.
+ResolutionFailure read_fault(RequestError error,
+                             std::optional<RequestState> current = std::nullopt) {
+    if (error == RequestError::NotFound)
+        return {ResolutionError::NotFound, current, std::nullopt};
+    return {ResolutionError::Unavailable, current, std::nullopt};
+}
+
+/// What a preview of one request yields: the preview and the token it must carry.
+struct Built {
+    ReplayPreview preview;
+    std::string token;
+};
+
+/// The preview of request `id` as it is now. `required` is the one state the request must be in
+/// (nullopt: `dead` or `needs_resolution`); `expected_attempt`, when set, must be its attempt
+/// number; `payload_dropped` is what the store said about the payload. Failures, in order: NotFound
+/// or Unavailable, WrongState, AttemptMismatch, then PayloadExpired or NotReplayable when the
+/// preview refuses, and Unavailable when the token cannot be made (an empty token never matches).
+std::expected<Built, ResolutionFailure> build(const ResolutionBackend& backend, std::string_view id,
+                                              std::optional<RequestState> required,
+                                              std::optional<std::int32_t> expected_attempt,
+                                              bool payload_dropped) {
+    const auto record = backend.record_with_variables_of(id);
+    if (!record)
+        return std::unexpected(read_fault(record.error()));
+    const bool state_ok = required ? record->state == *required
+                                   : (record->state == RequestState::Dead ||
+                                      record->state == RequestState::NeedsResolution);
+    if (!state_ok)
+        return std::unexpected(
+            ResolutionFailure{ResolutionError::WrongState, record->state, std::nullopt});
+    if (expected_attempt && record->attempt_no != *expected_attempt)
+        return std::unexpected(
+            ResolutionFailure{ResolutionError::AttemptMismatch, record->state, std::nullopt});
+
+    const auto connection = backend.connection_of(record->connection_id);
+    const Connection* connection_ptr = nullptr;
+    if (connection)
+        connection_ptr = &*connection;
+    else if (connection.error() != ConnectionError::NotFound)
+        return std::unexpected(
+            ResolutionFailure{ResolutionError::Unavailable, std::nullopt, std::nullopt});
+
+    auto preview =
+        build_preview(PreviewInput{*record, connection_ptr, backend.catalogue(), payload_dropped});
+    if (!preview) {
+        if (preview.error() == PreviewRefusal::PayloadExpired)
+            return std::unexpected(
+                ResolutionFailure{ResolutionError::PayloadExpired, record->state, std::nullopt});
+        return std::unexpected(
+            ResolutionFailure{ResolutionError::NotReplayable, record->state, preview.error()});
+    }
+    if (connection_ptr == nullptr) // a preview of a removed connection is a refusal; fail closed
+        return std::unexpected(
+            ResolutionFailure{ResolutionError::Unavailable, std::nullopt, std::nullopt});
+    auto token = preview_token(*record, *connection_ptr, record->generation + 1);
+    if (token.empty()) // the digest provider failed: unknown is not a match
+        return std::unexpected(
+            ResolutionFailure{ResolutionError::Unavailable, std::nullopt, std::nullopt});
+    return Built{std::move(*preview), std::move(token)};
 }
 
 /// No control byte and well-formed UTF-8.
@@ -109,22 +216,51 @@ StoreResolutionBackend::resolve_abandon(std::string_view id, std::int32_t attemp
     return requests_.resolve_abandon(id, attempt_no);
 }
 
+ResolutionBackend::Result<RequestRecord>
+StoreResolutionBackend::record_with_variables_of(std::string_view id) const {
+    return requests_.get(id, true);
+}
+ResolutionBackend::Result<TransitionOutcome>
+StoreResolutionBackend::replay_dead(std::string_view id, std::int32_t attempt_no,
+                                    std::chrono::seconds ttl) {
+    return requests_.replay_dead(id, attempt_no, ttl);
+}
+ResolutionBackend::Result<bool> StoreResolutionBackend::payload_dropped(std::string_view id) const {
+    return requests_.payload_dropped(id);
+}
+ResolutionBackend::Result<std::vector<AttemptEvidence>>
+StoreResolutionBackend::attempts_for(std::string_view id) const {
+    return requests_.attempts_for(id);
+}
+ResolutionBackend::ConnectionResult StoreResolutionBackend::connection_of(std::int64_t id) const {
+    if (connections_ == nullptr)
+        return std::unexpected(ConnectionError::StoreUnavailable);
+    return connections_->get(id);
+}
+const DefinitionCatalogue& StoreResolutionBackend::catalogue() const {
+    static const DefinitionCatalogue kNone{std::vector<Pack>{}};
+    return catalogue_ != nullptr ? *catalogue_ : kNone;
+}
+
 // --- the service ---------------------------------------------------------------------------------
 
 /// What one validated action asks for.
 struct ResolutionService::Plan {
-    enum class Kind : std::uint8_t { Cancel, Delivered, SendAgain, Abandon };
+    enum class Kind : std::uint8_t { Cancel, Delivered, SendAgain, Abandon, Replay };
     Kind kind = Kind::Cancel;
     std::string id;
     std::int32_t expected_attempt_no = 0; ///< unused for a cancel
     std::string ref;                      ///< delivered only; empty when none
     std::string note;                     ///< empty when none
+    std::string token; ///< replay, send_again: the preview token; empty when none
 
     [[nodiscard]] std::string_view action_label() const noexcept {
         return kActionLabels[static_cast<std::size_t>(kind)];
     }
     [[nodiscard]] std::string_view audit_action() const noexcept {
-        return kind == Kind::Cancel ? kCancelAuditAction : kResolveAuditAction;
+        if (kind == Kind::Cancel)
+            return kCancelAuditAction;
+        return kind == Kind::Replay ? kReplayAuditAction : kResolveAuditAction;
     }
 };
 
@@ -137,8 +273,9 @@ void ResolutionService::set_metrics(yuzu::MetricsRegistry* metrics) {
         return;
     metrics_->describe(std::string{kOperatorActionsMetric},
                        "Operator actions on outbound requests, by action and result (applied, "
-                       "repeat: nothing changed, refused: the request was not in a state the "
-                       "action works on, failed: the store or audit record was unavailable)",
+                       "repeat: nothing changed, refused: the request was not in a state or "
+                       "shape the action works on, failed: the store or audit record was "
+                       "unavailable)",
                        "counter");
     metrics_->describe(std::string{kResolutionAuditFailuresMetric},
                        "Outcome audit rows of operator actions that could not be stored after "
@@ -149,7 +286,7 @@ void ResolutionService::set_metrics(yuzu::MetricsRegistry* metrics) {
             metrics_->counter(std::string{kOperatorActionsMetric},
                               {{"action", std::string{action}}, {"result", std::string{result}}});
     }
-    for (const auto action : {kCancelAuditAction, kResolveAuditAction})
+    for (const auto action : {kCancelAuditAction, kResolveAuditAction, kReplayAuditAction})
         metrics_->counter(std::string{kResolutionAuditFailuresMetric},
                           {{"action", std::string{action}}});
 }
@@ -195,11 +332,13 @@ ResolutionService::resolve(const Actor& actor, const ResolveCommand& command) {
         return std::unexpected(ResolutionFailure{ResolutionError::BadRequest, std::nullopt});
     }
     // A reference belongs to a delivery only; an empty one is refused rather than read as "none".
-    const bool ref_bad =
-        command.external_ref && (plan.kind != Plan::Kind::Delivered ||
-                                 !valid_external_ref(*command.external_ref));
+    const bool ref_bad = command.external_ref && (plan.kind != Plan::Kind::Delivered ||
+                                                  !valid_external_ref(*command.external_ref));
+    // A preview token belongs to `send_again` only, and must have the token's shape.
+    const bool token_bad = command.preview_token && (plan.kind != Plan::Kind::SendAgain ||
+                                                     !looks_like_token(*command.preview_token));
     if (actor.principal.empty() || !looks_like_uuid(command.id) ||
-        command.expected_attempt_no < 0 || ref_bad ||
+        command.expected_attempt_no < 0 || ref_bad || token_bad ||
         (command.note && !valid_note(*command.note))) {
         count(plan.action_label(), "refused");
         return std::unexpected(ResolutionFailure{ResolutionError::BadRequest, std::nullopt});
@@ -213,9 +352,86 @@ ResolutionService::resolve(const Actor& actor, const ResolveCommand& command) {
     plan.expected_attempt_no = command.expected_attempt_no;
     if (command.external_ref)
         plan.ref = *command.external_ref;
+    if (command.preview_token)
+        plan.token = *command.preview_token;
     if (command.note)
         plan.note = *command.note;
     return run(actor, plan);
+}
+
+ResolutionService::Result<ResolutionResult>
+ResolutionService::replay(const Actor& actor, const ReplayCommand& command) {
+    if (actor.principal.empty() || !looks_like_uuid(command.id) ||
+        command.expected_attempt_no < 0 || !looks_like_token(command.preview_token) ||
+        (command.note && !valid_note(*command.note))) {
+        count("replay", "refused");
+        return std::unexpected(ResolutionFailure{ResolutionError::BadRequest, std::nullopt});
+    }
+    Plan plan;
+    plan.kind = Plan::Kind::Replay;
+    plan.id = command.id;
+    plan.expected_attempt_no = command.expected_attempt_no;
+    plan.token = command.preview_token;
+    if (command.note)
+        plan.note = *command.note;
+    return run(actor, plan);
+}
+
+ResolutionService::Result<ReplayPreview> ResolutionService::preview(const Actor& actor,
+                                                                    std::string_view id) {
+    const auto refuse = [&](ResolutionFailure failure) -> Result<ReplayPreview> {
+        count("preview", failure.error == ResolutionError::Unavailable ? "failed" : "refused");
+        return std::unexpected(failure);
+    };
+    if (actor.principal.empty() || !looks_like_uuid(id))
+        return refuse({ResolutionError::BadRequest, std::nullopt, std::nullopt});
+    if (!backend_.open())
+        return refuse({ResolutionError::Unavailable, std::nullopt, std::nullopt});
+    // The store's word on the payload, so a dropped payload is told from a record that has none.
+    const auto dropped = backend_.payload_dropped(id);
+    if (!dropped)
+        return refuse(read_fault(dropped.error()));
+    auto built = build(backend_, id, std::nullopt, std::nullopt, *dropped);
+    if (!built)
+        return refuse(built.error());
+    count("preview", "applied");
+    return std::move(built->preview);
+}
+
+std::optional<ResolutionFailure> ResolutionService::precheck(const Plan& plan,
+                                                             const RequestHead& head) const {
+    const bool replay = plan.kind == Plan::Kind::Replay;
+    if (replay) {
+        if (head.state != RequestState::Dead)
+            return ResolutionFailure{ResolutionError::WrongState, head.state, std::nullopt};
+        if (head.attempt_no != plan.expected_attempt_no)
+            return ResolutionFailure{ResolutionError::AttemptMismatch, head.state, std::nullopt};
+    } else if (head.state != RequestState::NeedsResolution ||
+               head.attempt_no != plan.expected_attempt_no) {
+        // A send_again of a request in another state or attempt: the guarded change refuses it
+        // below and says which, as it does without a token.
+        return std::nullopt;
+    }
+    const auto dropped = backend_.payload_dropped(plan.id);
+    if (!dropped)
+        return read_fault(dropped.error());
+    if (replay) {
+        if (*dropped)
+            return ResolutionFailure{ResolutionError::PayloadExpired, head.state, std::nullopt};
+        const auto attempts = backend_.attempts_for(plan.id);
+        if (!attempts)
+            return read_fault(attempts.error());
+        if (effect_unknown(*attempts))
+            return ResolutionFailure{ResolutionError::EffectUnknown, head.state, std::nullopt};
+    }
+    const auto built =
+        build(backend_, plan.id, replay ? RequestState::Dead : RequestState::NeedsResolution,
+              plan.expected_attempt_no, *dropped);
+    if (!built)
+        return built.error();
+    if (!tokens_equal(built->token, plan.token))
+        return ResolutionFailure{ResolutionError::PreviewStale, head.state, std::nullopt};
+    return std::nullopt;
 }
 
 ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& actor,
@@ -225,7 +441,7 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
     const auto fail = [&](ResolutionError error, std::optional<RequestState> current,
                           const char* result) -> Result<ResolutionResult> {
         count(label, result);
-        return std::unexpected(ResolutionFailure{error, current});
+        return std::unexpected(ResolutionFailure{error, current, std::nullopt});
     };
 
     if (!backend_.open())
@@ -249,6 +465,9 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
         case Kind::Abandon:
             return head.state == RequestState::Abandoned &&
                    reason_is(reason::kOperatorAbandoned) &&
+                   head.attempt_no == plan.expected_attempt_no;
+        case Kind::Replay:
+            return head.state == RequestState::Pending && reason_is(reason::kOperatorReplayed) &&
                    head.attempt_no == plan.expected_attempt_no;
         }
         return false;
@@ -307,6 +526,24 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
     if (!write("attempted", std::string{}))
         return fail(ResolutionError::Unavailable, std::nullopt, "failed");
 
+    // A replay, and a send_again that carries a preview token, are checked against the request as
+    // it is now after the `attempted` row: a refusal writes its `denied` row (a read that failed,
+    // its `failure` row), changes nothing and writes no owed row.
+    if (plan.kind == Kind::Replay || (plan.kind == Kind::SendAgain && !plan.token.empty())) {
+        if (const auto refused = precheck(plan, *head)) {
+            const bool fault = refused->error == ResolutionError::Unavailable ||
+                               refused->error == ResolutionError::NotFound;
+            std::string more = " reason=" + std::string{resolution_error_name(refused->error)};
+            if (refused->current_state)
+                more += " state=" + std::string{state_name(*refused->current_state)};
+            if (refused->refusal)
+                more += " refusal=" + std::string{preview_refusal_name(*refused->refusal)};
+            (void)write(fault ? "failure" : "denied", more);
+            count(label, refused->error == ResolutionError::Unavailable ? "failed" : "refused");
+            return std::unexpected(*refused); // keeps `refusal`, which `fail` does not carry
+        }
+    }
+
     // The sender's owed outcome row goes before the change. After the change the reconciler would
     // build it from the new state and reason, and a send_again would move the attempt number on
     // before the row exists. The row is the one the reconciler builds, from the columns as they
@@ -357,6 +594,8 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
             return backend_.resolve_send_again(plan.id, plan.expected_attempt_no, kDefaultTtl);
         case Kind::Abandon:
             return backend_.resolve_abandon(plan.id, plan.expected_attempt_no);
+        case Kind::Replay:
+            return backend_.replay_dead(plan.id, plan.expected_attempt_no, kDefaultTtl);
         }
         return std::unexpected(RequestError::DbError);
     }();
@@ -364,6 +603,8 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
         (void)write("failure", " reason=" + std::string{request_error_name(change.error())});
         if (change.error() == RequestError::NotFound)
             return fail(ResolutionError::NotFound, std::nullopt, "refused");
+        if (change.error() == RequestError::QueueFull)
+            return fail(ResolutionError::QueueFull, std::nullopt, "refused");
         return fail(ResolutionError::Unavailable, std::nullopt, "failed");
     }
 
@@ -384,9 +625,16 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
         if (plan.kind == Kind::Cancel) {
             if (now->state == RequestState::Sending)
                 error = ResolutionError::InFlight;
-        } else if (now->state == RequestState::NeedsResolution &&
-                   now->attempt_no != plan.expected_attempt_no) {
-            error = ResolutionError::AttemptMismatch;
+        } else if (now->state == (plan.kind == Kind::Replay ? RequestState::Dead
+                                                            : RequestState::NeedsResolution)) {
+            if (now->attempt_no != plan.expected_attempt_no) {
+                error = ResolutionError::AttemptMismatch;
+            } else if (plan.kind == Kind::Replay) {
+                // Right state, right attempt, not applied: the payload was dropped meanwhile.
+                const auto dropped = backend_.payload_dropped(plan.id);
+                if (dropped && *dropped)
+                    error = ResolutionError::PayloadExpired;
+            }
         }
         (void)write("denied", " reason=" + std::string{resolution_error_name(error)} +
                                   " state=" + std::string{state_name(now->state)});

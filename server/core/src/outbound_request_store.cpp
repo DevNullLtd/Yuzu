@@ -2040,6 +2040,145 @@ OutboundRequestStore::resolve_send_again(std::string_view id, std::int32_t attem
 }
 
 OutboundRequestStore::Result<TransitionOutcome>
+OutboundRequestStore::replay_dead(std::string_view id, std::int32_t attempt_no,
+                                  std::chrono::seconds ttl) {
+    if (!open_)
+        return std::unexpected(Error::Unavailable);
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    if (ttl < std::chrono::seconds{1} || ttl > kMaxTtl)
+        return std::unexpected(Error::BadTtl);
+    if (!transition_allowed(RequestState::Dead, RequestState::Pending) || attempt_no < 0)
+        return std::unexpected(Error::DbError);
+    TransitionOutcome outcome;
+    bool found = true;
+    const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
+        // The enqueue lock first, so the cap check and the move are one step against every enqueue
+        // and every other replay. Then the row, locked, so a cancel cannot move it in between.
+        const pg::PgResult lock =
+            pg::exec_params(conn, kEnqueueLockSql, std::vector<std::string>{});
+        if (lock.status() != PGRES_TUPLES_OK)
+            return statement_failed(lock, "replay lock failed", fault);
+        const pg::PgResult head = pg::exec_params(
+            conn,
+            "SELECT state, attempt_no, submitter, body_bytes, ordering_key IS NOT NULL, "
+            "payload_dropped_at IS NOT NULL FROM outbound_request_store.request "
+            "WHERE id = $1::uuid FOR UPDATE",
+            std::vector<std::string>{std::string{id}});
+        const auto head_rows = returning_rows(head, "replay read failed", fault);
+        if (!head_rows)
+            return false;
+        if (*head_rows == 0) {
+            found = false;
+            return true;
+        }
+        const auto state = state_from_name(text_at(head, 0, 0));
+        const auto attempt = int_at(head, 0, 1);
+        const auto body_bytes = int_at(head, 0, 3);
+        if (*head_rows != 1 || !state || !attempt || !body_bytes) {
+            spdlog::error("outbound_request_store: replay read answered an unexpected row");
+            fault = Error::DbError;
+            return false;
+        }
+        const bool keyed = text_at(head, 0, 4) == "t";
+        const bool dropped = text_at(head, 0, 5) == "t";
+        if (*state != RequestState::Dead || *attempt != attempt_no || dropped)
+            return true; // not applied: the row is left as it was
+
+        // The caps, as for an enqueue. The replayed row is read by the count only when it is keyed
+        // (and then for its submitter's figure only), so it is counted once: the global count and
+        // the byte sum add it, the submitter's own count does not add it a second time.
+        const pg::PgResult cap = pg::exec_params(
+            conn, cap_sql().c_str(), std::vector<std::string>{std::string{text_at(head, 0, 2)}});
+        if (cap.status() != PGRES_TUPLES_OK)
+            return statement_failed(cap, "queue count failed", fault);
+        const auto queued = PQntuples(cap.get()) == 1 ? int_at(cap, 0, 0) : std::nullopt;
+        const auto queued_bytes = PQntuples(cap.get()) == 1 ? int_at(cap, 0, 1) : std::nullopt;
+        const auto queued_mine = PQntuples(cap.get()) == 1 ? int_at(cap, 0, 2) : std::nullopt;
+        if (!queued || !queued_bytes || !queued_mine || (keyed && *queued_mine < 1)) {
+            spdlog::error("outbound_request_store: the queue count answered an unexpected row");
+            fault = Error::DbError;
+            return false;
+        }
+        const std::int64_t mine_without_row = *queued_mine - (keyed ? 1 : 0);
+        if (*queued >= kMaxQueuedRequests || *queued_bytes + *body_bytes > kMaxQueuedBytes ||
+            mine_without_row >= kMaxQueuedPerSubmitter) {
+            fault = Error::QueueFull;
+            return false;
+        }
+
+        // generation + 1 changes the wire key the vendor sees. `attempt_no` keeps counting, and
+        // `expires_at` is reset so the expiry pass does not end the request at once. The ordering
+        // key and sequence, the caller key and the payload digest are not touched, and a request
+        // whose payload was dropped never matches.
+        const pg::PgResult res = pg::exec_params(
+            conn,
+            "UPDATE outbound_request_store.request SET state = 'pending', outcome_reason = $3, "
+            "generation = generation + 1, attempt_token = NULL, claim_expires_at = NULL, "
+            "next_attempt_at = now(), expires_at = now() + make_interval(secs => "
+            "$4::double precision), updated_at = now() WHERE id = $1::uuid AND state = 'dead' "
+            "AND attempt_no = $2::integer AND payload_dropped_at IS NULL "
+            "RETURNING state, generation",
+            std::vector<std::optional<std::string>>{std::string{id}, std::to_string(attempt_no),
+                                                    std::string{reason::kOperatorReplayed},
+                                                    std::to_string(ttl.count())});
+        const auto rows = returning_rows(res, "replay failed", fault);
+        if (!rows)
+            return false;
+        if (*rows == 0)
+            return true;
+        const auto state_after = state_from_name(text_at(res, 0, 0));
+        const auto generation = int_at(res, 0, 1);
+        if (*rows != 1 || !state_after || !generation) {
+            spdlog::error("outbound_request_store: replay answered an unexpected row");
+            fault = Error::DbError;
+            return false;
+        }
+        outcome.applied = true;
+        outcome.state_after = *state_after;
+        outcome.generation = static_cast<std::int32_t>(*generation);
+        return true;
+    });
+    if (!done)
+        return std::unexpected(done.error());
+    if (!found)
+        return std::unexpected(Error::NotFound);
+    if (outcome.applied) {
+        if (metrics_)
+            metrics_->counter(kRequestsMetric, {{"state", "pending"}}).increment();
+        refresh_queued_gauges();
+    }
+    return outcome;
+}
+
+OutboundRequestStore::Result<bool>
+OutboundRequestStore::payload_dropped(std::string_view id) const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    if (!is_uuid_text(id))
+        return std::unexpected(Error::BadId);
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    const pg::PgResult res = pg::exec_params(lease.get(),
+                                             "SELECT payload_dropped_at IS NOT NULL FROM "
+                                             "outbound_request_store.request WHERE id = $1::uuid",
+                                             std::vector<std::string>{std::string{id}});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "payload read failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    if (PQntuples(res.get()) == 0)
+        return std::unexpected(Error::NotFound);
+    return text_at(res, 0, 0) == "t";
+}
+
+OutboundRequestStore::Result<TransitionOutcome>
 OutboundRequestStore::resolve_abandon(std::string_view id, std::int32_t attempt_no) {
     if (!open_)
         return std::unexpected(Error::Unavailable);

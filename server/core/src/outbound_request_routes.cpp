@@ -249,10 +249,11 @@ std::vector<std::string_view> accepted_actions(RequestState state, bool has_orde
     case RequestState::NeedsResolution:
         return {"delivered", "send_again", "abandon"};
     case RequestState::Dead:
-        // The operator release of a keyed head; an unkeyed dead request blocks nothing.
+        // A dead request can always be sent again by an operator. A keyed one also accepts the
+        // release of its key (cancel); an unkeyed dead request blocks nothing.
         if (has_ordering_key)
-            return {"cancel"};
-        return {};
+            return {"cancel", "replay"};
+        return {"replay"};
     case RequestState::Sending:
     case RequestState::Delivered:
     case RequestState::Cancelled:

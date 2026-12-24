@@ -205,13 +205,16 @@ inline bool requires_approval(std::string_view mcp_tier,
         if (securable_type == "OutboundRequest" && operation == "Execute")
             return true;
 
-        // OutboundRequest:Write (cancel_outbound_request and resolve_outbound_request, and the
-        // REST routes POST /api/v1/outbound/requests/{id}/cancel and .../resolve): an operator
-        // ends a queued request, or settles one whose send outcome is unknown, and a resolve
-        // may queue a second send. Both tools need an approval ticket at the supervised tier,
-        // and the two REST routes refuse a supervised-tier token as the submit does (this rule
-        // is shared by AuthRoutes::require_permission). Operator and readonly tokens never
-        // reach it: tier_allows() admits only Read there.
+        // OutboundRequest:Write (cancel_outbound_request, resolve_outbound_request,
+        // replay_outbound_request and preview_outbound_request, and the REST routes POST
+        // /api/v1/outbound/requests/{id}/cancel, .../resolve and .../replay and GET
+        // .../preview): an operator ends a queued request, settles one whose send outcome is
+        // unknown, sends a dead one again, or reads the rendered next send, and a resolve or a
+        // replay queues a second send. The four tools need an approval ticket at the supervised
+        // tier (the preview is read-only but shows rendered values the Read views never show, so
+        // it is not exempt), and the REST routes refuse a supervised-tier token as the submit
+        // does (this rule is shared by AuthRoutes::require_permission). Operator and readonly
+        // tokens never reach it: tier_allows() admits only Read there.
         if (securable_type == "OutboundRequest" && operation == "Write") return true;
 
         // ApiToken:Write (create_api_token / POST /api/v1/tokens) gates here too

@@ -259,6 +259,7 @@ std::optional<std::string> build_operator_ticket_subject(std::string_view tool_n
     const auto confirm = text_of("confirm_duplicate_risk");
     const auto note = text_of("note");
     const auto ref = text_of("external_ref");
+    const auto token = text_of("preview_token");
 
     // Each optional field enters the digest as a presence flag and its exact bytes.
     const auto flag = [](const std::optional<std::string>& v) {
@@ -267,10 +268,26 @@ std::optional<std::string> build_operator_ticket_subject(std::string_view tool_n
     const auto bytes = [](const std::optional<std::string>& v) {
         return v ? std::string_view{*v} : std::string_view{};
     };
-    const auto binding = digest_fields({kOperatorSubjectHeader, tool_name, flag(id), bytes(id),
-                                        flag(action), bytes(action), flag(attempt), bytes(attempt),
-                                        flag(confirm), bytes(confirm), flag(note), bytes(note),
-                                        flag(ref), bytes(ref)});
+    std::vector<std::string_view> binding_fields{kOperatorSubjectHeader,
+                                                 tool_name,
+                                                 flag(id),
+                                                 bytes(id),
+                                                 flag(action),
+                                                 bytes(action),
+                                                 flag(attempt),
+                                                 bytes(attempt),
+                                                 flag(confirm),
+                                                 bytes(confirm),
+                                                 flag(note),
+                                                 bytes(note),
+                                                 flag(ref),
+                                                 bytes(ref)};
+    // A call with no preview token binds the fields it always did, so its subject is unchanged.
+    if (token) {
+        binding_fields.emplace_back("preview_token");
+        binding_fields.emplace_back(*token);
+    }
+    const auto binding = digest_fields(binding_fields);
     if (!binding)
         return std::nullopt;
 
@@ -291,13 +308,17 @@ std::optional<std::string> build_operator_ticket_subject(std::string_view tool_n
     out += kOperatorSubjectHeader;
     out += "\ntool: " + std::string{tool_name};
     out += "\nid: " + shown(id, "id");
-    out += "\naction: " +
-           (tool_name == "cancel_outbound_request" ? std::string{"cancel"}
-                                                    : shown(action, "action"));
+    out += "\naction: " + (tool_name == "cancel_outbound_request"    ? std::string{"cancel"}
+                           : tool_name == "replay_outbound_request"  ? std::string{"replay"}
+                           : tool_name == "preview_outbound_request" ? std::string{"preview"}
+                                                                     : shown(action, "action"));
     out += "\nexpected_attempt_no: " + (attempt ? fold_for_subject(*attempt, 16) : "absent");
     out += "\nconfirm_duplicate_risk: " + (confirm ? fold_for_subject(*confirm, 8) : "absent");
     out += "\nnote: " + length_of(note, "note");
     out += "\nexternal_ref: " + length_of(ref, "external_ref");
+    if (token)
+        out += std::string{"\npreview_token: "} +
+               (string_typed("preview_token") ? "present" : "invalid");
     out += "\nbinding: " + to_hex(*binding);
     return out;
 }

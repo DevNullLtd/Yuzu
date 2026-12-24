@@ -9649,10 +9649,14 @@ public:
                 outbound_enqueue_service_->set_audit_ready_probe(
                     [this] { return audit_store_ && audit_store_->is_open(); });
 
-                // Operator cancel and resolve (PR 1.9). The same audit store, read at call time;
-                // stop() resets the service before the backend and the request store.
-                outbound_resolution_backend_ =
-                    std::make_unique<outbound::StoreResolutionBackend>(*outbound_request_store_);
+                // Operator cancel, resolve, replay and preview. The same audit store, read at call
+                // time. The backend borrows the request store, the connection store and the
+                // catalogue (the preview reads the connection and the definition); all three are
+                // declared before it and outlive it, and stop() resets the service before the
+                // backend and the stores.
+                outbound_resolution_backend_ = std::make_unique<outbound::StoreResolutionBackend>(
+                    *outbound_request_store_, outbound_connection_store_.get(),
+                    outbound_catalogue_.get());
                 outbound_resolution_service_ = std::make_unique<outbound::ResolutionService>(
                     *outbound_resolution_backend_, [this](const outbound::SubmitAuditRow& row) {
                         if (!audit_store_ || !audit_store_->is_open())
@@ -24466,6 +24470,21 @@ private:
                             outbound::ResolutionError::Unavailable, std::nullopt});
                     return outbound_resolution_service_->resolve(actor, command);
                 },
+                .replay_fn = [this](const outbound::Actor& actor,
+                                    const outbound::ReplayCommand& command)
+                    -> outbound::ResolutionService::Result<outbound::ResolutionResult> {
+                    if (!outbound_resolution_service_)
+                        return std::unexpected(outbound::ResolutionFailure{
+                            outbound::ResolutionError::Unavailable, std::nullopt});
+                    return outbound_resolution_service_->replay(actor, command);
+                },
+                .preview_fn = [this](const outbound::Actor& actor, std::string_view id)
+                    -> outbound::ResolutionService::Result<outbound::ReplayPreview> {
+                    if (!outbound_resolution_service_)
+                        return std::unexpected(outbound::ResolutionFailure{
+                            outbound::ResolutionError::Unavailable, std::nullopt});
+                    return outbound_resolution_service_->preview(actor, id);
+                },
                 .ready_fn =
                     [this] {
                         return outbound_resolution_service_ && outbound_request_store_ &&
@@ -27906,7 +27925,7 @@ private:
                     return std::nullopt;
                 return found->spec.slug;
             };
-            // cancel_outbound_request / resolve_outbound_request (PR 1.9): the SAME service the REST
+            // cancel, resolve, replay and preview of an outbound request: the SAME service the REST
             // routes use. Read at call time, so a store that did not open answers Unavailable.
             tool_deps.outbound_cancel_fn =
                 [this](const outbound::Actor& actor, std::string_view id,
@@ -27924,6 +27943,23 @@ private:
                     return std::unexpected(outbound::ResolutionFailure{
                         outbound::ResolutionError::Unavailable, std::nullopt});
                 return outbound_resolution_service_->resolve(actor, command);
+            };
+            // replay_outbound_request / preview_outbound_request: the same service again.
+            tool_deps.outbound_replay_fn = [this](const outbound::Actor& actor,
+                                                  const outbound::ReplayCommand& command)
+                -> outbound::ResolutionService::Result<outbound::ResolutionResult> {
+                if (!outbound_resolution_service_)
+                    return std::unexpected(outbound::ResolutionFailure{
+                        outbound::ResolutionError::Unavailable, std::nullopt});
+                return outbound_resolution_service_->replay(actor, command);
+            };
+            tool_deps.outbound_preview_fn = [this](const outbound::Actor& actor,
+                                                   std::string_view id)
+                -> outbound::ResolutionService::Result<outbound::ReplayPreview> {
+                if (!outbound_resolution_service_)
+                    return std::unexpected(outbound::ResolutionFailure{
+                        outbound::ResolutionError::Unavailable, std::nullopt});
+                return outbound_resolution_service_->preview(actor, id);
             };
             // /crypto widgets: list_crypto_widgets' availability, get_crypto_ca_stats' R2
             // withhold and list_issued_certs' filtered form use the SAME callback as the REST
