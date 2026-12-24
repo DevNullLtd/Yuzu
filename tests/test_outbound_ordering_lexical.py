@@ -30,6 +30,10 @@ test_outbound_ordering_property.cpp.
      (`spdlog::`), an audit write or a format call, the name `ordering_key` appears only as a
      condition (`? :`) or as `.has_value()`.
 
+  5. The ordering sequence is created with `CACHE 1` in migration 5, and `schema_sound` probes that
+     the sequence's `seqcache` is 1: a later position is a later commit only while the sequence
+     hands out one number at a time.
+
 Each check has a planted-bad case in the self-test, which mutates synthetic in-memory copies of
 the real files only; the real-tree test runs the live checks over the tree this file sits in. The
 mutation suite is tests/unit/server/mutants/outbound_ordering_mutants.py, which imports this file
@@ -314,9 +318,27 @@ def check4(files):
     return probs
 
 
+# --- check 5: the sequence hands out one number at a time ------------------------------------------
+def check5(files):
+    toks = tokenize(files[STORE_CPP])
+    probs = []
+    for fn, want, what in (
+            ("migration_v5_sql", "CREATESEQUENCErequest_ordering_seqCACHE1;",
+             "creates the ordering sequence with CACHE 1"),
+            ("schema_sound", "s.seqcache=1", "probes that the ordering sequence's seqcache is 1")):
+        body = method_body(toks, fn)
+        if body is None:
+            probs.append(f"{STORE_CPP}: no {fn}() function")
+            continue
+        text = nospace("".join(t.text for t in toks[body[0]:body[1]] if t.kind == "str"))
+        if want not in text:
+            probs.append(f"{STORE_CPP}: {fn}() no longer {what}")
+    return probs
+
+
 def problems(files):
     out = []
-    for check in (check1, check2, check3, check4):
+    for check in (check1, check2, check3, check4, check5):
         out += check(files)
     return out
 
@@ -454,6 +476,19 @@ class SelfTest(unittest.TestCase):
         got = self.mutate(STORE_CPP, lambda t: replace_after(
             t, "kFrozenPrunableAtSqlV5 =", "AND NOT audit_owed", "AND audit_owed"))
         self.flagged(got, "kFrozenPrunableAtSqlV5 is not equal to kPrunableAtSql")
+
+    # check 5
+    def test_a_cached_ordering_sequence_is_flagged(self):
+        for old, new in (("CREATE SEQUENCE request_ordering_seq CACHE 1;",
+                          "CREATE SEQUENCE request_ordering_seq;"),
+                         ("CREATE SEQUENCE request_ordering_seq CACHE 1;",
+                          "CREATE SEQUENCE request_ordering_seq CACHE 20;")):
+            got = self.mutate(STORE_CPP, lambda t, o=old, n=new: t.replace(o, n, 1))
+            self.flagged(got, "migration_v5_sql() no longer creates the ordering sequence")
+
+    def test_a_schema_check_without_the_cache_probe_is_flagged(self):
+        got = self.mutate(STORE_CPP, lambda t: t.replace("s.seqcache = 1", "s.seqcache > 0", 1))
+        self.flagged(got, "schema_sound() no longer probes")
 
     def test_a_spelling_only_in_a_comment_is_not_flagged(self):
         got = self.mutate(STORE_CPP, lambda t: t.replace(

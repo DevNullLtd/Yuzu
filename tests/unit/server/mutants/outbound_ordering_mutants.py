@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Mutation suite for the ordering key of the outbound request store (PR 2.3): the claim predicate
 and its scope, the list of states that hold a key, the retention expressions that keep a keyed
-`dead` request, the operator's cancel of a keyed `dead` request, the key in the payload digest and
-the key's syntax.
+`dead` request, the operator's cancel of a keyed `dead` request, the key in the payload digest, the
+key's syntax and the sequence's cache size.
 
 Each mutant is one patch (or a few, in one file) applied to a COPY of the server sources in a fresh
 temporary directory. The sources under test (the request types, the request store, the enqueue
@@ -100,6 +100,8 @@ T_PAYLOAD = "payload retention[pg]: a dead head that holds its ordering key keep
             "any age"
 T_DIGEST = "payload digest: an ordering key is bound, an absent one changes nothing"
 T_SYNTAX = "ordering key syntax: the same rule as a caller key"
+T_DAMAGED = "request store[pg]: a store whose ordering objects are damaged does not open"
+T_SCHEMA = "request store[pg]: migration v5 adds the ordering key, its position and their checks"
 
 
 # --- patch helpers: each returns a function text -> text that raises ValueError on a bad anchor ---
@@ -184,6 +186,14 @@ MUTANTS = [
         (REQ_HPP, in_region("valid_ordering_key(std::string_view key) noexcept {", FN_END,
                             "if (key.empty() || key.size() > kMaxOrderingKeyBytes)",
                             "if (key.size() > kMaxOrderingKeyBytes)"))]),
+    # 11 the ordering sequence caches a block of numbers per session: the store refuses to open,
+    # so the schema case fails (11b: the probe no longer checks the cache, so a store whose
+    # sequence was changed to cache numbers opens)
+    ("11-sequence-created-with-a-cache", T_SCHEMA, [
+        (STORE_CPP, replace_once("CREATE SEQUENCE request_ordering_seq CACHE 1;",
+                                 "CREATE SEQUENCE request_ordering_seq CACHE 20;"))]),
+    ("11b-schema-check-does-not-read-the-cache", T_DAMAGED, [
+        (STORE_CPP, replace_once("AND s.seqcache = 1", "AND s.seqcache > 0"))]),
 ]
 
 

@@ -205,7 +205,7 @@ std::string migration_v5_sql() {
     const std::string prunable{kFrozenPrunableAtSqlV5};
     const std::string droppable{kFrozenPayloadDroppableAtSqlV5};
     std::string sql;
-    sql += "CREATE SEQUENCE request_ordering_seq;"
+    sql += "CREATE SEQUENCE request_ordering_seq CACHE 1;"
            "ALTER TABLE request ADD COLUMN ordering_key TEXT "
            "CHECK (ordering_key IS NULL OR ordering_key ~ '^[A-Za-z0-9._:-]{1,128}$');"
            "ALTER TABLE request ADD COLUMN ordering_seq BIGINT;"
@@ -671,6 +671,14 @@ bool schema_sound(PGconn* conn) {
                "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                "WHERE n.nspname = 'outbound_request_store' AND c.relname = "
                "'request_ordering_seq' AND c.relkind = 'S'") &&
+           // A later position is a later commit only while the sequence hands out one number at
+           // a time: with a cache, each session would take a block ahead and the numbers would
+           // leave the sequence out of commit order.
+           probe_one(conn, "the ordering sequence caches more than one number",
+                     "SELECT count(*) FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid "
+                     "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                     "WHERE n.nspname = 'outbound_request_store' AND c.relname = "
+                     "'request_ordering_seq' AND s.seqcache = 1") &&
            probe_one(conn, "the ordering check is missing or not validated",
                      "SELECT count(*) FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid "
                      "JOIN pg_namespace n ON n.oid = t.relnamespace "

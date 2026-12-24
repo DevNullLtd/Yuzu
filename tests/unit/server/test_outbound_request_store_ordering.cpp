@@ -348,6 +348,8 @@ TEST_CASE("request store[pg]: a store whose ordering objects are damaged does no
         "DROP INDEX outbound_request_store.request_ordering_block_idx",
         "ALTER TABLE outbound_request_store.request DROP CONSTRAINT request_ordering_seq_with_key",
         "DROP SEQUENCE outbound_request_store.request_ordering_seq",
+        // A cached sequence hands numbers out of commit order.
+        "ALTER SEQUENCE outbound_request_store.request_ordering_seq CACHE 2",
         // The retention and count indexes as they were before migration 5.
         "DROP INDEX outbound_request_store.request_prune_idx;"
         "CREATE INDEX request_prune_idx ON outbound_request_store.request ((CASE WHEN state IN "

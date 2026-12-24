@@ -138,7 +138,7 @@ inline constexpr const char* kPayloadDroppableAtSql =
 /// The count behind the gauge yuzu_server_outbound_retention_payloads_overdue: ended requests whose
 /// variables are still held (kPayloadDroppableAtSql is not NULL), not already empty, and that ended
 /// more than `$1` milliseconds ago (the caller binds kPayloadOverdueAfterMs). The two tests on the
-/// expression are the same text as migration 4's index predicate and a range on it, which is built
+/// expression are the same text as migration 5's index predicate and a range on it, which is built
 /// to let the planner use `request_payload_drop_idx` and read only the rows past the threshold; the
 /// test on the length of `variables` is a filter on those rows. A test asserts only that the
 /// index is usable for this statement (its name appears in the plan with sequential scans

@@ -143,8 +143,9 @@ inline constexpr std::string_view kUnreadableRowRemediation =
 /// `has_caller_key`, `has_ordering_key`, `blocked_by` (only when the store read it: the id of the
 /// earlier request of the same connection, submitter and ordering key that holds this one back),
 /// `payload_digest` (a prefix), `audit_pending`, `accepted_actions` (what an
-/// operator may do with it now: `cancel` for a pending or retry_wait request; `delivered`,
-/// `send_again` and `abandon` for one in needs_resolution; none otherwise),
+/// operator may do with it now: `cancel` for a pending or retry_wait request, or for a `dead`
+/// request that has an ordering key; `delivered`, `send_again` and `abandon` for one in
+/// needs_resolution; none otherwise),
 /// `resolved_by_operator` (true when an operator's action set the latest reason: Yuzu did not
 /// verify it) and, when there is one, `external_ref`: untrusted vendor text, or the reference an
 /// operator recorded, shown here only. Still no variables, token, claim or key.

@@ -178,8 +178,11 @@ residual of ADR-0079), and two submitters' requests for one record are not order
 1. **Sequence under the enqueue lock.** A request with a key takes `ordering_seq` from the sequence
    `request_ordering_seq` in the same insert, inside the transaction that holds the enqueue advisory lock to
    its commit, so a larger number is always a later commit. `created_at` is not used: it is the transaction's
-   start time and can invert against commit order. An unkeyed request has neither a key nor a number
-   (a check constraint ties the two columns together), so a request submitted without a key behaves as before.
+   start time and can invert against commit order. That holds only while the sequence is created with `CACHE 1`
+   (migration 5 does so): with a larger cache, sessions take blocks of numbers ahead and hand them out of commit
+   order. The store checks the cache size when it opens and refuses to start if it has been changed. An
+   unkeyed request has neither a key nor a number (a check constraint ties the two columns together), so a
+   request submitted without a key behaves as before.
    Over MCP the number is taken when the approved submit is stored, not when the ticket was created.
 2. **Claim predicate.** The claim statement skips a keyed request while any request of the same connection,
    submitter and key with a smaller `ordering_seq` is in one of the blocking states, which one constant

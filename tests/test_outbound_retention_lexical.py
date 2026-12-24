@@ -739,7 +739,7 @@ def migration_v5_problems(toks):
     names = {t.text for t in toks[body[0]:body[1]] if t.kind == "id"}
     found = []
     for want, what in (
-            ("CREATESEQUENCErequest_ordering_seq;", "the sequence request_ordering_seq"),
+            ("CREATESEQUENCErequest_ordering_seqCACHE1;", "the sequence request_ordering_seq with CACHE 1"),
             ("ALTERTABLErequestADDCOLUMNordering_keyTEXTCHECK(ordering_keyISNULLORordering_key~"
              "'^[A-Za-z0-9._:-]{1,128}$');", "request.ordering_key TEXT with the caller key's "
              "charset and length CHECK"),
@@ -1190,7 +1190,7 @@ std::string migration_v5_sql() {
     const std::string prunable{kFrozenPrunableAtSqlV5};
     const std::string droppable{kFrozenPayloadDroppableAtSqlV5};
     std::string sql;
-    sql += "CREATE SEQUENCE request_ordering_seq;"
+    sql += "CREATE SEQUENCE request_ordering_seq CACHE 1;"
            "ALTER TABLE request ADD COLUMN ordering_key TEXT "
            "CHECK (ordering_key IS NULL OR ordering_key ~ '^[A-Za-z0-9._:-]{1,128}$');"
            "ALTER TABLE request ADD COLUMN ordering_seq BIGINT;"
@@ -1836,7 +1836,9 @@ class SelfTest(unittest.TestCase):
     def test_migration_five_adds_the_ordering_key_and_its_indexes(self):
         sc = STORE_CPP
         for old, new in (
-                ("CREATE SEQUENCE request_ordering_seq;", ""),
+                ("CREATE SEQUENCE request_ordering_seq CACHE 1;", ""),
+                ("CREATE SEQUENCE request_ordering_seq CACHE 1;", "CREATE SEQUENCE request_ordering_seq;"),
+                ("CREATE SEQUENCE request_ordering_seq CACHE 1;", "CREATE SEQUENCE request_ordering_seq CACHE 20;"),
                 ("ADD COLUMN ordering_key TEXT ", "ADD COLUMN ordering_key BYTEA "),
                 ("ordering_key ~ '^[A-Za-z0-9._:-]{1,128}$'", "ordering_key ~ '^.*$'"),
                 ("ordering_key ~ '^[A-Za-z0-9._:-]{1,128}$'", "ordering_key ~ '^[A-Za-z0-9._:-]{1,256}$'"),

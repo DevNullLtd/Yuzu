@@ -316,8 +316,9 @@ and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this b
   plain (not concurrent) builds, so writes to `request` wait until the migration commits; this release
   supports fresh databases only (see "Deployment contract (hard cutover)" in the Forensics section of this
   page), where the table is small. A request submitted without a key has no key and no sequence number and
-  behaves as before. The server checks at start that the two columns, the sequence, the check that either both or neither
-  are set, and the indexes exist and refuses to start without them. It does not check the column's own
+  behaves as before. The server checks at start that the two columns, the sequence (and that it hands out one number at a time,
+  with a cache of 1), the check that either both or neither are set, and the indexes exist and refuses to
+  start without them. It does not check the column's own
   character and length check on the key; the server refuses a bad key before it is stored.
 - **Rollback and older builds:** the schema change is one-way. Migration 5 has no down-migration. A build
   without migration 5 cannot be used with a version 5 database: it is not supported (see "Deployment
