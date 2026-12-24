@@ -1527,7 +1527,7 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
     // The operator first, then the snapshot, then an unreadable four-eyes state (PR #10923
     // review): a caller the fix is forbidden to, or a repointed fix, gets its own final answer
     // even while the state cannot be read, and only a fix that would otherwise run is held
-    // with the retryable answer. The operator first: a refusal for any other reason keeps its own
+    // with the retryable answer. A refusal of the operator for any other reason keeps its own
     // answer, and an operator who may not run the fix causes no status write. While four-eyes is
     // enforcing the dry run itself answers `second_person_required` for an operator who holds the
     // grant, unless the kill switch was read as off for the fix on every OS (then it answers
@@ -1552,11 +1552,6 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
             return out;
         }
     }
-    // WP06 F4: the authorised-pair snapshot outranks four-eyes (owner ruling 2026-12-20). A fix
-    // whose definition no longer matches the pair the author was authorised for (or whose
-    // fragment has no snapshot) would not run once four-eyes allows it either, so it is refused
-    // under the snapshot reason (counted above) and its audit row names the approved pair,
-    // exactly as dispatch_instruction does.
     if (snapshot_state == SnapshotState::Match &&
         *four_eyes == detail::DispatchDenialReason::FourEyesStateUnknown) {
         // A failed read of the four-eyes state, not a verdict on the fix: nothing is written.
@@ -1568,6 +1563,11 @@ std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_
     DispatchInstructionResult r;
     r.denied_plugin = def.plugin;
     r.denied_action = def.action;
+    // WP06 F4: the authorised-pair snapshot outranks four-eyes (owner ruling 2026-12-20). A fix
+    // whose definition no longer matches the pair the author was authorised for (or whose
+    // fragment has no snapshot) would not run once four-eyes allows it either, so it is refused
+    // under the snapshot reason (counted above) and its audit row names the approved pair,
+    // exactly as dispatch_instruction does.
     if (snapshot_state != SnapshotState::Match) {
         r.denial = PolicyDispatchDenial{snapshot_state == SnapshotState::Mismatch
                                             ? PolicyDispatchDenialReason::InstructionPairMismatch
