@@ -116,7 +116,8 @@ metrics, and the reference is not written to the audit row.
   `send_again` accepts the token too, optionally.
 - **What a preview hides.** Personal values are replaced by a stand-in and listed by name in `masked`;
   there is no way to show them. The header that would carry the credential is listed by name with the
-  value `[credential]`. A preview opens no credential, sends nothing and writes no audit row. It needs
+  value `[credential]`. A preview opens no credential, sends nothing and writes no audit row, except the denied row that an engine principal's refused call
+  writes. It needs
   `OutboundRequest:Write`, because it shows rendered values the read views never show.
 - **What a replay refuses.** A request that is not `dead` (`wrong_state`); one whose variables were removed
   30 days after it ended (`payload_expired`); one an earlier attempt of which may have reached the vendor

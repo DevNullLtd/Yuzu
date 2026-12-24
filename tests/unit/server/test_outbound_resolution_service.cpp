@@ -981,6 +981,28 @@ TEST_CASE("resolution service: a replay is refused effect_unknown when the lates
     earlier.backend.attempts = {Harness::settled(1, "ambiguous"), Harness::settled(2, "rejected")};
     CHECK(earlier.service.replay(earlier.actor, earlier.replay_command()).has_value());
 
+    // The latest attempt row counts only when it belongs to the request's latest claim. An
+    // ambiguous attempt 1 was settled by a send again, and claim 2 was refused before the send,
+    // so no row 2 exists and the request died with attempt number 2: the replay goes ahead.
+    Harness refused_claim;
+    refused_claim.make_dead();
+    REQUIRE(refused_claim.backend.head.attempt_no == 2);
+    refused_claim.backend.attempts = {Harness::settled(1, "ambiguous")};
+    CHECK(refused_claim.service.replay(refused_claim.actor, refused_claim.replay_command())
+              .has_value());
+    // The same for an attempt 1 with no settled result and for a late one.
+    for (const bool late : {false, true}) {
+        Harness h;
+        h.make_dead();
+        auto row = Harness::settled(1, "rejected");
+        if (late)
+            row.late_result = true;
+        else
+            row.settled_at_ms.reset();
+        h.backend.attempts = {row};
+        CHECK(h.service.replay(h.actor, h.replay_command()).has_value());
+    }
+
     // A request refused before any send has no attempt at all.
     Harness unsent;
     unsent.make_dead();

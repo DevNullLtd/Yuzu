@@ -67,16 +67,19 @@ bool tokens_equal(std::string_view a, std::string_view b) {
 constexpr std::string_view kAmbiguousAttemptResult = "ambiguous";
 constexpr std::string_view kExceptionAttemptResult = "exception";
 
-/// Does the latest attempt leave an effect the engine cannot rule out? True when that attempt has
-/// no settled result, arrived late, or ended ambiguous or by an exception. No attempt at all (a
-/// request refused before any send) is false.
-bool effect_unknown(const std::vector<AttemptEvidence>& attempts) {
+/// Does the request's latest claim leave an effect the engine cannot rule out? The attempt row with
+/// the highest attempt number counts only when it belongs to the request's own latest claim (its
+/// number is `current_attempt_no`); a claim refused before the send writes no attempt row, and an
+/// earlier row is then an earlier generation that a send again already settled. For that row the
+/// answer is true when it has no settled result, arrived late, or ended ambiguous or by an
+/// exception. No such row (a request refused before any send) is false.
+bool effect_unknown(const std::vector<AttemptEvidence>& attempts, std::int32_t current_attempt_no) {
     const AttemptEvidence* latest = nullptr;
     for (const auto& attempt : attempts) {
         if (latest == nullptr || attempt.attempt_no >= latest->attempt_no)
             latest = &attempt;
     }
-    if (latest == nullptr)
+    if (latest == nullptr || latest->attempt_no != current_attempt_no)
         return false;
     return !latest->result || !latest->settled_at_ms || latest->late_result ||
            *latest->result == kAmbiguousAttemptResult || *latest->result == kExceptionAttemptResult;
@@ -421,7 +424,7 @@ std::optional<ResolutionFailure> ResolutionService::precheck(const Plan& plan,
         const auto attempts = backend_.attempts_for(plan.id);
         if (!attempts)
             return read_fault(attempts.error());
-        if (effect_unknown(*attempts))
+        if (effect_unknown(*attempts, head.attempt_no))
             return ResolutionFailure{ResolutionError::EffectUnknown, head.state, std::nullopt};
     }
     const auto built =

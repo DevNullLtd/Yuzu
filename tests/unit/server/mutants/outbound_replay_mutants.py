@@ -153,6 +153,7 @@ def in_region(anchor, end, old, new):
 FN_END = "\n}\n"
 REPLAY = "OutboundRequestStore::replay_dead(std::string_view id, std::int32_t attempt_no,"
 PRECHECK = "ResolutionService::precheck(const Plan& plan,"
+EFFECT_FN = "bool effect_unknown(const std::vector<AttemptEvidence>& attempts,"
 BUILD_PREVIEW = "std::expected<ReplayPreview, PreviewRefusal> build_preview(const PreviewInput& in) {"
 TOKEN_FN = "std::string preview_token(const RequestRecord& record, const Connection& connection,"
 
@@ -212,8 +213,8 @@ MUTANTS = [
     # 10 the check of the latest attempt is removed: a request an earlier attempt of which may have
     # reached the vendor is replayed
     ("10-effect-unknown-not-checked", T_SVC_EFFECT, [
-        (SERVICE_CPP, in_region(PRECHECK, FN_END, "if (effect_unknown(*attempts))",
-                                "if (false && effect_unknown(*attempts))"))]),
+        (SERVICE_CPP, in_region(PRECHECK, FN_END, "if (effect_unknown(*attempts, head.attempt_no))",
+                                "if (false && effect_unknown(*attempts, head.attempt_no))"))]),
     # 11 the payload check is removed from its place before the attempt check: the refusals are
     # no longer given in the documented order
     ("11-payload-check-after-the-attempt-check", T_SVC_PAYLOAD, [
@@ -263,6 +264,12 @@ MUTANTS = [
         (PREVIEW_CPP, in_region(BUILD_PREVIEW, FN_END,
                                 "const std::int32_t next_generation = rec.generation + 1;",
                                 "const std::int32_t next_generation = rec.generation;"))]),
+    # 19 an attempt row of an earlier claim counts: a request whose latest claim was refused before
+    # the send (so it has no row of its own) is refused effect_unknown for an earlier ambiguous row
+    ("19-effect-check-ignores-the-claim", T_SVC_EFFECT, [
+        (SERVICE_CPP, in_region(EFFECT_FN, FN_END,
+                                "if (latest == nullptr || latest->attempt_no != current_attempt_no)",
+                                "if (latest == nullptr)"))]),
 ]
 
 STORE_MUTANTS = 8  # the first eight need Postgres

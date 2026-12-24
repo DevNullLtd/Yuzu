@@ -358,8 +358,10 @@ A replay moves the request from `dead` back to `pending`, reason `operator_repla
   ends a request `dead` when a check refused it before a send, when the vendor definitely rejected it, or
   when a throttle outlasted its life, and every send whose outcome is unknown goes to
   `needs_resolution`, which has its own action (`send_again`, with `confirm_duplicate_risk`). The preview token is the confirmation. As a second
-  guard, a replay is refused as `effect_unknown` when the latest attempt of the request has no settled
-  result, arrived late, or ended `ambiguous` or by an exception.
+  guard, a replay is refused as `effect_unknown` when the attempt of the request's latest claim (the attempt
+  row whose number is the request's own attempt number) has no settled result, arrived late, or ended
+  `ambiguous` or by an exception. A claim that a check refused before the send writes no attempt row, so an
+  earlier row, one that a send again already settled, does not count and the replay goes ahead.
 - **The queue caps apply.** A replay adds a queued request as a submit does, so it is refused as
   `queue_full` (`429`, retry after 30 seconds) when the global count, the byte total or its submitter's
   count would pass the cap. A keyed `dead` request already counts toward its submitter's count (see [The
@@ -608,8 +610,8 @@ Cancel, resolve and replay write `outbound.request.cancel`, `outbound.request.re
 `outbound.request.replay` rows: `attempted` first, then the outcome (`success`, or `denied` when the
 request is refused, with the reason and, for `not_replayable`, the fixed refusal token). The detail names the request id, generation, the states before and after, the
 attempt number, the surface and the note; it holds whether a reference was given and its length,
-never the reference. A replay's row names the same fields and never the preview token. A preview writes no
-`outbound.request.*` row. A failure to store the outcome row after the change is counted in
+never the reference. A replay's row names the same fields and never the preview token. A preview writes no audit row, except the
+`outbound.request.preview` denied row that an engine principal's refused call writes. A failure to store the outcome row after the change is counted in
 `yuzu_server_outbound_audit_failures_total` and does not undo the change.
 
 The REST and MCP surfaces, not the service, refuse a federated principal (an id containing a

@@ -39,13 +39,14 @@
 /// audit-first like every other action: after the repeat check the `attempted` row is written
 /// (fail closed), then the request is checked in this order, and a refusal writes its `denied` row
 /// (a failed read, its `failure` row) and changes nothing: the request is `dead`, the attempt
-/// number is the one the caller saw, the payload is still held, the latest attempt left no unknown
-/// effect, the request could be sent as it stands (the preview, which refuses what the sender
-/// would refuse; a paused connection is not a refusal, the request waits), and the token matches
-/// the request as it is now. Then the owed row, one guarded store change (a new generation, so a
-/// new wire key) and the outcome row. A replay does not ask for a duplicate-risk confirmation: a
-/// `dead` request had no effect in its current generation. `send_again` accepts the same token and
-/// checks it the same way when it is given. A preview writes no audit row.
+/// number is the one the caller saw, the payload is still held, the attempt of its latest claim
+/// left no unknown effect, the request could be sent as it stands (the preview, which refuses what
+/// the sender would refuse; a paused connection is not a refusal, the request waits), and the token
+/// matches the request as it is now. Then the owed row, one guarded store change (a new generation,
+/// so a new wire key) and the outcome row. A replay does not ask for a duplicate-risk confirmation:
+/// a `dead` request had no effect in its current generation. `send_again` accepts the same token
+/// and checks it the same way when it is given. A preview writes no audit row here; the REST route
+/// writes only the denied row of an engine principal's refused call.
 ///
 /// DUPLICATE RISK. `send_again` is the one place the engine knowingly allows a second effect: the
 /// vendor may already have acted on the earlier send. It is refused unless the caller sets
@@ -147,7 +148,7 @@ enum class ResolutionError : std::uint8_t {
     PreviewStale,             ///< the preview token does not match the request as it is now
     NotReplayable,            ///< the request could not be sent as it stands (`refusal` says why)
     QueueFull,                ///< replay: the queue is at one of its caps
-    EffectUnknown,            ///< replay: the latest attempt may have had an effect
+    EffectUnknown,            ///< replay: the attempt of the latest claim may have had an effect
     kCount,
 };
 

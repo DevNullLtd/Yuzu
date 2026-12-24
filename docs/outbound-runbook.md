@@ -626,7 +626,8 @@ action, the request id, the generation, the state before and after, the attempt 
 operator. The free-text `note` you may add goes to the audit row only. The vendor reference is never
 written to the audit row (only whether one was given and its length), and neither is the preview token of a
 replay. A refused replay writes a `denied` row with the reason (and, for `not_replayable`, the refusal).
-A preview writes no `outbound.request.*` row. See the
+A preview writes no audit row, except the `outbound.request.preview` denied row that an engine
+principal's refused call writes. See the
 [audit log](user-manual/audit-log.md).
 
 Ending a request as `expired` writes no audit row of its own; the count is logged. What stays for an
