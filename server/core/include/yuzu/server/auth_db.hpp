@@ -683,7 +683,7 @@ public:
 
     struct LockoutStatus {
         bool locked{false};       // locked_until is set AND still in the future
-        int failed_count{0};      // current consecutive-failure counter
+        int failed_count{0};      // stored account counter (may belong to a past window)
         std::string locked_until; // UTC timestamp text, or "" when unlocked
         /// The sources locked for this account now (`lockout_status` only; #10879).
         std::vector<std::string> locked_sources;

@@ -594,7 +594,7 @@ exists (see [Fallback: direct SQL](#fallback-direct-sql)):
 ```bash
 # Inspect first.
 psql "$YUZU_POSTGRES_DSN" -c \
-  "SELECT username, failed_login_count, last_failed_login_at, locked_until, mfa_failed_count, mfa_locked_until FROM auth.users WHERE username = 'alice';"
+  "SELECT username, failed_login_count, failed_login_window_started_at, last_failed_login_at, locked_until, mfa_failed_count, mfa_locked_until FROM auth.users WHERE username = 'alice';"
 psql "$YUZU_POSTGRES_DSN" -c \
   "SELECT username, failed_login_count, last_failed_login_at, locked_until FROM auth.users WHERE locked_until > now();"
 psql "$YUZU_POSTGRES_DSN" -c \
@@ -735,7 +735,8 @@ admin forgot their password). This writes no audit row and revokes no
 sessions; record it in your change-management system, as described under
 [Fallback: direct SQL](#fallback-direct-sql). Like the in-product
 reset, it discards an unfinished (never-enrolled) TOTP enrolment so nobody can
-complete it under the old password; an enrolled second factor is kept. Generate
+complete it under the old password; an enrolled second factor is kept. It also
+deletes the account's address rows (address locks and recognised addresses). Generate
 the hash the way the server does (PBKDF2-HMAC-SHA256, 100 000 iterations, 32-byte key,
 16-byte random salt, both hex-encoded):
 
@@ -751,10 +752,12 @@ print(f"UPDATE auth.users SET password_hash = '{dk.hex()}', salt_hex = '{salt.he
       "mfa_totp_secret = CASE WHEN mfa_enrolled_at IS NULL THEN NULL ELSE mfa_totp_secret END, "
       "mfa_last_counter = CASE WHEN mfa_enrolled_at IS NULL THEN 0 ELSE mfa_last_counter END, "
       "updated_at = now() WHERE username = 'admin' AND identity_source = 'local' "
-      "AND provisioning_source = 'local' AND is_active;")
+      "AND provisioning_source = 'local' AND is_active; "
+      "DELETE FROM auth.login_source_attempts "
+      "WHERE user_id = (SELECT id FROM auth.users WHERE username = 'admin');")
 PY
 # Review the printed statement, then run it:
-psql "$YUZU_POSTGRES_DSN" -c "<the printed UPDATE>"
+psql "$YUZU_POSTGRES_DSN" -c "<the printed statements>"
 ```
 
 The same on Windows (elevated PowerShell; needs Python 3 and `psql` on
@@ -773,13 +776,15 @@ print(f"UPDATE auth.users SET password_hash = '{dk.hex()}', salt_hex = '{salt.he
       "mfa_totp_secret = CASE WHEN mfa_enrolled_at IS NULL THEN NULL ELSE mfa_totp_secret END, "
       "mfa_last_counter = CASE WHEN mfa_enrolled_at IS NULL THEN 0 ELSE mfa_last_counter END, "
       "updated_at = now() WHERE username = 'admin' AND identity_source = 'local' "
-      "AND provisioning_source = 'local' AND is_active;")
+      "AND provisioning_source = 'local' AND is_active; "
+      "DELETE FROM auth.login_source_attempts "
+      "WHERE user_id = (SELECT id FROM auth.users WHERE username = 'admin');")
 '@ | python -
 Remove-Item Env:NEWPW
 # Review the printed statement, then run it:
 $DsnFile = "C:\ProgramData\Yuzu Server\postgres.dsn"
 $Dsn = if (Test-Path $DsnFile) { (Get-Content -LiteralPath $DsnFile -Raw).Trim() } else { $Env:YUZU_POSTGRES_DSN }
-psql $Dsn -c "<the printed UPDATE>"
+psql $Dsn -c "<the printed statements>"
 ```
 
 With the Docker Compose reference stack, generate the statement on the host
@@ -787,13 +792,13 @@ as above (the server image has no Python), then run it inside the `postgres`
 service, which needs no published port or password:
 
 ```bash
-docker compose exec -T postgres psql -U postgres -d yuzu -c "<the printed UPDATE>"
+docker compose exec -T postgres psql -U postgres -d yuzu -c "<the printed statements>"
 ```
 
 Run it from the directory holding your compose file (or add `-f <file>`);
 adjust `-d` if your server's DSN names a different database.
 
-Expect `UPDATE 1`. No restart is needed: login reads the auth store directly.
+Expect `UPDATE 1`, then a `DELETE` count. No restart is needed: login reads the auth store directly.
 Then sign in, revoke the account's old sessions
 (`DELETE /api/v1/sessions?username=admin`, or **Sign out everywhere**), and
 consider enrolling a second administrator so the in-product reset is

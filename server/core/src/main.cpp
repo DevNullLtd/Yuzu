@@ -666,7 +666,8 @@ int main(int argc, char* argv[]) {
         ->check(CLI::PositiveNumber)
         ->envname("YUZU_AUTH_LOCKOUT_ACCOUNT_THRESHOLD");
     app.add_option("--auth-lockout-window-secs", cfg.auth_lockout_window_secs,
-                   "Seconds a lock lasts, for both thresholds (default: 900). "
+                   "Seconds a lock lasts, for both thresholds (default: 900), and the length "
+                   "of the account threshold's window. "
                    "The lock auto-expires after this window — it is never permanent.")
         ->default_val(900)
         // Reject 0 / negative at parse time instead of the runtime clamp-to-1s

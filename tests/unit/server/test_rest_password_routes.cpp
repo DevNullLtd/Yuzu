@@ -1303,6 +1303,42 @@ TEST_CASE("password routes: self change keeps only the source making it recognis
     CHECK(h.db->reserve_password_attempt("alice", "198.51.100.9", {1, 1, 3600})->reserved);
 }
 
+TEST_CASE("password routes: a self change never recognises unattributed and keeps one source",
+          "[pg][rest][password][lockout]") {
+    PasswordRoutesHarness h;
+    h.wire();
+    h.seed("alice", kOld, Role::admin);
+    auto rows = [&](const char* where) {
+        yuzu::server::pg::PgConn c{PQconnectdb(h.db.dsn().c_str())};
+        const std::string sql =
+            std::string("SELECT count(*) FROM auth.login_source_attempts WHERE ") + where;
+        yuzu::server::pg::PgResult r{PQexec(c.get(), sql.c_str())};
+        REQUIRE(r.ok());
+        return std::string(PQgetvalue(r.get(), 0, 0));
+    };
+    auto change = [&](const std::string& keep) {
+        CredentialChangeRequest req;
+        req.kind = CredentialChangeRequest::Kind::kSelf;
+        req.username = "alice";
+        req.expected_current_hash_hex = h.db->get_user("alice")->hash_hex;
+        req.new_salt_hex = "ab";
+        req.new_hash_hex = "cd" + keep;
+        req.keep_source = keep;
+        req.audit_template.principal = "alice";
+        REQUIRE(h.auth_mgr.commit_password_change(req).result == CredentialChangeResult::kOk);
+    };
+    change("unattributed");
+    CHECK(rows("TRUE") == "0");
+    for (int i = 0; i < 16; ++i)
+        REQUIRE(h.db->mark_source_known("alice", "k" + std::to_string(i),
+                                        h.db->get_user("alice")->hash_hex)
+                    .has_value());
+    // The self change forgets the other 16 and keeps the one making it.
+    change("198.51.100.9");
+    CHECK(rows("TRUE") == "1");
+    CHECK(rows("source = '198.51.100.9' AND known_at IS NOT NULL") == "1");
+}
+
 TEST_CASE("password routes: under sso-only a DISARMED break-glass session cannot guess or lock",
           "[pg][rest][password][lockout]") {
     // #5342 Gate 7 (C8): the self route runs /login's sso-only gate. Arm,

@@ -195,14 +195,6 @@ CredentialChangeOutcome CredentialChangeOwner::commit(const CredentialChangeRequ
                     err = PQerrorMessage(c);
                     return false;
                 }
-                pg::PgResult trim = pg::exec_params(
-                    c, auth_sql::kTrimKnownSourcesSql,
-                    std::vector<std::string>{text_col(kept.get(), 0, 0),
-                                             std::to_string(AuthDB::kKnownSourcesPerUser)});
-                if (trim.status() != PGRES_COMMAND_OK) {
-                    err = PQerrorMessage(c);
-                    return false;
-                }
             }
 
             // c. Every session of the account, durably (the count feeds the

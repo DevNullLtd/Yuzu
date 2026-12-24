@@ -355,6 +355,8 @@ Defaults T = 5 (source), A = 100 (account), up to 16 recognised addresses.
   the number of addresses. A one-tier lock at T allows 5; this design allows
   about 20 times that (100 + 16 x 5 against 5), in exchange for moving the
   denial off the account.
+  The account window is fixed from its first attempt, so a burst that straddles
+  two windows can reach about 2 x A from unrecognised sources in a shorter span.
 - A success gives back only its own source's strikes. Where the two counters
   restarted at different times, the account can also lose up to T - 1 strikes
   that other sources made, per success.

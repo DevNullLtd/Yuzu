@@ -206,6 +206,16 @@ TEST_CASE_METHOD(LockoutFixture,
     CHECK(db->reserve_password_attempt("alice", "C", kPolicy)->account_count == 1);
 }
 
+TEST_CASE_METHOD(LockoutFixture, "a count with no window start ages from its last attempt",
+                 "[pg][auth][lockout][source]") {
+    scalar(db.dsn(), "UPDATE auth.users SET failed_login_count = 3, last_failed_login_at = now(), "
+                     "failed_login_window_started_at = NULL WHERE username = 'alice'");
+    CHECK(db->reserve_password_attempt("alice", "A", kPolicy)->account_count == 4);
+    scalar(db.dsn(), "UPDATE auth.users SET last_failed_login_at = now() - interval '901 seconds', "
+                     "failed_login_window_started_at = NULL WHERE username = 'alice'");
+    CHECK(db->reserve_password_attempt("alice", "B", kPolicy)->account_count == 1);
+}
+
 TEST_CASE_METHOD(LockoutFixture,
                  "an attempt deletes the account's rows older than 30 days, keeping locked ones",
                  "[pg][auth][lockout][source]") {
