@@ -1,4 +1,4 @@
-captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-23 · euid 0 · leg-hash pending
+captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-23 · euid 0 · leg-hash 743da65ed2a5
 == action=list_networks
 wifi|error|No wireless tools available (nmcli/iw)|0|0|none
 [result_status] UNAVAILABLE / PARTIAL / subprocess_runner:spawn_error

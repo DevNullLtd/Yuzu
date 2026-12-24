@@ -1,4 +1,4 @@
-captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-24 · euid 501 · leg-hash pending
+captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-24 · euid 501 · leg-hash 743da65ed2a5
 == action=list_networks
 wifi|info|wi-fi scan unavailable; airport removed in macOS 14+ and system_profiler requires Location Services|0|0|none
 [result_status] CONSTRAINED / PARTIAL / wifi:macos_scan_requires_location_services
