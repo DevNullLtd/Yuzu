@@ -1357,7 +1357,7 @@ struct PackageChange {
     std::optional<std::int64_t> changed_at; ///< Unix seconds; empty when the database gives none
 };
 
-/// The installed packages of the host with the time of their last install or upgrade. `failure` set
+/// The installed packages of the host with the record time of each (see PackageChange::changed_at). `failure` set
 /// means NOTHING was returned (read_host_packages' tokens verbatim, or pkgdb:timeout); `ecosystem ==
 /// none` with no failure means no dpkg or rpm database exists.
 struct PackageChanges {

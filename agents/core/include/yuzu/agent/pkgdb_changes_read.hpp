@@ -37,7 +37,7 @@ struct PackageChangeRow {
     std::string name;
     std::string version; ///< dpkg: the Version field; rpm: [epoch:]version-release
     std::string arch;
-    std::optional<std::int64_t> changed_at; ///< Unix seconds of the last install or upgrade; empty when unknown
+    std::optional<std::int64_t> changed_at; ///< Unix seconds of the package record time (dpkg: its list file modification time; rpm: INSTALLTIME); empty when unknown
 };
 
 struct PackageChangesRead {
