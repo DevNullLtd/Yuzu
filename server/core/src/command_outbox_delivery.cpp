@@ -94,7 +94,8 @@ CommandOutboxDelivery::CommandOutboxDelivery(Deps deps) : d_(std::move(deps)) {
             "`route_unreadable` (GatewayRouteStore directory read) or `os_gate_unreadable` (#5294: "
             "agent presence read while a per-OS kill switch is OFF) or `target_resolution_failed` "
             "(#2673: the target list could not be read) or `secret_unavailable` (ADR-3011: the "
-            "stored secret a secret-taking action names could not be read at send time). Any "
+            "stored secret a secret-taking action names could not be read at send time) or "
+            "`four_eyes_state_unknown` (the four-eyes state could not be read). Any "
             "cause reschedules the "
             "WHOLE occurrence with back-off, even when some sends already succeeded.",
             "counter");
@@ -108,6 +109,8 @@ CommandOutboxDelivery::CommandOutboxDelivery(Deps deps) : d_(std::move(deps)) {
                             {{"cause", "target_resolution_failed"}});
         d_.metrics->counter("yuzu_server_command_outbox_deliver_retry_cause_total",
                             {{"cause", "secret_unavailable"}});
+        d_.metrics->counter("yuzu_server_command_outbox_deliver_retry_cause_total",
+                            {{"cause", "four_eyes_state_unknown"}});
         // #3678: pre-seed so the first dead-letter is a visible step from 0, not a series that
         // appears already at 1 (the lone-incident reason above).
         d_.metrics->describe(
@@ -712,17 +715,19 @@ std::string CommandOutboxDelivery::exec_not_cancelled_annotation(ExecCancelOutco
 void CommandOutboxDelivery::refuse_for_four_eyes(const OutboxCommand& c,
                                                  const std::string& lock_name,
                                                  std::int64_t epoch) {
-    count_four_eyes_automation_refusal(d_.metrics, "schedule_delivery",
-                                       detail::DispatchDenialReason::SecondPersonRequired);
-    spdlog::warn("command_outbox_delivery: occurrence '{}' refused: four-eyes is enforcing "
-                 "and {}.{} needs a second person",
-                 c.occurrence_id, c.plugin, c.action);
     // Own-the-mark gating and the exec cancel route, as on every terminal path here. A
     // redriven occurrence can carry an execution an earlier attempt reached, so the audit row
     // names a cancel that did not happen (the authority_denied branch's rule).
     const std::string cause(kFourEyesScheduleRefused);
     auto marked = d_.outbox->mark_failed(c.occurrence_id, lock_name, epoch, cause);
     if (marked.has_value() && *marked) {
+        // Counted and logged only when this call settled the row, so a failed mark that the next
+        // redelivery retries is counted once, not once per attempt.
+        count_four_eyes_automation_refusal(d_.metrics, "schedule_delivery",
+                                           detail::DispatchDenialReason::SecondPersonRequired);
+        spdlog::warn("command_outbox_delivery: occurrence '{}' refused: four-eyes is enforcing "
+                     "and {}.{} needs a second person",
+                     c.occurrence_id, c.plugin, c.action);
         // The reason token as the workflow and deployment rows carry it, so one search matches all.
         std::string detail = cause + " reason=second_person_required";
         if (d_.execution_tracker && !c.execution_id.empty())

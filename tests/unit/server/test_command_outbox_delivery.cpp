@@ -32,6 +32,7 @@
 
 #include <libpq-fe.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <expected>
@@ -2205,17 +2206,71 @@ TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2: an unreadable four-eyes stat
     r.action = "set_power_plan";
     REQUIRE(fx.store().claim_and_enqueue(r, fx.lock(), fx.epoch()) ==
             OutboxEnqueueOutcome::Enqueued);
+    yuzu::MetricsRegistry metrics;
+    const auto cause_value = [&] {
+        return metrics
+            .counter("yuzu_server_command_outbox_deliver_retry_cause_total",
+                     {{"cause", "four_eyes_state_unknown"}})
+            .value();
+    };
     DispatchProbe probe;
     // What the chokepoint answers for this state: refused, nothing sent, retryable.
     probe.next.denied = yuzu::server::detail::DispatchDenial{
         yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown, "PowerManagement",
         yuzu::server::authz::Operation::Write};
-    auto loop = fx.make_delivery(probe, /*arming_allow=*/true, nullptr,
+    auto loop = fx.make_delivery(probe, /*arming_allow=*/true, &metrics,
                                  yuzu::kMaxOutboxRedeliveryHorizonCommands, nullptr, {},
                                  four_eyes_seam(mode));
+    CHECK(cause_value() == 0.0); // pre-seeded with its sibling causes (PR #10923 review)
     loop.tick();
     CHECK(probe.calls == 1);
     CHECK(fx.raw_state("occ-4u") == "pending"); // rescheduled with back-off (retryable)
+    CHECK(cause_value() == 1.0);
+}
+
+TEST_CASE("CommandOutboxDelivery[pg]: four-eyes P2: a refusal whose failed mark could not be "
+          "written is counted once, when a later tick settles it",
+          "[command_outbox][pg][delivery][four_eyes]") {
+    DeliveryPg fx;
+    const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    auto r = fx.req("occ-4m", "cmd-4m");
+    r.plugin = "power_health";
+    r.action = "set_power_plan";
+    REQUIRE(fx.store().claim_and_enqueue(r, fx.lock(), fx.epoch()) ==
+            OutboxEnqueueOutcome::Enqueued);
+    const auto exec_sql = [&](const char* sql) {
+        auto lease = fx.pool().try_acquire_for(std::chrono::seconds(5));
+        REQUIRE(lease);
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), sql, std::vector<std::string>{}).status() == PGRES_COMMAND_OK);
+    };
+    // The failed mark cannot be written while this trigger is installed.
+    exec_sql("CREATE FUNCTION command_outbox_store.yuzu_test_refuse_failed() RETURNS trigger "
+             "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'yuzu_test: mark refused'; END $$");
+    exec_sql("CREATE TRIGGER yuzu_test_refuse_failed BEFORE UPDATE ON command_outbox_store.outbox "
+             "FOR EACH ROW WHEN (NEW.state = 'failed') "
+             "EXECUTE FUNCTION command_outbox_store.yuzu_test_refuse_failed()");
+
+    yuzu::MetricsRegistry metrics;
+    const auto refused = [&] {
+        return metrics
+            .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                     {{"automation", "schedule_delivery"}, {"reason", "second_person_required"}})
+            .value();
+    };
+    DispatchProbe probe;
+    auto loop = fx.make_delivery(probe, /*arming_allow=*/true, &metrics,
+                                 yuzu::kMaxOutboxRedeliveryHorizonCommands, nullptr, {},
+                                 four_eyes_seam(mode));
+    loop.tick();
+    CHECK(probe.calls == 0);
+    CHECK(fx.raw_state("occ-4m") == "pending"); // the mark was refused, the row is unchanged
+    CHECK(refused() == 0.0);                    // not counted until the row is settled
+
+    exec_sql("DROP TRIGGER yuzu_test_refuse_failed ON command_outbox_store.outbox");
+    loop.tick();
+    CHECK(probe.calls == 0);
+    CHECK(fx.raw_state("occ-4m") == "failed");
+    CHECK(refused() == 1.0); // once, for the tick that settled it
 }
 
 namespace {
