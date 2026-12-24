@@ -2687,6 +2687,7 @@ struct SliceRun {
     bool read_returned = false; ///< a read of this slice, in some source, has returned
     bool restarted = false;     ///< a read restarted, or the cursor's source was told from its twin by a restart
     bool pending_restarted = false; ///< an object restarted at row 0 because the key the cursor held was not the object's
+    bool held_done = false; ///< an object the cursor held ended whole in this slice: what the slice ends holding is another object
     bool ended = false;
     CursorState next; // the state the cursor row will carry when the slice ends inside the plan
     KdfLedger kdf;    // the scan's derivation work: the cursor's count, and what this slice's parses add to it
@@ -2927,6 +2928,7 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
         if (!detail::all_zero(at.pending)) { // resumed or restarted: the object is whole, the held key is spent
             at.pending = {};
             at.pending_row = 0;
+            s.held_done = true;
         }
         s.seen_ids.insert(rec.id);
         ++run.objects;
@@ -3189,9 +3191,9 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
     s.next.sequence = cur.sequence + 1;
     if (s.ended) {
         s.next.stalls = unmoved(s.next, s.next_index, cur, s.pending_restarted) ? static_cast<std::uint8_t>(cur.stalls + 1) : 0;
-        // the count of restarts of the one held object: it counts while the slice ends at the position the cursor held (the object
-        // restarts there); a slice that ends at another position holds another object, which starts at none
-        s.next.restarts = !detail::all_zero(s.next.pending_occ) && unmoved(s.next, s.next_index, cur, true)
+        // the count of restarts of the one held object: it counts while the slice ends holding the object the cursor held (it
+        // restarts at the position it held); an object that ended whole, or a slice that ends elsewhere, leaves the next one none
+        s.next.restarts = !s.held_done && !detail::all_zero(s.next.pending_occ) && unmoved(s.next, s.next_index, cur, true)
                               ? static_cast<std::uint8_t>(cur.restarts + (s.pending_restarted ? 1 : 0))
                               : 0;
         const std::string token = encode_cursor(s.next, s.env.key.value, s.env.cursor);
