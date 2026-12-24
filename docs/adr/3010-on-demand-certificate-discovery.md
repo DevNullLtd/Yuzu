@@ -421,7 +421,7 @@ source the list does not hold when the cursor comes back ends with its own cover
 and the stage goes on at the first source above its key; sources before the cursor's that are not the ones it was issued
 over (a digest of their keys differs) are one coverage row of their own, `plan`, `partial` with `plan_changed`, counted
 once; a source added before the cursor's is read by the next call of the action, not this one. A source that three slices
-in a row leave where they found it (`kMaxSliceStalls`) is closed `partial` with `no_progress` by the next call before any
+in a row leave where they found it, or in each of which an object starts over because its bytes differ from the last read (`kMaxSliceStalls`), is closed `partial` with `no_progress` by the next call before any
 read, and the call goes on at the next source; a slice the device's load cut before it moved anything is answered `busy`
 with the cursor it was given and counts none of the three. A keyed source (a store, a keychain)
 resumes strictly above the floor identity it last delivered, so a certificate added below the floor
