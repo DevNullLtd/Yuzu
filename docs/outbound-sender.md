@@ -26,8 +26,9 @@ automatic re-send of a request whose send may have taken effect, whatever its gu
 
 ## One attempt
 
-The order is fixed. Nothing before step 8 writes a byte to the network, and every refusal before
-step 8 leaves no `attempt` row.
+The order is fixed. Nothing before step 8 writes a byte to the request's destination (the one
+earlier network call is the token call of an OAuth connection in step 5, to the token endpoint), and
+every refusal before step 8 leaves no `attempt` row.
 
 | Step | What happens |
 |---|---|
@@ -38,9 +39,9 @@ step 8 leaves no `attempt` row.
 | 3 | **Reauthorise** on one snapshot of the connection (below). |
 | 4 | **Re-validate** the connection row: host, port, path prefix and scheme are judged again, because rows are not re-validated when read. The URL is always built `https`. |
 | 4a | **Quota admission**: the connection's quota group (its `quota_group`, or the connection alone when it has none) may be held by a throttle answer, or the pack's declared budget may be used up for the current window, or the first answer of a declared pack may still be awaited (see "Quota groups"). Then the claim is given back unsent, as in step 2a: `retry_wait`, the reason `paced`, due when the wait ends (rounded up to whole seconds, at least one); no audit row, no `attempt` row, no credential opened. Otherwise, for a pack that declares a budget, one unit of it is reserved for this attempt. |
-| 5 | **Open the credential** on that snapshot. A scheme `none` connection has none. |
+| 5 | **Open the credential** on that snapshot. A scheme `none` connection has none. A connection with the scheme `oauth2_client_credentials` asks for an access token instead (after the quota admission, so a token fault gives the reserved unit back): a cached one when the cache holds a fresh token for exactly this row, otherwise one fetched from the token endpoint, which opens the credential (the client id and secret) to do it. See "OAuth access tokens". |
 | 6 | **Render** from the request's stored variables, the connection's path prefix and a wire key derived from the request id and generation. A render fault is terminal. |
-| 7 | **Prepare and inject**: the transport request is built and the credential header added. The transport still vets every resolved address. |
+| 7 | **Prepare and inject**: the transport request is built and the credential header added (for an OAuth connection, `Authorization: Bearer` with the access token). The transport still vets every resolved address. |
 | 8 | **Claim room, then send intent**: first the claim must have room for a whole send (the send deadline, the transport's drain wait and a margin must all fit before the claim ends); if not, the request is held (`claim_too_short`): the claim is released to `retry_wait` and the throttled held row (`outbound.request.authorization_revoked`, result `held`) is written, but no `send_intent` audit row and no `attempt` row. Then the audit row `outbound.request.send_intent` is written first (if it cannot be stored, nothing is sent), then the `attempt` row. The insert checks the token, the claim's expiry and the epoch; zero rows means no send. |
 | 9 | **Pre-send recheck**: still leader, no stop request, and the claim still has room for a whole send, by the same arithmetic as the check before step 8 (the clock moves between the two). This is stricter than the spec, which only needs the claim to be live: a request that starts late is held, not sent. The narrow case where the room runs out only after the intent was written is not a hold: the `attempt` row exists, so the claim expires and the request ends `needs_resolution`. |
 | 10 | **Send** with a 30 second deadline. The unit reserved in step 4a counts as spent from here on; only a transport answer of not sent gives it back. |
@@ -73,6 +74,8 @@ backoff below). A **denial** ends it
 | The credential was sealed for another destination (tamper) | denial `credential_mismatch` |
 | No sealed credential on a scheme that needs one | denial `credential_missing` |
 | The credential cannot be decrypted (the key may recover) | hold `credential_unavailable` |
+| OAuth: the token endpoint is down, answered with a transient status, or answered with something that is not a usable token | hold `token_unavailable` |
+| OAuth: the token endpoint refused the client (`401`, `403` or another `4xx`) | hold `token_refused` |
 | The render refuses the stored variables | denial `render_fault`; the request's reason is `render_<fault name>`, or `render_bad_variables` when the stored variables cannot be read back |
 | The request cannot be prepared, or the credential does not fit its header | denial `prepare_failed`, `inject_failed` |
 | The claim has no room left for a whole send (checked before the intent) | hold `claim_too_short` |
@@ -107,7 +110,7 @@ in this release.
 | Delivered | `delivered` | `delivered` | none. The vendor's reference, when the definition extracts one, is stored (at most 256 bytes; a longer one is not stored). |
 | A success whose effect is assumed: a 2xx or a redirect that no rule of the definition decided, a success whose reference could not be read, or a 2xx the transport did not see complete (a body too large, cut short or not identity-encoded) | `delivered` | `delivered_reference_unknown` | none. The effect almost certainly happened, so waiting for an operator would invite a duplicate. The outcome audit row is `recorded`, not `success`, and says `has_ref=false`. |
 | Rejected by the vendor | `dead` | `rejected_by_vendor` | none |
-| The vendor refused the credential (401) | `retry_wait` | `auth_failed` | 15 minutes, and the connection is held for the same time (see "Spacing"). A rotated or wrong credential is an operator's fix, so the request waits (its own expiry still bounds it) and the requests queued behind it are not all burned on one bad credential. |
+| The vendor refused the credential (401) | `retry_wait` | `auth_failed` | 15 minutes, and the connection is held for the same time (see "Spacing"). A rotated or wrong credential is an operator's fix, so the request waits (its own expiry still bounds it) and the requests queued behind it are not all burned on one bad credential. The one exception, an OAuth token the vendor stopped accepting, is described in "A rejected token". |
 | The vendor asked to slow down (a throttled answer, or a Retry-After on a no-effect answer) | `retry_wait` | `throttled` | the larger of the backoff and the vendor's `Retry-After`; the quota group is held for that time. See "Backoff and Retry-After" and "Quota groups". |
 | A throttle whose stated wait is longer than the request's life, or a throttle after the request's own expiry | `dead` | `throttle_beyond_horizon` | none for the request. The quota group is still held, for the larger of the backoff and the vendor's stated wait, at most 72 hours, so the requests queued behind it respect it. |
 | Not sent (nothing reached the vendor), or a definite no-effect answer | `retry_wait` | `not_sent` or `no_effect` | backoff |
@@ -121,6 +124,69 @@ The attempt's own result text names what happened: `delivered`, `rejected`, `aut
 
 A stale settle (another leader owns the request) changes nothing, including the retry and throttle
 counters.
+
+## OAuth access tokens
+
+A connection with the scheme `oauth2_client_credentials` sends `Authorization: Bearer <access token>`.
+The token comes from an in-memory cache kept per connection in the sender
+([connections](outbound-connections.md#oauth-20-client-credentials) lists the request and the answer
+rules). In step 5:
+
+- **A hit** needs a token that is still fresh (its life less a margin of 2 minutes, or a quarter of
+  its life when that is shorter) and a fingerprint of the connection row that equals the one taken
+  when the token was fetched: the connection's id, revision, host, port, path prefix, token host,
+  token port, token path and scheme. A hit skips the credential open. Any update moves the revision,
+  and a row edited directly in the database moves a covered field, so either drops the token, wipes
+  it and sends the next attempt through the credential open and its destination check.
+- **A miss** makes the token call outside any lock. Another request for the same connection that
+  needs a token meanwhile waits (at most 15 seconds) for that call and takes its result, so one
+  call serves them; a waiter that times out is held and never starts a call of its own.
+- **The token is acquired before the send-intent**, never between the intent and the send. The token
+  call is bounded by a 10 second deadline; the claim's own room check (step 8) still decides whether
+  the claim can carry the send.
+- The token is copied into the request's `Authorization` header at step 7 and wiped with the rest of
+  the header at step 11. The cached copy is held in a wiping buffer and is wiped when its entry is
+  dropped and when the sender is destroyed.
+
+### A token call that fails
+
+A failed token call is a hold before the claim reaches the intent: nothing is sent to the
+destination, no `attempt` row is written, and the claim is released unsent after the usual 60 seconds
+as for any hold. The connection is also held in the spacing table for the token's own wait, so the
+requests queued behind it are given back by the spacer without a read, and the token endpoint is not
+called once per request. The cache keeps the failure and its next allowed time: a later request
+inside that time gets the stored answer and makes no call.
+
+| Token endpoint answer | Hold | Wait |
+|---|---|---|
+| unreachable, timeout, reset, TLS failure, `5xx`, `408`, `425`, `429` | `token_unavailable` | backoff (5 seconds doubling to 15 minutes, with jitter), raised to the endpoint's `Retry-After` when it gave one |
+| `200` with a body that is not a usable token, a `3xx` or a `1xx` | `token_unavailable` | the same backoff |
+| `401`, `403`, any other `4xx` | `token_refused` | 15 minutes |
+| the credential cannot be opened | the existing hold or denial for it (`credential_unavailable`, `credential_mismatch` and so on) | as for those |
+
+The status decides; the `error` and `error_description` of the endpoint are never read for a
+decision, and they, the answer's body and its headers are never put in a log line, a metric label,
+an audit row or an error text. A fixed fault name and the status class are all that is recorded.
+
+### A rejected token
+
+For an OAuth connection, when the contract outcome of the response to a send is `auth_failed`
+**decided by a rule of the pack** (a `401` that no rule decided keeps the 15-minute hold above):
+
+- If the token had been **accepted before** (an earlier response with that token was complete and
+  its outcome was not `auth_failed`) and it is still the cached one, the token is dropped and the request goes to
+  `retry_wait` with the reason `auth_failed` for one second, with no hold on the connection. The
+  next attempt fetches a new token.
+- If the token was **never accepted** (it is new), it is dropped and the usual 15-minute wait and
+  connection hold apply.
+
+So a token that the destination stops accepting costs at most one early retry; a connection whose
+token endpoint hands out tokens that the API always refuses (an access policy, or a scope that does
+not cover the API) retries once and then waits 15 minutes. The retry is a whole new attempt with its
+own send-intent audit row and `attempt` row, under the same wire key; nothing inside one attempt is
+sent twice, and no ambiguity rule changes. A `401` after a mutation is read as "the vendor did not
+act", as for every scheme and guarantee class; the early retry shortens the wait for such a
+request, it adds no new kind of repeat. A response that was not complete never reaches this rule.
 
 ## Backoff and Retry-After
 
@@ -195,7 +261,7 @@ submits committed. A request without an ordering key is not checked and is claim
 ## Spacing
 
 The sender keeps, in memory and per connection, when the last send ended and until when the
-connection is held. A send waits at least 250 milliseconds after the previous send to the same
+connection is held (a failed token call also holds the connection, see "A token call that fails"). A send waits at least 250 milliseconds after the previous send to the same
 connection, and the connection is held after a refused credential (15 minutes). A request that
 arrives at a connection that is still waiting is given back unsent (step 2a). A throttle answer
 holds the connection's quota group (next section).
@@ -271,8 +337,10 @@ one before, open it. While it is open the claim leaves that connection's queued 
 so they get no attempt number, no due-time rewrite and no audit or `attempt` row. After 30 seconds
 (a failed test doubles the wait, up to 240 seconds) one request is claimed as the test and nothing
 else is sent to that connection until the test has a result; a success closes the breaker. A
-throttle answer (429, or any answer read as a throttle) counts for nothing. The check sits at step 2b,
-before anything is read, so nothing is sent while the breaker is open.
+throttle answer (429, or any answer read as a throttle) counts for nothing, and so does a failed token
+call of an OAuth connection: it stops the send before it starts (step 5, after the check), so a test
+that meets it frees its slot unresolved. A `401` counts as a success, as for every scheme. The check
+sits at step 2b, before anything is read, so nothing is sent while the breaker is open.
 
 A pause, a resume or an edit does not reset the breaker. While the breaker is open and its wait has not ended, the breaker answers first; once the wait has ended, a pause wins over it. The state is lost
 on a restart or a change of leader (the new leader starts closed), and a request's own expiry still
@@ -344,8 +412,9 @@ counted in `stale_settlements_total`; a settle that failed with a store error is
 | `outbound_connection.credential.binding_mismatch` | a credential sealed for another destination (at most one row per connection every 5 minutes) |
 | `outbound.request.circuit_opened` | a connection's circuit breaker opened, including a re-open after a failed test (at most one row per connection every 5 minutes; see "Circuit breaker") |
 | `outbound.request.circuit_closed` | a test request succeeded and the circuit breaker closed (at most one row per connection every 5 minutes, counted apart from the opened rows) |
+| `outbound.request.token_fetch` | one row per token call of an OAuth connection, written best effort and never blocking a send. The detail is `connection=<id> result=<ok\|refused\|unavailable\|invalid_response> status_class=<2xx\|3xx\|4xx\|5xx\|none>`. A failure row is throttled like a held row (one per connection and result per window); a success is not, since it happens once per token life |
 
-The detail is `key=value` pairs separated by one space. The principal of the first three rows and of the two circuit breaker rows is `system:outbound-sender`. Rows hold ids, pack and definition names, the attempt
+The detail is `key=value` pairs separated by one space. The principal of the first three rows, of the two circuit breaker rows and of the token-fetch row is `system:outbound-sender`. Rows hold ids, pack and definition names, the attempt
 number and fixed reason names. They never hold a variable value, a caller key, a credential, the
 wire key or any text the vendor sent. If the outcome audit row cannot be stored after a settle, the
 request keeps the state the settle gave it (an ambiguous send is never repeated; a request that
@@ -370,6 +439,11 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   `retry_wait` (its own expiry still bounds it) and the whole connection is held for the same time,
   so a wrong or rotated credential delays every request queued behind it until an operator fixes it
   or the hold ends; see "Spacing".
+- **A token is cached per process and per connection.** After a restart or a change of leader the
+  first request of each OAuth connection makes one token call; a former leader's tokens stay in its
+  memory until its cache drops or evicts them or it stops. Two connections with the same client credentials fetch
+  separately. The cache is bounded to 1000 connections.
+- **A token that the vendor stops accepting waits at most one early retry** ("A rejected token").
 - **Spacing, holds, budgets and the circuit breaker are memory only.** After a restart or a handover
   a queued request can get one more throttle answer, and up to five more sends can go to a vendor
   the former leader had found failing; see "Spacing", "Quota groups" and "Circuit breaker".
@@ -442,12 +516,14 @@ What the sender and its wiring borrow, and what is cleared or joined before the 
 | The reconciler thread | the reconciler, the request store, the audit store, the elector | joined beside the sender thread, before the reconciler and the stores are reset |
 | The binding-mismatch sink on the connection store | `ServerImpl this` and the audit throttle | cleared with the store still alive, before the store is reset |
 | The `SecretCodec` decrypt-failure audit hook (set in `server.cpp` for the connection credential) | the audit throttle and `ServerImpl this` | cleared before the codec is destroyed (the hook is set to empty, then the codec is reset) |
+| The OAuth token source (inside the sender) | the transport, the connection store's credential open, the clock and the metrics registry | owned by the sender and destroyed with it, which wipes every cached token; it runs before the stores are reset |
 | The submitter authority and the sender backend | the auth manager and the stores | reset after the sender, which uses them |
 
 ## For the operator
 
 - **Network flows**: one outbound HTTPS connection per send, from the server to the connection's
-  host and port. Addresses are vetted on every resolve: loopback, private, link-local, metadata and
+  host and port; an OAuth connection also calls its token endpoint (its token host and port, which
+  may differ) once per token life. Addresses are vetted on every resolve: loopback, private, link-local, metadata and
   other non-public ranges are refused. Only `https` is used.
 - **Proxy**: the transport does not use an HTTP proxy.
 - **Trust store**: the server's TLS client uses the operating system's trust store (the transport's
@@ -477,5 +553,7 @@ What the sender and its wiring borrow, and what is cleared or joined before the 
   minute until they expire) and writes one audit row per connection every 5 minutes. A vendor that
   refuses the credential (401) holds the connection for 15 minutes. A stored key
   that no longer matches its connection (tamper) ends the request `dead`.
+- **OAuth token endpoint trouble**: requests wait with the holds `token_unavailable` or
+  `token_refused`; see [the operator runbook](outbound-runbook.md#the-token-endpoint-refuses-or-is-down).
 - **Metrics**: [metrics](user-manual/metrics.md) lists the `yuzu_server_outbound_*` series this adds,
   including the three quota series.

@@ -14,6 +14,7 @@
 #include "imprint_maintenance.hpp"
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
+#include "test_log_capture.hpp"
 #include "win_acl_test_helpers.hpp" // empty off Windows
 
 #include <sqlite3.h>
@@ -3987,6 +3988,7 @@ TEST_CASE("imprint tick: with the switch off it performs no write, and on it enf
     // Class 17: the plugin honours its own switch. Off, a store that is over its budget is left
     // exactly as found (row counts and storage bytes); on, the same store is trimmed.
     Store s{"yuzu_test_imprint_tick_"};
+    StuckLog stuck;
     const int64_t small_ceiling = hard_ceiling_pages(kMinBudgetBytes, 4096);
     REQUIRE(s.db->apply_budget(256 * kMiB).has_value());
     fill_to_pages(s, small_ceiling + 800);
@@ -3996,24 +3998,77 @@ TEST_CASE("imprint tick: with the switch off it performs no write, and on it enf
     REQUIRE(s.db->update_settings(change_to(settings)).has_value());
 
     const Snapshot before = snapshot_of(s);
-    CHECK(run_tick(*s.db, never_stop, 100) == TickOutcome::idle);
-    CHECK(run_tick(*s.db, never_stop, 101) == TickOutcome::idle);
+    CHECK(run_tick(*s.db, never_stop, 100, stuck) == TickOutcome::idle);
+    CHECK(run_tick(*s.db, never_stop, 101, stuck) == TickOutcome::idle);
     CHECK(snapshot_of(s) == before);
 
     settings.enabled = true;
     REQUIRE(s.db->update_settings(change_to(settings)).has_value());
-    CHECK(run_tick(*s.db, never_stop, 102) == TickOutcome::more);
+    CHECK(run_tick(*s.db, never_stop, 102, stuck) == TickOutcome::more);
     CHECK_FALSE(snapshot_of(s) == before);
     int ticks = 0;
-    while (run_tick(*s.db, never_stop, 103) == TickOutcome::more && ++ticks < 200) {
+    while (run_tick(*s.db, never_stop, 103, stuck) == TickOutcome::more && ++ticks < 200) {
     }
     CHECK(ticks < 200);
     CHECK(s.db->storage_bytes().page_count <= small_ceiling);
-    CHECK(run_tick(*s.db, never_stop, 104) == TickOutcome::idle);
+    CHECK(run_tick(*s.db, never_stop, 104, stuck) == TickOutcome::idle);
+}
+
+TEST_CASE("imprint tick: a store stuck over its budget logs on entering, once an hour and on leaving",
+          "[imprint][db][worker]") {
+    Store s{"yuzu_test_imprint_tick_stuck_"};
+    REQUIRE(s.db->apply_budget(256 * kMiB).has_value());
+    for (int i = 0; i < 2; ++i) { // names directly in a volume root are never evicted
+        FileInfo f;
+        f.volume_id = s.volume;
+        f.file_id[0] = static_cast<std::uint8_t>(0x90 + i);
+        f.incarnation_known = true;
+        REQUIRE(s.db->add_path(*s.db->put_file(f), s.root, "rootfile" + std::to_string(i)).has_value());
+    }
+    Settings tiny;
+    tiny.budget_bytes = 1;
+    REQUIRE(s.db->update_settings(change_to(tiny)).has_value());
+
+    StuckLog stuck;
+    std::string text;
+    {
+        yuzu::test::LogCapture capture;
+        for (int64_t now = 1000; now <= 1000 + 3600; now += 60)
+            CHECK(run_tick(*s.db, never_stop, now, stuck) == TickOutcome::idle);
+        Settings roomy;
+        roomy.budget_bytes = 256 * kMiB;
+        REQUIRE(s.db->update_settings(change_to(roomy)).has_value());
+        CHECK(run_tick(*s.db, never_stop, 5000, stuck) == TickOutcome::idle);
+        CHECK(run_tick(*s.db, never_stop, 5060, stuck) == TickOutcome::idle);
+        capture.stop();
+        text = capture.text();
+    }
+    const auto count_of_text = [&text](const std::string& what) {
+        std::size_t n = 0;
+        for (auto at = text.find(what); at != std::string::npos; at = text.find(what, at + 1))
+            ++n;
+        return n;
+    };
+    CHECK(count_of_text("nothing left to evict") == 2);   // on entering, and at the hour
+    CHECK(count_of_text("left the over-budget state") == 1); // once, on leaving
+}
+
+TEST_CASE("imprint tick: the stuck log answers by state and interval, and a clock behind logs again",
+          "[imprint][worker]") {
+    StuckLog log;
+    using Line = StuckLog::Line;
+    CHECK(log.note(false, 10) == Line::none);
+    CHECK(log.note(true, 100) == Line::warn);
+    CHECK(log.note(true, 100 + kStuckLogIntervalSeconds - 1) == Line::none);
+    CHECK(log.note(true, 100 + kStuckLogIntervalSeconds) == Line::warn);
+    CHECK(log.note(true, 5) == Line::warn); // the clock reads behind the last line
+    CHECK(log.note(false, 6) == Line::cleared);
+    CHECK(log.note(false, 7) == Line::none);
 }
 
 TEST_CASE("imprint tick: a stop request ends the tick between batches", "[imprint][db][worker]") {
     Store s{"yuzu_test_imprint_tick_stop_"};
+    StuckLog stuck;
     const int64_t small_ceiling = hard_ceiling_pages(kMinBudgetBytes, 4096);
     REQUIRE(s.db->apply_budget(256 * kMiB).has_value());
     fill_to_pages(s, small_ceiling + 3000);
@@ -4023,7 +4078,7 @@ TEST_CASE("imprint tick: a stop request ends the tick between batches", "[imprin
 
     int checks = 0;
     const auto stop_after_two = [&checks] { return ++checks > 2; };
-    CHECK(run_tick(*s.db, stop_after_two, 1) == TickOutcome::more);
+    CHECK(run_tick(*s.db, stop_after_two, 1, stuck) == TickOutcome::more);
     CHECK(checks == 3); // two batches ran; the third check stopped the tick
 }
 
@@ -4032,6 +4087,7 @@ TEST_CASE("imprint tick: a switch turned off between batches ends the work at on
     // The tick reads the stored settings for every batch under the lock that runs the batch, so a
     // configure that has answered `off` cannot be followed by another batch of eviction.
     Store s{"yuzu_test_imprint_tick_off_"};
+    StuckLog stuck;
     const int64_t small_ceiling = hard_ceiling_pages(kMinBudgetBytes, 4096);
     REQUIRE(s.db->apply_budget(256 * kMiB).has_value());
     fill_to_pages(s, small_ceiling + 3000);
@@ -4050,7 +4106,7 @@ TEST_CASE("imprint tick: a switch turned off between batches ends the work at on
         }
         return false;
     };
-    CHECK(run_tick(*s.db, switch_off_after_the_first_batch, 1) == TickOutcome::idle);
+    CHECK(run_tick(*s.db, switch_off_after_the_first_batch, 1, stuck) == TickOutcome::idle);
     CHECK(checks == 2);
     REQUIRE(at_off.has_value());
     CHECK(snapshot_of(s) == *at_off); // the second batch found the switch off and wrote nothing

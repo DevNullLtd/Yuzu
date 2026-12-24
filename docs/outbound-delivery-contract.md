@@ -59,15 +59,16 @@ Owner: `server/core/src/outbound_encoders.hpp`.
 
 Owner: `server/core/src/outbound_registry.hpp`. Registry version 5 (`kOutboundRegistryVersion`).
 Each enum is closed: a fixed number of enumerators, one stable snake_case `name()` each, and
-`"unknown"` for anything else. A pack names an enumerator by that text. Adding an enumerator
-raises the version and gives it an implementation (and a contract row where the enum has a
-`kRows` table) in the PR that adds it.
+`"unknown"` for anything else. A pack names an enumerator by that text, except for `AuthScheme`,
+which a pack never names. Adding an enumerator raises the version, unless it is an `AuthScheme`
+enumerator, and gives it an implementation (and a contract row where the enum has a `kRows` table)
+in the PR that adds it.
 
 | Enum | Enumerator names |
 |---|---|
 | `Effect` | `read`, `mutation` |
 | `HttpMethod` | `get`, `post`, `put`, `patch`, `delete`, `head` |
-| `AuthScheme` | `none`, `basic`, `bearer_static`, `api_key_header` |
+| `AuthScheme` | `none`, `basic`, `bearer_static`, `api_key_header`, `oauth2_client_credentials` |
 | `BodyEncoding` | `json` |
 | `GuaranteeClass` | `receiver_dedup`, `none` |
 | `KeyCarrier` | `header`, `body_pointer` |
@@ -406,6 +407,11 @@ The steps, in order:
    4xx or 5xx status that is not on the no-effect list is never read as "it did not happen".
 4. Extraction (below), only when the outcome is `delivered` and the definition is a mutation.
 
+`by_rule` is what the sender reads on a `401` for an OAuth connection: a `401` that a rule decided
+as `auth_failed` can end in an early retry with a new token, and one the status table decided keeps
+the 15-minute hold ([outbound sender](outbound-sender.md#a-rejected-token)). The evaluator itself
+does the same for both.
+
 A rule may map a status range to `ambiguous` on a mutation, which overrides the status default. A
 rule that yields `ambiguous` has `by_rule` set. What happens after an `ambiguous` (waiting for an
 operator, a probe) is not decided here.
@@ -483,7 +489,7 @@ the only 1.1 code that includes the transport header (`outbound_transport.hpp`).
 Owner: `server/core/src/outbound_credential_injection.hpp` (header only). The renderer holds no
 secret; this is the one place a credential is put into a request.
 
-- The header is `Authorization` for `basic` and `bearer_static`, and the connection's header name
+- The header is `Authorization` for `basic`, `bearer_static` and `oauth2_client_credentials`, and the connection's header name
   for `api_key_header`, which must pass `connection_header_allowed`: a request header name
   (letters, digits and `-`) that is not reserved, or `X-Api-Key` (`BadHeaderName`). `none` adds nothing. A header of that name already on the request,
   in any letter case, is `HeaderPresent`; an existing header is never edited.
@@ -491,7 +497,9 @@ secret; this is the one place a credential is put into a request.
   empty and may hold any byte but `:` (`BasicUserColon`); the secret must not be empty
   (`BadCredentialBytes`). `bearer_static`: `Bearer ` and the secret. `api_key_header`: the secret.
   For the last two the secret must be non-empty with every byte in 0x21 to 0x7E
-  (`BadCredentialBytes`). A header value over 4096 bytes (`kMaxHeaderValueBytes`) is
+  (`BadCredentialBytes`). `oauth2_client_credentials`: `Bearer ` and the access token the token source
+  fetched, exactly as `bearer_static` does, with an empty user; the token is 1 to 4089 bytes of
+  0x21 to 0x7E, which the token parser checks as well. A header value over 4096 bytes (`kMaxHeaderValueBytes`) is
   `BadCredentialBytes` too; the connection rules refuse such a credential when it is written.
 - All or nothing: a fault leaves the request unchanged. A fault is a one-byte code and carries no
   credential byte. The two strings made from the credential (the `user:secret` text for `basic`,
