@@ -172,18 +172,38 @@ TEST_CASE_METHOD(LockoutFixture, "eviction and the recognised cap keep the newes
     CHECK(sources("known_at IS NULL") == "u3,u4,u5,u6,u7");
 }
 
-TEST_CASE_METHOD(LockoutFixture, "both counters restart once their last attempt leaves the window",
+TEST_CASE_METHOD(LockoutFixture, "both counters restart once their window has passed",
                  "[pg][auth][lockout][source]") {
     for (int i = 0; i < 2; ++i)
         REQUIRE(db->reserve_password_attempt("alice", "A", kPolicy)->reserved);
     scalar(db.dsn(), "UPDATE auth.login_source_attempts SET last_attempt_at = now() - "
                      "interval '901 seconds'");
-    scalar(db.dsn(), "UPDATE auth.users SET last_failed_login_at = now() - interval '901 seconds' "
-                     "WHERE username = 'alice'");
+    scalar(db.dsn(), "UPDATE auth.users SET failed_login_window_started_at = now() - "
+                     "interval '901 seconds' WHERE username = 'alice'");
     auto r = db->reserve_password_attempt("alice", "A", kPolicy);
     REQUIRE((r && r->reserved));
     CHECK(r->failed_count == 1);
     CHECK(r->account_count == 1);
+}
+
+TEST_CASE_METHOD(LockoutFixture,
+                 "the account window runs from the first counted attempt, not the latest",
+                 "[pg][auth][lockout][source]") {
+    const auto age_window = [&](int secs) {
+        scalar(db.dsn(), "UPDATE auth.users SET failed_login_window_started_at = "
+                         "failed_login_window_started_at - interval '" +
+                             std::to_string(secs) + " seconds' WHERE username = 'alice'");
+    };
+    REQUIRE(db->reserve_password_attempt("alice", "A", kPolicy)->account_count == 1);
+    age_window(450);
+    const auto start = scalar(db.dsn(), "SELECT failed_login_window_started_at::text FROM "
+                                        "auth.users WHERE username = 'alice'");
+    CHECK(db->reserve_password_attempt("alice", "B", kPolicy)->account_count == 2);
+    CHECK(scalar(db.dsn(), "SELECT failed_login_window_started_at::text FROM auth.users "
+                           "WHERE username = 'alice'") == start);
+    // No quiet gap, but the first attempt is now more than a window old.
+    age_window(451);
+    CHECK(db->reserve_password_attempt("alice", "C", kPolicy)->account_count == 1);
 }
 
 TEST_CASE_METHOD(LockoutFixture,

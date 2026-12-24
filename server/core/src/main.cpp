@@ -657,7 +657,8 @@ int main(int argc, char* argv[]) {
         ->check(CLI::NonNegativeNumber)
         ->envname("YUZU_AUTH_LOCKOUT_THRESHOLD");
     app.add_option("--auth-lockout-account-threshold", cfg.auth_lockout_account_threshold,
-                   "Failed local-password attempts on one account, from all sources together, "
+                   "Failed local-password attempts on one account, from all sources together "
+                   "within one lockout window, "
                    "before the account refuses every source that has not completed a sign-in to "
                    "it in the last 30 days (default: 100). Must be at least "
                    "--auth-lockout-threshold while that is above 0.")

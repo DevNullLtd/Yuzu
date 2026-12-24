@@ -526,9 +526,11 @@ const std::vector<pg::PgMigration>& migrations() {
          "ADD COLUMN idp_admin_asserted_at TIMESTAMPTZ;"},
         // v6 (#10879): the per-(user, source) password-attempt tier. `source` is the resolved
         // login client key. `known_at` is the last completed password sign-in from it. The
-        // account-wide columns on `users` are the account threshold.
+        // account-wide columns on `users` are the account threshold, counted in a window that
+        // starts at `failed_login_window_started_at`.
         {6,
          "SET LOCAL lock_timeout = '3s'; "
+         "ALTER TABLE users ADD COLUMN IF NOT EXISTS failed_login_window_started_at TIMESTAMPTZ; "
          "CREATE TABLE IF NOT EXISTS login_source_attempts ("
          "  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
          "  source TEXT NOT NULL,"

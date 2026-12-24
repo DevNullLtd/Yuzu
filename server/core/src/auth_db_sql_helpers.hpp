@@ -301,9 +301,12 @@ inline constexpr const char* kLockUserRowSql =
 ///
 /// It reads both tiers, decides, writes both and evicts, with no branching in the client.
 /// Refused (no counter or lock written): this source is locked, or the account is locked and the source is
-/// not recognised. Admitted: both counters go up. Each restarts at 1 when its lock has expired
-/// or its last attempt is older than the window (a live account lock never restarts and is
-/// never extended), and arms its lock (DB `now()`, #3715) when it reaches its threshold.
+/// not recognised. Admitted: both counters go up, and each arms its lock (DB `now()`, #3715)
+/// when it reaches its threshold. Each restarts at 1 when its lock has expired. The source
+/// count also restarts when its last attempt is older than the window. The account count
+/// also restarts when it is 0 or its FIRST counted attempt is older than the window, so the
+/// account threshold means that many within one window (a live account lock never restarts
+/// and is never extended).
 ///
 /// Eviction keeps the newest $4 unrecognised rows of the account (this source included),
 /// deleting at most 64 per call. With at most 16 recognised rows (`kTrimKnownSourcesSql`) an
@@ -318,17 +321,18 @@ inline constexpr const char* kLockUserRowSql =
 /// only while that account is being signed in to, and what it removes is throttle state. A
 /// forward database clock step makes the account forget its recognised addresses.
 inline constexpr const char* kReservePasswordAttemptSql =
-    "WITH u AS (SELECT id, failed_login_count AS c0, last_failed_login_at AS t0, "
-    "           locked_until AS lu0 FROM auth.users WHERE id = $1::bigint), "
+    "WITH u AS (SELECT id, failed_login_count AS c0, locked_until AS lu0, "
+    "           COALESCE(failed_login_window_started_at, last_failed_login_at) AS w0 "
+    "           FROM auth.users WHERE id = $1::bigint), "
     "s AS (SELECT failed_count, last_attempt_at, locked_until, known_at "
     "      FROM auth.login_source_attempts WHERE user_id = $1::bigint AND source = $2), "
-    "pre AS (SELECT u.id, u.c0, u.lu0, COALESCE(s.failed_count, 0) AS sc0, "
+    "pre AS (SELECT u.id, u.c0, u.lu0, u.w0, COALESCE(s.failed_count, 0) AS sc0, "
     "  COALESCE(s.locked_until > now(), FALSE) AS src_locked, "
     "  COALESCE(u.lu0 > now(), FALSE) AS acct_locked, "
     "  COALESCE(s.known_at > now() - make_interval(days => $6::int), FALSE) AS known, "
     "  CASE WHEN COALESCE(u.lu0 > now(), FALSE) THEN u.c0 + 1 "
-    "       WHEN u.lu0 IS NOT NULL OR u.t0 IS NULL "
-    "            OR u.t0 <= now() - make_interval(secs => $5::int) THEN 1 "
+    "       WHEN u.lu0 IS NOT NULL OR u.c0 = 0 OR u.w0 IS NULL "
+    "            OR u.w0 <= now() - make_interval(secs => $5::int) THEN 1 "
     "       ELSE u.c0 + 1 END AS acct_next, "
     "  CASE WHEN s.failed_count IS NULL OR COALESCE(s.locked_until <= now(), FALSE) "
     "            OR s.last_attempt_at <= now() - make_interval(secs => $5::int) THEN 1 "
@@ -337,6 +341,7 @@ inline constexpr const char* kReservePasswordAttemptSql =
     "d AS (SELECT pre.*, (NOT src_locked AND (NOT acct_locked OR known)) AS admitted FROM pre), "
     "uw AS (UPDATE auth.users t SET failed_login_count = d.acct_next, "
     "  last_failed_login_at = now(), "
+    "  failed_login_window_started_at = CASE WHEN d.acct_next = 1 THEN now() ELSE d.w0 END, "
     "  locked_until = CASE WHEN d.acct_locked THEN d.lu0 "
     "                      WHEN d.acct_next >= $4::int "
     "                      THEN now() + make_interval(secs => $5::int) ELSE NULL END "

@@ -731,7 +731,7 @@ public:
     struct PasswordLockoutPolicy {
         int source_threshold{5};
         int account_threshold{100}; // must be >= source_threshold
-        int window_secs{900};       // lock duration and idle restart, both tiers
+        int window_secs{900};       // lock duration, source idle restart, account window
     };
 
     enum class LockScope : std::uint8_t { kNone, kSource, kAccount };

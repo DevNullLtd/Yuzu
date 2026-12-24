@@ -307,8 +307,8 @@ scope here.
     account, from all sources, before unrecognised sources are refused. Boot
     fails when it is below the source threshold while that is above 0.
   - `--auth-lockout-window-secs` (`YUZU_AUTH_LOCKOUT_WINDOW_SECS`, default
-    `900`): the lock duration of both tiers, and the idle time after which a
-    counter restarts. A lock **auto-expires**; it is never permanent. The
+    `900`): the lock duration of both tiers, the idle time after which a source
+    count restarts, and the length of the account window. A lock **auto-expires**; it is never permanent. The
     posture is logged once at boot for CC6.3 evidence.
 - **Concurrency: the attempt is reserved in the database before it is verified
   (#8215).** A *check-then-act* flow would let a synchronized burst for one
@@ -317,9 +317,12 @@ scope here.
   one CTE statement (`kReservePasswordAttemptSql`) that reads the source row,
   decides, writes both tiers and evicts, all on the database `now()` (#3715).
   A live source lock refuses. A live account lock refuses an unrecognised
-  source. Otherwise both counters go up, each restarting at 1 when its lock
-  expired or its last attempt is older than the window, and each arming its lock
-  at its threshold. A live account lock is never extended.
+  source. Otherwise both counters go up, each arming its lock at its threshold
+  and each restarting at 1 when its lock expired. The source count also restarts
+  when its last attempt is older than the window. The account count restarts
+  when it is 0 or its first counted attempt is older than the window
+  (`auth.users.failed_login_window_started_at`), so the account threshold means
+  that many within one window. A live account lock is never extended.
   `verify_password_with_lockout` order is: sso-only gate, PBKDF2 lane slot,
   reserve, verify, refund. A refused attempt answers the uniform `401` with no
   hash and no strike; an unknown or inactive name writes nothing and takes the
@@ -358,8 +361,9 @@ Defaults T = 5 (source), A = 100 (account), up to 16 recognised addresses.
 - **Denial is moved, not removed.** Users behind one shared address (NAT, a VPN
   egress, a proxy that is not declared) share one source, and 5 wrong passwords
   from there lock that address out of the account. A source the account has not
-  recognised can be refused by 100 failures per 15 minutes spread over about 20
-  addresses. A password reset forgets every recognised address, so until the
+  recognised can be refused by 100 failures within 15 minutes of the first,
+  which takes at least 20 addresses. A guesser can stay just under 100 in every
+  window and never lock the account. A password reset forgets every recognised address, so until the
   owner signs in again they are one more unrecognised source.
 
 ### Rows, retention and eviction
