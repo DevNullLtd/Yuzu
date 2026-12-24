@@ -423,6 +423,11 @@ TEST_CASE("request store[pg]: starting the store moves a sequence that is behind
     f.store = std::make_unique<OutboundRequestStore>(*f.pool);
     REQUIRE(f.store->is_open());
     f.store->set_metrics(&f.metrics);
+    // Starting moved the sequence itself: before any submit, its next number is already greater
+    // than every stored position (a keyed submit's own guard would hide a start that did not).
+    CHECK(std::stoll(f.value("SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END "
+                             "FROM " +
+                             seq)) > std::stoll(stored_highest));
 
     // The next position is greater than every stored one, so the new request is ordered last and
     // is claimed only after the earlier requests of its key have ended, in the order submitted.
