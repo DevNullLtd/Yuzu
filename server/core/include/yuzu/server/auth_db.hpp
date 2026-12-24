@@ -773,9 +773,12 @@ public:
                             const PasswordLockoutPolicy& policy);
 
     /// Recognise `source` for `username` after a password sign-in minted a session, keeping the
-    /// newest `kKnownSourcesPerUser`. `unattributed` is never recognised.
+    /// newest `kKnownSourcesPerUser`. `unattributed` is never recognised. Writes nothing when
+    /// `verified_hash_hex`, the hash that sign-in verified, is no longer the account's: a
+    /// password change committed since then has forgotten the account's sources.
     std::expected<void, AuthDBError> mark_source_known(const std::string& username,
-                                                       const std::string& source);
+                                                       const std::string& source,
+                                                       const std::string& verified_hash_hex);
 
     /// Clear lockout state (test and admin seam). Resets the account counter and every source
     /// count and lock, keeping recognised addresses. Idempotent; no-op on absent

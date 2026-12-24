@@ -582,13 +582,14 @@ Requires `UserManagement:Write` (plus MFA step-up when the caller is enrolled).
 Self-target is allowed.
 
 **Fallback — direct SQL**, when every admin is locked out and no valid token
-exists. This writes no audit row; record it in your change-management system, as described under
-[Fallback: direct SQL](#fallback-direct-sql):
+exists (see [Fallback: direct SQL](#fallback-direct-sql)):
 
 ```bash
 # Inspect first.
 psql "$YUZU_POSTGRES_DSN" -c \
-  "SELECT username, failed_login_count, locked_until, mfa_failed_count, mfa_locked_until FROM auth.users WHERE username = 'alice';"
+  "SELECT username, failed_login_count, last_failed_login_at, locked_until, mfa_failed_count, mfa_locked_until FROM auth.users WHERE username = 'alice';"
+psql "$YUZU_POSTGRES_DSN" -c \
+  "SELECT username, failed_login_count, last_failed_login_at, locked_until FROM auth.users WHERE locked_until > now();"
 psql "$YUZU_POSTGRES_DSN" -c \
   "SELECT s.source, s.failed_count, s.locked_until, s.known_at FROM auth.login_source_attempts s
    JOIN auth.users u ON u.id = s.user_id WHERE u.username = 'alice' ORDER BY s.source;"
@@ -604,6 +605,8 @@ UPDATE auth.login_source_attempts SET failed_count = 0, locked_until = NULL
 COMMIT;
 SQL
 ```
+
+Neither statement writes an audit row; record the change in your change-management system.
 
 Mass-unlock is a threshold-misconfiguration remedy only (e.g. someone deployed
 `--auth-lockout-threshold=1`). Fix the flag in the same maintenance window, or
@@ -643,7 +646,7 @@ until `--auth-lockout-window-secs` passes (audit: `auth.mfa.lockout.applied`, th
 1. **Wait the window** (default 900 s): zero risk.
 2. **Another administrator**, or an admin API/MCP token **minted beforehand** (you cannot mint one
    while locked out): `POST /api/v1/users/{name}/unlock` or the MCP `unlock_account` tool (clears the
-   password lock and the MFA lock in one statement).
+   password locks (account and every address) and the MFA lock in one transaction).
 3. **Host CLI**: `yuzu-server --break-glass-arm` resets the lock, but ONLY for the configured
    break-glass user; `yuzu-server --mfa-reset <user>` removes the factor (and the lock) and the user
    re-enrols.

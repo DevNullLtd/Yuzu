@@ -1054,6 +1054,8 @@ TEST_CASE("POST /login/mfa/enroll completes enforced enrollment: 200 + cookie + 
           "[pg][mfa][enroll][routes][auth_routes]") {
     AuthRoutesHarness h;
     h.cfg.mfa_enforcement = "required";
+    h.cfg.auth_lockout_threshold = 5;
+    h.sink.peer_addr = "198.51.100.8";
     auto step1 =
         h.sink.Post("/login", form({{"username", "alice"}, {"password", "alicepassword1"}}),
                     "application/x-www-form-urlencoded");
@@ -1069,6 +1071,16 @@ TEST_CASE("POST /login/mfa/enroll completes enforced enrollment: 200 + cookie + 
     REQUIRE(step2);
     CHECK(step2->status == 200);
     CHECK(step2->get_header_value("Set-Cookie").find("yuzu_session=") != std::string::npos);
+    {
+        // The enrolment's session mint recognises the source.
+        yuzu::server::pg::PgConn c{PQconnectdb(h.auth_db.dsn().c_str())};
+        yuzu::server::pg::PgResult r{
+            PQexec(c.get(), "SELECT source FROM auth.login_source_attempts "
+                            "WHERE known_at IS NOT NULL")};
+        REQUIRE(r.ok());
+        REQUIRE(PQntuples(r.get()) == 1);
+        CHECK(std::string(PQgetvalue(r.get(), 0, 0)) == "198.51.100.8");
+    }
     auto rbody = nlohmann::json::parse(step2->body);
     CHECK(rbody.at("status") == "ok");
     REQUIRE(rbody.contains("recovery_codes"));

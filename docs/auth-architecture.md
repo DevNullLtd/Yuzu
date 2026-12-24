@@ -375,6 +375,13 @@ Defaults T = 5 (source), A = 100 (account), up to 16 recognised addresses.
   decision: it reaches one account's bounded set of throttle rows. A forward
   database clock step ends locks early and makes an account forget its
   recognised addresses.
+- A source is recognised only while the password its sign-in verified is still
+  the account's, so a reset that commits during a sign-in is not undone.
+- A self-service password change forgets every source except the one making the
+  change, which stays recognised. An administrative reset forgets every one.
+- A success can lift a live account lock: it gives back that source's own
+  attempts, and the count can then be under the threshold again.
+- Every replica must run the same `--auth-lockout-*` and trusted-proxy settings.
 - Evicting a locked source row is harmless: its next attempts still count
   against the account threshold.
 
@@ -401,8 +408,8 @@ Defaults T = 5 (source), A = 100 (account), up to 16 recognised addresses.
   after the arming attempt's password failed, or with `lock stands` /
   `refund failed, lock stands` when it did not fail and the lock is still in
   force. `auth.lockout.cleared` when a success gave back earlier failures
-  (detail ends `scope=source source=<key>`), or on admin unlock and password
-  reset. A refused attempt is counted in the metric, **not** audited
+  (detail ends `scope=source source=<key>`, also when that success lifted the
+  account lock), or on admin unlock and password reset. A refused attempt is counted in the metric, **not** audited
   (flood amplification).
 - **Metrics**: `yuzu_auth_lockout_applied_total{scope}` and
   `yuzu_auth_lockout_blocked_total{scope}`, `scope` = `source` or `account`.
@@ -460,8 +467,9 @@ deleted (reset and self-change); `DELETE FROM session_store.sessions WHERE usern
 `SessionStore::invalidate_user` and `MfaDisableOwner`); the success audit row(s) via
 `AuditStore::log_in_txn` — `user.password_change` / `user.password_reset`
 (detail `sessions_revoked=N provisional_mfa_cleared=…`) and, for an admin reset
-of an account that had a lockout (`locked_until` set — even if the lock has
-since expired — or a non-zero failure count), `auth.lockout.cleared` (detail
+of an account that had a lockout, on the account or on any address
+(`locked_until` set — even if the lock has since expired — or a non-zero
+failure count), `auth.lockout.cleared` (detail
 `password_reset`); and LAST the `session_meta` write-generation bump (same
 helper file). An
 audit INSERT failure aborts everything → `503 audit_unavailable` +

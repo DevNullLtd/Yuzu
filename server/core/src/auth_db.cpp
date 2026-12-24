@@ -1603,15 +1603,18 @@ AuthDBError lock_wait_error(const pg::PgResult& res) {
 }
 
 /// Bound the lock wait and lock the account's row. `nullopt`: failed (`err` set). An empty
-/// string: no such active account.
+/// string: no such active account, or `pinned_hash` is no longer its password hash.
 std::optional<std::string> lock_user_row(PGconn* conn, const std::string& username,
-                                         AuthDBError& err) {
+                                         AuthDBError& err, const std::string* pinned_hash = nullptr) {
     if (!set_password_lock_wait(conn)) {
         err = AuthDBError::WriteFailed;
         return std::nullopt;
     }
-    pg::PgResult res = pg::exec_params(conn, auth_sql::kLockUserRowSql,
-                                       std::vector<std::string>{username});
+    pg::PgResult res =
+        pinned_hash ? pg::exec_params(conn, auth_sql::kLockUserRowByHashSql,
+                                      std::vector<std::string>{username, *pinned_hash})
+                    : pg::exec_params(conn, auth_sql::kLockUserRowSql,
+                                      std::vector<std::string>{username});
     if (res.status() != PGRES_TUPLES_OK) {
         err = lock_wait_error(res);
         return std::nullopt;
@@ -1630,8 +1633,6 @@ std::expected<void, AuthDBError> AuthDB::reactivate_user(const std::string& user
     // untouched).
     AuthDBError err = AuthDBError::WriteFailed;
     const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
-        if (!set_password_lock_wait(conn))
-            return false;
         // The UPDATE takes the users row lock the source-row delete needs.
         pg::PgResult res = pg::exec_params(
             conn,
@@ -1860,7 +1861,8 @@ AuthDB::refund_password_attempt(const std::string& username, const std::string& 
 }
 
 std::expected<void, AuthDBError> AuthDB::mark_source_known(const std::string& username,
-                                                           const std::string& source) {
+                                                           const std::string& source,
+                                                           const std::string& verified_hash_hex) {
     if (!is_valid_username(username))
         return std::unexpected(AuthDBError::InvalidUsername);
     // `unattributed` is one key shared by every request whose address could not be resolved.
@@ -1868,7 +1870,7 @@ std::expected<void, AuthDBError> AuthDB::mark_source_known(const std::string& us
         return {};
     AuthDBError err = AuthDBError::StoreBusy;
     const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
-        const auto user_id = lock_user_row(conn, username, err);
+        const auto user_id = lock_user_row(conn, username, err, &verified_hash_hex);
         if (!user_id)
             return false;
         if (user_id->empty())
@@ -1893,13 +1895,10 @@ std::expected<void, AuthDBError> AuthDB::clear_failed_logins(const std::string& 
         return std::unexpected(AuthDBError::InvalidUsername);
     }
     // Plain single acquire: no #2396 retry (see
-    // acquire_with_retry SCOPE). clear_failed_logins fails OPEN at the caller,
-    // so a blip here is logged and the login proceeds — nothing to ride out.
+    // acquire_with_retry SCOPE).
     AuthDBError err = AuthDBError::StoreBusy;
     const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
         err = AuthDBError::WriteFailed;
-        if (!set_password_lock_wait(conn))
-            return false;
         pg::PgResult res = pg::exec_params(
             conn,
             "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, "

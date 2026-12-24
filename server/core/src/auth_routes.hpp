@@ -171,6 +171,9 @@ struct PasswordCheckResult {
     /// (`create_local_session`) and a self-change CAS carry forward. Credential
     /// material: never log, audit, or serialise it.
     std::string verified_hash_hex;
+    /// kVerified only: the client key this attempt was counted against; empty when lockout
+    /// does not count the attempt. A self-change keeps this source recognised.
+    std::string source{};
 };
 
 /// Per-call knobs for `verify_password_with_lockout`. The defaults are the
@@ -1716,7 +1719,8 @@ private:
 
     /// #10879: recognise this request's source for `username` once a password sign-in has
     /// minted a session, so the account threshold does not refuse it. Set-and-proceed.
-    void mark_login_source_known(const std::string& username, const httplib::Request& req);
+    void mark_login_source_known(const std::string& username, const std::string& verified_hash_hex,
+                                 const httplib::Request& req);
 };
 
 } // namespace yuzu::server

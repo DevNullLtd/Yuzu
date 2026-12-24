@@ -59,13 +59,15 @@ inline constexpr std::string_view kActiveLocalAdminPredicate = "role = 'admin' A
 /// Returns whether a deleted row carried a failure or a lock, or `nullopt` on a statement
 /// failure (`err` set; the caller must abort the transaction).
 inline std::optional<bool> delete_source_rows_in_txn(PGconn* c, const std::string& username,
-                                                     std::string& err) {
+                                                     std::string& err,
+                                                     const std::string& keep = {}) {
+    // `keep` names one source to leave in place; empty keeps none (no stored source is empty).
     pg::PgResult r = pg::exec_params(
         c,
         "DELETE FROM auth.login_source_attempts "
-        "WHERE user_id = (SELECT id FROM auth.users WHERE username = $1) "
+        "WHERE user_id = (SELECT id FROM auth.users WHERE username = $1) AND source <> $2 "
         "RETURNING (failed_count > 0 OR locked_until IS NOT NULL)",
-        std::vector<std::string>{username});
+        std::vector<std::string>{username, keep});
     if (r.status() != PGRES_TUPLES_OK) {
         err = PQerrorMessage(c);
         return std::nullopt;
@@ -81,7 +83,7 @@ inline bool unlock_source_rows_in_txn(PGconn* c, const std::string& username, st
     pg::PgResult r = pg::exec_params(
         c,
         "UPDATE auth.login_source_attempts SET failed_count = 0, locked_until = NULL "
-        "WHERE user_id = (SELECT id FROM auth.users WHERE username = $1)",
+        "WHERE user_id = (SELECT id FROM auth.users WHERE username = $1 AND is_active = TRUE)",
         std::vector<std::string>{username});
     if (r.status() != PGRES_COMMAND_OK) {
         err = PQerrorMessage(c);
@@ -298,14 +300,15 @@ inline constexpr const char* kLockUserRowSql =
 /// $5 window secs, $6 recognised-address life in days.
 ///
 /// It reads both tiers, decides, writes both and evicts, with no branching in the client.
-/// Refused (nothing written): this source is locked, or the account is locked and the source is
+/// Refused (no counter or lock written): this source is locked, or the account is locked and the source is
 /// not recognised. Admitted: both counters go up. Each restarts at 1 when its lock has expired
 /// or its last attempt is older than the window (a live account lock never restarts and is
 /// never extended), and arms its lock (DB `now()`, #3715) when it reaches its threshold.
 ///
 /// Eviction keeps the newest $4 unrecognised rows of the account (this source included),
 /// deleting at most 64 per call. With at most 16 recognised rows (`kTrimKnownSourcesSql`) an
-/// account holds at most $4 + 16 rows. Evicting a locked source is harmless: its next attempts
+/// account holds at most $4 + 16 rows (after $4 is lowered, the excess drains over the next
+/// attempts). Evicting a locked source is harmless: its next attempts
 /// still count against the account threshold.
 ///
 /// Every attempt, admitted or refused, also deletes this account's rows whose newest timestamp
@@ -395,6 +398,21 @@ inline constexpr const char* kMarkKnownSourceSql =
     "INSERT INTO auth.login_source_attempts (user_id, source, known_at) "
     "VALUES ($1::bigint, $2, now()) "
     "ON CONFLICT (user_id, source) DO UPDATE SET known_at = now()";
+
+/// #10879: $1 username, $2 stored password hash. The users row lock, taken only while that
+/// hash is still the account's: a waiter on a password write re-checks it and gets no row.
+inline constexpr const char* kLockUserRowByHashSql =
+    "SELECT id FROM auth.users WHERE username = $1 AND is_active = TRUE "
+    "AND password_hash = $2 FOR UPDATE";
+
+/// #10879: the source a self-service password change came from stays recognised, with no
+/// count and no lock. $1 username, $2 source key. Run under the users row lock.
+inline constexpr const char* kKeepSourceSql =
+    "INSERT INTO auth.login_source_attempts (user_id, source, known_at) "
+    "SELECT id, $2, now() FROM auth.users WHERE username = $1 "
+    "ON CONFLICT (user_id, source) DO UPDATE SET known_at = now(), failed_count = 0, "
+    "  locked_until = NULL "
+    "RETURNING user_id";
 
 /// #10879: keep the newest $2 recognised sources of account $1.
 inline constexpr const char* kTrimKnownSourcesSql =

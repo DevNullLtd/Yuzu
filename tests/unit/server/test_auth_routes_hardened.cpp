@@ -334,6 +334,31 @@ TEST_CASE("sso-only: a non-break-glass user is rejected even while another is ar
     CHECK(h.count_audits("auth.local_disabled") == 0);
 }
 
+TEST_CASE("sso-only: a completed break-glass sign-in writes no source row",
+          "[pg][auth][hardened][routes][lockout]") {
+    HardenedHarness h("sso-only", "admin");
+    h.cfg.auth_lockout_threshold = 3;
+    const auto secret = h.enroll_mfa("admin");
+    h.arm("admin");
+    h.sink.peer_addr = "198.51.100.6";
+    auto res = h.sink.Post("/login", form({{"username", "admin"}, {"password", "adminpassword1"}}),
+                           kFormCt);
+    REQUIRE(res);
+    REQUIRE(res->status == 202);
+    const auto pending = nlohmann::json::parse(res->body).at("mfa_pending_token").get<std::string>();
+    auto step2 = h.sink.Post("/login/mfa",
+                             form({{"mfa_pending_token", pending},
+                                   {"code", HardenedHarness::totp_next(secret)}}),
+                             kFormCt);
+    REQUIRE(step2);
+    REQUIRE(step2->status == 200);
+    yuzu::server::pg::PgConn c{PQconnectdb(h.auth_db.dsn().c_str())};
+    yuzu::server::pg::PgResult r{
+        PQexec(c.get(), "SELECT count(*) FROM auth.login_source_attempts")};
+    REQUIRE(r.ok());
+    CHECK(std::string(PQgetvalue(r.get(), 0, 0)) == "0");
+}
+
 TEST_CASE("sso-only: armed break-glass user WITHOUT MFA is HARD-DENIED, not offered enrollment",
           "[pg][auth][hardened][routes]") {
     // Governance UP-1 (BLOCKING fix). The boot guard normally refuses to start

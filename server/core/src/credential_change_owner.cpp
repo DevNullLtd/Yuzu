@@ -19,6 +19,7 @@
 #include <yuzu/server/auth_db.hpp> // is_valid_username / is_valid_principal / kProvisioningSourceLocal
 
 #include "auth_db_sql_helpers.hpp"
+#include "client_key.hpp"
 
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>
@@ -176,13 +177,33 @@ CredentialChangeOutcome CredentialChangeOwner::commit(const CredentialChangeRequ
                 return false;
             }
 
-            // A rotated credential forgets every source: its count, lock and recognition
-            // (#10879). Under the row lock taken in (a).
+            // A rotated credential forgets sources: their counts, locks and recognition
+            // (#10879). A self-change keeps the source making it, so an owner is not refused
+            // under an account lock at the next sign-in. Under the row lock taken in (a).
+            const std::string keep =
+                self && req.keep_source != client_key::kUnattributed ? req.keep_source
+                                                                     : std::string{};
             const auto source_locked =
-                auth_sql::delete_source_rows_in_txn(c, req.username, err);
+                auth_sql::delete_source_rows_in_txn(c, req.username, err, keep);
             if (!source_locked)
                 return false;
             was_locked = was_locked || *source_locked;
+            if (!keep.empty()) {
+                pg::PgResult kept = pg::exec_params(c, auth_sql::kKeepSourceSql,
+                                                    std::vector<std::string>{req.username, keep});
+                if (kept.status() != PGRES_TUPLES_OK || PQntuples(kept.get()) != 1) {
+                    err = PQerrorMessage(c);
+                    return false;
+                }
+                pg::PgResult trim = pg::exec_params(
+                    c, auth_sql::kTrimKnownSourcesSql,
+                    std::vector<std::string>{text_col(kept.get(), 0, 0),
+                                             std::to_string(AuthDB::kKnownSourcesPerUser)});
+                if (trim.status() != PGRES_COMMAND_OK) {
+                    err = PQerrorMessage(c);
+                    return false;
+                }
+            }
 
             // c. Every session of the account, durably (the count feeds the
             //    audit detail). The generation bump is NOT here — see e.

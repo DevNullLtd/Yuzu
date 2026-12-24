@@ -1275,6 +1275,34 @@ TEST_CASE("password routes: self change for an account with no row answers wrong
     CHECK(h.has_audit("user.password_change", "denied", "wrong_current"));
 }
 
+TEST_CASE("password routes: self change keeps only the source making it recognised",
+          "[pg][rest][password][lockout]") {
+    PasswordRoutesHarness h(/*lockout_threshold=*/3);
+    h.wire();
+    h.seed("alice", kOld, Role::admin);
+    auto mine = h.auth_mgr.authenticate("alice", kOld);
+    REQUIRE(mine.has_value());
+    REQUIRE(h.db->mark_source_known("alice", "elsewhere", h.db->get_user("alice")->hash_hex)
+                .has_value());
+    for (int i = 0; i < 3; ++i)
+        REQUIRE(h.db->reserve_password_attempt("alice", "guesser", {3, 100, 3600}).has_value());
+
+    h.sink.peer_addr = "198.51.100.9";
+    auto res = h.change_with_cookie(*mine, kOld, kNew);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+
+    yuzu::server::pg::PgConn c{PQconnectdb(h.db.dsn().c_str())};
+    yuzu::server::pg::PgResult r{PQexec(
+        c.get(), "SELECT string_agg(source || ':' || failed_count || ':' || "
+                 "(known_at IS NOT NULL)::text, ',') FROM auth.login_source_attempts")};
+    REQUIRE(r.ok());
+    CHECK(std::string(PQgetvalue(r.get(), 0, 0)) == "198.51.100.9:0:true");
+    // Under an account lock the source that made the change is still admitted.
+    REQUIRE(h.db->reserve_password_attempt("alice", "stranger", {1, 1, 3600}).has_value());
+    CHECK(h.db->reserve_password_attempt("alice", "198.51.100.9", {1, 1, 3600})->reserved);
+}
+
 TEST_CASE("password routes: under sso-only a DISARMED break-glass session cannot guess or lock",
           "[pg][rest][password][lockout]") {
     // #5342 Gate 7 (C8): the self route runs /login's sso-only gate. Arm,
@@ -1374,7 +1402,8 @@ TEST_CASE("password routes: admin reset forgets every source address, and one lo
     h.wire();
     h.as_admin();
     h.seed("lena", kOld, Role::user);
-    REQUIRE(h.db->mark_source_known("lena", "home").has_value());
+    REQUIRE(h.db->mark_source_known("lena", "home", h.db->get_user("lena")->hash_hex)
+                .has_value());
     for (int i = 0; i < 3; ++i)
         REQUIRE(h.db->reserve_password_attempt("lena", "A", {3, 100, 3600}).has_value());
     REQUIRE_FALSE(h.db->lockout_status("lena")->locked);

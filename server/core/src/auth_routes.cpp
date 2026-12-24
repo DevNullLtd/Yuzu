@@ -2744,7 +2744,8 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
                        {{"source_ip", req.remote_addr}, {"username", username}});
         }
     }
-    return {PasswordCheckOutcome::kVerified, verified->role, std::move(verified->hash_hex)};
+    return {PasswordCheckOutcome::kVerified, verified->role, std::move(verified->hash_hex),
+            lockout_active ? source : std::string{}};
 }
 
 void AuthRoutes::count_budget_refusal(const std::string& route, const char* cls,
@@ -2806,6 +2807,7 @@ void AuthRoutes::refuse_pbkdf2_busy(httplib::Response& res) {
 }
 
 void AuthRoutes::mark_login_source_known(const std::string& username,
+                                         const std::string& verified_hash_hex,
                                          const httplib::Request& req) {
     // The sso-only break-glass account keeps no lockout state in either tier.
     const bool exempt = cfg_.auth_mode == "sso-only" && !cfg_.break_glass_user.empty() &&
@@ -2814,7 +2816,7 @@ void AuthRoutes::mark_login_source_known(const std::string& username,
     if (cfg_.auth_lockout_threshold <= 0 || exempt || !db)
         return;
     const auto source = client_key::resolve_login_client_key(req, client_key_cfg_).key;
-    if (auto r = db->mark_source_known(username, source); !r) {
+    if (auto r = db->mark_source_known(username, source, verified_hash_hex); !r) {
         spdlog::warn("mark_source_known failed for '{}': error={} - this source stays "
                      "unrecognised",
                      ::yuzu::log_key_token(username), static_cast<int>(r.error()));
@@ -3796,7 +3798,7 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
                 }
                 return;
             }
-            mark_login_source_known(username, req);
+            mark_login_source_known(username, verified_hash_hex, req);
             res.set_header("Set-Cookie", "yuzu_session=" + token + session_cookie_attrs());
             res.set_content(R"({"status":"ok"})", "application/json");
             // Mint-time audit row uses the explicit-principal helper —
@@ -4287,7 +4289,7 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             }
             return;
         }
-        mark_login_source_known(entry.username, req);
+        mark_login_source_known(entry.username, entry.hash_hex, req);
         res.set_header("Set-Cookie", "yuzu_session=" + token + session_cookie_attrs());
         res.set_content(R"({"status":"ok"})", "application/json");
         // Canonical auth.login row so SIEM queries that key on it for
@@ -4624,7 +4626,7 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             }
             return;
         }
-        mark_login_source_known(entry.username, req);
+        mark_login_source_known(entry.username, entry.hash_hex, req);
         res.set_header("Set-Cookie", "yuzu_session=" + token + session_cookie_attrs());
         nlohmann::json body = {{"status", "ok"}, {"recovery_codes", recovery_codes}};
         res.set_content(body.dump(), "application/json");
