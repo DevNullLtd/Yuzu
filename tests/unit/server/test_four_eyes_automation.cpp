@@ -35,6 +35,19 @@ TEST_CASE("four_eyes_automation_refusal: the mode x pair matrix over the shipped
     CHECK(four_eyes_automation_refusal(r, "power_health", "set_power_plan",
                                        FourEyesMode::StateUnknown) ==
           Reason::FourEyesStateUnknown);
+    // The two pairs /auto Deploy sends (PR #10923 review): both change a device, so the Deploy
+    // hold (deployment_engine's four_eyes_hold) and the send-time chokepoint refuse them alike.
+    for (const char* action : {"stage", "execute_staged"}) {
+        INFO("content_dist." << action);
+        CHECK_FALSE(four_eyes_automation_refusal(r, "content_dist", action,
+                                                 FourEyesMode::NotEnforcing)
+                        .has_value());
+        CHECK(four_eyes_automation_refusal(r, "content_dist", action, FourEyesMode::Enforcing) ==
+              Reason::SecondPersonRequired);
+        CHECK(four_eyes_automation_refusal(r, "content_dist", action,
+                                           FourEyesMode::StateUnknown) ==
+              Reason::FourEyesStateUnknown);
+    }
     // A read-only pair is never refused.
     for (const auto mode :
          {FourEyesMode::NotEnforcing, FourEyesMode::Enforcing, FourEyesMode::StateUnknown})
