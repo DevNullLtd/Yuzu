@@ -21595,21 +21595,43 @@ private:
                                       "continuing");
                     }
                 }
-                // Outbound request retention (PR 1.10): ended requests 30 days after they ended,
-                // then their dedup tombstones 30 days after the row went. Hourly, on its own tick
-                // constant. Each drain repeats a pass that deleted a full cap, at most
-                // kPruneDrainPasses times; any other result (under the cap, a decline, an error)
-                // ends it until the next hour. ReplicaSafe, no leader_gate call: the guard's
+                // Outbound request retention: the variables of an ended request are dropped 30
+                // days after it ended, the row and its attempt records are deleted 180 days after
+                // it ended, then its dedup tombstone is deleted 30 days after the row went.
+                // Hourly, on its own tick constant, in that order (payload, request, tombstone).
+                // Each drain repeats a pass that changed a full cap and ends at the first of: a
+                // result that is not a full cap (under the cap, a decline, an error), a stop
+                // request, kPruneDrainPasses statements, or kPruneDrainBudget spent, counted on a
+                // steady clock from the drain's own first statement. What a drain leaves is
+                // taken on the next hour. ReplicaSafe, no leader_gate call: the guard's
                 // advisory lock lets one replica win a tick. stop() joins this thread before it
-                // resets the retention object, and a stop request ends a drain.
+                // resets the retention object.
                 constexpr int kOutboundRetentionPruneEveryNTicks = 60; // ~1h at 60s/tick
                 if (outbound_request_retention_ &&
                     !stop_requested_.load(std::memory_order_acquire) &&
                     tick % kOutboundRetentionPruneEveryNTicks == 1) {
                     try {
                         YUZU_ASSERT_BACKGROUND_JOB("outbound_request_store.run_retention_prune");
-                        for (int drain = 0; drain < outbound::kPruneDrainPasses &&
-                                            !stop_requested_.load(std::memory_order_acquire);
+                        const auto payload_drain_start = std::chrono::steady_clock::now();
+                        for (int drain = 0;
+                             drain < outbound::kPruneDrainPasses &&
+                             !stop_requested_.load(std::memory_order_acquire) &&
+                             !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
+                                                           payload_drain_start);
+                             ++drain) {
+                            const int dropped = outbound_request_retention_->run_payload_pass();
+                            if (dropped < 0)
+                                spdlog::warn("outbound payload drop did not run (store not open "
+                                             "or the pass failed); retrying next hour");
+                            if (dropped != outbound::kPayloadDropCapPerPass)
+                                break;
+                        }
+                        const auto request_drain_start = std::chrono::steady_clock::now();
+                        for (int drain = 0;
+                             drain < outbound::kPruneDrainPasses &&
+                             !stop_requested_.load(std::memory_order_acquire) &&
+                             !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
+                                                           request_drain_start);
                              ++drain) {
                             const int pruned = outbound_request_retention_->run_request_pass();
                             if (pruned < 0)
@@ -21618,8 +21640,15 @@ private:
                             if (pruned != outbound::kRowPruneCapPerPass)
                                 break;
                         }
-                        for (int drain = 0; drain < outbound::kPruneDrainPasses &&
-                                            !stop_requested_.load(std::memory_order_acquire);
+                        // The store's depth gauges are read once per drain, here, when the
+                        // drain deleted rows.
+                        outbound_request_retention_->finish_request_drain();
+                        const auto tombstone_drain_start = std::chrono::steady_clock::now();
+                        for (int drain = 0;
+                             drain < outbound::kPruneDrainPasses &&
+                             !stop_requested_.load(std::memory_order_acquire) &&
+                             !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
+                                                           tombstone_drain_start);
                              ++drain) {
                             const int pruned = outbound_request_retention_->run_tombstone_pass();
                             if (pruned < 0)
@@ -22957,7 +22986,8 @@ private:
                         }
 
                         // 2g2) outbound liveness gauges (PR 1.9, PR 1.12): the depth and byte
-                        // gauges, the needs_resolution count and oldest age, and the oldest due
+                        // gauges, the needs_resolution count and oldest age, the count of ended
+                        // requests whose variables are overdue for removal, and the oldest due
                         // age, all read-only and set on this replica only (a gauge, no write, no
                         // claim). Every operator action refreshes some of them too; this keeps
                         // them current while nothing changes. ~30 seconds at 2s/tick.

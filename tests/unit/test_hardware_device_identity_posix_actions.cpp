@@ -175,6 +175,23 @@ TEST_CASE("hardware plugin: model reads a real non-sentinel sysctlbyname value",
     CHECK(result.captured.find("model|unknown") == std::string::npos);
 }
 
+TEST_CASE("hardware plugin: model_name equals the real sysctlbyname hw.model value",
+          "[hardware][macos][posix_actions]") {
+    auto plugin = load_plugin("hardware");
+    if (!plugin) {
+        WARN("hardware plugin library not found -- skipping");
+        return;
+    }
+    char model[256] = {};
+    std::size_t len = sizeof model;
+    REQUIRE(::sysctlbyname("hw.model", model, &len, nullptr, 0) == 0);
+    yuzu::agent::LocalDispatcher dispatcher;
+    auto result = dispatcher.run(plugin->descriptor, "model_name");
+    CHECK(result.rc == 0);
+    CHECK(result.captured.find("model_name|" + std::string{model} + "|sysctl") != std::string::npos);
+    CHECK(result.captured.find("status|model_name|supported|-") != std::string::npos);
+}
+
 TEST_CASE("hardware plugin: processors reads real sysctlbyname CPU data",
           "[hardware][macos][posix_actions]") {
     auto plugin = load_plugin("hardware");

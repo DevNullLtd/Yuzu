@@ -81,7 +81,7 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
   nothing was sent; reclaim is conservative (an attempt row means a send may have started).
 - **Per-attempt audit rows are not throttled** (only the pre-send holds are). Under a long vendor
   outage this writes a `send_intent` row, an outcome row and an `attempt` row per retry; attempt
-  rows are deleted with their request by the retention prune, 30 days after the request ended
+  rows are deleted with their request by the retention prune, 180 days after the request ended
   (see ADR-0078, "Update: retention").
 - **The decrypt-failure audit row is throttled per detail** (5 minutes) by the sender hook, while
   ADR-0010 Decision 3 audits every decrypt failure. The counters are not throttled. See the note in

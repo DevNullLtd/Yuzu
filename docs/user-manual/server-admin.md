@@ -7216,20 +7216,19 @@ The same file can carry `YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL` (second
 the boot-time opt-in for the Windows Registry spark mechanism's rename check. A malformed or out-of-range value (negative, above
 86400, non-numeric, or with a trailing `#` comment, which `EnvironmentFile=` does not strip) stops the agent at start on every OS,
 including where the setting is ignored, and `--spark-disable` does not bypass that validation. Enabling it re-opens every watched
-registry key every interval, duplicates the held handle and reads canonical names (a watch whose target key does not exist yet
+registry key every interval and reads canonical names (a watch whose target key does not exist yet
 holds its nearest existing ancestor and re-walks the path instead, one open per level). A check registers no change
-notification on the key it opens. Measured on one box (Windows 11 build 26100.2605, 2026-12-20, a debug build of the agent core,
+notification on the key it opens. Measured on the code of PR #10845 (dev 7f125aabfa carries it; the audit-run record measured 7.6 again on dev itself), where every verification opens the key by path and a periodic check also duplicates the held handle, on one box (Windows 11 build 26100.2605, 2026-12-20, a debug build of the agent core,
 measured by the author, one run per case, with an audit rule for the Notify right only on the root of a scratch hive, 10 watches
 at depth 8, a 5 second interval, 60 checks): a check that succeeds and leaves the watch where it is wrote 0 Security-log records
-with Registry auditing alone (1 before #9604 for a healthy watch; 7 for a watch whose target key does not exist yet (it holds the
+with Registry auditing alone (1 on dev 553604cdec, the merge of PR #10632, for a healthy watch; 7 for a watch whose target key does not exist yet (it holds the
 nearest existing ancestor)) and 7.6 with Handle Manipulation also on (per check about 1 open (4656), 3.8 closes (4658) and 2.8
-duplicate-handle records (4690), and no 4663; 8.6 before #9604 for a healthy watch, 38.6 for an Ancestor-mode watch). A check of a watch whose chain is partial that repaired it wrote 6 (38.6
-with Handle Manipulation), and an event verification of the chain 7 (41.3), because both reinstall the chain (a periodic check
+duplicate-handle records (4690), and no 4663; 8.6 on dev 553604cdec for a healthy watch, 38.6 for an Ancestor-mode watch). A periodic check of this build does not duplicate the held handle: the same cell measured 0 and 4.0 on it (same box and rig, three runs). A check of a watch whose chain is partial that repaired it wrote 6 (38.6
+with Handle Manipulation), and an event verification of the chain that runs by path 7.2 (41.3) (both on the code of PR #10845, not repeated on this build), because both reinstall the chain (an event verification answered by the held check, see the Registry paragraph linked below, opens nothing and wrote 0 records in the one case measured, 60 of 60 verifications with Registry auditing alone and with Handle Manipulation also on (same box and rig, three runs, a Notify-only audit rule); one it cannot answer falls through to the by-path verification at the by-path cost above) (a periodic check
 repairs a partial chain at every check for a transient, stale or install-failed chain, and for a permanent cause (an ancestor refused,
 absent or unreadable, a registration error that is not a resource error, a path too deep) only while the
-watch's warning is unclaimed, so once, usually at the first check, and a chain whose armed nodes have no wait is repaired at every check whatever its cause: one run of 46 s on the same box measured 6 records at that
-check (repair count inferred) and 0 at every later one with Registry auditing alone, and 38.6 then 7.6 with Handle Manipulation also on, the later figures
-equal to a healthy watch's; the every-check cases are by construction from the code, not measured). After that one repair a
+watch's warning is unclaimed, so once, usually at the first check, and a chain whose armed nodes have no wait is repaired at every check whatever its cause: one run of 46 s on the same box on the repair-once build 562f88d685 measured 6 records at that
+check (repair count inferred) and 0 at every later one with Registry auditing alone, and 38.6 then 7.6 with Handle Manipulation also on; the every-check cases are by construction from the code, not measured). After that one repair a
 periodic check does not retry a permanent partial chain: if the cause clears, only an event verification, a fire of the watched key, the retry after a fault, a
 move of the shelter, a fresh watch (the rule pushed again) or an agent restart re-arms it (see the Registry paragraph linked below). A check that finds a
 moved shelter or an appeared target re-establishes the watch (which opens and registers and so writes events), and a check that
@@ -7240,10 +7239,10 @@ build; leave it at `0` where SACLs audit object access. With it on, three checks
 succeeds also opens the key a second time to confirm its name (derived from the 2026-12-13 per-operation measurement of an open,
 name read and close, and still not measured on this code for this second open: no event with Registry auditing alone, about four
 with Handle Manipulation on; the same per-operation derivation put a whole periodic check at about four with Handle Manipulation,
-and a periodic check then measured 7.6 (it also duplicates the held handle), so about four is a derivation, not an estimate of the
+and a periodic check on dev 7f125aabfa measured 7.6 (it also duplicated the held handle), so about four is a derivation, not an estimate of the
 measured cost); with it off there is no second open, only one name read per establishment on the handle already held: read
 [the Registry paragraph](guaranteed-state.md#sparkengine--the-next-generation-detection-engine-observe-only) first. The mechanism is not
-enabled in production. Rollback is to unset the variable (or set it to `0`) and restart the agent: nothing is persisted.
+enabled in production. Each watched path of K components holds about 2K+1 handles with the chain on (about 13 at depth 6, derived from the code): to watch the cost, sample the agent process's Handle Count and Pool Paged Bytes in Performance Monitor. Rollback is to unset the variable (or set it to `0`) and restart the agent: nothing is persisted.
 
 **Installation:**
 
