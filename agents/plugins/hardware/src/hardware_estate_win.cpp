@@ -21,9 +21,10 @@
  *     win_rsmb.hpp.
  * No DeviceIoControl is used anywhere here.
  *
- * PRIVILEGE. All four reads were measured readable by an unprivileged account (RSMB, the
- * MachineGuid value, and the Win32_PageFile* classes, run under a non-admin NT SERVICE virtual
- * account; the capture is docs/samples/windows.txt).
+ * PRIVILEGE. The chassis, baseboard, machine_id and swap reads were measured readable by an
+ * unprivileged account (RSMB, the MachineGuid value, and the Win32_PageFile* classes, run under a
+ * non-admin NT SERVICE virtual account; the capture is docs/samples/windows.txt). model_name reads
+ * the same RSMB table as chassis.
  * A refusal on another host is reported `permission_denied`, never as an absent value.
  */
 #ifdef _WIN32
@@ -91,7 +92,14 @@ Report smbios_leg(Kind kind) {
         return rsmb_failure_report(RsmbFailure::size_race, 0);
     }
     const auto table = yuzu::shared::smbios::parse_rsmb(read.bytes);
-    return kind == Kind::chassis ? chassis_report(table) : baseboard_report(table);
+    switch (kind) {
+    case Kind::chassis:
+        return chassis_report(table);
+    case Kind::model_name:
+        return model_name_report(table);
+    default:
+        return baseboard_report(table);
+    }
 }
 
 MachineIdRead read_machine_guid() {
@@ -171,6 +179,7 @@ Report build(Kind kind) {
     switch (kind) {
     case Kind::chassis:
     case Kind::baseboard:
+    case Kind::model_name:
         return smbios_leg(kind);
     case Kind::machine_id:
         return machine_id_report(read_machine_guid());

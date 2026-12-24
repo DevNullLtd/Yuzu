@@ -477,7 +477,8 @@ TEST_CASE("parse_cpuinfo: a non-x86 cpuinfo keeps the single-row shape (characte
                               "processor\t: 1\nBogoMIPS\t: 50.00\nmodel name\t: ARMv8 Processor rev 4 (v8l)\n";
     const auto rows = build_cpu_rows(named, [](const std::string&) { return std::string{}; }, {});
     REQUIRE(rows.size() == 1);
-    CHECK(rows[0] == "cpu|0|ARMv8 Processor rev 4 (v8l)|0|0|0|-|-");
+    // no clock source: the cell is `-`, never 0
+    CHECK(rows[0] == "cpu|0|ARMv8 Processor rev 4 (v8l)|0|0|-|-|-");
     // No model name, cores, siblings or stepping: nothing to report, the caller writes the sentinel.
     CHECK(parse_cpuinfo("processor\t: 0\nBogoMIPS\t: 50.00\nFeatures\t: fp asimd\n").empty());
     CHECK(parse_cpuinfo("").empty());
