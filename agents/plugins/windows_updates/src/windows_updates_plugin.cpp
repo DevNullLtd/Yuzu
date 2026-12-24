@@ -199,9 +199,11 @@ using BStrGuard = std::unique_ptr<std::remove_pointer_t<BSTR>, decltype(&::SysFr
 
 // ── installed action ───────────────────────────────────────────────────────
 
-/// Writes the rows of an `installed` answer and its status, one path for every OS.
+/// Writes the rows of an `installed` answer and its status, one path for every OS. An answer that is
+/// OK and complete sets no status.
 void write_installed(yuzu::CommandContext& ctx, const yuzu::windows_updates::InstalledAnswer& answer) {
-    if (answer.report_status)
+    if (answer.status != YUZU_RESULT_STATUS_OK ||
+        answer.completeness != YUZU_RESULT_COMPLETENESS_FULL)
         ctx.set_result_status(answer.status, answer.completeness, answer.provenance);
     for (const auto& line : answer.lines)
         ctx.write_output(line);

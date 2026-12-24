@@ -281,7 +281,6 @@ struct QfeRead {
 }
 
 struct InstalledAnswer {
-    bool report_status{false}; ///< false: OK and complete, nothing to set
     YuzuResultStatus status{YUZU_RESULT_STATUS_OK};
     YuzuResultCompleteness completeness{YUZU_RESULT_COMPLETENESS_FULL};
     std::string provenance;
@@ -308,7 +307,6 @@ struct InstalledAnswer {
         const bool neither_came_up =
             history.status == yuzu::agent::BoundedStatus::Completed &&
             classify_wmi_error(*qfe.error).status == YUZU_RESULT_STATUS_UNAVAILABLE;
-        out.report_status = true;
         out.status = neither_came_up ? YUZU_RESULT_STATUS_UNAVAILABLE
                                      : YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
@@ -336,17 +334,14 @@ struct InstalledAnswer {
     }
 
     if (history_failed || qfe.error) {
-        out.report_status = true;
         out.status = YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = history_failed ? history_error : qfe_error;
     } else if (history.truncated) {
-        out.report_status = true;
         out.status = YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = "windows_updates:wua_history:row_cap";
     } else if (qfe.truncated) {
-        out.report_status = true;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = "wmi_bounded:row_cap_truncated";
     }
@@ -419,13 +414,11 @@ struct UpdateRow {
             ? std::format("pkgdb:{}", yuzu::agent::bounded_cause(read.status))
             : read.failure;
     if (!failure.empty()) {
-        out.report_status = true;
         out.status = YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = "windows_updates:" + failure;
         out.lines.push_back(installed_sentinel("package", "package database unavailable: " + failure));
     } else if (read.ecosystem != "dpkg" && read.ecosystem != "rpm") {
-        out.report_status = true;
         out.status = YUZU_RESULT_STATUS_UNAVAILABLE;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = "windows_updates:pkgdb:no_database";
@@ -592,7 +585,6 @@ inline constexpr std::size_t kMaxInstallHistoryRows = 2000;
                                                             const std::vector<std::string>& lines) {
     InstalledAnswer out;
     const auto fail = [&out](std::string provenance) {
-        out.report_status = true;
         out.status = YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.lines.push_back(installed_sentinel("update", "install history unavailable: " + provenance));
@@ -613,7 +605,6 @@ inline constexpr std::size_t kMaxInstallHistoryRows = 2000;
         return out;
     }
     if (parsed->truncated) {
-        out.report_status = true;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = "windows_updates:install_history:row_cap";
     }

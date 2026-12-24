@@ -237,6 +237,12 @@ using yuzu::agent::win::UpdateHistoryEntry;
 using yuzu::agent::win::UpdateHistoryRead;
 using yuzu::agent::win::UpdateHistoryStage;
 
+/// An answer that is OK and complete, so the plugin sets no status for it.
+void check_plain(const InstalledAnswer& a) {
+    CHECK(a.status == YUZU_RESULT_STATUS_OK);
+    CHECK(a.completeness == YUZU_RESULT_COMPLETENESS_FULL);
+}
+
 // 46357 = 2026-12-01 in OLE days; operation 1 = installation, result 2 = succeeded.
 UpdateHistoryEntry entry(std::string title, std::string id, double date = 46357.5,
                          std::uint32_t op = 1, std::uint32_t result = 2) {
@@ -289,7 +295,7 @@ TEST_CASE("installed_answer_windows: a QFE row whose KB the history carries is d
     const auto a = installed_answer_windows(
         history_of({entry("Update (KB1)", "id-1")}),
         qfe_of({HotfixRow{"kb1", "Update", "9/1/2026"}, HotfixRow{"KB2", "Security Update", "9/2/2026"}}));
-    CHECK_FALSE(a.report_status);
+    check_plain(a);
     REQUIRE(a.lines.size() == 2);
     CHECK(a.lines[0] == "update|KB1|Update (KB1)|2026-12-01T12:00:00Z|wua_history");
     CHECK(a.lines[1] == "update|KB2|Security Update|2026-09-02|qfe");
@@ -300,7 +306,6 @@ TEST_CASE("installed_answer_windows: one failed source keeps the other's rows an
     const auto hist_down = installed_answer_windows(
         history_failed(UpdateHistoryStage::query, static_cast<std::int32_t>(0x80070005u)),
         qfe_of({HotfixRow{"KB2", "Security Update", "9/2/2026"}}));
-    CHECK(hist_down.report_status);
     CHECK(hist_down.status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(hist_down.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     CHECK(hist_down.provenance == "windows_updates:wua_history:query_hresult_80070005");
@@ -369,7 +374,6 @@ TEST_CASE("installed_answer_windows: a history cut at its cap is CONSTRAINED and
     auto cut = history_of({entry("Update (KB1)", "id-1")});
     cut.truncated = true;
     const auto a = installed_answer_windows(cut, qfe_of({}));
-    CHECK(a.report_status);
     CHECK(a.status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(a.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     CHECK(a.provenance == "windows_updates:wua_history:row_cap");
@@ -378,14 +382,13 @@ TEST_CASE("installed_answer_windows: a history cut at its cap is CONSTRAINED and
     auto qfe_cut = qfe_of({HotfixRow{"KB2", "Security Update", "9/2/2026"}});
     qfe_cut.truncated = true;
     const auto q = installed_answer_windows(history_of({entry("Update (KB1)", "id-1")}), qfe_cut);
-    CHECK(q.report_status);
     CHECK(q.status == YUZU_RESULT_STATUS_OK);
     CHECK(q.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     CHECK(q.provenance == "wmi_bounded:row_cap_truncated");
     CHECK(q.lines.size() == 2);
 
     const auto empty = installed_answer_windows(history_of({}), qfe_of({}));
-    CHECK_FALSE(empty.report_status);
+    check_plain(empty);
     REQUIRE(empty.lines.size() == 1);
     CHECK(empty.lines[0] == "update|none|no update history reported|-|-");
 }
@@ -435,7 +438,7 @@ TEST_CASE("package_change_rows: a pipe in a name is escaped and an empty list is
 
 TEST_CASE("installed_answer_linux: rows, a failed read, no database", "[windows_updates]") {
     const auto ok = installed_answer_linux(packages_of("rpm", {{"bash", "5.2-1", "x86_64", 100}}));
-    CHECK_FALSE(ok.report_status);
+    check_plain(ok);
     REQUIRE(ok.lines.size() == 1);
     CHECK(ok.lines[0] == "package|bash|5.2-1|1970-01-01T00:01:40Z|rpm");
 
@@ -474,7 +477,7 @@ TEST_CASE("installed_answer_linux: rows, a failed read, no database", "[windows_
 
     // A completed read that lists no package is a sentinel row, never zero rows.
     const auto empty = installed_answer_linux(packages_of("dpkg", {}));
-    CHECK_FALSE(empty.report_status);
+    check_plain(empty);
     REQUIRE(empty.lines.size() == 1);
     CHECK(empty.lines[0] == "package|none|no packages reported|-|-");
 
@@ -555,7 +558,7 @@ TEST_CASE("installed_answer_macos: rows, a failed run, an unreadable document, a
         R"({"_name":"XProtect","install_date":"2026-12-01T10:00:00Z","install_version":"5300"})",
         "]}"};
     const auto ok = installed_answer_macos("", doc);
-    CHECK_FALSE(ok.report_status);
+    check_plain(ok);
     REQUIRE(ok.lines.size() == 1);
     CHECK(ok.lines[0] == "update|XProtect|5300|2026-12-01T10:00:00Z|install_history");
 
@@ -572,7 +575,7 @@ TEST_CASE("installed_answer_macos: rows, a failed run, an unreadable document, a
     CHECK(cut.lines[0].starts_with("update|none|install history unavailable: "));
 
     const auto empty = installed_answer_macos("", {R"({"SPInstallHistoryDataType":[]})"});
-    CHECK_FALSE(empty.report_status);
+    check_plain(empty);
     REQUIRE(empty.lines.size() == 1);
     CHECK(empty.lines[0] == "update|none|no update history reported|-|-");
 }
