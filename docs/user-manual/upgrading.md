@@ -197,7 +197,7 @@ turn the prune off. What this build does:
   read of a deleted request by its id answers not found (`404` over REST).
 - **Payload digest:** the digest kept on the request row and the dedup record is a SHA-256 with no
   secret key, over the pack, its version and digest, the definition, the connection, the registry
-  version and the values. A reader of the database or of a backup who already holds a candidate set
+  version and the values, and the ordering key when the request has one. A reader of the database or of a backup who already holds a candidate set
   of values can check whether it matches, so for a short or guessable value the digest is not a
   pseudonym. This is a design limit: keep database and backup access to the people who may see the
   values themselves. Keying the digest is tracked in #10961.

@@ -192,7 +192,7 @@ a caller key, a small record (the key, the payload digest, the final state and r
 reference and the request id) is kept for another 30 days after the request is deleted, so a repeat
 of the same key and payload within 210 days of the request ending returns the original answer.
 The digest is a SHA-256 with no secret key, over the pack, its version and digest, the definition,
-the connection, the registry version and the values. A reader of the database or of a backup who
+the connection, the registry version and the values, and the ordering key when the request has one. A reader of the database or of a backup who
 already holds a candidate set of values can check whether it matches, so for a short or guessable
 value the digest is not a pseudonym. This is a design limit: keep database and backup access to the
 people who may see the values themselves. Keying the digest is tracked in #10961.
