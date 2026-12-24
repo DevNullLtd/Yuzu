@@ -7,17 +7,21 @@ state. A production edit goes through `update_baseline_atomic` (it writes only t
 owns, in one transaction), a deploy through `mark_deployed` and a removal through
 `delete_baseline`.
 
-The scan reads every server/core/src/*.{cpp,hpp} except the store's own two files, with comments
-and string literals removed, and fails on a member-call spelling (`->update_baseline(` or
-`.update_baseline(`). The free function `guardian::update_baseline(deps, id, input)` is called
-with `::` and is not matched. It also checks that the store still defines both methods, so the
-gate cannot pass because the names moved.
+The scan reads every *.cpp and *.hpp under server/core/src (subdirectories included) except the
+store's own two files, with comments and string literals removed, and fails on a member-call
+spelling (`->update_baseline(` or `.update_baseline(`). The free function
+`guardian::update_baseline(deps, id, input)` is called with `::` and is not matched. It also
+checks that the store still defines both methods, so the gate cannot pass because the names moved.
+A digit separator (`60'000`) is not read as the start of a character literal. The gate proves
+itself first: a seeded production-style call must be caught, one placed after a digit separator
+and one in a subdirectory included, and a comment or string that merely names the method must not.
 
 LIMITS. Lexical: it does not see a call through a pointer-to-member or a wrapper that forwards to
 the method under another name. It is a tripwire for the ordinary way the method gets called.
 """
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -25,6 +29,19 @@ SRC = REPO_ROOT / "server" / "core" / "src"
 STORE_FILES = {"baseline_store.cpp", "baseline_store.hpp"}
 
 CALL = re.compile(r"(?:->|\.)\s*update_baseline\s*\(")
+
+
+def is_digit_separator(text: str, i: int) -> bool:
+    """True when the quote at text[i] sits inside a numeric literal (60'000, 0xFF'FF).
+
+    The token before the quote starts with a digit (so `u8'a'`, `L'a'` and `'a'` are still
+    character literals) and an identifier or digit character follows it."""
+    if i + 1 >= len(text) or not (text[i + 1].isalnum()):
+        return False
+    j = i
+    while j > 0 and (text[j - 1].isalnum() or text[j - 1] in "_.'"):
+        j -= 1
+    return j < i and text[j].isdigit()
 
 
 def strip(text: str) -> str:
@@ -54,6 +71,9 @@ def strip(text: str) -> str:
             else:
                 out.append(c)
                 i += 1
+        elif c == "'" and is_digit_separator(text, i):
+            out.append(c)
+            i += 1
         elif c in "\"'":
             q = c
             out.append(q)
@@ -68,15 +88,73 @@ def strip(text: str) -> str:
     return "".join(out)
 
 
-def main() -> int:
+def scan_text(name: str, text: str) -> list:
+    body = strip(text)
+    return [
+        f"{name}:{body.count(chr(10), 0, m.start()) + 1}: a production source calls update_baseline"
+        for m in CALL.finditer(body)
+    ]
+
+
+def scan_tree(root: Path) -> list:
     failures = []
-    for path in sorted(SRC.glob("*.[ch]pp")):
-        if path.name in STORE_FILES:
+    for path in sorted(root.rglob("*")):
+        if path.suffix not in (".cpp", ".hpp") or not path.is_file():
             continue
-        body = strip(path.read_text(encoding="utf-8", errors="replace"))
-        for m in CALL.finditer(body):
-            line = body.count("\n", 0, m.start()) + 1
-            failures.append(f"{path.name}:{line}: a production source calls update_baseline")
+        if path.parent == root and path.name in STORE_FILES:
+            continue
+        failures += scan_text(
+            str(path.relative_to(root)), path.read_text(encoding="utf-8", errors="replace")
+        )
+    return failures
+
+
+def self_test() -> list:
+    """The gate must fail on a seeded call and stay quiet on a mere mention."""
+    problems = []
+    seeded = {
+        "plain": "void f(BaselineStore* s, const Baseline& b) { s->update_baseline(b); }\n",
+        "member": "void f(BaselineStore& s, const Baseline& b) { s.update_baseline(b); }\n",
+        "after a digit separator": (
+            "constexpr int kCap = 60'000;\n"
+            "void f(BaselineStore& s, const Baseline& b) { s.update_baseline(b); }\n"
+        ),
+        "after a hex digit separator": (
+            "constexpr auto kMask = 0xFF'FF; char c = 'x';\n"
+            "void f(BaselineStore* s, const Baseline& b) { s->update_baseline(b); }\n"
+        ),
+    }
+    for label, text in seeded.items():
+        if not scan_text("seed.cpp", text):
+            problems.append(f"self-test: the gate missed a seeded call ({label})")
+    quiet = {
+        "comment": "// s->update_baseline(b) is for tests\nint x = 1;\n",
+        "string": 'const char* k = "s->update_baseline(b)";\n',
+        "free function": "auto r = guardian::update_baseline(deps, id, in);\n",
+        "char literal": "char c = '\\''; int y = 0;\n",
+    }
+    for label, text in quiet.items():
+        if scan_text("quiet.cpp", text):
+            problems.append(f"self-test: the gate flagged a non-call ({label})")
+    with tempfile.TemporaryDirectory(prefix="yuzu_test_lexical_") as tmp:
+        root = Path(tmp)
+        (root / "sub" / "deeper").mkdir(parents=True)
+        (root / "sub" / "deeper" / "seed.cpp").write_text(seeded["after a digit separator"])
+        (root / "baseline_store.cpp").write_text(seeded["plain"])
+        found = scan_tree(root)
+        if len(found) != 1 or "deeper" not in found[0]:
+            problems.append(f"self-test: a call in a subdirectory was not the one finding: {found}")
+    return problems
+
+
+def main() -> int:
+    problems = self_test()
+    if problems:
+        print("FAIL: the lexical gate's self-test:")
+        for p in problems:
+            print("  " + p)
+        return 1
+    failures = scan_tree(SRC)
     store_cpp = strip((SRC / "baseline_store.cpp").read_text(encoding="utf-8"))
     for needle in ("BaselineStore::update_baseline(", "BaselineStore::update_baseline_atomic("):
         if needle not in store_cpp:
