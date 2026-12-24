@@ -20,6 +20,7 @@
 
 #include "body_cap_httplib.hpp"
 #include "body_cap_policy.hpp"
+#include "guardian_baseline_ops_types.hpp"
 #include "dex_score_policy_form.hpp"
 #include "post_read_stage_test_support.hpp"
 #include "data_export.hpp"
@@ -228,6 +229,13 @@ constexpr ExpectedResolution kExpected[] = {
     // lookalike sibling nor the guardian_rule_authoring prefix swallows it.
     {"POST",   "/api/v1/guaranteed-state/policy-generation/raise",     1u * 1024, false, "guardian_policy_generation"},
     {"POST",   "/api/v1/guaranteed-state/policy-generation-evil/raise", 4u * 1024 * 1024, false, "default"},
+    // body_cap_policy.hpp guardian_baseline row: the Guardian Baseline create and update routes
+    // (rest_api_v1.cpp). ANY method. A name, a description and up to 500 rule ids: 256 KiB. A
+    // segment-boundary probe proves a lookalike sibling does not inherit it.
+    {"POST",   "/api/v1/guaranteed-state/baselines",                   256u * 1024, false, "guardian_baseline"},
+    {"PUT",    "/api/v1/guaranteed-state/baselines/0123456789ab",      256u * 1024, false, "guardian_baseline"},
+    {"GET",    "/api/v1/guaranteed-state/baselines/0123456789ab",      256u * 1024, false, "guardian_baseline"},
+    {"POST",   "/api/v1/guaranteed-state/baselines-evil",              4u * 1024 * 1024, false, "default"},
     // body_cap_policy.hpp users row — the /api/v1/users REST v1 subtree
     // (#5342 password routes + unlock + elevation-eligibility). ANY method;
     // a segment-boundary probe proves "/api/v1/usersevil" does NOT inherit it.
@@ -355,6 +363,7 @@ constexpr std::string_view kExpectedPathClasses[] = {
     "rbac_role_assignment",
     "rbac_enforcement",
     "guardian_policy_generation",
+    "guardian_baseline",
     "users",
     "dex_score_policy",
     "dex_score_policy_form",
@@ -521,6 +530,7 @@ TEST_CASE("kBodyCapTable: the row count is locked", "[body_cap]") {
     // role assignment, .claude/plans/rbac-industry-leading-DELIVERY-PLAN.md
     // §2) + rbac_enforcement(1: A1 enforcement enable/disable toggle) +
     // guardian_policy_generation(1: the Guardian policy-generation raise) +
+    // guardian_baseline(1: the Guardian Baseline create and update routes, 256 KiB) +
     // users(1: the /api/v1/users subtree, #5342 password routes) +
     // dex_score_policy(1: the DEX score policy document) +
     // dex_score_policy_form(1: the DEX Scoring tab's form POSTs) +
@@ -538,7 +548,31 @@ TEST_CASE("kBodyCapTable: the row count is locked", "[body_cap]") {
     // + file_search_jobs(1: the file search job routes, 4 MiB and 12000 values).
     // + outbound_connections(1: the outbound connection routes, 96 KiB and 2000 values).
     // + outbound_requests(1: the outbound request routes, 1 MiB and 1000 values).
-    CHECK(std::size(kBodyCapTable) == 50);
+    CHECK(std::size(kBodyCapTable) == 51);
+}
+
+// The guardian_baseline row is derived from the write bounds (guardian_baseline_ops_types.hpp),
+// not guessed: rebuild the largest legitimate body, with every string at its limit and every byte
+// one that escapes to six, and pin it under the cap.
+TEST_CASE("resolve_body_cap: the largest legitimate Baseline write fits under its row",
+          "[body_cap][baseline_write]") {
+    using namespace yuzu::server;
+    using namespace yuzu::server::guardian;
+    // Worst case for the two free-text fields: every byte a JSON control escape (\u00XX, 6 bytes).
+    const std::size_t escaped_text = (kBaselineNameMaxBytes + kBaselineDescriptionMaxBytes) * 6;
+    // Each member id is a quoted string of the id bytes plus a comma.
+    const std::size_t members = kBaselineMemberIdsMax * (kBaselineMemberIdMaxBytes + 3);
+    const std::size_t framing = 256; // keys, braces, whitespace
+    const std::size_t largest = escaped_text + members + framing;
+    for (const auto* probe : {"POST", "PUT"}) {
+        const auto row = resolve_body_cap(
+            probe, std::string_view(probe) == "PUT" ? "/api/v1/guaranteed-state/baselines/0123456789ab"
+                                                   : "/api/v1/guaranteed-state/baselines");
+        CHECK(row.path_class == std::string_view{"guardian_baseline"});
+        CHECK(row.max_body_bytes == 256u * 1024);
+        CHECK(largest < row.max_body_bytes);
+        CHECK(row.max_body_bytes <= largest * 3); // a real bound, not the catch-all
+    }
 }
 
 // The dex_score_policy_form row is derived from the document's own limits (body_cap_policy.hpp),
