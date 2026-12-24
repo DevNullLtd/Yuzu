@@ -4143,7 +4143,7 @@ test('macOS Endpoint Security app packaging',
   args: [files('test_macos_app_packaging.py')],
   suite: 'agent',
   # 45 s measured on a Mac at load average 6 with 159 cases, and 86 s with 157 cases at load average 22.
-  # #10962 added 9 cases, harness self-tests that spend about 13 s in deliberate timeouts. The bound
+  # #10962 added 11 cases, harness self-tests that spend about 13 s in deliberate timeouts. The bound
   # leaves room for a loaded CI runner.
   timeout: 240,
 )
