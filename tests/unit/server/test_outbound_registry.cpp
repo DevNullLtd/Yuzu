@@ -57,12 +57,12 @@ constexpr ContractRow kTwoRows[] = {
 
 } // namespace
 
-TEST_CASE("registry: the version is 4 and every enum is closed at its pinned size",
+TEST_CASE("registry: the version is 5 and every enum is closed at its pinned size",
           "[outbound_registry]") {
-    STATIC_REQUIRE(kOutboundRegistryVersion == 4);
+    STATIC_REQUIRE(kOutboundRegistryVersion == 5);
     STATIC_REQUIRE(count_of<Effect>() == 2);
     STATIC_REQUIRE(count_of<HttpMethod>() == 6);
-    STATIC_REQUIRE(count_of<AuthScheme>() == 4);
+    STATIC_REQUIRE(count_of<AuthScheme>() == 5);
     STATIC_REQUIRE(count_of<BodyEncoding>() == 1);
     STATIC_REQUIRE(count_of<GuaranteeClass>() == 2);
     STATIC_REQUIRE(count_of<KeyCarrier>() == 2);
@@ -71,6 +71,8 @@ TEST_CASE("registry: the version is 4 and every enum is closed at its pinned siz
     STATIC_REQUIRE(count_of<RuleOutcome>() == 6);
     STATIC_REQUIRE(count_of<ExtractionSource>() == 2);
     STATIC_REQUIRE(count_of<ThrottleSource>() == 1);
+    STATIC_REQUIRE(count_of<ResetForm>() == 3);
+    STATIC_REQUIRE(count_of<ThrottleScope>() == 2);
     STATIC_REQUIRE(count_of<EncoderPosition>() == 4);
     STATIC_REQUIRE(count_of<VariableType>() == 3);
     STATIC_REQUIRE(count_of<DataClass>() == 2);
@@ -80,7 +82,8 @@ TEST_CASE("registry: the version is 4 and every enum is closed at its pinned siz
 TEST_CASE("registry: every enumerator has one stable snake_case name", "[outbound_registry]") {
     check_names<Effect>({"read", "mutation"});
     check_names<HttpMethod>({"get", "post", "put", "patch", "delete", "head"});
-    check_names<AuthScheme>({"none", "basic", "bearer_static", "api_key_header"});
+    check_names<AuthScheme>(
+        {"none", "basic", "bearer_static", "api_key_header", "oauth2_client_credentials"});
     check_names<BodyEncoding>({"json"});
     check_names<GuaranteeClass>({"receiver_dedup", "none"});
     check_names<KeyCarrier>({"header", "body_pointer"});
@@ -90,6 +93,8 @@ TEST_CASE("registry: every enumerator has one stable snake_case name", "[outboun
         {"delivered", "rejected", "auth_failed", "throttled", "ambiguous", "effect_assumed"});
     check_names<ExtractionSource>({"json_pointer", "response_header"});
     check_names<ThrottleSource>({"retry_after"});
+    check_names<ResetForm>({"epoch_seconds", "delta_seconds", "http_date"});
+    check_names<ThrottleScope>({"group", "definition"});
     check_names<EncoderPosition>({"path_segment", "query_value", "header_value", "json_value"});
     check_names<VariableType>({"string", "integer", "boolean"});
     check_names<DataClass>({"operational", "personal"});
@@ -221,4 +226,7 @@ TEST_CASE("registry: bounds are the pinned numbers", "[outbound_registry]") {
     STATIC_REQUIRE(kMaxExtractedBytes == 1024);
     STATIC_REQUIRE(kMinDedupWindow == std::chrono::seconds{1});
     STATIC_REQUIRE(kMaxDedupWindow == std::chrono::seconds{30 * 24 * 3600});
+    // Registry version 5 includes the throttle declaration bounds.
+    STATIC_REQUIRE(kMaxThrottleHeaderNameBytes == 64);
+    STATIC_REQUIRE(kMaxBudgetCount == 1'000'000'000);
 }

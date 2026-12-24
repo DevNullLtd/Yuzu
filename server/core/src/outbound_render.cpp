@@ -157,6 +157,7 @@ Check check_auth(const RequestDefinition& def, const AuthInjection& auth, const 
     case AuthScheme::None:
     case AuthScheme::Basic:
     case AuthScheme::BearerStatic:
+    case AuthScheme::OAuth2ClientCredentials:
         return auth.header_name.empty() ? std::nullopt : Check{Fault::BadAuthHeader};
     case AuthScheme::ApiKeyHeader: {
         if (!connection_header_allowed(auth.header_name))

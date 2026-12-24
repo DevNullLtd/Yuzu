@@ -25,9 +25,12 @@
 #include <atomic>
 #include <map>
 #include <chrono>
+#include <cstdint>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -256,6 +259,150 @@ TEST_CASE("request store[pg]: expired, future-due and already claimed requests a
     CHECK_FALSE(none->has_value());
     CHECK(f.column(expired, "state") == "pending");
     CHECK(f.column(future, "state") == "pending");
+}
+
+TEST_CASE("request store[pg]: a claim never takes a request of an excluded connection",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    const auto held = f.enqueue("held", 41);
+    const auto other = f.enqueue("other", 42);
+    // The held connection's request is the older one: without the exclusion it would be next.
+    f.sql("UPDATE outbound_request_store.request SET created_at = now() - interval '1 hour', "
+          "next_attempt_at = now() - interval '1 hour' WHERE id = '" +
+          held + "'");
+    const std::vector<std::int64_t> excluded{41};
+    const auto got = f.store->claim_next(fence(), kClaimTtl, excluded);
+    REQUIRE(got.has_value());
+    REQUIRE(got->has_value());
+    CHECK((*got)->id == other);
+    CHECK((*got)->attempt_no == 1);
+    // The held request kept its state, its attempt count and no claim token.
+    CHECK(f.column(held, "state") == "pending");
+    CHECK(f.column(held, "attempt_no") == "0");
+    CHECK(f.column(held, "attempt_token") == "");
+    // Nothing else is due: the held connection stays unclaimed, however often it is asked.
+    for (int i = 0; i < 3; ++i) {
+        const auto none = f.store->claim_next(fence(), kClaimTtl, excluded);
+        REQUIRE(none.has_value());
+        CHECK_FALSE(none->has_value());
+    }
+    CHECK(f.column(held, "attempt_no") == "0");
+    // Without the exclusion the same request is claimed, first claim, attempt 1.
+    const auto later = f.claim();
+    CHECK(later.id == held);
+    CHECK(later.attempt_no == 1);
+}
+
+TEST_CASE("request store[pg]: an empty exclusion set claims as a claim with no set",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    const auto first = f.enqueue("k1");
+    const auto second = f.enqueue("k2");
+    const auto a = f.store->claim_next(fence(), kClaimTtl, std::span<const std::int64_t>{});
+    REQUIRE(a.has_value());
+    REQUIRE(a->has_value());
+    CHECK((*a)->id == first);
+    const auto b = f.store->claim_next(fence(), kClaimTtl);
+    REQUIRE(b.has_value());
+    REQUIRE(b->has_value());
+    CHECK((*b)->id == second);
+}
+
+TEST_CASE("request store[pg]: excluding every connection claims nothing and changes nothing",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    const auto a = f.enqueue("a", 51);
+    const auto b = f.enqueue("b", 52);
+    const std::vector<std::int64_t> excluded{51, 52, 53};
+    const auto none = f.store->claim_next(fence(), kClaimTtl, excluded);
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+    CHECK(f.column(a, "state") == "pending");
+    CHECK(f.column(b, "state") == "pending");
+    CHECK(f.column(a, "attempt_no") == "0");
+    CHECK(f.column(b, "attempt_no") == "0");
+    CHECK(f.value("SELECT count(*) FROM outbound_request_store.request WHERE state = 'sending'") ==
+          "0");
+}
+
+TEST_CASE("request store[pg]: a list of 1,000 ids and the extreme ids are bound and compared",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    const auto held = f.enqueue("held", 7);
+    const auto open = f.enqueue("open", 8);
+    std::vector<std::int64_t> excluded;
+    for (std::int64_t id = 10'000; id < 10'997; ++id)
+        excluded.push_back(id);
+    excluded.push_back(std::numeric_limits<std::int64_t>::min());
+    excluded.push_back(std::numeric_limits<std::int64_t>::max());
+    excluded.push_back(-1);
+    excluded.push_back(7);
+    REQUIRE(excluded.size() == 1'001);
+    f.sql("UPDATE outbound_request_store.request SET created_at = now() - interval '1 hour', "
+          "next_attempt_at = now() - interval '1 hour' WHERE id = '" +
+          held + "'");
+    const auto got = f.store->claim_next(fence(), kClaimTtl, excluded);
+    REQUIRE(got.has_value());
+    REQUIRE(got->has_value());
+    CHECK((*got)->id == open);
+    CHECK(f.column(held, "state") == "pending");
+}
+
+TEST_CASE("request store[pg]: an exclusion set does not change the fence or the one-sending rule",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f;
+    // A fenced-out claim with a set claims nothing, as one without a set.
+    const auto id = f.enqueue("k1", 61);
+    const std::vector<std::int64_t> excluded{999};
+    const auto lost = f.store->claim_next(fence(kEpoch - 1), kClaimTtl, excluded);
+    REQUIRE(lost.has_value());
+    CHECK_FALSE(lost->has_value());
+    CHECK(f.column(id, "state") == "pending");
+    CHECK(f.column(id, "attempt_no") == "0");
+    // A connection with a request sending gets no second one, whether or not another is excluded.
+    const auto second = f.enqueue("k2", 61);
+    const auto first = f.store->claim_next(fence(), kClaimTtl, excluded);
+    REQUIRE(first.has_value());
+    REQUIRE(first->has_value());
+    CHECK((*first)->id == id);
+    const auto none = f.store->claim_next(fence(), kClaimTtl, excluded);
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+    CHECK(f.column(second, "state") == "pending");
+}
+
+TEST_CASE("request store[pg]: concurrent claimers with an exclusion set never take an excluded row",
+          "[pg][outbound_request][outbound_claim]") {
+    Fixture f(16);
+    std::set<std::string> allowed_ids;
+    std::set<std::string> held_ids;
+    for (int i = 0; i < 6; ++i) {
+        allowed_ids.insert(f.enqueue("open" + std::to_string(i), 71 + i));
+        held_ids.insert(f.enqueue("held" + std::to_string(i), 81 + i));
+    }
+    std::vector<std::int64_t> excluded;
+    for (std::int64_t c = 81; c < 87; ++c)
+        excluded.push_back(c);
+    std::mutex mu;
+    std::multiset<std::string> claimed;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < 4; ++i) {
+                const auto got = f.store->claim_next(fence(), kClaimTtl, excluded);
+                if (got && got->has_value()) {
+                    const std::lock_guard<std::mutex> lock{mu};
+                    claimed.insert((*got)->id);
+                }
+            }
+        });
+    }
+    for (auto& t : threads)
+        t.join();
+    CHECK(claimed.size() == 6);
+    CHECK(std::set<std::string>(claimed.begin(), claimed.end()) == allowed_ids);
+    for (const auto& id : held_ids)
+        CHECK(f.column(id, "state") == "pending");
 }
 
 TEST_CASE("request store[pg]: the send intent is the authoritative token, expiry and epoch check",
@@ -662,9 +809,10 @@ public:
     RequestResult<ReclaimCounts> reclaim_expired(std::size_t n, const LeaderFence& f) override {
         return store.reclaim_expired(n, f);
     }
-    RequestResult<std::optional<RequestRecord>> claim_next(const LeaderFence& f,
-                                                           std::chrono::seconds ttl) override {
-        return store.claim_next(f, ttl);
+    RequestResult<std::optional<RequestRecord>>
+    claim_next(const LeaderFence& f, std::chrono::seconds ttl,
+               std::span<const std::int64_t> excluded) override {
+        return store.claim_next(f, ttl, excluded);
     }
     RequestResult<bool> record_send_intent(std::string_view id, std::string_view t,
                                            const LeaderFence& f) override {
@@ -725,7 +873,7 @@ public:
 };
 
 const char* kE2ePack = R"json({
-  "pack_format": 1, "registry_version": 4, "name": "example_api", "version": 1,
+  "pack_format": 1, "registry_version": 5, "name": "example_api", "version": 1,
   "evidence": {"receiver_dedup": {"source": "vendor_documentation",
       "reference": "Example API guide, section 4", "note": "One effect per key for 24 hours."}},
   "definitions": [
