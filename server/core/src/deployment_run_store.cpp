@@ -166,8 +166,12 @@ std::int64_t returned_claim_token(const pg::PgResult& res) {
     const char* v = PQgetvalue(res.get(), 0, 1);
     std::int64_t out = 0;
     const auto* end = v + std::strlen(v);
-    if (std::from_chars(v, end, out).ptr != end)
+    if (std::from_chars(v, end, out).ptr != end || out <= 0) {
+        // Never expected (the column is NOT NULL and fed by a sequence). The caller then does not
+        // retry a failed revert of this claim, so say so.
+        spdlog::error("DeploymentRunStore: a claim returned rows but no readable claim token");
         return 0;
+    }
     return out;
 }
 
@@ -421,7 +425,10 @@ bool DeploymentRunStore::apply_results(const std::string& deployment_id,
             conn,
             "UPDATE deployment_run_store.deployment_device AS d "
             "SET step = v.to_step, exit_code = v.exit_code::bigint, error = v.error, "
-            "    updated_at_ms = $7::bigint "
+            "    updated_at_ms = $7::bigint, "
+            // A move made under a claim also clears the token, so no later transition naming that
+            // claim matches the row again, even one written by a server that does not stamp tokens.
+            "    claim_token = CASE WHEN v.claim_token::bigint = 0 THEN d.claim_token ELSE 0 END "
             "FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $8::text[]) "
             "  AS v(agent, from_step, to_step, exit_code, error, claim_token) "
             "WHERE d.deployment_id = $1 AND d.agent_id = v.agent AND d.step = v.from_step "
@@ -459,6 +466,9 @@ DeploymentRunStore::claim_for_stage(const std::string& deployment_id,
         "RETURNING agent_id, claim_token",
         std::vector<std::string>{deployment_id, pg::to_text_array(as_views(candidates)),
                                  std::to_string(now_ms())});
+    if (res.status() != PGRES_TUPLES_OK)
+        spdlog::warn("DeploymentRunStore: claim_for_stage failed (dep={}): {}", deployment_id,
+                     PQerrorMessage(lease.get()));
     if (claim_token != nullptr)
         *claim_token = returned_claim_token(res);
     return returned_ids(res);
@@ -484,6 +494,9 @@ DeploymentRunStore::claim_for_exec(const std::string& deployment_id,
         "RETURNING agent_id, claim_token",
         std::vector<std::string>{deployment_id, pg::to_text_array(as_views(candidates)),
                                  std::to_string(now_ms())});
+    if (res.status() != PGRES_TUPLES_OK)
+        spdlog::warn("DeploymentRunStore: claim_for_exec failed (dep={}): {}", deployment_id,
+                     PQerrorMessage(lease.get()));
     if (claim_token != nullptr)
         *claim_token = returned_claim_token(res);
     return returned_ids(res);
