@@ -734,6 +734,12 @@ void CommandOutboxDelivery::refuse_for_four_eyes(const OutboxCommand& c,
             detail += exec_not_cancelled_annotation(
                 decline_or_cancel_exec(c.execution_id, c.principal, c.occurrence_id, cause));
         audit(c, "denied", detail);
+    } else if (!marked.has_value()) {
+        // Not settled: the row stays pending, nothing is sent, and the next redelivery refuses it
+        // again while four-eyes is enforcing.
+        spdlog::warn("command_outbox_delivery: occurrence '{}' refused for four-eyes, but marking "
+                     "it failed did not succeed; retrying on the next delivery",
+                     c.occurrence_id);
     }
 }
 
