@@ -444,10 +444,10 @@ TEST_CASE("request store[pg]: starting the store leaves a sequence that is ahead
     const std::string state =
         "SELECT last_value || ':' || is_called FROM " + std::string{kOrderingSeq};
     // No keyed request: the sequence is at its start and stays there.
-    CHECK(f.value(state) == "1:f");
+    CHECK(f.value(state) == "1:false");
     f.store = std::make_unique<OutboundRequestStore>(*f.pool);
     REQUIRE(f.store->is_open());
-    CHECK(f.value(state) == "1:f");
+    CHECK(f.value(state) == "1:false");
 
     f.enqueue("k1", "order-a");
     f.enqueue("k2", "order-a");
@@ -455,7 +455,7 @@ TEST_CASE("request store[pg]: starting the store leaves a sequence that is ahead
     f.sql("SELECT setval('" + std::string{kOrderingSeq} + "', 500)");
     f.store = std::make_unique<OutboundRequestStore>(*f.pool);
     REQUIRE(f.store->is_open());
-    CHECK(f.value(state) == "500:t");
+    CHECK(f.value(state) == "500:true");
     const auto next = f.enqueue("k3", "order-a");
     CHECK(f.column(next, "ordering_seq") == "501");
 
