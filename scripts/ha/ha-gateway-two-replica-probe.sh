@@ -106,8 +106,10 @@ setenv()  { # setenv KEY VALUE : upsert into the state env file (atomic; any fai
         || { rm -f "$tmp"; die "cannot update $STATE/env ($1); the file was left unchanged"; }
 }
 psql_q() { # psql_q SQL : tuples-only, comma separated
-    docker exec -e PGPASSWORD="$YUZU_DB_PASSWORD" "$(cname postgres)" \
-        psql -h 127.0.0.1 -U yuzu -d yuzu -tA -F, -c "$1" 2>/dev/null
+    # as the postgres superuser over the local socket: the two server replicas hold about 100 connections between them
+    # against max_connections=100 on this rig, and only a superuser can still connect then (the harness must keep reading)
+    docker exec -u postgres "$(cname postgres)" \
+        psql -U postgres -d yuzu -tA -F, -c "$1" 2>/dev/null
 }
 gw_http() { docker exec "$(cname "$1")" wget -qO- -T 2 "$2" 2>/dev/null; }
 netfault() { docker run --rm --net "container:$1" --cap-add NET_ADMIN "$NETFAULT_IMAGE" -ec "$2"; }
