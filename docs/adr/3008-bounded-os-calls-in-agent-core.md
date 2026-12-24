@@ -296,12 +296,12 @@ Three macOS reads of the certificates `discover` action (`yuzu::agent`, `keychai
 | `read_keychain_search_list_bounded` | `kKeychainListDeadline` | 5000 ms | `g_keychain_list_slot` | the system and common domain search lists, up to 64 keychains |
 | `read_trust_settings_page_bounded` | `kTrustSettingsDeadline` | 15000 ms | `g_trust_settings_slot` | the certificates with trust settings in one domain and the settings of one page, up to 20,000 certificates looked at |
 
-Two Linux reads of the package databases (`yuzu::agent`) run on the driver, each on its own slot, with the seam on a slot of its own:
+Two Linux reads of the package databases (`yuzu::agent`) run on the driver, each on its own slot:
 
 | Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
 |---|---|---|---|---|---|
 | `read_package_files_bounded` | `pkgdb_files_read.hpp` | `kPackageFilesDeadline` | 9500 ms | `g_package_files_slot` | the wait for the slot and the file lists of one package name from the dpkg and rpm databases |
-| `read_package_changes_bounded` | `pkgdb_changes_read.hpp` | `kPackageChangesDeadline` | 20000 ms | `g_changes_slot` (the seam has its own, `g_changes_test_slot`) | the wait for the slot, the roster of every installed package from the dpkg status files or the rpm database, and for dpkg one no-follow `fstatat` of each package's list file; the reader polls the deadline every 256 packages |
+| `read_package_changes_bounded` | `pkgdb_changes_read.hpp` | `kPackageChangesDeadline` | 20000 ms | `g_changes_slot` (the seam has its own, `g_changes_test_slot`) | the wait for the slot, the roster of every installed package from the dpkg status files or the rpm database, and for dpkg one no-follow `fstatat` of each package's list file, then the update-journal check and a second roster stamp, so a dpkg run in between refuses the read; the reader polls the deadline every 256 packages. A caller deadline longer than the constant is cut to it |
 
 One macOS read of the file search (`yuzu::agent`, `macos_firmlinks_read.hpp`, the all-volumes root and the root `/`) runs on the driver on its own slot:
 
