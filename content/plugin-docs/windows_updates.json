@@ -609,7 +609,7 @@
   "privileges": [
     {
       "grant": "None documented in this plugin's code: the update-history read, the WMI query and the WUA COM search are daemon-mediated broker calls, and the three registry reads are presence-only `RegOpenKeyExA(..., KEY_READ)` calls against HKLM.",
-      "if_refused": "`installed`: a sentinel row (`update|none|<reason>|-|-`) plus `UNAVAILABLE` when both sources failed, `CONSTRAINED` with the answered source's rows when one did; `missing`: `Failed to ... (0x...)` rows plus `UNAVAILABLE`/`CONSTRAINED`; `pending_reboot`: the affected check's row reads `false` (key not found reads the same as key inaccessible — no distinct refusal shape)",
+      "if_refused": "`installed`: when one source failed, the other source's rows plus `CONSTRAINED`; when both failed, a sentinel row (`update|none|<reason>|-|-`) plus `UNAVAILABLE` if neither came up (the history read completed with a stage failure or no API, and the WMI connection itself failed), else `CONSTRAINED`; `missing`: `Failed to ... (0x...)` rows plus `UNAVAILABLE`/`CONSTRAINED`; `pending_reboot`: the affected check's row reads `false` (key not found reads the same as key inaccessible — no distinct refusal shape)",
       "measured": "2026-09-07, bare-metal, `SYSTEM`",
       "os": "Windows",
       "runs_as": "agent service account (LocalSystem today, #1442)"
@@ -623,7 +623,7 @@
     },
     {
       "grant": "None measured: the package-database read, `apt`/`yum` and the filesystem/kernel checks all ran successfully. Sample was captured as `euid 0` in a container, so this is not evidence the agent's usual non-root identity is sufficient — only that the code makes no explicit privilege check.",
-      "if_refused": "`installed`: a package database that cannot be read or timed out is a sentinel row plus `CONSTRAINED` (`pkgdb:unreadable`, `pkgdb:timeout`, `pkgdb:busy`); `missing`: a spawn/timeout failure is forwarded via `forward_runner_failure`, and a clean \"nothing to report\" exit (e.g. `apt` finding no upgrades) is not distinguishable from a refusal in the row data alone",
+      "if_refused": "`installed`: a package database that cannot be read, that changed while dpkg ran, or whose read did not complete is a sentinel row plus `CONSTRAINED` (`windows_updates:pkgdb:<bounded cause>` for a read that did not complete, the reader's own token for one that failed, for example `dpkg_list:unreadable` or `dpkg_updates:locked`); `missing`: a spawn/timeout failure is forwarded via `forward_runner_failure`, and a clean \"nothing to report\" exit (e.g. `apt` finding no upgrades) is not distinguishable from a refusal in the row data alone",
       "measured": "2026-09-06, container, `euid 0`",
       "os": "Linux",
       "runs_as": "agent daemon (`_yuzu`/`yuzu` per `docs/agent-privilege-model.md`'s general convention — no dedicated row exists for this plugin)"
@@ -641,19 +641,37 @@
       "completeness": "PARTIAL",
       "provenance": "`windows_updates:wua_history:<cause>,wmi_bounded:<token>`",
       "status": "`UNAVAILABLE`",
-      "when": "`installed`/Windows — both sources failed; one sentinel row"
+      "when": "`installed`/Windows — neither source came up: the history read completed with a stage failure or no API, and the WMI connection itself failed (`com_init_failed`, `wbem_locator_failed`, `wmi_connect_failed_<hr>`); one sentinel row"
     },
     {
       "completeness": "PARTIAL",
-      "provenance": "`windows_updates:wua_history:row_cap` / `wmi_bounded:row_cap_truncated`",
-      "status": "`OK`",
-      "when": "`installed`/Windows — the 2000-entry history cap or the 512-row QFE cap was hit"
-    },
-    {
-      "completeness": "PARTIAL",
-      "provenance": "`windows_updates:pkgdb:timeout` / `pkgdb:busy` / `pkgdb:unreadable` / `pkgdb:unsupported` / `pkgdb:dpkg_list_<cause>`",
+      "provenance": "`windows_updates:wua_history:<cause>,wmi_bounded:<token>`",
       "status": "`CONSTRAINED`",
-      "when": "`installed`/Linux — the package database read failed or ran out of its deadline; a sentinel row, never a shortened list"
+      "when": "`installed`/Windows — both sources failed and one of them did not come up whole: the history read timed out, was busy, was abandoned or was rejected, or the WMI connection worked and the query failed; one sentinel row"
+    },
+    {
+      "completeness": "PARTIAL",
+      "provenance": "`windows_updates:wua_history:row_cap`",
+      "status": "`CONSTRAINED`",
+      "when": "`installed`/Windows — the 2000-entry history cap was hit; the newest 2000 entries are kept"
+    },
+    {
+      "completeness": "PARTIAL",
+      "provenance": "`wmi_bounded:row_cap_truncated`",
+      "status": "`OK`",
+      "when": "`installed`/Windows — the 512-row QFE cap was hit and the history was not cut"
+    },
+    {
+      "completeness": "PARTIAL",
+      "provenance": "`windows_updates:pkgdb:<bounded cause>` (`deadline_exceeded`, `call_in_progress`, `abandoned_call_pending`)",
+      "status": "`CONSTRAINED`",
+      "when": "`installed`/Linux — the package database read did not complete: its deadline passed, another read held the slot, an earlier read is still blocked, or the call was refused; a sentinel row, never a shortened list"
+    },
+    {
+      "completeness": "PARTIAL",
+      "provenance": "`windows_updates:<reader token>`, for example `dpkg_updates:locked`, `dpkg_status:changed_during_read`, `dpkg_list:unreadable`, `rpm_sqlite:locked`, `pkgdb:timeout`",
+      "status": "`CONSTRAINED`",
+      "when": "`installed`/Linux — the read completed and failed with the reader's own token (a dpkg run in progress or between the status read and the list files, an unreadable list or database, a lapsed clock); a sentinel row"
     },
     {
       "completeness": "PARTIAL",
