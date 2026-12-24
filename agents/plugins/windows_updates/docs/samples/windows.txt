@@ -1,4 +1,4 @@
-captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-24 · SYSTEM · leg-hash pending
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-24 · SYSTEM · leg-hash 835e60a1a3c0
 == action=installed
 update|KB2267602|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.147.0) - Current Channel (Broad)|2026-12-24T06:18:22Z|wua_history
 update|KB2267602|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.146.0) - Current Channel (Broad)|2026-12-24T05:08:06Z|wua_history
