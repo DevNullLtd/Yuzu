@@ -6246,6 +6246,34 @@ TEST_CASE("long property: at the ceiling it is whole, one octet over it is a pro
     CHECK(note);
 }
 
+TEST_CASE("long property: a value that changes between slices is not resumed inside, and the source says it changed",
+          "[certificates_discover][props][pieces]") {
+    const std::size_t n = 100u * 1024;
+    const std::string a(n, 'A');
+    const std::string b(n, 'B');
+    auto reads = std::make_shared<int>(0);
+    cd::Source s;
+    s.id = "m";
+    s.kind = "machine";
+    s.read = [reads, a, b](const std::string& position, std::size_t items, std::size_t bytes) {
+        const std::string& v = (*reads)++ == 0 ? a : b; // the store changes after the first read, and there is no carry
+        return prop_source({{"win.prop.7", sc::FieldType::bytes, v, v.size(), true, true}}).read(position, items, bytes);
+    };
+    std::vector<cd::Source> plan = {s};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, 120u << 10, 20u << 10), {}, 20);
+    REQUIRE(answers.size() > 1);
+    const LongProp got = long_prop_of(answers, "win.prop.7");
+    // the second slice does not continue the first slice's value from its row index: it starts the value again, and says the store changed
+    CHECK(!got.contiguous);
+    bool changed = false;
+    for (const auto& an : answers)
+        for (const auto& r : an.rows)
+            changed = changed || (r.starts_with("coverage|m|") && r.find("|changed|") != std::string::npos);
+    CHECK(changed);
+    CHECK(answers.back().trailer().find("|coverage=partial|") != std::string::npos);
+}
+
 TEST_CASE("long property: a carried item is charged for its raw value, and a carried run delivers it whole",
           "[certificates_discover][props][carry]") {
     const std::string value = bytes_pattern(100u * 1024);

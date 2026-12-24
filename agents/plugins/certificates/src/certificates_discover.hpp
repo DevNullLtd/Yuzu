@@ -2792,6 +2792,33 @@ inline void emit_text(SliceRun& s, SourceRun& run, std::size_t si, Item& item, S
     }
 }
 
+/// What a pending row is bound to: the occurrence's id and the digest of the alias and each property (key, type, length,
+/// flags, value) that produce its prop and propbytes rows, so a slice that re-reads a changed property never resumes inside
+/// the value it wrote the earlier rows from. 16 raw bytes, as the cursor holds them.
+[[nodiscard]] inline std::array<unsigned char, 16> pending_key(const std::string& occ_hex, const sc::Occurrence& o) {
+    shared::Sha256 h;
+    const auto put = [&h](std::string_view field) {
+        unsigned char len[8];
+        for (int i = 0; i < 8; ++i)
+            len[i] = static_cast<unsigned char>(static_cast<std::uint64_t>(field.size()) >> (56 - 8 * i));
+        h.update(len, sizeof len);
+        h.update(field.data(), field.size());
+    };
+    put(occ_hex);
+    put(o.alias);
+    for (const auto& p : o.props) {
+        put(p.key);
+        put(std::to_string(static_cast<int>(p.type)));
+        put(std::to_string(p.len));
+        put(std::string{static_cast<char>('0' + p.over_bound), static_cast<char>('0' + p.pieced)});
+        put(p.value);
+    }
+    const auto d = h.raw_digest();
+    std::array<unsigned char, 16> out{};
+    std::copy_n(d.begin(), out.size(), out.begin());
+    return out;
+}
+
 /// Decodes, filters and writes one object of a read. Ends the slice (`s.ended`) when the stop cuts the decode or a full
 /// slice cuts the object's rows; one object that cannot be decoded or written must not fail every slice that reads it.
 /// `owed`: the read that returned the object was itself cut by the stop, so its objects are written whole whatever the
@@ -2846,8 +2873,10 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
                 return; // examined, not matched: no rows, and the position moves past it
         }
         const std::string occ_hex = sc::occ_id(rec.id, item.occ);
-        const auto occ_bytes = detail::occ_raw(occ_hex);
+        const auto occ_bytes = pending_key(occ_hex, item.occ);
         const bool resuming = !detail::all_zero(at.pending) && at.pending == occ_bytes;
+        if (!resuming && !detail::all_zero(at.pending) && !window && !item.over_object_bound)
+            run.tally.add(CoverageState::partial, "changed"); // the rows the pending row counted are not these: restart at row 0
         if (window) {
             // ADMISSION. The first piece is written only when the object's opening reads as the kind the source offered; a
             // later piece only when the cursor holds the occurrence the first piece was written for, so the pieces of one
