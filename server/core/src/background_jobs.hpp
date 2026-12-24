@@ -280,8 +280,9 @@ inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
     {"outbound_request.refresh_resolution_gauges", "result_set_maint_thread_",
      BackgroundJobClass::ReplicaSafe,
      "read-only gauges of the outbound queue on every replica: the depth by state and the queued "
-     "bytes, the needs_resolution count and its oldest age, and the age of the oldest due "
-     "request; no write and no claim; a failed read leaves the gauges as they were"},
+     "bytes, the needs_resolution count and its oldest age, the count of ended requests whose "
+     "variables are overdue for removal, and the age of the oldest due request; no write and no "
+     "claim; a failed read leaves the gauges as they were"},
     {"file_search_job.tick", "schedule_tick_thread_", BackgroundJobClass::FencedLeaderOnly,
      "side-effecting file search job dispatch: a slice is sent only after its device claim, one "
      "UPDATE fenced on the leader epoch (FileSearchJobStore::claim_for_dispatch embeds "

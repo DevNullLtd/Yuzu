@@ -55,6 +55,8 @@ constexpr const char* kPayloadsDropped = "yuzu_server_outbound_retention_payload
 constexpr const char* kDeclines = "yuzu_server_outbound_retention_declines_total";
 constexpr const char* kTombstones = "yuzu_server_outbound_tombstones";
 constexpr const char* kPayloadsOverdue = "yuzu_server_outbound_retention_payloads_overdue";
+constexpr const char* kNeedsResolution = "yuzu_server_outbound_needs_resolution";
+constexpr const char* kReadDegrade = "yuzu_server_outbound_request_read_degrade_total";
 constexpr const char* kDepth = "yuzu_server_outbound_queue_depth";
 constexpr std::int64_t kDayMs = 86'400'000;
 
@@ -1113,6 +1115,47 @@ TEST_CASE("payload retention[pg]: the overdue gauge counts only ended requests t
     CHECK(f.retention->run_payload_pass() == 5);
     f.store->refresh_depth_gauges();
     CHECK(f.metrics.gauge(kPayloadsOverdue).value() == 0);
+}
+
+TEST_CASE("payload retention[pg]: a failed overdue read keeps the gauge and counts the degrade",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    add(f, {.age_days = 40, .key = "k-keep-1"});
+    add(f, {.age_days = 40, .key = "k-keep-2"});
+    f.store->refresh_depth_gauges();
+    REQUIRE(f.metrics.gauge(kPayloadsOverdue).value() == 2);
+    const auto degrades = [&] {
+        return f.metrics.counter(kReadDegrade, {{"reason", "query_error"}}).value();
+    };
+    // Only the overdue count reads this column, so only that read fails; the queue counts and the
+    // resolution read still answer.
+    f.sql("ALTER TABLE outbound_request_store.request "
+          "RENAME COLUMN payload_dropped_at TO payload_dropped_at_renamed");
+    const double before = degrades();
+    f.store->refresh_depth_gauges();
+    // The gauge keeps its last value (it is not set to 0) and the failure is counted once.
+    CHECK(f.metrics.gauge(kPayloadsOverdue).value() == 2);
+    CHECK(degrades() - before == 1);
+}
+
+TEST_CASE("payload retention[pg]: the resolution gauge refreshes when the all-state count fails",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    add(f, {.state = "needs_resolution", .age_days = 1, .key = "k-nr-1"});
+    f.store->refresh_depth_gauges();
+    REQUIRE(f.metrics.gauge(kNeedsResolution).value() == 1);
+    // A second request waits for an operator, and a row holds a state the count does not know, so
+    // the count of every state fails on it. The read of the waiting requests does not.
+    add(f, {.state = "needs_resolution", .age_days = 1, .key = "k-nr-2"});
+    f.sql("ALTER TABLE outbound_request_store.request DROP CONSTRAINT request_state_check");
+    add(f, {.state = "unknown_state", .age_days = 1, .key = "k-odd"});
+    const auto degrades = [&] {
+        return f.metrics.counter(kReadDegrade, {{"reason", "query_error"}}).value();
+    };
+    const double before = degrades();
+    f.store->refresh_depth_gauges();
+    CHECK(degrades() - before == 1);
+    CHECK(f.metrics.gauge(kNeedsResolution).value() == 2);
 }
 
 TEST_CASE("payload retention[pg]: the payload index serves the overdue count",

@@ -952,9 +952,10 @@ std::string payload_overdue_count_sql() {
 void OutboundRequestStore::refresh_depth_gauges() const {
     if (!metrics_)
         return;
-    // The overdue gauge is read whether or not the queue counts were: one failed read leaves only
-    // its own gauges as they were.
+    // The overdue gauge and the resolution gauges are read whether or not the queue counts were:
+    // one failed read leaves only its own gauges as they were.
     refresh_payload_overdue_gauge();
+    refresh_resolution_gauges();
     const auto counts = count_queue();
     if (!counts)
         return;
@@ -964,7 +965,6 @@ void OutboundRequestStore::refresh_depth_gauges() const {
                     {{"state", std::string{state_name(static_cast<RequestState>(i))}}})
             .set(static_cast<double>(counts->by_state[i]));
     metrics_->gauge(kBytesMetric).set(static_cast<double>(counts->queued_bytes));
-    refresh_resolution_gauges();
 }
 
 void OutboundRequestStore::refresh_payload_overdue_gauge() const {
