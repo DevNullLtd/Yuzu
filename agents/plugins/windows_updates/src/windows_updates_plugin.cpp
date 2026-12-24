@@ -244,30 +244,19 @@ int do_installed(yuzu::CommandContext& ctx) {
     write_installed(ctx, answer);
 
 #elif defined(__APPLE__)
-    // The old `| grep -E '^ {4}\w|Install Date:' | head -100` filtering
-    // stage moved into parse_install_history_macos (no shell to pipe
-    // through once this is direct argv) -- max_lines=2000 here is a
-    // generous RAW-output safety cap only; the real 100-MATCHED-line cap is
-    // enforced by the pure parser, matching the old pipeline's semantics
-    // (head -100 acted on the already-grepped stream, not the raw one).
-    // sink: windows_updates/do_installed#3 -- system_profiler
-    // SPInstallHistoryDataType, no rung-1 API for this data on macOS
-    auto sp = run_tool({"/usr/sbin/system_profiler", "SPInstallHistoryDataType"}, 2000);
-    // Forward sp's outcome before branching on its output -- a deadline-cut
-    // run can still have produced some (incomplete) rows.
-    yuzu::agent::forward_runner_failure(ctx, sp.res);
-    if (sp.lines.empty()) {
-        ctx.write_output("update|none|No update history found");
-        return 0;
-    }
-    auto lines = yuzu::windows_updates::parse_install_history_macos(sp.lines);
-    if (lines.empty()) {
-        ctx.write_output("update|none|No update history found");
-        return 0;
-    }
-    for (const auto& line : lines) {
-        ctx.write_output(line);
-    }
+    // The whole install history as one JSON document: no line cap, because a cut document is
+    // no document (a run that did not finish, or was cut at the runner's output cap, is a failure).
+    // sink: windows_updates/do_installed#3 -- system_profiler SPInstallHistoryDataType -json, no
+    // rung-1 API for this data on macOS
+    const auto sp = run_tool({"/usr/sbin/system_profiler", "SPInstallHistoryDataType", "-json"});
+    std::string failure;
+    if (const auto f = yuzu::agent::classify_runner_failure(sp.res))
+        failure = f->provenance;
+    else if (!sp.res.tool_ran || sp.res.exit_code != 0)
+        failure = "windows_updates:system_profiler:exit_nonzero";
+    else if (sp.res.output_truncated)
+        failure = "windows_updates:system_profiler:output_cap";
+    write_installed(ctx, yuzu::windows_updates::installed_answer_macos(failure, sp.lines));
 
 #else
     ctx.write_output("error|platform not supported");
@@ -1113,7 +1102,7 @@ int do_patch_connectivity(yuzu::CommandContext& ctx, yuzu::Params params) {
 const YuzuActionDescriptor kActionDescriptors[] = {
     {"installed",
      /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 1, "pkgdb_in_process_read", nullptr},
-     /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 2, "system_profiler", nullptr},
+     /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 2, "system_profiler_json", nullptr},
      /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "wua_history+wmi_bounded_query", nullptr}},
     {"missing",
      /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "apt+yum", nullptr},

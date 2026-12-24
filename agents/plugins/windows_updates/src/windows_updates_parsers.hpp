@@ -502,72 +502,6 @@ struct AptListEntry {
     return out;
 }
 
-// ── installed (macOS: system_profiler SPInstallHistoryDataType) ────────────
-
-namespace detail {
-[[nodiscard]] constexpr bool is_word_char(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
-}
-} // namespace detail
-
-/// Parse raw `system_profiler SPInstallHistoryDataType` output into the
-/// plugin's `update|name|date` wire shape.
-///
-/// Two steps, both done here now that the old `grep -E '^ {4}\w|Install
-/// Date:' | head -100` pipeline stage is gone (run_bounded_subprocess has no
-/// shell to pipe through):
-///  1. Filter to just the lines the grep pattern would have kept: a line
-///     with EXACTLY 4 leading spaces then a word character (an entry-name
-///     header), or a line containing "Install Date:" anywhere (unanchored,
-///     matching grep's un-anchored second alternative) -- capped at the
-///     first 100 MATCHING lines, same as the old `| head -100` acting on
-///     the already-grepped stream.
-///  2. Pair each name header with its following "Install Date:" line into
-///     one `update|name|date` row (the original block-accumulation state
-///     machine, unchanged).
-[[nodiscard]] inline std::vector<std::string> parse_install_history_macos(
-    const std::vector<std::string>& raw_lines) {
-    std::vector<std::string> filtered;
-    filtered.reserve(raw_lines.size() < 100 ? raw_lines.size() : 100);
-    for (const auto& line : raw_lines) {
-        const bool is_name_line = line.size() >= 5 && line[0] == ' ' && line[1] == ' ' &&
-                                  line[2] == ' ' && line[3] == ' ' && detail::is_word_char(line[4]);
-        const bool is_date_line = line.find("Install Date:") != std::string::npos;
-        if (is_name_line || is_date_line) {
-            filtered.push_back(line);
-            if (filtered.size() >= 100)
-                break;
-        }
-    }
-
-    std::vector<std::string> out;
-    std::string current_name;
-    for (const auto& line : filtered) {
-        auto trimmed = line;
-        auto start = trimmed.find_first_not_of(" \t");
-        if (start != std::string::npos)
-            trimmed = trimmed.substr(start);
-
-        if (trimmed.starts_with("Install Date:")) {
-            auto date = trimmed.substr(14);
-            auto ds = date.find_first_not_of(" ");
-            if (ds != std::string::npos)
-                date = date.substr(ds);
-            if (!current_name.empty()) {
-                out.push_back(std::format("update|{}|{}", safe_output_field(current_name),
-                                          safe_output_field(date)));
-            }
-            current_name.clear();
-        } else if (!trimmed.empty() && trimmed.back() == ':') {
-            current_name = trimmed.substr(0, trimmed.size() - 1);
-        }
-    }
-    if (!current_name.empty()) {
-        out.push_back(std::format("update|{}|-", safe_output_field(current_name)));
-    }
-    return out;
-}
-
 // ── installed (macOS: system_profiler SPInstallHistoryDataType -json) ───────
 
 /// What the macOS install-history document held: the rows, newest first, and whether the cap cut them.
@@ -630,5 +564,45 @@ inline constexpr std::size_t kMaxInstallHistoryRows = 2000;
         out.lines.push_back(format_installed_row(r));
     return out;
 }
+
+/// The macOS answer. `run_failure` is the provenance of a run that is not a complete document (the
+/// caller's judgement of the runner's outcome), empty when it is one. A failed run or a document of
+/// another shape is a sentinel row and CONSTRAINED/PARTIAL, never zero rows; an empty history is a
+/// sentinel row saying nothing was reported; a cut at the row cap is OK/PARTIAL.
+[[nodiscard]] inline InstalledAnswer installed_answer_macos(std::string_view run_failure,
+                                                            const std::vector<std::string>& lines) {
+    InstalledAnswer out;
+    const auto fail = [&out](std::string provenance) {
+        out.report_status = true;
+        out.status = YUZU_RESULT_STATUS_CONSTRAINED;
+        out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        out.lines.push_back(installed_sentinel("update", "install history unavailable: " + provenance));
+        out.provenance = std::move(provenance);
+    };
+    if (!run_failure.empty()) {
+        fail(std::string(run_failure));
+        return out;
+    }
+    std::string text;
+    for (const auto& line : lines) {
+        text += line;
+        text += '\n';
+    }
+    auto parsed = parse_install_history_json(text);
+    if (!parsed) {
+        fail("windows_updates:system_profiler:unreadable_json");
+        return out;
+    }
+    if (parsed->truncated) {
+        out.report_status = true;
+        out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        out.provenance = "windows_updates:install_history:row_cap";
+    }
+    out.lines = std::move(parsed->lines);
+    if (out.lines.empty())
+        out.lines.push_back(installed_sentinel("update", "no update history reported"));
+    return out;
+}
+
 
 } // namespace yuzu::windows_updates

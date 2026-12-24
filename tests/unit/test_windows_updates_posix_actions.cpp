@@ -123,7 +123,6 @@ std::optional<LoadedPlugin> load_windows_updates_plugin() {
 
 } // namespace
 
-#if !defined(__APPLE__)
 namespace {
 
 /// The cells of an `installed` row; `\|` is an escaped pipe inside a cell.
@@ -167,7 +166,6 @@ std::vector<std::vector<std::string>> data_rows(const std::string& captured, con
 }
 
 } // namespace
-#endif
 
 TEST_CASE("windows_updates plugin: installed returns 5-cell rows with ISO dates from the real "
           "local source",
@@ -183,7 +181,12 @@ TEST_CASE("windows_updates plugin: installed returns 5-cell rows with ISO dates 
     auto result = dispatcher.run(plugin->descriptor, "installed");
     CHECK(result.rc == 0);
 #if defined(__APPLE__)
-    CHECK(result.captured.find("update|") != std::string::npos);
+    // The install history is the document system_profiler writes: its entries are rows from
+    // install_history, or the one sentinel row naming why the run gave none.
+    const auto rows = data_rows(result.captured, "update");
+    for (const auto& r : rows)
+        CHECK(r[4] == "install_history");
+    CHECK_FALSE(result.captured.empty());
 #else
     // The test host has a dpkg or rpm database: its packages are rows, never the sentinel.
     const auto rows = data_rows(result.captured, "package");

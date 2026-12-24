@@ -175,85 +175,6 @@ TEST_CASE("parse_softwareupdate_list: empty input", "[windows_updates]") {
     CHECK(parse_softwareupdate_list({}).empty());
 }
 
-// ── parse_install_history_macos ──────────────────────────────────────────────
-
-TEST_CASE("parse_install_history_macos: one full record", "[windows_updates]") {
-    std::vector<std::string> lines{
-        "Install History:",
-        "",
-        "    Safari:",
-        "",
-        "      Version: 17.0",
-        "      Install Date: 8/1/2026, 10:23:45",
-        "      Type: Apple software update",
-    };
-    auto out = parse_install_history_macos(lines);
-    REQUIRE(out.size() == 1);
-    CHECK(out[0] == "update|Safari|8/1/2026, 10:23:45");
-}
-
-TEST_CASE("parse_install_history_macos: multiple records", "[windows_updates]") {
-    std::vector<std::string> lines{
-        "    Safari:",
-        "      Install Date: 8/1/2026, 10:23:45",
-        "    macOS Sequoia Update:",
-        "      Install Date: 8/5/2026, 09:00:00",
-    };
-    auto out = parse_install_history_macos(lines);
-    REQUIRE(out.size() == 2);
-    CHECK(out[0] == "update|Safari|8/1/2026, 10:23:45");
-    CHECK(out[1] == "update|macOS Sequoia Update|8/5/2026, 09:00:00");
-}
-
-TEST_CASE("parse_install_history_macos: a trailing name with no Install Date line "
-          "still emits a row with a placeholder date",
-          "[windows_updates]") {
-    std::vector<std::string> lines{"    Orphaned Entry:"};
-    auto out = parse_install_history_macos(lines);
-    REQUIRE(out.size() == 1);
-    CHECK(out[0] == "update|Orphaned Entry|-");
-}
-
-TEST_CASE("parse_install_history_macos: a 5-space-indented name line does not match "
-          "the exact-4-space filter",
-          "[windows_updates]") {
-    std::vector<std::string> lines{"     NotATopLevelKey:", "      Install Date: 1/1/2026"};
-    // "     NotATopLevelKey:" has 5 leading spaces, so it fails the
-    // '^ {4}\w' equivalent -- but it still contains no "Install Date:"
-    // substring, so it is filtered out entirely, and the following
-    // "Install Date:" line is paired with no name (current_name stays
-    // empty), producing no output.
-    auto out = parse_install_history_macos(lines);
-    CHECK(out.empty());
-}
-
-TEST_CASE("parse_install_history_macos: non-matching lines are ignored", "[windows_updates]") {
-    std::vector<std::string> lines{
-        "Install History:",
-        "      Version: 1.0",
-        "      Type: Apple software update",
-    };
-    CHECK(parse_install_history_macos(lines).empty());
-}
-
-TEST_CASE("parse_install_history_macos: empty input", "[windows_updates]") {
-    CHECK(parse_install_history_macos({}).empty());
-}
-
-TEST_CASE("parse_install_history_macos: matched-line cap stops at 100", "[windows_updates]") {
-    std::vector<std::string> lines;
-    for (int i = 0; i < 60; ++i) {
-        lines.push_back(std::format("    Update{}:", i));
-        lines.push_back(std::format("      Install Date: {}/1/2026", i + 1));
-    }
-    // 60 records * 2 matching lines each = 120 matching lines, capped to the
-    // first 100 -- i.e. the first 50 complete records survive intact.
-    auto out = parse_install_history_macos(lines);
-    CHECK(out.size() == 50);
-    CHECK(out[0] == "update|Update0|1/1/2026");
-    CHECK(out[49] == "update|Update49|50/1/2026");
-}
-
 // ── ISO dates ───────────────────────────────────────────────────────────────
 
 TEST_CASE("iso_utc: a fixed instant, the epoch and the out-of-range cases", "[windows_updates]") {
@@ -556,4 +477,33 @@ TEST_CASE("parse_install_history_json: the row cap keeps the newest and says so"
     REQUIRE(got.has_value());
     CHECK(got->truncated);
     CHECK(got->lines.size() == kMaxInstallHistoryRows);
+}
+
+TEST_CASE("installed_answer_macos: rows, a failed run, an unreadable document, an empty history",
+          "[windows_updates]") {
+    const std::vector<std::string> doc = {
+        R"({"SPInstallHistoryDataType":[)",
+        R"({"_name":"XProtect","install_date":"2026-12-01T10:00:00Z","install_version":"5300"})",
+        "]}"};
+    const auto ok = installed_answer_macos("", doc);
+    CHECK_FALSE(ok.report_status);
+    REQUIRE(ok.lines.size() == 1);
+    CHECK(ok.lines[0] == "update|XProtect|5300|2026-12-01T10:00:00Z|install_history");
+
+    const auto failed = installed_answer_macos("subprocess_runner:deadline", doc);
+    CHECK(failed.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(failed.provenance == "subprocess_runner:deadline");
+    REQUIRE(failed.lines.size() == 1);
+    CHECK(failed.lines[0] == "update|none|install history unavailable: subprocess_runner:deadline|-|-");
+
+    const auto cut = installed_answer_macos("", {doc[0], doc[1]});
+    CHECK(cut.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(cut.provenance == "windows_updates:system_profiler:unreadable_json");
+    REQUIRE(cut.lines.size() == 1);
+    CHECK(cut.lines[0].starts_with("update|none|install history unavailable: "));
+
+    const auto empty = installed_answer_macos("", {R"({"SPInstallHistoryDataType":[]})"});
+    CHECK_FALSE(empty.report_status);
+    REQUIRE(empty.lines.size() == 1);
+    CHECK(empty.lines[0] == "update|none|no update history reported|-|-");
 }
