@@ -1,8 +1,9 @@
 /**
  * test_win_update_history.cpp -- yuzu::agent::win::read_update_history (agent-core): the bounded
  * Windows Update Agent history read. The injected-reader cases run on every OS and use the seam's own
- * slot, so a blocked test reader never makes the production read answer Abandoned. The COM walk itself
- * runs only on Windows, where the last case reads this machine's real history.
+ * slot, so a blocked test reader never makes the production read answer Abandoned. The production
+ * read is called only where it is the stub (not Windows): the COM walk on a Windows host is covered by
+ * the plugin's action test and the real-host run, not by this unit suite.
  *
  * Ordering comes from promises; anything an abandonable reader touches is captured BY VALUE.
  */
@@ -72,8 +73,10 @@ TEST_CASE("a never-returning history reader times out, then Abandoned, then reco
     CHECK(first.entries.empty());
     REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
 
+#ifndef _WIN32
     // The production slot is not the seam's: while the test reader is blocked it still answers.
     CHECK(read_update_history(kUpdateHistoryDeadline).status == BoundedStatus::Completed);
+#endif
 
     const auto second = read_update_history_for_test(5000ms, stalled);
     CHECK(second.status == BoundedStatus::Abandoned);
@@ -86,18 +89,13 @@ TEST_CASE("a never-returning history reader times out, then Abandoned, then reco
     }));
 }
 
-TEST_CASE("read_update_history completes with this OS's answer",
+#ifndef _WIN32
+TEST_CASE("read_update_history answers Completed with no Windows Update Agent",
           "[bounded_os_call][update_history][agent]") {
     const auto r = read_update_history(kUpdateHistoryDeadline);
     REQUIRE(r.status == BoundedStatus::Completed);
-#ifdef _WIN32
-    CHECK(r.api_available);
-    INFO("stage " << static_cast<int>(r.stage) << " hresult " << r.hresult);
-    CHECK(r.stage == UpdateHistoryStage::none);
-    CHECK(r.entries.size() <= yuzu::agent::win::kMaxUpdateHistoryEntries);
-#else
     CHECK_FALSE(r.api_available);
     CHECK(r.stage == UpdateHistoryStage::none);
     CHECK(r.entries.empty());
-#endif
 }
+#endif
