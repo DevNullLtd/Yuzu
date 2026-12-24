@@ -6338,6 +6338,84 @@ TEST_CASE("long property: a value that changes on every third read ends no_progr
     CHECK(coverage_by_source(answers.back()).at("m")[2].find("no_progress") != std::string::npos);
 }
 
+namespace {
+
+/// Two objects of one source, each with a 500 KiB property, read in order: the first changes on its first `a_changes` pairs of
+/// reads, the second at the reads numbered in `b_changes`. Returns the restarts each slice's cursor counts (255: no cursor), and
+/// the coverage reasons of the last slice.
+struct TwoObjects {
+    std::vector<unsigned> restarts;
+    std::string last_reasons;
+};
+
+TwoObjects run_two_objects(std::size_t a_changes, std::set<std::size_t> b_changes) {
+    const std::size_t n = 500u * 1024;
+    auto reads = std::make_shared<std::size_t>(0);
+    cd::Source s;
+    s.id = "m";
+    s.kind = "machine";
+    s.read = [reads, n, a_changes, b_changes](const std::string& position, std::size_t, std::size_t) {
+        const std::size_t r = (*reads)++;
+        const auto item = [n](const std::string& at, const std::string& key, char fill) {
+            const PieceBytes der = corpus::synthetic_cert(PieceBytes{});
+            cd::Item it;
+            it.id = sc::object_id(der);
+            it.kind = sc::Kind::x509;
+            it.der_len = der.size();
+            it.bytes.assign(der);
+            it.occ.source_kind = "machine";
+            it.occ.source_id = "fake";
+            it.occ.store_id = "Fake\\Store";
+            it.occ.store_or_path = "Fake\\Store";
+            it.occ.discriminator = at;
+            const std::string v(n, fill);
+            it.occ.props = {{key, sc::FieldType::bytes, v, v.size(), true, true}};
+            it.position_before = at;
+            return it;
+        };
+        cd::Chunk c;
+        c.finished = true;
+        if (position.empty() || position == "0")
+            c.items.push_back(item("0", "win.prop.7", static_cast<char>('A' + std::min(r / 2, a_changes))));
+        c.items.push_back(item("1", "win.prop.8",
+                               static_cast<char>('a' + std::count_if(b_changes.begin(), b_changes.end(), [r](std::size_t k) { return k <= r; }))));
+        return c;
+    };
+    std::vector<cd::Source> plan = {s};
+    const auto req = request_of();
+    const auto answers = run_all(env_for(req, &plan, 120u << 10, 20u << 10), {}, 60);
+    TwoObjects out;
+    for (const Answer& a : answers)
+        out.restarts.push_back(a.cursor().empty() ? 255u : cd::decode_cursor(a.cursor(), test_key())->restarts);
+    out.last_reasons = coverage_by_source(answers.back()).at("m")[2];
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("long property: the object a source holds after one that restarted twice starts with no restarts",
+          "[certificates_discover][props][pieces][stall]") {
+    const TwoObjects run = run_two_objects(2, {});
+    // the first object restarts on slices 3 and 5 and ends whole on slice 13; the second is held from there with none counted
+    const std::vector<unsigned> want = {0, 0, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255};
+    CHECK(run.restarts == want);
+    CHECK(run.last_reasons == "-");
+}
+
+TEST_CASE("long property: the object held after one that restarted twice survives one restart and ends the source at the third",
+          "[certificates_discover][props][pieces][stall]") {
+    // the second object changes once while it is held: one restart, counted from none, and the source ends whole
+    const TwoObjects once = run_two_objects(2, {16});
+    const std::vector<unsigned> want_once = {0, 0, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 255};
+    CHECK(once.restarts == want_once);
+    CHECK(once.last_reasons == "-");
+    // it changes on three reads: the third restart ends the source
+    const TwoObjects thrice = run_two_objects(2, {16, 18, 20});
+    const std::vector<unsigned> want_thrice = {0, 0, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 1, 1, 2, 2, 3, 255};
+    CHECK(thrice.restarts == want_thrice);
+    CHECK(thrice.last_reasons.find("no_progress") != std::string::npos);
+}
+
 TEST_CASE("long property: a restarted object under a busy device answers its rows, not busy, and the cursor counts the restart",
           "[certificates_discover][props][pieces][stall]") {
     const std::size_t n = 100u * 1024;
