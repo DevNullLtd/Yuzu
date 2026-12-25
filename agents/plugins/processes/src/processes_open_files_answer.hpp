@@ -150,7 +150,7 @@ build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
             continue;
         }
         ++summary.processes;
-        summary.descriptors_unread += p.vanished + p.refused + p.stalled;
+        summary.descriptors_unread += p.vanished + p.refused; // a stalled handle is a row of kind other
         if (p.vanished != 0)
             causes.add_failure(cause::kDescriptorsVanished);
         if (p.refused != 0)
@@ -237,8 +237,10 @@ build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
 
     if (const auto why = list_outcome_cause(list.outcome); !why.empty())
         causes.add_failure(why);
-    if (list.not_read != 0)
+    if (list.not_read != 0) {
+        summary.processes_unread += list.not_read;
         causes.add_failure(cause::kProcessesNotRead);
+    }
     if (!list.endpoint_tables_complete)
         causes.add_failure(cause::kEndpointTables);
     if (budget.refused)
