@@ -121,7 +121,8 @@ was given, never its value.
   unchanged for 10 seconds (it runs every 30 seconds), and for as long as the audit store cannot take
   the row. A request with an ordering key held this way holds its key, so the later requests of the
   key wait as well, and show it as their `blocked_by`. Nothing is sent twice. The alert
-  `YuzuOutboundAuditOwedStale` fires when the wait passes 5 minutes (see the [operator
+  `YuzuOutboundAuditOwedStale` fires once the oldest owed row has been waiting for more than 5
+  minutes for a further 5 minutes, so about 10 minutes after the row was first owed (see the [operator
   runbook](../outbound-runbook.md#an-owed-audit-row-is-holding-retries)).
 - A request in `needs_resolution` holds a queue slot until you act. Nothing resolves it automatically.
   A request in `needs_resolution` or `dead` with an ordering key also holds the later requests of its key.

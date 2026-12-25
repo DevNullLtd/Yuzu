@@ -29,8 +29,9 @@ Exit 0 only when the baseline passes and every selected mutant is killed.
                       YUZU_TEST_POSTGRES_DSN=... nice -n 19 python3 \\
                         tests/unit/server/mutants/outbound_sender_mutants.py \\
                         --build DIR --baseline-only --report FILE
-  --check-anchors   no build and no database: apply every patch of every mutant to the real file
-                    in memory (an anchor that is not found exactly once is an ERROR). Needs no
+  --check-anchors   no build and no database: apply every patch of every source mutant (the
+                    MUTANTS list; the WIRING_MUTANTS patches are not checked) to the real file in
+                    memory (an anchor that is not found exactly once is an ERROR). Needs no
                     --build.
 """
 import argparse

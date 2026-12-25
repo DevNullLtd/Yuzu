@@ -15656,7 +15656,8 @@ tests:
         exp_samples: []
 
   # CASE - an owed audit row on the replica that leads, for 15 minutes, fires a
-  # warning. RED if the leader leg is dropped or `for:` shortens.
+  # warning. RED if `for:` shortens or lengthens past 18 minutes, or the alert stops firing
+  # on a leader's owed row (the leader leg dropped is caught by the next case).
   - interval: 1m
     name: outbound audit owed - owed on the leader for 15 minutes fires
     input_series:
@@ -15697,8 +15698,8 @@ tests:
         exp_samples: []
 
   # CASE - an oldest owed audit row older than 300 seconds on the replica that leads, for
-  # 5 minutes, fires a warning. RED if the leader leg is dropped, the threshold lowers or
-  # `for:` shortens.
+  # 5 minutes, fires a warning. RED if `for:` shortens or lengthens past 7 minutes, or the
+  # threshold rises to 400 or more. A dropped leader leg and a lowered threshold are caught by the next two cases.
   - interval: 1m
     name: outbound audit owed stale - older than 300 seconds on the leader for 5 minutes fires
     input_series:

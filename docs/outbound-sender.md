@@ -34,7 +34,7 @@ every refusal before step 8 leaves no `attempt` row.
 |---|---|
 | 1 | The job runs on the leader only (`outbound_request.deliver`, its own thread, which runs four workers). One worker's pass expires requests past their time (when any ended `expired`, the server logs one warning with their number and nothing else: no id, connection or vendor text) and reclaims expired claims; every worker then claims, each pass handling at most 20 requests. |
 | 2 | **Claim**: one statement moves the oldest due `pending` or `retry_wait` request (a `retry_wait` request that still owes its outcome audit row is skipped until the row is stored, see "The audit reconciler") of a connection that has nothing `sending` and is not one the sender names as held (see "Quota groups") or whose circuit is open (see "Circuit breaker") and, for a request with an ordering key, has no earlier request of its key still `pending`, `sending`, `retry_wait`, `needs_resolution` or `dead` (see "Ordering within a key"), to `sending`, gives it a new attempt token and a claim that ends two minutes later, and returns it. The statement carries the leader epoch fence, so a former leader claims nothing. See "One request in flight per connection". |
-| 2a | **Spacing**: when the connection is inside its minimum interval, or is held after a refused credential (see "Spacing"), the claim is given back unsent: the request goes to `retry_wait` with the reason `paced` (the stored reason is kept when an audit row is still owed, see "The audit reconciler"), due when the wait ends (rounded up to whole seconds, at least one). No audit row, no `attempt` row, nothing read or sent. |
+| 2a | **Spacing**: when the connection is inside its minimum interval, or is held after a refused credential (see "Spacing"), the claim is given back unsent: the request goes to `retry_wait` with the reason `paced` (the stored reason is kept when an audit row is still owed, which with the claim guard applies to a `pending` request that carries the flag, see "The audit reconciler"), due when the wait ends (rounded up to whole seconds, at least one). No audit row, no `attempt` row, nothing read or sent. |
 | 2b | **Circuit breaker**: when the connection's breaker is open, or half-open with its one test already in flight, the claim is given back unsent like step 2a (`retry_wait`, reason `paced`, due when the wait ends, at least one second). No audit row, no `attempt` row, nothing read or sent. A connection whose breaker is open is normally not claimed at all, so this is the rare case (see "Circuit breaker"). When the wait has ended and no test is in flight, this request becomes the test and the attempt goes on. |
 | 3 | **Reauthorise** on one snapshot of the connection (below). |
 | 4 | **Re-validate** the connection row: host, port, path prefix and scheme are judged again, because rows are not re-validated when read. The URL is always built `https`. |
@@ -418,8 +418,9 @@ A claim lasts two minutes. When it expires, the request is taken back:
   request goes to `needs_resolution` with the reason `claim_lost_after_intent` and `audit_owed` set.
   It waits for an operator, who resolves it ([operator runbook](outbound-runbook.md)). The attempt's result stays empty, so a late result can still be stored.
 - **No `attempt` row**: the request goes back to `retry_wait`, due now, with the reason
-  `claim_lost_before_intent` (the stored reason is kept when an audit row is still owed). Nothing was
-  sent.
+  `claim_lost_before_intent` (the stored reason is kept when an audit row is still owed; with the claim
+  guard that applies to a request claimed from `pending` with the flag set, since a `retry_wait`
+  request that owes its row is not claimed). Nothing was sent.
 
 A request never goes back to `pending`, and a claim is never extended. If a settle arrives after
 the claim was lost, or the sender knows it is no longer the leader, or the settle statement fails,

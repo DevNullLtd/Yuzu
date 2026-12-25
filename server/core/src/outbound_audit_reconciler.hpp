@@ -26,17 +26,21 @@
 /// A request whose stored columns cannot be built into a row (a state with no outcome, no
 /// reason) is counted and skipped: it is never deleted and its flag is never cleared.
 ///
-/// For the outcome row, a request holds one flag, not one per attempt. If an attempt ends in
-/// `retry_wait` and its audit write fails, the next claim can be held (`paced`,
-/// `audit_unavailable`, claim lost) before a pass runs. A give-back to `retry_wait`, a reclaim of
-/// an expired claim that sent nothing and the expiry of the request keep the stored reason while
+/// For the outcome row, a request holds one flag, not one per attempt. The claim does not take a
+/// `retry_wait` request whose flag is set, so an attempt that ended in `retry_wait` with its audit
+/// write failed is not claimed again until its row is stored (by the sender, this reconciler or an
+/// operator action that writes it first). The expiry of such a request keeps the stored reason
+/// while the flag is set, so the reconciler writes ONE row, from the stored columns, with that
+/// attempt's reason and number. The claim still takes a `pending` request that carries the flag (no
+/// current path sets it, so this is a row set by hand or restored with the flag set): a give-back
+/// to `retry_wait` or a reclaim of an expired claim that sent nothing keeps the stored reason while
 /// the flag is set, so the reconciler writes ONE row, from the stored columns, with the earlier
-/// attempt's reason; its attempt number is the later claim's, and the earlier attempt gets no row
-/// of its own. A later claim that ends `dead` or `needs_resolution` writes its own reason, and the
-/// row describes that outcome. The sender never claims a delivered, dead or needs-resolution
-/// request again (only an operator's replay or `send_again` queues one again, as a new generation,
-/// after any owed row is written), so their rows are exact. No send and no state change follows
-/// from the reconciler.
+/// reason; its attempt number is the later claim's, and the earlier attempt gets no row of its own.
+/// A later claim that ends `dead` or `needs_resolution` writes its own reason, and the row
+/// describes that outcome. The sender never claims a delivered, dead or needs-resolution request
+/// again (only an operator's replay or `send_again` queues one again, as a new generation, after
+/// any owed row is written), so their rows are exact. No send and no state change follows from the
+/// reconciler.
 ///
 /// The job runs on the leader only (background_jobs.hpp). The row is built only from stored
 /// columns: ids, names, state, reason, attempt number and whether a reference is held, never the
