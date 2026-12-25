@@ -533,6 +533,18 @@ TEST_CASE("open_files answer: a path in device form under an incomplete volume m
     CHECK(summary_of(mapped)[14] == "complete");
 }
 
+TEST_CASE("open_files answer: a drive-root path filter matches the row that shows the root", "[processes][agent]") {
+    Hashes hashes;
+    const auto list = listing({process(4, {file(8, "\\Device\\HarddiskVolume9\\")})});
+    const auto display = [](std::string_view) { return pr::DosPath{"C:\\", true}; };
+    const auto out = pr::build_open_files_answer(
+        BoundedStatus::Completed, list, filters_of({{"path", "C:/"}}), true, display,
+        [](const ProcessDescriptors&, const OpenDescriptor&) { return pr::DescriptorHash{kDigest, false}; },
+        pr::kOpenFilesMaxBytes);
+    REQUIRE(out.rows.size() == 2); // the descriptor row and the summary
+    CHECK(out.rows[0].find("|C:/|") != std::string::npos);
+}
+
 TEST_CASE("open_files answer: a listing that did not read is one summary row with its cause",
           "[processes][agent]") {
     Hashes hashes;

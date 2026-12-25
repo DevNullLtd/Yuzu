@@ -179,6 +179,15 @@ format_endpoint_row(std::uint32_t pid, const yuzu::shared::SocketEndpoint& endpo
     return out;
 }
 
+/// A path as the row carries it: a trailing backslash is written `/` (a drive root `C:\` shows as `C:/`), so the
+/// path filter judges the text the row shows.
+[[nodiscard]] inline std::string row_path_text(std::string_view path) {
+    std::string out{path};
+    if (!out.empty() && out.back() == '\\')
+        out.back() = '/';
+    return out;
+}
+
 /// A Windows path as shown: under its drive letter when a volume's NT device name starts it.
 struct DosPath {
     std::string text;

@@ -172,7 +172,7 @@ build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
             if (filters.path) {
                 if (!d.name) {
                     verdict = FilterVerdict::unevaluated;
-                } else if (detail::contains(std::string_view{shown.text}, *filters.path) ==
+                } else if (detail::contains(std::string_view{row_path_text(shown.text)}, *filters.path) ==
                            FilterVerdict::yes) {
                     verdict = FilterVerdict::yes;
                 } else if (!shown.mapped && !volume_map_complete &&
