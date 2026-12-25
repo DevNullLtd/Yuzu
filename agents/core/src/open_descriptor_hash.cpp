@@ -27,6 +27,7 @@
 
 #include <yuzu/agent/scoped_fd.hpp>
 
+#include <open_descriptors_macos.hpp>
 #include <open_descriptors_model.hpp>
 #include <posix_secure_read.hpp>
 #include <proc_stat.hpp>
@@ -372,7 +373,7 @@ private:
         const auto& st = info.pvip.vip_vi.vi_stat;
         out.facts = {.err = 0,
                      .mode = st.vst_mode,
-                     .dev = static_cast<std::uint64_t>(static_cast<dev_t>(st.vst_dev)), // as fstat's, sign-extended
+                     .dev = sh::mac_device_identity(st.vst_dev),
                      .ino = st.vst_ino,
                      .size = static_cast<std::uint64_t>(st.vst_size),
                      .mtime_s = st.vst_mtime,

@@ -139,7 +139,7 @@ sh::MacFdSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
         out.mode = stat.vst_mode;
         out.nlink = stat.vst_nlink;
         out.ino = stat.vst_ino;
-        out.dev = stat.vst_dev;
+        out.dev = sh::mac_device_identity(stat.vst_dev);
         const std::size_t length = ::strnlen(info.pvip.vip_path, sizeof info.pvip.vip_path);
         // A path that leaves no room for its terminator may have been cut.
         out.path_full = length + 1 >= sizeof info.pvip.vip_path;

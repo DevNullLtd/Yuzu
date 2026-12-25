@@ -49,6 +49,12 @@ struct MacFdListing {
     std::vector<MacFdEntry> entries;
 };
 
+/// A device number as fstat reports it: macOS dev_t is a signed 32-bit value, widened with its sign.
+/// The listing and the hash both name a device through this, so one object reads as one object.
+[[nodiscard]] constexpr std::uint64_t mac_device_identity(std::uint32_t raw) noexcept {
+    return static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(raw)));
+}
+
 struct MacVnodeFd {
     int err{0};
     std::uint32_t mode{0};

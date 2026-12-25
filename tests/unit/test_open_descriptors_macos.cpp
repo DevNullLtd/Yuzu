@@ -566,3 +566,13 @@ TEST_CASE("MAC-12b a process already cut by the per-process cap still ends the l
         CHECK(list.not_read == 2);
     }
 }
+
+TEST_CASE("macos descriptors: one device number names one device in the listing and the hash",
+          "[open_descriptors][agent]") {
+    // vst_dev arrives as uint32; fstat widens the same bits as a signed dev_t.
+    constexpr std::uint32_t kHighBit = 0x80000001u;
+    CHECK(mac_device_identity(kHighBit) ==
+          static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(kHighBit))));
+    CHECK(mac_device_identity(kHighBit) == 0xFFFFFFFF80000001ull);
+    CHECK(mac_device_identity(0x01000004u) == 0x01000004ull);
+}
