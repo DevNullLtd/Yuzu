@@ -838,7 +838,8 @@ TEST_CASE("race W5, W6 and W7: a closed or reused value", "[open_descriptors][ag
     reused.device_status = kNtInvalidHandle; // the same Win32 code, another raw status
     fx.answers[16] = {0, false, reused};
     const auto p = fx.run();
-    check_read(p, ProcessOutcome::complete, 2, 2);
+    // The kept row of the invalid handle is an unread kind: the process is not complete.
+    check_read(p, ProcessOutcome::partial_enumeration_error, 2, 2);
     CHECK(p.rows[0].number == 12);
     CHECK((p.rows[0].name.value() == std::string{"\\Device\\HarddiskVolume3\\other"}));
     CHECK(p.rows[1].kind == DescriptorKind::other);
@@ -915,6 +916,19 @@ TEST_CASE("a query refused on a duplicate keeps the row and counts one refusal",
     check_read(p, ProcessOutcome::complete, 3, 0, 3);
     CHECK(p.rows[0].name.error() == FieldCause::permission_denied);
     CHECK(p.rows[2].name.error() == FieldCause::permission_denied);
+}
+
+TEST_CASE("a type query that failed for another reason than a refusal makes the process partial",
+          "[open_descriptors][agent]") {
+    Fixture fx;
+    fx.entries = handle_entries(2);
+    WinFileFacts type;
+    type.device_status = 0xC0000185; // STATUS_IO_DEVICE_ERROR
+    type.device_win32 = 1117;        // ERROR_IO_DEVICE
+    fx.answers[8] = {0, false, type};
+    const auto p = fx.run();
+    check_read(p, ProcessOutcome::partial_enumeration_error, 2);
+    CHECK(p.rows[1].kind == DescriptorKind::other);
 }
 
 TEST_CASE("caps: the process's, the list's rows and name bytes, and a long name",

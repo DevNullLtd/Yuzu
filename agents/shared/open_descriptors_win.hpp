@@ -577,6 +577,9 @@ assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> lis
             row = settle_windows_row(handle.value, got.facts, account);
             if (got.facts.device_status != 0) {
                 errors.note(got.facts.device_win32);
+                // The kind is unknown: a refusal is counted as one, any other failure is a gap.
+                if (win_cause(got.facts.device_win32) != FieldCause::permission_denied)
+                    note_cut(partial_enumeration_error);
             } else {
                 // The standard query fails by design on sockets and devices: only a refusal counts.
                 if (got.facts.standard_win32 == kWinAccessDenied)
