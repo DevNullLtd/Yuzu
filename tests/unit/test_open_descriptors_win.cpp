@@ -944,6 +944,31 @@ TEST_CASE("a disk file whose volume query did not answer makes the process parti
     CHECK(p.rows[1].object_dev == 0);
 }
 
+TEST_CASE("a disk or pipe handle whose standard query failed unexpectedly makes the process partial",
+          "[open_descriptors][agent]") {
+    constexpr std::uint32_t kDisconnected = 0xC000020C; // STATUS_CONNECTION_DISCONNECTED
+    for (const std::uint32_t device : {kWinDevDisk, kWinDevNamedPipe}) {
+        Fixture fx;
+        fx.entries = handle_entries(2);
+        auto facts = facts_of(device, kDisconnected);
+        facts.standard_win32 = 1236; // ERROR_CONNECTION_ABORTED
+        fx.answers[8] = {0, false, facts};
+        const auto p = fx.run();
+        check_read(p, ProcessOutcome::partial_enumeration_error, 2);
+        CHECK(p.rows[1].kind == DescriptorKind::other);
+    }
+    // The designed answers stay complete: a socket, a volume or raw disk, a mailslot, a refusal.
+    Fixture fx;
+    fx.entries = handle_entries(5);
+    fx.answers[4] = {0, false, facts_of(kWinDevNamedPipe, kNtNotImplemented)};
+    fx.answers[8] = {0, false, facts_of(kWinDevDisk, kNtInvalidDeviceRequest)};
+    fx.answers[12] = {0, false, facts_of(kWinDevMailslot, kNtUnsuccessful)};
+    auto refused = facts_of(kWinDevDisk, kNtAccessDenied);
+    refused.standard_win32 = kWinAccessDenied;
+    fx.answers[16] = {0, false, refused};
+    check_read(fx.run(), ProcessOutcome::complete, 5, 0, 1);
+}
+
 TEST_CASE("caps: the process's, the list's rows and name bytes, and a long name",
           "[open_descriptors][agent]") {
     Fixture cut;

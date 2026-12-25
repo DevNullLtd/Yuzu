@@ -239,6 +239,16 @@ constexpr DescriptorKind win_kind_of(const WinFileFacts& facts) {
     }
 }
 
+/// A handle whose standard query failed for a reason the kind table does not expect, so it settled as `other` with
+/// no cause on the row. The classes the table reads as designed answers are not this: a socket (`not implemented`),
+/// a volume or raw disk (`invalid device request`, `invalid parameter`), a mailslot or unknown device (`other` by
+/// type), and a refusal (counted as a refusal). A disk file, directory or pipe answers the query with success.
+constexpr bool win_standard_unread(const WinFileFacts& facts) {
+    return facts.device_status == 0 && facts.standard_status != 0 &&
+           facts.standard_win32 != kWinAccessDenied && facts.device_type != kWinDevMailslot &&
+           facts.device_type != kWinDevUnknown && win_kind_of(facts) == DescriptorKind::other;
+}
+
 /// x64 UNICODE_STRING, the head of an ObjectNameInformation answer: the byte length of the text at
 /// 0 and the absolute address of its first character at 8.
 namespace unicode_string {
@@ -586,9 +596,12 @@ assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> lis
                 // A file whose volume could not be read has no device to compare: the process is partial.
                 if (got.facts.volume_unread)
                     note_cut(partial_enumeration_error);
-                // The standard query fails by design on sockets and devices: only a refusal counts.
+                // The standard query fails by design on sockets and devices: a refusal is counted, and a failure
+                // that left the handle's kind unknown is a gap.
                 if (got.facts.standard_win32 == kWinAccessDenied)
                     errors.note(got.facts.standard_win32);
+                if (win_standard_unread(got.facts))
+                    note_cut(partial_enumeration_error);
                 if (!row.name && row.name.error() != FieldCause::oversized)
                     errors.note(got.facts.name_win32);
             }
