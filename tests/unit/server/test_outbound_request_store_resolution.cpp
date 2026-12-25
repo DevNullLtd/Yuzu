@@ -41,6 +41,7 @@ using yuzu::server::pg::PgPool;
 using yuzu::server::pg::PgResult;
 using Err = RequestError;
 using S = RequestState;
+using yuzu::test::cancel_now;
 using yuzu::test::error_of;
 
 namespace {
@@ -239,7 +240,7 @@ TEST_CASE("request store[pg]: cancel ends a pending or retry_wait request and no
     f.sql("UPDATE outbound_request_store.request SET state = 'retry_wait' WHERE id = '" + waiting +
           "'");
     for (const auto& id : {pending, waiting}) {
-        const auto out = f.store->cancel(id);
+        const auto out = cancel_now(*f.store, id);
         REQUIRE(out.has_value());
         CHECK(out->applied);
         CHECK(out->state_after == S::Cancelled);
@@ -252,32 +253,81 @@ TEST_CASE("request store[pg]: cancel ends a pending or retry_wait request and no
                       id + "'") == "1");
     }
     // Cancelled again, or in any other state: zero rows, nothing changed.
-    CHECK_FALSE(f.store->cancel(pending)->applied);
+    CHECK_FALSE(cancel_now(*f.store, pending)->applied);
 
     const auto sending = f.enqueue("k-sending");
     const auto rec = f.claim();
     REQUIRE(rec.id == sending);
-    const auto refused = f.store->cancel(sending);
+    const auto refused = cancel_now(*f.store, sending);
     REQUIRE(refused.has_value());
     CHECK_FALSE(refused->applied);
     CHECK(f.column(sending, "state") == "sending");
     CHECK(f.column(sending, "attempt_token") == *rec.attempt_token);
 
     const auto held = f.needs_resolution("k-held");
-    CHECK_FALSE(f.store->cancel(held)->applied);
+    CHECK_FALSE(cancel_now(*f.store, held)->applied);
     CHECK(f.column(held, "state") == "needs_resolution");
 
     for (const char* state : {"delivered", "dead", "expired", "abandoned"}) {
         const auto id = f.enqueue(std::string{"k-"} + state);
         f.sql(std::string{"UPDATE outbound_request_store.request SET state = '"} + state +
               "', outcome_reason = 'x' WHERE id = '" + id + "'");
-        CHECK_FALSE(f.store->cancel(id)->applied);
+        CHECK_FALSE(cancel_now(*f.store, id)->applied);
         CHECK(f.column(id, "state") == state);
     }
-    CHECK(error_of(f.store->cancel("not-an-id")) == Err::BadId);
-    const auto unknown = f.store->cancel("00000000-0000-0000-0000-000000000000");
+    CHECK(error_of(f.store->cancel("not-an-id", S::Pending, 0)) == Err::BadId);
+    const auto unknown = f.store->cancel("00000000-0000-0000-0000-000000000000", S::Pending, 0);
     REQUIRE(unknown.has_value());
     CHECK_FALSE(unknown->applied);
+}
+
+TEST_CASE("request store[pg]: cancel ends a request only in the state and attempt the caller read",
+          "[pg][outbound_request][outbound_resolution][outbound_replay][outbound_ordering]") {
+    Fixture f;
+    // A keyed dead head is read, another operator replays it, and then the cancel arrives with
+    // what the first read saw: the row is pending again and the replay stands.
+    const auto head = f.enqueue_ordered("k-cancel-replayed", "order-replayed", 31);
+    f.make_dead(head, 2);
+    const auto seen = f.store->head_of(head);
+    REQUIRE(seen.has_value());
+    REQUIRE(seen->state == S::Dead);
+    REQUIRE(seen->attempt_no == 2);
+    REQUIRE(replay_applied(f, head, 2, kDefaultTtl));
+    const auto late = f.store->cancel(head, seen->state, seen->attempt_no);
+    REQUIRE(late.has_value());
+    CHECK_FALSE(late->applied);
+    CHECK(f.column(head, "state") == "pending");
+    CHECK(f.column(head, "generation") == "2");
+    CHECK(f.column(head, "outcome_reason") == "operator_replayed");
+    // The same row, read as it is now, can be cancelled (the replay was not an end).
+    const auto now = f.store->head_of(head);
+    REQUIRE(now.has_value());
+    CHECK(now->state == S::Pending);
+    CHECK(cancel_now(*f.store, head)->applied);
+
+    // A state or attempt number other than the row's matches nothing, even when the state given is
+    // one a cancel starts from.
+    const auto pending = f.enqueue("k-cancel-read");
+    CHECK_FALSE(f.store->cancel(pending, S::RetryWait, 0)->applied);
+    CHECK_FALSE(f.store->cancel(pending, S::Dead, 0)->applied);
+    CHECK_FALSE(f.store->cancel(pending, S::Pending, 1)->applied);
+    CHECK(f.column(pending, "state") == "pending");
+    CHECK(f.store->cancel(pending, S::Pending, 0)->applied);
+    CHECK(f.column(pending, "state") == "cancelled");
+
+    // A state no cancel starts from is refused without touching the row, and a negative attempt
+    // number is not a request the store takes.
+    const auto waiting = f.enqueue("k-cancel-wait");
+    f.sql("UPDATE outbound_request_store.request SET state = 'retry_wait' WHERE id = '" + waiting +
+          "'");
+    for (const auto from : {S::Sending, S::NeedsResolution, S::Delivered, S::Cancelled}) {
+        const auto out = f.store->cancel(waiting, from, 0);
+        REQUIRE(out.has_value());
+        CHECK_FALSE(out->applied);
+    }
+    CHECK(error_of(f.store->cancel(waiting, S::RetryWait, -1)) == Err::DbError);
+    CHECK(f.column(waiting, "state") == "retry_wait");
+    CHECK(f.store->cancel(waiting, S::RetryWait, 0)->applied);
 }
 
 TEST_CASE("request store[pg]: cancel and claim racing on many threads never both win",
@@ -293,7 +343,7 @@ TEST_CASE("request store[pg]: cancel and claim racing on many threads never both
             while (start.load() == 0)
                 std::this_thread::yield();
             for (const auto& id : ids)
-                (void)f.store->cancel(id);
+                (void)cancel_now(*f.store, id);
         });
         threads.emplace_back([&] {
             while (start.load() == 0)
@@ -476,7 +526,7 @@ TEST_CASE("request store[pg]: abandon frees the queue and the caller key stays",
     CHECK((*hit)->state == S::Abandoned);
 
     const auto cancelled = f.enqueue("k-cancelled");
-    REQUIRE(f.store->cancel(cancelled)->applied);
+    REQUIRE(cancel_now(*f.store, cancelled)->applied);
     const auto hit_cancelled =
         f.store->find_by_key(*namespace_key("alice", 1001, "create_record"), "k-cancelled");
     REQUIRE(hit_cancelled.has_value());
@@ -492,7 +542,7 @@ TEST_CASE("request store[pg]: every operator action works on a row whose variabl
                                 "'\\xffffffff'::bytea WHERE id = '";
     const auto pending = f.enqueue("k-garbage-pending");
     f.sql(garbage + pending + "'");
-    CHECK(f.store->cancel(pending)->applied);
+    CHECK(cancel_now(*f.store, pending)->applied);
 
     const auto a = f.needs_resolution("k-garbage-a");
     const auto b = f.needs_resolution("k-garbage-b");
@@ -605,12 +655,12 @@ TEST_CASE("request store[pg]: operator actions count the state the request enter
           "[pg][outbound_request][outbound_resolution]") {
     Fixture f;
     const auto id = f.enqueue("k-count");
-    REQUIRE(f.store->cancel(id)->applied);
+    REQUIRE(cancel_now(*f.store, id)->applied);
     CHECK(f.metrics
               .counter("yuzu_server_outbound_requests_total", {{"state", "cancelled"}})
               .value() == 1.0);
     // a refused (zero-row) action counts nothing
-    REQUIRE_FALSE(f.store->cancel(id)->applied);
+    REQUIRE_FALSE(cancel_now(*f.store, id)->applied);
     CHECK(f.metrics
               .counter("yuzu_server_outbound_requests_total", {{"state", "cancelled"}})
               .value() == 1.0);

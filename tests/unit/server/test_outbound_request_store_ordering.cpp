@@ -44,6 +44,7 @@ using yuzu::server::pg::PgPool;
 using yuzu::server::pg::PgResult;
 using Err = RequestError;
 using S = RequestState;
+using yuzu::test::cancel_now;
 using yuzu::test::error_of;
 
 namespace {
@@ -232,7 +233,7 @@ struct Fixture {
                                  fence())
                         .value());
         } else if (state == "cancelled") {
-            REQUIRE(store->cancel(id).value().applied);
+            REQUIRE(cancel_now(*store, id).value().applied);
         } else if (state == "expired") {
             sql("UPDATE outbound_request_store.request SET created_at = now() - interval '1 "
                 "hour', expires_at = now() - interval '1 second' WHERE id = '" +
@@ -858,7 +859,7 @@ TEST_CASE("request store[pg]: cancelling a keyed dead head ends it, keeps its ou
                                   head + "'");
     const auto before = f.column(head, "updated_at");
 
-    const auto out = f.store->cancel(head);
+    const auto out = cancel_now(*f.store, head);
     REQUIRE(out.has_value());
     CHECK(out->applied);
     CHECK(out->state_after == S::Cancelled);
@@ -873,7 +874,7 @@ TEST_CASE("request store[pg]: cancelling a keyed dead head ends it, keeps its ou
     CHECK(f.metrics.counter("yuzu_server_outbound_requests_total", {{"state", "cancelled"}})
               .value() == 1);
     // The same cancel again finds a request that has ended: nothing to do.
-    CHECK_FALSE(f.store->cancel(head).value().applied);
+    CHECK_FALSE(cancel_now(*f.store, head).value().applied);
     f.claim_exactly(next);
 }
 
@@ -884,7 +885,7 @@ TEST_CASE("request store[pg]: a cancel releases a keyed dead request and nothing
     // An unkeyed dead request blocks nothing and stays as it is.
     const auto unkeyed = f.enqueue("unkeyed", std::nullopt, 8);
     f.bring_to(unkeyed, "dead");
-    const auto refused = f.store->cancel(unkeyed);
+    const auto refused = cancel_now(*f.store, unkeyed);
     REQUIRE(refused.has_value());
     CHECK_FALSE(refused->applied);
     CHECK(f.column(unkeyed, "state") == "dead");
@@ -893,12 +894,12 @@ TEST_CASE("request store[pg]: a cancel releases a keyed dead request and nothing
     // verbs, not by cancel.
     const auto resolve = f.enqueue("resolve", "order-r", 9);
     f.bring_to(resolve, "needs_resolution");
-    CHECK_FALSE(f.store->cancel(resolve).value().applied);
+    CHECK_FALSE(cancel_now(*f.store, resolve).value().applied);
     CHECK(f.column(resolve, "state") == "needs_resolution");
     // A keyed request that was delivered has nothing to release.
     const auto delivered = f.enqueue("delivered", "order-d", 10);
     f.bring_to(delivered, "delivered");
-    CHECK_FALSE(f.store->cancel(delivered).value().applied);
+    CHECK_FALSE(cancel_now(*f.store, delivered).value().applied);
     CHECK(f.column(delivered, "state") == "delivered");
 }
 
@@ -961,7 +962,7 @@ TEST_CASE("request store[pg]: get names the earliest request that holds the key 
         CHECK_FALSE(rec.blocked_by.has_value());
 
     // Released, the next one waits on nothing, and the one behind it names the next.
-    REQUIRE(f.store->cancel(head).value().applied);
+    REQUIRE(cancel_now(*f.store, head).value().applied);
     CHECK_FALSE(f.store->get(middle).value().blocked_by.has_value());
     CHECK(f.store->get(last).value().blocked_by == middle);
     // A request that is not waiting names no one, whatever stands before it.
@@ -1020,6 +1021,7 @@ TEST_CASE("request store: a store that did not open refuses the ordering key",
     NewRequest r;
     r.ordering_key = "order-a";
     CHECK(error_of(store.enqueue(r)) == Err::Unavailable);
-    CHECK(error_of(store.cancel("11111111-2222-3333-4444-555555555555")) == Err::Unavailable);
+    CHECK(error_of(store.cancel("11111111-2222-3333-4444-555555555555", S::Pending, 0)) ==
+          Err::Unavailable);
     CHECK(error_of(store.claim_next(fence())) == Err::Unavailable);
 }

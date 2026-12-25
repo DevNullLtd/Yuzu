@@ -17,6 +17,7 @@
 #include "outbound_request_retention.hpp"
 
 #include "outbound_request_store.hpp"
+#include "outbound_request_support.hpp"
 #include "outbound_sha256.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
@@ -46,6 +47,7 @@ using yuzu::server::pg::ClockGuardedPruneOutcome;
 using yuzu::server::pg::PgConn;
 using yuzu::server::pg::PgPool;
 using yuzu::server::pg::PgResult;
+using yuzu::test::cancel_now;
 
 namespace {
 
@@ -857,7 +859,7 @@ TEST_CASE("payload retention[pg]: a dead head that holds its ordering key keeps 
 
     // The operator releases it. It is cancelled, its window runs from the release, and the next
     // pass after that window drops its payload.
-    const auto released = f.store->cancel(head);
+    const auto released = cancel_now(*f.store, head);
     REQUIRE(released.has_value());
     REQUIRE(released->applied);
     CHECK(f.requests("id = '" + head +
@@ -1284,7 +1286,7 @@ TEST_CASE("request retention[pg]: a dead head that holds its ordering key is nev
     CHECK(f.tombstones("caller_key = 'k-head'") == "0");
 
     // Released, it is cancelled and its window runs from the release.
-    const auto released = f.store->cancel(head);
+    const auto released = cancel_now(*f.store, head);
     REQUIRE(released.has_value());
     REQUIRE(released->applied);
     CHECK(f.retention->run_request_pass() == 0);

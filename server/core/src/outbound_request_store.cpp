@@ -2108,28 +2108,34 @@ OutboundRequestStore::Result<RequestHead> OutboundRequestStore::head_of(std::str
     return head;
 }
 
-OutboundRequestStore::Result<TransitionOutcome> OutboundRequestStore::cancel(std::string_view id) {
+OutboundRequestStore::Result<TransitionOutcome>
+OutboundRequestStore::cancel(std::string_view id, RequestState from, std::int32_t attempt_no) {
     if (!open_)
         return std::unexpected(Error::Unavailable);
     if (!is_uuid_text(id))
         return std::unexpected(Error::BadId);
     if (!transition_allowed(RequestState::Pending, RequestState::Cancelled) ||
         !transition_allowed(RequestState::RetryWait, RequestState::Cancelled) ||
-        !transition_allowed(RequestState::Dead, RequestState::Cancelled))
+        !transition_allowed(RequestState::Dead, RequestState::Cancelled) || attempt_no < 0 ||
+        from >= RequestState::kCount)
         return std::unexpected(Error::DbError);
     // A claimed request is `sending` and holds a token, so it never matches: a cancel cannot race
     // the sender into a half-sent state. If the sender claims between a caller's read and this
     // statement, the statement matches nothing. A `dead` request matches only when it carries an
     // ordering key: it is the release of a head that holds its key. Its `outcome` stays as it was;
     // only the reason, the state and the time change. A `dead` request without a key blocks
-    // nothing and matches nothing.
+    // nothing and matches nothing. The state and attempt number are the ones the caller read: a
+    // request that moved since (a replay of a `dead` head, the sender's move between two queued
+    // states) matches nothing, so a cancel never ends a request the caller did not see.
     const auto out = run_transition(
         pool_,
         "UPDATE outbound_request_store.request SET state = 'cancelled', outcome_reason = $2, "
         "updated_at = now() WHERE id = $1::uuid AND ((state IN ('pending','retry_wait') AND "
         "attempt_token IS NULL) OR (state = 'dead' AND ordering_key IS NOT NULL)) "
-        "RETURNING state, generation",
-        {std::string{id}, std::string{reason::kOperatorCancelled}}, "cancel failed");
+        "AND state = $3 AND attempt_no = $4::integer RETURNING state, generation",
+        {std::string{id}, std::string{reason::kOperatorCancelled}, std::string{state_name(from)},
+         std::to_string(attempt_no)},
+        "cancel failed");
     if (out && out->applied) {
         if (metrics_)
             metrics_->counter(kRequestsMetric, {{"state", "cancelled"}}).increment();

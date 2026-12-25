@@ -6,12 +6,14 @@
 #include "outbound_connection.hpp"
 #include "outbound_pack.hpp"
 #include "outbound_request.hpp"
+#include "outbound_request_types.hpp"
 
 #include <catch2/catch_tostring.hpp>
 
 #include <expected>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -59,6 +61,19 @@ request_catalogue(const std::string& json = request_pack_json()) {
 template <class T>
 inline outbound::RequestError error_of(const std::expected<T, outbound::RequestError>& result) {
     return result ? outbound::RequestError::kCount : result.error();
+}
+
+/// Cancels the request with the state and attempt number it holds now: it reads the head, then
+/// cancels with what it read, as the resolution service does. For a test that only wants "cancel
+/// this now". A test of the store's own refusals (BadId, an unknown id, a closed store) calls the
+/// three-argument cancel directly. Any head_of error is the answer.
+template <class Store>
+inline std::expected<outbound::TransitionOutcome, outbound::RequestError>
+cancel_now(Store& store, std::string_view id) {
+    const auto head = store.head_of(id);
+    if (!head)
+        return std::unexpected(head.error());
+    return store.cancel(id, head->state, head->attempt_no);
 }
 
 /// A connection that allows both definitions.

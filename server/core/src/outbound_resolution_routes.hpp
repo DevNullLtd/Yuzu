@@ -2,14 +2,15 @@
 
 /// @file outbound_resolution_routes.hpp
 /// `POST /api/v1/outbound/requests/{id}/cancel`, `.../{id}/resolve` and `.../{id}/replay`, and
-/// `GET .../{id}/preview`: an operator ends a request that has not been sent, settles one the
-/// engine could not (`needs_resolution`) as delivered, send again or abandoned, sends a `dead`
-/// request again, or reads what the next send of a request would be. The routes are thin adapters
-/// over ResolutionService (outbound_resolution_service.hpp): they authorise the caller, read the
-/// body strictly and map the service's answer. They write no SQL and no audit row of an action;
-/// the service writes the `attempted` and outcome rows. The one audit row a route writes itself
-/// is a refusal it makes before the service runs (an engine principal; a body that does not
-/// parse), result `denied`.
+/// `GET .../{id}/preview`: an operator cancels a queued request (`pending` or `retry_wait`; one
+/// in `retry_wait` may have been attempted) or releases a `dead` one that has an ordering key,
+/// settles one the engine could not (`needs_resolution`) as delivered, send again or abandoned,
+/// sends a `dead` request again, or reads what the next send of a request would be. The routes are
+/// thin adapters over ResolutionService (outbound_resolution_service.hpp): they authorise the
+/// caller, read the body strictly and map the service's answer. They write no SQL and no audit row
+/// of an action; the service writes the `attempted` and outcome rows. The one audit row a route
+/// writes itself is a refusal it makes before the service runs (an engine principal; a body that
+/// does not parse), result `denied`.
 ///
 /// GATE, in order: `auth_fn`; an engine principal is refused; `perm_fn` for
 /// `OutboundRequest:Write` (it also refuses a service-scoped token, an operator-tier or read-only
@@ -24,7 +25,9 @@
 /// CANCEL OF A KEYED HEAD. Cancel also accepts a `dead` request that has an ordering key: it ends
 /// as `cancelled`, its first outcome stays on the record, and the later requests of its ordering
 /// key (same connection and submitter) can then be sent. A `dead` request with no ordering key is
-/// refused as `wrong_state`: it holds nothing back.
+/// refused as `wrong_state`: it holds nothing back. A `dead` request may have been received by the
+/// vendor; cancelling it only ends it here. The cancel applies to the state and attempt the
+/// service read, so it never ends a request that was replayed in the meantime.
 ///
 /// REPLAY AND PREVIEW. A `dead` request had no effect in its current generation, so a replay
 /// needs no duplicate-risk confirmation: it needs the preview token of a preview the operator read

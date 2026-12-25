@@ -21,7 +21,7 @@ is, and the rules the queue keeps.
 | `retry_wait` | not sent or not delivered; waits to be tried again (the sender moves a request here, [outbound sender](outbound-sender.md)) |
 | `needs_resolution` | the outcome is unknown; the sender puts a request here, and only an operator moves it on (resolve, below). It never expires |
 | `delivered`, `dead` | finished (the sender settles a request into one of these). An operator can send a `dead` request again ([Replay and preview](#replay-and-preview)) |
-| `cancelled`, `abandoned` | finished by an operator: `cancelled` before a send, `abandoned` from `needs_resolution` |
+| `cancelled`, `abandoned` | finished by an operator: `cancelled` from `pending`, from `retry_wait` (which may already have been attempted) or from a `dead` request that has an ordering key (which may have reached the vendor), `abandoned` from `needs_resolution` |
 | `expired` | finished undelivered: it ran out of life before it was delivered |
 
 A new request is `pending`, and the store's `expire_due` turns a `pending` or `retry_wait` request whose
@@ -266,6 +266,14 @@ request that has an ordering key as `cancelled`, with the same reason: this rele
 the later requests of the key be sent. A `dead` request without an ordering key blocks nothing and is
 still refused. A request that is `sending` is refused with `409` `in_flight`: its attempt finishes first.
 Any other state is `409` `wrong_state`, naming the current state. Cancelling never calls the vendor.
+
+A cancel ends the request only in the state and attempt number the service read when the call began. A
+`dead` request that another operator replayed in the meantime is `pending` again, and the cancel is
+refused `wrong_state` naming `pending`: it never ends the replay. When the sender moves a `pending`
+or `retry_wait` request to the other queued state (or on to its next attempt) after that read, the
+cancel is made once more from what the service reads then, once and no more. The outcome audit row of
+such a cancel carries `changed_from` and `changed_attempt_no`, the state and attempt number the change
+was made from; its `from` and `attempt_no` stay what the first read saw.
 
 **Resolve.** `POST /api/v1/outbound/requests/{id}/resolve` (MCP `resolve_outbound_request`) acts on a
 `needs_resolution` request. The body is strict JSON (an unknown or repeated key is refused):

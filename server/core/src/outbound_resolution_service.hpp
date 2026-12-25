@@ -1,8 +1,9 @@
 #pragma once
 
 /// @file outbound_resolution_service.hpp
-/// The one door an operator uses to end, resolve or replay an outbound request: cancel a request
-/// that has not been sent, resolve one the engine could not settle (`needs_resolution`) as
+/// The one door an operator uses to end, resolve or replay an outbound request: cancel a queued
+/// request (`pending` or `retry_wait`) or release a `dead` one that holds an ordering key, resolve
+/// one the engine could not settle (`needs_resolution`) as
 /// delivered, send again or abandoned, replay one that ended `dead`, and preview what the next
 /// send of a request would be. The REST routes and the MCP tools are thin adapters over this
 /// service; neither writes SQL or an audit row.
@@ -34,6 +35,16 @@
 /// submitter can be sent. The state rule is the store's guarded change, so this service adds no
 /// state check of its own; a `dead` request with no ordering key changes nothing and is
 /// WrongState.
+///
+/// CANCEL OF WHAT WAS READ. The guarded change names the state and the attempt number of the
+/// request as this service read it, so a cancel never ends a request that moved on since: a `dead`
+/// head that another operator replayed is `pending` again and its cancel is WrongState (naming
+/// `pending`), not a cancel of the replay. The one exception is the sender's own move between two
+/// queued states (`pending` and `retry_wait`) after the read: the service then reads the request
+/// again and makes the guarded change once more with what it read (after the owed row of that
+/// request, as above). It never retries more than once, never when the first read was `dead`, and
+/// its outcome rows then carry `changed_from` and `changed_attempt_no`, the state and attempt the
+/// change was made from (`from` and `attempt_no` stay what the first read saw).
 ///
 /// REPLAY. A `dead` request is replayed only with the preview token the operator was shown. It is
 /// audit-first like every other action: after the repeat check the `attempted` row is written
@@ -309,7 +320,10 @@ public:
     /// Clears `audit_owed` of attempt `attempt_no` (false: already clear or another attempt's).
     [[nodiscard]] virtual Result<bool> mark_audit_written(std::string_view id,
                                                           std::int32_t attempt_no) = 0;
-    [[nodiscard]] virtual Result<TransitionOutcome> cancel(std::string_view id) = 0;
+    /// Cancels the request only if it is still in `from` with attempt number `attempt_no`, the
+    /// state and attempt the caller read (see OutboundRequestStore::cancel).
+    [[nodiscard]] virtual Result<TransitionOutcome> cancel(std::string_view id, RequestState from,
+                                                           std::int32_t attempt_no) = 0;
     [[nodiscard]] virtual Result<TransitionOutcome>
     resolve_delivered(std::string_view id, std::int32_t attempt_no, std::string_view ref) = 0;
     [[nodiscard]] virtual Result<TransitionOutcome>
@@ -348,7 +362,8 @@ public:
     [[nodiscard]] Result<RequestRecord> record_of(std::string_view id) const override;
     [[nodiscard]] Result<bool> mark_audit_written(std::string_view id,
                                                   std::int32_t attempt_no) override;
-    [[nodiscard]] Result<TransitionOutcome> cancel(std::string_view id) override;
+    [[nodiscard]] Result<TransitionOutcome> cancel(std::string_view id, RequestState from,
+                                                   std::int32_t attempt_no) override;
     [[nodiscard]] Result<TransitionOutcome>
     resolve_delivered(std::string_view id, std::int32_t attempt_no, std::string_view ref) override;
     [[nodiscard]] Result<TransitionOutcome>
@@ -391,8 +406,10 @@ public:
 
     /// Cancel a request in `pending` or `retry_wait`, or a `dead` request that has an ordering key
     /// (cancelling it lets the later requests of its key be sent; the store makes the change and
-    /// refuses a `dead` request with no key). A request being sent is InFlight; any other state is
-    /// WrongState (a `cancelled` request answers success, repeat).
+    /// refuses a `dead` request with no key). The change applies only to the state and attempt the
+    /// service read (one retry for a move between the two queued states; see CANCEL OF WHAT WAS
+    /// READ). A request being sent is InFlight; any other state is WrongState (a `cancelled`
+    /// request answers success, repeat).
     [[nodiscard]] Result<ResolutionResult> cancel(const Actor& actor, std::string_view id,
                                                   const std::optional<std::string>& note);
 

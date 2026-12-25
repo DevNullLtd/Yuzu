@@ -14890,7 +14890,7 @@ supervised tier or lower is refused with `403`; use `cancel_outbound_request`. A
 | `403` | no `OutboundRequest:Write`, an engine principal, a service-scoped token or a lower-tier token |
 | `404` | no such request (`not_found`) |
 | `409` `in_flight` | the request is `sending`: its attempt finishes first |
-| `409` `wrong_state` | any other state, including a `dead` request without an ordering key; the answer names the current state |
+| `409` `wrong_state` | any other state, including a `dead` request without an ordering key and one that another operator replayed after this call read it (it is `pending` again); the answer names the current state |
 | `503` | the audit store or request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |
 
 #### `POST /api/v1/outbound/requests/{id}/resolve`

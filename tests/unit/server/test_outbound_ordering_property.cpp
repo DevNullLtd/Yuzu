@@ -54,6 +54,7 @@
 #include <vector>
 
 using namespace yuzu::server::outbound;
+using yuzu::test::cancel_now;
 using namespace std::chrono_literals;
 using yuzu::server::pg::PgConn;
 using yuzu::server::pg::PgPool;
@@ -625,7 +626,7 @@ private:
         // A waiting request is cancelled; a keyed dead one is released; nothing else matches.
         const bool expected = row->state == S::Pending || row->state == S::RetryWait ||
                               (row->state == S::Dead && row->key.has_value());
-        const auto out = need(env_.store->cancel(row->id), "cancel");
+        const auto out = need(cancel_now(*env_.store, row->id), "cancel");
         expect(out.applied == expected, "cancel of " + brief(row->id) + " in state " +
                                             std::string{state_name(row->state)} +
                                             (row->key ? " (keyed)" : " (unkeyed)") +
@@ -805,7 +806,7 @@ private:
                     row.state = delivered ? S::Delivered : S::Abandoned;
                     progress = true;
                 } else if (row.state == S::Dead && row.key) {
-                    expect(need(env_.store->cancel(row.id), "cancel").applied,
+                    expect(need(cancel_now(*env_.store, row.id), "cancel").applied,
                            "the release of the keyed dead " + brief(row.id) + " was refused");
                     row.state = S::Cancelled;
                     progress = true;

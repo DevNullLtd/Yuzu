@@ -32,7 +32,7 @@ decision is yours, and the server asks you to confirm it each time. This is the 
 | `delivered` | finished: sent, or marked delivered by an operator | none |
 | `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. Or submit a new request with a new caller key. A `dead` request that has an ordering key still holds its key: `replay` it, or `cancel` it to let the later requests of the key be sent ([A key is blocked](#a-key-is-blocked)) |
 | `expired` | finished undelivered: it ran out of life before it was delivered | none. Submit again with a new caller key |
-| `cancelled` | finished: an operator cancelled it before it was sent | none |
+| `cancelled` | finished: an operator cancelled it (a `retry_wait` request may already have been attempted, and a `dead` one may have reached the vendor) | none |
 | `abandoned` | finished: an operator decided it was not delivered and should not be sent again | none |
 
 A cancelled, abandoned, dead or expired request keeps its caller key. Submitting the same key and
@@ -255,8 +255,8 @@ held key.
 
 ## Cancel
 
-`cancel` ends a `pending` or `retry_wait` request before it is sent, and releases a `dead` request that
-has an ordering key ([A key is blocked](#a-key-is-blocked)). It is refused for a request
+`cancel` ends a `pending` or `retry_wait` request (one in `retry_wait` may already have been attempted),
+and releases a `dead` request that has an ordering key ([A key is blocked](#a-key-is-blocked)). It is refused for a request
 that is `sending` (`in_flight`: the attempt finishes first; if it hangs, the claim expires and the
 request goes to `needs_resolution`, where you can abandon it) and for any other state (`wrong_state`,
 with the current state), including a `dead` request that has no ordering key. Cancelling does not call

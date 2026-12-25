@@ -25,8 +25,8 @@ their SHA-256 is checked before and after.
 Every patch names an anchor that must occur exactly once in its region (a whole file, or the one
 function it names), or the mutant is an ERROR.
 
-The store cases (the first eight mutants) need Postgres: YUZU_TEST_POSTGRES_DSN must be set
-(docs/postgres-store-playbook.md step 7). The preview and service cases need no database.
+The store cases (the first eight mutants, and 20 and 21) need Postgres: YUZU_TEST_POSTGRES_DSN must
+be set (docs/postgres-store-playbook.md step 7). The preview and service cases need no database.
 
 Not a meson test: it is run by hand, one C++ build at a time:
   YUZU_TEST_POSTGRES_DSN=... nice -n 19 python3 <this file> --build DIR --report FILE
@@ -115,6 +115,10 @@ T_SVC_PAYLOAD = ("resolution service: a replay after the payload was dropped is 
 T_SVC_SEND_AGAIN = "resolution service: send_again checks the preview token when it is given"
 T_SVC_QUEUE = ("resolution service: a replay over a queue cap is queue_full, with the submit's "
                "hint")
+T_STORE_CANCEL_READ = ("request store[pg]: cancel ends a request only in the state and attempt "
+                       "the caller read")
+T_SVC_CANCEL_REPLAYED = ("resolution service: a cancel does not end a dead request replayed since "
+                         "the read")
 T_PV_PAUSED = "preview: a paused connection is shown, not refused"
 T_PV_MASK = "preview: personal values are masked by their type"
 T_PV_CREDENTIAL = "preview: the credential header is listed by name and never has a value"
@@ -153,6 +157,7 @@ def in_region(anchor, end, old, new):
 FN_END = "\n}\n"
 REPLAY = "OutboundRequestStore::replay_dead(std::string_view id, std::int32_t attempt_no,"
 PRECHECK = "ResolutionService::precheck(const Plan& plan,"
+CANCEL = "OutboundRequestStore::cancel(std::string_view id, RequestState from,"
 EFFECT_FN = "bool effect_unknown(const std::vector<AttemptEvidence>& attempts,"
 BUILD_PREVIEW = "std::expected<ReplayPreview, PreviewRefusal> build_preview(const PreviewInput& in) {"
 TOKEN_FN = "std::string preview_token(const RequestRecord& record, const Connection& connection,"
@@ -270,9 +275,22 @@ MUTANTS = [
         (SERVICE_CPP, in_region(EFFECT_FN, FN_END,
                                 "if (latest == nullptr || latest->attempt_no != current_attempt_no)",
                                 "if (latest == nullptr)"))]),
+    # 20 the cancel does not name the state it read: a head that another operator replayed
+    # (pending again) is cancelled
+    ("20-cancel-ignores-the-state-read", T_STORE_CANCEL_READ, [
+        (STORE_CPP, in_region(CANCEL, FN_END, "AND state = $3 AND attempt_no = $4::integer",
+                              "AND $3::text = $3::text AND attempt_no = $4::integer"))]),
+    # 21 the cancel does not name the attempt number it read
+    ("21-cancel-ignores-the-attempt-read", T_STORE_CANCEL_READ, [
+        (STORE_CPP, in_region(CANCEL, FN_END, "attempt_no = $4::integer RETURNING",
+                              "$4::integer = $4::integer RETURNING"))]),
+    # 22 a cancel whose first read was `dead` is made once more from a fresh queued head: the
+    # replay of another operator is cancelled
+    ("22-cancel-retried-from-a-dead-first-read", T_SVC_CANCEL_REPLAYED, [
+        (SERVICE_CPP, replace_once("queued(head->state) &&", ""))]),
 ]
 
-STORE_MUTANTS = 8  # the first eight need Postgres
+STORE_MUTANTS = 8  # the first eight, and 20 and 21, need Postgres
 
 
 def hashes():

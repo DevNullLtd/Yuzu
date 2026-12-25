@@ -316,12 +316,18 @@ public:
     /// works on a row `get` would refuse as unparsable.
     [[nodiscard]] Result<RequestHead> head_of(std::string_view id) const;
 
-    /// `pending` or `retry_wait` with no claim token -> `cancelled`, reason operator_cancelled. A
-    /// `dead` request that carries an ordering key also moves to `cancelled` (the release of a
-    /// blocking head; its `outcome` is kept). A `dead` request without a key blocks nothing and
-    /// never matches, and neither does a `sending` row, so a cancel cannot race the sender into a
-    /// half-sent state.
-    [[nodiscard]] Result<TransitionOutcome> cancel(std::string_view id);
+    /// A request in `from` with attempt number `attempt_no`, the state and attempt the caller
+    /// read: `pending` or `retry_wait` with no claim token -> `cancelled`, reason
+    /// operator_cancelled. A `dead` request that carries an ordering key also moves to `cancelled`
+    /// (the release of a blocking head; its `outcome` is kept). A `dead` request without a key
+    /// blocks nothing and never matches, and neither does a `sending` row, so a cancel cannot race
+    /// the sender into a half-sent state. A request that is no longer in `from` with that attempt
+    /// (a `dead` head an operator replayed since, a retry that moved on) matches nothing, so the
+    /// cancel never ends a request in a state the caller did not read. A `from` the statement does
+    /// not start from (`sending`, a settled state) matches nothing: `applied = false`. A negative
+    /// `attempt_no` or a `from` that is not a state is DbError.
+    [[nodiscard]] Result<TransitionOutcome> cancel(std::string_view id, RequestState from,
+                                                   std::int32_t attempt_no);
     /// `needs_resolution` with `attempt_no` -> `delivered`, reason operator_delivered; a non-empty
     /// `ref` (at most kMaxExternalRefBytes) is stored as the external reference. `audit_owed` is
     /// left as it is.
