@@ -2605,6 +2605,23 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             // pointlessly, and reactivate_user is the correct idempotent
             // primitive: it does not touch credentials/rotate the discard
             // password).
+            //
+            // An externalId already held by ANOTHER resource would end this POST in the 409
+            // after `create_resource` below. The revoke must not run for a request that is
+            // going to be refused, so answer that 409 first. The check after `create_resource`
+            // stays: it decides the same case when the holder appears between the two reads.
+            if (!input.external_id.empty()) {
+                if (auto colliding = scim_store->find_by_external_id(input.external_id);
+                    colliding.has_value() && colliding->username != input.user_name) {
+                    send_scim_error(res, 409, "externalId already mapped to another resource",
+                                    "uniqueness");
+                    audit(auth_mgr, audit_store, req, "scim.user.provisioned", "denied",
+                          input.user_name,
+                          "externalId already mapped to scim_id=" + colliding->scim_id);
+                    record_request(auth_mgr, "create", 409);
+                    return;
+                }
+            }
             if (!revoke_before_reactivation(
                     resolve_deprovision_principals_for_username(scim_store, input.user_name),
                     token_store, auth_mgr, audit_store, req, res, "scim.user.provisioned",
@@ -2826,10 +2843,19 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             if (!input.external_id.empty()) {
                 if (auto colliding = scim_store->find_by_external_id(input.external_id);
                     colliding.has_value() && colliding->username != input.user_name) {
-                    if (created_auth_row_this_call &&
+                    // A fresh create undoes the account it made. A REVIVE undoes the
+                    // reactivation too: the answer is a 409 the IdP cannot act on until the
+                    // holder is gone, and an account left ACTIVE with no mapping could never be
+                    // deprovisioned through SCIM (no scim_id to DELETE or PATCH). The next POST
+                    // meets the pre-check 409 above with nothing to undo, and converges once the
+                    // holder is removed. Same guarded undo; a refusal is the 500 below.
+                    const bool revived_this_call = source_result.has_value();
+                    if ((created_auth_row_this_call || revived_this_call) &&
                         !compensate_created_account(auth_mgr, audit_store, analytics_store, req,
                                                     input.user_name,
-                                                    "external_id_collision")) {
+                                                    revived_this_call
+                                                        ? "revive_external_id_collision_undo"
+                                                        : "external_id_collision")) {
                         // The undo did not complete: the account may stay ACTIVE and unmapped (the
                         // outcome is in scim.user.compensation_failed), so the honest answer is a
                         // 500, not the 409 the IdP could act on.

@@ -2575,10 +2575,13 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        ceiling holds it reads connections, ARP, the DNS cache and Wi-Fi on the
        cards, where REST and MCP answer `403`. **Accepted residual R-5:** Dave
        Rae ruled on 2026-11-30 to close the ceiling gap on the cards and to
-       accept the minter-grant divergence there. (Note, 2026-12-14: the sentence
-       on a service-scoped token is superseded: the card run route refuses a
-       service-scoped session (#9163), and ADR-1006 bounds such a token by its
-       creating account. The seeded-`Operator` half of R-5 is unchanged.) The other dashboard
+       accept the minter-grant divergence there. (Engineering note, 2026-12-14,
+       not an owner ruling: the ruling above is as recorded and no owner
+       approval of a change to it is recorded here. For a service-scoped token
+       the code has no divergence of the kind the second sentence of this item
+       describes: the card run route refuses a service-scoped session (#9163),
+       and ADR-1006 bounds such a token by its creating account. R-5 awaits the
+       owner's confirmation of that.) The other dashboard
        dispatchers (the DEX performance routes in `dex_routes.cpp`, the Echo
        tree routes and the hardware sync) also dispatch as the system behind
        scoped gates only: a service-scoped session's reach into those

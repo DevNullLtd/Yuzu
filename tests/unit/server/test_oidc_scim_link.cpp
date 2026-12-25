@@ -610,8 +610,13 @@ TEST_CASE("oidc_login_denied_deprovisioned U1 (a): DELETE then re-CREATE under t
     CHECK_FALSE(decision.scim_id.has_value());
     CHECK(decision.reprovisioned_orphan);
 
-    // Without a credential revoke the orphaned link is left as it is.
-    CHECK(link_oidc_login_to_scim(&store, iss, sub, /*oid=*/"", external_id));
+    // Without a credential revoke the orphaned link is left as it is and the caller is told to
+    // refuse the sign-in.
+    bool withheld = false;
+    CHECK_FALSE(link_oidc_login_to_scim(&store, iss, sub, /*oid=*/"", external_id,
+                                        /*metrics=*/nullptr, /*orphan_credentials_revoked=*/false,
+                                        &withheld));
+    CHECK(withheld);
     CHECK(store.links_for_scim_id(original->scim_id)->size() == 1);
 
     // A real login re-links: once the caller has revoked, link_oidc_login_to_scim

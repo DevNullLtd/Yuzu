@@ -373,8 +373,7 @@ half separately (`gather_exec_visible` in `exec_visible_facts.{hpp,cpp}`, then
 
 The SSO row is the token-issuance gate's own decision (`decide_issuance`), plus,
 the account row written at an OIDC or SAML sign-in (owner ruling,
-2026-12-22). A SAML identity that has not signed in since the rule shipped has no row
-and reads inactive until it does. An `oidc:` or `saml:` id the account store cannot hold (a SAML NameID with a space, `=`, `;`, a backslash, a quote or a backtick, or an id over 255 bytes) gets no row and stays decided by its SCIM record alone (owner ruling, 2026-12-22). The SAML row is contained: `kAuthenticatableAdminGrantsFrom`
+2026-12-22). A SAML identity with no row reads inactive until it signs in. An `oidc:` or `saml:` id the account store cannot hold (a SAML NameID with a space, `=`, `;`, a backslash, a quote or a backtick, or an id over 255 bytes) gets no row and stays decided by its SCIM record alone (owner ruling, 2026-12-22). The SAML row is contained: `kAuthenticatableAdminGrantsFrom`
 excludes `identity_source = 'saml'`, so it never makes a SAML grant a counted administrator, and
 the elevation endpoint refuses a SAML session.
 Treating an SSO identity with no SCIM record as active, as far as SCIM goes, is an

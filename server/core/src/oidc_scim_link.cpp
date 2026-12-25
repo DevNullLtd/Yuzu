@@ -42,11 +42,15 @@ void bump_link_write_failure(yuzu::MetricsRegistry* metrics) {
 
 bool link_oidc_login_to_scim(ScimStore* scim_store, const std::string& iss, const std::string& sub,
                              const std::string& oid, const std::string& link_claim_value,
-                             yuzu::MetricsRegistry* metrics, bool orphan_credentials_revoked) {
+                             yuzu::MetricsRegistry* metrics, bool orphan_credentials_revoked,
+                             bool* relink_withheld) {
+    if (relink_withheld)
+        *relink_withheld = false;
     if (!scim_store)
         return true;
 
     bool reads_answered = true;
+    bool withheld = false;
     if (!link_claim_value.empty()) {
         const auto lookup = scim_store->find_unique_active_by_external_id_checked(link_claim_value);
         if (lookup.status == ActiveExternalIdLookupStatus::store_error) {
@@ -57,13 +61,18 @@ bool link_oidc_login_to_scim(ScimStore* scim_store, const std::string& iss, cons
             const auto& match = *lookup.resource;
             const auto current = scim_store->linked_resource_active(iss, sub);
             if (orphan_relink_withheld(current, orphan_credentials_revoked)) {
-                if (!current)
+                if (!current) {
                     reads_answered = false;
-                else
+                } else {
+                    // The link became orphaned after the caller decided no revoke was needed
+                    // (a SCIM delete in between). The link stays as it is and the caller
+                    // refuses this sign-in; the next one sees the orphan and revokes first.
+                    withheld = true;
                     spdlog::warn("ADR-2001: identity link not written (iss={}, scim_id={}): it "
                                  "is orphaned and this sign-in did not revoke the identity's "
-                                 "credentials",
+                                 "credentials; the sign-in is refused",
                                  iss, match.scim_id);
+                }
             } else if (!scim_store->upsert_link(iss, sub, match.scim_id)) {
                 spdlog::warn("ADR-2001: failed to persist identity link (iss={}, scim_id={}) — "
                              "login proceeds; D2 detector will surface this via the login "
@@ -99,7 +108,9 @@ bool link_oidc_login_to_scim(ScimStore* scim_store, const std::string& iss, cons
             bump_link_write_failure(metrics);
         }
     }
-    return reads_answered;
+    if (relink_withheld)
+        *relink_withheld = withheld;
+    return reads_answered && !withheld;
 }
 
 OidcLoginDenyDecision oidc_login_denied_deprovisioned(ScimStore* scim_store, const std::string& iss,

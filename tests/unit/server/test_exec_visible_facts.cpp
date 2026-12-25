@@ -129,7 +129,7 @@ struct Rig {
     bool available(const auth::Session& s) {
         return authz::exec_visible_reads_available(s, sources());
     }
-    double minter_refused(const char* reason) {
+    double minter_reach_refused(const char* reason) {
         return metrics.counter("yuzu_auth_service_token_minter_reach_refused_total", {{"reason", reason}})
             .value();
     }
@@ -183,8 +183,8 @@ TEST_CASE("exec visible facts: a service-scoped token reaches its tagged devices
     SECTION("a fleet-wide grant: the whole tagged set, nothing outside it") {
         r.grant("minter");
         require_confined(r.visible(t), {"agent-p", "agent-s"});
-        CHECK(r.minter_refused("account_inactive") == 0.0);
-        CHECK(r.minter_refused("read_degraded") == 0.0);
+        CHECK(r.minter_reach_refused("account_inactive") == 0.0);
+        CHECK(r.minter_reach_refused("read_degraded") == 0.0);
         CHECK(r.available(t));
     }
     SECTION("a management-group grant: the tagged devices of that group") {
@@ -200,19 +200,19 @@ TEST_CASE("exec visible facts: a service-scoped token reaches its tagged devices
         r.grant("minter");
         REQUIRE(r.auth_mgr.remove_user_checked("minter") == auth::RemoveUserOutcome::Removed);
         REQUIRE(r.rbac.check_permission("minter", "Execution", "Execute"));
-        REQUIRE(r.minter_refused("account_inactive") == 0.0);
+        REQUIRE(r.minter_reach_refused("account_inactive") == 0.0);
         require_confined(r.visible(t), {});
-        CHECK(r.minter_refused("account_inactive") == 1.0); // counted, no route answer of its own
-        CHECK(r.minter_refused("read_degraded") == 0.0);
+        CHECK(r.minter_reach_refused("account_inactive") == 1.0); // counted, no route answer of its own
+        CHECK(r.minter_reach_refused("read_degraded") == 0.0);
         CHECK(r.available(t));
     }
     SECTION("the minting account cannot be read: nothing, reported unavailable") {
         r.grant("minter");
         r.sql("ALTER TABLE auth.users RENAME TO users_gone");
-        REQUIRE(r.minter_refused("read_degraded") == 0.0);
+        REQUIRE(r.minter_reach_refused("read_degraded") == 0.0);
         require_confined(r.visible(t), {});
-        CHECK(r.minter_refused("read_degraded") == 1.0);
-        CHECK(r.minter_refused("account_inactive") == 0.0);
+        CHECK(r.minter_reach_refused("read_degraded") == 1.0);
+        CHECK(r.minter_reach_refused("account_inactive") == 0.0);
         CHECK_FALSE(r.available(t));
     }
     SECTION("the service tags cannot be read: nothing, counted, reported unavailable") {

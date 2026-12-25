@@ -106,7 +106,8 @@ SamlScimLinkOutcome link_saml_login_to_scim(ScimStore* scim_store, const std::st
         if (!current)
             return SamlScimLinkOutcome::lookup_store_error;
         spdlog::warn("ADR-2001: SAML identity link not written (entity_id={}, scim_id={}): it is "
-                     "orphaned and this sign-in did not revoke the identity's credentials",
+                     "orphaned and this sign-in did not revoke the identity's credentials; the "
+                     "sign-in is refused",
                      entity_id, match.scim_id);
         return SamlScimLinkOutcome::orphan_relink_withheld;
     }

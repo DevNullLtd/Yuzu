@@ -126,11 +126,12 @@ A mint which passed the issuance gate before the deprovision and inserts after t
 
 ### Update (2026-12-14): a failed read of what decides the link write refuses the sign-in
 
-This replaces the "proceeds" behaviour for READ failures in section 2, PR4a item 5 and the #3072 outcomes above. Before, a first-ever SSO sign-in whose database read failed skipped the identity-link write and still succeeded, so a later deprovision did not reach that user through a link.
+READ failures in section 2, PR4a item 5 and the #3072 outcomes above are refused, not proceeded. A first-ever SSO sign-in whose database read fails is refused rather than skipping the identity-link write, so a later deprovision reaches that user through a link.
 
 - The reads are the active-`externalId` lookup and the existing link's state (when it decides the write). If either cannot answer, the OIDC or SAML sign-in is refused and the user retries: no session cookie, `reason=identity_link_read_failed` on `auth.oidc_login_failed` or `auth.saml_login_failed` (`denied`). OIDC has already minted the session at that point and deletes it; SAML refuses before the mint.
-- Counters: OIDC `yuzu_scim_oidc_link_write_failures_total`; SAML `yuzu_scim_saml_link_lookup_failures_total` with the `auth.saml.link_lookup_failed` row (an unreadable link state is now counted there, not as a write failure).
-- Unchanged: a failed link or observation WRITE does not fail the sign-in; a readable orphaned link whose credentials were not revoked is left as it is and the sign-in proceeds; SCIM not configured means no read.
+- Counters: OIDC `yuzu_scim_oidc_link_write_failures_total`; SAML `yuzu_scim_saml_link_lookup_failures_total` with the `auth.saml.link_lookup_failed` row (an unreadable link state is counted there, not as a write failure).
+- A readable orphaned link whose credentials this sign-in did not revoke (a SCIM delete landed after the revoke decision) is left as it is and the sign-in is refused with `reason=relink_revoke_failed`; the next sign-in sees the orphan and revokes first. For SAML this is the `orphan_relink_withheld` outcome.
+- Not refused: a failed link or observation WRITE does not fail the sign-in; SCIM not configured means no read.
 
 ## SAML ↔ SCIM identity linkage (PR4a addendum, accepted 2026-08-13)
 
@@ -374,8 +375,10 @@ distinguishes `no_match`/`ambiguous`/`store_error` where the pre-#3072
 `find_unique_active_by_external_id` collapsed all three into one `nullopt`
 (that plain function is now a byte-compatible wrapper over the checked
 one — every existing caller keeps its exact prior behaviour). Every
-`SamlScimLinkOutcome` value is still a **proceed** outcome for the login —
-login-time linking remains fail-open by contract, unchanged from PR4a;
+`SamlScimLinkOutcome` value except `lookup_store_error` and
+`orphan_relink_withheld` (both refused: see the 2026-12-14 update) is a
+**proceed** outcome for the login — login-time linking is fail-open by
+contract for those outcomes;
 `no_active_match` and `ambiguous_match` each drive a login-time,
 observe-and-proceed audit row (`auth.saml.link_unmatched`, `detail`
 distinguishing the two by `reason=`) and a separate counter

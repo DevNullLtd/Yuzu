@@ -2330,8 +2330,10 @@ void check_fleet_minter_inactive(GatesRig& r, const std::string& token) {
     const auto j = nlohmann::json::parse(res.body, nullptr, /*allow_exceptions=*/false);
     REQUIRE_FALSE(j.is_discarded());
     CHECK(j.at("error").value("message", "") ==
-          "service-scoped token refused: the account that created it is deactivated or no longer "
-          "exists. Revoke this token and create a new one from an active account");
+          "service-scoped token refused: the account that created it is deactivated, "
+          "no longer exists, or is a single-sign-on account with no account row yet "
+          "(its row is written when the person signs in). Revoke this token and create "
+          "a new one from an active account");
     CHECK(j.at("error").value("reason", "") == "minter_account_inactive");
     CHECK_FALSE(j.at("error").contains("permission"));
 }
@@ -2487,6 +2489,20 @@ TEST_CASE("service-token minter refusal counter: described and seeded at 0 for i
     CHECK(body.find("# HELP " + name + " ") != std::string::npos);
     CHECK(body.find("# TYPE " + name + " counter") != std::string::npos);
     for (const char* reason : {"grant_missing", "account_inactive", "read_degraded"}) {
+        INFO(reason);
+        CHECK(body.find(name + "{reason=\"" + reason + "\"} 0\n") != std::string::npos);
+    }
+}
+
+TEST_CASE("service-token minter reach counter: described and seeded at 0 for its two reasons",
+          "[authz_gates][service_scope][minter]") {
+    yuzu::MetricsRegistry m;
+    authz::seed_service_scope_unrestricted_refusal_metrics(m);
+    const auto body = m.serialize();
+    const std::string name = "yuzu_auth_service_token_minter_reach_refused_total";
+    CHECK(body.find("# HELP " + name + " ") != std::string::npos);
+    CHECK(body.find("# TYPE " + name + " counter") != std::string::npos);
+    for (const char* reason : {"account_inactive", "read_degraded"}) {
         INFO(reason);
         CHECK(body.find(name + "{reason=\"" + reason + "\"} 0\n") != std::string::npos);
     }

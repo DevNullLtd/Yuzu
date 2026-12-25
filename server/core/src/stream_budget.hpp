@@ -433,16 +433,11 @@ public:
         }
         Key ceiling_owner = ceiling_key;
         auto [centry, cinserted] = creator_.try_emplace(ceiling_key, ceiling_held);
-        std::unordered_map<Key, std::size_t, KeyHash>::iterator entry;
-        try {
-            entry = per_principal_.try_emplace(key, held).first;
-        } catch (...) {
-            // The second map node could not be allocated: give back the first, which is still
-            // at the count it was found at, so nothing moved.
-            if (cinserted)
-                creator_.erase(centry);
-            throw;
-        }
+        // The first insert is held by a guard whose destructor erases it unless the second
+        // insert (which may throw on allocation) succeeds; erasing the iterator cannot throw.
+        CreatorInsertGuard creator_guard{creator_, centry, cinserted};
+        const auto entry = per_principal_.try_emplace(key, held).first;
+        creator_guard.release();
         entry->second = held + 1;
         centry->second = ceiling_held + 1;
         ++total_;
@@ -541,6 +536,25 @@ private:
             --total_;
         }
     }
+
+    /// Holds the creator-map node `try_acquire` inserted first, so that a throw from the
+    /// second insert (an allocation failure) erases it again and no count moves. Erasing by
+    /// iterator cannot throw. `release()` disarms it once both inserts have succeeded.
+    struct CreatorInsertGuard {
+        std::unordered_map<Key, std::size_t, KeyHash>& map;
+        std::unordered_map<Key, std::size_t, KeyHash>::iterator it;
+        bool armed;
+        CreatorInsertGuard(std::unordered_map<Key, std::size_t, KeyHash>& m,
+                           std::unordered_map<Key, std::size_t, KeyHash>::iterator i, bool a)
+            : map(m), it(i), armed(a) {}
+        CreatorInsertGuard(const CreatorInsertGuard&) = delete;
+        CreatorInsertGuard& operator=(const CreatorInsertGuard&) = delete;
+        ~CreatorInsertGuard() {
+            if (armed)
+                map.erase(it);
+        }
+        void release() noexcept { armed = false; }
+    };
 
     mutable std::mutex mu_;
     Config cfg_;

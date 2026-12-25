@@ -1180,7 +1180,7 @@ TEST_CASE("SAML ACS - a sign-in writes a saml auth.users row and a failed write 
         }
         const auto token = run_saml_acs_flow(fix, f, name_id, {"grp-a"});
         CHECK(token.empty());
-        CHECK_FALSE(authdb->get_user(principal).has_value()); // no row for a refused sign-in
+        CHECK(authdb->get_user(principal).has_value()); // the row is written before the session is minted
         const auto events = fix.audit_events();
         REQUIRE_FALSE(events.empty());
         CHECK(events.front().action == "auth.saml_login_failed");

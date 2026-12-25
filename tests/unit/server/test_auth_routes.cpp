@@ -3178,8 +3178,10 @@ constexpr const char* kGrantMessage =
     "service-scoped token does not grant GuaranteedState:Read on this device: the account that "
     "created the token does not hold it for this device";
 constexpr const char* kInactiveMessage =
-    "service-scoped token refused: the account that created it is deactivated or no longer "
-    "exists. Revoke this token and create a new one from an active account";
+    "service-scoped token refused: the account that created it is deactivated, "
+    "no longer exists, or is a single-sign-on account with no account row yet "
+    "(its row is written when the person signs in). Revoke this token and create "
+    "a new one from an active account";
 constexpr const char* kDegradedMessage =
     "authorization store degraded, cannot verify the token minter's authority";
 

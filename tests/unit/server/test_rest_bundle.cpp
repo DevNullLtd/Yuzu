@@ -26,6 +26,7 @@
 #include "test_forensics_tier_fixture.hpp" // #4990
 #include "test_rbac_store_pg_helper.hpp"
 #include "test_route_sink.hpp"
+#include "test_principal_lock_gate.hpp" // yuzu::test::SqlFault: a REAL store fault for the grant read
 
 #include "../test_helpers.hpp"
 
@@ -592,6 +593,20 @@ TEST_CASE("POST /api/v1/bundles: a service-scoped token is refused when its mint
         REQUIRE(r.rbac.assign_role({"user", "mina", "BundleExec"}).has_value());
         REQUIRE(r.auth_mgr.remove_user("mina"));
         check_refused("minter_account_inactive");
+    }
+    SECTION("the minting account's grants cannot be read: a retryable 503, nothing is sent") {
+        REQUIRE(r.rbac.assign_role({"user", "mina", "BundleExec"}).has_value());
+        yuzu::test::SqlFault fault{
+            r.pool, "ALTER TABLE rbac_store.principal_roles RENAME TO principal_roles_gone",
+            "ALTER TABLE rbac_store.principal_roles_gone RENAME TO principal_roles"};
+        fault.arm();
+        int status = 0;
+        const auto j = h.post("/api/v1/bundles", body, status);
+        CHECK(status == 503);
+        const auto error = j.value("error", nlohmann::json::object());
+        CHECK(error.value("retry_after_ms", 0) == 5000);
+        CHECK_FALSE(error.contains("permission"));
+        CHECK(h.calls.empty());
     }
     SECTION("the refusal on the minting account comes before any four-eyes decision") {
         // A dry run that refuses every step as a four-eyes gate would. It must never be asked:

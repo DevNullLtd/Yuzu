@@ -14651,6 +14651,22 @@ TEST_CASE("REST dex/devices/{id}/live: a service-scoped token is refused when it
         REQUIRE(r.auth_mgr.remove_user("mina"));
         check_refused("minter_account_inactive");
     }
+    SECTION("the minting account's grants cannot be read: a retryable 503") {
+        REQUIRE(r.rbac.assign_role({"user", "mina", "LiveRestMinter"}).has_value());
+        yuzu::test::SqlFault fault{
+            r.pool, "ALTER TABLE rbac_store.principal_roles RENAME TO principal_roles_gone",
+            "ALTER TABLE rbac_store.principal_roles_gone RENAME TO principal_roles"};
+        fault.arm();
+        auto res = h.sink.Post(live_ceiling_path("uptime"), "");
+        REQUIRE(res);
+        CAPTURE(res->body);
+        CHECK(res->status == 503);
+        const auto error =
+            nlohmann::json::parse(res->body).value("error", nlohmann::json::object());
+        CHECK(error.value("retry_after_ms", 0) == 5000);
+        CHECK_FALSE(error.contains("permission"));
+        CHECK(h.live_dispatches == 0);
+    }
     SECTION("the minting account cannot be read: a retryable 503") {
         REQUIRE(r.rbac.assign_role({"user", "mina", "LiveRestMinter"}).has_value());
         yuzu::test::AuthDbPg accounts;

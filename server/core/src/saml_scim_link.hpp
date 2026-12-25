@@ -63,8 +63,9 @@ namespace yuzu::server::saml {
 [[nodiscard]] bool is_linkable_name_id_format(const std::string& name_id_format);
 
 /// ADR-2001 #3072 — the typed outcome `link_saml_login_to_scim` resolves to.
-/// `lookup_store_error` refuses the sign-in (ADR-2001, 2026-12-14 update);
-/// every other value is a PROCEED outcome, used to decide what to audit/count.
+/// `lookup_store_error` and `orphan_relink_withheld` refuse the sign-in (ADR-2001,
+/// 2026-12-14 update); every other value is a PROCEED outcome, used to decide what
+/// to audit/count.
 ///  - `not_linkable`: the NameID Format was not one of the STABLE formats
 ///    (`is_linkable_name_id_format` false) — no lookup was attempted, no
 ///    link formed. The observation was still recorded (unconditionally,
@@ -87,7 +88,8 @@ namespace yuzu::server::saml {
 ///    this case (unchanged behaviour).
 ///  - `orphan_relink_withheld`: exactly one active match was found, but the
 ///    existing link is orphaned and the caller had not revoked the identity's
-///    credentials; the link is left as it is. (An UNREADABLE link state is
+///    credentials; the link is left as it is, and the caller refuses the sign-in
+///    (`reason=relink_revoke_failed`). (An UNREADABLE link state is
 ///    `lookup_store_error`.)
 enum class SamlScimLinkOutcome {
     not_linkable,

@@ -634,6 +634,19 @@ tests:
           - labels: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing", severity="warning"}'
             value: 1
 
+  # one counter family absent (never seeded on this scrape) must not silence the other
+  - interval: 1m
+    name: service token minter read degraded - an unseeded reach family does not hide a request-side bump
+    input_series:
+      - series: 'yuzu_auth_service_token_minter_refused_total{job="yuzu",instance="s1",reason="read_degraded"}'
+        values: "0x5 3x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuServiceTokenMinterReadDegraded", alertstate="firing", severity="warning"}'
+            value: 1
+
   # an inactive-account refusal is a decision, not an outage: it must not page
   - interval: 1m
     name: service token minter read degraded - inactive-account refusals stay quiet

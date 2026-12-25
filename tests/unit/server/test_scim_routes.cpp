@@ -7162,6 +7162,49 @@ TEST_CASE("ScimRoutes: a compensation the guard refuses is a 500 that leaves the
     CHECK(found);
 }
 
+TEST_CASE("ScimRoutes: a revive that loses the externalId race undoes its reactivation and "
+          "answers 409, so the account never stays active without a mapping",
+          "[pg][scim][routes][compensation][revive]") {
+    Fixture f;
+    auto created = json::parse(f.post("/scim/v2/Users", {{"userName", "ivo"}})->body);
+    REQUIRE(f.del("/scim/v2/Users/" + created["id"].get<std::string>())->status == 204);
+    REQUIRE_FALSE(f.auth_mgr.get_user_role("ivo").has_value()); // a tombstone
+
+    std::unique_ptr<httplib::Response> res;
+    {
+        // The holder is uncommitted, so the pre-check cannot see it: the revoke and the
+        // reactivation run, then the mapping write parks on the externalId unique index and
+        // fails when the holder commits.
+        yuzu::test::UncommittedScimRowGate gate(f.auth_db.pool(), "ext-revive-race");
+        yuzu::test::Workers workers([&] { gate.rollback(); });
+        workers.add([&] {
+            res = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-revive-race"}});
+        });
+        REQUIRE(gate.wait_until_contended());
+        gate.commit();
+        workers.join_all();
+    }
+    REQUIRE(res);
+    CHECK(res->status == 409);
+    CHECK(json::parse(res->body)["scimType"] == "uniqueness");
+    // The reactivation is undone: the account is down and unmapped, as before the request.
+    CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
+    CHECK_FALSE(f.scim_store->get_by_username("ivo").has_value());
+    CHECK(compensation_failed(f, "guard_refused_last_administrator") == 0.0);
+    CHECK(compensation_failed(f, "store_failure") == 0.0);
+    CHECK(audit_rows(f, "scim.user.compensation_failed", "ivo").empty());
+    const auto denied = audit_rows(f, "scim.user.provisioned", "ivo");
+    REQUIRE_FALSE(denied.empty());
+    CHECK(denied.back().result == "denied");
+    CHECK(denied.back().detail.find("externalId already mapped") != std::string::npos);
+
+    // The IdP's retry meets the pre-check 409 with nothing to undo.
+    const auto retry = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-revive-race"}});
+    REQUIRE(retry);
+    CHECK(retry->status == 409);
+    CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
+}
+
 TEST_CASE("ScimRoutes: a compensation that SUCCEEDS still answers the original 409 and "
           "deactivates the just-created account (#4966)",
           "[pg][scim][routes][lastadmin][compensation]") {
@@ -10398,14 +10441,18 @@ TEST_CASE("ScimRoutes: every failed or denied row after a reactivation revoke re
     SECTION("POST revive with an externalId another resource holds") {
         create({{"userName", "xavi"}, {"externalId", "ext-held"}});
         REQUIRE(f.del("/scim/v2/Users/" + id)->status == 204);
-        REQUIRE(f.token_store->create_token("survivor", "wren").has_value());
+        const auto survivor = f.token_store->create_token("survivor", "wren");
+        REQUIRE(survivor.has_value());
         auto res = f.post("/scim/v2/Users", {{"userName", "wren"}, {"externalId", "ext-held"}});
         REQUIRE(res);
         CHECK(res->status == 409);
         const auto denied = details("scim.user.provisioned", "denied");
         REQUIRE(denied.size() == 1);
         CHECK(denied[0].find("externalId already mapped") != std::string::npos);
-        CHECK(names_the_revoke(denied[0]));
+        // The request is refused before anything is revoked: the token is still valid and the
+        // row names no revoke.
+        CHECK_FALSE(names_the_revoke(denied[0]));
+        CHECK(f.token_store->validate_token(*survivor).has_value());
     }
     SECTION("POST active:false over a removed account names each key once") {
         REQUIRE(f.del("/scim/v2/Users/" + id)->status == 204);

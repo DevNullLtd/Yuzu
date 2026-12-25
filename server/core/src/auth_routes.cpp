@@ -5599,12 +5599,16 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // to pass through unconditionally here because
         // `link_oidc_login_to_scim` re-sanitizes every candidate claim
         // before trusting it into a durable observation row.
+        bool relink_withheld = false;
         if (!oidc::link_oidc_login_to_scim(scim_store_, claims.iss, claims.sub, claims.oid,
                                            link_claim_value, auth_mgr_.metrics_registry(),
-                                           orphan_credentials_revoked)) {
-            // The session was minted above: end it by its own token, set no cookie.
+                                           orphan_credentials_revoked, &relink_withheld)) {
+            // The session was minted above: end it by its own token, set no cookie. A link that
+            // became orphaned after the revoke decision is refused as an unrun revoke; the
+            // next sign-in sees the orphan and revokes first.
             const bool persisted = auth_mgr_.invalidate_session(session_token);
-            refuse_link("identity_link_read_failed", persisted ? "" : ";db_persisted=false");
+            refuse_link(relink_withheld ? "relink_revoke_failed" : "identity_link_read_failed",
+                        persisted ? "" : ";db_persisted=false");
             return;
         }
 
@@ -6151,8 +6155,9 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             //
             // ADR-2001 #3072 — the typed outcome drives per-outcome
             // observability; `lookup_store_error` (a failed read of what
-            // decides the link write) also refuses the sign-in, before any
-            // session is minted. Every other outcome proceeds. `linked`/
+            // decides the link write) and `orphan_relink_withheld` (an
+            // orphaned link that no revoke covered) also refuse the sign-in,
+            // before any session is minted. Every other outcome proceeds. `linked`/
             // `not_linkable`/`link_write_error` add no login-time audit row
             // (`link_write_error` still bumps
             // yuzu_scim_saml_link_write_failures_total inside
@@ -6217,13 +6222,54 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
                     m->counter("yuzu_scim_saml_link_lookup_failures_total").increment();
                 refuse_link("identity_link_read_failed");
                 return;
+            // The link became orphaned after the deny check above, so no revoke ran for this
+            // sign-in: refuse it as an unrun revoke. The next sign-in sees the orphan and
+            // revokes first.
+            case saml::SamlScimLinkOutcome::orphan_relink_withheld:
+                refuse_link("relink_revoke_failed");
+                return;
             case saml::SamlScimLinkOutcome::linked:
             case saml::SamlScimLinkOutcome::not_linkable:
             case saml::SamlScimLinkOutcome::link_write_error:
-            // Only when the link became orphaned after the deny check above: no revoke ran
-            // and no audit row is written, the writer's warn line is the only record.
-            case saml::SamlScimLinkOutcome::orphan_relink_withheld:
-                break; // existing behaviour — no new login-time audit row
+                break; // no new login-time audit row
+            }
+
+            // Write the durable `auth.users` row of this stable principal (the OIDC callback's
+            // `provision_sso_identity` twin), so the account state a service-scoped token is
+            // bounded by is readable for a SAML creator as for an OIDC one. It runs BEFORE the
+            // session is minted, so a failed write leaves no session behind to undo, and it stays
+            // outside `create_saml_session` for the same lock-ordering reason (that call persists
+            // the session under `mu_`; this is independent auth-store I/O). Only the two outcomes
+            // below let the sign-in proceed; any other value refuses it, so an outcome added
+            // later fails closed. An id the store cannot hold has no row and the sign-in proceeds.
+            {
+                const auto provisioned = auth_mgr_.provision_saml_identity(
+                    saml_principal, saml_entity_id, saml_name_id,
+                    // Never the email: it is only a session display fallback, and this row
+                    // outlives the session.
+                    !result.value().display_name.empty() ? result.value().display_name
+                                                         : saml_name_id);
+                if (provisioned != auth::SsoProvisionOutcome::kOk &&
+                    provisioned != auth::SsoProvisionOutcome::kInvalidPrincipal) {
+                    spdlog::warn("SAML callback refused before a session was minted: the "
+                                 "identity row for '{}' could not be written",
+                                 ::yuzu::log_key_token(saml_principal));
+                    audit_log_for_principal(req, "auth.saml_login_failed", "error", saml_principal,
+                                            "user", "User", saml_principal,
+                                            "reason=identity_fact_write_failed");
+                    emit_event("auth.saml_login_failed", req,
+                               {{"source_ip", req.remote_addr},
+                                {"username", saml_principal},
+                                {"error", "identity_fact_write_failed"}},
+                               {}, Severity::kWarn);
+                    if (auto* m = auth_mgr_.metrics_registry())
+                        m->counter("yuzu_auth_saml_login_total",
+                                   {{"result", "error"}, {"role", "none"}})
+                            .increment();
+                    res.set_header("Set-Cookie", kBindCookieClear);
+                    res.set_redirect("/login?error=saml");
+                    return;
+                }
             }
 
             session_token = auth_mgr_.create_saml_session(
@@ -6250,49 +6296,6 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
                 res.set_header("Set-Cookie", kBindCookieClear);
                 res.set_redirect("/login?error=saml");
                 return;
-            }
-
-            // Write the durable `auth.users` row of this stable principal (the OIDC callback's
-            // `provision_sso_identity` twin), so the account state a service-scoped token is
-            // bounded by is readable for a SAML creator as for an OIDC one. Outside
-            // `create_saml_session` for the same lock-ordering reason (that call persists the
-            // session under `mu_`; this is independent auth-store I/O). Only the two outcomes
-            // below let the sign-in proceed; any other value refuses it, so an outcome added
-            // later fails closed. The session just minted is ended by its own token (never
-            // `invalidate_user_sessions`, which would end the user's unrelated sessions) and no
-            // cookie is set. An id the store cannot hold has no row and the sign-in proceeds.
-            {
-                const auto provisioned = auth_mgr_.provision_saml_identity(
-                    saml_principal, saml_entity_id, saml_name_id,
-                    // Never the email: it is only a session display fallback, and this row
-                    // outlives the session.
-                    !result.value().display_name.empty() ? result.value().display_name
-                                                         : saml_name_id);
-                if (provisioned != auth::SsoProvisionOutcome::kOk &&
-                    provisioned != auth::SsoProvisionOutcome::kInvalidPrincipal) {
-                    const bool persisted = auth_mgr_.invalidate_session(session_token);
-                    spdlog::warn("SAML callback refused after the session was minted: the "
-                                 "identity row for '{}' could not be written{}",
-                                 ::yuzu::log_key_token(saml_principal),
-                                 persisted ? "" : " (the durable session delete failed)");
-                    audit_log_for_principal(
-                        req, "auth.saml_login_failed", "error", saml_principal, "user", "User",
-                        saml_principal,
-                        std::string("reason=identity_fact_write_failed") +
-                            (persisted ? "" : ";db_persisted=false"));
-                    emit_event("auth.saml_login_failed", req,
-                               {{"source_ip", req.remote_addr},
-                                {"username", saml_principal},
-                                {"error", "identity_fact_write_failed"}},
-                               {}, Severity::kWarn);
-                    if (auto* m = auth_mgr_.metrics_registry())
-                        m->counter("yuzu_auth_saml_login_total",
-                                   {{"result", "error"}, {"role", "none"}})
-                            .increment();
-                    res.set_header("Set-Cookie", kBindCookieClear);
-                    res.set_redirect("/login?error=saml");
-                    return;
-                }
             }
 
             // ADR-2001 §4 (PR4b) — deny-at-login backstop, POST-MINT

@@ -17244,6 +17244,31 @@ TEST_CASE("MCP service-scoped token: set_tag, delete_tag, quarantine_device, exe
         nothing_written_or_sent();
     };
 
+    // A failed read of the creating account or its grants is a retryable 503 on every tool, and
+    // each one is counted: the five tools go through five call sites of the gate.
+    const auto check_degraded = [&] {
+        using Tool = std::function<std::unique_ptr<httplib::Response>()>;
+        double counted = refused("read_degraded");
+        for (const auto& [name, tool] : std::vector<std::pair<const char*, Tool>>{
+                 {"set_tag", set_tag},
+                 {"delete_tag", delete_tag},
+                 {"quarantine_device", quarantine_device},
+                 {"get_device_live", live},
+                 {"execute_bundle", bundle}}) {
+            INFO(name);
+            const auto res = tool();
+            CAPTURE(res->body);
+            CHECK(res->status == 503);
+            const auto error = refusal(res->body);
+            CHECK(error.value("retry_after_ms", 0) == 5000);
+            CHECK_FALSE(error.contains("permission"));
+            CHECK(refused("read_degraded") == counted + 1.0);
+            counted = refused("read_degraded");
+        }
+        CHECK(live_domain_rows(ts).empty());
+        nothing_written_or_sent();
+    };
+
     SECTION("the minting account does not hold the pairs") {
         check_refused("minter_grant_missing");
     }
@@ -17252,7 +17277,7 @@ TEST_CASE("MCP service-scoped token: set_tag, delete_tag, quarantine_device, exe
         REQUIRE(r.auth_mgr.remove_user("mina"));
         check_refused("minter_account_inactive");
     }
-    SECTION("the minting account's grants cannot be read: the bundle answers a retryable 503") {
+    SECTION("the minting account's grants cannot be read: every tool answers a retryable 503") {
         REQUIRE(r.rbac.assign_role({"user", "mina", "McpDeviceMinter"}).has_value());
         {
             yuzu::server::pg::PgConn conn{PQconnectdb(db.dsn().c_str())};
@@ -17262,16 +17287,9 @@ TEST_CASE("MCP service-scoped token: set_tag, delete_tag, quarantine_device, exe
                        "ALTER TABLE rbac_store.principal_roles RENAME TO principal_roles_gone")};
             REQUIRE(renamed.ok());
         }
-        const auto res = bundle();
-        CAPTURE(res->body);
-        CHECK(res->status == 503);
-        const auto error = refusal(res->body);
-        CHECK(error.value("retry_after_ms", 0) == 5000);
-        CHECK_FALSE(error.contains("permission"));
-        CHECK(refused("read_degraded") == 1.0);
-        CHECK(probe.calls == 0);
+        check_degraded();
     }
-    SECTION("the minting account cannot be read: set_tag answers a retryable 503") {
+    SECTION("the minting account cannot be read: every tool answers a retryable 503") {
         REQUIRE(r.rbac.assign_role({"user", "mina", "McpDeviceMinter"}).has_value());
         yuzu::test::AuthDbPg accounts;
         {
@@ -17287,15 +17305,10 @@ TEST_CASE("MCP service-scoped token: set_tag, delete_tag, quarantine_device, exe
             decltype(r.auth_mgr)& mgr;
             ~AuthDbUnbind() { mgr.set_auth_db(nullptr); }
         } unbind{r.auth_mgr};
-        const auto res = set_tag();
-        CAPTURE(res->body);
-        CHECK(res->status == 503);
-        const auto error = refusal(res->body);
-        CHECK(error.value("message", "") ==
+        const auto first = set_tag();
+        CHECK(refusal(first->body).value("message", "") ==
               "authorization store degraded, cannot verify the token minter's authority");
-        CHECK(error.value("retry_after_ms", 0) == 5000);
-        CHECK(refused("read_degraded") == 1.0);
-        nothing_written_or_sent();
+        check_degraded();
     }
     SECTION("control: an active minting account that holds them is admitted") {
         REQUIRE(r.rbac.assign_role({"user", "mina", "McpDeviceMinter"}).has_value());

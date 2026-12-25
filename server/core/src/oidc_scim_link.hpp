@@ -74,13 +74,16 @@ namespace yuzu::server::oidc {
 /// sessions. Unless it is true an ORPHANED link (or one that cannot be read) is left as it is
 /// (`orphan_relink_withheld`, deprovision_revoke.hpp); observations are recorded either way.
 ///
-/// Returns false only when a read failed: the active-`externalId` lookup, or the existing
-/// link's state when it decides the write. The caller must then refuse the sign-in.
+/// Returns false when a read failed (the active-`externalId` lookup, or the existing link's
+/// state when it decides the write) or when the link is orphaned and no revoke ran (a SCIM delete
+/// landed after the caller decided none was needed; `*relink_withheld` is then true). The caller
+/// must refuse the sign-in in both cases.
 [[nodiscard]] bool link_oidc_login_to_scim(ScimStore* scim_store, const std::string& iss,
                                            const std::string& sub, const std::string& oid,
                                            const std::string& link_claim_value,
                                            yuzu::MetricsRegistry* metrics = nullptr,
-                                           bool orphan_credentials_revoked = false);
+                                           bool orphan_credentials_revoked = false,
+                                           bool* relink_withheld = nullptr);
 
 /// ADR-2001 §4 — the deny-at-login backstop's resolve-and-decide result.
 /// `denied` is the single question the login path needs answered; `scim_id`

@@ -3181,8 +3181,8 @@ groups:
       # after its grace. The counters below are the only signal of that dependency failing.
       - alert: YuzuServiceTokenMinterReadDegraded
         expr: |
-          sum(increase(yuzu_auth_service_token_minter_refused_total{reason="read_degraded"}[10m]))
-          + sum(increase(yuzu_auth_service_token_minter_reach_refused_total{reason="read_degraded"}[10m]))
+          (sum(increase(yuzu_auth_service_token_minter_refused_total{reason="read_degraded"}[10m])) or vector(0))
+          + (sum(increase(yuzu_auth_service_token_minter_reach_refused_total{reason="read_degraded"}[10m])) or vector(0))
           > 0
         for: 5m
         labels:

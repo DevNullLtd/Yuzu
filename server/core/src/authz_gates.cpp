@@ -260,9 +260,10 @@ void AuthRoutes::refuse_service_minter(const httplib::Request& req, httplib::Res
                   " (requires ITServiceOwner AND an explicit service-scope allow-list entry, "
                   "and an active minting account must hold it)";
     } else if (inactive) {
-        message = "service-scoped token refused: the account that created it is deactivated or "
-                  "no longer exists. Revoke this token and create a new one from an active "
-                  "account";
+        message = "service-scoped token refused: the account that created it is deactivated, "
+                  "no longer exists, or is a single-sign-on account with no account row yet "
+                  "(its row is written when the person signs in). Revoke this token and create "
+                  "a new one from an active account";
         opts.reason = "minter_account_inactive";
     } else {
         message = "service-scoped token does not grant " + perm +
