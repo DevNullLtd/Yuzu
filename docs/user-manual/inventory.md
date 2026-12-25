@@ -1405,7 +1405,10 @@ place, **Hardware** and **Software**, each its own page:
     vendor, product and serial, machine-ID hash and algorithm, each group with its source and
     its status) and one table per stored section in registry order: **Processors**,
     **Memory**, **Disks**, **Swap**, **Volumes**, **Partitions**, **Storage topology**,
-    **Fibre Channel adapters** and **iSCSI sessions**.
+    **Fibre Channel adapters** and **iSCSI sessions**. The Identity block shows the chassis
+    type the agent stored; the derived cells (`device_type`, `cpu_family`, `cpu_generation`
+    and `marketing_name`) are not on the page and are described under Versioned record (v2)
+    below.
     They are the sections, statuses, reasons, sources and rows that
     `GET /api/v1/hardware/{id}` serves, and every status is written in words: **OK**,
     **Constrained** (rows shown, with the reason), **Unavailable** or **Permission denied**
@@ -2331,12 +2334,32 @@ and levels the agent sends.
   layer it cannot list; Windows reports `windows:planned` for topology, meaning not read; Fibre
   Channel adapters and iSCSI sessions are planned everywhere. A Mac reports chassis, baseboard and
   machine-id as unsupported (`macos:public_smbios_api:absent`, `macos:os_machine_id:absent`),
-  and its one DIMM row is the memory total, constrained `macos:per_dimm_api:absent`; its one
+  and its one DIMM row is the memory total, constrained `macos:per_dimm_api:absent`; its `cpu` section is constrained with `macos:sysctl_hw_physicalcpu:unread`, `macos:sysctl_hw_logicalcpu:unread` or `macos:sysctl_machdep_cpu_brand_string:unread` when the core count, thread count or brand string could not be read; its one
   swap row names the swap device and carries no sizes, because macOS grows swap on demand and the
   total moves: `total_mb` reads null. A Linux `/proc/swaps` read that is refused is
   `permission_denied` with `linux:swap:denied`. The stored sections are served by
   `GET /api/v1/hardware/{id}` and the MCP `get_hardware_ci` tool, and the Overview lens of the
   device's Hardware page renders them.
+  Four derived cells ride beside the stored scalars on `GET /api/v1/hardware/{id}`,
+  `GET /api/v1/hardware-ci` and the MCP tools `get_hardware_ci` and `list_hardware_ci_records`:
+  `device_type`, `cpu_family`, `cpu_generation` and `marketing_name`, each with a `_source` key
+  that is `derived` when the value is set. The server computes them when it serves the record,
+  from the stored chassis type, model and CPU model. They are not stored, they do not change
+  `content_hash` or `changed_at`, and the Hardware page does not show them. `device_type` is
+  `laptop`, `desktop`, `server` or `tablet`, taken from the stored chassis type when there is
+  one and otherwise from a Mac's model identifier. `cpu_generation` is the number the vendor
+  encodes in the model number, so a model number that encodes none gives a family alone, and a
+  CPU model string outside the rules gives nothing. For an Apple chip the family and generation
+  name the chip number only (`Apple M3`, generation 3), so a Pro, Max or Ultra tier is not
+  reported. For a Ryzen the generation is the first digit of the four-digit model number
+  (`7735HS` reads 7), which is the vendor's series number and not the processor architecture
+  generation. `marketing_name` is set only for a model identifier in the server's built-in table
+  and is `null` for every other, so a Mac whose identifier is not in the table has none. A bare
+  `Mac<N>,<M>` identifier that is not in the table gives no device type either when the record
+  has no chassis type, while one with a family prefix such as `MacBookPro` or `iMac` still gives
+  one. A consumer takes the
+  derived cells from every row of a full walk; a delta pull does not deliver them on a record
+  whose stored content did not change (see [REST API](rest-api.md)).
   `blob_version` says which format an agent last sent. A device whose agent is still on
   the original format has **no** section rows stored — read that as "not stored", not
   "the device has none". A section reported `constrained` with reason `server_cap:<n>`

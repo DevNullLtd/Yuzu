@@ -9,10 +9,11 @@
 // a mutation of any field reaches the field checks.
 //
 // A fourth way: the text of a file position (the position field of a cursor, certificates_cursor.hpp decode_file_pos),
-// whose number bounds, guard rule and field count must hold for any text.
+// whose number bounds, guard rule, piece rule and field count must hold for any text. A fifth: the piece suffix of a keyed or
+// indexed position (`+<offset>@<id>`, detail::split_piece_suffix), total and canonical for any text.
 //
 // Seeds (tests/fuzz/corpus/fuzz_cert_cursor): two tokens this harness's key issued (a source cursor and a parked
-// one, for the first way) and the two bodies they seal (for the other two), and one file position (the fourth way).
+// one, for the first way) and the two bodies they seal (for the other two), one file position (the fourth way) and one keyed position with a piece suffix (the fifth).
 // The key is the one below.
 //
 // It includes certificates_cursor.hpp, which reaches cert_budget.hpp, file_search_cursor.hpp (and with it
@@ -83,12 +84,22 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     if (const auto pos = cd::detail::decode_file_pos(raw)) {
         require(pos->skip <= cd::kMaxFilePosCount && pos->count <= cd::kMaxFilePosCount);
         require(pos->tries < cd::kMaxReadTries && pos->passed <= cd::kBatchCandidates && pos->passes < cd::kMaxPassSlices);
+        require(pos->piece % cd::kCursorPieceBytes == 0 && pos->piece < cd::kCursorMaxPiecedBytes);
+        require(pos->piece == 0 || pos->stamp.has_value());
         require(pos->guard.empty() == (pos->passed == 0));
         require(pos->stamp.has_value() || pos->count == 0);
         const auto again = cd::detail::decode_file_pos(cd::detail::encode_file_pos(*pos));
         require(again && again->pos == pos->pos && again->skip == pos->skip && again->stamp == pos->stamp &&
                 again->count == pos->count && again->tries == pos->tries && again->passed == pos->passed &&
-                again->guard == pos->guard && again->passes == pos->passes);
+                again->guard == pos->guard && again->passes == pos->passes && again->piece == pos->piece);
+    }
+
+    // As the position of a keyed or indexed source: the suffix is split off or the text is refused, and what is accepted is
+    // the text again: the position before the suffix and the suffix spelled from its parts.
+    if (const auto split = cd::detail::split_piece_suffix(raw)) {
+        require(split->offset == 0 ? split->position == raw && split->id.empty()
+                                   : std::string(split->position) + cd::detail::piece_suffix(split->offset, split->id) == raw);
+        require(split->offset % cd::kCursorPieceBytes == 0 && split->offset < cd::kCursorMaxPiecedBytes);
     }
     return 0;
 }

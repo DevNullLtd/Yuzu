@@ -198,7 +198,8 @@ std::string hash_image_bounded(int pid, const std::string& path,
             const auto j = guard.judge(path);
             if (lp::refused(j.refusal))
                 return {};
-            auto o = yuzu::shared::fs_walk::PosixFs{}.open_checked(j.resolved.empty() ? path : j.resolved);
+            auto o = yuzu::shared::fs_walk::PosixFs{guard.refused_mounts()}.open_checked(
+                j.resolved.empty() ? path : j.resolved);
             if (!o)
                 return {};
             fd = std::move(o->file);

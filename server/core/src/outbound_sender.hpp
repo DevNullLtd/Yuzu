@@ -9,12 +9,16 @@
 /// worker at a time (at most one request `sending` per connection).
 ///
 /// ORDER OF ONE ATTEMPT (docs/outbound-sender.md has the table): claim; the spacing check (a
-/// connection that is still waiting gets the claim back unsent); reauthorise on one
-/// snapshot of the connection; re-validate the row; open the credential; render; prepare and
-/// inject; the intent audit row; the intent insert; the pre-send recheck; the send; wipe; classify;
-/// settle; the outcome audit row. Nothing before the intent insert writes a byte to the network,
-/// and a refusal before it leaves no attempt row. An exception after the intent insert is
-/// ambiguous.
+/// connection that is still waiting gets the claim back unsent); the circuit check (a connection
+/// whose circuit is open gets the claim back unsent); reauthorise on one snapshot of the
+/// connection; re-validate the row; the quota admission (a quota group that is held or out of
+/// budget gets the claim back unsent); open the credential; render; prepare and inject; the intent
+/// audit row; the intent insert; the pre-send recheck; the send; wipe; classify; read the budget
+/// headers and apply the holds; settle; the outcome audit row. Nothing before the intent insert
+/// writes a byte to the network, and a refusal before it leaves no attempt row. An exception after
+/// the intent insert is ambiguous. A connection that authenticates with the OAuth 2.0 client
+/// credentials grant gets an access token at the "open the credential" step (a cached one, or one
+/// fetched from its token endpoint, see outbound_token.hpp) instead of a sealed credential.
 ///
 /// THE RESULT TABLE (outbound_sender.cpp, `map_result`; docs/outbound-sender.md has it row by
 /// row): delivered and a success whose reference could not be read end `delivered`; a definite
@@ -40,18 +44,24 @@
 #include <expected>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "outbound_backoff.hpp"
+#include "outbound_circuit_breaker.hpp"
 #include "outbound_connection.hpp"
 #include "outbound_connection_store.hpp"
 #include "outbound_enqueue_service.hpp"
 #include "outbound_prepare.hpp"
+#include "outbound_quota_groups.hpp"
 #include "outbound_request.hpp"
 #include "outbound_send_pacer.hpp"
+#include "outbound_token.hpp"
 #include "outbound_transport.hpp"
 
 namespace yuzu {
@@ -90,6 +100,8 @@ enum class SendRefusal : std::uint8_t {
     AuditUnavailable,      ///< hold: the intent audit row could not be stored
     InternalError,         ///< hold: an exception before the intent insert
     ClaimTooShort,         ///< hold: the claim has no room left for a whole send
+    TokenUnavailable,      ///< hold: no access token now (the token endpoint is down or unusable)
+    TokenRefused,          ///< hold: the token endpoint refused the connection's client credentials
     kCount,
 };
 
@@ -135,6 +147,10 @@ inline constexpr std::size_t kSendRefusalCount = static_cast<std::size_t>(SendRe
         return "internal_error";
     case SendRefusal::ClaimTooShort:
         return "claim_too_short";
+    case SendRefusal::TokenUnavailable:
+        return "token_unavailable";
+    case SendRefusal::TokenRefused:
+        return "token_refused";
     case SendRefusal::kCount:
         break;
     }
@@ -152,6 +168,8 @@ inline constexpr std::size_t kSendRefusalCount = static_cast<std::size_t>(SendRe
     case SendRefusal::AuditUnavailable:
     case SendRefusal::InternalError:
     case SendRefusal::ClaimTooShort:
+    case SendRefusal::TokenUnavailable:
+    case SendRefusal::TokenRefused:
         return true;
     default:
         return false;
@@ -199,8 +217,10 @@ public:
     [[nodiscard]] virtual RequestResult<std::vector<std::string>> expire_due(std::size_t limit) = 0;
     [[nodiscard]] virtual RequestResult<ReclaimCounts> reclaim_expired(std::size_t limit,
                                                                        const LeaderFence&) = 0;
+    /// The oldest due request of a connection that is not in `excluded_connections`.
     [[nodiscard]] virtual RequestResult<std::optional<RequestRecord>>
-    claim_next(const LeaderFence&, std::chrono::seconds ttl) = 0;
+    claim_next(const LeaderFence&, std::chrono::seconds ttl,
+               std::span<const std::int64_t> excluded_connections) = 0;
     [[nodiscard]] virtual RequestResult<bool>
     record_send_intent(std::string_view id, std::string_view token, const LeaderFence&) = 0;
     [[nodiscard]] virtual RequestResult<bool> settle(std::string_view id, std::string_view token,
@@ -231,7 +251,8 @@ public:
     [[nodiscard]] RequestResult<ReclaimCounts> reclaim_expired(std::size_t limit,
                                                                const LeaderFence&) override;
     [[nodiscard]] RequestResult<std::optional<RequestRecord>>
-    claim_next(const LeaderFence&, std::chrono::seconds ttl) override;
+    claim_next(const LeaderFence&, std::chrono::seconds ttl,
+               std::span<const std::int64_t> excluded_connections) override;
     [[nodiscard]] RequestResult<bool>
     record_send_intent(std::string_view id, std::string_view token, const LeaderFence&) override;
     [[nodiscard]] RequestResult<bool> settle(std::string_view id, std::string_view token,
@@ -272,6 +293,26 @@ private:
     std::map<std::string, Clock::time_point> last_;
 };
 
+/// The quota group each connection last asked to send in, so the claim can leave out the
+/// connections whose group is held. Filled by the attempts, read before each claim. Memory only;
+/// bounded: at most `kMaxConnections` connections are tracked, and a connection not yet tracked
+/// when the table is full is never left out (its claims are given back). Thread-safe.
+class ConnectionGroups {
+public:
+    static constexpr std::size_t kMaxConnections = 4096;
+    /// The connection's group is `group` from now on.
+    void note(std::int64_t connection_id, std::string_view group);
+    /// The tracked connections whose group the engine holds at `now`, in id order.
+    [[nodiscard]] std::vector<std::int64_t> held(const OutboundQuotaGroups& quota,
+                                                 OutboundQuotaGroups::Clock::time_point now) const;
+    /// Connections tracked now (for tests and the bound).
+    [[nodiscard]] std::size_t tracked() const;
+
+private:
+    mutable std::mutex mutex_;
+    std::map<std::int64_t, std::string> group_of_;
+};
+
 /// Everything the sender borrows or is given. References must outlive the sender.
 struct SenderDeps {
     SenderBackend& backend;
@@ -298,6 +339,9 @@ struct SenderDeps {
     std::chrono::milliseconds min_send_interval = kMinSendInterval;
     /// How many workers `run()` starts (at least one).
     std::size_t workers = kSenderWorkers;
+    /// The per-connection circuit breaker. A test passes one with its own thresholds and reads it
+    /// afterwards. Empty means no breaker: every send is admitted and no result is counted.
+    std::shared_ptr<OutboundCircuitBreaker> circuit = std::make_shared<OutboundCircuitBreaker>();
 };
 
 class OutboundSender {
@@ -341,6 +385,9 @@ private:
     AuditThrottle hold_throttle_; ///< rows for held requests: one per connection and reason
     JitterFn jitter_fn_; ///< the backoff's random source (deps.jitter, or a process-local one)
     OutboundSendPacer pacer_;
+    OutboundQuotaGroups quota_; ///< group holds and budgets, shared by the connections of a group
+    ConnectionGroups groups_;   ///< which group each connection is in, for the claim's exclusion
+    OAuthTokenSource tokens_;   ///< access tokens of the OAuth connections; memory only
     std::mutex in_flight_mutex_;
     std::int64_t in_flight_ = 0; ///< attempts in progress; guarded by in_flight_mutex_
 };
@@ -356,11 +403,13 @@ struct ResultInput {
     int attempt_no = 1;                    ///< this attempt (1 is the first)
 };
 
-/// What the table decides: how to settle, how long the connection is held in the pacer, and
+/// What the table decides: how to settle, how long the connection is held in the pacer (the
+/// refused-credential hold), how long the connection's quota group is held (a throttle), and
 /// whether the answer was a throttle (for the counters).
 struct MappedResult {
     SettleSpec spec;
     std::chrono::seconds pacer_hold{0};
+    std::chrono::seconds group_hold{0}; ///< a throttle's hold of the quota group; 0 otherwise
     bool throttled = false;
 };
 

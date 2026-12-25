@@ -231,12 +231,26 @@ is the watchdog's.
 - **Hardened client.** Each client is passed to `harden_outbound_client` right after it is built
   (R1), so the response is never decompressed and its body is bounded by a named `OutboundBodyCap`.
 
+## Token requests
+
+The OAuth token call of a connection that uses `oauth2_client_credentials`
+([connections](outbound-connections.md#oauth-20-client-credentials)) goes through this same
+transport and the same guard: the destination is the connection's token host and port, vetted under
+the public-only policy, every resolved address is judged, a redirect is never followed, the answer
+is not decompressed and its body is bounded. The token call adds its own total deadline of 10
+seconds. The transport's own outcomes are read as follows: a not-sent, ambiguous or effect-assumed
+outcome is a transient token fault, and a complete answer is judged by the token rules (only a
+`200` with a usable body is a token; a `3xx` is never followed and is an unusable answer). A token call
+carries a body (the form fields) but is not a resource send: it has no send intent and no `attempt`
+row.
+
 ## Metric
 
 `yuzu_server_outbound_send_outcomes_total{outcome}` counts one outcome per `send` call, not per
 address tried. The four `outcome` values are created at 0 when a transport is constructed with a
 metrics registry. The server constructs one at start-up for the outbound sender, with its metrics
-registry, so the four series are exposed (all 0) and count the sender's sends; the series stay at 0
+registry, so the four series are exposed (all 0) and count the sender's sends and the token calls of
+OAuth connections; the series stay at 0
 until an account holding `OutboundConnection:Write` creates a connection that allows a definition and a local account holding
 `OutboundRequest:Execute` submits a request for it. The reason is in the log only, not in a label. See [Prometheus Metrics](user-manual/metrics.md#outbound-transport-metrics).
 
@@ -259,4 +273,5 @@ until an account holding `OutboundConnection:Write` creates a connection that al
 - **Linux only (ADR-0035).**
 
 Out of scope for this transport: client certificates, a CONNECT proxy, retries above the address
-loop, queueing and credentials.
+loop, queueing and credentials. (The token source above it holds a connection's access token; the
+transport sees only the header the caller built.)

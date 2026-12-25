@@ -9,6 +9,9 @@
 /// load_packs does this for every shipped pack. Pure: no I/O, no store, no transport, no secret
 /// type, no logging. The format is described in docs/outbound-pack-format.md.
 ///
+/// A pack may also declare, at its root, which response headers carry a budget (`throttle`); the
+/// parser checks the declaration's shape and names, and read_budget applies it.
+///
 /// A fault says where it was found with a place built from key and member names of this code and
 /// array indexes; it never holds a value or an unknown key from the pack. It carries the
 /// definition's id only when that is a valid identifier.
@@ -25,6 +28,7 @@
 
 #include "outbound_registry.hpp"
 #include "outbound_request_definition.hpp"
+#include "outbound_retry_after.hpp"
 #include "outbound_sha256.hpp"
 #include "outbound_strict_json.hpp"
 
@@ -52,8 +56,9 @@ enum class PackFaultCode : std::uint8_t {
     EvidenceMissing,       ///< a class that needs an evidence note has none
     EvidenceInvalid,       ///< a note field is empty, too long or has control bytes
     EvidenceUnused,        ///< a note for a class no definition claims
-    DuplicatePackName,     ///< load_packs only
-    Internal,              ///< an exception; never treated as valid
+    Throttle,          ///< a throttle declaration the format does not allow (see Pack::throttle)
+    DuplicatePackName, ///< load_packs only
+    Internal,          ///< an exception; never treated as valid
     kCount,
 };
 
@@ -94,6 +99,8 @@ enum class PackFaultCode : std::uint8_t {
         return "evidence_invalid";
     case PackFaultCode::EvidenceUnused:
         return "evidence_unused";
+    case PackFaultCode::Throttle:
+        return "throttle";
     case PackFaultCode::DuplicatePackName:
         return "duplicate_pack_name";
     case PackFaultCode::Internal:
@@ -133,6 +140,11 @@ public:
     [[nodiscard]] const std::optional<EvidenceNote>& receiver_dedup_evidence() const noexcept {
         return receiver_dedup_evidence_;
     }
+    /// The response headers the pack declares as carrying a budget, or none. The reader that acts
+    /// on them is read_budget (outbound_retry_after.hpp).
+    [[nodiscard]] const std::optional<BudgetHeaders>& throttle() const noexcept {
+        return throttle_;
+    }
     /// SHA-256 of the pack document's bytes exactly as parse_pack was given them. A request binds
     /// to it, so a pack edited without a version bump is not mistaken for the one a request was
     /// made against.
@@ -146,6 +158,7 @@ private:
     std::uint32_t version_ = 0;
     std::vector<RequestDefinition> definitions_;
     std::optional<EvidenceNote> receiver_dedup_evidence_;
+    std::optional<BudgetHeaders> throttle_;
     Sha256Digest digest_{};
 };
 

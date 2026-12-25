@@ -18,6 +18,7 @@
 #if !defined(_WIN32)
 
 #include <network_fstype.hpp>
+#include <proc_visibility.hpp>
 #if defined(__linux__)
 #include <posix_secure_read.hpp>
 #elif defined(__APPLE__)
@@ -205,6 +206,25 @@ read_strict_network_mounts_stream(const ReadChunk& read_chunk, std::size_t max_t
     return rule.finish();
 }
 
+/// Whether the host's /proc shows every account's processes (proc_visibility.hpp), judged from a /proc/<pid>/mountinfo-format
+/// table streamed through `read_chunk`: the LAST entry whose mount point is `/proc` and whose type is `proc` decides,
+/// through hidepid_visibility over its super-options. unknown when the table cannot be had in full (a failed read, a
+/// table over `max_total`, a line over 1 MiB), when a row the parser cannot take is anywhere in it, when it yields no
+/// entry at all and when no entry is a /proc mount: a table read in part never answers visible or hidden.
+[[nodiscard]] inline ProcVisibility read_proc_visibility_stream(const ReadChunk& read_chunk,
+                                                                std::size_t max_total = kMaxMountTable) {
+    std::optional<ProcVisibility> verdict;
+    const bool ok = posix_detail::stream_mount_tables(read_chunk, max_total, [&verdict](const shared::MountTable& batch) {
+        if (batch.malformed != 0)
+            return false; // a row the parser cannot take abandons the read
+        for (const auto& e : batch.entries)
+            if (e.mount_point == "/proc" && e.fstype == "proc")
+                verdict = hidepid_visibility(e.super_options);
+        return true;
+    });
+    return ok ? verdict.value_or(ProcVisibility::unknown) : ProcVisibility::unknown;
+}
+
 /// The network mounts one mount-table read found, and whether that is all of them. `mounts` holds every well-formed
 /// network mount that was parsed (empty when the read failed). `complete` is false when the read failed or a line
 /// could not be parsed: a caller refuses the table on it (whole_mounts), and none keeps `mounts` as a partial guard.
@@ -244,9 +264,23 @@ struct NetworkMounts {
 
 namespace posix_detail {
 
-/// /proc/<pid>/mountinfo reached hop by hop from "/" with no link followed (/proc/self is itself a link), and
-/// `use(read_chunk)` over the open file. nullopt when it cannot be opened. `use` answers an optional, which is what this
-/// returns.
+/// This process's mountinfo reached hop by hop from an open /proc directory with no link followed (the numeric
+/// directory of getpid(), then `mountinfo`), and `use(read_chunk)` over the open file. nullopt when it cannot be opened.
+/// `use` answers an optional, which is what this returns.
+template <typename Use>
+[[nodiscard]] inline auto with_mountinfo_at(int proc_fd, Use&& use) -> decltype(use(std::declval<const ReadChunk&>())) {
+    const std::string pid = std::to_string(::getpid());
+    const shared::DirOpen mine = shared::open_dir_no_follow_at(proc_fd, pid.c_str());
+    if (!mine.opened())
+        return std::nullopt;
+    const shared::FileOpen table = shared::open_file_no_follow_at(mine.dir.fd(), "mountinfo");
+    if (!table.opened())
+        return std::nullopt;
+    return use(ReadChunk{[fd = table.file.fd()](char* buf, std::size_t len) { return ::read(fd, buf, len); }});
+}
+
+/// /proc/<pid>/mountinfo reached hop by hop from "/" with no link followed (/proc/self is itself a link):
+/// with_mountinfo_at over the opened /proc directory. nullopt when it cannot be opened.
 template <typename Use>
 [[nodiscard]] inline auto with_mountinfo(Use&& use) -> decltype(use(std::declval<const ReadChunk&>())) {
     const shared::DirOpen top = shared::open_dir_no_follow("/");
@@ -255,14 +289,7 @@ template <typename Use>
     const shared::DirOpen proc = shared::open_dir_no_follow_at(top.dir.fd(), "proc");
     if (!proc.opened())
         return std::nullopt;
-    const std::string pid = std::to_string(::getpid());
-    const shared::DirOpen mine = shared::open_dir_no_follow_at(proc.dir.fd(), pid.c_str());
-    if (!mine.opened())
-        return std::nullopt;
-    const shared::FileOpen table = shared::open_file_no_follow_at(mine.dir.fd(), "mountinfo");
-    if (!table.opened())
-        return std::nullopt;
-    return use(ReadChunk{[fd = table.file.fd()](char* buf, std::size_t len) { return ::read(fd, buf, len); }});
+    return with_mountinfo_at(proc.dir.fd(), std::forward<Use>(use));
 }
 
 } // namespace posix_detail
@@ -282,6 +309,16 @@ template <typename Use>
 read_strict_network_mounts(std::size_t max_total = kMaxMountTable) {
     return posix_detail::with_mountinfo(
         [&](const ReadChunk& chunk) { return read_strict_network_mounts_stream(chunk, max_total); });
+}
+
+/// Whether this process's /proc shows every account's processes: this process's mountinfo, reached from the open /proc
+/// directory `proc_fd`, through read_proc_visibility_stream. unknown when the table cannot be opened or read.
+[[nodiscard]] inline ProcVisibility read_proc_visibility(int proc_fd, std::size_t max_total = kMaxMountTable) {
+    return posix_detail::with_mountinfo_at(proc_fd,
+                                           [max_total](const ReadChunk& chunk) -> std::optional<ProcVisibility> {
+                                               return read_proc_visibility_stream(chunk, max_total);
+                                           })
+        .value_or(ProcVisibility::unknown);
 }
 
 /// The host's network mounts: /proc/<pid>/mountinfo through read_mount_table, keeping the listed network types.

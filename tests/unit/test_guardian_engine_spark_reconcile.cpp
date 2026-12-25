@@ -6845,6 +6845,44 @@ TEST_CASE("#5459 valve spent, then the late success is adopted: the next identic
     CHECK(*r.persisted_generation() == kHeldGeneration5459);
 }
 
+TEST_CASE("#10432/#10476/#10475 valve spent by AGE through the engine: the push 270 s after the "
+          "application opened is a Reapply (a fresh application) and is counted as an age force",
+          "[spark][guardian][reconcile][5459][5459valve][10475]") {
+    using namespace std::chrono;
+    // Declared BEFORE `r` so they outlive the engine's own threads, which read the clock.
+    steady_clock::time_point now{hours{1}};
+    std::mutex now_mu;
+    LateFailureRig5459 r;
+    r.f.engine->set_ack_clock_for_test([&] {
+        std::lock_guard lk(now_mu);
+        return now;
+    });
+    auto advance = [&](seconds d) {
+        std::lock_guard lk(now_mu);
+        now += d;
+    };
+    r.park_and_wedge();
+    r.suppressed_repushes(2); // a few Suppresses, nowhere near the count bound
+    CHECK(r.f.engine->valve_forced_reapplies() == 0); // Suppresses are not counted
+
+    advance(yuzu::agent::kWedgeSuppressMaxAge - seconds{1});
+    r.suppressed_repush(); // one second young: still a Suppress
+    const auto epoch_before = r.runtime().application_fence_for_test();
+
+    advance(seconds{1});
+    r.push(); // at the bound: a forced Reapply
+    CHECK(r.runtime().application_fence_for_test().first == epoch_before.first + 1);
+    r.require_generation_held(); // forced, never acknowledged
+    CHECK(r.f.engine->valve_forced_reapplies() == 1); // the heartbeat-tag source (#10475)
+    // ... and it reaches the heartbeat stats the agent actually emits from.
+    CHECK(r.f.engine->spark_claim_health_stats().valve_forced_reapplies == 1);
+    // ... and the tag the heartbeat writes from the REAL engine carries it on the wire.
+    std::map<std::string, std::string> wire;
+    yuzu::agent::collect_guardian_spark_health_tags(*r.f.engine, wire, std::chrono::steady_clock::now());
+    REQUIRE(wire.count("yuzu.guardian_valve_forced_reapplies") == 1);
+    CHECK(wire.at("yuzu.guardian_valve_forced_reapplies") == "1");
+}
+
 // FU-10 (AC-16, a flip precondition). The per-type mechanism lock is why a Service-type sibling
 // cannot arm while one Service watch() is parked, and it is why the forced Reapply the safety
 // valve buys used to cost a healthy same-type sibling: its teardown and its re-arm queued behind

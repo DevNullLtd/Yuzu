@@ -146,59 +146,72 @@ struct Config {
     // --spark-registry-path-verify-interval SECONDS /
     // YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL, boot-time. 0 (the default) = OFF:
     // the Registry mechanism runs no verification, because each check re-opens the key by
-    // path, duplicates the held handle and reads canonical names (a watch whose target key
+    // path and reads canonical names (a watch whose target key
     // does not exist yet holds its nearest existing ancestor and re-walks the path instead,
     // one open per level). A check registers no change notification on the key it opens (#9604).
-    // Measured on this code on one box (Windows 11 build 26100.2605, 2026-12-20, debug build,
-    // measured by the author, a Notify-only audit rule on a scratch hive root, 10 watches at depth
-    // 8, 60 checks, one run per cell): a periodic check that succeeds and leaves the watch where
-    // it is wrote 0 Security-log records with Registry auditing alone (1 before #9604 for a
-    // healthy watch, 7 for an Ancestor-mode watch) and 7.6 with Handle Manipulation also on (per
-    // check about 1 open (4656), 3.8 closes (4658) and 2.8 duplicate-handle records (4690), and no
-    // 4663; 8.6 on the code before #9604 for a healthy watch, 38.6 for an Ancestor-mode watch). A
-    // check of a watch whose chain is partial that repaired it wrote 6 (38.6 with Handle
-    // Manipulation) and an event verification of the chain 7 (41.3), because both reinstall the
-    // chain. A moved shelter or an appeared target
+    // Measured on the code of PR #10845 (dev 7f125aabfa carries it, and the audit-run record
+    // measured 7.6 again on dev itself): every verification opens the key by path and a periodic
+    // check also duplicates the held handle. One box (Windows 11 build 26100.2605,
+    // 2026-12-20, debug build, measured by the author, a Notify-only audit rule on a scratch hive
+    // root, 10 watches at depth 8, 60 checks, one run per cell): a periodic check that succeeds and
+    // leaves the watch where it is wrote 0 Security-log records with Registry auditing alone (1
+    // on dev 553604cdec, the merge of PR #10632, for a healthy watch, 7 for an Ancestor-mode
+    // watch) and 7.6 with Handle Manipulation also on (per check about 1 open (4656), 3.8
+    // closes (4658) and 2.8 duplicate-handle records (4690), and no 4663; 8.6 on dev
+    // 553604cdec for a healthy watch, 38.6 for an Ancestor-mode watch). No code of this build
+    // duplicates the held handle: a healthy periodic check measured 0 and 4.0, of which about one
+    // record per check is a duplicate-handle record (4690) not attributed to a cause (the audit rig
+    // of docs/spark-rebuild-baselines/9604-h1-held-check-audit-run.md, 3 runs). A check of a watch
+    // whose chain is partial that repaired it wrote 6 (38.6 with Handle Manipulation) and an event
+    // verification of the chain 7.2 (41.3) (both on the code of PR #10845, not repeated on this
+    // build), because both reinstall the chain. A moved shelter or an appeared target
     // re-establishes the watch, and a check that faults the watch is followed by a retry that
     // re-establishes it; both write events (by construction from the code, not measured). Real
     // fleet SACLs, many keys and boot-time bursts are not covered; those events can evict older
-    // ones. With the check ON, three checks in a row that cannot decide fault the watch ("registry
-    // watch unverifiable"), and each establishment, re-arm and retry of a non-root Target watch
-    // whose first name read succeeds also opens the key a second time to confirm its name (derived
-    // from the per-operation measurement of an open, name read and close, not measured on this code
-    // for this second open: no event with Registry auditing alone, about four with Handle
-    // Manipulation on; the same per-operation derivation put a whole periodic check at about four
-    // with Handle Manipulation, and a periodic check then measured 7.6 (it also duplicates the held
-    // handle), so about four is a derivation, not an estimate of the measured cost). With it OFF
-    // there is no second open: only one name read per establishment, on the handle already held. A
-    // positive value ALSO arms the ancestor event chain (#7877 R3 PR-A; not for HKCR watches or
-    // root keys): a name-only change notification on each ancestor of the path that can be opened
-    // and registered (up to K-1 opens for a path of K components) at every establishment, re-arm,
-    // retry, event verification and fire of the watched key, and at the periodic check of a
-    // partial-chain watch when a retry can help: every check for a transient, stale or
-    // install-failed chain, and for a permanent cause (an ancestor refused, absent or unreadable,
-    // a registration error that is not a resource error, a path too deep) only while the watch's
-    // warning is unclaimed, so once, and a chain whose armed nodes have no wait is repaired at
-    // every check whatever its cause. Measured on one box in one run of 46 s: 6 records at that
-    // check (repair count inferred) and 0 at every later one with Registry auditing
-    // alone, 38.6 then 7.6 with Handle Manipulation also on, the later figures equal to a healthy
-    // watch's; the every-check cases are by construction from the code, not measured. After that
+    // ones. With the check ON, three checks in a row that cannot decide fault the watch
+    // ("registry watch unverifiable"), and each establishment, re-arm and retry of a non-root
+    // Target watch whose first name read succeeds also opens the key a second time to confirm its
+    // name (derived from the per-operation measurement of an open, name read and close, not
+    // measured on this code for this second open: no event with Registry auditing alone, about four
+    // with Handle Manipulation on; the same per-operation derivation put a whole periodic check at
+    // about four with Handle Manipulation, and a periodic check on dev 7f125aabfa measured 7.6 (it
+    // also duplicated the held handle), so about four is a derivation, not an estimate of the
+    // measured cost). With it OFF there is no second open: only one name read per
+    // establishment, on the handle already held. A positive value ALSO arms the ancestor event
+    // chain (#7877 R3 PR-A; not for HKCR watches or root keys): a name-only change notification on
+    // each ancestor of the path that can be opened and registered (up to K-1 opens for a path of K
+    // components) at every establishment, re-arm, retry, event verification and fire of the watched
+    // key, and at the periodic check of a partial-chain watch when a retry can help: every check
+    // for a transient, stale or install-failed chain, and for a permanent cause (an ancestor
+    // refused, absent or unreadable, a registration error that is not a resource error, a path too
+    // deep) only while the watch's warning is unclaimed, so once, and a chain whose armed nodes
+    // have no wait is repaired at every check whatever its cause. Measured on one box in one run of
+    // 46 s on the repair-once build 562f88d685: 6 records at that check (repair count inferred) and
+    // 0 at every later one with Registry auditing alone, 38.6 then 7.6 with Handle Manipulation
+    // also on; the every-check cases are by construction from the code, not measured. After that
     // one repair a periodic check does not retry a permanent partial chain: loosening the
     // ancestor's ACL is noticed only by an event verification, a fire of the watched key, the retry
     // after a fault, a move of the shelter, a fresh watch (the rule pushed again) or an agent
     // restart. The chain adds up to one event verification per watch per 5 s whatever
-    // the interval. A rename away and back CAN be noticed through those ancestors; a partial chain
-    // and a spent wait are not covered (docs/user-manual/guaranteed-state.md). The Security-log
-    // cost of those opens on audited keys is measured for an event verification of the chain, a
-    // repair attempt of a partial chain, a fire re-arm (8 records per launch with Registry auditing
-    // alone, about 44 with Handle Manipulation also on) and a shelter-fire re-arm (7 and about 36);
-    // not measured for establishment, retry, a moved shelter that a check finds, or an appeared
-    // target. The chain has no switch of its own (0 turns it off together with the check).
-    // Leave it at 0 where SACLs audit object access. Rollback: unset or 0 and restart the
-    // agent, nothing persists. A value of 1..4 is raised to 5 s; the CLI refuses a negative
-    // or a value above 86400. Windows only: accepted and ignored on Linux and macOS, where
-    // there is no Registry mechanism.
-    // Operator text: docs/user-manual/guaranteed-state.md.
+    // the interval. One that the held check answers opens nothing, so what only an open by path
+    // sees (a re-pointed registry link, an HKCR merge, an access rule that refuses a new open)
+    // waits for the next verification that opens by path (the periodic check, a fall-through or a
+    // fire). A rename away and back CAN be noticed through those
+    // ancestors; a partial chain and a spent wait are not covered
+    // (docs/user-manual/guaranteed-state.md). An event verification the held check answered wrote
+    // 0 Security-log records in the one case measured (60 of 60, with Registry auditing alone and
+    // with Handle Manipulation also on; a debug build, one box, three runs, a Notify-only audit
+    // rule on a scratch hive root, so other audited rights are not covered). The Security-log
+    // cost of opens by path on audited keys (figures measured on dev 553604cdec and on the code of
+    // PR #10845) is measured for an event verification of the chain, a repair attempt of a partial
+    // chain, a fire re-arm (8 records per launch with Registry auditing alone, about 44 with Handle
+    // Manipulation also on) and a shelter-fire re-arm (7 and about 36); not measured for
+    // establishment, retry, a moved shelter that a check finds, or an appeared target. The chain
+    // has no switch of its own (0 turns it off together with the check). Leave it at 0 where SACLs
+    // audit object access. Rollback: unset or 0 and restart the agent, nothing persists. A value
+    // of 1..4 is raised to 5 s; the CLI refuses a negative or a value above 86400. Windows only:
+    // accepted and ignored on Linux and macOS, where there is no Registry mechanism. Operator text:
+    // docs/user-manual/guaranteed-state.md.
     int spark_registry_path_verify_interval_s{0};
 
     // Software Licensing & Entitlements (SLE, ADR-3018) — the per-user `user_ref`

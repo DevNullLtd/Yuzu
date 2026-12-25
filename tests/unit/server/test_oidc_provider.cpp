@@ -4541,8 +4541,8 @@ TEST_CASE("OIDC sign-in start and callback share the per-source login rate-limit
     std::ostringstream ss;
     ss << in.rdbuf();
     const auto text = ss.str();
-    const auto at =
-        text.find("auto& limiter = is_login ? login_rate_limiter_ : api_rate_limiter_;");
+    const auto at = text.find(
+        "client_key::admit_rate_limit(rate_limiters, req, is_login, client_key_cfg_);");
     REQUIRE(at != std::string::npos);
     // Whitespace-insensitive: column alignment in server.cpp must not break the pin.
     const auto squash = [](std::string s) {

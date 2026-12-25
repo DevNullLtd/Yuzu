@@ -126,6 +126,7 @@ public:
 
             httplib::Request req;
             req.method = method;
+            req.remote_addr = peer_addr;
             req.path = match_path;
             req.body = body;
             // Capture the regex groups by matching against `req.path` itself, so
@@ -204,6 +205,9 @@ public:
     /// Runs inside the request's pin scope, before the handler: stands in for what the server's
     /// pre-routing resolved.
     std::function<void(const httplib::Request&)> pre_routing;
+
+    /// The TCP peer every dispatched request reports (empty until a test sets it).
+    std::string peer_addr;
 
     /// Sent with every dispatch before per-call headers (which override by name).
     std::unordered_map<std::string, std::string> default_headers;

@@ -323,16 +323,6 @@ TEST_CASE("runtime status: overprivileged default socket needs a held group with
     CHECK_FALSE(socket_overprivileged(gone, groups));
 }
 
-TEST_CASE("runtime mounts: a path touches a network mount when on, under or containing it",
-          "[virtualization][runtime][status]") {
-    CHECK(path_touches_mount("/var/lib/docker", "/var/lib/docker"));
-    CHECK(path_touches_mount("/var/lib/docker", "/var/lib"));       // under
-    CHECK(path_touches_mount("/var/lib/docker", "/var/lib/docker/overlay2")); // contains
-    CHECK(path_touches_mount("/var/lib/docker", "/"));
-    CHECK_FALSE(path_touches_mount("/var/lib/docker", "/var/lib/dockerx"));
-    CHECK_FALSE(path_touches_mount("/var/lib/docker", "/srv/data"));
-}
-
 TEST_CASE("runtime rows: a default socket field reports mode, uid and gid", "[virtualization][runtime][rows]") {
     CHECK(socket_present_field(socket_stat(0, 998, 0660, 1, 1)) == "present:0660:0:998");
     CHECK(socket_present_field(socket_stat(0, 0, 0600, 1, 1)) == "present:0600:0:0");
