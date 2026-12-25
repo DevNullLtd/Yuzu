@@ -11,6 +11,23 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## ⚠️ Breaking: `device_identity.ou` and `device_identity.domain` write no row and return 1 when their read fails, Linux `domain` is the directory join only, and `site` is a Windows action
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
+
+**In short.** Affected: anything that reads `device_identity.domain` or `device_identity.ou`, and the daily sync's device record, which requires both. To do: treat a failed `domain` or `ou` command as no answer, never as `N/A` or as "not joined".
+
+**What this build does.**
+
+- **Windows `domain` and `ou`.** Each makes one bounded read of 5 seconds: the join status for `domain`, and the join status then the computer object's distinguished name for `ou` (a host that is not joined to a domain makes no directory call and answers `ou|N/A`). A read that gets no answer, or answers with a Win32 error, writes no row and returns 1 with a `CONSTRAINED` result status, `windows:device_identity:join_information:<cause>` or `windows:device_identity:computer_object_name:<cause>`, where `<cause>` is a bounded cause or `win32_<code>`. A joined host whose distinguished name comes back empty fails the same way.
+- **Windows `site`.** `device_identity.site` is a read-only action, `Inventory:Read`, with no gate. It answers the host's Active Directory site, `N/A` for a host in no site, and `site|-` with a result status when the read fails or gets no answer (return 0). Linux and macOS write no row and declare `UNAVAILABLE`.
+- **Linux `domain`.** The domain is the Active Directory domain the host is joined to, from sssd's InfoPipe, then `realm list`, then `/etc/sssd/sssd.conf`, each read only while the ones before named none; a domain that is not an Active Directory domain names no join. `/etc/resolv.conf` is never read. A source that read cleanly and named no domain answers `domain|N/A` and `joined|false`. A host where no source can be read, or where InfoPipe lists an Active Directory domain it cannot name and nothing else answers, writes no row and returns 1.
+- **The daily sync.** `domain` and `ou` are required: a return code of 1 from either skips that `device_ci` cycle and the stored record stays as it was.
+
+**Who is affected.** Scripts and automation that read `domain` or `ou` and expect a row, an `N/A` or a return code of 0 on a host where the directory cannot be reached; and anything that reads the Linux `domain` value as the host's DNS domain. Where the agent cannot read InfoPipe or `sssd.conf`, `realm list` is the source that answers. `/etc/sssd/conf.d` is not read, and a `[domain/NAME]` section counts when its own `enabled = true` says so, never when `enabled = false`, and otherwise only when `[sssd] domains=` (comma separated) lists it or is absent.
+
+**What to do.** Treat a return code of 1 from `domain` or `ou` as no answer and run the command again once the directory is reachable; the daily sync tries again on its own schedule. Read `domain` on Linux as the directory domain, not the DNS domain.
+
 ## Reserved sources keep login capacity during a flood (#10879)
 
 `--auth-reserved-source-cidr` (`YUZU_AUTH_RESERVED_SOURCE_CIDRS`) defaults to `127.0.0.0/8,::1/128`. A request from a listed address is rate limited by its own login and API limiter instances and may use 2 extra password-hash slots, so a break-glass sign-in from it is admitted when other addresses have filled the limiter. It skips no authentication, lockout, MFA or audit. A list replaces the default; `none` reserves nothing; a range wider than /16 (IPv4) or /48 (IPv6), outside `127.0.0.0/8`, stops the server from starting. With no trusted proxy configured, and a reserved list or the account lockout active, the server logs that posture as a WARNING: behind a proxy on the same host every client is loopback, so declare the proxy. Label values: `yuzu_auth_client_key_degraded_total{reason="no_claim_reserved_peer"}` and `yuzu_rate_limiter_overflow_total{limiter="login_reserved"|"api_reserved"}`. Container installs have no reservation for a remote operator unless the management range is listed and distinguishable; see [Authentication](authentication.md#reserved-sources-break-glass-during-a-login-flood).
@@ -61,6 +78,45 @@ sent (read the body `status`, not only the HTTP code). The REST v1 route and MCP
 the same stop as `aborted` with the refusal token as `reason` once something was sent; a refusal at the first step is their ordinary
 nothing-reached answer, with the token as `reason`. The policy-fragment and product-pack
 authoring routes carry the refusal's token (for example `second_person_required`) in `error.reason`.
+
+## Behaviour change: with four-eyes enforcing, five automations stop before they send (#6065)
+
+This applies only to a server that enforces four-eyes (its `--four-eyes-mandatory` preview flag is on,
+the durable state is on, or it cannot read that state; see the entry above). With four-eyes not enforcing
+nothing changes. While it enforces, these five stop before they claim or send an action that changes a
+device, and report why (details: [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing)):
+
+* **Schedules.** A due schedule with such an action is refused and moves to its next due time. An occurrence
+  already queued, including one queued before four-eyes was turned on and one that carries an
+  approval, is marked failed (`four_eyes_schedule_refused`) and not sent.
+* **Policy remediation.** `POST /api/policies/{id}/remediate` answers `403` with `error.reason`
+  `fix_blocked_four_eyes` and takes no claim; the targeted devices that are `non_compliant` (or
+  already `blocked`), that no other remediation owns and that are below the retry cap show
+  `blocked` with that reason. A compliant, unknown, error or never-checked device keeps its status.
+  A policy check or post-fix check whose action changes a device is refused before it is sent:
+  its devices show `blocked` with `check_blocked_four_eyes`, and `POST /api/policies/{id}/evaluate`
+  answers `403` with that reason. A check that only reads still runs.
+* **`/auto` Deploy.** A running deployment stages and runs nothing more and stays `running`;
+  `GET /api/v1/deployments/{id}` and MCP `get_deployment` carry a new `four_eyes_hold` field.
+  **Schema:** the `deployment_run_store` schema runs migration 4 at the first start: a sequence and a
+  `claim_token` column on `deployment_device`, which ties a retried write to the claim it belongs
+  to. It only adds; there is no operator action.
+* **Bundles.** A bundle with such a step is refused before step one (listed so the five are in one
+  place).
+* **Workflows.** A workflow with such a step is refused before step one, on every route,
+  including the dashboard route `POST /api/workflows/{id}/execute`: no step is sent and no execution
+  is created.
+
+**Product packs are refused whole (#10614).** A product pack in which a policy fragment or a policy is
+refused for authorization (`second_person_required` while four-eyes is enforcing, `forbidden`,
+`forensics_read_required`, or a check that could not be answered) stores nothing: `POST
+/api/product-packs` answers `403` (or `503`) and names the refused document. Every fragment and policy is checked before the first document is stored. This applies with
+four-eyes off too. Other document errors (an invalid approval mode, an unknown fragment) give a
+partial install: `201` with those documents among `errors`.
+
+The five automations return in a later release that records a second person's approval for an
+automated run. New metric `yuzu_four_eyes_automation_refused_total{automation,reason}` and alert
+`YuzuFourEyesAutomationRefused` (warning), which fires for about 15 minutes after each refusal. What to do depends on its `automation` label: see [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing).
 
 ## Behaviour change: new `outbound_connection_store` schema
 
@@ -168,11 +224,13 @@ See [outbound sender](../outbound-sender.md).
 
 ## Behaviour change: outbound request retention
 
-This build deletes ended outbound requests. Nothing is deleted from a request that has not
-ended. There is nothing to configure and no switch to turn the prune off. What this build does:
+This build removes the variable values of ended outbound requests and then deletes the requests
+(the windows are in "Behaviour change: outbound request retention windows" below). Nothing is
+changed or deleted on a request that has not ended. There is nothing to configure and no switch to
+turn the prune off. What this build does:
 
-- **Schema:** the `outbound_request_store` schema is created at version 3 at the first start (migration 3),
-  in one transaction. It adds the table `dedup_tombstone` (the short-lived dedup record, below), the table
+- **Schema:** the `outbound_request_store` schema is created at the first start, and migration 3 (in one
+  transaction; migration 4 follows, see below) adds the table `dedup_tombstone` (the short-lived dedup record, below), the table
   `retention_meta` (the stored clock reading the prune keeps), two indexes (the retention index on
   `request` and one on the dedup records' age), a trigger on `request` that writes the dedup record
   when a request is deleted, and `ON DELETE CASCADE` on the foreign key from `attempt` to `request`.
@@ -183,16 +241,23 @@ ended. There is nothing to configure and no switch to turn the prune off. What t
   trigger. The server checks at start that the trigger, the cascade, the record table and the
   indexes exist and refuses to start without them.
 - **Behaviour:** a request that has ended (`delivered`, `dead`, `cancelled`, `expired` or
-  `abandoned`) is deleted 30 days after it ended, with its variable values and its attempt records.
-  A request in `pending`, `sending`, `retry_wait` or `needs_resolution` is never deleted, however
-  old, and neither is an ended request whose audit row is still owed.
+  `abandoned`) has its variable values removed 30 days after it ended and is deleted, with its
+  attempt records, 180 days after it ended. A request in `pending`, `sending`, `retry_wait` or
+  `needs_resolution` is never deleted, however old, and neither is an ended request whose audit row
+  is still owed.
 - **Caller keys:** for a request submitted with a caller key, a record of the key, the payload
   digest, the final state and reason, the vendor reference and the request id is kept for another 30
-  days. A repeat of the same key and payload within 60 days of the request ending still returns the
-  original request id and final state (`200`, `existing: true`); the same key with another payload is
-  still `key_conflict`. No sooner than 60 days after the request ended the key is free again; the
-  hourly pass, a declined pass or a backlog can make it later. A read of a deleted request by its id
-  answers not found (`404` over REST).
+  days after the request is deleted. A repeat of the same key and payload within 210 days of the
+  request ending returns the original request id and final state (`200`, `existing: true`); the
+  same key with another payload is `key_conflict`. No sooner than 210 days after the request
+  ended the key is free again; the hourly pass, a declined pass or a backlog can make it later. A
+  read of a deleted request by its id answers not found (`404` over REST).
+- **Payload digest:** the digest kept on the request row and the dedup record is a SHA-256 with no
+  secret key, over the pack, its version and digest, the definition, the connection, the registry
+  version and the values. A reader of the database or of a backup who already holds a candidate set
+  of values can check whether it matches, so for a short or guessable value the digest is not a
+  pseudonym. This is a design limit: keep database and backup access to the people who may see the
+  values themselves. Keying the digest is tracked in #10961.
 - **The first passes can decline.** The prune keeps a stored clock reading and declines a pass,
   with a warning in the log, when it has none and requests are already old enough to delete. So
   the first pass that finds requests due deletes nothing; the next hourly pass
@@ -203,19 +268,90 @@ ended. There is nothing to configure and no switch to turn the prune off. What t
   This is expected and needs no action. A declined pass raises the information-level alert
   `YuzuOutboundRetentionDeclined` when the sample rule file is loaded (see
   [Alerts and what to do](../outbound-runbook.md#alerts-and-what-to-do)).
-- **Metrics:** new series, per replica and created at 0:
+- **Metrics:** the series, per replica and created at 0, are
   `yuzu_server_outbound_retention_passes_total{target,result}`,
   `yuzu_server_outbound_retention_deleted_total{target}` and the gauge
   `yuzu_server_outbound_tombstones` (see [metrics](metrics.md)). The
-  `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall after a pass. The sample rule file
-  `docs/prometheus/yuzu-alerts.yml` has two rules that read the passes counter
-  (`YuzuOutboundRetentionPassFailed` and `YuzuOutboundRetentionDeclined`); the deleted counter and
-  the tombstones gauge have no alert rule.
-- **Background job:** a new hourly job, `outbound_request_store.run_retention_prune`, runs on every
+  `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall once the hourly run of request statements has ended after it deleted requests. The sample rule file
+  `docs/prometheus/yuzu-alerts.yml` has three rules that read the passes counter
+  (`YuzuOutboundRetentionPassFailed`, `YuzuOutboundRetentionDeclined` and
+  `YuzuOutboundRetentionLockHeld`); the deleted counter and the tombstones gauge have no alert rule.
+- **Background job:** an hourly job, `outbound_request_store.run_retention_prune`, runs on every
   replica beside the other hourly prunes, under a database advisory lock, so one replica runs a pass
   at a time.
-- **Backups:** deleted rows remain in database backups and write-ahead log until those expire. Apply
-  your backup retention policy accordingly.
+- **Backups:** removed values and deleted rows remain in database backups and write-ahead log until
+  those expire. Apply your backup retention policy accordingly.
+
+See [outbound requests](../outbound-requests.md#retention).
+
+## Behaviour change: outbound request retention windows
+
+The retention above has three passes: one removes variable values, one deletes requests and one deletes dedup records. All windows are counted from the moment the request ended.
+There is nothing to configure and no switch. What this build does:
+
+- **Windows:** the variable values of an ended request are removed 30 days after it ended. The
+  request, with its attempt records, is deleted 180 days after it ended. The dedup record of a keyed
+  request is kept 30 days after that. A request that has not ended is never changed or deleted.
+- **What a request keeps after its values are removed:** its state, outcome, reason, vendor
+  reference, submitter, token id, caller key, connection, definition, payload digest and attempt
+  records, until the request is deleted at 180 days. A request whose values were removed cannot be
+  sent again; the store refuses to move it back to a queued state. Personal identifiers on the row
+  (the submitter, the token id and the caller key) are therefore kept until the request is deleted,
+  150 days after its values are removed.
+- **Caller keys:** a keyed request answers a repeat of its key and payload for 210 days after it ended:
+  180 days from the request itself, whether or not its values were removed, and 30 more from its
+  dedup record. No sooner than 210 days after the request ended the same key queues a new request.
+- **Reads:** a request id stays readable by id and in the list until the request is deleted at 180
+  days, and then answers not found. REST and MCP do not return the variable values.
+- **Schema:** the `outbound_request_store` schema is created at version 4 at the first start
+  (migration 4, in one transaction, after migration 3). It adds the column `payload_dropped_at` to
+  `request`, the check `request_payload_drop_needs_end` (a request whose values were removed can only
+  be in an ended state) and the partial index `request_payload_drop_idx`. The check and the index are
+  plain (not concurrent) builds, so writes to `request` wait until the migration commits; this
+  release supports fresh databases only (see "Deployment contract (hard cutover)" in the Forensics
+  section of this page), where the table is small. The server checks at start that the column, the
+  validated check and the index exist and refuses to start without them.
+- **Removed values and backups:** migration 4 has no down-migration. Values removed by the
+  `payload` pass cannot be restored except from a database backup taken before they were removed,
+  and such a backup keeps them until it expires.
+- **Table size:** ended requests are kept 180 days, so size the `request` table for six months of
+  ended requests. This is a design figure from the windows, not a measurement; each row is smaller
+  after its values are removed.
+- **The payload pass can decline.** The pass that removes values keeps its own stored clock
+  reading, which it stores at its first pass that reaches a verdict. On a fresh database the first
+  passes find nothing due (a request is first due 30 days after it ended), store the reading and are
+  not declined. A pass declines, with a warning in the log, only when the clock guard sees an
+  anomaly: no stored reading while requests are due, a stored reading ahead of the database clock
+  or unusable, a step of the database clock of a day or more since the previous pass, or every dated
+  request due at once. A declined pass changes nothing; the next identical pass removes the values.
+  This is expected and needs no action. A declined pass raises the information-level alert
+  `YuzuOutboundRetentionDeclined` when the sample rule file is loaded.
+- **Metrics:** the `target` of the passes counter `yuzu_server_outbound_retention_passes_total{target,result}`
+  is `payload`, `request` or `tombstone`. Two more series, per replica and created at 0:
+  `yuzu_server_outbound_retention_payloads_dropped_total` and
+  `yuzu_server_outbound_retention_declines_total{target,reason}`, which counts each declined pass by
+  `no_anchor`, `wipe`, `step` or `bad_state` (see [metrics](metrics.md)). A third series is the
+  gauge `yuzu_server_outbound_retention_payloads_overdue`, per replica, created at 0: the number of
+  ended requests that still hold variable values more than 31 days after they ended (30 days plus
+  one day of slack), read about every 30 seconds. The sample rules `YuzuOutboundRetentionPassFailed`
+  and `YuzuOutboundRetentionDeclined` read the passes counter over every `target`. Two more sample
+  rules are in `docs/prometheus/yuzu-alerts.yml`: `YuzuOutboundRetentionPayloadsOverdue` (the gauge
+  above is non-zero for 6 hours) and `YuzuOutboundRetentionLockHeld` (passes ended `lock_held`); see
+  [Alerts and what to do](../outbound-runbook.md#alerts-and-what-to-do).
+- **Depth gauges:** the `yuzu_server_outbound_queue_depth{state}` gauges for the four queued states
+  and `yuzu_server_outbound_queue_bytes` are read from the database after each change to a request.
+  The gauges for the five ended states (`delivered`, `dead`, `cancelled`, `expired`, `abandoned`)
+  are read from the database about every 30 seconds on each replica and once when an hourly run of
+  request statements ends after it deleted requests, not after each event, so a dashboard that reads
+  them can lag a settled request by up to 30 seconds.
+- **Background job:** the hourly job `outbound_request_store.run_retention_prune` runs
+  three passes in a row (values, requests, dedup records). Each pass runs statements of at most 1,000
+  requests (5,000 dedup records) until one changes fewer than its cap, the server is stopping, 240
+  statements have run or 5 minutes have passed since the pass's first statement, so a backlog that
+  those bounds do not cover takes more than one hourly run to clear.
+- **Backups:** removed values and deleted rows remain in database backups and write-ahead log until
+  those expire, and PostgreSQL keeps the earlier version of an updated row (here, with its values)
+  until vacuum reclaims it. Apply your backup retention policy accordingly.
 
 See [outbound requests](../outbound-requests.md#retention).
 
@@ -243,6 +379,16 @@ attempted and gets no `attempt` row. There is nothing to configure and no manual
   throttle answer (429) does not count as a failure. The breaker starts closed on every restart and
   every change of leader, so up to five more sends can go to a vendor that was already failing.
 - **Schema, flags and configuration:** none.
+
+## Additive: the Integrations page shows outbound connections, and a health read answers the same figures
+
+The Integrations page gains an **Outbound connections** section, and `GET /api/v1/outbound/connections/health`
+and the MCP tool `list_outbound_connection_health` answer the same figures. The route, the tool and
+the section need both `OutboundConnection:Read` and `OutboundRequest:Read`; a custom role that holds
+one of them does not gain the new surface. There is no schema change, flag or configuration. See
+[outbound connections](outbound-connections.md#panel).
+
+- **One new OpenAPI operation.** The document gains `getOutboundConnectionsHealth`, typed. No existing `operationId` changed, so a generated client only gains one method.
 
 ## ⚠️ Breaking: the files on the local disks are one plugin, `files`, and what it stores is read with `Response:Read` alone
 
@@ -1144,13 +1290,13 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
 
-**In short.** Affected: anything that reads the `enabled` column of `users.local_users`; anything that reads `users.local_users` on a Linux or macOS host where the per-account tools take more than 30 seconds in all; anything that reads the Windows results of `users` (`logged_on`, `sessions`, `local_users`, `local_admins`, `group_members`), `shares.list`, `filesystem_posture.snapshots`, `device_identity.domain` or `network_config` (`adapters`, `ip_addresses`, `dns_servers`); and Echo's Windows `user` and inbound `mapdrive` sources. To do: read `enabled` as a string; treat a failed command as no answer, never as an empty list; and treat a constrained result as incomplete, never as the whole list or as an empty one (rows may be missing; the rows it does carry were read, except a placeholder or status row that only reports on the read, such as `snapshot|-|-|none|...`).
+**In short.** Affected: anything that reads the `enabled` column of `users.local_users`; anything that reads `users.local_users` on a Linux or macOS host where the per-account tools take more than 30 seconds in all; anything that reads the Windows results of `users` (`logged_on`, `sessions`, `local_users`, `local_admins`, `group_members`), `shares.list`, `filesystem_posture.snapshots`, `device_identity.domain`, `device_identity.ou` or `network_config` (`adapters`, `ip_addresses`, `dns_servers`); and Echo's Windows `user` and inbound `mapdrive` sources. To do: read `enabled` as a string; treat a failed command as no answer, never as an empty list; and treat a constrained result as incomplete, never as the whole list or as an empty one (rows may be missing; the rows it does carry were read, except a placeholder or status row that only reports on the read, such as `snapshot|-|-|none|...`).
 
 **What changed.**
 
 - `users.local_users` `enabled` is a string (`true`, `false`, `unknown`); it was a bool. On macOS it reads `unknown` when the login-shell read fails or is cut off, where it used to read `true`.
 - When Windows refuses to list logon sessions, `users.logged_on` and `users.sessions` fail (return code 1) with a constrained result and no rows, instead of reporting nobody logged on. The Windows error code is in the agent log, and Echo skips that `user` tick.
-- The Windows reads have a time limit: 5 seconds per read, the group and administrator member reads included (per page for `shares.list`), 10 seconds for the local account list and 15 seconds for volume snapshots. A read that misses its limit, even if it would later have succeeded, is reported constrained. `users`, `device_identity.domain` and `network_config` then fail the command, and `users.local_users`, `local_admins` and `group_members` write an `error` row (in `local_users` its `enabled` field reads `unknown`). `shares` and `filesystem_posture` return 0. Echo skips that tick of its `user` or inbound `mapdrive` source.
+- The Windows reads have a time limit: 5 seconds per read, the group and administrator member reads included (per page for `shares.list`), 10 seconds for the local account list and 15 seconds for volume snapshots. A read that misses its limit, even if it would later have succeeded, is reported constrained. `users`, `device_identity.domain`, `device_identity.ou` and `network_config` then fail the command, and `users.local_users`, `local_admins` and `group_members` write an `error` row (in `local_users` its `enabled` field reads `unknown`). `shares` and `filesystem_posture` return 0. Echo skips that tick of its `user` or inbound `mapdrive` source.
 - New caps, each reported constrained: Windows account and member lists stop at 16,384 entries and the session list at 4,096 sessions (the rows read are written and the command returns 0; Echo records no `user` events from a capped session list), and on Linux and macOS `users.local_users` stops starting per-account tools after 30 seconds and lists the remaining accounts with unknown fields (on macOS their `description` reads `-`).
 - A Windows adapter read whose sizing call fails now fails the `network_config` action (return code 1); it used to read as a host with no adapters.
 
@@ -1280,7 +1426,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **What this build does.**
 
-- **Storing a fragment checks the person storing it.** The caller needs `Policy:Write` and must be authorised, as an interactive dispatch would require, for the `plugin.action` of every instruction the fragment's `check`, `fix` and `postCheck` name. An instruction that does not exist, or names no action, is a `400`; one the caller may not run is a `403`; a check that cannot be answered is a `503` with `retry_after_ms` 5000. The answers are stored with the fragment as its record of approved pairs, with the caller as `approved_by` and the time as `approved_at`. A product pack's fragments are stored the same way, by the person installing the pack; a refused fragment is one of the pack's failed documents, with its own `policy_fragment.create` audit row. Pack documents install by kind, definitions first, so a pack's fragment can name a definition the same pack carries.
+- **Storing a fragment checks the person storing it.** The caller needs `Policy:Write` and must be authorised, as an interactive dispatch would require, for the `plugin.action` of every instruction the fragment's `check`, `fix` and `postCheck` name. An instruction that does not exist, or names no action, is a `400`; one the caller may not run is a `403`; a check that cannot be answered is a `503` with `retry_after_ms` 5000. The answers are stored with the fragment as its record of approved pairs, with the caller as `approved_by` and the time as `approved_at`. A product pack's fragments are stored the same way, by the person installing the pack; a refused fragment refuses the whole pack (#10614, see the #6065 entry), with its own `policy_fragment.create` audit row. A pack's fragment names a definition that already exists: a definition the pack carries is stored under a generated id, which the fragment cannot name.
 - **Every policy dispatch compares the instruction with that record.** An instruction that resolves to a `plugin.action` other than the recorded one is refused (`instruction_pair_mismatch`); a fragment with no record is refused (`snapshot_missing`). Nothing is sent and the devices show `blocked`. An instruction that does not exist gives its devices an `error` verdict (`instruction_missing`). `POST /api/policies/{id}/evaluate` and `/remediate` answer `409` with that `error.reason`; for the two snapshot reasons the remediation text gives the re-approve path for the policy's fragment.
 - **Re-approving replaces the record.** `POST /api/policy-fragments/{id}/reapprove` needs `Policy:Write` and the caller authorised for every instruction the fragment names. It is compare-and-set (`409` when the record changed or the fragment was deleted meanwhile), writes an `attempted` audit row before the change and answers `503` (`audit_unavailable`) without changing anything when that row cannot be stored. It is exempt from MFA step-up, like fragment create.
 - **A manual remediation checks the person who asks.** `POST /api/policies/{id}/remediate` runs the fix as the server, so it also requires the caller to be authorised for the fix's `plugin.action` (`403`, or `503` when that cannot be checked; no device status written), and the fix reaches only devices the caller may execute on (`409` when none is left; `503` when the caller's devices cannot be read).
@@ -2686,6 +2832,8 @@ On the agent's main process `CapEff`, `CapPrm` and `CapBnd` read `00000000000800
 
 With both capabilities removed, serial and UUID read `unknown` again and the two plugins above return to their refusal answers. If your policy forbids ambient capabilities, or you want SELinux or AppArmor alone to decide what the agent can read, use choice 1 or 2.
 
+**Linux `domain` without the capability.** On a host that is not joined but has `sssd-common` installed (on hosts where `/etc/sssd` is not world-searchable, as on the RHEL family), an agent without `CAP_DAC_READ_SEARCH` gets `EACCES`, not `ENOENT`, when it opens the `sssd.conf` that does not exist. The `device_identity` `domain` action reads that as unreadable and writes no row and returns 1, so the daily sync's required `domain` row is missing for that host. To get the row, grant the agent the capability the packaged unit grants (`AmbientCapabilities=CAP_DAC_READ_SEARCH`), or run the agent where `/etc/sssd/sssd.conf` is readable.
+
 **Existing capability drop-ins.** The unit sets a capability bounding set, so a drop-in of yours that adds a capability (for example `AmbientCapabilities=CAP_NET_BIND_SERVICE`) no longer gets it. On systemd 259 the agent still starts and the added capability is silently dropped (observed on a Linux host; other systemd versions are untested). Add the same capability to `CapabilityBoundingSet=` in that drop-in too (both settings add to the unit's values), restart the agent, and check `CapBnd` with the verify command.
 
 **Tested and untested.** A check of the live unit's capability sets and the copy behaviour is part of CI on a self-hosted Linux runner. It has been run on a Linux host under systemd 259 as root. Real firmware tables are untested. The CI check runs a test copy of the unit (it replaces `ExecStart` and the paths), so it does not prove the packaged unit starts. systemd 239 (RHEL 8) is designed for but untested: on RHEL 8, verify with the command above after the upgrade. Whether SELinux or AppArmor confines `CAP_DAC_READ_SEARCH` is also untested.
@@ -3768,7 +3916,7 @@ the session store it uses to end the account's sessions the same way.
 
 ## ⚠️ Breaking: the OpenAPI document is larger and typed, every operation has an `operationId`, and there is a `/swagger` page
 
-**What changed.** `GET /api/v1/openapi.json` now gives 331 of its 333 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
+**What changed.** `GET /api/v1/openapi.json` now gives 332 of its 334 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
 
 **Who is affected.** Anyone who generates a client from the document (typed return types, renamed methods and a changed security-scheme model can break generated code), anyone who compares or hash-pins the document byte for byte, and any agentic worker that reads `yuzu://openapi` into its context.
 

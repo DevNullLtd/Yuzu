@@ -26,10 +26,11 @@
 // identity per slice, occ and prop rows for every occurrence.
 //
 // PAGING INSIDE A GROUP. When a row does not fit, the slice ends there and the cursor records the position
-// before this object, the occurrence's occ_id (the pending occurrence) and the index of the first unwritten
-// row. The next slice re-reads and re-decodes the object at that position; when its occ_id equals the pending
-// one it skips that many rows (they are not built) and continues; when another object is there (the source
-// changed) it starts at row 0. The occ and prop rows come first in the fixed order, so the index names the same
+// before this object, the pending key (the occurrence's occ_id and a digest of its alias and properties) and the
+// index of the first unwritten row. The next slice re-reads and re-decodes the object at that position; when its
+// pending key equals the recorded one it skips that many rows (they are not built) and continues; when another
+// object or another alias or property value is there (the source changed) it starts at row 0 and the source
+// reports `changed`. The occ and prop rows come first in the fixed order, so the index names the same
 // row whether or not the identity rows follow. PROGRESS: kMaxRowBytes + kTailReserve <= kSliceBytes is the floor
 // (the operative margin, about 6.8 MiB, also covers the source's coverage row and the byte a row is charged for its
 // newline), so a fresh slice always writes at least one row, so the pending row strictly rises until the object is
@@ -38,7 +39,8 @@
 // text never is.
 //
 // STALLS. A slice that ends where the cursor it was given stood (the stage, the source, the position, the half-written
-// object and the miss flag as they were) moved nothing, and the cursor counts it. At kMaxSliceStalls such slices in a row
+// object and the miss flag as they were) moved nothing, and the cursor counts it. A slice that rewrote the held object from row 0 (its
+// key did not match) and ended at the same position moved nothing either, whatever key and row it ends with. At kMaxSliceStalls such slices in a row
 // the source ends with `no_progress` before any read and the cursor moves one source on. A slice the device's load cut
 // that way (SliceEnv::yield_reason) answers `busy` with the cursor it was given and counts none.
 //
@@ -178,6 +180,11 @@ struct Item {
     yuzu::shared::SecretOctets bytes; ///< owned in the wiping type from the first byte
     std::uint64_t der_len = 0;
     bool over_object_bound = false;
+    /// Where `bytes` start in the object: 0 for a whole object or the first piece of one, a multiple of sc::kPieceBytes for a
+    /// later piece. An item whose `der_len` is over sc::kMaxObjectBytes and that is not `over_object_bound` is a piece: its
+    /// `bytes` are the window [piece_offset, piece_offset + bytes.size()) of an object of `der_len` bytes, and `id` is the
+    /// whole object's.
+    std::uint64_t piece_offset = 0;
     sc::Occurrence occ;
     std::string position_before;
     /// A text item: one finished row, written as it is (charged to the slice and written like any row of an object),
@@ -187,6 +194,11 @@ struct Item {
     /// The text item's own gap (a binding the source could not resolve): added to the source's status when the row is
     /// written, never when it is left for the next slice.
     std::optional<SourceStatus> gap;
+
+    /// The item is a piece of an object over the object bound (see `piece_offset`).
+    [[nodiscard]] bool pieced() const noexcept { return !over_object_bound && der_len > sc::kMaxObjectBytes; }
+    /// The piece is the last of its object (a whole object is its own last piece).
+    [[nodiscard]] bool last_piece() const noexcept { return piece_offset + bytes.size() >= der_len; }
 };
 
 struct Chunk {
@@ -309,6 +321,12 @@ namespace detail {
     return std::nullopt;
 }
 
+/// `s` added to `v` unless a status of its state and reason is there.
+inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
+    if (std::ranges::none_of(v, [&](const SourceStatus& o) { return o.state == s.state && o.reason == s.reason; }))
+        v.push_back(std::move(s));
+}
+
 [[nodiscard]] inline std::array<unsigned char, 16> hash16(std::string_view text) {
     ::yuzu::shared::Sha256 h;
     h.update(text.data(), text.size());
@@ -412,6 +430,7 @@ struct KeyedItem {
     std::string id;
     yuzu::shared::SecretOctets der;
     std::uint64_t der_len = 0;
+    std::uint64_t piece_offset = 0; ///< where `der` starts in the object (Item::piece_offset)
     bool over_object_bound = false;
     std::uint32_t dup_index = 0; ///< among items of the same id, in the store's own order
     sc::Occurrence occ;
@@ -426,7 +445,11 @@ struct KeyedPage {
     std::vector<SourceStatus> gaps;
 };
 
-using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t max_items, std::size_t max_bytes)>;
+/// `piece_id` and `piece_offset` name the window of an object over the object bound that the read goes on from (empty and 0:
+/// none): the page copies the window at that offset for the object whose id it recomputes as `piece_id`, and the first window
+/// of any other.
+using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t max_items, std::size_t max_bytes,
+                                       const std::string& piece_id, std::size_t piece_offset)>;
 
 /// The reader of a keyed source over an OS page read. The position is the identity floor, with
 /// `#<k>@<run id>/<run length>` when the read resumes inside a run of identical certificates: the first k copies
@@ -435,16 +458,28 @@ using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t 
 /// only while the first run above the floor is still that run, at that length. A run deleted between two
 /// slices, or one that lost an earlier copy, is delivered again whole (a duplicate), never partly dropped: a
 /// count alone would erase the next certificate's first copies.
+///
+/// An object over the object bound that the page returns in pieces (one window of it per item) is delivered one piece per
+/// read: the piece is an item, and it ends the chunk. The position then ends `+<offset>@<id>`, the start of the window the next
+/// read asks the page for, and the page answers it only for the object it recomputes as that id. The first piece is delivered
+/// only when sc::oversize_ruling reads its opening as a certificate; an object it refuses is an `unreadable_file` gap and no
+/// item, and the read goes on past it. A page that does not answer the window asked (the store changed since the last piece)
+/// adds `store_changed_during_read` and delivers what it answered, from the first piece. After the last piece the position is the
+/// next copy of the run, or the object's id as the floor.
 [[nodiscard]] inline ReadFn keyed_reader(PageFn page) {
     return [page = std::move(page)](const std::string& position, std::size_t max_items, std::size_t max_bytes) {
         Chunk chunk;
-        std::string floor = position;
+        // the piece the position goes on from; a suffix that does not parse is read from the object's first piece
+        const auto split = detail::split_piece_suffix(position);
+        const std::string_view before_piece = split ? split->position : std::string_view(position).substr(0, position.rfind('+'));
+        const std::string asked_id(split ? split->id : std::string_view{});
+        const std::size_t asked_offset = split ? split->offset : 0;
+        std::string floor(before_piece);
         std::size_t drop = 0;
         std::string run_id;
         std::size_t run_len = 0;
-        if (const std::size_t hash = position.find('#'); hash != std::string::npos) {
-            floor = position.substr(0, hash);
-            const std::string_view rest = std::string_view(position).substr(hash + 1);
+        if (const std::size_t hash = floor.find('#'); hash != std::string::npos) {
+            const std::string_view rest = std::string_view(floor).substr(hash + 1);
             const std::size_t at = rest.find('@'), slash = rest.find('/');
             if (at != std::string_view::npos && slash != std::string_view::npos && at < slash) {
                 const auto k = sc::detail::parse_i64(rest.substr(0, at));
@@ -455,8 +490,9 @@ using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t 
                     run_len = static_cast<std::size_t>(*len);
                 }
             } // a position that does not parse drops nothing: the run is read again
+            floor.resize(hash);
         }
-        KeyedPage p = page(floor, max_items, max_bytes);
+        KeyedPage p = page(floor, max_items, max_bytes, asked_id, asked_offset);
         if (!p.ok) {
             chunk.ok = false;
             chunk.failure = std::move(p.failure);
@@ -483,6 +519,8 @@ using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t 
             chunk.failure = {CoverageState::partial, "duplicate_run_over_page"};
             return chunk;
         }
+        if (asked_offset != 0 && (p.items.empty() || p.items.front().id != asked_id || p.items.front().piece_offset != asked_offset))
+            detail::push_unique(chunk.gaps, {CoverageState::partial, "store_changed_during_read"});
         std::string run_floor = floor;
         for (std::size_t i = 0; i < p.items.size(); ++i) {
             KeyedItem& k = p.items[i];
@@ -492,12 +530,37 @@ using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t 
             item.id = k.id;
             item.bytes = std::move(k.der);
             item.der_len = k.der_len;
+            item.piece_offset = k.piece_offset;
             item.over_object_bound = k.over_object_bound;
             item.occ = std::move(k.occ);
             item.position_before = run_floor;
             if (k.dup_index != 0)
                 item.position_before += "#" + std::to_string(k.dup_index) + "@" + k.id + "/" + std::to_string(lengths[i]);
+            if (!item.pieced()) {
+                chunk.items.push_back(std::move(item));
+                continue;
+            }
+            const std::string copy_position = item.position_before; // where this copy of the object starts, before a piece
+            if (item.piece_offset != 0)
+                item.position_before += detail::piece_suffix(static_cast<std::size_t>(item.piece_offset), item.id);
+            else if (sc::oversize_ruling(item.kind, {item.bytes.data(), item.bytes.size()}, item.der_len) != sc::Oversize::pieces) {
+                // ADMISSION: nothing of an object over the bound leaves until its opening reads as a certificate
+                detail::push_unique(chunk.gaps, {CoverageState::partial, "unreadable_file"});
+                continue;
+            }
+            const bool last = item.last_piece();
+            const std::uint64_t next_offset = item.piece_offset + item.bytes.size();
+            const std::string id = item.id;
             chunk.items.push_back(std::move(item));
+            // a piece ends the chunk: the page's other items are read again from where the piece leaves the position
+            chunk.finished = last && i + 1 == p.items.size() && !p.more;
+            if (!last)
+                chunk.end_position = copy_position + detail::piece_suffix(static_cast<std::size_t>(next_offset), id);
+            else if (k.dup_index + 1 < lengths[i])
+                chunk.end_position = run_floor + "#" + std::to_string(k.dup_index + 1) + "@" + id + "/" + std::to_string(lengths[i]);
+            else
+                chunk.end_position = id;
+            return chunk;
         }
         chunk.finished = !p.more;
         chunk.end_position = p.items.empty() ? floor : p.items.back().id;
@@ -512,8 +575,14 @@ namespace ya = ::yuzu::agent;
 // The keychain reads and the row layer each state the same bounds; a change to one that is not made to the other
 // must fail the build, not drift.
 static_assert(ya::kMaxTrustConstraintBytes == sc::kMaxPropBytes, "a trust constraint is a property: bounded alike");
+static_assert(ya::kMaxKeychainPiecedPropBytes == sc::kMaxPiecedPropBytes,
+              "the keychain reader and the row layer bound the long properties of one certificate alike");
 static_assert(ya::kMaxKeychainObjectBytes == sc::kMaxObjectBytes, "the keychain reader and the row layer bound an object alike");
 static_assert(sc::BudgetLimits{}.object == sc::kMaxObjectBytes, "the read budget and the row layer bound an object alike");
+static_assert(kCursorPieceBytes == sc::kPieceBytes && kCursorMaxPiecedBytes == sc::kMaxPiecedObjectBytes,
+              "the cursor's piece offsets and the row layer's pieces are one size and one ceiling");
+static_assert(ya::kMaxKeychainPiecedBytes == sc::kMaxPiecedObjectBytes && ya::kKeychainPieceBytes == sc::kPieceBytes,
+              "the keychain reader and the row layer deliver an object in pieces of one size under one ceiling");
 
 [[nodiscard]] inline std::string_view key_association_name(ya::KeychainKeyAssociation a) noexcept {
     switch (a) {
@@ -548,6 +617,7 @@ template <class OsItem>
     k.id = it.id;
     k.der.assign(it.der);
     k.der_len = it.der_len;
+    k.piece_offset = it.piece_offset;
     k.over_object_bound = it.over_object_bound;
     k.dup_index = it.dup_index;
     place_occurrence(k.occ, std::move(kind), std::move(source_id), store, store);
@@ -561,10 +631,11 @@ template <class OsItem>
                                              const std::string& source_id, const std::string& path) {
     KeyedItem k = keyed_item_of(it, kind, source_id, path);
     k.occ.alias = it.label;
+    std::uint64_t kept = 0; // bytes of the long values of this certificate kept so far
     if (it.label_over_bound) // a property over its bound: its real length and no value
         k.occ.props.push_back({"mac.label", sc::FieldType::text, {}, static_cast<std::size_t>(it.label_length), true});
     else if (!it.label.empty())
-        k.occ.props.push_back({"mac.label", sc::FieldType::text, it.label, it.label.size(), false});
+        k.occ.props.push_back(sc::fitted_prop("mac.label", sc::FieldType::text, it.label, kept));
     add_time_prop(k.occ, "occ.added", it.created);
     add_time_prop(k.occ, "occ.modified", it.modified);
     for (auto& p : key_answer(key_association_name(it.key_association)))
@@ -576,8 +647,9 @@ template <class OsItem>
 [[nodiscard]] inline KeyedItem trust_item(const ya::TrustSettingsItem& it, const std::string& domain,
                                           const std::string& source_id) {
     KeyedItem k = keyed_item_of(it, "trust", source_id, "TrustSettings\\" + domain);
+    std::uint64_t kept = 0; // bytes of the long values of this certificate kept so far
     for (const std::string& c : it.constraints)
-        k.occ.props.push_back({"mac.trust." + domain, sc::FieldType::text, c, c.size(), false});
+        k.occ.props.push_back(sc::fitted_prop("mac.trust." + domain, sc::FieldType::text, c, kept));
     return k;
 }
 
@@ -619,10 +691,18 @@ struct ListPlace {
     std::string user;
 };
 
-/// The items of a list of PEM blocks (`scan`, in the source's order) from `position` on, appended to `chunk`: a block
+/// The items of a list of PEM blocks (`scan` of `text`, in the source's order) from `position` on, appended to `chunk`: a block
 /// that frames no object is a gap, and the others are items whose position is `indexed_position` of their occurrence
 /// id. Equal objects are told apart by their ordinal among the equal ones, which another object's removal does not move.
-inline void pem_list_chunk(Chunk& chunk, const sc::PemScan& scan, std::string_view position, const ListPlace& at) {
+///
+/// A block whose body decodes to more than the object bound and at most sc::kMaxPiecedObjectBytes is delivered in pieces:
+/// one piece (a window decoded from `text`) is an item and ends the chunk, and the position names the next piece
+/// (`<index>@<occurrence id>+<offset>@<object id>`) or, after the last, the next block. The first piece is delivered only
+/// when sc::oversize_ruling reads its opening as a certificate, else the block is an `unreadable_file` gap; a piece offset in
+/// the position is taken only for the block whose object id it names (else the first piece, and a `store_changed_during_read`
+/// gap). A block over the ceiling is not framed: the scan's own budget (the window of one container) cuts it.
+inline void pem_list_chunk(Chunk& chunk, const sc::PemScan& scan, std::string_view text, std::string_view position,
+                           const ListPlace& at) {
     struct Block {
         const sc::PemBlock* block;
         std::string id;
@@ -652,23 +732,54 @@ inline void pem_list_chunk(Chunk& chunk, const sc::PemScan& scan, std::string_vi
     std::vector<std::string> occs;
     for (const Block& b : blocks)
         occs.push_back(b.occ);
-    for (std::size_t index = indexed_resume(position, occs); index < blocks.size(); ++index) {
+    // the piece the position goes on from; a suffix that does not parse is read from the block's first piece
+    const auto split = detail::split_piece_suffix(position);
+    const std::string_view before_piece = split ? split->position : position.substr(0, position.rfind('+'));
+    const std::size_t first = indexed_resume(before_piece, occs);
+    for (std::size_t index = first; index < blocks.size(); ++index) {
         Block& b = blocks[index];
         Item item;
         item.id = b.id;
-        item.over_object_bound = b.block->oversize.has_value();
-        if (b.block->der) {
-            item.bytes.assign(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(b.block->der->data()),
-                                                             b.block->der->size()));
-            item.der_len = item.bytes.size();
-        } else {
-            item.der_len = b.block->oversize->octets; // never held: named by its id and length
-        }
         item.occ = std::move(b.place);
         for (auto& p : key_answer("unknown")) // the PEM output carries no key information
             item.occ.props.push_back(std::move(p));
         item.position_before = indexed_position(index, b.occ);
+        if (b.block->der) {
+            item.bytes.assign(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(b.block->der->data()),
+                                                             b.block->der->size()));
+            item.der_len = item.bytes.size();
+            chunk.items.push_back(std::move(item));
+            continue;
+        }
+        const sc::PemOversize& body = *b.block->oversize;
+        item.der_len = body.octets; // never held whole: its pieces are decoded from `text` one at a time
+        // the offset the position asks for applies to the block it names, at the place the position resumed
+        const bool asked = split && split->offset != 0 && index == first;
+        if (asked && split->id != b.id)
+            detail::push_unique(chunk.gaps, {CoverageState::partial, "store_changed_during_read"});
+        const std::uint64_t offset = asked && split->id == b.id ? split->offset : 0;
+        auto window = sc::decode_pem_window(text, body.body_from, body.body_to, offset, sc::kPieceBytes);
+        if (!window || (offset == 0 && sc::oversize_ruling(item.kind, *window, body.octets) != sc::Oversize::pieces)) {
+            // ADMISSION: nothing of a block over the bound leaves until its opening reads as a certificate
+            detail::push_unique(chunk.gaps, {CoverageState::partial, "unreadable_file"});
+            continue;
+        }
+        item.bytes = std::move(*window);
+        item.piece_offset = offset;
+        if (offset != 0)
+            item.position_before += detail::piece_suffix(static_cast<std::size_t>(offset), b.id);
+        const bool last = item.last_piece();
+        const std::uint64_t next_offset = item.piece_offset + item.bytes.size();
         chunk.items.push_back(std::move(item));
+        // a piece ends the chunk: the next read is the next piece, or the block after the object
+        if (!last) {
+            chunk.finished = false;
+            chunk.end_position = indexed_position(index, b.occ) + detail::piece_suffix(static_cast<std::size_t>(next_offset), b.id);
+        } else if (index + 1 < blocks.size()) {
+            chunk.finished = false;
+            chunk.end_position = indexed_position(index + 1, blocks[index + 1].occ);
+        }
+        return;
     }
 }
 
@@ -1179,11 +1290,6 @@ namespace detail {
     return r;
 }
 
-inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
-    if (std::ranges::none_of(v, [&](const SourceStatus& o) { return o.state == s.state && o.reason == s.reason; }))
-        v.push_back(std::move(s));
-}
-
 /// Why a ranged read of an image ended before it was whole; `none`: every read answered.
 enum class RangeStop : std::uint8_t { none, stopped, deadline, budget, changed, failed };
 
@@ -1576,6 +1682,9 @@ private:
             std::string path;
             ParsedFile parsed;
             std::optional<rd::FileStamp> stamp;
+            /// The file's bytes, kept only when an object of it is a PEM body over the object bound (never held whole): the
+            /// piece of it a read delivers is decoded from this text.
+            yuzu::shared::SecretBytes text;
         };
         std::optional<Found> found;
         // Files the name alone decides (a path too long for a row, a format recognised and never read) are gaps and nothing
@@ -1591,6 +1700,7 @@ private:
         std::size_t read_done = 0; ///< files this call read to the end, whatever they gave
         bool first_found = true;   ///< the next file that gives something is the one a position's skip is about
         bool file_restarted = false;
+        std::string inside_end; ///< where the read ends inside the last file it delivered (after a piece of an object); empty: it does not
         std::optional<Chunk::GiveUp> file_give_up; ///< the position after the file whose stamp moved, and its path
         // What ends the walk at a candidate and not between two: a read the stop cut, a read the content reader did not
         // answer, a file that gives a gap when items are already held (it is the first of the next read), and the candidate
@@ -1869,6 +1979,8 @@ private:
                 for (auto& g : f.parsed.gaps)
                     parsed.gaps.push_back(std::move(g));
                 f.parsed = std::move(parsed);
+                if (std::ranges::any_of(f.parsed.objects, [](const FileObject& o) { return o.over_bound.has_value(); }))
+                    f.text = std::move(read.bytes);
             }
             if (f.parsed.objects.empty() && f.parsed.gaps.empty())
                 return false; // not a certificate file: nothing to report
@@ -1912,9 +2024,36 @@ private:
             p.guard = guard_before(index);
             return detail::encode_file_pos(p);
         };
+        // The window of an object over the object bound that starts at `offset`: decoded from the PEM text it was framed in, or cut
+        // from the DER held; nullopt when the text does not read as the body its id was taken from.
+        const auto window_of = [](const Found& f, const FileObject& o, std::size_t offset) -> std::optional<yuzu::shared::SecretOctets> {
+            if (o.over_bound)
+                return sc::decode_pem_window(f.text.view(), o.over_bound->body_from, o.over_bound->body_to, offset, sc::kPieceBytes);
+            const auto whole = o.der.view();
+            yuzu::shared::SecretOctets window;
+            window.assign(whole.subspan(offset, (std::min)(sc::kPieceBytes, whole.size() - offset)));
+            return window;
+        };
+        // Whether a piece at `offset` of the object at `at` is one this file still has: the object is there, is over the object
+        // bound and within the ceiling, `offset` is inside it and its opening still reads as the kind it is read as, by the
+        // row layer's one ruling. A stamp and a count that match say the file is the one the piece was read from; they say
+        // nothing of which object sits at the skip, so the object is judged here and not taken on the position's word.
+        const auto piece_belongs = [&](const Found& f, std::size_t at, std::size_t offset) {
+            if (at >= f.parsed.objects.size() || !f.stamp)
+                return false;
+            const FileObject& o = f.parsed.objects[at];
+            const std::uint64_t total = o.over_bound ? o.over_bound->octets : o.der.size();
+            if (total <= sc::kMaxObjectBytes || total > sc::kMaxPiecedObjectBytes || offset >= total)
+                return false;
+            const auto head = window_of(f, o, 0);
+            return head && sc::oversize_ruling(o.kind, {head->data(), head->size()}, total) == sc::Oversize::pieces;
+        };
         // The items and the gaps of one file read to the end. The skip of the position goes to the first file that gives
-        // anything: its stamp and its count of objects must be the ones the position was made at, else it is read from
-        // its start.
+        // anything: its stamp and its count of objects must be the ones the position was made at, and the object the skip
+        // names must be one a piece goes on in (`piece_belongs`), else it is read from its start. An object over the object
+        // bound is delivered one piece of it at a time (the position's piece for the object the skip names, and for no
+        // other): the piece is an item and ends the chunk, whose end position is the next piece or the next object of the
+        // file (`inside_end`).
         const auto deliver = [&](Found& f, std::size_t index) {
             for (auto& g : f.parsed.gaps) { // each gap of a file names the file
                 if (g.at.empty())
@@ -1922,25 +2061,75 @@ private:
                 held_gaps.push_back(std::move(g));
             }
             std::size_t skip = 0;
+            std::size_t piece = 0;
             if (std::exchange(first_found, false)) {
                 skip = resume->skip;
-                if (skip != 0 && (!resume->stamp || !f.stamp || *resume->stamp != *f.stamp ||
-                                  resume->count != f.parsed.objects.size())) {
+                piece = resume->piece;
+                const auto restart = [&] {
                     file_restarted = true; // the file, or what it gives, changed since a block of it was delivered: from its start
                     file_give_up = Chunk::GiveUp{detail::encode_file_pos({resume->pos, 0, std::nullopt, 0, 0, index + 1, guard_of(f.path)}), f.path};
+                    if (piece != 0) // the pieces already delivered are of a file that is not this one: never silent
+                        held_gaps.push_back({CoverageState::partial, "changed", f.path});
                     skip = 0;
-                }
+                    piece = 0;
+                };
+                if ((skip != 0 || piece != 0) && (!resume->stamp || !f.stamp || *resume->stamp != *f.stamp ||
+                                                  resume->count != f.parsed.objects.size()))
+                    restart();
+                if (replaced->depth()) // the walk restarts and the driver drops the occurrence a piece went on from: from the first piece
+                    piece = 0;
+                if (piece != 0 && !piece_belongs(f, skip, piece)) // the same stamp and count, another object at the skip
+                    restart();
             }
             const std::string guard = guard_before(index);
+            const auto position_at = [&](std::size_t k, std::size_t at_piece) {
+                detail::FilePos at{resume->pos};
+                at.passed = index;
+                at.guard = guard;
+                if (k != 0 || at_piece != 0) {
+                    at.skip = k;
+                    at.stamp = f.stamp;
+                    at.count = f.parsed.objects.size();
+                }
+                at.piece = at_piece;
+                return detail::encode_file_pos(at);
+            };
             for (std::size_t k = skip; k < f.parsed.objects.size(); ++k) {
                 FileObject& o = f.parsed.objects[k];
+                const std::uint64_t total = o.over_bound ? o.over_bound->octets : o.der.size();
+                const bool over = total > sc::kMaxObjectBytes;
+                // a piece needs the stamp of the file it was read from to name it; an object over the ceiling is not offered in pieces
+                const bool offered = over && total <= sc::kMaxPiecedObjectBytes && f.stamp.has_value();
+                const std::size_t offset = std::exchange(piece, 0); // the position's piece is the object at the skip's, never a later one's
                 Item item;
                 item.id = o.over_bound ? o.over_bound->id : sc::object_id(o.der.view());
                 item.kind = o.kind;
-                item.der_len = o.over_bound ? o.over_bound->octets : o.der.size();
-                item.over_object_bound = o.over_bound.has_value() || o.der.size() > sc::kMaxObjectBytes;
-                if (!item.over_object_bound)
+                item.der_len = total;
+                item.over_object_bound = over; // until the ruling says pieces
+                item.piece_offset = offset;
+                bool pieces = false;
+                if (offered) {
+                    auto window = window_of(f, o, offset);
+                    if (!window) { // the text does not read as the body its id was taken from
+                        held_gaps.push_back({CoverageState::partial, "unreadable_file", f.path});
+                        continue;
+                    }
+                    // ADMISSION: nothing of an object over the bound leaves until its opening reads as the kind it is read as, by the
+                    // row layer's one ruling: pieces, the object bound standing for it (an item with no bytes), or a refusal
+                    const sc::Oversize ruling =
+                        offset == 0 ? sc::oversize_ruling(item.kind, {window->data(), window->size()}, total) : sc::Oversize::pieces;
+                    if (ruling == sc::Oversize::refused) {
+                        held_gaps.push_back({CoverageState::partial, "unreadable_file", f.path});
+                        continue;
+                    }
+                    pieces = ruling == sc::Oversize::pieces;
+                    if (pieces) {
+                        item.over_object_bound = false;
+                        item.bytes = std::move(*window);
+                    }
+                } else if (!over) {
                     item.bytes = std::move(o.der);
+                }
                 held_bytes += item.bytes.size();
                 place_occurrence(item.occ, root.kind, root.id, root.store_id, f.path);
                 item.occ.user = root.user;
@@ -1961,16 +2150,19 @@ private:
                 }
                 for (auto& pr : key_answer(o.key_association)) // a file says nothing about a key unless its container does
                     item.occ.props.push_back(std::move(pr));
-                detail::FilePos at{resume->pos};
-                at.passed = index;
-                at.guard = guard;
-                if (k != 0) {
-                    at.skip = k;
-                    at.stamp = f.stamp;
-                    at.count = f.parsed.objects.size();
-                }
-                item.position_before = detail::encode_file_pos(at);
+                for (const sc::Prop& pr : item.occ.props) // what the batch holds is the bytes and every value, none of them cut to fit
+                    held_bytes += pr.value.size();
+                item.position_before = position_at(k, offset);
+                const std::uint64_t delivered_to = offset + item.bytes.size();
                 held_items.push_back(std::move(item));
+                if (pieces) { // a piece ends the chunk: the next read goes on from the next piece or the next object
+                    walk_ends = true;
+                    if (delivered_to < total)
+                        inside_end = position_at(k, static_cast<std::size_t>(delivered_to));
+                    else if (k + 1 < f.parsed.objects.size())
+                        inside_end = position_at(k + 1, 0);
+                    break;
+                }
             }
         };
         const auto visit = [&](const std::string& dir, const fsw::DirEntry& entry, std::uint64_t) {
@@ -2031,7 +2223,12 @@ private:
             }
             Found f = std::move(*found);
             found.reset();
-            if (!f.parsed.gaps.empty() && !held_items.empty()) // the next read starts with it, and its gap goes out with its own objects
+            // the next read starts with it: its gap goes out with its own objects, and an object over the bound (a piece ends a
+            // chunk) is a chunk of its own
+            if (!held_items.empty() &&
+                (!f.parsed.gaps.empty() || std::ranges::any_of(f.parsed.objects, [](const FileObject& o) {
+                     return (o.over_bound ? o.over_bound->octets : o.der.size()) > sc::kMaxObjectBytes;
+                 })))
                 return stop_at(End::deferred);
             ++read_done;
             deliver(f, index); // its position names the candidate before it by its guard
@@ -2172,17 +2369,27 @@ private:
             chunk.give_up = give_up_for();
         if (replaced->depth()) { // the positions built before a listing found the replacement name the walk's earlier base
             const fsr::Position base = replaced->base();
-            for (Item& item : held_items)
-                if (auto at = detail::decode_file_pos(item.position_before)) {
+            const auto rebase = [&](std::string& position) {
+                if (auto at = detail::decode_file_pos(position)) {
                     at->pos = base;
-                    item.position_before = detail::encode_file_pos(*at);
+                    position = detail::encode_file_pos(*at);
                 }
+            };
+            for (Item& item : held_items)
+                rebase(item.position_before);
+            if (!inside_end.empty())
+                rebase(inside_end);
         }
         chunk.items = std::move(held_items);
         for (SourceStatus& g : held_gaps)
             chunk.gaps.push_back(std::move(g));
         switch (end) {
         case End::natural:
+            if (!inside_end.empty()) { // the read ended inside a file, after a piece of one of its objects
+                chunk.end_position = std::move(inside_end);
+                chunk.finished = false;
+                break;
+            }
             chunk.end_position = detail::encode_file_pos({res.position, 0, std::nullopt});
             chunk.finished = res.stop == fsw::Stop::complete;
             chunk.interrupted = !chunk.finished && stop_seen;
@@ -2479,6 +2686,8 @@ struct SliceRun {
     std::string unanswered;
     bool read_returned = false; ///< a read of this slice, in some source, has returned
     bool restarted = false;     ///< a read restarted, or the cursor's source was told from its twin by a restart
+    bool pending_restarted = false; ///< an object restarted at row 0 because the key the cursor held was not the object's
+    bool held_done = false; ///< an object the cursor held ended whole in this slice: what the slice ends holding is another object
     bool ended = false;
     CursorState next; // the state the cursor row will carry when the slice ends inside the plan
     KdfLedger kdf;    // the scan's derivation work: the cursor's count, and what this slice's parses add to it
@@ -2507,13 +2716,19 @@ inline void end_in_source(SliceRun& s, SourceRun& run, std::size_t si, std::stri
     s.ended = true;
 }
 
+/// True when the slice that ends with cursor `next` (in plan index `next_index`) ends in the source the cursor `cur` stood in.
+[[nodiscard]] inline bool same_source(const CursorState& next, std::size_t next_index, const CursorState& cur) {
+    return cur.key.empty() ? next_index == 0 : next.key == cur.key && next.done_digest == cur.done_digest;
+}
+
 /// True when a slice that ends with cursor `next` (in plan index `next_index`) moved nothing past the cursor `cur` it was given:
 /// the stage, the source (its key, and the digest of the keys before it), the position, the half-written object and the miss
 /// flag are as they were. A first slice, or one resumed between two stages, began at the start of its stage's first source.
-[[nodiscard]] inline bool unmoved(const CursorState& next, std::size_t next_index, const CursorState& cur) {
-    const bool same_source = cur.key.empty() ? next_index == 0 : next.key == cur.key && next.done_digest == cur.done_digest;
-    return next.stage == cur.stage && same_source && next.position == cur.position && next.pending_occ == cur.pending_occ &&
-           next.pending_row == cur.pending_row && next.missed == cur.missed;
+/// `restarted`: the slice rewrote the held object from row 0 because its key did not match; the key and row it ends with are
+/// then new each time, and only the stage, the source, the position and the miss flag say whether it moved.
+[[nodiscard]] inline bool unmoved(const CursorState& next, std::size_t next_index, const CursorState& cur, bool restarted = false) {
+    return next.stage == cur.stage && same_source(next, next_index, cur) && next.position == cur.position &&
+           (restarted || (next.pending_occ == cur.pending_occ && next.pending_row == cur.pending_row)) && next.missed == cur.missed;
 }
 
 /// A busy answer sends the request's own cursor back, so the tail the slice holds for it (the one it was served, or the one
@@ -2587,6 +2802,33 @@ inline void emit_text(SliceRun& s, SourceRun& run, std::size_t si, Item& item, S
     }
 }
 
+/// What a pending row is bound to: the occurrence's id and the digest of the alias and each property (key, type, length,
+/// flags, value) that produce its prop and propbytes rows, so a slice that re-reads a changed property never resumes inside
+/// the value it wrote the earlier rows from. 16 raw bytes, as the cursor holds them.
+[[nodiscard]] inline std::array<unsigned char, 16> pending_key(const std::string& occ_hex, const sc::Occurrence& o) {
+    shared::Sha256 h;
+    const auto put = [&h](std::string_view field) {
+        unsigned char len[8];
+        for (int i = 0; i < 8; ++i)
+            len[i] = static_cast<unsigned char>(static_cast<std::uint64_t>(field.size()) >> (56 - 8 * i));
+        h.update(len, sizeof len);
+        h.update(field.data(), field.size());
+    };
+    put(occ_hex);
+    put(o.alias);
+    for (const auto& p : o.props) {
+        put(p.key);
+        put(std::to_string(static_cast<int>(p.type)));
+        put(std::to_string(p.len));
+        put(std::string{static_cast<char>('0' + p.over_bound), static_cast<char>('0' + p.pieced)});
+        put(p.value);
+    }
+    const auto d = h.raw_digest();
+    std::array<unsigned char, 16> out{};
+    std::copy_n(d.begin(), out.size(), out.begin());
+    return out;
+}
+
 /// Decodes, filters and writes one object of a read. Ends the slice (`s.ended`) when the stop cuts the decode or a full
 /// slice cuts the object's rows; one object that cannot be decoded or written must not fail every slice that reads it.
 /// `owed`: the read that returned the object was itself cut by the stop, so its objects are written whole whatever the
@@ -2595,18 +2837,28 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
     const SliceEnv& env = s.env;
     const Request& req = *env.request;
     try {
-        if (std::ranges::any_of(item.occ.props, [](const sc::Prop& p) { return p.over_bound; })) {
-            // a property over its bound is a prop row with no value: the source is partial
-            // whichever shell produced it (before any predicate, so a filter never hides it)
+        if (std::ranges::any_of(item.occ.props, [](const sc::Prop& p) { return p.over_bound && !p.pieced; })) {
+            // a property past the occurrence's ceiling is a prop row with no value: the source is partial
+            // whichever shell produced it (before any predicate, so a filter never hides it). A property over 64 KiB that
+            // was read whole is written as propbytes rows and says nothing
             run.tally.add(CoverageState::partial, "prop_over_bound");
         }
         sc::ObjectRecord rec;
+        std::optional<sc::Window> window;
         if (item.over_object_bound) {
             rec.id = item.id;
             rec.kind = item.kind;
             rec.decode = sc::DecodeStatus::skipped;
             rec.notes.push_back("over_object_bound");
             run.tally.add(CoverageState::partial, "over_object_bound");
+        } else if (item.pieced()) {
+            // A piece of an object over the object bound: not decoded, no predicate and no filter hides it. Its id is the
+            // whole object's, its `bytes` the window the item names.
+            rec.id = item.id;
+            rec.kind = item.kind;
+            rec.decode = sc::DecodeStatus::skipped;
+            rec.notes.push_back("delivered_in_pieces");
+            window = sc::Window{item.piece_offset, item.der_len};
         } else {
             // the object's own budget: the action's stop, the production limits, and nothing else
             sc::Budget decode_budget = sc::production_budget(owed ? sc::Budget::StopFn{} : [&env] { return env.stop && env.stop(); });
@@ -2631,10 +2883,27 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
                 return; // examined, not matched: no rows, and the position moves past it
         }
         const std::string occ_hex = sc::occ_id(rec.id, item.occ);
-        const auto occ_bytes = detail::occ_raw(occ_hex);
+        const auto occ_bytes = pending_key(occ_hex, item.occ);
         const bool resuming = !detail::all_zero(at.pending) && at.pending == occ_bytes;
+        if (!resuming && !detail::all_zero(at.pending) && !item.over_object_bound && !(window && item.piece_offset != 0)) {
+            // the rows the pending row counted are not these: restart at row 0 (a later piece is refused below, and says it there)
+            run.tally.add(CoverageState::partial, "changed");
+            s.pending_restarted = true;
+        }
+        if (window) {
+            // ADMISSION. The first piece is written only when the object's opening reads as the kind the source offered; a
+            // later piece only when the cursor holds the occurrence the first piece was written for, so the pieces of one
+            // object are one object's bytes and a piece without its first is never written.
+            if (item.piece_offset == 0 ? sc::oversize_ruling(item.kind, {item.bytes.data(), item.bytes.size()}, item.der_len) !=
+                                             sc::Oversize::pieces
+                                       : !resuming) {
+                run.tally.add(CoverageState::partial, item.piece_offset == 0 ? "unreadable_file" : "changed");
+                return;
+            }
+        }
         const std::size_t first_row = resuming ? at.pending_row : 0;
-        const bool identity = resuming || !s.seen_ids.contains(rec.id);
+        // an object seen in this slice writes no identity rows again, and the pieces of an object follow the same rule
+        const bool identity = window ? !s.seen_ids.contains(rec.id) : resuming || !s.seen_ids.contains(rec.id);
         std::size_t stopped_at = 0;
         const bool whole = sc::for_each_row(rec, {item.bytes.data(), item.bytes.size()}, item.occ, identity, first_row,
                                             [&](std::size_t index, std::string_view row) {
@@ -2644,14 +2913,22 @@ inline void emit_object(SliceRun& s, SourceRun& run, std::size_t si, Item& item,
                                                 }
                                                 s.write(row);
                                                 return true;
-                                            });
+                                            },
+                                            window);
         if (!whole) { // the slice is full inside this object's group
             end_in_source(s, run, si, item.position_before, {{}, occ_bytes, static_cast<std::uint32_t>(stopped_at)});
             return;
         }
-        if (resuming) {
+        if (window && !item.last_piece()) {
+            // more pieces follow: the cursor holds this occurrence, at its first row, until the last piece is written
+            at.pending = occ_bytes;
+            at.pending_row = 0;
+            return;
+        }
+        if (!detail::all_zero(at.pending)) { // resumed or restarted: the object is whole, the held key is spent
             at.pending = {};
             at.pending_row = 0;
+            s.held_done = true;
         }
         s.seen_ids.insert(rec.id);
         ++run.objects;
@@ -2670,7 +2947,9 @@ inline void read_source(SliceRun& s, const Source& src, std::size_t si, const Cu
         at.pending = resume->pending_occ;
         at.pending_row = resume->pending_row;
     }
-    if (resume && resume->stalls >= kMaxSliceStalls) { // slices in a row moved nothing here: the source ends, the cursor moves on
+    // slices in a row moved nothing here, or one object was rewritten from row 0 kMaxSliceStalls times without finishing (a
+    // value that changes under the read, whatever the slices in between wrote): the source ends, the cursor moves on
+    if (resume && (resume->stalls >= kMaxSliceStalls || resume->restarts >= kMaxSliceStalls)) {
         run.tally.add(CoverageState::partial, "no_progress");
         return;
     }
@@ -2837,6 +3116,7 @@ inline void park_before_stage(SliceRun& s, std::size_t sg) {
     s.next.done_digest = {};
     s.next.plan_digest = {};
     s.next.stalls = 0;
+    s.next.restarts = 0;
     s.next.position.clear();
     s.next.pending_occ = {};
     s.next.pending_row = 0;
@@ -2910,7 +3190,14 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
         s.next.generation = 0;
     s.next.sequence = cur.sequence + 1;
     if (s.ended) {
-        s.next.stalls = unmoved(s.next, s.next_index, cur) ? static_cast<std::uint8_t>(cur.stalls + 1) : 0;
+        s.next.stalls = unmoved(s.next, s.next_index, cur, s.pending_restarted) ? static_cast<std::uint8_t>(cur.stalls + 1) : 0;
+        // the count of restarts of the one held object: it counts while the slice ends holding the object the cursor held (it
+        // restarts at the position it held); an object that ended whole, or a slice that ends elsewhere, leaves the next one none.
+        // A read that did not answer (the miss flag) does not end the object's count: only the object finishing does
+        s.next.restarts = !s.held_done && !detail::all_zero(s.next.pending_occ) && s.next.stage == cur.stage &&
+                                  same_source(s.next, s.next_index, cur) && s.next.position == cur.position
+                              ? static_cast<std::uint8_t>(cur.restarts + (s.pending_restarted ? 1 : 0))
+                              : 0;
         const std::string token = encode_cursor(s.next, s.env.key.value, s.env.cursor);
         if (token.empty()) { // a position too long to seal: refuse rather than loop
             ans.trailer("internal_error", "cursor_unavailable", cur.sequence);
@@ -3000,6 +3287,7 @@ inline void read_stage_sources(SliceRun& s, const std::vector<Source>& plan, std
                 cur.pending_occ = {};
                 cur.pending_row = 0;
                 cur.stalls = 0; // what the stalls and the miss counted was the other source
+                cur.restarts = 0;
                 cur.missed = false;
                 s.next.generation = cur.generation + 1;
                 s.restarted = true;

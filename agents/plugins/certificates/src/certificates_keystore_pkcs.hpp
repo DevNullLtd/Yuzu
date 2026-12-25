@@ -136,9 +136,11 @@ inline constexpr std::array<OpenedWith, 4> kCandidates = {OpenedWith::operator_p
     return nullptr;
 }
 
-/// A text property, its size judged before any copy (certificates_p11kit.hpp).
+/// A text property, its size judged before any copy (certificates_p11kit.hpp). One object has at most one long text (its
+/// other properties are tokens), so each call starts from nothing kept.
 [[nodiscard]] inline ::yuzu::shared::cert::Prop text_prop(std::string key, std::string_view value) {
-    return ::yuzu::certificates_p11kit::detail::text_prop(std::move(key), value);
+    std::uint64_t kept = 0;
+    return ::yuzu::certificates_p11kit::detail::text_prop(std::move(key), value, kept);
 }
 
 
