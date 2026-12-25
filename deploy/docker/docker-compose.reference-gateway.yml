@@ -120,6 +120,10 @@ services:
       - "--config=/etc/yuzu/yuzu-server.cfg"
       - "--data-dir=/var/lib/yuzu"
     environment:
+      # Addresses that keep login capacity during a flood (server-admin docs). A published
+      # port does not arrive as loopback: add the address your management network arrives
+      # from, keeping loopback.
+      YUZU_AUTH_RESERVED_SOURCE_CIDRS: ${YUZU_AUTH_RESERVED_SOURCE_CIDRS:-127.0.0.0/8,::1/128}
       # Postgres substrate (ADR-0006/0007): the server REQUIRES Postgres and
       # FAILS CLOSED without a reachable DSN. The DSN carries the APP role
       # password (YUZU_DB_PASSWORD), never the superuser's. Point at an

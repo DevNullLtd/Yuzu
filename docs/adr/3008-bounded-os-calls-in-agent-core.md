@@ -313,6 +313,8 @@ One macOS call of the user-session bridge, `read_gui_sessions` (`yuzu::agent`, i
 
 The measured worst healthy times, all stand-in measurements on one Mac (macOS 27.2.1, arm64): `read_gui_sessions` 70 microseconds on a fresh store and 18 on a reused one over 100 reads; a `kickstart` of a job that is not running returned in 4.2 ms with the helper's first message after 27.5 ms (20 runs); a `kickstart -k` that replaces a running instance took 1.04 s to the first message with `ThrottleInterval` 1 (10 runs; 10.03 s with launchd's default interval, which is why the plist sets 1). `kSessionKickDeadline` is about five times the replacing `kickstart` and `kMacConnectBound` about ten times it; `kGuiSessionsDeadline` is far above its figure. The reading with the shipped helper on a real host is recorded in the pull request.
 
+Dated 2026-12-21: the macOS console-user watch (`MacSessionWatch`, `mac_session_watch.hpp`) is not a driver call. It is set up on its own serial dispatch queue; no agent thread waits on it, one watch exists per process, and a notification only pokes the user-session bridge, so the 300 s relist is the backstop when a notification is missed.
+
 One Linux call of the user-session bridge, `read_login_sessions` (`yuzu::agent`, internal to agent-core, not in the include directory a plugin sees), runs on the driver on its own slot, `g_login_sessions_slot`. Its worker owns every sd-login string and passwd buffer and the caller receives copied rows only; a read that did not complete, or that stopped at its caps, is never an empty list (a build without libsystemd answers Rejected). The two waits beside it are not driver calls: the rendezvous wait is a `poll` on the listening descriptor that ends at the call's deadline or at `kLinuxConnectBound`, whichever is first, and wakes every `kLinuxRepublishEvery` to publish the socket's name again; and the helper's dial is a blocking `connect` whose send timeout (`SO_SNDTIMEO`) is `kLinuxHelperConnectBound`, which also bounds a full queue, tried again for `kLinuxHelperDialSettle` while the name is not there. The daemon runs no subprocess to start the helper.
 
 | Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
@@ -683,9 +685,13 @@ cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is 
   `/var/db/.AppleSetupDone` stat. They are files of the kernel or the base system, not network mounts, so the
   residual is the one #4875 tracks for a hang on a local filesystem. `os-release`, `timezone` and `proc/stat`
   go through the byte-capped shared readers (`read_file`, `read_file_no_follow`); the `proc/version`,
-  `proc/uptime` and `SystemVersion.plist` reads are plain stream reads with no byte cap. A new fixed-path
-  read of the same kind joins this entry only when the file belongs to the kernel or the base system and no
-  path comes from a caller; any other path needs its own agent-core function (D1).
+  `proc/uptime` and `SystemVersion.plist` reads are plain stream reads with no byte cap. The `hardware`
+  plugin's reads of the attributes under `/sys/class/dmi/id` are of this kind: the directory is the
+  kernel's, each attribute name is a literal, no path comes from a caller, and each is one no-follow read
+  capped at 256 bytes (`read_file_no_follow_at`); `model_name` reads `sys_vendor`, `product_name` and
+  `product_version` this way. A new fixed-path read of the same kind joins this entry only when the file
+  belongs to the kernel or the base system and no path comes from a caller; any other path needs its own
+  agent-core function (D1).
 - The frozen plugin-local `bounded_call` sites (the gate's table; a wrapper definition counts):
 
 | File under `agents/plugins/` | Sites |

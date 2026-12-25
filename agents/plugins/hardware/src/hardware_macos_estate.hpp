@@ -28,30 +28,67 @@ namespace yuzu::hardware::estate {
 
 // -- processors ---------------------------------------------------------------------------------
 
-/// One `cpu` row per processor package, cores and threads divided between them. A package count
-/// that was not read, or that does not divide both counts, gives ONE row carrying the totals and
-/// says so. `brand` is the raw sysctl string.
+/// The nominal clock in MHz from `hw.cpufrequency` (Hz). Apple silicon has no such sysctl, so an
+/// absent value, one under 1 MHz and one past the sanity bound (`kSaneMaxMhz`, the same value as the Linux
+/// leg) are all nullopt: unknown, never a made-up number. A clock is rounded to the nearest MHz.
+[[nodiscard]] inline std::optional<std::uint32_t> cpu_mhz_from_hz(std::optional<std::uint64_t> hz) {
+    if (!hz)
+        return std::nullopt;
+    if (*hz < 1'000'000)
+        return std::nullopt;
+    const std::uint64_t mhz = *hz / 1'000'000 + (*hz % 1'000'000 >= 500'000 ? 1 : 0);
+    if (mhz > kSaneMaxMhz)
+        return std::nullopt;
+    return static_cast<std::uint32_t>(mhz);
+}
+
+/// One `cpu` row per processor package, cores and threads divided between them. An input that was
+/// not read says so: the first of unread cores, unread threads, an empty brand, then an unread or
+/// uneven package count, in that order, is the one token reported, and the row cells keep what
+/// was read. A package count that was not read, or that does not divide both counts, gives ONE
+/// row carrying the totals. `brand` is the raw sysctl string.
 [[nodiscard]] inline Report cpu_report_macos(std::string_view brand,
                                              std::optional<std::int32_t> packages,
                                              std::optional<std::int32_t> cores,
-                                             std::optional<std::int32_t> threads, double mhz) {
+                                             std::optional<std::int32_t> threads,
+                                             std::optional<std::uint32_t> mhz) {
     const std::string_view model = brand.empty() ? std::string_view{"unknown"} : brand;
     const int c = cores.value_or(0);
     const int t = threads.value_or(0);
     Report r;
+    const auto note = [&r](std::string_view token) {
+        if (r.token.empty()) {
+            r.outcome = Outcome::constrained;
+            r.token = token;
+        }
+    };
+    if (!cores || *cores < 1)
+        note("macos:sysctl_hw_physicalcpu:unread");
+    if (!threads || *threads < 1)
+        note("macos:sysctl_hw_logicalcpu:unread");
+    if (brand.empty())
+        note("macos:sysctl_machdep_cpu_brand_string:unread");
     int n = 1;
-    if (!packages || *packages < 1) {
-        r.outcome = Outcome::constrained;
-        r.token = "macos:sysctl_hw_packages:unread";
-    } else if (c % *packages != 0 || t % *packages != 0) {
-        r.outcome = Outcome::constrained;
-        r.token = "macos:sysctl_hw_packages:uneven";
-    } else {
+    if (!packages || *packages < 1)
+        note("macos:sysctl_hw_packages:unread");
+    else if (c % *packages != 0 || t % *packages != 0)
+        note("macos:sysctl_hw_packages:uneven");
+    else
         n = *packages;
-    }
     for (int i = 0; i < n; ++i)
-        r.rows.push_back(format_cpu_row_sampled(i, model, c / n, t / n, mhz));
+        r.rows.push_back(format_cpu_row_sampled(i, model, c / n, t / n, mhz.value_or(0)));
     return r;
+}
+
+// -- model_name ---------------------------------------------------------------------------------
+
+/// model_name|<hw.model>|sysctl. `model` is the raw sysctl string ("MacBookPro18,3"); an empty read
+/// is constrained, never a row with an empty name; a read that returned only filler is unavailable
+/// with its own token, because the read succeeded.
+[[nodiscard]] inline Report model_name_report_macos(std::string_view model) {
+    if (model.empty())
+        return Report::failure(Outcome::constrained, "macos:sysctl_hw_model:unread");
+    return model_name_report(clean_identity(model), kSourceSysctl, "macos:sysctl_hw_model:placeholder");
 }
 
 // -- swap ---------------------------------------------------------------------------------------
@@ -153,7 +190,7 @@ inline constexpr std::string_view kMacosPerDimmAbsent = "macos:per_dimm_api:abse
 // -- the absent sources -------------------------------------------------------------------------
 
 /// chassis, baseboard and machine_id: macOS has no source, and the token names which one. `kind`
-/// is one of those three (swap is read).
+/// is one of those three (swap and model_name are read).
 [[nodiscard]] inline Report absent_report(Kind kind) {
     return Report::failure(Outcome::unavailable, kind == Kind::machine_id
                                                      ? "macos:os_machine_id:absent"

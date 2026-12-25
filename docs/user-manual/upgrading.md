@@ -11,6 +11,18 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Reserved sources keep login capacity during a flood (#10879)
+
+`--auth-reserved-source-cidr` (`YUZU_AUTH_RESERVED_SOURCE_CIDRS`) defaults to `127.0.0.0/8,::1/128`. A request from a listed address is rate limited by its own login and API limiter instances and may use 2 extra password-hash slots, so a break-glass sign-in from it is admitted when other addresses have filled the limiter. It skips no authentication, lockout, MFA or audit. A list replaces the default; `none` reserves nothing; a range wider than /16 (IPv4) or /48 (IPv6), outside `127.0.0.0/8`, stops the server from starting. With no trusted proxy configured, and a reserved list or the account lockout active, the server logs that posture as a WARNING: behind a proxy on the same host every client is loopback, so declare the proxy. Label values: `yuzu_auth_client_key_degraded_total{reason="no_claim_reserved_peer"}` and `yuzu_rate_limiter_overflow_total{limiter="login_reserved"|"api_reserved"}`. Container installs have no reservation for a remote operator unless the management range is listed and distinguishable; see [Authentication](authentication.md#reserved-sources-break-glass-during-a-login-flood).
+
+## ⚠️ Breaking: login rate limits and the password-hash budget key on the client; IPv6 clients in one /64 share them (#8307)
+
+With NO flag set, every IPv6 client inside one /64 shares ONE login rate-limit bucket, ONE per-source password-hash cap and ONE break-glass slot. The general API and health-probe rate limits also collapse an IPv6 address to its /64. The /64 is fixed and is not a flag. A site that hands a /64 to many users sees those users share the budgets.
+
+Behind a reverse proxy, load balancer or NAT the key is the proxy's address until you declare the proxy: set `--auth-trusted-proxy-cidr` (the proxy addresses) and `--auth-trusted-proxy-count` (the number of proxies in front of the server; 1 = the last `X-Forwarded-For` entry; not the gateway's 0-based `trusted_hops`). Then each client behind the proxy gets its own login bucket, per-source cap and break-glass slot. A trusted proxy's request with no usable client entry (a health check that sends no `X-Forwarded-For`, a port-suffixed or bracketed entry) shares ONE `unattributed` key, including ONE break-glass slot. Audit `source_ip` names the TCP peer. The flags are read at start and need a restart; each replica keys on its own flags.
+
+During a flood of about 1,048,576 keys or more, new clients are denied almost entirely (per replica); reserved sources (above) are not in that key space. The login and API limiters also hold at most 1,048,576 keys each; beyond that new clients share one overflow bucket per replica and are answered `429` once it is spent (near-total denial for new clients while a many-address flood lasts; clients active in the last 60 seconds are unaffected). Counters: `yuzu_auth_client_key_degraded_total{reason}` and `yuzu_rate_limiter_overflow_total{limiter}`. A flood from many distinct addresses can fill the unauthenticated login lane (#8307 stays open). See [Authentication](authentication.md) "The client key".
+
 ## Behaviour change: the four-eyes preview flag, a new database table, and two new ways a server refuses (#6498)
 
 This release adds `--four-eyes-mandatory` (`YUZU_FOUR_EYES_MANDATORY`), a preview flag that is **off by
@@ -132,7 +144,10 @@ The server now runs two extra background threads, on the leader only: the outbou
   counters `yuzu_server_outbound_credential_unavailable_total` and
   `yuzu_server_outbound_credential_binding_mismatch_total`, and from the delivery handling the
   retries by reason, throttles, throttles beyond the horizon, the in-flight gauge, the paced claims
-  and the reconciler's results (see [metrics](metrics.md)). There is no alert rule for them yet.
+  and the reconciler's results (see [metrics](metrics.md)). The sample rule file
+  `docs/prometheus/yuzu-alerts.yml` reads some of them: the `audit_owed` gauge, the two credential
+  counters and the `auth_failed` retries. The others have no alert rule. See
+  [Alerts and what to do](../outbound-runbook.md#alerts-and-what-to-do).
 - **Audit:** four new audit actions (`outbound.request.send_intent`, `outbound.request.outcome`,
   `outbound.request.authorization_revoked`, `outbound_connection.credential.binding_mismatch`) for a
   SIEM mapping. They are written once requests are submitted. See
@@ -153,11 +168,13 @@ See [outbound sender](../outbound-sender.md).
 
 ## Behaviour change: outbound request retention
 
-This build deletes ended outbound requests. Nothing is deleted from a request that has not
-ended. There is nothing to configure and no switch to turn the prune off. What this build does:
+This build removes the variable values of ended outbound requests and then deletes the requests
+(the windows are in "Behaviour change: outbound request retention windows" below). Nothing is
+changed or deleted on a request that has not ended. There is nothing to configure and no switch to
+turn the prune off. What this build does:
 
-- **Schema:** the `outbound_request_store` schema is created at version 3 at the first start (migration 3),
-  in one transaction. It adds the table `dedup_tombstone` (the short-lived dedup record, below), the table
+- **Schema:** the `outbound_request_store` schema is created at the first start, and migration 3 (in one
+  transaction; migration 4 follows, see below) adds the table `dedup_tombstone` (the short-lived dedup record, below), the table
   `retention_meta` (the stored clock reading the prune keeps), two indexes (the retention index on
   `request` and one on the dedup records' age), a trigger on `request` that writes the dedup record
   when a request is deleted, and `ON DELETE CASCADE` on the foreign key from `attempt` to `request`.
@@ -168,16 +185,23 @@ ended. There is nothing to configure and no switch to turn the prune off. What t
   trigger. The server checks at start that the trigger, the cascade, the record table and the
   indexes exist and refuses to start without them.
 - **Behaviour:** a request that has ended (`delivered`, `dead`, `cancelled`, `expired` or
-  `abandoned`) is deleted 30 days after it ended, with its variable values and its attempt records.
-  A request in `pending`, `sending`, `retry_wait` or `needs_resolution` is never deleted, however
-  old, and neither is an ended request whose audit row is still owed.
+  `abandoned`) has its variable values removed 30 days after it ended and is deleted, with its
+  attempt records, 180 days after it ended. A request in `pending`, `sending`, `retry_wait` or
+  `needs_resolution` is never deleted, however old, and neither is an ended request whose audit row
+  is still owed.
 - **Caller keys:** for a request submitted with a caller key, a record of the key, the payload
   digest, the final state and reason, the vendor reference and the request id is kept for another 30
-  days. A repeat of the same key and payload within 60 days of the request ending still returns the
-  original request id and final state (`200`, `existing: true`); the same key with another payload is
-  still `key_conflict`. No sooner than 60 days after the request ended the key is free again; the
-  hourly pass, a declined pass or a backlog can make it later. A read of a deleted request by its id
-  answers not found (`404` over REST).
+  days after the request is deleted. A repeat of the same key and payload within 210 days of the
+  request ending returns the original request id and final state (`200`, `existing: true`); the
+  same key with another payload is `key_conflict`. No sooner than 210 days after the request
+  ended the key is free again; the hourly pass, a declined pass or a backlog can make it later. A
+  read of a deleted request by its id answers not found (`404` over REST).
+- **Payload digest:** the digest kept on the request row and the dedup record is a SHA-256 with no
+  secret key, over the pack, its version and digest, the definition, the connection, the registry
+  version and the values. A reader of the database or of a backup who already holds a candidate set
+  of values can check whether it matches, so for a short or guessable value the digest is not a
+  pseudonym. This is a design limit: keep database and backup access to the people who may see the
+  values themselves. Keying the digest is tracked in #10961.
 - **The first passes can decline.** The prune keeps a stored clock reading and declines a pass,
   with a warning in the log, when it has none and requests are already old enough to delete. So
   the first pass that finds requests due deletes nothing; the next hourly pass
@@ -185,20 +209,120 @@ ended. There is nothing to configure and no switch to turn the prune off. What t
   already old enough to delete. A
   server that was stopped for a day or more declines on restart in the same way, but only when
   requests are due.
-  This is expected and is not an alert.
-- **Metrics:** new series, per replica and created at 0:
+  This is expected and needs no action. A declined pass raises the information-level alert
+  `YuzuOutboundRetentionDeclined` when the sample rule file is loaded (see
+  [Alerts and what to do](../outbound-runbook.md#alerts-and-what-to-do)).
+- **Metrics:** the series, per replica and created at 0, are
   `yuzu_server_outbound_retention_passes_total{target,result}`,
   `yuzu_server_outbound_retention_deleted_total{target}` and the gauge
   `yuzu_server_outbound_tombstones` (see [metrics](metrics.md)). The
-  `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall after a pass. There is no
-  alert rule for them yet.
-- **Background job:** a new hourly job, `outbound_request_store.run_retention_prune`, runs on every
+  `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall once the hourly run of request statements has ended after it deleted requests. The sample rule file
+  `docs/prometheus/yuzu-alerts.yml` has three rules that read the passes counter
+  (`YuzuOutboundRetentionPassFailed`, `YuzuOutboundRetentionDeclined` and
+  `YuzuOutboundRetentionLockHeld`); the deleted counter and the tombstones gauge have no alert rule.
+- **Background job:** an hourly job, `outbound_request_store.run_retention_prune`, runs on every
   replica beside the other hourly prunes, under a database advisory lock, so one replica runs a pass
   at a time.
-- **Backups:** deleted rows remain in database backups and write-ahead log until those expire. Apply
-  your backup retention policy accordingly.
+- **Backups:** removed values and deleted rows remain in database backups and write-ahead log until
+  those expire. Apply your backup retention policy accordingly.
 
 See [outbound requests](../outbound-requests.md#retention).
+
+## Behaviour change: outbound request retention windows
+
+The retention above has three passes: one removes variable values, one deletes requests and one deletes dedup records. All windows are counted from the moment the request ended.
+There is nothing to configure and no switch. What this build does:
+
+- **Windows:** the variable values of an ended request are removed 30 days after it ended. The
+  request, with its attempt records, is deleted 180 days after it ended. The dedup record of a keyed
+  request is kept 30 days after that. A request that has not ended is never changed or deleted.
+- **What a request keeps after its values are removed:** its state, outcome, reason, vendor
+  reference, submitter, token id, caller key, connection, definition, payload digest and attempt
+  records, until the request is deleted at 180 days. A request whose values were removed cannot be
+  sent again; the store refuses to move it back to a queued state. Personal identifiers on the row
+  (the submitter, the token id and the caller key) are therefore kept until the request is deleted,
+  150 days after its values are removed.
+- **Caller keys:** a keyed request answers a repeat of its key and payload for 210 days after it ended:
+  180 days from the request itself, whether or not its values were removed, and 30 more from its
+  dedup record. No sooner than 210 days after the request ended the same key queues a new request.
+- **Reads:** a request id stays readable by id and in the list until the request is deleted at 180
+  days, and then answers not found. REST and MCP do not return the variable values.
+- **Schema:** the `outbound_request_store` schema is created at version 4 at the first start
+  (migration 4, in one transaction, after migration 3). It adds the column `payload_dropped_at` to
+  `request`, the check `request_payload_drop_needs_end` (a request whose values were removed can only
+  be in an ended state) and the partial index `request_payload_drop_idx`. The check and the index are
+  plain (not concurrent) builds, so writes to `request` wait until the migration commits; this
+  release supports fresh databases only (see "Deployment contract (hard cutover)" in the Forensics
+  section of this page), where the table is small. The server checks at start that the column, the
+  validated check and the index exist and refuses to start without them.
+- **Removed values and backups:** migration 4 has no down-migration. Values removed by the
+  `payload` pass cannot be restored except from a database backup taken before they were removed,
+  and such a backup keeps them until it expires.
+- **Table size:** ended requests are kept 180 days, so size the `request` table for six months of
+  ended requests. This is a design figure from the windows, not a measurement; each row is smaller
+  after its values are removed.
+- **The payload pass can decline.** The pass that removes values keeps its own stored clock
+  reading, which it stores at its first pass that reaches a verdict. On a fresh database the first
+  passes find nothing due (a request is first due 30 days after it ended), store the reading and are
+  not declined. A pass declines, with a warning in the log, only when the clock guard sees an
+  anomaly: no stored reading while requests are due, a stored reading ahead of the database clock
+  or unusable, a step of the database clock of a day or more since the previous pass, or every dated
+  request due at once. A declined pass changes nothing; the next identical pass removes the values.
+  This is expected and needs no action. A declined pass raises the information-level alert
+  `YuzuOutboundRetentionDeclined` when the sample rule file is loaded.
+- **Metrics:** the `target` of the passes counter `yuzu_server_outbound_retention_passes_total{target,result}`
+  is `payload`, `request` or `tombstone`. Two more series, per replica and created at 0:
+  `yuzu_server_outbound_retention_payloads_dropped_total` and
+  `yuzu_server_outbound_retention_declines_total{target,reason}`, which counts each declined pass by
+  `no_anchor`, `wipe`, `step` or `bad_state` (see [metrics](metrics.md)). A third series is the
+  gauge `yuzu_server_outbound_retention_payloads_overdue`, per replica, created at 0: the number of
+  ended requests that still hold variable values more than 31 days after they ended (30 days plus
+  one day of slack), read about every 30 seconds. The sample rules `YuzuOutboundRetentionPassFailed`
+  and `YuzuOutboundRetentionDeclined` read the passes counter over every `target`. Two more sample
+  rules are in `docs/prometheus/yuzu-alerts.yml`: `YuzuOutboundRetentionPayloadsOverdue` (the gauge
+  above is non-zero for 6 hours) and `YuzuOutboundRetentionLockHeld` (passes ended `lock_held`); see
+  [Alerts and what to do](../outbound-runbook.md#alerts-and-what-to-do).
+- **Depth gauges:** the `yuzu_server_outbound_queue_depth{state}` gauges for the four queued states
+  and `yuzu_server_outbound_queue_bytes` are read from the database after each change to a request.
+  The gauges for the five ended states (`delivered`, `dead`, `cancelled`, `expired`, `abandoned`)
+  are read from the database about every 30 seconds on each replica and once when an hourly run of
+  request statements ends after it deleted requests, not after each event, so a dashboard that reads
+  them can lag a settled request by up to 30 seconds.
+- **Background job:** the hourly job `outbound_request_store.run_retention_prune` runs
+  three passes in a row (values, requests, dedup records). Each pass runs statements of at most 1,000
+  requests (5,000 dedup records) until one changes fewer than its cap, the server is stopping, 240
+  statements have run or 5 minutes have passed since the pass's first statement, so a backlog that
+  those bounds do not cover takes more than one hourly run to clear.
+- **Backups:** removed values and deleted rows remain in database backups and write-ahead log until
+  those expire, and PostgreSQL keeps the earlier version of an updated row (here, with its values)
+  until vacuum reclaims it. Apply your backup retention policy accordingly.
+
+See [outbound requests](../outbound-requests.md#retention).
+
+## Behaviour change: the outbound sender keeps a circuit breaker per connection
+
+The outbound sender keeps one circuit breaker per connection, in the memory of the leader. After
+five consecutive failed sends to one connection, each within five minutes of the one before, the
+sender stops claiming that connection's queued requests for 30 seconds (growing to at most 240
+seconds), then sends one request to test the vendor. A request left waiting is not marked as
+attempted and gets no `attempt` row. There is nothing to configure and no manual reset. See
+[outbound circuit breaker](../outbound-circuit-breaker.md).
+
+- **Metrics:** four metrics (nine series) are created at 0 on every replica:
+  `yuzu_server_outbound_circuit_transitions_total{to}`,
+  `yuzu_server_outbound_circuit_signals_total{signal}`,
+  `yuzu_server_outbound_circuit_deferred_total` and the gauge
+  `yuzu_server_outbound_circuit_connections{state}`. No label names a connection. There is no alert
+  rule for them (see [metrics](metrics.md)).
+- **Audit:** two audit actions, `outbound.request.circuit_opened` and
+  `outbound.request.circuit_closed`, for a SIEM mapping. They are written when a breaker opens, opens
+  again after a failed test, or closes, at most once per connection and action every five minutes
+  (see [audit log](audit-log.md)).
+- **Behaviour:** the queued requests of a connection whose breaker is open wait unsent; a request
+  that is still queued when its own expiry passes ends `expired`, and until then it holds a queue slot. A
+  throttle answer (429) does not count as a failure. The breaker starts closed on every restart and
+  every change of leader, so up to five more sends can go to a vendor that was already failing.
+- **Schema, flags and configuration:** none.
 
 ## ⚠️ Breaking: the files on the local disks are one plugin, `files`, and what it stores is read with `Response:Read` alone
 
@@ -662,8 +786,16 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 - **What changed:** the follow-up garbage-collection pass of `yuzu_gw_mem_reclaim` now runs once the agent count has settled, not a fixed `followup_ms` after the first pass. `followup_ms` is now the earliest it runs (with the defaults it runs 30 to 40 seconds after the first pass for a drain, after the agents are back for a storm, and by 90 seconds at the latest). A reconnect storm too short for the count to show (every agent back before the next reading) now arms that pass too, from the number of agents that registered since the previous reading, and so does a fast first connection ramp when the gateway starts: expect two extra `gateway memory reclaim` notice lines after a fast start: an arm notice when the ramp is seen, and the pass line about 40 seconds later (up to 90 seconds while agents are still arriving). Each pass line now carries `trigger`.
 - **What you need to do:** nothing. No shipped configuration sets `mem_reclaim`. If you set `followup_ms` yourself, it now means "no sooner than"; `settle_ticks => 0` restores the fixed timing, and `followup_ms => 0` now also turns the new storm trigger off. A timer value above 4294967295 ms is now ignored with a warning.
-- **What it does not do:** memory two minutes after a storm still sits above its pre-storm level (7.4% to 11.5% at 5,000 agents, measured 2026-12-04; not measured at 20,000 or above). Size for that level; see "Giving memory back after a drop" under [gRPC listeners](gateway.md#grpc-listeners) in the Gateway guide.
+- **What it does not do:** memory two minutes after a storm still sits above its pre-storm level (7.4% to 11.5% at 5,000 agents, measured 2026-12-04 with `+MBas aobf` and `+MEas aobf`, which the release `vm.args` no longer sets: a separate three-run comparison on 2026-12-06 measured about 10% with them and about 0% without them at 5,000 agents; at 20,000 agents the runs could not be judged because the pre-storm level was still rising). Size for that level; see "Giving memory back after a drop" under [gRPC listeners](gateway.md#grpc-listeners) in the Gateway guide.
 - **Not breaking:** no key is removed or renamed.
+
+## Behaviour change: the gateway's binary and ETS allocators use the VM default (2026-12-07)
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every gateway runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+- **What changed:** the release `vm.args` (`gateway/config/vm.args.src`) no longer sets `+MBas aobf` and `+MEas aobf`, so the binary and ETS allocators use the Erlang VM's default strategy. After a reconnect storm the gateway gives back more of the memory those allocators grew; at 5,000 agents on the test host, memory two minutes after the storm was level with its pre-storm level instead of about 10% above it. The figures come from one host and a development build; read "What a pass cannot return" in the [Gateway guide](gateway.md) before using them.
+- **What you need to do:** nothing on a standard image or package. A `VMARGS_PATH` override file keeps whatever it sets; delete any `+MBas aobf` and `+MEas aobf` lines from it to adopt this change.
+- **Not breaking:** no configuration key or interface changes. To roll back, start the gateway from a `VMARGS_PATH` file holding this release's full flag set with the two lines added (in a container, mount a copy of `vm.args.src` as `<file>.src` and point `VMARGS_PATH` at `<file>`, so the start script renders it): the file replaces the whole `vm.args`, so a file holding only those two lines would drop every other flag. Follow "Running without a flag" in the [Gateway guide](gateway.md) and the `VMARGS_PATH` bullet in the next section (cookie and file permissions).
 
 ## Behaviour change: the gateway's release VM flags (idle memory and CPU fall)
 
@@ -9855,6 +9987,7 @@ Before upgrading any component:
     from the same checkout depth, and identify a release build by its release notes and commit hash.
   - See [Guaranteed State](guaranteed-state.md#sparkengine--the-next-generation-detection-engine-observe-only) and
     [Metrics](metrics.md#guardian-m1-health-stream-fleet-gauges).
+- [ ] **New Guardian valve-forced Reapply fleet sum (auto-on; one new fleet gauge on the server and one new agent heartbeat tag, #10475).** The server publishes `yuzu_fleet_guardian_valve_forced_reapplies` from the agent heartbeat tag `yuzu.guardian_valve_forced_reapplies`. Spark path only: it stays absent (not zero) while `prefer_spark` is off, and it appears once agents report the tag. It is a routine volume sum with no alert; see [Metrics](metrics.md#guardian-m1-health-stream-fleet-gauges).
 - [ ] **New Guardian Spark fault-counter fleet gauges (auto-on; seven new fleet gauge families on the server (five `{os}` families plus two sums), two server-health series (a counter and a gauge) and five new agent heartbeat tags, #7658):** on server upgrade, the server
   publishes `yuzu_fleet_agents_guardian_health_probe_failures{os}`, `yuzu_fleet_agents_guardian_sweep_snapshot_failures{os}`,
   `yuzu_fleet_agents_guardian_sweep_health_query_failures{os}`, `yuzu_fleet_agents_guardian_spark_fault_reporting{os}` and

@@ -15337,3 +15337,731 @@ tests:
       - eval_time: 7m
         alertname: YuzuFourEyesStateUnknown
         exp_alerts: []
+
+  # ── Outbound request engine (group yuzu-outbound) ───────────────────────────
+  #
+  # The metric names below are the exact series the outbound code exports;
+  # tests/test_outbound_alert_metric_names.py fails if a name here drifts from
+  # the exporter (promtool alone cannot know it, so a renamed series would leave
+  # every case green against input series nothing ever emits). The thresholds
+  # are design choices, not fleet data. Each rule has a firing case and a near-miss
+  # that must stay quiet; some rules also have a case that shows them resolving.
+
+  # CASE - a request ending dead fires one warning for the job (the second replica
+  # did nothing: `sum by (job)` gives one alert) and clears once the 15 minute
+  # window has passed the transition. RED if the state label drifts, the window or
+  # the comparison changes, or the aggregation is dropped (two alerts).
+  - interval: 1m
+    name: outbound dead - a request ending dead fires, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="dead"}'
+        values: "0 0 0 1 1x40"
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s2",state="dead"}'
+        values: "0x41"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestDead", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestDead", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRequestDead", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestDead", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRequestDead", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestDead", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples: []
+
+  # CASE - other states moving, and a dead counter that does not move, stay quiet.
+  # RED if the selector loses `state="dead"`.
+  - interval: 1m
+    name: outbound dead - other states moving and a flat dead counter stay quiet
+    input_series:
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="dead"}'
+        values: "0x20"
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="delivered"}'
+        values: "0+1x20"
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="expired"}'
+        values: "0+1x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestDead", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestDead", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples: []
+
+  # CASE - a request expiring before delivery fires a warning and clears after the window.
+  # RED if the state label drifts or the rule stops reading `expired`.
+  - interval: 1m
+    name: outbound expired - a request expiring before delivery fires, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="expired"}'
+        values: "0 0 0 1 1x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestExpiredUnsent", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestExpiredUnsent", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRequestExpiredUnsent", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestExpiredUnsent", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRequestExpiredUnsent", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestExpiredUnsent", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples: []
+
+  # CASE - a request ending dead does not fire the expired rule.
+  - interval: 1m
+    name: outbound expired - a dead request does not fire the expired rule
+    input_series:
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="dead"}'
+        values: "0 0 0 1 1x20"
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="expired"}'
+        values: "0x21"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRequestExpiredUnsent", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+
+  # CASE - the oldest waiting request past 4 hours for 5 minutes fires critical, and
+  # resolves when it is dealt with. RED if the threshold, `for:` or the severity
+  # changes.
+  - interval: 1m
+    name: outbound needs_resolution overdue - past 4 hours fires, then resolves
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution_oldest_age_seconds{job="yuzu",instance="s1"}'
+        values: "14401x8 0x10"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing", job="yuzu", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+
+  # CASE - exactly 4 hours stays quiet (the comparison is strict).
+  - interval: 1m
+    name: outbound needs_resolution overdue - exactly 4 hours stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution_oldest_age_seconds{job="yuzu",instance="s1"}'
+        values: "14400x12"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+
+  # CASE - an age past 4 hours for under 5 minutes stays quiet (pins `for:`).
+  - interval: 1m
+    name: outbound needs_resolution overdue - a short excursion stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution_oldest_age_seconds{job="yuzu",instance="s1"}'
+        values: "14401 14401 14401 0x10"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples: []
+
+  # CASE - a request waiting for 30 minutes raises the informational alert, and it
+  # clears when the queue of waiting requests is empty. RED if the severity or
+  # `for:` changes.
+  - interval: 1m
+    name: outbound needs_resolution - waiting for 30 minutes raises info, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "1x40 0x15"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing", job="yuzu", severity="info"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 50m
+        exp_samples: []
+
+  # CASE - 99 waiting for 40 minutes fires the informational alert; 100 waiting
+  # for 40 minutes does not (that is the backlog band). RED if the upper bound of
+  # the informational rule moves or is dropped.
+  - interval: 1m
+    name: outbound needs_resolution - bands are disjoint at 99 and 100
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "99x40"
+      - series: 'yuzu_server_outbound_needs_resolution{job="other",instance="o1"}'
+        values: "100x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing", job="yuzu", severity="info"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionBacklog", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolutionBacklog", alertstate="firing", job="other", severity="warning"}'
+            value: 1
+
+  # CASE - none waiting, and a wait shorter than 30 minutes, stay quiet.
+  - interval: 1m
+    name: outbound needs_resolution - none waiting and a short wait stay quiet
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "0x50"
+      - series: 'yuzu_server_outbound_needs_resolution{job="other",instance="o1"}'
+        values: "2x20 0x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 45m
+        exp_samples: []
+
+  # CASE - 5 waiting for 40 minutes with the oldest at 600 seconds fires the
+  # informational alert and not the overdue alert. RED if the informational rule
+  # stops firing below the 4 hour age.
+  - interval: 1m
+    name: outbound needs_resolution - a young wait raises info and not overdue
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "5x50"
+      - series: 'yuzu_server_outbound_needs_resolution_oldest_age_seconds{job="yuzu",instance="s1"}'
+        values: "600x50"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing", job="yuzu", severity="info"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples: []
+
+  # CASE - 5 waiting for 40 minutes with the oldest at 15000 seconds fires the
+  # critical overdue alert and not the informational one. RED if the informational
+  # rule stops yielding to the overdue condition.
+  - interval: 1m
+    name: outbound needs_resolution - an overdue wait fires overdue and not info
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "5x50"
+      - series: 'yuzu_server_outbound_needs_resolution_oldest_age_seconds{job="yuzu",instance="s1"}'
+        values: "15000x50"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolutionOverdue", alertstate="firing", job="yuzu", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolution", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples: []
+
+  # CASE - 100 waiting requests for 10 minutes fires a warning. RED if the
+  # comparison becomes strict or the threshold moves.
+  - interval: 1m
+    name: outbound needs_resolution backlog - 100 waiting for 10 minutes fires
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "100x25"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionBacklog", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionBacklog", alertstate="firing"}'
+        eval_time: 13m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundNeedsResolutionBacklog", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE - 99 waiting stays quiet.
+  - interval: 1m
+    name: outbound needs_resolution backlog - 99 waiting stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "99x25"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundNeedsResolutionBacklog", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+
+  # CASE - one replica holding over 8,000 queued requests across the four queued
+  # states fires critical after 10 minutes. RED if a state drops out of the
+  # selector or the threshold moves.
+  - interval: 1m
+    name: outbound queue near cap - over 8000 queued across states fires
+    input_series:
+      - series: 'yuzu_server_outbound_queue_depth{job="yuzu",instance="s1",state="pending"}'
+        values: "6000x25"
+      - series: 'yuzu_server_outbound_queue_depth{job="yuzu",instance="s1",state="retry_wait"}'
+        values: "2001x25"
+      - series: 'yuzu_server_outbound_queue_depth{job="yuzu",instance="s1",state="delivered"}'
+        values: "50000x25"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundQueueNearCap", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundQueueNearCap", alertstate="firing"}'
+        eval_time: 13m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundQueueNearCap", alertstate="firing", job="yuzu", severity="critical"}'
+            value: 1
+
+  # CASE - exactly 8,000 stays quiet, a state the cap does not count stays quiet,
+  # and two replicas each reading 5,000 stay quiet: the rule takes the largest
+  # replica, it does not add replicas up (every replica reads the same table).
+  - interval: 1m
+    name: outbound queue near cap - 8000, uncounted states and two replicas stay quiet
+    input_series:
+      - series: 'yuzu_server_outbound_queue_depth{job="yuzu",instance="s1",state="pending"}'
+        values: "6000x25"
+      - series: 'yuzu_server_outbound_queue_depth{job="yuzu",instance="s1",state="sending"}'
+        values: "2000x25"
+      - series: 'yuzu_server_outbound_queue_depth{job="two",instance="a",state="pending"}'
+        values: "5000x25"
+      - series: 'yuzu_server_outbound_queue_depth{job="two",instance="b",state="pending"}'
+        values: "5000x25"
+      - series: 'yuzu_server_outbound_queue_depth{job="three",instance="a",state="delivered"}'
+        values: "9000x25"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundQueueNearCap", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundQueueNearCap", alertstate="firing"}'
+        eval_time: 24m
+        exp_samples: []
+
+  # CASE - submits refused for a full queue fire a warning and clear after the
+  # 10 minute window. RED if the reason label drifts.
+  - interval: 1m
+    name: outbound submits refused - queue_full fires, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_submit_refused_total{job="yuzu",instance="s1",reason="queue_full"}'
+        values: "0 0 0 1 1x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundSubmitsRefusedQueueFull", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundSubmitsRefusedQueueFull", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundSubmitsRefusedQueueFull", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundSubmitsRefusedQueueFull", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+
+  # CASE - a refusal for another reason does not fire this rule.
+  - interval: 1m
+    name: outbound submits refused - another reason stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_submit_refused_total{job="yuzu",instance="s1",reason="store_unavailable"}'
+        values: "0 0 0 1 1x20"
+      - series: 'yuzu_server_outbound_submit_refused_total{job="yuzu",instance="s1",reason="queue_full"}'
+        values: "0x21"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundSubmitsRefusedQueueFull", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples: []
+
+  # CASE - work due for over 5 minutes and no claim in 5 minutes fires critical
+  # after 5 more minutes, and resolves when the due age returns to 0. RED if
+  # either leg is dropped, `for:` shortens, or the severity changes.
+  - interval: 1m
+    name: outbound sender stalled - due work and no claims fires, then resolves
+    input_series:
+      - series: 'yuzu_server_outbound_oldest_due_age_seconds{job="yuzu",instance="s1"}'
+        values: "301x10 0x12"
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="sending"}'
+        values: "0x23"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing", job="yuzu", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+
+  # CASE - the same due age while claims keep arriving is a backlog that is
+  # draining, not a stall: quiet. RED if the claim leg is dropped.
+  - interval: 1m
+    name: outbound sender stalled - a backlog that keeps claiming stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_oldest_due_age_seconds{job="yuzu",instance="s1"}'
+        values: "301x20"
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="sending"}'
+        values: "0+1x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples: []
+
+  # CASE - a due age of exactly 300 seconds, and nothing due, stay quiet with no
+  # claims (the comparison is strict, and a quiet queue has no claims).
+  - interval: 1m
+    name: outbound sender stalled - a due age of 300 and an idle queue stay quiet
+    input_series:
+      - series: 'yuzu_server_outbound_oldest_due_age_seconds{job="yuzu",instance="s1"}'
+        values: "300x20"
+      - series: 'yuzu_server_outbound_oldest_due_age_seconds{job="yuzu",instance="s2"}'
+        values: "0x20"
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="sending"}'
+        values: "0x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples: []
+
+  # CASE - an owed audit row on the replica that leads, for 15 minutes, fires a
+  # warning. RED if the leader leg is dropped or `for:` shortens.
+  - interval: 1m
+    name: outbound audit owed - owed on the leader for 15 minutes fires
+    input_series:
+      - series: 'yuzu_server_outbound_audit_owed{job="yuzu",instance="s1"}'
+        values: "3x25"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s1"}'
+        values: "1x25"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwed", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwed", alertstate="firing"}'
+        eval_time: 18m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundAuditOwed", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE - a former leader's gauge is frozen at its last value (3). Only the
+  # current leader's value counts, and the current leader owes nothing: quiet. RED
+  # if the leader leg is dropped (the frozen value would page).
+  - interval: 1m
+    name: outbound audit owed - a frozen gauge on a former leader stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_audit_owed{job="yuzu",instance="s1"}'
+        values: "3x25"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s1"}'
+        values: "0x25"
+      - series: 'yuzu_server_outbound_audit_owed{job="yuzu",instance="s2"}'
+        values: "0x25"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s2"}'
+        values: "1x25"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwed", alertstate="firing"}'
+        eval_time: 18m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwed", alertstate="firing"}'
+        eval_time: 24m
+        exp_samples: []
+
+  # CASE - a retry for a refused credential fires a warning and clears after the
+  # 30 minute window. RED if the reason label drifts.
+  - interval: 1m
+    name: outbound credential refused - a vendor-refused credential fires, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_retries_total{job="yuzu",instance="s1",reason="auth_failed"}'
+        values: "0 0 0 1 1x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples: []
+
+  # CASE - the server being unable to read the stored credential fires. RED if
+  # this counter is dropped from the rule.
+  - interval: 1m
+    name: outbound credential refused - an unavailable stored credential fires, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_credential_unavailable_total{job="yuzu",instance="s1"}'
+        values: "0 0 0 1 1x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples: []
+
+  # CASE - a stored credential whose binding no longer matches its connection
+  # fires. RED if this counter is dropped from the rule.
+  - interval: 1m
+    name: outbound credential refused - a binding mismatch fires, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_credential_binding_mismatch_total{job="yuzu",instance="s1"}'
+        values: "0 0 0 1 1x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples: []
+
+  # CASE - a retry for another reason (a throttle) does not fire this rule.
+  - interval: 1m
+    name: outbound credential refused - a throttle retry stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_retries_total{job="yuzu",instance="s1",reason="throttled"}'
+        values: "0 0 0 1 1x20"
+      - series: 'yuzu_server_outbound_retries_total{job="yuzu",instance="s1",reason="auth_failed"}'
+        values: "0x21"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundCredentialRefused", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+
+  # CASE - a retention pass ending in error fires a warning and clears after the
+  # hour. RED if the result label drifts.
+  - interval: 1m
+    name: outbound retention failed - an errored pass fires, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="error"}'
+        values: "0 0 0 1 1x80"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPassFailed", alertstate="firing"}'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPassFailed", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRetentionPassFailed", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPassFailed", alertstate="firing"}'
+        eval_time: 70m
+        exp_samples: []
+
+  # CASE - passes that deleted nothing, deleted rows, lost the lock race or were
+  # declined do not fire the failure rule.
+  - interval: 1m
+    name: outbound retention failed - other results stay quiet
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="deleted"}'
+        values: "0+1x20"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="nothing_due"}'
+        values: "0+1x20"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="tombstone",result="skipped_lock"}'
+        values: "0+1x20"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="tombstone",result="declined_clock"}'
+        values: "0+1x20"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="error"}'
+        values: "0x21"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPassFailed", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+
+  # CASE - a declined retention pass (either decline result) raises the
+  # informational alert and clears after the 24 hour window. RED if the result
+  # pattern or the severity changes.
+  - interval: 1m
+    name: outbound retention declined - a declined pass raises info, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="declined_clock"}'
+        values: "0x60 1x1600"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="tombstone",result="declined_bootstrap"}'
+        values: "0x60 1x1600"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionDeclined", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionDeclined", alertstate="firing"}'
+        eval_time: 2h
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRetentionDeclined", alertstate="firing", job="yuzu", severity="info"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionDeclined", alertstate="firing"}'
+        eval_time: 26h
+        exp_samples: []
+
+  # CASE - an error pass does not fire the declined rule.
+  - interval: 1m
+    name: outbound retention declined - an errored pass stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="error"}'
+        values: "0 0 0 1 1x20"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="declined_clock"}'
+        values: "0x21"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionDeclined", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+
+  # CASE - ended requests holding their values past the window for six hours raise
+  # the warning, and it clears when the count returns to zero. RED if the series
+  # name, the 6h hold or the severity changes.
+  - interval: 1m
+    name: outbound payloads overdue - a held count fires after six hours, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_retention_payloads_overdue{job="yuzu",instance="s1"}'
+        values: "0x10 3x600 0x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 5h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 7h
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 13h
+        exp_samples: []
+
+  # CASE - a count that is gone again before six hours, and a count that is always
+  # zero, stay quiet.
+  - interval: 1m
+    name: outbound payloads overdue - a short-lived or zero count stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_retention_payloads_overdue{job="yuzu",instance="s1"}'
+        values: "0x10 2x120 0x600"
+      - series: 'yuzu_server_outbound_retention_payloads_overdue{job="yuzu",instance="s2"}'
+        values: "0x800"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 3h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 9h
+        exp_samples: []
+
+  # CASE - a target whose hourly pass is blocked by a held lock every hour fires the
+  # warning for that target, and a quiet target does not. Hourly samples from one
+  # replica: one lock_held result an hour, as one failed pass ends a drain on a replica. The rule
+  # sums over replicas; this case uses one. RED if the result label, the six hour window or the
+  # threshold of five drifts.
+  - interval: 1h
+    name: outbound retention lock held - a target blocked every hour fires
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="payload",result="lock_held"}'
+        values: "0+1x30"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="lock_held"}'
+        values: "0x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 3h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 12h
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing", job="yuzu", target="payload", severity="warning"}'
+            value: 1
+
+  # CASE - a single blocked pass, a second replica overlapping the first (skipped_lock)
+  # and an error pass do not fire the lock-held rule.
+  - interval: 1h
+    name: outbound retention lock held - one blocked pass, an overlap or an error stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="payload",result="lock_held"}'
+        values: "0 0 0 1 1x30"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="skipped_lock"}'
+        values: "0+1x30"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="tombstone",result="error"}'
+        values: "0+1x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 12h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 24h
+        exp_samples: []
+
+  # CASE - the `for: 6h` hold of the payloads-overdue warning, at its edge. The count is zero for
+  # 11 minutes, then 3 from minute 11; the rule is first true at minute 11 and has held for exactly
+  # 6h at minute 371. Pending (not firing) one minute before, firing at 371m. RED if the hold is
+  # shortened or lengthened by even one evaluation.
+  - interval: 1m
+    name: outbound payloads overdue - quiet one minute before six hours of hold, firing at six hours
+    input_series:
+      - series: 'yuzu_server_outbound_retention_payloads_overdue{job="yuzu",instance="s1"}'
+        values: "0x10 3x700"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 370m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 371m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE - the lock-held threshold at its edge. One replica's counter rises by one at minute 60,
+  # 120, 180 and 240 (an increase of 4 over the six hours), and stays: the rule, `>= 5`, is quiet.
+  # The counter starts at 0 and the samples are a minute apart, so the increase is not
+  # extrapolated and equals the rise. RED if the threshold is lowered to 4.
+  - interval: 1m
+    name: outbound retention lock held - an increase of four in six hours stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="payload",result="lock_held"}'
+        values: "0x59 1x59 2x59 3x59 4x400"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 300m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 340m
+        exp_samples: []
+
+  # CASE - the same series with a fifth rise at minute 300: quiet at minute 299 (an increase of
+  # 4), firing at minute 300 (an increase of 5). RED if the threshold is raised to 6.
+  - interval: 1m
+    name: outbound retention lock held - an increase of five in six hours fires
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="payload",result="lock_held"}'
+        values: "0x59 1x59 2x59 3x59 4x59 5x100"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 299m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 300m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing", job="yuzu", target="payload", severity="warning"}'
+            value: 1

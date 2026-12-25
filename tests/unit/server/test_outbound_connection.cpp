@@ -62,11 +62,28 @@ std::optional<Err> cred(AuthScheme scheme, std::string_view user, std::string_vi
     return validate_credential(scheme, CredentialInput{as_bytes(user), as_bytes(secret)});
 }
 
+ConnectionSpec oauth_spec() {
+    return spec_for(AuthScheme::OAuth2ClientCredentials);
+}
+
+/// The fault of an oauth2_client_credentials spec after `edit` changed its settings.
+template <class Fn> std::optional<Err> with_oauth(Fn&& edit) {
+    auto s = oauth_spec();
+    edit(s.oauth);
+    return check(s);
+}
+
+/// The fault of `user` and `secret` as the credential of `spec`.
+std::optional<Err> cred_for(const ConnectionSpec& spec, std::string_view user,
+                            std::string_view secret) {
+    return validate_credential(spec, CredentialInput{as_bytes(user), as_bytes(secret)});
+}
+
 } // namespace
 
 TEST_CASE("connection: a valid spec of each scheme is accepted", "[outbound_connection]") {
     for (const auto auth : {AuthScheme::None, AuthScheme::Basic, AuthScheme::BearerStatic,
-                            AuthScheme::ApiKeyHeader}) {
+                            AuthScheme::ApiKeyHeader, AuthScheme::OAuth2ClientCredentials}) {
         INFO(name(auth));
         CHECK_FALSE(check(spec_for(auth)).has_value());
     }
@@ -92,6 +109,40 @@ TEST_CASE("connection: the slug is an identifier", "[outbound_connection]") {
     CHECK(check(s) == Err::BadSlug);
     s.slug = std::string(64, 'a');
     CHECK_FALSE(check(s).has_value());
+}
+
+TEST_CASE("connection: the quota group is empty or an identifier of at most 64 bytes",
+          "[outbound_connection]") {
+    auto s = base();
+    CHECK(s.quota_group.empty());
+    CHECK_FALSE(check(s).has_value());
+    for (const char* good : {"vendor_a", "a", "g1", "a_b_c"}) {
+        INFO(good);
+        s.quota_group = good;
+        CHECK_FALSE(check(s).has_value());
+    }
+    s.quota_group = std::string(64, 'a');
+    CHECK_FALSE(check(s).has_value());
+    s.quota_group = std::string(65, 'a');
+    CHECK(check(s) == Err::BadQuotaGroup);
+    for (const char* bad : {"Vendor", "1abc", "_a", "a-b", "a b", "a.b", "a:b", "c:1", "a=b", "a,b",
+                            " ", "\xc3\xa9"}) {
+        INFO(bad);
+        s.quota_group = bad;
+        CHECK(check(s) == Err::BadQuotaGroup);
+    }
+    CHECK(connection_error_name(Err::BadQuotaGroup) == "bad_quota_group");
+}
+
+TEST_CASE("connection: a bad quota group does not hide an earlier fault", "[outbound_connection]") {
+    auto s = base();
+    s.quota_group = "Bad";
+    s.slug = "Bad";
+    CHECK(check(s) == Err::BadSlug);
+    s = base();
+    s.quota_group = "Bad";
+    s.host = "Bad.example.com";
+    CHECK(check(s) == Err::BadHost);
 }
 
 TEST_CASE("connection: a host is a lower-case DNS name or an IP literal",
@@ -195,7 +246,8 @@ TEST_CASE("connection: the key header may be X-Api-Key but no other reserved nam
     }
     CHECK(with_key_header(std::string(257, 'a')) == Err::BadAuthHeader);
     CHECK_FALSE(with_key_header(std::string(256, 'a')).has_value());
-    for (const auto auth : {AuthScheme::None, AuthScheme::Basic, AuthScheme::BearerStatic}) {
+    for (const auto auth : {AuthScheme::None, AuthScheme::Basic, AuthScheme::BearerStatic,
+                            AuthScheme::OAuth2ClientCredentials}) {
         auto s = spec_for(auth);
         s.api_key_header = "X-Service-Key";
         CHECK(check(s) == Err::BadAuthHeader);
@@ -327,6 +379,7 @@ TEST_CASE("connection: every error has its own name", "[outbound_connection]") {
     CHECK(names.size() == static_cast<std::size_t>(Err::kCount));
     CHECK_FALSE(names.contains("unknown"));
     CHECK(connection_error_name(Err::kCount) == "unknown");
+    CHECK(connection_error_name(Err::BadOAuth) == "bad_oauth");
 }
 
 TEST_CASE("connection: allows is exact on pack and id, and an empty list allows nothing",
@@ -340,4 +393,341 @@ TEST_CASE("connection: allows is exact on pack and id, and an empty list allows 
     CHECK_FALSE(c.allows("example_api", ""));
     c.spec.allowed.clear();
     CHECK_FALSE(c.allows("example_api", "create_record"));
+}
+
+// ── oauth2_client_credentials ─────────────────────────────────────────────
+
+TEST_CASE("connection: oauth settings belong to oauth2_client_credentials and to nothing else",
+          "[outbound_connection][security]") {
+    // The scheme without settings is refused, as is any other scheme with settings.
+    auto none = oauth_spec();
+    none.oauth = {};
+    CHECK(check(none) == Err::BadOAuth);
+    for (const auto auth : {AuthScheme::None, AuthScheme::Basic, AuthScheme::BearerStatic,
+                            AuthScheme::ApiKeyHeader}) {
+        INFO(name(auth));
+        auto s = spec_for(auth);
+        s.oauth = yuzu::test::oauth_settings();
+        CHECK(check(s) == Err::BadOAuth);
+        // Any one member set is enough to be refused.
+        s.oauth = {};
+        s.oauth.scope = "read";
+        CHECK(check(s) == Err::BadOAuth);
+        s.oauth = {};
+        s.oauth.client_auth = OAuthClientAuth::Form;
+        CHECK(check(s) == Err::BadOAuth);
+        s.oauth = {};
+        s.oauth.extra = {{"audience", "a"}};
+        CHECK(check(s) == Err::BadOAuth);
+    }
+    CHECK_FALSE(check(oauth_spec()).has_value());
+}
+
+TEST_CASE("connection: the token host follows the rules of the host",
+          "[outbound_connection][security]") {
+    for (const std::string& bad : std::vector<std::string>{
+             "Login.example.com", "login.example.com.", "a..b", "user@example.com",
+             "example.com:443", "[2001:4860::1]", "a b", "a/b", std::string(254, 'a')}) {
+        INFO(bad);
+        CHECK(with_oauth([&](OAuthSettings& o) { o.token_host = bad; }) == Err::BadHost);
+    }
+    // A host with a settings block but no token host.
+    CHECK(with_oauth([](OAuthSettings& o) { o.token_host = ""; }) == Err::BadHost);
+    for (const char* bad : {"127.0.0.1", "10.0.0.5", "169.254.169.254", "::1", "fd00::1",
+                            "::ffff:10.0.0.5", "2852039166", "0xa9fea9fe", "127.1"}) {
+        INFO(bad);
+        CHECK(with_oauth([&](OAuthSettings& o) { o.token_host = bad; }) == Err::DestinationRefused);
+    }
+    for (const char* good : {"93.184.216.34", "2606:4700::1111", "tokens.example.com"}) {
+        INFO(good);
+        CHECK_FALSE(with_oauth([&](OAuthSettings& o) { o.token_host = good; }).has_value());
+    }
+    // The token host is independent of the host: each is judged on its own.
+    auto s = oauth_spec();
+    s.host = "records.example.com";
+    s.oauth.token_host = "10.0.0.5";
+    CHECK(check(s) == Err::DestinationRefused);
+    s = oauth_spec();
+    s.host = "10.0.0.5";
+    CHECK(check(s) == Err::DestinationRefused);
+    CHECK(with_oauth([](OAuthSettings& o) { o.token_port = 0; }) == Err::BadPort);
+    CHECK_FALSE(with_oauth([](OAuthSettings& o) { o.token_port = 65535; }).has_value());
+    CHECK_FALSE(with_oauth([](OAuthSettings& o) { o.token_port = 1; }).has_value());
+}
+
+TEST_CASE("connection: the token path is a canonical path", "[outbound_connection][security]") {
+    for (const char* bad : {"", "oauth/token", "/a//b", "/a/../b", "/a/.", "/a?b=1", "/a#b", "/a b",
+                            "/a%2Fb", "/a%2e", "//", "/a\\b"}) {
+        INFO(bad);
+        CHECK(with_oauth([&](OAuthSettings& o) { o.token_path = bad; }) == Err::BadOAuth);
+    }
+    for (const std::string& bad : {std::string{"/a\r"}, std::string{"/a\nb"},
+                                   std::string{"/a\0b", 4}, std::string{"/\xc3\xa9"}}) {
+        CHECK(with_oauth([&](OAuthSettings& o) { o.token_path = bad; }) == Err::BadOAuth);
+    }
+    for (const char* good : {"/", "/oauth_token.do", "/oauth2/v1/token", "/a/b/"}) {
+        INFO(good);
+        CHECK_FALSE(with_oauth([&](OAuthSettings& o) { o.token_path = good; }).has_value());
+    }
+    CHECK_FALSE(with_oauth([](OAuthSettings& o) {
+                    o.token_path = "/" + std::string(kMaxTokenPathBytes - 1, 'a');
+                }).has_value());
+    CHECK(with_oauth([](OAuthSettings& o) {
+              o.token_path = "/" + std::string(kMaxTokenPathBytes, 'a');
+          }) == Err::BadOAuth);
+    // The token path is independent of the path prefix.
+    auto s = oauth_spec();
+    s.path_prefix = "/records";
+    s.oauth.token_path = "/oauth/token";
+    CHECK_FALSE(check(s).has_value());
+}
+
+TEST_CASE("connection: client authentication has two styles and no other",
+          "[outbound_connection]") {
+    CHECK(name(OAuthClientAuth::Basic) == "basic");
+    CHECK(name(OAuthClientAuth::Form) == "form");
+    CHECK(name(static_cast<OAuthClientAuth>(7)) == "unknown");
+    CHECK(oauth_client_auth_from_name("basic") == OAuthClientAuth::Basic);
+    CHECK(oauth_client_auth_from_name("form") == OAuthClientAuth::Form);
+    for (const char* bad : {"", "Basic", "FORM", "private_key_jwt", "none", "basic "}) {
+        INFO(bad);
+        CHECK_FALSE(oauth_client_auth_from_name(bad).has_value());
+    }
+    CHECK_FALSE(
+        with_oauth([](OAuthSettings& o) { o.client_auth = OAuthClientAuth::Form; }).has_value());
+    CHECK(with_oauth([](OAuthSettings& o) { o.client_auth = static_cast<OAuthClientAuth>(7); }) ==
+          Err::BadOAuth);
+}
+
+TEST_CASE("connection: the scope is space-separated scope tokens", "[outbound_connection]") {
+    for (const char* good : {"", "read", "read write", "a b c", "https://api.example.com/.default",
+                             "urn:vendor:scope-1 x_y.z"}) {
+        INFO(good);
+        CHECK_FALSE(with_oauth([&](OAuthSettings& o) { o.scope = good; }).has_value());
+    }
+    for (const std::string& bad :
+         std::vector<std::string>{" read", "read ", "read  write", "a\"b", "a\\b", "a\tb", "a\nb",
+                                  "a\x7F", "caf\xC3\xA9", std::string("a\0b", 3)}) {
+        INFO(bad.size() << " bytes");
+        CHECK(with_oauth([&](OAuthSettings& o) { o.scope = bad; }) == Err::BadOAuth);
+    }
+    CHECK_FALSE(with_oauth([](OAuthSettings& o) {
+                    o.scope = std::string(kMaxOAuthScopeBytes, 'a');
+                }).has_value());
+    CHECK(with_oauth([](OAuthSettings& o) {
+              o.scope = std::string(kMaxOAuthScopeBytes + 1, 'a');
+          }) == Err::BadOAuth);
+}
+
+TEST_CASE("connection: extra form fields are constants with a safe name",
+          "[outbound_connection][security]") {
+    const auto extra = [](std::vector<OAuthField> fields) {
+        return with_oauth([&](OAuthSettings& o) { o.extra = std::move(fields); });
+    };
+    CHECK_FALSE(extra({}).has_value());
+    CHECK_FALSE(
+        extra({{"audience", "https://api.example.com"}, {"resource", "r 1"}, {"a.b_c-d", ""}})
+            .has_value());
+    // Names: 1 to 64 bytes of A-Za-z0-9._-.
+    for (const char* bad : {"", "a b", "a=b", "a&b", "a%41", "caf\xC3\xA9", "a:b", "a\n"}) {
+        INFO(bad);
+        CHECK(extra({{bad, "v"}}) == Err::BadOAuth);
+    }
+    CHECK_FALSE(extra({{std::string(kMaxOAuthFieldNameBytes, 'a'), "v"}}).has_value());
+    CHECK(extra({{std::string(kMaxOAuthFieldNameBytes + 1, 'a'), "v"}}) == Err::BadOAuth);
+    // Reserved names, in any letter case.
+    for (const char* bad :
+         {"grant_type", "client_id", "client_secret", "scope", "refresh_token", "code", "username",
+          "password", "assertion", "client_assertion", "client_assertion_type", "redirect_uri",
+          "Grant_Type", "SCOPE", "Client_Id"}) {
+        INFO(bad);
+        CHECK(extra({{bad, "v"}}) == Err::BadOAuth);
+    }
+    // Names that look like they carry a credential, in any letter case.
+    for (const char* bad : {"my_secret", "x-password", "id_token", "Authorization", "bearer",
+                            "api_key", "API_KEY", "apikey", "ApiKey1", "TOKEN"}) {
+        INFO(bad);
+        CHECK(extra({{bad, "v"}}) == Err::BadOAuth);
+    }
+    // A name that only resembles a reserved one is fine.
+    CHECK_FALSE(extra({{"scopes", "v"}, {"codes", "v"}, {"client", "v"}}).has_value());
+    // Values: 0 to 256 bytes, each a space or visible ASCII.
+    for (const std::string& bad :
+         std::vector<std::string>{"a\tb", "a\nb", "a\x7F", "caf\xC3\xA9", std::string("a\0b", 3)}) {
+        INFO(bad.size() << " bytes");
+        CHECK(extra({{"audience", bad}}) == Err::BadOAuth);
+    }
+    CHECK_FALSE(extra({{"audience", std::string(kMaxOAuthFieldValueBytes, 'a')}}).has_value());
+    CHECK(extra({{"audience", std::string(kMaxOAuthFieldValueBytes + 1, 'a')}}) == Err::BadOAuth);
+    // At most kMaxOAuthExtraFields fields, with no name twice (letter case ignored).
+    std::vector<OAuthField> many;
+    for (std::size_t i = 0; i < kMaxOAuthExtraFields; ++i)
+        many.push_back({"f" + std::to_string(i), "v"});
+    CHECK_FALSE(extra(many).has_value());
+    many.push_back({"over", "v"});
+    CHECK(extra(many) == Err::BadOAuth);
+    CHECK(extra({{"audience", "a"}, {"audience", "b"}}) == Err::BadOAuth);
+    CHECK(extra({{"audience", "a"}, {"Audience", "b"}}) == Err::BadOAuth);
+}
+
+TEST_CASE("connection: the credential of oauth2_client_credentials is a client id and a secret",
+          "[outbound_connection][security]") {
+    const auto s = oauth_spec();
+    CHECK_FALSE(cred_for(s, "client-1", "s3cret.value~").has_value());
+    CHECK(validate_credential(s, std::nullopt) == Err::CredentialRequired);
+    CHECK(validate_credential(s.auth, std::nullopt) == Err::CredentialRequired);
+    CHECK(cred_for(s, "", "secret") == Err::BadCredential);         // the client id is required
+    CHECK(cred_for(s, "client-1", "") == Err::BadCredential);       // so is the secret
+    CHECK(cred_for(s, "client:1", "secret") == Err::BadCredential); // no ':' in a client id
+    CHECK(cred_for(s, "client 1", "secret") == Err::BadCredential);
+    CHECK(cred_for(s, "client-1", "sec ret") == Err::BadCredential);
+    CHECK(cred_for(s, "client-1", std::string("sec\0ret", 7)) == Err::BadCredential);
+    CHECK(cred_for(s, "client-1", "sec\x7F") == Err::BadCredential);
+    CHECK(cred_for(s, "caf\xC3\xA9", "secret") == Err::BadCredential);
+    CHECK_FALSE(cred_for(s, std::string(kMaxCredentialUserBytes, 'u'), "s").has_value());
+    CHECK(cred_for(s, std::string(kMaxCredentialUserBytes + 1, 'u'), "s") == Err::BadCredential);
+    CHECK(cred_for(s, "u", std::string(kMaxCredentialSecretBytes + 1, 's')) == Err::BadCredential);
+    // The scheme-only overload applies the same rules that do not need the settings.
+    CHECK_FALSE(cred(AuthScheme::OAuth2ClientCredentials, "client-1", "sec/ret+value").has_value());
+    CHECK(cred(AuthScheme::OAuth2ClientCredentials, "", "secret") == Err::BadCredential);
+    CHECK(cred(AuthScheme::OAuth2ClientCredentials, "a:b", "secret") == Err::BadCredential);
+    // Any other scheme is judged as before.
+    CHECK(cred_for(spec_for(AuthScheme::BearerStatic), "u", "tok") == Err::BadCredential);
+    CHECK_FALSE(cred_for(spec_for(AuthScheme::BearerStatic), "", "tok").has_value());
+    CHECK(validate_credential(spec_for(AuthScheme::None), std::nullopt) == std::nullopt);
+}
+
+TEST_CASE("connection: client authentication `basic` takes unreserved characters only",
+          "[outbound_connection][security]") {
+    auto basic = oauth_spec();
+    basic.oauth.client_auth = OAuthClientAuth::Basic;
+    auto form = oauth_spec();
+    form.oauth.client_auth = OAuthClientAuth::Form;
+    // The same id and secret are fine under `form` and refused under `basic`, byte by byte.
+    for (const char* odd : {"a+b", "a/b", "a=b", "a&b", "a%41", "a!b", "a@b", "a\"b"}) {
+        INFO(odd);
+        CHECK_FALSE(cred_for(form, "client", odd).has_value());
+        CHECK(cred_for(basic, "client", odd) == Err::BadCredential);
+        CHECK_FALSE(cred_for(form, odd, "secret").has_value());
+        CHECK(cred_for(basic, odd, "secret") == Err::BadCredential);
+    }
+    // A space is not visible ASCII: refused under both styles.
+    CHECK(cred_for(form, "client", "a b") == Err::BadCredential);
+    CHECK(cred_for(basic, "client", "a b") == Err::BadCredential);
+    CHECK_FALSE(cred_for(basic, "Az09-._~", "Az09-._~secret").has_value());
+    // The Authorization header the token request makes is held to kMaxHeaderValueBytes: "Basic "
+    // and the base64 of id ':' secret. 3066 bytes of id:secret make 4094, 3067 make 4098.
+    const auto a = [](std::size_t n) {
+        return std::string(n, 'a');
+    };
+    CHECK_FALSE(cred_for(basic, "c", a(3064)).has_value());
+    CHECK(cred_for(basic, "c", a(3065)) == Err::BadCredential);
+    // `form` has no such header: only the secret's own limit applies.
+    CHECK_FALSE(cred_for(form, "c", a(3065)).has_value());
+    CHECK_FALSE(cred_for(form, "c", a(kMaxCredentialSecretBytes)).has_value());
+}
+
+TEST_CASE("connection: an extra field value may not hold the client secret",
+          "[outbound_connection][security]") {
+    auto s = oauth_spec();
+    s.oauth.extra = {{"audience", "pre-s3cret-value-post"}};
+    CHECK(cred_for(s, "client", "s3cret-value") == Err::BadOAuth);
+    s.oauth.extra = {{"audience", "s3cret-value"}};
+    CHECK(cred_for(s, "client", "s3cret-value") == Err::BadOAuth);
+    // The comparison starts at kOAuthSecretEchoMinBytes: a shorter secret would match by chance.
+    s.oauth.extra = {{"audience", "abcdefg"}};
+    CHECK_FALSE(cred_for(s, "client", "abcdefg").has_value());
+    s.oauth.extra = {{"audience", "abcdefgh"}};
+    CHECK(cred_for(s, "client", "abcdefgh") == Err::BadOAuth);
+    // A different value is fine, and no credential means nothing to compare.
+    s.oauth.extra = {{"audience", "https://api.example.com"}};
+    CHECK_FALSE(cred_for(s, "client", "s3cret-value").has_value());
+    CHECK(validate_credential(s, std::nullopt) == Err::CredentialRequired);
+}
+
+TEST_CASE("connection: the extra fields have one canonical stored form", "[outbound_connection]") {
+    CHECK(oauth_extra_encode({}).empty());
+    CHECK(oauth_extra_encode({{"a", "b"}}) == "a=b");
+    CHECK(oauth_extra_encode({{"audience", "https://api.example.com/x y"}, {"r", ""}}) ==
+          "audience=https%3A%2F%2Fapi.example.com%2Fx%20y&r=");
+    CHECK(oauth_extra_encode({{"a.b_c-d", "~"}}) == "a.b_c-d=~");
+    CHECK(oauth_extra_encode({{"a", "&=%+"}}) == "a=%26%3D%25%2B");
+
+    const std::vector<std::vector<OAuthField>> samples{
+        {},
+        {{"a", "b"}},
+        {{"audience", "https://api.example.com/x y"}, {"r", ""}},
+        {{"a", "&=%+ "}, {"b", "&b=c"}, {"c", std::string(kMaxOAuthFieldValueBytes, '~')}},
+    };
+    for (const auto& fields : samples) {
+        const auto fragment = oauth_extra_encode(fields);
+        INFO(fragment);
+        const auto back = oauth_extra_decode(fragment);
+        REQUIRE(back.has_value());
+        CHECK(*back == fields);
+    }
+    CHECK(oauth_extra_decode("")->empty());
+    for (const char* bad : {"a", "=b", "a=b&", "&a=b", "a=b&&c=d", "a=%4", "a=%zz", "a=b c",
+                            "a=b+c", "a=\xC3\xA9", "a=%", "%41=b&"}) {
+        INFO(bad);
+        CHECK_FALSE(oauth_extra_decode(bad).has_value());
+    }
+    // A pair with an empty value is a pair; the first `=` splits it.
+    CHECK(oauth_extra_decode("a=")->size() == 1);
+    const auto eq = oauth_extra_decode("a=b%3Dc");
+    REQUIRE(eq.has_value());
+    CHECK((*eq)[0].value == "b=c");
+}
+
+TEST_CASE("connection: the fingerprint changes with every field the credential is bound to",
+          "[outbound_connection][security]") {
+    Connection base_c;
+    base_c.id = 7;
+    base_c.revision = 3;
+    base_c.spec = oauth_spec();
+    const auto base_fp = oauth_fingerprint(base_c);
+    CHECK(base_fp == oauth_fingerprint(base_c));
+    CHECK_FALSE(base_fp.empty());
+    // Fields that are not part of it do not change it.
+    auto same = base_c;
+    same.paused = true;
+    same.updated_at = 99;
+    same.spec.slug = "renamed";
+    same.spec.allowed.clear();
+    same.spec.oauth.scope = "read";
+    same.spec.oauth.client_auth = OAuthClientAuth::Form;
+    same.spec.oauth.extra = {{"audience", "a"}};
+    CHECK(oauth_fingerprint(same) == base_fp);
+
+    const auto differs = [&](const char* what, auto&& edit) {
+        INFO(what);
+        auto c = base_c;
+        edit(c);
+        CHECK(oauth_fingerprint(c) != base_fp);
+    };
+    differs("id", [](Connection& c) { c.id = 8; });
+    differs("revision", [](Connection& c) { c.revision = 4; });
+    differs("host", [](Connection& c) { c.spec.host = "other.example.com"; });
+    differs("port", [](Connection& c) { c.spec.port = 444; });
+    differs("path prefix", [](Connection& c) { c.spec.path_prefix = "/c"; });
+    differs("token host", [](Connection& c) { c.spec.oauth.token_host = "other.example.com"; });
+    differs("token port", [](Connection& c) { c.spec.oauth.token_port = 444; });
+    differs("token path", [](Connection& c) { c.spec.oauth.token_path = "/other"; });
+    differs("scheme", [](Connection& c) { c.spec.auth = AuthScheme::BearerStatic; });
+
+    // Moving a byte from one field to its neighbour does not give the same string.
+    auto left = base_c;
+    left.spec.path_prefix = "/ab";
+    left.spec.oauth.token_host = "c.example.com";
+    auto right = base_c;
+    right.spec.path_prefix = "/a";
+    right.spec.oauth.token_host = "bc.example.com";
+    CHECK(oauth_fingerprint(left) != oauth_fingerprint(right));
+    auto digits_a = base_c;
+    digits_a.id = 12;
+    digits_a.revision = 3;
+    auto digits_b = base_c;
+    digits_b.id = 1;
+    digits_b.revision = 23;
+    CHECK(oauth_fingerprint(digits_a) != oauth_fingerprint(digits_b));
 }

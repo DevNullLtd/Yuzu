@@ -1,8 +1,8 @@
 {
   "pack_format": 1,
-  "registry_version": 4,
+  "registry_version": 5,
   "name": "servicenow_table",
-  "version": 2,
+  "version": 3,
   "definitions": [
     {
       "id": "create_incident",
@@ -47,7 +47,7 @@
       "variables": [
         {"name": "short_description", "type": "string", "data_class": "personal", "max_len": 160},
         {"name": "description", "type": "string", "data_class": "personal", "max_len": 4000},
-        {"name": "risk", "type": "integer", "data_class": "operational", "min": 1, "max": 4},
+        {"name": "risk", "type": "integer", "data_class": "operational", "min": 2, "max": 4},
         {"name": "assignment_group", "type": "string", "data_class": "operational", "max_len": 32}
       ],
       "body_template": {

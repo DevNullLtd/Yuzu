@@ -21,8 +21,11 @@ administrator, so it must not let the server be pointed at internal addresses.
 
 1. **A new store, born on Postgres.** `OutboundConnectionStore`, schema
    `outbound_connection_store` (the schema is named after the store class, as the playbook asks).
-   Two tables: `connection` and `connection_definition` (foreign key, `ON DELETE CASCADE`). No
-   backfill: there is no earlier store.
+   Three tables: `connection`, `connection_definition` and `connection_oauth` (foreign keys,
+   `ON DELETE CASCADE`). `connection_oauth` holds the token endpoint, client authentication style,
+   scope and extra form fields of a connection of scheme `oauth2_client_credentials`: it has a row
+   for that scheme and for no other, written and read in the same transaction and statement as the
+   connection. No backfill: there is no earlier store.
 2. **Posture: authoritative and fail-closed.** A migration, registration or codec initialisation
    failure refuses the server start. A read that fails is an error, never "not found" or an empty
    list. Reads use a 2 s bounded acquire and writes 4 s.
@@ -32,11 +35,12 @@ administrator, so it must not let the server be pointed at internal addresses.
    decrypt-failure metric. `auth_scheme` is the flag independent of the column (a CHECK ties
    them).
 4. **The credential is sealed with its destination.** The sealed plaintext is a version byte then
-   length-prefixed host, port, path prefix, scheme name, key header name, user and secret.
-   ADR-0010's authenticated data already stops a blob moving between rows; the destination lets a
-   sender refuse a row that was edited to redirect the credential, by comparing the first five with
-   the row. This change does not open credentials, so it makes no such comparison. A change of
-   destination needs the credential again.
+   length-prefixed bound fields, then user and secret. Version 1 binds five fields (host, port,
+   path prefix, scheme name, key header name); version 2, used by `oauth2_client_credentials`
+   because its secret also goes to the token endpoint, binds eight (those five and the token host,
+   token port and token path). ADR-0010's authenticated data already stops a blob moving between
+   rows; the destination lets a sender refuse a row that was edited to redirect the credential, by
+   comparing the bound fields with the row. A change of destination needs the credential again.
 5. **Destinations are public `https` only.** A new address tier, `DestinationPolicy::public_only`,
    allows only the public class. There is no scheme column, no cleartext switch, no private-network
    approval and no proxy.
