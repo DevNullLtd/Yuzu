@@ -586,9 +586,9 @@ struct DescriptorHashCache {
 
 /// What one request asks for, in the order the flow refuses it: the process is the one listed (a
 /// differing start stamp is `pid_reused`, and nothing else is asked), the descriptor can be pinned,
-/// its name is not anonymous memory (`/memfd:`), it is not a fork of a file, it is the object the
-/// listing saw (`expected_object_id` is an inode and `expected_object_dev` its device, each 0 for not
-/// checked; a different object is `descriptor_reused` whatever its type), it is a regular file, and
+/// it is the object the listing saw (`expected_object_id` is an inode and `expected_object_dev` its
+/// device, each 0 for not checked; a different object is `descriptor_reused` whatever its type), its
+/// name is not anonymous memory (`/memfd:`), it is not a fork of a file, it is a regular file, and
 /// stable_before allows it. Only then is the data opened, and the data's stat must equal the pin's:
 /// a swap between the two is `changed` (a pin that is only an identity: see DescriptorHashSource). A `cache` (may be null) is asked then, with the data stat, and a hit is
 /// `ok` with no read. Every outcome but `ok` has no digest, and `ok` always has.
@@ -613,13 +613,13 @@ hash_pinned_descriptor(const DescriptorHashSource& source, std::uint64_t start_t
     if (pinned.err != 0)
         return refuse(posix_hash_outcome(HashStage::pin, pinned.err), pinned.err);
     out.facts = pinned.facts;
+    // The listing's identity first: a file replaced by a memfd, a pipe or a directory is another object, not a miss.
+    if (!same_listed_object(pinned.facts.ino, pinned.facts.dev, expected_object_id, expected_object_dev))
+        return refuse(DescriptorHashOutcome::descriptor_reused);
     if (std::string_view{pinned.name}.starts_with("/memfd:"))
         return refuse(DescriptorHashOutcome::memfd);
     if (pinned.named_fork)
         return refuse(DescriptorHashOutcome::named_stream);
-    // The listing's identity first: a file replaced by a pipe or a directory is another object, not a miss.
-    if (!same_listed_object(pinned.facts.ino, pinned.facts.dev, expected_object_id, expected_object_dev))
-        return refuse(DescriptorHashOutcome::descriptor_reused);
     if (!is_regular_file(pinned.facts))
         return refuse(DescriptorHashOutcome::not_regular);
     if (!source.pin_is_identity_only) {

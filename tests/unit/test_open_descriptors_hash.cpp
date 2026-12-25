@@ -514,6 +514,11 @@ TEST_CASE("pinned descriptor: a file replaced by another type is another object,
     pipe_now.pin.facts.mode = 0010644; // S_IFIFO
     pipe_now.pin.facts.ino = kInode + 7;
     CHECK(pipe_now.hash().outcome == descriptor_reused);
+    Process memfd_now;
+    memfd_now.pin.name = "/memfd:x";
+    memfd_now.pin.facts.ino = kInode + 7;
+    CHECK(memfd_now.hash().outcome == descriptor_reused); // the identity is asked before the memfd name
+    CHECK(memfd_now.opens == 0);
     Process dir_same_id;
     dir_same_id.pin.facts.mode = 0040755;
     CHECK(dir_same_id.hash().outcome == not_regular); // the listed object itself, not a regular file
