@@ -450,9 +450,12 @@ struct WinProbeJob {
             alignas(8) unsigned char volume[64];
             IO_STATUS_BLOCK vio{};
             const NTSTATUS vstatus = nt.volume(duplicate.get(), &vio, volume, sizeof volume, kFileFsVolumeInformation);
+            std::optional<std::uint64_t> serial;
             if ((vstatus == 0 || static_cast<std::uint32_t>(vstatus) == sh::kNtBufferOverflow) &&
                 vio.Information <= sizeof volume)
-                out.volume_serial = sh::decode_volume_serial(std::span<const unsigned char>{volume, vio.Information});
+                serial = sh::decode_volume_serial(std::span<const unsigned char>{volume, vio.Information});
+            if (serial)
+                out.volume_serial = *serial;
             else
                 out.volume_unread = true;
         }

@@ -351,10 +351,10 @@ TEST_CASE("volume serial: the 4 bytes after the creation time, from the returned
           "[open_descriptors][agent]") {
     std::vector<unsigned char> buffer(64, 0);
     put<std::uint32_t>(buffer, file_fs_volume_information::kSerial, 0xA1B2C3D4u);
-    CHECK(decode_volume_serial(std::span{buffer}.first(file_fs_volume_information::kFixedSize)) == 0xA1B2C3D4u);
-    CHECK(decode_volume_serial(buffer) == 0xA1B2C3D4u); // a label after the fixed part
-    CHECK(decode_volume_serial(std::span{buffer}.first(file_fs_volume_information::kFixedSize - 1)) == 0);
-    CHECK(decode_volume_serial({}) == 0);
+    CHECK(decode_volume_serial(std::span{buffer}.first(file_fs_volume_information::kFixedSize)) == std::optional<std::uint64_t>{0xA1B2C3D4u});
+    CHECK(decode_volume_serial(buffer) == std::optional<std::uint64_t>{0xA1B2C3D4u}); // a label after the fixed part
+    CHECK(!decode_volume_serial(std::span{buffer}.first(file_fs_volume_information::kFixedSize - 1)));
+    CHECK(!decode_volume_serial({}));
 }
 
 TEST_CASE("object name: a string that does not lie inside the answer is rejected",

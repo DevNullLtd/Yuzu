@@ -180,11 +180,13 @@ namespace file_fs_volume_information {
 inline constexpr std::size_t kSerial = 8, kFixedSize = 12;
 } // namespace file_fs_volume_information
 
-/// The volume serial in a FileFsVolumeInformation answer, decoded from the bytes the call RETURNED: 0 for an
-/// answer that ends before the serial does (fewer than kFixedSize bytes), which reads as "no volume".
-[[nodiscard]] inline std::uint64_t decode_volume_serial(std::span<const unsigned char> answer) noexcept {
+/// The volume serial in a FileFsVolumeInformation answer, decoded from the bytes the call RETURNED: no value for
+/// an answer that ends before the serial does (fewer than kFixedSize bytes), so the caller marks the volume unread.
+[[nodiscard]] inline std::optional<std::uint64_t> decode_volume_serial(std::span<const unsigned char> answer) noexcept {
     namespace fv = file_fs_volume_information;
-    return answer.size() >= fv::kFixedSize ? detail::load_at<std::uint32_t>(answer, fv::kSerial) : 0;
+    if (answer.size() < fv::kFixedSize)
+        return std::nullopt;
+    return detail::load_at<std::uint32_t>(answer, fv::kSerial);
 }
 
 /// What the queries on one duplicated handle answered: each query's raw NTSTATUS and its Win32
