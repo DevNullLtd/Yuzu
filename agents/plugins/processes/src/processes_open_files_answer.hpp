@@ -188,8 +188,9 @@ build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
             if (budget.refused)
                 continue;
             std::string sha256;
-            // A row whose path could not be judged is written only if a digest settles it: without a sha256
-            // filter it is dropped, so no hash budget is spent on it.
+            // A row whose path could not be judged is never written: it is counted as unevaluated. Without a
+            // sha256 filter it is not hashed, so no hash budget is spent on it; with one, the digest can still
+            // rule it out.
             const bool dropped_unhashed = verdict == FilterVerdict::unevaluated && !filters.sha256;
             if (d.kind == yuzu::shared::DescriptorKind::file && !dropped_unhashed) {
                 const DescriptorHash hashed = hash(p, d);
