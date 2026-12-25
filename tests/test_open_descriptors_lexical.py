@@ -292,6 +292,8 @@ WIN_NT_CALLS = (
                r"sizeof\s+device\s*,\s*kFileFsDeviceInformation\s*\)", "kFileFsDeviceInformation", 4),
     ("file", r"\bnt\s*\.\s*file\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*&io\s*,\s*&standard\s*,\s*"
              r"sizeof\s+standard\s*,\s*kFileStandardInformation\s*\)", "kFileStandardInformation", 5),
+    ("volume serial", r"\bnt\s*\.\s*volume\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*&vio\s*,\s*volume\s*,\s*"
+                      r"sizeof\s+volume\s*,\s*kFileFsVolumeInformation\s*\)", "kFileFsVolumeInformation", 1),
     ("file index", r"\bnt\s*\.\s*file\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*&io\s*,\s*index\s*,\s*"
                    r"sizeof\s+index\s*,\s*kFileInternalInformation\s*\)", "kFileInternalInformation", 6),
     ("object", r"\bnt\s*\.\s*object\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*kObjectNameInformation\s*,\s*"
@@ -308,7 +310,7 @@ WIN_FILE_ID = re.compile(
     r"\s*sizeof\s+index\s*,\s*kFileInternalInformation\s*\)\s*;"
     r"\s*if\s*\(\s*status\s*==\s*0\s*&&\s*io\s*\.\s*Information\s*<=\s*sizeof\s+index\s*\)"
     r"\s*out\s*\.\s*file_id\s*=\s*sh\s*::\s*decode_file_index\s*\(\s*std\s*::\s*span\s*<\s*const\s+unsigned\s+char\s*>"
-    r"\s*\{\s*index\s*,\s*io\s*\.\s*Information\s*\}\s*\)\s*;\s*\}")
+    r"\s*\{\s*index\s*,\s*io\s*\.\s*Information\s*\}\s*\)\s*;")
 WIN_NT_CALLS_RE = {member: re.compile(shape) for member, shape, _, _ in WIN_NT_CALLS}
 WIN_SNAPSHOT = re.compile(r"\bkSystemExtendedHandleInformation\s*=\s*64\s*;")
 WIN_SNAPSHOT_CALL = re.compile(r"\bnt\.query_system\s*\(\s*kSystemExtendedHandleInformation\s*,")
@@ -501,8 +503,9 @@ def win_findings(win: str) -> list[str]:
         out.append(f"{WIN_TU}: a stuck object is skipped before it is duplicated")
     once(WIN_STUCK_ANSWER, "a stuck handle reads stalled")
     once(WIN_LANE_ANSWER, "a handle the lane did not take or did not answer reads stalled")
-    for member in ("query_system", "volume", "object"):
+    for member in ("query_system", "object"):
         once(rf"(?:\.|->)\s*{member}\s*\(", f"one {member} query")
+    once(r"(?:\.|->)\s*volume\s*\(", "one device type query and one volume serial query, each written once", jobs=2)
     if len(re.findall(r"(?:\.|->)\s*file\s*\(", ident)) != 2:
         out.append(f"{WIN_TU}: two file queries, the standard information and the file index, written once each")
     once(WIN_FILE_ID, "a regular disk file's index is asked of the job's duplicate after the name, decoded by "
@@ -935,18 +938,21 @@ HASH_WIN_STREAM = re.compile(r"if\s*\(\s*!\s*sh::names_default_stream\s*\(\s*nam
 HASH_WIN_REOPEN = re.compile(r"detail::reopen_descriptor_file\s*\(\s*request\.pid\s*,\s*request\.start_token\s*,\s*"
                              r"request\.descriptor\s*,\s*stop_at\s*\)")
 HASH_WIN_REOPEN_OK = re.compile(r"if\s*\(\s*reopened\.outcome\s*!=\s*sh::DescriptorHashOutcome::ok\s*\)\s*"
-                                r"return\s+refusal\s*\(\s*reopened\.outcome\s*,")
+                                r"return\s+refusal\s*\(\s*sh::identity_change_first\s*\(\s*reopened\.outcome\s*,"
+                                r"\s*request\.expected_object_id\s*\)\s*,")
 HASH_WIN_OWN = re.compile(r"const\s+HANDLE\s+own\s*=\s*reopened\.file\.get\s*\(\s*\)\s*;")
-HASH_WIN_REFUSAL = re.compile(r"if\s*\(\s*auto\s+refused\s*=\s*refuse_own_handle\s*\(\s*own\s*,\s*request\.expected_object_id\s*\)\s*\)"
+HASH_WIN_REFUSAL = re.compile(r"if\s*\(\s*auto\s+refused\s*=\s*refuse_own_handle\s*\(\s*own\s*,\s*request\.expected_object_id\s*,"
+                              r"\s*request\.expected_object_dev\s*\)\s*\)"
                               r"\s*return\s+\*refused\s*;")
 # The object id the listing saw (0 is not checked) is compared with the file index of the agent's OWN attribute handle,
 # after the volume, name and stream refusals and before the cache is asked or the data right is taken (ADR-3012 D4).
 HASH_WIN_ID = re.compile(
-    r"if\s*\(\s*expected_object_id\s*!=\s*0\s*\)\s*\{\s*BY_HANDLE_FILE_INFORMATION\s+file\s*\{\s*\}\s*;\s*"
+    r"if\s*\(\s*expected_object_id\s*!=\s*0\s*\|\|\s*expected_object_dev\s*!=\s*0\s*\)\s*\{\s*BY_HANDLE_FILE_INFORMATION\s+file\s*\{\s*\}\s*;\s*"
     r"if\s*\(\s*!\s*::\s*GetFileInformationByHandle\s*\(\s*own\s*,\s*&file\s*\)\s*\)\s*return\s+refusal\s*\(\s*"
     r"sh::DescriptorHashOutcome::failed\s*,\s*static_cast\s*<\s*int\s*>\s*\(\s*::\s*GetLastError\s*\(\s*\)\s*\)\s*\)\s*;\s*"
     r"const\s+std::uint64_t\s+index\s*=\s*\(\s*std::uint64_t\s*\{\s*file\.nFileIndexHigh\s*\}\s*<<\s*32\s*\)\s*\|\s*"
-    r"file\.nFileIndexLow\s*;\s*if\s*\(\s*index\s*!=\s*expected_object_id\s*\)\s*return\s+refusal\s*\(\s*"
+    r"file\.nFileIndexLow\s*;\s*if\s*\(\s*!\s*sh::same_listed_object\s*\(\s*index\s*,\s*"
+    r"file\.dwVolumeSerialNumber\s*,\s*expected_object_id\s*,\s*expected_object_dev\s*\)\s*\)\s*return\s+refusal\s*\(\s*"
     r"sh::DescriptorHashOutcome::descriptor_reused\s*\)\s*;\s*\}")
 HASH_WIN_HASH = re.compile(r"win::detail::hash_held_file_on_worker\s*\(\s*own\s*,\s*request\.max_bytes\s*,\s*stop_at\s*,"
                            r"\s*nullptr\s*,\s*token\s*!=\s*0\s*\?\s*&cache\s*:\s*nullptr\s*\)")
@@ -1075,7 +1081,7 @@ def hash_self_check(hash_tu: str) -> list[str]:
             return src.replace(old, new, count)
         return apply
 
-    refusal = "if (auto refused = refuse_own_handle(own, request.expected_object_id))\n        return *refused;\n"
+    refusal = "if (auto refused = refuse_own_handle(own, request.expected_object_id, request.expected_object_dev))\n        return *refused;\n"
 
     def refuse_after_the_hash(src: str) -> str:
         if refusal not in src:
@@ -1157,13 +1163,13 @@ def hash_self_check(hash_tu: str) -> list[str]:
          "judged before its handle is used"),
         ("a second reopen", add("detail::reopen_descriptor_file(1, 2, 3, stop_at);"), "one reopen"),
         ("the own handle's refusals not returned", swap(refusal, ""), "refusals are returned"),
-        ("the listing's object id not passed", swap("refuse_own_handle(own, request.expected_object_id)", "refuse_own_handle(own, 0)"),
+        ("the listing's object id not passed", swap("refuse_own_handle(own, request.expected_object_id, request.expected_object_dev)", "refuse_own_handle(own, 0, request.expected_object_dev)"),
          "refusals are returned"),
-        ("an object id never compared", swap("if (expected_object_id != 0) {", "if (false) {"), "file index of the agent's own handle"),
-        ("an object id compared when 0", swap("if (expected_object_id != 0) {", "if (true) {"), "file index of the agent's own handle"),
+        ("an object id never compared", swap("if (expected_object_id != 0 || expected_object_dev != 0) {", "if (false) {"), "file index of the agent's own handle"),
+        ("an object id compared when 0", swap("if (expected_object_id != 0 || expected_object_dev != 0) {", "if (true) {"), "file index of the agent's own handle"),
         ("an index asked of another handle", swap("::GetFileInformationByHandle(own, &file)", "::GetFileInformationByHandle(other, &file)"),
          "file index of the agent's own handle"),
-        ("an index that must differ", swap("if (index != expected_object_id)", "if (index == expected_object_id)"),
+        ("an index that must differ", swap("if (!sh::same_listed_object(index,", "if (sh::same_listed_object(index,"),
          "file index of the agent's own handle"),
         ("a mismatch refused as another cause",
          swap("return refusal(sh::DescriptorHashOutcome::descriptor_reused);", "return refusal(sh::DescriptorHashOutcome::changed);"),
