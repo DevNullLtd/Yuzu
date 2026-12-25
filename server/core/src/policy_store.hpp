@@ -175,6 +175,11 @@ public:
     /// helper because route layers should not own YAML parsing themselves.
     static std::string peek_fragment_name(const std::string& yaml_source);
 
+    /// The `id:` a fragment's YAML gives (the id `create_fragment` stores it under), or "" when it
+    /// gives none and the store generates one. Lets a product pack match a Policy to a fragment
+    /// in the same pack before either is stored.
+    static std::string peek_fragment_id(const std::string& yaml_source);
+
     /// One instruction id a fragment's YAML names, with the section that names it. Two strings,
     /// so a named struct and not a pair: a swapped (role, id) must not compile quietly.
     struct PeekedInstruction {
@@ -244,6 +249,15 @@ public:
     struct MarkBlockedResult {
         int64_t changed{0};
         int64_t fenced_out{0};
+        /// UNCLAIMED-ONLY mode: the requested targets whose existing row the guard left alone
+        /// (status `fixing`, a live remediation claim, or the retry cap reached). Always zero
+        /// in the other two modes.
+        int64_t left_alone{0};
+        /// UNCLAIMED-ONLY mode: those targets' distinct ids, so a caller that tracks lost writes
+        /// per agent keeps theirs (their row was not written). If the store cannot read which
+        /// ids they were, it names the whole chunk (a superset), so no note is cleared on a
+        /// guess. Empty in the other two modes.
+        std::vector<std::string> left_alone_ids;
     };
 
     /// Records that policy evaluation REFUSED to dispatch `phase`'s pair for `agent_ids`:
@@ -271,6 +285,17 @@ public:
     /// `update_agent_status`, so a sibling's reclaim is never overwritten. Unfenced (a check
     /// refusal) it is the UPSERT, since the first refusal for an agent may be its first row.
     ///
+    /// UNCLAIMED-ONLY when `unclaimed_stale_seconds` is set (a refusal recorded WITHOUT a claim,
+    /// such as a four-eyes refusal of a fix): no row is added for a device that has none at call
+    /// time, and an existing row is overwritten only when its status is `non_compliant` or
+    /// `blocked` (so a
+    /// compliant, unknown, error or unchecked device keeps its status: nothing was sent), its
+    /// remediation claim is free or older than `unclaimed_stale_seconds`, and its
+    /// `fix_attempt_count` is below the retry cap. The guard is in the statement's own `ON CONFLICT
+    /// ... WHERE`, so a claim taken by another remediation between any earlier read and this write
+    /// is never overwritten. A row it leaves alone is counted in `left_alone`. It cannot be
+    /// combined with `expected_gen`.
+    ///
     /// Ids are written in chunks of at most 500 and the counts summed. A later chunk failing
     /// returns an error; earlier chunks stay written, and a retry is idempotent. Invalidates
     /// the fleet compliance cache when a row changed (a refresh alone does not).
@@ -286,12 +311,16 @@ public:
         /// On a failed call: the distinct targets it did not reach (the failed chunk and every
         /// chunk after it). Empty on success, and when the call failed before it counted.
         std::vector<std::string> unwritten_ids;
+        /// UNCLAIMED-ONLY mode, on success or failure: the targets of the chunks it did write
+        /// that the guard left alone (see `MarkBlockedResult::left_alone_ids`).
+        std::vector<std::string> left_alone_ids;
     };
     [[nodiscard]] std::expected<MarkBlockedResult, std::string>
     mark_blocked(const std::string& policy_id, const std::vector<std::string>& agent_ids,
                  std::string_view phase, std::string_view plugin, std::string_view action,
                  std::string_view reason, std::optional<int64_t> expected_gen = std::nullopt,
-                 MarkBlockedProgress* progress = nullptr);
+                 MarkBlockedProgress* progress = nullptr,
+                 std::optional<int64_t> unclaimed_stale_seconds = std::nullopt);
 
     /// What `set_agents_error_status` did, in distinct agent ids.
     struct ErrorVerdictResult {

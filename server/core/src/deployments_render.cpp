@@ -74,7 +74,8 @@ std::string render_deployments_list(const std::vector<DeploymentRow>& rows,
 }
 
 std::string render_deployment_detail(const DeploymentRow& dep,
-                                     const std::vector<DeploymentDeviceRow>& devices) {
+                                     const std::vector<DeploymentDeviceRow>& devices,
+                                     const std::string& four_eyes_note) {
     const bool truncated = dep.total > static_cast<int>(devices.size());
     const auto st = deployment_state(dep.status, dep.failed, dep.skipped);
     std::string h = "<div class=\"panel\" data-deployment=\"" + esc(dep.deployment_id) + "\">";
@@ -92,6 +93,9 @@ std::string render_deployment_detail(const DeploymentRow& dep,
     if (dep.status == "running")
         h += "<div class=\"hint\">Counts are as of the last advance. A running deployment advances only while its deploy results view (Pre-flight and "
              "deploy, then Deploy) is open; this Deployments tab is read-only and never advances it.</div>";
+    if (!four_eyes_note.empty())
+        h += "<div class=\"hint\" role=\"status\" data-four-eyes-hold=\"1\">" +
+             esc(four_eyes_note) + "</div>";
     if (devices.empty()) {
         h += "<div class=\"gp-placeholder\" data-empty=\"devices\">No device rows.</div>";
     } else {
