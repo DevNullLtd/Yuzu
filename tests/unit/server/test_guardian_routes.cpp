@@ -170,6 +170,10 @@ struct Harness {
     // credential that stops resolving part-way through a request.
     int auth_live_calls{-1};
     int auth_calls{0};
+    // Runs on each look-up with its 1-based count, before it answers: lets a test make another
+    // writer's change land at a chosen point of a request (the Baseline update resolves its actor
+    // after its read and before its write).
+    std::function<void(int)> on_auth_call;
     auth::Role session_role{auth::Role::admin};
     // Non-empty simulates a service-scoped API token session (SEC-2: the
     // fleet-wide/identity-bearing Guardian fragments blanket-deny these —
@@ -245,6 +249,8 @@ struct Harness {
         auto auth_fn = [this](const httplib::Request&,
                               httplib::Response&) -> std::optional<auth::Session> {
             ++auth_calls;
+            if (on_auth_call)
+                on_auth_call(auth_calls);
             if (session_user.empty() || (auth_live_calls >= 0 && auth_calls > auth_live_calls))
                 return std::nullopt;
             auth::Session s;
@@ -3602,6 +3608,137 @@ TEST_CASE("baseline update (fragment): a lost audit row sets Sec-Audit-Failed an
     CHECK(h.baselines->get_baseline("bl1")->name == "Renamed");
     CHECK(h.audit_attempts == 1);
     CHECK(res->body == lists_oob(h));
+}
+
+// ── update: the version token the edit form carries ────────────────────────
+
+namespace {
+constexpr const char* kBaselineChangedText =
+    "This Baseline changed since you opened it. Reload it and try again.";
+
+// Another writer moves the Baseline on after the form was built: the name and the members change
+// and the version token with them.
+void change_baseline_elsewhere(Harness& h, const std::string& id, const std::string& name,
+                               const std::vector<std::string>& members) {
+    REQUIRE(h.baselines->rename_baseline(id, name, std::nullopt, "other-writer"));
+    REQUIRE(h.baselines->set_members(id, members));
+}
+} // namespace
+
+TEST_CASE("baseline edit form: carries the Baseline's updated_at as a hidden field",
+          "[pg][guardian_routes][baseline][update][version]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    const auto bl = h.baselines->get_baseline("bl1");
+    REQUIRE(bl.has_value());
+    const std::string body = edit_form_body(h, "bl1");
+    CHECK(body.find("<input type=\"hidden\" name=\"expected_updated_at\" value=\"" +
+                    std::to_string(bl->updated_at) + "\">") != std::string::npos);
+    // The create form has no Baseline to version.
+    CHECK(create_form_body(h).find("expected_updated_at") == std::string::npos);
+}
+
+TEST_CASE("baseline update (fragment): a form with the current token saves",
+          "[pg][guardian_routes][baseline][update][version]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_guard("g2", "GuardTwo");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    const auto token = h.baselines->get_baseline("bl1")->updated_at;
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1?name=Renamed&guards=GuardTwo"
+                            "&expected_updated_at=" + std::to_string(token));
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("HX-Trigger") == kSavedToast);
+    CHECK(h.baselines->get_baseline("bl1")->name == "Renamed");
+    CHECK(h.baselines->get_members("bl1") == std::vector<std::string>{"g2"});
+    CHECK(h.audit_log.size() == 1);
+}
+
+TEST_CASE("baseline update (fragment): a form with a stale token is refused and writes nothing",
+          "[pg][guardian_routes][baseline][update][version]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_guard("g2", "GuardTwo");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    const auto stale = h.baselines->get_baseline("bl1")->updated_at;
+    change_baseline_elsewhere(h, "bl1", "ElsewhereName", {"g1", "g2"});
+    const auto current = h.baselines->get_baseline("bl1");
+    REQUIRE(current.has_value());
+    REQUIRE(current->updated_at != stale);
+
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1?name=FormName&guards=GuardOne"
+                            "&expected_updated_at=" + std::to_string(stale));
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    // The banner, then the form rebuilt from what is stored now (it carries the new token).
+    CHECK(res->body == form_banner(kBaselineChangedText) + edit_form_body(h, "bl1"));
+    CHECK(res->body.find("value=\"" + std::to_string(current->updated_at) + "\"") !=
+          std::string::npos);
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    const auto after = h.baselines->get_baseline("bl1");
+    REQUIRE(after.has_value());
+    CHECK(after->name == "ElsewhereName");
+    CHECK(after->updated_by == "other-writer");
+    CHECK(after->updated_at == current->updated_at);
+    CHECK(h.baselines->get_members("bl1") == std::vector<std::string>{"g1", "g2"});
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("baseline update (fragment): a token that goes stale between the read and the write writes nothing",
+          "[pg][guardian_routes][baseline][update][version]") {
+    // The compare is part of the write itself, not only of the first read.
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    const auto token = h.baselines->get_baseline("bl1")->updated_at;
+    bool moved = false;
+    h.on_auth_call = [&](int n) {
+        if (n == 2 && !moved) { // the update's own actor look-up: after its read, before its write
+            moved = true;
+            REQUIRE(h.baselines->rename_baseline("bl1", "Interleaved", std::nullopt, "other-writer"));
+        }
+    };
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1?name=FormName&guards=GuardOne"
+                            "&expected_updated_at=" + std::to_string(token));
+    REQUIRE(res != nullptr);
+    CHECK(moved);
+    CHECK(res->body == form_banner(kBaselineChangedText) + edit_form_body(h, "bl1"));
+    CHECK(h.baselines->get_baseline("bl1")->name == "Interleaved");
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("baseline update (fragment): a form without the token saves as before",
+          "[pg][guardian_routes][baseline][update][version]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    change_baseline_elsewhere(h, "bl1", "ElsewhereName", {});
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1?name=FormName&guards=GuardOne");
+    REQUIRE(res != nullptr);
+    CHECK(res->get_header_value("HX-Trigger") == kSavedToast);
+    CHECK(h.baselines->get_baseline("bl1")->name == "FormName");
+    CHECK(h.baselines->get_members("bl1") == std::vector<std::string>{"g1"});
+}
+
+TEST_CASE("baseline update (fragment): a malformed token is refused and writes nothing",
+          "[pg][guardian_routes][baseline][update][version]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    for (const char* bad : {"", "abc", "-1", "+5", "1.5", "12abc", "%2012", "99999999999999999999"}) {
+        auto res = post_form(h, std::string("/fragments/guardian/baseline/bl1?name=FormName"
+                                            "&guards=GuardOne&expected_updated_at=") + bad);
+        REQUIRE(res != nullptr);
+        INFO("token: " << bad);
+        CHECK(res->status == 200);
+        CHECK(res->body == form_banner(kBaselineChangedText) + edit_form_body(h, "bl1"));
+        CHECK(res->get_header_value("HX-Trigger").empty());
+    }
+    CHECK(h.baselines->get_baseline("bl1")->name == "BL1");
+    CHECK(h.baselines->get_members("bl1") == std::vector<std::string>{"g1"});
+    CHECK(h.audit_log.empty());
 }
 
 // ── deploy ────────────────────────────────────────────────────────────────

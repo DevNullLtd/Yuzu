@@ -185,3 +185,19 @@ TEST_CASE("render_baseline_form: guard datalist typeahead + deferred targeting n
     // Empty guard set still renders an honest hint, no crash.
     CHECK(render_baseline_form({}).find("No Guards defined yet") != std::string::npos);
 }
+
+TEST_CASE("render_baseline_form: the edit form carries updated_at as a hidden integer field",
+          "[guardian][form]") {
+    yuzu::server::guardian::BaselineFormEdit edit;
+    edit.baseline_id = "abc123abc123";
+    edit.name = "BL";
+    edit.updated_at = 1700000042;
+    const std::string html = render_baseline_form({}, edit);
+    CHECK(html.find("<input type=\"hidden\" name=\"expected_updated_at\" value=\"1700000042\">") !=
+          std::string::npos);
+    // No token known: no field, so the save carries no precondition.
+    edit.updated_at.reset();
+    CHECK(render_baseline_form({}, edit).find("expected_updated_at") == std::string::npos);
+    // Create mode never carries one.
+    CHECK(render_baseline_form({}).find("expected_updated_at") == std::string::npos);
+}

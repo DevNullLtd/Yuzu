@@ -37,6 +37,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <charconv>
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -1591,6 +1592,32 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
 
 namespace {
 
+constexpr const char* kBaselineChangedBanner =
+    "This Baseline changed since you opened it. Reload it and try again.";
+
+// The edit form's hidden `expected_updated_at` field. Absent: no precondition (the save applies
+// whatever the Baseline holds now). Present: it must be a plain non-negative decimal integer that
+// fits an int64, otherwise the save is refused (`malformed`). The value is never echoed.
+struct FormVersionToken {
+    std::optional<std::int64_t> value;
+    bool malformed{false};
+};
+
+FormVersionToken parse_form_version_token(const httplib::Request& req) {
+    FormVersionToken t;
+    if (!req.has_param("expected_updated_at"))
+        return t;
+    const std::string v = req.get_param_value("expected_updated_at");
+    std::int64_t n = 0;
+    const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+    if (v.empty() || ec != std::errc{} || end != v.data() + v.size() || n < 0 ||
+        !std::ranges::all_of(v, [](char c) { return c >= '0' && c <= '9'; }))
+        t.malformed = true;
+    else
+        t.value = n;
+    return t;
+}
+
 // The dashboard form posts member Guards by NAME; the store keys membership on rule_id, so a name
 // is resolved to its rule_id through the Guard store. An unknown name (free-typed, not from the
 // datalist) is reported rather than silently dropped. With no open Guard store nothing is
@@ -1852,6 +1879,13 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
     };
     const std::string name = get("name");
 
+    // A form that carries the version token it was built from saves only if the Baseline still
+    // carries it; a form without the field saves as it always did. A malformed token writes
+    // nothing.
+    const auto token = parse_form_version_token(req);
+    if (token.malformed)
+        return fail(kBaselineChangedBanner);
+
     // The shared operation reads the Baseline first, then checks the name, resolves the posted
     // Guard names and resolves the acting session; it then writes the rename only (the name and
     // the updater: lifecycle, the deploy stamps and the snapshot stay as they are, and the
@@ -1867,6 +1901,7 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
     };
     guardian::BaselineWriteInput input;
     input.name = name;
+    input.expected_updated_at = token.value;
     const auto op = guardian::update_baseline(deps, baseline_id, input);
     switch (op.status) {
     case guardian::BaselineOpStatus::Ok:
@@ -1889,13 +1924,14 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
                     "whether the change was stored before saving again.");
     case guardian::BaselineOpStatus::Conflict:
         return fail("Save failed: " + std::string(strip_conflict_prefix(op.error)));
-    // The dashboard attaches no attempt hook and sends no precondition, and an update is one
-    // transaction (it never leaves the row written without its members), so the last four cannot
-    // occur here; they are named so a new status is a compile error.
+    case guardian::BaselineOpStatus::PreconditionFailed:
+        return fail(kBaselineChangedBanner); // the stale form is replaced by a fresh one
+    // The dashboard attaches no attempt hook, and an update is one transaction (it never leaves
+    // the row written without its members), so the last three cannot occur here; they are named
+    // so a new status is a compile error.
     case guardian::BaselineOpStatus::MembersFailedAfterWrite:
     case guardian::BaselineOpStatus::MemberReadDegraded:
     case guardian::BaselineOpStatus::AuditRefused:
-    case guardian::BaselineOpStatus::PreconditionFailed:
         return fail("Save failed: " + std::string(strip_conflict_prefix(op.error)));
     }
 
@@ -2845,8 +2881,10 @@ std::string GuardianRoutes::render_baseline_edit_form_fragment(const std::string
     guardian::BaselineFormEdit ec;
     ec.baseline_id = baseline_id;
     if (baseline_store_ && baseline_store_->is_open()) {
-        if (auto b = baseline_store_->get_baseline(baseline_id))
+        if (auto b = baseline_store_->get_baseline(baseline_id)) {
             ec.name = b->name;
+            ec.updated_at = b->updated_at; // read before the members: never newer than they are
+        }
         // Pre-chip current members by their human name (fall back to rule_id).
         for (const auto& rid : baseline_store_->get_members(baseline_id)) {
             std::string nm = rid;
