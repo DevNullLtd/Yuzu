@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Lexical gate: no production source calls BaselineStore::update_baseline.
+"""Lexical gate: no production source calls BaselineStore::update_baseline or ::set_members.
 
 `update_baseline(const Baseline&)` writes every scalar column of a Baseline from the caller's
 copy of the row. It stays for the store's own tests and for fixtures that put a row into a chosen
 state. A production edit goes through `update_baseline_atomic` (it writes only the columns it
 owns, in one transaction), a deploy through `mark_deployed` and a removal through
 `delete_baseline`.
+
+`set_members(id, rule_ids)` replaces a Baseline's member list on its own, outside the version
+compare of `update_baseline_atomic` and the single transaction of `create_baseline_atomic`. It is
+public for the store's own tests and fixtures, and no production source may call it: a member
+replace goes through `update_baseline_atomic` (edit) or `create_baseline_atomic` (create). One
+other class in the tree has a `set_members` method of its own (the scope preflight's name-to-id
+table in `guardian_rule_scope_preflight.hpp`); it is exempted by file and the gate checks that the
+file still defines it, so the exemption cannot outlive its reason.
 
 The scan reads every *.cpp and *.hpp under server/core/src (subdirectories included) except the
 store's own two files, with comments and string literals removed, and fails on a member-call
@@ -28,7 +36,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC = REPO_ROOT / "server" / "core" / "src"
 STORE_FILES = {"baseline_store.cpp", "baseline_store.hpp"}
 
-CALL = re.compile(r"(?:->|\.)\s*update_baseline\s*\(")
+GUARDED = ("update_baseline", "set_members")
+CALL = re.compile(r"(?:->|\.)\s*(" + "|".join(GUARDED) + r")\s*\(")
+# A different class's method of the same name: path under SRC (posix) -> the names it may call.
+EXEMPT = {"guardian_rule_scope_preflight.hpp": {"set_members"}}
 
 
 def is_digit_separator(text: str, i: int) -> bool:
@@ -90,9 +101,11 @@ def strip(text: str) -> str:
 
 def scan_text(name: str, text: str) -> list:
     body = strip(text)
+    allowed = EXEMPT.get(name, set())
     return [
-        f"{name}:{body.count(chr(10), 0, m.start()) + 1}: a production source calls update_baseline"
+        f"{name}:{body.count(chr(10), 0, m.start()) + 1}: a production source calls {m.group(1)}"
         for m in CALL.finditer(body)
+        if m.group(1) not in allowed
     ]
 
 
@@ -104,7 +117,7 @@ def scan_tree(root: Path) -> list:
         if path.parent == root and path.name in STORE_FILES:
             continue
         failures += scan_text(
-            str(path.relative_to(root)), path.read_text(encoding="utf-8", errors="replace")
+            path.relative_to(root).as_posix(), path.read_text(encoding="utf-8", errors="replace")
         )
     return failures
 
@@ -124,6 +137,8 @@ def self_test() -> list:
             "void f(BaselineStore* s, const Baseline& b) { s->update_baseline(b); }\n"
         ),
     }
+    seeded["set_members, pointer"] = "void f(BaselineStore* s) { s->set_members(id, {}); }\n"
+    seeded["set_members, reference"] = "void f(BaselineStore& s) { s.set_members(id, ids); }\n"
     for label, text in seeded.items():
         if not scan_text("seed.cpp", text):
             problems.append(f"self-test: the gate missed a seeded call ({label})")
@@ -132,9 +147,13 @@ def self_test() -> list:
         "string": 'const char* k = "s->update_baseline(b)";\n',
         "free function": "auto r = guardian::update_baseline(deps, id, in);\n",
         "char literal": "char c = '\\''; int y = 0;\n",
+        "set_members comment": "// s->set_members(id, ids) is for tests\nint x = 1;\n",
+        "set_members string": 'const char* k = "s.set_members(id, ids)";\n',
+        "an exempted file's own method": "void f(Table& t) { t.set_members(e, ids); }\n",
     }
     for label, text in quiet.items():
-        if scan_text("quiet.cpp", text):
+        name = "guardian_rule_scope_preflight.hpp" if label.startswith("an exempted") else "quiet.cpp"
+        if scan_text(name, text):
             problems.append(f"self-test: the gate flagged a non-call ({label})")
     with tempfile.TemporaryDirectory(prefix="yuzu_test_lexical_") as tmp:
         root = Path(tmp)
@@ -144,6 +163,9 @@ def self_test() -> list:
         found = scan_tree(root)
         if len(found) != 1 or "deeper" not in found[0]:
             problems.append(f"self-test: a call in a subdirectory was not the one finding: {found}")
+    # The exemption is for set_members only: update_baseline in that file is still a finding.
+    if not scan_text("guardian_rule_scope_preflight.hpp", seeded["plain"]):
+        problems.append("self-test: the exemption of the preflight file also hid update_baseline")
     return problems
 
 
@@ -159,12 +181,16 @@ def main() -> int:
     for needle in ("BaselineStore::update_baseline(", "BaselineStore::update_baseline_atomic("):
         if needle not in store_cpp:
             failures.append(f"baseline_store.cpp no longer defines {needle}")
+    for exempt in EXEMPT:
+        text = strip((SRC / exempt).read_text(encoding="utf-8"))
+        if not re.search(r"\bset_members\s*\(", text) or "BaselineStore" in text:
+            failures.append(f"{exempt}: no longer a separate class with its own set_members (drop the exemption)")
     if failures:
-        print("FAIL: BaselineStore::update_baseline is for tests and fixtures only:")
+        print("FAIL: BaselineStore::update_baseline and ::set_members are for tests and fixtures only:")
         for f in failures:
             print("  " + f)
         return 1
-    print("OK: no production source calls BaselineStore::update_baseline")
+    print("OK: no production source calls BaselineStore::update_baseline or ::set_members")
     return 0
 
 

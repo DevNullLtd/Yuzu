@@ -289,7 +289,9 @@ public:
     // ── Member Guards (M:N) ────────────────────────────────────────────────
     // Replace the ENTIRE member set in one transaction (the create/edit form
     // posts the whole list). Duplicate rule_ids in `rule_ids` are de-duplicated.
-    // The baseline must exist (enforced by the join table's FK).
+    // The baseline must exist (enforced by the join table's FK). For the store's tests and fixtures:
+    // no production source calls it (update_baseline_atomic and create_baseline_atomic replace the
+    // members inside their own transaction); tests/test_baseline_store_update_baseline_lexical.py.
     std::expected<void, std::string> set_members(const std::string& baseline_id,
                                                   const std::vector<std::string>& rule_ids);
     // Member rule_ids for a Baseline, sorted for a stable UI order.
