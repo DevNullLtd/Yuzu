@@ -17591,7 +17591,8 @@ TEST_CASE("a File rule with no authored debounce folds a sweep 30 s after an Eve
     SettableClock clock;
     auto rt = make_rt_with_clock(reader, backend, clock);
     REQUIRE(rt->attach_rule("r1", *spec, *assertion, true));
-    (void)drain_all(*rt); // discard what the attach queued; the first drift below emits because last_emit is empty
+    // Discard what the attach queued; the first drift below emits because last_emit is empty.
+    (void)drain_all(*rt);
 
     const auto key = spark_key(*spec);
     reader->file = read_known(FileSnapshot{.exists = false});
