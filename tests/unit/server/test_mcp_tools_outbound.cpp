@@ -1933,7 +1933,7 @@ TEST_CASE("outbound resolution tools: the descriptions and schemas answer the ag
         CHECK(cancel_text.find(needle) != std::string::npos);
     // A dead request with an ordering key can be cancelled, and doing so lets the key's later
     // requests be sent; one without a key cannot be cancelled.
-    for (const char* needle : {"dead with an ordering key", "later requests of that key be sent",
+    for (const char* needle : {"dead with an ordering key", "later requests of that key can be sent",
                                "dead request without an ordering key cannot be cancelled"})
         CHECK(cancel_text.find(needle) != std::string::npos);
     const auto& cancel_schema = cancel["inputSchema"];
