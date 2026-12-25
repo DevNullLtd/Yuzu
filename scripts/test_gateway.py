@@ -62,6 +62,14 @@ the whole-suite `--dir` run does. The partition, and why it is faithful to
 `--dir`, is in scripts/gateway_eunit_shards.py. Meson runs the gateway eunit suite as
 shards (`gateway eunit shard A` to `C`; root meson.build) so each
 stays well inside the per-run deadline below on the Windows MSVC leg.
+
+Every shard runs one test before its modules: yuzu_gw_eunit_prelude:warm_up/0
+(added by the same config script), which loads the gRPC stack's modules and
+makes one TLS handshake under a bound of its own (#10979). Without it the first
+module in a shard to use that stack paid the one-off cost inside its own tests,
+and on a loaded runner a 5 s EUnit default cancelled its whole fixture. So a
+shard's test count is its modules' tests plus one, and the whole-suite run
+(no `--shard`), which does not run the prelude, counts one test per shard fewer.
 """
 import os
 import queue

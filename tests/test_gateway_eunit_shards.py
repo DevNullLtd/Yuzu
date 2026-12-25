@@ -208,7 +208,7 @@ class ShardConfigScript(unittest.TestCase):
         path = os.path.join(ROOT, 'gateway', ges.SHARD_CONFIG_SCRIPT)
         src = _read(path)
         self.assertIn('os:getenv("YUZU_GW_EUNIT_SHARD_MODULES"', src)
-        self.assertIn('{eunit_tests, [{spawn, {module, M}} || M <- Mods]}', src)
+        self.assertIn('{eunit_tests, [Prelude | [{spawn, {module, M}} || M <- Mods]]}', src)
         self.assertIn('"rebar.config"', src)
         # Cover is off in a shard (the test profile's cover_enabled forced to
         # false, applied to the terms the script returns); why, and what it
@@ -218,6 +218,25 @@ class ShardConfigScript(unittest.TestCase):
         wrapper = _read(WRAPPER)
         self.assertIn('env["YUZU_GW_EUNIT_SHARD_MODULES"]', wrapper)
         self.assertIn('env["REBAR_CONFIG"]', wrapper)
+
+    def test_every_shard_starts_with_the_titled_prelude(self):
+        # #10979: each shard warms the gRPC stack before its modules run. The
+        # entry must be titled, uniquely per shard: eunit_surefire names its
+        # report after the title, and an untitled entry crashes surefire at
+        # the end of the run so the shard writes no reports at all.
+        path = os.path.join(ROOT, 'gateway', ges.SHARD_CONFIG_SCRIPT)
+        src = _read(path)
+        self.assertIn('Prelude = {"gateway eunit prelude before " ++ atom_to_list(hd(Mods)),', src)
+        m = re.search(r'\{timeout, (\d+), \{yuzu_gw_eunit_prelude, warm_up\}\}\}', src)
+        self.assertIsNotNone(m)
+        prelude = os.path.join(ROOT, 'gateway', 'apps', 'yuzu_gw', 'test',
+                               'yuzu_gw_eunit_prelude.erl')
+        d = re.search(r'-define\(DEADLINE_MS, (\d+)\)\.', _read(prelude))
+        self.assertIsNotNone(d)
+        # The EUnit timeout must sit above the prelude's own deadline, so the
+        # prelude stops itself and reports where it was rather than being
+        # cancelled by EUnit.
+        self.assertGreater(int(m.group(1)) * 1000, int(d.group(1)))
 
     def test_foreign_modules(self):
         out = ("module 'a_tests'\n  module 'base_tests'\n"
