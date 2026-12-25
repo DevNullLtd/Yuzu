@@ -1535,6 +1535,102 @@ TEST_CASE("update_baseline_atomic: a refused COMMIT is an unconfirmed outcome an
     CHECK(store.get_members(*a) == std::vector<std::string>{"r1"});
 }
 
+TEST_CASE("create_baseline_atomic: the row and its members are stored together",
+          "[pg][baseline_store][baseline_write]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    auto id = store.create_baseline_atomic(make_baseline("Atomic"), {"r1", "r2", "r1"});
+    REQUIRE(id.has_value());
+    CHECK(store.get_baseline(*id)->name == "Atomic");
+    CHECK(store.get_members(*id) == std::vector<std::string>{"r1", "r2"});
+    // No members: a plain create, and a caller-supplied id is honoured.
+    auto named = make_baseline("NoMembers");
+    named.baseline_id = "0123456789ab";
+    auto id2 = store.create_baseline_atomic(named, {});
+    REQUIRE(id2.has_value());
+    CHECK(*id2 == "0123456789ab");
+    CHECK(store.get_members(*id2).empty());
+}
+
+TEST_CASE("create_baseline_atomic: a member step that fails stores no Baseline",
+          "[pg][baseline_store][baseline_write][fault]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    int fired = 0;
+    store.set_on_baseline_mutation([&] { ++fired; });
+    {
+        pg::PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult r{PQexec(conn.get(), "DROP TABLE baseline_store.baseline_rules")};
+        REQUIRE(r.ok());
+    }
+    auto b = make_baseline("Half");
+    b.lifecycle = kBaselineDeployed;
+    b.deployed_snapshot = "[]";
+    auto id = store.create_baseline_atomic(b, {"r1"});
+    REQUIRE_FALSE(id.has_value());
+    CHECK_FALSE(is_conflict_error(id.error()));
+    CHECK_FALSE(id.error().starts_with(kBaselineOutcomeUnconfirmedPrefix));
+    CHECK(fired == 0);
+    CHECK_FALSE(store.get_baseline_by_name("Half").has_value());
+}
+
+TEST_CASE("create_baseline_atomic: a taken name is a conflict that stores nothing",
+          "[pg][baseline_store][baseline_write]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    const auto first = store.create_baseline(make_baseline("Dupe"));
+    REQUIRE(first.has_value());
+    auto again = store.create_baseline_atomic(make_baseline("Dupe"), {"r1"});
+    REQUIRE_FALSE(again.has_value());
+    CHECK(is_conflict_error(again.error()));
+    CHECK(store.get_members(*first).empty());
+    CHECK(store.list_baselines().size() == 1);
+}
+
+TEST_CASE("create_baseline_atomic: a refused COMMIT is an unconfirmed outcome and keeps nothing",
+          "[pg][baseline_store][baseline_write][fault]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    int fired = 0;
+    store.set_on_baseline_mutation([&] { ++fired; });
+    yuzu::test::install_baseline_commit_fault(db.dsn(), "INSERT");
+    auto b = make_baseline("Born");
+    b.lifecycle = kBaselineDeployed;
+    b.deployed_snapshot = "[]";
+    auto id = store.create_baseline_atomic(b, {"r1"});
+    REQUIRE_FALSE(id.has_value());
+    CHECK(id.error().starts_with(kBaselineOutcomeUnconfirmedPrefix));
+    CHECK(fired == 0); // no hook for a write that did not commit
+    CHECK(store.list_baselines().empty());
+}
+
+TEST_CASE("create_baseline_atomic: the hook fires once after commit, only for a deployed create",
+          "[pg][baseline_store][baseline_hook]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    int fired = 0;
+    store.set_on_baseline_mutation([&] { ++fired; });
+    REQUIRE(store.create_baseline_atomic(make_baseline("draft"), {"r1"}).has_value());
+    CHECK(fired == 0);
+    auto dep = make_baseline("deployed");
+    dep.lifecycle = kBaselineDeployed;
+    dep.deployed_snapshot = R"(["r1"])";
+    dep.deployed_by = "bob";
+    REQUIRE(store.create_baseline_atomic(dep, {"r1"}).has_value());
+    CHECK(fired == 1);
+}
+
 TEST_CASE("update_baseline_atomic: a transaction that never began is a plain refusal",
           "[pg][baseline_store][baseline_write][fault]") {
     YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);

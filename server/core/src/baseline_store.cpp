@@ -243,14 +243,15 @@ std::string BaselineStore::generate_id() const {
 // ── Baseline CRUD ──────────────────────────────────────────────────────────
 
 std::expected<std::string, std::string> BaselineStore::create_baseline(const Baseline& b) {
+    return create_baseline_atomic(b, {});
+}
+
+std::expected<std::string, std::string>
+BaselineStore::create_baseline_atomic(const Baseline& b, const std::vector<std::string>& members) {
     if (!open_)
         return std::unexpected("database not open");
     if (b.name.empty())
         return std::unexpected("baseline name cannot be empty");
-    auto lease = pool_.try_acquire_for(kWriteTimeout);
-    if (!lease)
-        return std::unexpected("no database connection: " + pool_.last_error());
-    PGconn* conn = lease.get();
 
     const std::string id = sanitize_pg_text(b.baseline_id.empty() ? generate_id() : b.baseline_id);
     const int64_t now = now_epoch();
@@ -260,34 +261,61 @@ std::expected<std::string, std::string> BaselineStore::create_baseline(const Bas
                                 std::string(kBaselineDraft) + "' or '" +
                                 std::string(kBaselineDeployed) + "'");
 
-    pg::PgResult res = pg::exec_params(
-        conn,
-        "INSERT INTO baseline_store.baselines "
-        "(baseline_id, name, description, lifecycle, deployed_snapshot, created_by, updated_by, "
-        " deployed_by, created_at, updated_at, deployed_at) "
-        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::bigint,$10::bigint,$11::bigint)",
-        std::vector<std::string>{id, sanitize_pg_text(b.name), sanitize_pg_text(b.description),
-                                 lifecycle, sanitize_pg_text(b.deployed_snapshot),
-                                 sanitize_pg_text(b.created_by), sanitize_pg_text(b.updated_by),
-                                 sanitize_pg_text(b.deployed_by), std::to_string(now),
-                                 std::to_string(now), std::to_string(b.deployed_at)});
-    if (res.status() != PGRES_COMMAND_OK) {
-        const char* sqlstate_p = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
-        const std::string sqlstate = sqlstate_p ? sqlstate_p : "";
-        if (sqlstate == "23505") {
-            const char* constraint_p = PQresultErrorField(res.get(), PG_DIAG_CONSTRAINT_NAME);
-            const std::string constraint = constraint_p ? constraint_p : "";
-            const bool name_collision = constraint.find("_name_key") != std::string::npos;
-            return std::unexpected(format_conflict(
-                name_collision ? ("baseline name '" + b.name + "' already exists")
-                                : ("baseline_id '" + id + "' already exists")));
+    std::string error;
+    // Set only where the callback hands the transaction back to be committed. A failure with no
+    // statement error and this still false never ran a statement: no connection was leased or
+    // BEGIN failed, so nothing was stored.
+    bool reached_commit = false;
+    const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* c) -> bool {
+        pg::PgResult res = pg::exec_params(
+            c,
+            "INSERT INTO baseline_store.baselines "
+            "(baseline_id, name, description, lifecycle, deployed_snapshot, created_by, "
+            " updated_by, deployed_by, created_at, updated_at, deployed_at) "
+            "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::bigint,$10::bigint,$11::bigint)",
+            std::vector<std::string>{id, sanitize_pg_text(b.name), sanitize_pg_text(b.description),
+                                     lifecycle, sanitize_pg_text(b.deployed_snapshot),
+                                     sanitize_pg_text(b.created_by), sanitize_pg_text(b.updated_by),
+                                     sanitize_pg_text(b.deployed_by), std::to_string(now),
+                                     std::to_string(now), std::to_string(b.deployed_at)});
+        if (res.status() != PGRES_COMMAND_OK) {
+            const char* sqlstate_p = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
+            const std::string sqlstate = sqlstate_p ? sqlstate_p : "";
+            if (sqlstate == "23505") {
+                const char* constraint_p = PQresultErrorField(res.get(), PG_DIAG_CONSTRAINT_NAME);
+                const std::string constraint = constraint_p ? constraint_p : "";
+                const bool name_collision = constraint.find("_name_key") != std::string::npos;
+                error = format_conflict(name_collision
+                                            ? ("baseline name '" + b.name + "' already exists")
+                                            : ("baseline_id '" + id + "' already exists"));
+            } else {
+                error = "insert failed: " + std::string(PQresultErrorMessage(res.get()));
+            }
+            return false;
         }
-        return std::unexpected("insert failed: " + std::string(PQresultErrorMessage(res.get())));
+        if (!members.empty()) {
+            error = replace_member_rows(c, id, members);
+            if (!error.empty())
+                return false;
+        }
+        reached_commit = true;
+        return true;
+    });
+    if (!ok) {
+        if (!error.empty())
+            return std::unexpected(error);
+        // No statement named a cause. Before the commit point nothing ran (no connection, or
+        // BEGIN failed): nothing was stored, and the caller may retry. After it, the COMMIT did
+        // not confirm (or the transaction was found aborted and rolled back): the row may exist,
+        // so the answer says so rather than "nothing was stored".
+        if (!reached_commit)
+            return std::unexpected("transaction did not start (see the pool log)");
+        return std::unexpected(std::string(kBaselineOutcomeUnconfirmedPrefix) +
+                               " the transaction did not report completion");
     }
     // A DEPLOYED create changes the deployed set (the Guardian routes only ever create drafts,
     // so this is a latent path); a draft create must stay silent.
     if (lifecycle == kBaselineDeployed) {
-        lease.reset(); // no pool lease held while the hook runs
         notify_baseline_mutation();
     }
     return id;

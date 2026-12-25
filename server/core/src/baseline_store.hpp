@@ -172,6 +172,18 @@ public:
     // supplied duplicate id) is reported with `kConflictPrefix` so REST handlers
     // map it to HTTP 409 via is_conflict_error() — see store_errors.hpp.
     std::expected<std::string, std::string> create_baseline(const Baseline& b);
+    // create_baseline_atomic is the Baseline create's one write: in ONE transaction on one lease
+    // it inserts the row and, when `members` is not empty, stores the member set (duplicates
+    // collapse, blanks are dropped). Any failure rolls the whole transaction back, so a refused or
+    // failed create stores neither the row nor any member: a name or id collision is a
+    // kConflictPrefix error, a statement the database refused an "insert failed" or "insert member
+    // failed" error, and a transaction that never began (no connection, or BEGIN failed) a plain
+    // "transaction did not start" error: nothing was stored. Only a transaction that reached its
+    // commit and did not confirm it is a kBaselineOutcomeUnconfirmedPrefix error: the row may or
+    // may not exist. The mutation hook fires after the commit, with no lease held, only when the
+    // Baseline is created deployed. create_baseline above is this with no members.
+    std::expected<std::string, std::string>
+    create_baseline_atomic(const Baseline& b, const std::vector<std::string>& members);
     // `store_ok` (optional out-param, same contract as get_baseline_by_name below)
     // disambiguates a transient STORE FAULT (pool/lease/query error — set false)
     // from a genuine NOT-FOUND (set true), so a caller gating a Guardian deploy/
@@ -252,13 +264,13 @@ public:
     std::expected<void, std::string> delete_baseline(const std::string& baseline_id);
 
     /// Post-mutation hook (#5513). Called by update_baseline, update_baseline_atomic,
-    /// mark_deployed, delete_baseline and a deployed create_baseline after the change COMMITTED and
-    /// the pool lease was released: a deploy writes the new `deployed_snapshot`, a delete tears the
-    /// Baseline down, and either changes the deployed member set the heartbeat reconcile pushes.
-    /// The hook exists so a reconcile that is already running can be told BEFORE the caller's own
-    /// policy-generation bump (a separate lease, up to its write timeout) and fan-out run.
-    /// update_baseline and delete_baseline fire on every committed change (the store does not
-    /// read the old row, and an extra invalidation only costs a reload).
+    /// mark_deployed, delete_baseline and a deployed create_baseline_atomic after the change
+    /// COMMITTED and the pool lease was released: a deploy writes the new `deployed_snapshot`, a
+    /// delete tears the Baseline down, and either changes the deployed member set the heartbeat
+    /// reconcile pushes. The hook exists so a reconcile that is already running can be told BEFORE
+    /// the caller's own policy-generation bump (a separate lease, up to its write timeout) and
+    /// fan-out run. update_baseline and delete_baseline fire on every committed change (the store
+    /// does not read the old row, and an extra invalidation only costs a reload).
     /// update_baseline_atomic, the one write behind the REST, MCP and dashboard updates, fires
     /// only when the row it wrote is deployed: a draft's edit changes nothing an agent enforces.
     /// Contract: called on the MUTATING thread with no pool lease held; must be cheap and
