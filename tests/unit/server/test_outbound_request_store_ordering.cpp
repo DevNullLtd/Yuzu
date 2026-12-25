@@ -939,9 +939,12 @@ TEST_CASE("request store[pg]: a cancel releases a keyed dead request and nothing
           "key",
           "[pg][outbound_request][outbound_ordering]") {
     Fixture f;
+    // The sender's own outcome row of each attempt below is stored and its flag cleared first, so
+    // that a refusal comes from the state or the missing key, not from the flag.
     // An unkeyed dead request blocks nothing and stays as it is.
     const auto unkeyed = f.enqueue("unkeyed", std::nullopt, 8);
     f.bring_to(unkeyed, "dead");
+    REQUIRE(f.store->mark_audit_written(unkeyed, 1).value());
     const auto refused = f.store->cancel(unkeyed);
     REQUIRE(refused.has_value());
     CHECK_FALSE(refused->applied);
@@ -951,11 +954,13 @@ TEST_CASE("request store[pg]: a cancel releases a keyed dead request and nothing
     // verbs, not by cancel.
     const auto resolve = f.enqueue("resolve", "order-r", 9);
     f.bring_to(resolve, "needs_resolution");
+    REQUIRE(f.store->mark_audit_written(resolve, 1).value());
     CHECK_FALSE(f.store->cancel(resolve).value().applied);
     CHECK(f.column(resolve, "state") == "needs_resolution");
     // A keyed request that was delivered has nothing to release.
     const auto delivered = f.enqueue("delivered", "order-d", 10);
     f.bring_to(delivered, "delivered");
+    REQUIRE(f.store->mark_audit_written(delivered, 1).value());
     CHECK_FALSE(f.store->cancel(delivered).value().applied);
     CHECK(f.column(delivered, "state") == "delivered");
 }
@@ -1018,7 +1023,9 @@ TEST_CASE("request store[pg]: get names the earliest request that holds the key 
     for (const auto& rec : page.rows)
         CHECK_FALSE(rec.blocked_by.has_value());
 
-    // Released, the next one waits on nothing, and the one behind it names the next.
+    // Released (once the sender's own outcome row is stored and its flag cleared, which the cancel
+    // requires), the next one waits on nothing, and the one behind it names the next.
+    REQUIRE(f.store->mark_audit_written(head, 1).value());
     REQUIRE(f.store->cancel(head).value().applied);
     CHECK_FALSE(f.store->get(middle).value().blocked_by.has_value());
     CHECK(f.store->get(last).value().blocked_by == middle);

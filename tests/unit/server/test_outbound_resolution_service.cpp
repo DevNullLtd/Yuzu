@@ -723,8 +723,10 @@ TEST_CASE("resolution service: a cancel that misses twice is refused from a fres
           "[outbound_resolution]") {
     Harness h;
     h.backend.keyed = true;
-    // The request is dead and owes its row, but the second cancel still misses: another operator
-    // call moved it to needs_resolution in between. The refusal names the state read last.
+    // The request is dead and owes its row. To force a second miss, the fake backend moves it to
+    // needs_resolution when the flag is cleared (a state the cancel does not take); no real action
+    // does that to a dead request, so the case only checks that a second miss is not retried again
+    // and is refused from a fresh read, naming the state read last.
     h.backend.head.state = S::Sending;
     h.backend.head.outcome_reason.reset();
     h.backend.after_first_read = [](FakeBackend& b) {

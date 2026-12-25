@@ -831,9 +831,12 @@ constexpr const char* kOrderingSequenceMoveSql =
 /// insert in enqueue, which takes a position above every committed one. `moved`, with the next
 /// number before and after, is meaningful only when the function returns true. False means the
 /// transaction could not be run or committed (no connection, or BEGIN, a statement or the commit
-/// failed), the state read was not what the schema promises, or the sequence or a stored request
-/// is at the largest number an ordering position can hold, so no next number exists to move to or
-/// stay ahead with: the store must not open.
+/// failed), the state read was not what the schema promises, or a keyed request is stored and
+/// either the sequence has handed out the largest number an ordering position can hold or the
+/// highest stored position is that number: no next number exists to move to or stay ahead with, so
+/// the store must not open. With no keyed request stored the function returns true before either
+/// check, whatever the sequence holds; a keyed insert then fails at the sequence's next value if
+/// the sequence has no number left.
 bool bring_ordering_sequence_forward(pg::PgPool& pool, bool& moved, std::int64_t& next_before,
                                      std::int64_t& next_after) {
     moved = false;
@@ -881,9 +884,11 @@ bool bring_ordering_sequence_forward(pg::PgPool& pool, bool& moved, std::int64_t
             return false;
         }
         // The next number the sequence hands out: `last` once it has not been taken, else the one
-        // after it. It must be greater than the highest stored number. At the largest number the
-        // sequence and the column hold there is no next number, and the sum would overflow: the
-        // store stays closed and says why.
+        // after it. It must be greater than the highest stored number. These checks run only when a
+        // keyed request is stored (the early return above). If the sequence has handed out the
+        // largest number it holds, or the highest stored number is that number, there is no next
+        // number to move to or stay ahead with, and the sum would overflow: the store stays closed
+        // and says why.
         if (*called != 0 && *last == std::numeric_limits<std::int64_t>::max()) {
             spdlog::error("OutboundRequestStore: the ordering sequence has handed out the largest "
                           "number it holds and has no next number");
