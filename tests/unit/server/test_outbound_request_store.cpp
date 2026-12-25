@@ -525,6 +525,96 @@ TEST_CASE("request store[pg]: a read that fails on a database error is counted",
     CHECK(degrades("pool_acquire_timeout") == 0);
 }
 
+TEST_CASE("request store: a closed store answers the per-connection count as unavailable",
+          "[outbound_request]") {
+    PgPool pool{{.conninfo = "this is not a conninfo string"}};
+    OutboundRequestStore store{pool};
+    REQUIRE_FALSE(store.is_open());
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    CHECK(error_of(store.count_by_connection()) == Err::Unavailable);
+    CHECK(metrics.counter(kDegrade, {{"reason", "store_not_open"}}).value() == 1);
+    CHECK(error_of(store.count_by_connection()) == Err::Unavailable);
+    CHECK(metrics.counter(kDegrade, {{"reason", "store_not_open"}}).value() == 2);
+}
+
+TEST_CASE("request store[pg]: the per-connection count of an empty table is empty",
+          "[pg][outbound_request]") {
+    Fixture f;
+    const auto counts = f.store->count_by_connection();
+    REQUIRE(counts.has_value());
+    CHECK(counts->empty());
+    // Ended requests alone leave it empty too.
+    f.sql(bulk_insert(3, "delivered", 1, "ended-only"));
+    const auto still = f.store->count_by_connection();
+    REQUIRE(still.has_value());
+    CHECK(still->empty());
+}
+
+TEST_CASE("request store[pg]: the per-connection count has each queued state and no ended one",
+          "[pg][outbound_request]") {
+    Fixture f;
+    // Connection 12 is seeded before connection 11, so the order of the answer is the store's.
+    f.sql(bulk_insert(1, "pending", 1, "c12-pending"));
+    f.sql(bulk_insert(6, "dead", 1, "c12-dead"));
+    f.sql("UPDATE outbound_request_store.request SET connection_id = 12 "
+          "WHERE submitter LIKE 'c12-%'");
+    struct Seed {
+        const char* state;
+        int n;
+    };
+    for (const Seed& seed : {Seed{"pending", 3}, Seed{"sending", 2}, Seed{"retry_wait", 4},
+                             Seed{"needs_resolution", 5}, Seed{"delivered", 7}, Seed{"dead", 1},
+                             Seed{"cancelled", 2}, Seed{"expired", 3}, Seed{"abandoned", 4}})
+        f.sql(bulk_insert(seed.n, seed.state, 1, std::string{"c11-"} + seed.state));
+    f.sql("UPDATE outbound_request_store.request SET connection_id = 11 "
+          "WHERE submitter LIKE 'c11-%'");
+    // A connection with ended requests only has no row.
+    f.sql(bulk_insert(4, "delivered", 1, "c13-delivered"));
+    f.sql("UPDATE outbound_request_store.request SET connection_id = 13 "
+          "WHERE submitter LIKE 'c13-%'");
+    // Two requests through the real enqueue path, on connection 7.
+    REQUIRE(f.store->enqueue(make("pc1")).has_value());
+    REQUIRE(f.store->enqueue(make("pc2")).has_value());
+
+    const auto counts = f.store->count_by_connection();
+    REQUIRE(counts.has_value());
+    REQUIRE(counts->size() == 3);
+    CHECK(counts->at(0).connection_id == 7);
+    CHECK(counts->at(0).depth.pending == 2);
+    CHECK(counts->at(0).depth.total() == 2);
+    CHECK(counts->at(1).connection_id == 11);
+    CHECK(counts->at(1).depth.pending == 3);
+    CHECK(counts->at(1).depth.sending == 2);
+    CHECK(counts->at(1).depth.retry_wait == 4);
+    CHECK(counts->at(1).depth.needs_resolution == 5);
+    CHECK(counts->at(1).depth.total() == 14);
+    CHECK(counts->at(2).connection_id == 12);
+    CHECK(counts->at(2).depth.pending == 1);
+    CHECK(counts->at(2).depth.sending == 0);
+    CHECK(counts->at(2).depth.retry_wait == 0);
+    CHECK(counts->at(2).depth.needs_resolution == 0);
+    // The read changed nothing and agrees with the global count.
+    CHECK(f.store->count_queue().value().queued_requests() == 2 + 14 + 1);
+}
+
+TEST_CASE("request store[pg]: a failed per-connection count is a counted database error",
+          "[pg][outbound_request]") {
+    Fixture f;
+    REQUIRE(f.store->enqueue(make("pf1")).has_value());
+    const auto degrades = [&](const char* reason) {
+        return f.metrics.counter(kDegrade, {{"reason", reason}}).value();
+    };
+    CHECK(f.store->count_by_connection().has_value());
+    CHECK(degrades("query_error") == 0);
+    f.sql("DROP TABLE outbound_request_store.attempt;"
+          "DROP TABLE outbound_request_store.request");
+    CHECK(error_of(f.store->count_by_connection()) == Err::DbError);
+    CHECK(degrades("query_error") == 1);
+    CHECK(degrades("store_not_open") == 0);
+    CHECK(degrades("pool_acquire_timeout") == 0);
+}
+
 TEST_CASE("request store[pg]: metrics follow the queue", "[pg][outbound_request]") {
     Fixture f;
     REQUIRE(f.store->enqueue(make("m1", "alice", "p", 25)).has_value());

@@ -141,6 +141,13 @@ public:
     [[nodiscard]] Result<std::vector<RequestRecord>> list_by_state(RequestState state,
                                                                    std::size_t limit) const;
     [[nodiscard]] Result<QueueCounts> count_queue() const;
+    /// Read-only: the queued requests (pending, sending, retry_wait, needs_resolution) counted per
+    /// connection and state, in one statement, ordered by connection id. A connection with no
+    /// queued request has no row. Takes no lock and writes nothing; the answer is a snapshot that
+    /// can be out of date by the time the caller reads it. Unavailable when the store is closed or
+    /// the pool waited past its bound; DbError when the statement failed or an answer is not a
+    /// state and a whole count (a count is never guessed).
+    [[nodiscard]] Result<std::vector<ConnectionQueueCounts>> count_by_connection() const;
 
     /// Up to `limit` (clamped to 1..kMaxListPage) requests, newest first on (created_at_ms, id),
     /// that match `filter`, after `after` when given. Never variables. The rows and the cursor
