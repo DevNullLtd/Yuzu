@@ -487,14 +487,15 @@ constexpr std::size_t kMaxNameUnits = 32768;
     if (!sh::names_default_stream(name))
         return refusal(sh::DescriptorHashOutcome::named_stream);
 
-    if (expected_object_id != 0 || expected_object_dev != 0) {
-        BY_HANDLE_FILE_INFORMATION file{};
-        if (!::GetFileInformationByHandle(own, &file))
-            return refusal(sh::DescriptorHashOutcome::failed, static_cast<int>(::GetLastError()));
-        const std::uint64_t index = (std::uint64_t{file.nFileIndexHigh} << 32) | file.nFileIndexLow;
-        if (!sh::same_listed_object(index, file.dwVolumeSerialNumber, expected_object_id, expected_object_dev))
-            return refusal(sh::DescriptorHashOutcome::descriptor_reused);
-    }
+    // A listing that read no file index names no file to compare: the handle is refused, never hashed unchecked.
+    if (expected_object_id == 0)
+        return refusal(sh::DescriptorHashOutcome::descriptor_reused);
+    BY_HANDLE_FILE_INFORMATION file{};
+    if (!::GetFileInformationByHandle(own, &file))
+        return refusal(sh::DescriptorHashOutcome::failed, static_cast<int>(::GetLastError()));
+    const std::uint64_t index = (std::uint64_t{file.nFileIndexHigh} << 32) | file.nFileIndexLow;
+    if (!sh::same_listed_object(index, file.dwVolumeSerialNumber, expected_object_id, expected_object_dev))
+        return refusal(sh::DescriptorHashOutcome::descriptor_reused);
     return std::nullopt;
 }
 

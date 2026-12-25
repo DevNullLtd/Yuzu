@@ -969,6 +969,21 @@ TEST_CASE("a disk or pipe handle whose standard query failed unexpectedly makes 
     check_read(fx.run(), ProcessOutcome::complete, 5, 0, 1);
 }
 
+TEST_CASE("a disk file whose file index query did not answer in full makes the process partial and keeps the row",
+          "[open_descriptors][agent]") {
+    Fixture fx;
+    fx.entries = handle_entries(2);
+    auto file = facts_of(kWinDevDisk);
+    file.volume_serial = 7;
+    file.file_index_unread = true;
+    fx.answers[8] = {0, false, file};
+    const auto p = fx.run();
+    check_read(p, ProcessOutcome::partial_enumeration_error, 2);
+    CHECK(p.rows[1].kind == DescriptorKind::file);
+    CHECK(p.rows[1].object_id == 0);
+    CHECK(p.rows[1].object_dev == 7);
+}
+
 TEST_CASE("caps: the process's, the list's rows and name bytes, and a long name",
           "[open_descriptors][agent]") {
     Fixture cut;

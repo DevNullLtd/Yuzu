@@ -441,8 +441,10 @@ struct WinProbeJob {
             alignas(8) unsigned char index[sh::file_internal_information::kSize];
             IO_STATUS_BLOCK io{};
             const NTSTATUS status = nt.file(duplicate.get(), &io, index, sizeof index, kFileInternalInformation);
-            if (status == 0 && io.Information <= sizeof index)
+            if (status == 0 && io.Information == sizeof index)
                 out.file_id = sh::decode_file_index(std::span<const unsigned char>{index, io.Information});
+            else
+                out.file_index_unread = true;
             // The volume's serial, on the same duplicate: a file index names a file on one volume only. A label
             // longer than the buffer answers a buffer overflow with the fixed part filled, which is enough.
             alignas(8) unsigned char volume[64];

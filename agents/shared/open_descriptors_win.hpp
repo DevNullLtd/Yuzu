@@ -205,6 +205,7 @@ struct WinFileFacts {
     std::uint64_t file_id{0}; ///< a disk file's file index (class 6); 0 when not asked, refused or short
     std::uint64_t volume_serial{0}; ///< the volume's serial (class 1); 0 when not asked, refused or short
     bool volume_unread{false};      ///< a disk file whose volume query was asked and did not answer
+    bool file_index_unread{false};  ///< a disk file whose file index query was asked and did not answer in full
 };
 
 /// The kind from numbers only, never from the name. A socket is the named-pipe device type whose
@@ -593,8 +594,8 @@ assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> lis
                 if (win_cause(got.facts.device_win32) != FieldCause::permission_denied)
                     note_cut(partial_enumeration_error);
             } else {
-                // A file whose volume could not be read has no device to compare: the process is partial.
-                if (got.facts.volume_unread)
+                // A file whose volume or file index could not be read has no identity to compare: the process is partial.
+                if (got.facts.volume_unread || got.facts.file_index_unread)
                     note_cut(partial_enumeration_error);
                 // The standard query fails by design on sockets and devices: a refusal is counted, and a failure
                 // that left the handle's kind unknown is a gap.
