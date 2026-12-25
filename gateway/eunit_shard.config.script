@@ -22,7 +22,9 @@
 %% Before the modules, every shard runs one titled function test,
 %% yuzu_gw_eunit_prelude:warm_up/0, which pays the gRPC stack's one-off code
 %% loading cost under a bound of its own (#10979), so that cost no longer lands
-%% in whichever module happens to use the stack first. It never fails a shard.
+%% in whichever module happens to use the stack first. It does not fail a shard
+%% by itself: it always returns ok, and only a stall past its EUnit timeout (a
+%% frozen VM, say) gets it cancelled, as any test would be.
 %% scripts/ci/check-gateway-eunit-order.sh, which reads this file too, runs it
 %% as well.
 %%

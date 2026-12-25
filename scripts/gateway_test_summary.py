@@ -120,7 +120,7 @@ def strict_verdict(text, returncode, *, harness_tests=0):
             "test ran. Check the capture and summary format (#4800).")
     executed, failed, _ = s
     if executed <= harness_tests:
-        harness = (f" (the {harness_tests} harness test(s) it ran are not counted)"
+        harness = (f" (up to {harness_tests} harness test(s) are not counted)"
                    if harness_tests else "")
         return 1, "error", (
             f"Test run executed ZERO tests{harness} -- nothing was discovered or every "

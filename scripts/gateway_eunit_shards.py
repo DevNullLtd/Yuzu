@@ -13,7 +13,7 @@ deadline) and then exceeded it as PR #5695 added modules (runs 39078203756
 and 39103378230 both died at `DEADLINE EXCEEDED after 540s`). Rebar compile
 is ~14s of that; the rest is test time, so the fix is to split the suite.
 
-WHAT A SHARD RUNS, AND WHY IT IS THE SAME AS `--dir`
+WHAT A SHARD RUNS, AND HOW IT MATCHES `--dir`
   rebar3 hands `--dir apps/yuzu_gw/test` to eunit as {dir, <out dir>}, and
   eunit_data:get_directory_module_tests/1 turns that into one {module, M}
   per top-level .beam in the directory, after DROPPING `M_tests` whenever

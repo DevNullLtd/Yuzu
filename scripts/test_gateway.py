@@ -57,8 +57,9 @@ Usage:
 
 `--shard K/N` (eunit only) runs shard K of a deterministic N-way partition
 of the top-level test modules, each module in its own test process (via
-gateway/eunit_shard.config.script); the N shards together run exactly what
-the whole-suite `--dir` run does. The partition, and why it is faithful to
+gateway/eunit_shard.config.script); the N shards together run the same
+tests as the whole-suite `--dir` run, in a different order, plus one prelude
+test per shard (below). The partition, and why it is faithful to
 `--dir`, is in scripts/gateway_eunit_shards.py. Meson runs the gateway eunit suite as
 shards (`gateway eunit shard A` to `C`; root meson.build) so each
 stays well inside the per-run deadline below on the Windows MSVC leg.

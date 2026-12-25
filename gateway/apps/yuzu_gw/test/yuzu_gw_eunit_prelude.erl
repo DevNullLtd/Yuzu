@@ -23,7 +23,7 @@
 %%% themselves (yuzu_grpc_client_tls_tests, yuzu_gw_mtls_tests) can still pay
 %%% the first-use cost inside its own tests. A shard also starts with ssl
 %%% running and these modules loaded, so a module that forgets to start ssl
-%%% itself passes in a shard and the reverse-order check, and fails only in the
+%%% itself passes in a shard and the reverse-order check, and can fail only in the
 %%% whole-suite run.
 %%%
 %%% warm_up/0 never asserts and always returns ok: a shard's own tests own every
@@ -31,7 +31,8 @@
 %%% the real fault. It runs in a process of its own under ?DEADLINE_MS, is killed
 %%% if it overruns, and prints one line saying how long it took and how far it
 %%% got. Each application's modules are loaded in a separate call, the most
-%%% costly first, so a warm-up cut short keeps what it finished.
+%%% costly first, so a warm-up cut short keeps the applications it finished
+%%% (the one it was loading when killed is loaded again later, on first use).
 %%%
 %%% It loads yuzu_gw's modules but does not start yuzu_gw: several modules stop
 %%% and start that application with their own environment. It starts only what
@@ -49,9 +50,15 @@
 
 -export([warm_up/0, run/1]).
 
-%% Above the 67-82 s measured for the whole warm-up with the BEAM pinned to one
-%% CPU beside 12 busy loops. The config script's EUnit timeout, and every timeout
-%% in yuzu_gw_eunit_prelude_tests, sits above this (tests/test_gateway_eunit_shards.py).
+%% Above the 67-82 s measured for the whole warm-up in a bare VM pinned to one
+%% CPU beside 12 busy loops. Inside a real rebar3 shard (about 580 modules loaded
+%% and 440 processes) the same loading runs 8-10 times slower, so on a heavily
+%% contended runner the warm-up can stop at this deadline part-way and leave the
+%% rest of the cost to the first user. It is deliberately not raised further: a
+%% shard loaded enough to need more than this would overrun the wrapper's 540 s
+%% deadline in its own tests anyway. The config script's EUnit timeout, and
+%% every timeout in yuzu_gw_eunit_prelude_tests, sit above this
+%% (tests/test_gateway_eunit_shards.py).
 -define(DEADLINE_MS, 150000).
 
 %% The most costly to load first (measured, same setup): gun, cowboy and cowlib
@@ -157,7 +164,8 @@ handshake() ->
             end
         after
             Acceptor ! close,
-            erlang:demonitor(AccRef, [flush])
+            erlang:demonitor(AccRef, [flush]),
+            receive {served, Acceptor} -> ok after 0 -> ok end
         end
     after
         ssl:close(Listen)

@@ -413,10 +413,11 @@ warm_up(Certs, Port) ->
     {Pid, Ref} =
         spawn_monitor(fun() ->
                           exit({warm_up,
-                                case ssl:connect("localhost", Port, client_ssl_opts(Certs, none),
-                                                 ?WARM_TIMEOUT_MS) of
+                                try ssl:connect("localhost", Port, client_ssl_opts(Certs, none),
+                                                ?WARM_TIMEOUT_MS) of
                                     {ok, Sock} -> _ = ssl:close(Sock), ok;
                                     {error, _} = Error -> Error
+                                catch Class:_ -> {raised, Class}
                                 end})
                       end),
     Outcome = receive

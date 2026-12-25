@@ -248,10 +248,19 @@ EUnit's 5 s default, and a cancelled case cancels the rest of its fixture.
 So a shard's count is its modules' tests plus one, which the wrapper leaves out
 of its zero-executed check. A shard also starts with ssl running and those
 modules loaded. A module that relies on that without starting ssl itself passes
-in every shard and in `scripts/ci/check-gateway-eunit-order.sh`, and fails only
+in every shard and in `scripts/ci/check-gateway-eunit-order.sh`, and can fail only
 in the whole-suite run. That run includes the release gate in
 `.github/workflows/release.yml`, which runs `rebar3 eunit --dir` without the
 prelude.
+
+The per-case budgets in `yuzu_grpc_client_tls_tests` and `yuzu_gw_mtls_tests`
+(#10979) trade speed of failure for a named failure. A slow case now fails on
+its own bound, with an assertion, instead of being cancelled at 5 s together
+with every later case in its fixture. The cost shows when the TLS client really
+breaks: on Linux, a channel that never comes up made the client TLS module take
+155 s instead of 5 s, and its shard 492 s of the wrapper's 540 s. On a slower
+leg such a shard can hit the wrapper deadline. It still fails, never passes,
+and the streamed log names every failed case.
 
 ## Standing Erlang pitfalls
 

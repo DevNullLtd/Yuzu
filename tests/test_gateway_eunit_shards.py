@@ -3,8 +3,9 @@
 
 Meson runs the gateway eunit suite as shards (`gateway eunit shard A` to
 `C`; root meson.build), each `scripts/test_gateway.py <gw> eunit
---shard K/N`. A shard split is only safe if the shards together run exactly
-what the whole-suite `rebar3 eunit --dir apps/yuzu_gw/test` run did. This
+--shard K/N`. A shard split is only safe if the shards together run the
+tests the whole-suite `rebar3 eunit --dir apps/yuzu_gw/test` run did (each
+shard adds one prelude test, #10979). This
 file pins:
 
   1. the partition covers every eunit unit exactly once, for N in {1, 2, 3},

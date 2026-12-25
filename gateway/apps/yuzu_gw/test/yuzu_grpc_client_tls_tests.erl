@@ -184,7 +184,8 @@ warm_up(#{certs := Certs, oneway_port := Port} = State) ->
                    end),
     Outcome = receive
                   {'DOWN', Ref, process, Pid, {warm_up, {ok, _, _}}} -> ok;
-                  {'DOWN', Ref, process, Pid, {warm_up, {error, _} = Error}} -> Error;
+                  {'DOWN', Ref, process, Pid, {warm_up, Error}}
+                    when is_tuple(Error), element(1, Error) =:= error -> Error;
                   {'DOWN', Ref, process, Pid, _} -> crashed
               after ?WARM_TIMEOUT_MS + 5000 ->
                   exit(Pid, kill),

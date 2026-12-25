@@ -9,8 +9,10 @@
 
 %% Every application's modules load, a module of each is loaded afterwards,
 %% and the TLS handshake exchanged its bytes. The timeouts sit above the
-%% prelude's own deadline (tests/test_gateway_eunit_shards.py), so a slow
-%% warm-up fails on its own bound rather than being cancelled by EUnit.
+%% prelude's own deadline (tests/test_gateway_eunit_shards.py), so warm_up/0,
+%% which stops itself at that deadline, is never cancelled by EUnit. run/1 has
+%% no overall deadline (only its handshake steps are bounded); here it runs
+%% after the code is already loaded, so it is quick.
 run_loads_every_app_and_completes_the_handshake_test_() ->
     {timeout, 180,
      fun() ->
