@@ -44575,6 +44575,31 @@ TEST_CASE("MCP 2405: an inventory condition the handler refuses cannot mint an a
     CHECK(h.appr->pending_count() == 0);
 }
 
+TEST_CASE("MCP 2405: an empty parent_id cannot mint a result-set approval ticket",
+          "[pg][mcp][integration][approval][schema]") {
+    SchemaGateHarness h("supervised");
+
+    for (const auto& [tool, args] : std::vector<std::pair<std::string, nlohmann::json>>{
+             {"create_result_set", {{"parent_id", ""}}},
+             {"create_result_set_from_inventory_query",
+              {{"parent_id", ""}, {"conditions", nlohmann::json::array()}}},
+             {"create_result_set_from_echo_query", {{"parent_id", ""}, {"sql", "SELECT 1"}}},
+             {"create_result_set_from_instruction_result",
+              {{"parent_id", ""}, {"instruction_id", "def-1"}}}}) {
+        CAPTURE(tool);
+        auto body = h.call(nlohmann::json{{"jsonrpc", "2.0"},
+                                          {"method", "tools/call"},
+                                          {"id", 301},
+                                          {"params", {{"name", tool}, {"arguments", args}}}}
+                               .dump());
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(body["error"]["message"].get<std::string>().find("RESULT_SET_BAD_PARENT") !=
+              std::string::npos);
+        CHECK(h.appr->pending_count() == 0);
+    }
+}
+
 TEST_CASE("MCP approval recall: create_result_set runs once its ticket is approved",
           "[pg][mcp][integration][approval][result-sets]") {
     yuzu::test::ResultSetStorePg result_sets;

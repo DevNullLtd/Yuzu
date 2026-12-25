@@ -11727,6 +11727,25 @@ McpServer::HandlerFn McpServer::build_handler(
                         }
                     }
 
+                    // Every result-set creator refuses an empty parent_id in its handler, so
+                    // refuse it here too, before a ticket is minted or consumed.
+                    if (tool_name.starts_with("create_result_set") && args.contains("parent_id") &&
+                        args["parent_id"].is_string() &&
+                        args["parent_id"].get_ref<const std::string&>().empty()) {
+                        const std::string cid = yuzu::server::detail::make_correlation_id();
+                        count_denial("yuzu_mcp_tool_args_invalid_total", nullptr);
+                        mcp_audit("denied", "empty parent_id correlation_id=" + cid);
+                        res.set_content(
+                            a4_error(kInvalidParams,
+                                     "RESULT_SET_BAD_PARENT: parent_id was supplied but names no "
+                                     "parent set",
+                                     "omit parent_id and re-call; no approval ticket was created "
+                                     "or consumed",
+                                     -1, cid),
+                            "application/json");
+                        return;
+                    }
+
                     // submit_outbound_request (PR 1.8): the checks that make a refusal free, then
                     // the ticket's own subject. RBAC FIRST, because the checks read the stores (a
                     // key lookup, the queue size, the connection), so a token without
