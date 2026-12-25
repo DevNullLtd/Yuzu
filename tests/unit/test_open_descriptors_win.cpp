@@ -931,6 +931,19 @@ TEST_CASE("a type query that failed for another reason than a refusal makes the 
     CHECK(p.rows[1].kind == DescriptorKind::other);
 }
 
+TEST_CASE("a disk file whose volume query did not answer makes the process partial and keeps the row",
+          "[open_descriptors][agent]") {
+    Fixture fx;
+    fx.entries = handle_entries(2);
+    auto file = facts_of(kWinDevDisk);
+    file.volume_unread = true;
+    fx.answers[8] = {0, false, file};
+    const auto p = fx.run();
+    check_read(p, ProcessOutcome::partial_enumeration_error, 2);
+    CHECK(p.rows[1].kind == DescriptorKind::file);
+    CHECK(p.rows[1].object_dev == 0);
+}
+
 TEST_CASE("caps: the process's, the list's rows and name bytes, and a long name",
           "[open_descriptors][agent]") {
     Fixture cut;

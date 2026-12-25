@@ -172,15 +172,16 @@ inline constexpr std::size_t kIndexNumber = 0, kSize = 8;
     return answer.size() == fi::kSize ? detail::load_at<std::uint64_t>(answer, fi::kIndexNumber) : 0;
 }
 
-/// FILE_FS_VOLUME_INFORMATION (FileFsVolumeInformation, class 1): the creation time, then the 4-byte volume
-/// serial, then the label's length and the label. The fixed part is what is read; a longer label makes the
-/// call answer a buffer overflow with the fixed part filled.
+/// FILE_FS_VOLUME_INFORMATION (FileFsVolumeInformation, class 1): the creation time (8 bytes), the 4-byte volume
+/// serial, the label's length (4 bytes) and the label. The 16 bytes through the label's length are the fixed
+/// part, and the serial ends at byte 12: that is the least the decoder needs. A longer label makes the call
+/// answer a buffer overflow with the fixed part filled.
 namespace file_fs_volume_information {
 inline constexpr std::size_t kSerial = 8, kFixedSize = 12;
 } // namespace file_fs_volume_information
 
 /// The volume serial in a FileFsVolumeInformation answer, decoded from the bytes the call RETURNED: 0 for an
-/// answer shorter than the fixed part, which reads as "no volume".
+/// answer that ends before the serial does (fewer than kFixedSize bytes), which reads as "no volume".
 [[nodiscard]] inline std::uint64_t decode_volume_serial(std::span<const unsigned char> answer) noexcept {
     namespace fv = file_fs_volume_information;
     return answer.size() >= fv::kFixedSize ? detail::load_at<std::uint32_t>(answer, fv::kSerial) : 0;
@@ -203,6 +204,7 @@ struct WinFileFacts {
     std::u16string name{}; ///< owned: it outlives the probe that read it
     std::uint64_t file_id{0}; ///< a disk file's file index (class 6); 0 when not asked, refused or short
     std::uint64_t volume_serial{0}; ///< the volume's serial (class 1); 0 when not asked, refused or short
+    bool volume_unread{false};      ///< a disk file whose volume query was asked and did not answer
 };
 
 /// The kind from numbers only, never from the name. A socket is the named-pipe device type whose
@@ -581,6 +583,9 @@ assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> lis
                 if (win_cause(got.facts.device_win32) != FieldCause::permission_denied)
                     note_cut(partial_enumeration_error);
             } else {
+                // A file whose volume could not be read has no device to compare: the process is partial.
+                if (got.facts.volume_unread)
+                    note_cut(partial_enumeration_error);
                 // The standard query fails by design on sockets and devices: only a refusal counts.
                 if (got.facts.standard_win32 == kWinAccessDenied)
                     errors.note(got.facts.standard_win32);

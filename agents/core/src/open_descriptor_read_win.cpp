@@ -451,6 +451,8 @@ struct WinProbeJob {
             if ((vstatus == 0 || static_cast<std::uint32_t>(vstatus) == sh::kNtBufferOverflow) &&
                 vio.Information <= sizeof volume)
                 out.volume_serial = sh::decode_volume_serial(std::span<const unsigned char>{volume, vio.Information});
+            else
+                out.volume_unread = true;
         }
         return out;
     }
