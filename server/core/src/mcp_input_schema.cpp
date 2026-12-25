@@ -111,7 +111,7 @@ std::unique_ptr<const SchemaNode> compile_node(const nlohmann::json& s, const st
         node->type = SchemaType::kScalar;
         type_known = true;
     } else if (!s["type"].is_string()) {
-        err("'type' at '" + path + "' must be a single string (unions are unsupported)");
+        err("'type' at '" + path + "' must be a single string (the only union supported is string, integer, boolean)");
     } else if (auto ty = parse_type(s["type"].get_ref<const std::string&>())) {
         node->type = *ty;
         type_known = true;

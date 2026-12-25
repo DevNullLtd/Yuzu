@@ -44501,6 +44501,116 @@ struct SchemaGateHarness {
 };
 } // namespace
 
+TEST_CASE("MCP 2405: an inventory condition the handler refuses cannot mint an approval ticket",
+          "[pg][mcp][integration][approval][schema]") {
+    SchemaGateHarness h("supervised");
+
+    // Schema-valid (a boolean `value` is allowed), but booleans compare only under == and !=.
+    auto body = h.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":300,"params":{"name":"create_result_set_from_inventory_query","arguments":{"conditions":[{"plugin":"os_info","field":"x","op":">","value":true}]}}})");
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    CHECK(body["error"]["data"]["remediation"].get<std::string>().find(
+              "no approval ticket was created or consumed") != std::string::npos);
+    CHECK(h.appr->pending_count() == 0);
+}
+
+TEST_CASE("MCP approval recall: create_result_set runs once its ticket is approved",
+          "[pg][mcp][integration][approval][result-sets]") {
+    yuzu::test::ResultSetStorePg result_sets;
+    yuzu::test::ApprovalManagerPg appr;
+    yuzu::server::detail::EventBus bus;
+    yuzu::MetricsRegistry metrics;
+    yuzu::server::detail::AgentRegistry registry(bus, metrics);
+    for (const char* dev_id : {"dev-1", "dev-2"}) {
+        yuzu::agent::v1::AgentInfo info;
+        info.set_agent_id(dev_id);
+        (void)registry.register_agent(info);
+    }
+    McpTestServer ts;
+    ts.result_set_store_for_test = result_sets.get();
+    ts.agent_registry_for_test = &registry;
+    ts.approval_manager_for_test = appr.get();
+    ts.start("supervised");
+
+    const auto call = [&ts](const std::string& approval_id) {
+        nlohmann::json args = {{"name", "ticketed-set"}, {"device_ids", {"dev-1", "dev-2"}}};
+        if (!approval_id.empty())
+            args["approval_id"] = approval_id;
+        auto res = ts.call(nlohmann::json{{"jsonrpc", "2.0"},
+                                          {"method", "tools/call"},
+                                          {"id", 1},
+                                          {"params",
+                                           {{"name", "create_result_set"}, {"arguments", args}}}}
+                               .dump());
+        REQUIRE(res);
+        return nlohmann::json::parse(res->body);
+    };
+
+    auto mint = call("");
+    REQUIRE(mint.contains("error"));
+    CHECK(mint["error"]["code"] == yuzu::server::mcp::kApprovalRequired);
+    const auto ticket = mint["error"]["data"]["approval_id"].get<std::string>();
+    REQUIRE(appr->approve(ticket, "reviewer-bob", ""));
+
+    auto ran = call(ticket);
+    REQUIRE_FALSE(ran.contains("error"));
+    CHECK(ran["result"]["structuredContent"]["device_count"] == 2);
+    auto row = appr->get(ticket);
+    REQUIRE(row);
+    CHECK(row->consumed_at != 0);
+}
+
+TEST_CASE("MCP approval recall: push_guardian_rules fans out only once its ticket is approved",
+          "[pg][mcp][integration][approval][guardian]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    yuzu::test::ApprovalManagerPg appr;
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.approval_manager_for_test = appr.get();
+    int pushes = 0;
+    ts.guardian_push_fn_for_test = [&pushes](const std::string&, bool, bool,
+                                             const yuzu::server::guardian::PushIntentFn&) -> int {
+        ++pushes;
+        return 1;
+    };
+    ts.start("supervised");
+
+    const auto call = [&ts](const std::string& approval_id) {
+        nlohmann::json args = {{"scope", "tag:role == \"printer\""},
+                               {"full_sync", true},
+                               {"acknowledge_empty_rule_set", true}};
+        if (!approval_id.empty())
+            args["approval_id"] = approval_id;
+        auto res = ts.call(nlohmann::json{{"jsonrpc", "2.0"},
+                                          {"method", "tools/call"},
+                                          {"id", 1},
+                                          {"params",
+                                           {{"name", "push_guardian_rules"}, {"arguments", args}}}}
+                               .dump());
+        REQUIRE(res);
+        return nlohmann::json::parse(res->body);
+    };
+
+    auto mint = call("");
+    REQUIRE(mint.contains("error"));
+    CHECK(mint["error"]["code"] == yuzu::server::mcp::kApprovalRequired);
+    CHECK(pushes == 0);
+    const auto ticket = mint["error"]["data"]["approval_id"].get<std::string>();
+    REQUIRE(appr->approve(ticket, "reviewer-bob", ""));
+
+    auto ran = call(ticket);
+    REQUIRE_FALSE(ran.contains("error"));
+    CHECK(pushes == 1);
+}
+
 TEST_CASE("MCP 2405: schema-invalid args cannot mint an approval ticket",
           "[pg][mcp][integration][approval][schema]") {
     SchemaGateHarness h("operator");
@@ -45241,7 +45351,7 @@ TEST_CASE("MCP 2405: registration validator rejects malformed and unsupported in
         validate_tool_registration_for_test(
             {"t"}, {{"t", "Tag", "Read"}}, {},
             {{"t", R"({"type":["object","string"],"properties":{}})"}}),
-        ContainsSubstring("must be a single string (unions are unsupported)"));
+        ContainsSubstring("must be a single string"));
 
     // Non-empty schema sequence must be honest (Gate 2 sec-LOW-1): duplicate
     // rows and name-disparity with the served set are offences — a testonly

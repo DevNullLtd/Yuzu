@@ -11694,6 +11694,37 @@ McpServer::HandlerFn McpServer::build_handler(
                         }
                     }
 
+                    // The schema cannot say which operator each `value` type goes with, so the
+                    // handler's condition parser also runs here: a pair it refuses must neither
+                    // mint nor consume a ticket.
+                    if (tool_name == "create_result_set_from_inventory_query" &&
+                        args.contains("conditions") && args["conditions"].is_array()) {
+                        std::optional<std::string> bad;
+                        if (args["conditions"].size() > yuzu::server::kMaxInventoryConditions)
+                            bad = "conditions must not exceed " +
+                                  std::to_string(yuzu::server::kMaxInventoryConditions) +
+                                  " entries";
+                        else
+                            for (const auto& c : args["conditions"]) {
+                                yuzu::server::InventoryCondition parsed;
+                                bad = yuzu::server::parse_inventory_condition(c, parsed);
+                                if (bad)
+                                    break;
+                            }
+                        if (bad) {
+                            const std::string cid = yuzu::server::detail::make_correlation_id();
+                            count_denial("yuzu_mcp_tool_args_invalid_total", nullptr);
+                            mcp_audit("denied", "invalid inventory condition correlation_id=" + cid);
+                            res.set_content(
+                                a4_error(kInvalidParams, *bad,
+                                         "correct the condition and re-call; no approval ticket "
+                                         "was created or consumed",
+                                         -1, cid),
+                                "application/json");
+                            return;
+                        }
+                    }
+
                     // submit_outbound_request (PR 1.8): the checks that make a refusal free, then
                     // the ticket's own subject. RBAC FIRST, because the checks read the stores (a
                     // key lookup, the queue size, the connection), so a token without
