@@ -84,8 +84,8 @@ inline constexpr std::chrono::milliseconds kWalkTagKeyDeadline{10'000};
 
 /// The device tag key, opened on an agent-core worker. `key` is engaged only when `key_status` is `ready`; its
 /// control block is made in agent core, so the last reference may be dropped on any thread. `unsupported`: this
-/// build keeps no tag key (every build but Windows), and no file was touched. `unavailable`: the key file was
-/// refused, for `reason`, and nothing was created or repaired.
+/// build keeps no tag key (Linux), and no file was touched. `unavailable`: the key file was refused, for
+/// `reason`, and nothing was created or repaired. Windows and macOS keep one.
 struct WalkTagKeyRead {
     BoundedStatus status{BoundedStatus::Rejected};
     TagKeyStatus key_status{TagKeyStatus::unavailable};
@@ -129,8 +129,9 @@ struct WalkVolume {
     std::string walk_root;          ///< The volume's key for its read slots. Windows: "X:/", also opened.
     std::vector<std::string> prune; ///< POSIX: mount points that are never opened or listed.
     std::string fs_type;            ///< Windows: the volume's filesystem name.
-    /// Windows: the device tag key (open_walk_tag_key). Set: a hash of a file also writes its tag (ADR-3019 D10)
-    /// and, with `read_tags`, a stamp also reads and verifies it. Null: no tag call of any kind is made.
+    /// Windows and macOS: the device tag key (open_walk_tag_key). Set: a hash of a file also writes its tag
+    /// (ADR-3019 D10) and, with `read_tags`, a stamp also reads and verifies it. Null: no tag call of any kind is
+    /// made. Linux keeps no key and makes no tag call whatever is set here.
     std::shared_ptr<const TagKey> tag_key;
     bool read_tags{false}; ///< a stamp also reads the file's tag (only with `tag_key`)
 };
@@ -248,7 +249,7 @@ struct WalkHashRead {
 namespace detail {
 /// Where a walk's tag leg calls the test hook: right before it writes the tag, and right before it hashes again.
 enum class WalkTagPhase { before_write, before_confirm };
-/// Test seam: run on the worker inside a hash's tag leg at each phase (null: nothing). Windows only.
+/// Test seam: run on the worker inside a hash's tag leg at each phase (null: nothing). Windows and macOS.
 YUZU_EXPORT void set_walk_tag_hook_for_test(void (*hook)(WalkTagPhase)) noexcept;
 /// Test seam: run on the worker of every walk read before it opens anything (null: nothing).
 YUZU_EXPORT void set_walk_read_hook_for_test(void (*hook)()) noexcept;

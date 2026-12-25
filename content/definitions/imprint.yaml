@@ -81,10 +81,11 @@ spec:
         displayName: Tags Enabled
         description: >
           Whether Imprint may write and rely on its tag on a file (ADR-3019 D14).
-          "true" is the default. On Windows, with "true" a file Imprint hashes on
-          an NTFS volume also gets a tag, and a tag read while a volume is built
-          is a lead for the hash, never a proof; with "false" the device tag key
-          is never opened and no tag is read or written. Other OSes write no tag.
+          "true" is the default. On Windows and macOS, with "true" a file Imprint
+          hashes on an NTFS (Windows) or APFS (macOS) volume also gets a tag, and
+          a tag read while a volume is built is a lead for the hash, never a
+          proof; with "false" the device tag key is never opened and no tag is
+          read or written. Linux writes no tag.
           Valid: "true" | "false".
         validation:
           pattern: "^(true|false)$"
@@ -190,7 +191,7 @@ metadata:
     Finds the files whose stored SHA-256 equals any of up to 64 digests, from the retained file
     identity index on the device, and states how much of the device that index covers. It reads the
     store and starts no walk; with no sizes and no rehash it hashes nothing and answers at once when
-    no pending file's tag leads to an asked digest. On Windows with tags_enabled on, while a volume is
+    no pending file's tag leads to an asked digest. On Windows and macOS with tags_enabled on, while a volume is
     being built, the worker first hashes the pending files whose tag names one of the digests, and
     the lookup waits for it for up to 30 seconds (the whole lookup is held to 60 seconds). An
     answer with no match means not found only when its coverage row reads complete. Complete means

@@ -243,7 +243,7 @@ struct TagKeyOpener {
             return unavailable(reason);
         if (!published)
             return unavailable(TagKeyReason::io_error);
-        spdlog::warn("tag key created");
+        spdlog::warn("tag key rotated");
         Loaded loaded = load(ops, file);
         return build(loaded, true);
     }
