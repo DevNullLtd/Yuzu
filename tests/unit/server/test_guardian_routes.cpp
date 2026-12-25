@@ -3774,6 +3774,32 @@ TEST_CASE("baseline edit form: carries the Baseline's updated_at as a hidden fie
     CHECK(create_form_body(h).find("expected_updated_at") == std::string::npos);
 }
 
+TEST_CASE("baseline edit form: a Baseline whose members cannot be read is not offered for editing",
+          "[pg][guardian_routes][baseline][update][version]") {
+    // The Baseline row reads fine but the member read faults. The form must not render with a
+    // valid token and an empty member list: a save of it would replace the stored members with
+    // nothing.
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    REQUIRE(h.baselines->get_baseline("bl1").has_value());
+    drop_member_table(h);
+    const std::string body = edit_form_body(h, "bl1");
+    CHECK(body.find("Baseline temporarily unavailable") != std::string::npos);
+    CHECK(body.find("expected_updated_at") == std::string::npos);
+    CHECK(body.find("<form") == std::string::npos);
+    CHECK(body.find("BL1") == std::string::npos);
+}
+
+TEST_CASE("baseline edit form: a Baseline that does not exist is not offered for editing",
+          "[pg][guardian_routes][baseline][update][version]") {
+    Harness h;
+    const std::string body = edit_form_body(h, "nope");
+    CHECK(body.find("Baseline not found") != std::string::npos);
+    CHECK(body.find("expected_updated_at") == std::string::npos);
+    CHECK(body.find("<form") == std::string::npos);
+}
+
 TEST_CASE("baseline update (fragment): a form with the current token saves",
           "[pg][guardian_routes][baseline][update][version]") {
     Harness h;

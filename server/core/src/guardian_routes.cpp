@@ -2881,21 +2881,31 @@ std::string GuardianRoutes::render_baseline_edit_form_fragment(const std::string
         for (const auto& r : store_->list_rules().value_or(std::vector<GuaranteedStateRuleRow>{}))
             names.push_back(r.name);
 
+    // The Baseline row and its members come from ONE checked read, so the form can neither pair
+    // a row with members from another moment nor show an empty member list for a failed read:
+    // a save of that form would replace the stored members with nothing. On a degraded read, or
+    // a Baseline that is gone, no form is shown and so there is nothing to save.
+    if (!baseline_store_ || !baseline_store_->is_open())
+        return empty_state("Baseline store unavailable", "Check server /healthz.");
+    const auto view = baseline_store_->get_baseline_with_members(baseline_id);
+    if (!view)
+        return empty_state("Baseline temporarily unavailable",
+                           "The Baseline could not be read, so it is not shown for editing. "
+                           "Reload it in a moment.");
+    if (!*view)
+        return empty_state("Baseline not found", "It may have been deleted.");
+
     guardian::BaselineFormEdit ec;
     ec.baseline_id = baseline_id;
-    if (baseline_store_ && baseline_store_->is_open()) {
-        if (auto b = baseline_store_->get_baseline(baseline_id)) {
-            ec.name = b->name;
-            ec.updated_at = b->updated_at; // read before the members: never newer than they are
-        }
-        // Pre-chip current members by their human name (fall back to rule_id).
-        for (const auto& rid : baseline_store_->get_members(baseline_id)) {
-            std::string nm = rid;
-            if (store_ && store_->is_open())
-                if (auto r = store_->get_rule(rid); r && *r && !(*r)->name.empty())
-                    nm = (*r)->name;
-            ec.selected.push_back(nm);
-        }
+    ec.name = (*view)->baseline.name;
+    ec.updated_at = (*view)->baseline.updated_at;
+    // Pre-chip current members by their human name (fall back to rule_id).
+    for (const auto& rid : (*view)->members) {
+        std::string nm = rid;
+        if (store_ && store_->is_open())
+            if (auto r = store_->get_rule(rid); r && *r && !(*r)->name.empty())
+                nm = (*r)->name;
+        ec.selected.push_back(nm);
     }
     return guardian::render_baseline_form(names, ec);
 }
