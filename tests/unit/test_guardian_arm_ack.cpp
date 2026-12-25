@@ -1682,7 +1682,8 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): the safety valve's AGE bound ap
 }
 
 TEST_CASE("GuardianArmAckLedger::decide_retry(): a Committed-only hold is never valve-bounded, "
-          "and a delta that CARRIES an omitted wedge restarts both the age and the count - "
+          "a push STRICTLY PAST the age bound is forced too, and a delta that CARRIES an omitted "
+          "wedge restarts both the age and the count - "
           "deliberate, owner-accepted behaviour, pinned as current (#10476)",
           "[spark][ack][5459][10476]") {
     std::chrono::steady_clock::time_point now{std::chrono::hours{1}};
@@ -1700,10 +1701,28 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): a Committed-only hold is never 
             CHECK(f.retry() == RD::Suppress);
         CHECK_FALSE(f.ledger.last_valve_force().has_value());
     }
+    SECTION("a push strictly past the bound (the server's 300 s cadence) is forced, not only one "
+            "at it") {
+        // An age check narrowed to equality would pass every exact-bound probe above and still
+        // Suppress here (#10476 adversarial review).
+        Rig5459 f;
+        f.ledger.set_clock_for_test([&now] { return now; });
+        auto w = f.wedge("r1", "/a");
+        f.open_app();
+        f.ledger.add_pending("r1", w);
+        REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+        now += std::chrono::seconds{300};
+        CHECK(f.retry() == RD::Reapply);
+        REQUIRE(f.ledger.last_valve_force().has_value());
+        CHECK(f.ledger.last_valve_force()->cause == Cause::Age);
+        CHECK(f.ledger.last_valve_force()->suppressed == 0);
+        CHECK(f.ledger.last_valve_force()->age == std::chrono::seconds{300});
+    }
     SECTION("delta carry: the carried wedge's age and count restart with the new application") {
         // Owner ruling 120 (2026-12-23): a delta application that carries an omitted wedge
-        // starts a NEW application, so a wedge carried across successive deltas never reaches
-        // the age bound. Accepted, not a defect; the server's own repeat pushes are full pushes,
+        // starts a NEW application with a fresh age and count, so successive deltas that each
+        // arrive before the current application reaches the age bound can defer the valve
+        // indefinitely. Accepted, not a defect; the server's own repeat pushes are full pushes,
         // so only an operator or MCP merge push (full_sync=false) can keep restarting the budget.
         Rig5459 f;
         f.ledger.set_clock_for_test([&now] { return now; });

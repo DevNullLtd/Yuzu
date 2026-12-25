@@ -6884,10 +6884,11 @@ TEST_CASE("#10432/#10476/#10475 valve spent by AGE through the engine: the push 
 }
 
 // #10476: the same age bound through the engine in the two other held states the ledger tests
-// name - a compensating wedge and a Recovered entry. (The retained hung wedge is the `[10475]` test above.)
+// name - a compensating wedge and a Recovered entry. (The retained hung wedge is the `[10475]`
+// test above.)
 TEST_CASE("#10476 valve spent by AGE through the engine while a compensating teardown is "
-          "outstanding: the push 270 s after the application opened is a Reapply and an age force; "
-          "the generation stays held",
+          "outstanding: a push 300 s after the application opened (the server's capped cadence, "
+          "strictly past the bound) is a Reapply and an age force; the generation stays held",
           "[spark][guardian][reconcile][5459][5459valve][10476]") {
     using namespace std::chrono_literals;
     using std::chrono::seconds;
@@ -6920,8 +6921,10 @@ TEST_CASE("#10476 valve spent by AGE through the engine while a compensating tea
     CHECK(r.f.engine->valve_forced_reapplies() == 0);
     const auto epoch_before = r.runtime().application_fence_for_test();
 
-    advance(seconds{1});
-    r.push(); // at the bound: a forced Reapply
+    // STRICTLY past the bound (300 s is the server's capped push cadence): an age check narrowed
+    // to equality would Suppress here while still passing every exact-bound probe (#10476 review).
+    advance(seconds{31});
+    r.push(); // 300 s old: a forced Reapply
     CHECK(r.runtime().application_fence_for_test().first == epoch_before.first + 1);
     r.require_generation_held(); // forced, never acknowledged
     CHECK(r.f.engine->valve_forced_reapplies() == 1);
@@ -6964,18 +6967,29 @@ TEST_CASE("#10476 valve spent by AGE through the engine while a late success is 
     r.require_generation_held();
 
     advance(seconds{1});
-    r.require_rule_has_known_verdict("r1");
+    // The age force itself does not depend on the host; only the inline acknowledgement does
+    // (#4415 skips a HEALTHY rule, and this Service rule reads Unknown on a host with no system
+    // bus, where it is rebuilt instead). So the host-independent assertions always run and the
+    // skip-dependent ones run only when the verdict is known. Never SKIP the whole case.
+    auto& rt = r.runtime(); // once, outside the poll
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            const auto st = rt.status_for_rule("r1");
+            return st.has_value() && (st->last_compliant.has_value() || st->in_unknown);
+        },
+        std::chrono::seconds(30)));
+    const bool verdict_known = !rt.status_for_rule("r1")->in_unknown;
     r.push(); // at the bound: a forced Reapply, a fresh application
     CHECK(r.runtime().application_fence_for_test().first == epoch_before.first + 1);
-    {
+    CHECK(r.f.engine->valve_forced_reapplies() == 1);
+    if (verdict_known) {
         const auto s = r.f.engine->arm_stats();
         REQUIRE(s.has_value());
         CHECK(s->failed == 0);
         CHECK(s->pending == 0);
+        CHECK(r.f.engine->policy_generation() == kHeldGeneration5459); // acknowledged on the push
+        r.check_live_correct_subscription(/*expected_watch_calls=*/1); // the ORIGINAL arm, kept
     }
-    CHECK(r.f.engine->policy_generation() == kHeldGeneration5459); // acknowledged on the push
-    CHECK(r.f.engine->valve_forced_reapplies() == 1);
-    r.check_live_correct_subscription(/*expected_watch_calls=*/1); // the ORIGINAL arm, never replaced
 }
 
 // FU-10 (AC-16, a flip precondition). The per-type mechanism lock is why a Service-type sibling
