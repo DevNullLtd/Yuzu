@@ -1598,6 +1598,138 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): the safety valve bounds EVERY w
 }
 
 // ---------------------------------------------------------------------------
+// #10476: the age bound in EVERY held state. The valve is one line shared by all of them
+// (decide_retry's `outstanding_wedge` arm), so a per-state exemption from the age term would
+// leave the count-bound tests above green. Each section builds the state exactly as its
+// count-bound proof does, keeps the count UNSPENT so age is the binding bound, and steps the
+// injected clock to one nanosecond short of the bound (Suppress: the control) and then onto it.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("GuardianArmAckLedger::decide_retry(): the safety valve's AGE bound applies in every "
+          "held state - a retained compensating wedge, a Recovered entry, and an outstanding wedge "
+          "(hung or compensating) still in `pending` (#10476)",
+          "[spark][ack][5459][10476]") {
+    std::chrono::steady_clock::time_point now{std::chrono::hours{1}};
+    using Cause = GuardianArmAckLedger::ValveForce::Cause;
+
+    // Shared tail: one Suppress spent, age is the binding bound, control then bound.
+    auto expect_age_forces = [&now](Rig5459& f) {
+        REQUIRE(f.retry() == RD::Suppress);
+        REQUIRE(f.ledger.wedge_suppress_count_for_test() < kWedgeSuppressMaxDecisions);
+        now += kWedgeSuppressMaxAge - std::chrono::nanoseconds{1};
+        CHECK(f.retry() == RD::Suppress); // control: one nanosecond young
+        CHECK_FALSE(f.ledger.last_valve_force().has_value());
+        now += std::chrono::nanoseconds{1};
+        CHECK(f.retry() == RD::Reapply);
+        REQUIRE(f.ledger.last_valve_force().has_value());
+        CHECK(f.ledger.last_valve_force()->cause == Cause::Age);
+        CHECK(f.ledger.last_valve_force()->age == kWedgeSuppressMaxAge);
+        CHECK(f.ledger.last_valve_force()->suppressed == 2);
+        CHECK_FALSE(f.ledger.can_advance()); // the valve forces a re-apply, never an ack
+    };
+
+    SECTION("retained compensating wedge (CompensationPending, pending empty)") {
+        Rig5459 f; // after `now`: its ledger's clock refers to it
+        f.ledger.set_clock_for_test([&now] { return now; });
+        auto w = f.wedge("r1", "/a");
+        f.start_compensation("/a");
+        f.open_app();
+        f.ledger.add_pending("r1", w);
+        REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+        REQUIRE(f.ledger.pending_count_for_test() == 0);
+        REQUIRE(f.rt->receipt_recovery_status(w) == RT::RecoveryStatus::CompensationPending);
+        expect_age_forces(f);
+    }
+    SECTION("Recovered (late success adopted, no drain since)") {
+        Rig5459 f;
+        f.ledger.set_clock_for_test([&now] { return now; });
+        auto w = f.wedge("r1", "/a");
+        f.open_app();
+        f.ledger.add_pending("r1", w);
+        REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+        f.b->release_path("/a");
+        REQUIRE(yuzu::test::spin_until([&] { return f.rt->rule_count() == 1; },
+                                       std::chrono::seconds(10)));
+        REQUIRE(f.rt->receipt_recovery_status(w) == RT::RecoveryStatus::Recovered);
+        expect_age_forces(f);
+        // The forced Reapply acknowledged nothing: the next drain records the recovery and acks.
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK(f.ledger.can_advance());
+    }
+    SECTION("outstanding hung wedge still in `pending` (pending loop, wedge_eligible)") {
+        Rig5459 f;
+        f.ledger.set_clock_for_test([&now] { return now; });
+        auto w = f.wedge("r1", "/a");
+        f.open_app();
+        f.ledger.add_pending("r1", w); // deliberately NOT drained
+        REQUIRE(f.ledger.pending_count_for_test() == 1);
+        REQUIRE(f.ledger.failed_receipt_count_for_test() == 0);
+        expect_age_forces(f);
+    }
+    SECTION("compensating wedge still in `pending` (pending loop, compensation_pending)") {
+        Rig5459 f;
+        f.ledger.set_clock_for_test([&now] { return now; });
+        auto w = f.wedge("r1", "/a");
+        f.start_compensation("/a");
+        f.open_app();
+        f.ledger.add_pending("r1", w); // deliberately NOT drained
+        REQUIRE(f.ledger.pending_count_for_test() == 1);
+        REQUIRE(f.ledger.failed_receipt_count_for_test() == 0);
+        REQUIRE(f.rt->receipt_status_wedge_aware(w).compensation_pending);
+        expect_age_forces(f);
+    }
+}
+
+TEST_CASE("GuardianArmAckLedger::decide_retry(): a Committed-only hold is never valve-bounded, "
+          "and a delta that CARRIES an omitted wedge restarts both the age and the count - "
+          "deliberate, owner-accepted behaviour, pinned as current (#10476)",
+          "[spark][ack][5459][10476]") {
+    std::chrono::steady_clock::time_point now{std::chrono::hours{1}};
+    using Cause = GuardianArmAckLedger::ValveForce::Cause;
+
+    SECTION("Committed receipt still in `pending`: no outstanding wedge, so no valve") {
+        Rig5459 f;
+        f.ledger.set_clock_for_test([&now] { return now; });
+        auto done = f.committed_sibling("r1", "/a");
+        f.open_app();
+        f.ledger.add_pending("r1", done); // deliberately NOT drained
+        REQUIRE(f.ledger.pending_count_for_test() == 1);
+        now += 10 * kWedgeSuppressMaxAge;
+        for (std::size_t i = 0; i < 3 * kWedgeSuppressMaxDecisions; ++i)
+            CHECK(f.retry() == RD::Suppress);
+        CHECK_FALSE(f.ledger.last_valve_force().has_value());
+    }
+    SECTION("delta carry: the carried wedge's age and count restart with the new application") {
+        // Owner ruling 120 (2026-12-23): a delta application that carries an omitted wedge
+        // starts a NEW application, so a wedge carried across successive deltas never reaches
+        // the age bound. Accepted, not a defect; the server's own repeat pushes are full pushes.
+        Rig5459 f;
+        f.ledger.set_clock_for_test([&now] { return now; });
+        auto w = f.wedge("r1", "/a");
+        f.open_delta({"r1"});
+        f.ledger.add_pending("r1", w);
+        REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+        REQUIRE(f.retry() == RD::Suppress);
+        REQUIRE(f.ledger.wedge_suppress_count_for_test() == 1);
+
+        now += kWedgeSuppressMaxAge - std::chrono::nanoseconds{1}; // one ns short of the bound
+        f.open_delta({"r2"}); // omits r1: its retained wedge is carried
+        REQUIRE(f.ledger.failed_receipt_count_for_test() == 1);
+        CHECK(f.ledger.wedge_suppress_count_for_test() == 0); // the count restarted
+        CHECK(f.retry() == RD::Suppress); // age restarted: the old opening was 1 ns short of the bound
+        CHECK_FALSE(f.ledger.last_valve_force().has_value());
+
+        now += kWedgeSuppressMaxAge - std::chrono::nanoseconds{1};
+        CHECK(f.retry() == RD::Suppress); // a full bound minus 1 ns after the NEW opening
+        now += std::chrono::nanoseconds{1};
+        CHECK(f.retry() == RD::Reapply);
+        REQUIRE(f.ledger.last_valve_force().has_value());
+        CHECK(f.ledger.last_valve_force()->cause == Cause::Age);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // #5459 (option D), compensation-aware suppression: #4472 made a wedge whose late
 // result has RETURNED, with a compensating teardown outstanding, not K-eligible. The
 // ledger must still hold a handle on it (BOTH drain loops retain it) so held pushes

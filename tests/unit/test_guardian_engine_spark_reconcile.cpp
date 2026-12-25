@@ -6883,6 +6883,101 @@ TEST_CASE("#10432/#10476/#10475 valve spent by AGE through the engine: the push 
     CHECK(wire.at("yuzu.guardian_valve_forced_reapplies") == "1");
 }
 
+// #10476: the same age bound through the engine in the two other held states the ledger tests
+// name - a compensating wedge and a Recovered entry. (The retained hung wedge is the test above.)
+TEST_CASE("#10476 valve spent by AGE through the engine while a compensating teardown is "
+          "outstanding: the push 270 s after the application opened is a Reapply and an age force; "
+          "the generation stays held",
+          "[spark][guardian][reconcile][5459][5459valve][10476]") {
+    using namespace std::chrono_literals;
+    using std::chrono::seconds;
+    // Declared BEFORE `r` so they outlive the engine's own threads, which read the clock.
+    std::chrono::steady_clock::time_point now{std::chrono::hours{1}};
+    std::mutex now_mu;
+    LateFailureRig5459 r;
+    r.f.engine->set_ack_clock_for_test([&] {
+        std::lock_guard lk(now_mu);
+        return now;
+    });
+    auto advance = [&](seconds d) {
+        std::lock_guard lk(now_mu);
+        now += d;
+    };
+    r.park_and_wedge();
+    r.suppressed_repushes(2); // nowhere near the count bound
+
+    // The late arm will SUCCEED but its adoption fails: the compensating disarm is parked.
+    r.runtime().set_drain_fault_point_for_test(12); // one-shot, self-clearing
+    r.f.mechanism->hang_next_unwatch_isolated();
+    r.f.mechanism->release_hang();
+    REQUIRE(r.f.mechanism->wait_entered_isolated_unwatch(30s));
+    REQUIRE(r.f.engine->oldest_outstanding_compensation_age_seconds().has_value());
+    r.require_generation_held();
+    CHECK(r.f.engine->valve_forced_reapplies() == 0);
+
+    advance(yuzu::agent::kWedgeSuppressMaxAge - seconds{1});
+    r.suppressed_repush(); // one second young: still a Suppress
+    CHECK(r.f.engine->valve_forced_reapplies() == 0);
+    const auto epoch_before = r.runtime().application_fence_for_test();
+
+    advance(seconds{1});
+    r.push(); // at the bound: a forced Reapply
+    CHECK(r.runtime().application_fence_for_test().first == epoch_before.first + 1);
+    r.require_generation_held(); // forced, never acknowledged
+    CHECK(r.f.engine->valve_forced_reapplies() == 1);
+
+    r.f.mechanism->release_isolated_unwatch_hang(); // let the rig shut down cleanly
+}
+
+TEST_CASE("#10476 valve spent by AGE through the engine while a late success is Recovered "
+          "(adopted, no tick since): the push 270 s after the application opened is a Reapply "
+          "that acknowledges inline (#4415 skip) and is counted as an age force",
+          "[spark][guardian][reconcile][5459][5459valve][10476]") {
+    using std::chrono::seconds;
+    std::chrono::steady_clock::time_point now{std::chrono::hours{1}};
+    std::mutex now_mu;
+    LateFailureRig5459 r;
+    r.f.engine->set_ack_clock_for_test([&] {
+        std::lock_guard lk(now_mu);
+        return now;
+    });
+    auto advance = [&](seconds d) {
+        std::lock_guard lk(now_mu);
+        now += d;
+    };
+    r.park_and_wedge();
+    r.suppressed_repushes(2); // the count budget is NOT spent: age is the binding bound
+
+    r.f.mechanism->release_hang();
+    r.await_late_result_landed();
+    REQUIRE(r.f.engine->spark_armed_rule_count() == 1);
+    r.require_generation_held();
+    CHECK(r.f.engine->valve_forced_reapplies() == 0);
+
+    advance(yuzu::agent::kWedgeSuppressMaxAge - seconds{1});
+    const auto epoch_before = r.runtime().application_fence_for_test();
+    // Recovered, one second young: still a Suppress. Not suppressed_repush(): that helper
+    // expects the hung claim and runs a tick, and a tick would record the recovery and ack.
+    r.push();
+    CHECK(r.runtime().application_fence_for_test() == epoch_before); // no new application
+    CHECK(r.f.engine->valve_forced_reapplies() == 0);
+    r.require_generation_held();
+
+    advance(seconds{1});
+    r.require_rule_has_known_verdict("r1");
+    r.push(); // at the bound: a forced Reapply, a fresh application
+    CHECK(r.runtime().application_fence_for_test().first == epoch_before.first + 1);
+    {
+        const auto s = r.f.engine->arm_stats();
+        REQUIRE(s.has_value());
+        CHECK(s->failed == 0);
+        CHECK(s->pending == 0);
+    }
+    CHECK(r.f.engine->policy_generation() == kHeldGeneration5459); // acknowledged on the push
+    CHECK(r.f.engine->valve_forced_reapplies() == 1);
+    r.check_live_correct_subscription(/*expected_watch_calls=*/1); // the ORIGINAL arm, never replaced
+}
+
 // FU-10 (AC-16, a flip precondition). The per-type mechanism lock is why a Service-type sibling
 // cannot arm while one Service watch() is parked, and it is why the forced Reapply the safety
 // valve buys used to cost a healthy same-type sibling: its teardown and its re-arm queued behind
