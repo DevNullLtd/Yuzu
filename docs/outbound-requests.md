@@ -21,7 +21,7 @@ is, and the rules the queue keeps.
 | `retry_wait` | not sent or not delivered; waits to be tried again (the sender moves a request here, [outbound sender](outbound-sender.md)) |
 | `needs_resolution` | the outcome is unknown; the sender puts a request here, and only an operator moves it on (resolve, below). It never expires |
 | `delivered`, `dead` | finished (the sender settles a request into one of these) |
-| `cancelled`, `abandoned` | finished by an operator: `cancelled` before a send, `abandoned` from `needs_resolution` |
+| `cancelled`, `abandoned` | finished by an operator: `cancelled` from `pending` or `retry_wait` (not being sent) or from a `dead` request that has an ordering key, `abandoned` from `needs_resolution` |
 | `expired` | finished undelivered: it ran out of life before it was delivered |
 
 A new request is `pending`, and the store's `expire_due` turns a `pending` or `retry_wait` request whose

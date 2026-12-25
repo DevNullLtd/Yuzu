@@ -2,9 +2,10 @@
 
 /// @file outbound_resolution_service.hpp
 /// The one door an operator uses to end or resolve an outbound request (PR 1.9): cancel a request
-/// that has not been sent, or resolve one the engine could not settle (`needs_resolution`) as
-/// delivered, send again or abandoned. The REST routes and the MCP tools are thin adapters over
-/// this service; neither writes SQL or an audit row.
+/// that is not being sent, or release a dead one that holds an ordering key, or resolve one the
+/// engine could not settle (`needs_resolution`) as delivered, send again or abandoned. The REST
+/// routes and the MCP tools are thin adapters over this service; neither writes SQL or an audit
+/// row.
 ///
 /// ORDER. Validate, read the request, answer an idempotent repeat, write the `attempted` audit row,
 /// make the one guarded store change, write the outcome audit row. The `attempted` row comes first
@@ -22,6 +23,12 @@
 /// flag of that attempt; only then does it make the change. When the owed row or the flag clear
 /// fails, nothing is changed (Unavailable). The trail therefore shows the sender's row for the
 /// earlier attempt first, then the operator's rows.
+///
+/// A cancel has one more step. The store's cancel does not match a request that still owes its
+/// sender row. When the sender settles the request after the service's first read, that cancel
+/// matches nothing; the service then reads the request again and, if the row is owed, writes it
+/// and clears the flag as above and tries the cancel once more. A second miss is refused from a
+/// fresh read, like any other.
 ///
 /// REPEAT. A repeat of an action already applied (same action on a request already in that end
 /// state, with the same attempt number) answers success with `repeat = true`, changes nothing and
@@ -285,8 +292,9 @@ public:
 
     /// Cancel a request in `pending` or `retry_wait`, or a `dead` request that has an ordering key
     /// (cancelling it lets the later requests of its key be sent; the store makes the change and
-    /// refuses a `dead` request with no key). A request being sent is InFlight; any other state is
-    /// WrongState (a `cancelled` request answers success, repeat).
+    /// refuses a `dead` request with no key, and any request that still owes its sender row: the
+    /// service writes that row first, see the owed row notes above). A request being sent is
+    /// InFlight; any other state is WrongState (a `cancelled` request answers success, repeat).
     [[nodiscard]] Result<ResolutionResult> cancel(const Actor& actor, std::string_view id,
                                                   const std::optional<std::string>& note);
 

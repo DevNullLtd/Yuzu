@@ -2146,6 +2146,28 @@ TEST_CASE("request store[pg]: a keyed dead request counts toward its own submitt
     CHECK(f.store->enqueue(make("mine-now")).has_value());
 }
 
+TEST_CASE("request store[pg]: the per-submitter figure counts that submitter's own held rows "
+          "only, and the global figure counts queued rows only",
+          "[pg][outbound_request][outbound_ordering]") {
+    Fixture f;
+    // Bob holds one row fewer than his cap; Alice holds a full cap of unreleased keyed dead
+    // requests; Dave's queued requests stand one below the global cap.
+    f.sql(bulk_insert_keyed_dead(kMaxQueuedPerSubmitter - 1, 1, "bob"));
+    f.sql(bulk_insert_keyed_dead(kMaxQueuedPerSubmitter, 1, "alice"));
+    f.sql(bulk_insert(kMaxQueuedRequests - 1, "pending", 1, "dave"));
+    // Neither Alice's held rows nor Dave's queue move Bob's own figure, and the held rows add
+    // nothing to the global one.
+    CHECK(f.store->has_room("bob", 1).value());
+    CHECK(error_of(f.store->has_room("alice", 1)) == Err::QueueFull);
+    // One more held row of Bob's fills his own cap, and nothing else changes.
+    f.sql(bulk_insert_keyed_dead(1, 1, "bob"));
+    CHECK(error_of(f.store->has_room("bob", 1)) == Err::QueueFull);
+    CHECK(f.store->has_room("carol", 1).value());
+    // One more queued request fills the global cap for everyone.
+    f.sql(bulk_insert(1, "pending", 1, "dave"));
+    CHECK(error_of(f.store->has_room("carol", 1)) == Err::QueueFull);
+}
+
 TEST_CASE("request store[pg]: a keyed dead request's bytes do not count toward the byte cap",
           "[pg][outbound_request][outbound_ordering]") {
     // Bytes of a keyed dead request that would fill the byte cap if they counted.

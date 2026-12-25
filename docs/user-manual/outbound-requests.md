@@ -92,9 +92,9 @@ was given, never its value.
 
 ## Cancel and resolve
 
-- **Cancel** ends a queued request (`pending` or `retry_wait`) before it is sent. A request that is
+- **Cancel** ends a queued request (`pending` or `retry_wait`) that is not being sent. A request that is
   being sent cannot be cancelled; wait for the attempt to finish. Cancel also ends a `dead` request that
-  has an ordering key: that releases the key, so the requests waiting behind it can be sent. A `dead`
+  has an ordering key, even though the vendor may already have received it: that releases the key, so the requests waiting behind it can be sent. A `dead`
   request without an ordering key cannot be cancelled. To resubmit work whose earlier request ended `dead`
   with an ordering key, cancel that request first: a new request on the same key queues behind it.
 - **Resolve** acts on a request in `needs_resolution` (the outcome is unknown). Choose `delivered`

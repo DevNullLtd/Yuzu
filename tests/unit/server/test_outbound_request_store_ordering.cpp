@@ -256,13 +256,20 @@ constexpr const char* kEnded[] = {"delivered", "cancelled", "expired", "abandone
 /// throws: a std::thread destroyed while joinable calls std::terminate, which would abort the whole
 /// test binary and hide every other result. Declare it after every local the threads use, so the
 /// joins run before those locals are destroyed. (std::jthread is not used: it is not available in
-/// every supported libc++.)
+/// every supported libc++.) When a case's workers wait on a start flag, the guard is given that
+/// flag and sets it before the joins, so that an exit before the case sets it itself (a throw
+/// while the threads are being started) ends the workers that did start instead of hanging the
+/// join.
 struct ThreadJoinGuard {
     std::vector<std::thread>& threads;
+    std::atomic<bool>* release;
     ThreadJoinGuard(const ThreadJoinGuard&) = delete;
     ThreadJoinGuard& operator=(const ThreadJoinGuard&) = delete;
-    explicit ThreadJoinGuard(std::vector<std::thread>& t) : threads(t) {}
+    explicit ThreadJoinGuard(std::vector<std::thread>& t, std::atomic<bool>* start_flag = nullptr)
+        : threads(t), release(start_flag) {}
     ~ThreadJoinGuard() {
+        if (release != nullptr)
+            release->store(true);
         for (auto& t : threads)
             if (t.joinable())
                 t.join();
@@ -473,6 +480,41 @@ TEST_CASE("request store[pg]: starting the store leaves a sequence that is ahead
     CHECK(f.value(state) == at_highest);
 }
 
+TEST_CASE("request store[pg]: starting the store refuses a sequence or a stored position at the "
+          "largest number, and opens once it is moved off it",
+          "[pg][outbound_request][outbound_ordering]") {
+    const std::string seq = kOrderingSeq;
+    const std::string largest = "9223372036854775807";
+    Fixture f;
+    const auto id = f.enqueue("k1", "order-a");
+
+    // The sequence has handed out the largest number it holds: it has no next number.
+    f.sql("SELECT setval('" + seq + "', " + largest + ")");
+    {
+        OutboundRequestStore refused{*f.pool};
+        CHECK_FALSE(refused.is_open());
+    }
+    f.sql("SELECT setval('" + seq + "', 500)");
+    {
+        OutboundRequestStore reopened{*f.pool};
+        CHECK(reopened.is_open());
+    }
+
+    // A stored request holds the largest position: the sequence cannot be moved past it.
+    f.sql("SELECT setval('" + seq + "', 1, false)");
+    f.sql("UPDATE outbound_request_store.request SET ordering_seq = " + largest + " WHERE id = '" +
+          id + "'");
+    {
+        OutboundRequestStore refused{*f.pool};
+        CHECK_FALSE(refused.is_open());
+    }
+    f.sql("UPDATE outbound_request_store.request SET ordering_seq = 2 WHERE id = '" + id + "'");
+    {
+        OutboundRequestStore reopened{*f.pool};
+        CHECK(reopened.is_open());
+    }
+}
+
 TEST_CASE("request store[pg]: a keyed enqueue while serving takes a position above every stored "
           "one, however the sequence was left behind, and moves the sequence forward",
           "[pg][outbound_request][outbound_ordering]") {
@@ -673,7 +715,7 @@ TEST_CASE("request store[pg]: concurrent enqueues get positions in the order the
     std::atomic<bool> go{false};
     std::atomic<int> failures{0};
     std::vector<std::thread> threads;
-    ThreadJoinGuard join_guard{threads};
+    ThreadJoinGuard join_guard{threads, &go};
     for (int t = 0; t < kThreads; ++t) {
         threads.emplace_back([&, t] {
             while (!go.load())
@@ -862,6 +904,17 @@ TEST_CASE("request store[pg]: cancelling a keyed dead head ends it, keeps its ou
                                   "request_id = '" +
                                   head + "'");
     const auto before = f.column(head, "updated_at");
+
+    // The sender's own outcome row of the attempt is still owed: nothing is released until it is
+    // stored and its flag cleared.
+    REQUIRE(f.column(head, "audit_owed") == "true");
+    const auto owed = f.store->cancel(head);
+    REQUIRE(owed.has_value());
+    CHECK_FALSE(owed->applied);
+    CHECK(f.column(head, "state") == "dead");
+    CHECK(f.column(head, "outcome_reason") == "rejected_by_vendor");
+    CHECK(f.column(head, "updated_at") == before);
+    REQUIRE(f.store->mark_audit_written(head, 1).value());
 
     const auto out = f.store->cancel(head);
     REQUIRE(out.has_value());

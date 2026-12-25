@@ -14889,8 +14889,8 @@ so the operator can decide. A stored row the server cannot read answers `422` wi
 
 #### `POST /api/v1/outbound/requests/{id}/cancel`
 
-End a `pending` or `retry_wait` request as `cancelled`, or release a `dead` request that has an ordering
-key (the request moves from `dead` to `cancelled`, keeps its `outcome`, and the later requests of its key
+End a `pending` or `retry_wait` request that is not being sent as `cancelled`, or release a `dead` request that has an ordering
+key (the vendor may already have received it; the request moves from `dead` to `cancelled`, keeps its `outcome`, and the later requests of its key
 can then be sent). A `dead` request without an ordering key is `409` `wrong_state`. **Permission:** `OutboundRequest:Write`
 (Administrator by default), MFA step-up on a browser session. The body is empty or one JSON object `{note?}` (`note`: at most 256 bytes, audit row only). `data` is
 `{request_id, state, generation, repeat}`, with `audit_persisted: false` (and the header
@@ -17642,7 +17642,7 @@ The server refuses to start (exit status `1`) if a mutating route is registered 
 - `POST /api/v1/guaranteed-state/policy-generation/raise` (raise the Guardian policy generation)
 - `POST /api/v1/inventory/removals/epoch-bump` (bump the removals feed epoch)
 - `POST /api/v1/outbound/requests` (queue an outbound request)
-- `POST /api/v1/outbound/requests/{id}/cancel` (cancel a queued outbound request)
+- `POST /api/v1/outbound/requests/{id}/cancel` (cancel a queued outbound request, or release a keyed `dead` one)
 - `POST /api/v1/outbound/requests/{id}/resolve` (settle an outbound request whose send outcome is unknown)
 - `PUT /api/v1/config/{key}` (write a runtime-configuration override; its legacy twin `PUT /api/config/{key}` is not step-up gated)
 - `POST /api/v1/crypto/revocation-sources` (register a CRL source)

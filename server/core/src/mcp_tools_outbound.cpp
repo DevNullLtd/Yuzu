@@ -793,10 +793,11 @@ constexpr ToolRecord kToolRecords[] = {
      ServiceScopeClass::denied, ToolEffect::ReadOnly, true, "Get outbound request",
      &handle_get_outbound_request},
     {"cancel_outbound_request",
-     "Cancel one outbound request that has not been sent: its state must be pending or "
-     "retry_wait, or dead with an ordering key. It ends as cancelled for good and nothing "
-     "more is sent for it; cancelling a dead request that has an ordering key lets the later "
-     "requests of that key be sent (its first outcome stays on the record), and a dead "
+     "Cancel one outbound request: its state must be pending or retry_wait (a request that "
+     "is not being sent), or dead with an ordering key. It ends as cancelled for good and "
+     "nothing more is sent for it; cancelling a dead request that has an ordering key "
+     "releases its key, so the later requests of that key can be sent (the request may have "
+     "reached the vendor, and its first outcome stays on the record), and a dead "
      "request without an ordering key cannot be cancelled. A request "
      "being sent (state sending) is refused as in_flight, so read it again once the attempt "
      "ends, and a request already cancelled answers success with repeat true and changes "

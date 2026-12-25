@@ -35,6 +35,9 @@ struct FakeBackend final : ResolutionBackend {
     /// service's read and its change.
     std::function<void(FakeBackend&)> after_first_read;
     bool first_read_done = false;
+    /// Called right after the flag is cleared: lets a test move the request on between the owed
+    /// row and the change.
+    std::function<void(FakeBackend&)> after_mark;
     std::vector<std::string>* events = nullptr;
     int changes = 0;
     std::int32_t last_attempt = -1;
@@ -88,6 +91,8 @@ struct FakeBackend final : ResolutionBackend {
             return std::unexpected(*mark_error);
         marked.emplace_back(std::string{id}, attempt);
         head.audit_owed = false;
+        if (after_mark)
+            after_mark(*this);
         return true;
     }
     Result<TransitionOutcome> finish(const char* what, bool allowed, S to,
@@ -105,9 +110,11 @@ struct FakeBackend final : ResolutionBackend {
         return TransitionOutcome{true, head.state, head.generation};
     }
     Result<TransitionOutcome> cancel(std::string_view) override {
+        // As the store's guarded statement: a request that still owes the sender's row is not
+        // matched in any state.
         return finish("cancel",
-                      head.state == S::Pending || head.state == S::RetryWait ||
-                          (head.state == S::Dead && keyed),
+                      !head.audit_owed && (head.state == S::Pending || head.state == S::RetryWait ||
+                                           (head.state == S::Dead && keyed)),
                       S::Cancelled, reason::kOperatorCancelled, false);
     }
     Result<TransitionOutcome> resolve_delivered(std::string_view, std::int32_t attempt,
@@ -628,4 +635,114 @@ TEST_CASE("resolution service: a request that owes no row gets no extra row",
     CHECK(h.events == std::vector<std::string>{"audit:attempted", "change:abandon",
                                                "audit:success"});
     CHECK(h.backend.marked.empty());
+}
+
+TEST_CASE("resolution service: a cancel that finds the sender's row owed after the first read "
+          "stores that row, then cancels",
+          "[outbound_resolution][outbound_ordering]") {
+    Harness h;
+    h.backend.keyed = true;
+    // The first read shows a request that is being sent and owes nothing. Before the change the
+    // sender settles it as dead, which leaves its own row owed.
+    h.backend.head.state = S::Sending;
+    h.backend.head.outcome_reason.reset();
+    h.backend.after_first_read = [](FakeBackend& b) {
+        b.head.state = S::Dead;
+        b.head.outcome_reason = std::string{reason::kRejectedByVendor};
+        b.head.audit_owed = true;
+    };
+    const auto r = h.service.cancel(h.actor, kId, std::nullopt);
+    REQUIRE(r.has_value());
+    CHECK(r->state == S::Cancelled);
+    CHECK_FALSE(r->repeat);
+    // The first cancel matched nothing; the owed row is stored and its flag cleared; the second
+    // cancel applies. The `attempted` row is written once, at the start.
+    CHECK(h.events == std::vector<std::string>{"audit:attempted", "change:cancel", "read:record",
+                                               "audit:recorded", "mark", "change:cancel",
+                                               "audit:success"});
+    REQUIRE(h.rows.size() == 3);
+    CHECK(h.rows[0].action == kCancelAuditAction);
+    CHECK(h.rows[0].result == "attempted");
+    // The owed row is the sender's, built from the state and reason the attempt ended with, not
+    // the operator's reason.
+    CHECK(h.rows[1].action == "outbound.request.outcome");
+    CHECK(h.rows[1].detail.find("state=dead") != std::string::npos);
+    CHECK(h.rows[1].detail.find("reason=rejected_by_vendor") != std::string::npos);
+    CHECK(h.rows[2].action == kCancelAuditAction);
+    CHECK(h.rows[2].result == "success");
+    REQUIRE(h.backend.marked.size() == 1);
+    CHECK_FALSE(h.backend.head.audit_owed);
+    CHECK(h.backend.head.state == S::Cancelled);
+    CHECK(h.counter("cancel", "applied") == "1");
+}
+
+TEST_CASE("resolution service: a cancel whose owed row cannot be stored changes nothing",
+          "[outbound_resolution][outbound_ordering]") {
+    const auto make = [](Harness& h) {
+        h.backend.keyed = true;
+        h.backend.head.state = S::Sending;
+        h.backend.head.outcome_reason.reset();
+        h.backend.after_first_read = [](FakeBackend& b) {
+            b.head.state = S::Dead;
+            b.head.outcome_reason = std::string{reason::kRejectedByVendor};
+            b.head.audit_owed = true;
+        };
+    };
+    {
+        Harness h;
+        make(h);
+        h.outcome_rows_refused = true;
+        const auto r = h.service.cancel(h.actor, kId, std::nullopt);
+        CHECK(error_of(r) == Err::Unavailable);
+        // The request is as the sender left it: still dead, still owing its row.
+        CHECK(h.backend.head.state == S::Dead);
+        CHECK(h.backend.head.audit_owed);
+        CHECK(h.backend.head.outcome_reason == std::string{reason::kRejectedByVendor});
+        CHECK(h.backend.marked.empty());
+        CHECK(h.events == std::vector<std::string>{"audit:attempted", "change:cancel",
+                                                   "read:record", "audit:recorded",
+                                                   "audit:failure"});
+        CHECK(h.counter("cancel", "failed") == "1");
+        CHECK(h.counter("cancel", "applied") == "0");
+    }
+    {
+        // The row is stored but its flag cannot be cleared.
+        Harness h;
+        make(h);
+        h.backend.mark_error = RequestError::DbError;
+        const auto r = h.service.cancel(h.actor, kId, std::nullopt);
+        CHECK(error_of(r) == Err::Unavailable);
+        CHECK(h.backend.head.state == S::Dead);
+        CHECK(h.backend.head.audit_owed);
+        CHECK(h.counter("cancel", "failed") == "1");
+    }
+}
+
+TEST_CASE("resolution service: a cancel that misses twice is refused from a fresh read, with one "
+          "owed row at most",
+          "[outbound_resolution]") {
+    Harness h;
+    h.backend.keyed = true;
+    // The request is dead and owes its row, but the second cancel still misses: another operator
+    // call moved it to needs_resolution in between. The refusal names the state read last.
+    h.backend.head.state = S::Sending;
+    h.backend.head.outcome_reason.reset();
+    h.backend.after_first_read = [](FakeBackend& b) {
+        b.head.state = S::Dead;
+        b.head.outcome_reason = std::string{reason::kRejectedByVendor};
+        b.head.audit_owed = true;
+        b.after_mark = [](FakeBackend& again) {
+            again.head.state = S::NeedsResolution;
+        };
+    };
+    const auto r = h.service.cancel(h.actor, kId, std::nullopt);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().error == Err::WrongState);
+    REQUIRE(r.error().current_state.has_value());
+    CHECK(*r.error().current_state == S::NeedsResolution);
+    CHECK(h.backend.marked.size() == 1);
+    CHECK(h.events == std::vector<std::string>{"audit:attempted", "change:cancel", "read:record",
+                                               "audit:recorded", "mark", "change:cancel",
+                                               "audit:denied"});
+    CHECK(h.counter("cancel", "refused") == "1");
 }

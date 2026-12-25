@@ -544,7 +544,8 @@ constexpr std::array<ToolFamily, 45> kFamilies{{
      "(creating and changing them is REST only)",
      kOutboundConnections},
     {"Outbound requests", "queue a call to an external service through a connection, read the "
-                          "queue, cancel a request that has not been sent, and settle one whose "
+                          "queue, cancel a request that is not being sent or release a dead "
+                          "one that holds an ordering key, and settle one whose "
                           "send outcome is unknown (a supervised token needs a second "
                           "administrator's approval for each of the three writes; success means "
                           "queued, not delivered)",

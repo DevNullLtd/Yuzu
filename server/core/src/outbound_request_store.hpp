@@ -325,7 +325,9 @@ public:
     /// `dead` request that carries an ordering key also moves to `cancelled` (the release of a
     /// blocking head; its `outcome` is kept). A `dead` request without a key blocks nothing and
     /// never matches, and neither does a `sending` row, so a cancel cannot race the sender into a
-    /// half-sent state.
+    /// half-sent state. A request that still owes the sender's outcome row (`audit_owed`) never
+    /// matches in any of these states: that row is stored first and the flag cleared
+    /// (mark_audit_written), and the cancel is made after.
     [[nodiscard]] Result<TransitionOutcome> cancel(std::string_view id);
     /// `needs_resolution` with `attempt_no` -> `delivered`, reason operator_delivered; a non-empty
     /// `ref` (at most kMaxExternalRefBytes) is stored as the external reference. `audit_owed` is
