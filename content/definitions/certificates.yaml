@@ -390,8 +390,14 @@ metadata:
     host name are never reported, and a secret key packet in a public key block or a binary keyring means no
     object from that file. No private key is parsed or returned: the public key of an SSH or OpenPGP object is
     in its bytes rows. Read-only:
-    nothing is changed. Bounds: an object over 4 MiB is reported skipped with the note over_object_bound and
-    its bytes are not returned, a Linux file is read in a window of at most 16 MiB, and a file
+    nothing is changed. Bounds: a certificate or a revocation list over 4 MiB and up to 16 MiB is returned in
+    ordered pieces of 4,080 KiB, each piece a bytes-row chunk of its own at its absolute offset and addressed
+    through the cursor, so a resume continues at the same offset; its cert row is skipped with the note
+    delivered_in_pieces, and it is delivered only when its opening reads as a certificate or a list. Any other
+    object over 4 MiB, and one over 16 MiB, is reported skipped with the note over_object_bound and its bytes are
+    not returned. A property over 64 KiB is returned whole as propbytes rows while the long properties of one
+    place total at most 4 MiB; one past that is a prop row with a dash and its real length, and the source is
+    partial with prop_over_bound. A Linux file is read in a window of at most 16 MiB, and a file
     that is neither PEM with a certificate block nor exactly one DER certificate is skipped as not
     a certificate, without a gap, except that a file of the machine's SSH directory or of a system
     keyring directory, opened by its name, that holds no key is reported unsupported with format_unsupported (a
@@ -625,38 +631,38 @@ spec:
     columns:
       - name: row_kind
         type: string
-        values: [cert, ext, name, san, field, occ, prop, bytes, coverage, gap, cursor, discover]
-        description: 'Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), bytes (the exact encoded bytes, in chunks), coverage (one per source read), gap (one place a source could not read), cursor (the token to continue) and discover (the last row of every slice).'
+        values: [cert, ext, name, san, field, occ, prop, propbytes, bytes, coverage, gap, cursor, discover]
+        description: 'Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), propbytes (the raw value of a property over 64 KiB, in chunks), bytes (the exact encoded bytes, in chunks), coverage (one per source read), gap (one place a source could not read), cursor (the token to continue) and discover (the last row of every slice).'
         example: cert
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'cert, ext, name, san, field, prop and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. gap: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.'
+        description: 'cert, ext, name, san, field, prop, propbytes and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. gap: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.'
         example: 0f7c2a51e9d3b6a84c1d0e5f7a9b2c3d4e6f8091a2b3c4d5e6f708192a3b4c5d
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). gap: the reason, one token of the closed list. discover: the reason, or "-".'
+        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop and propbytes: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). gap: the reason, one token of the closed list. discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3
         type: string
-        description: 'cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported, not_attempted or continuing). gap: the path of the file, directory or link the source could not read, cut at 1024 bytes. discover: seq=<n>, the slice number.'
+        description: 'cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop and propbytes: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported, not_attempted or continuing). gap: the path of the file, directory or link the source could not read, cut at 1024 bytes. discover: seq=<n>, the slice number.'
         example: ok
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. bytes: the chunk as base64. coverage: the reasons the source met in this slice, in the order met (at most eight, each followed by *<count> when met more than once, then more_reasons), or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
+        description: 'cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. propbytes: the offset of this chunk of the raw value of the property. bytes: the chunk as base64. coverage: the reasons the source met in this slice, in the order met (at most eight, each followed by *<count> when met more than once, then more_reasons), or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_5
         type: string
-        description: 'cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
+        description: 'cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key, or "-" for a property over 64 KiB. propbytes: the total length of the raw value of the property. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_6
         type: string
-        description: 'cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; complete only on the slice that finishes the plan with no source ended in a gap or left unattempted (a source that is unsupported is neither), so a slice that leaves a cursor is partial.'
+        description: 'cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. propbytes: the chunk of the raw value of the property as base64, text and bytes alike. discover: coverage=complete or partial; complete only on the slice that finishes the plan with no source ended in a gap or left unattempted (a source that is unsupported is neither), so a slice that leaves a cursor is partial.'
         example: "2024-01-09T00:00:00Z"
         platforms: [windows, linux, darwin]
       - name: field_7
@@ -1002,7 +1008,12 @@ metadata:
     trust lists (ctl), OCSP responses (ocsp_response), timestamp tokens (timestamp_token) and
     card-verifiable certificates (cvc) in DER; a trust list or timestamp token that carries certificates
     yields them as x509 objects too. A file under a relatives' extension (crl, csr, req, p10, stl, tsr, tst, ocsp, cvcert, cvc)
-    that holds none of these is partial with unreadable_file (over_object_bound when it is over 4 MiB). A
+    that holds none of these is partial with unreadable_file (over_object_bound when it is over 4 MiB; a
+    revocation list over 4 MiB and up to 16 MiB is delivered in pieces). A certificate over 4 MiB and up to
+    16 MiB is delivered in pieces too, each piece a bytes-row chunk of its own at its absolute offset, and a
+    property over 64 KiB (a PKCS#12 friendly name or a JWK kid, for one) is returned whole as propbytes rows
+    while the long properties of one place total at most 4 MiB; any other object over 4 MiB is
+    over_object_bound. A
     certificate request is reported with its decoded data points and without bytes rows, because its
     attributes can hold a challenge password in clear text; its object id is the SHA-256 of the whole
     request, attributes included, and a value of it over 4,096 bytes is written as a dash with the note
@@ -1249,38 +1260,38 @@ spec:
     columns:
       - name: row_kind
         type: string
-        values: [cert, ext, name, san, field, occ, prop, bytes, coverage, gap, cursor, discover]
-        description: 'Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), bytes (the exact encoded bytes, in chunks), coverage (one per source read), gap (one place a source could not read), cursor (the token to continue) and discover (the last row of every slice).'
+        values: [cert, ext, name, san, field, occ, prop, propbytes, bytes, coverage, gap, cursor, discover]
+        description: 'Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), propbytes (the raw value of a property over 64 KiB, in chunks), bytes (the exact encoded bytes, in chunks), coverage (one per source read), gap (one place a source could not read), cursor (the token to continue) and discover (the last row of every slice).'
         example: cert
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'cert, ext, name, san, field, prop and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. gap: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.'
+        description: 'cert, ext, name, san, field, prop, propbytes and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. gap: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.'
         example: 0f7c2a51e9d3b6a84c1d0e5f7a9b2c3d4e6f8091a2b3c4d5e6f708192a3b4c5d
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). gap: the reason, one token of the closed list. discover: the reason, or "-".'
+        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop and propbytes: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware or file). gap: the reason, one token of the closed list. discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3
         type: string
-        description: 'cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported, not_attempted or continuing). gap: the path of the file, directory or link the source could not read, cut at 1024 bytes. discover: seq=<n>, the slice number.'
+        description: 'cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop and propbytes: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported, not_attempted or continuing). gap: the path of the file, directory or link the source could not read, cut at 1024 bytes. discover: seq=<n>, the slice number.'
         example: ok
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. bytes: the chunk as base64. coverage: the reasons the source met in this slice, in the order met (at most eight, each followed by *<count> when met more than once, then more_reasons), or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
+        description: 'cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. propbytes: the offset of this chunk of the raw value of the property. bytes: the chunk as base64. coverage: the reasons the source met in this slice, in the order met (at most eight, each followed by *<count> when met more than once, then more_reasons), or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_5
         type: string
-        description: 'cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
+        description: 'cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key, or "-" for a property over 64 KiB. propbytes: the total length of the raw value of the property. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_6
         type: string
-        description: 'cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; complete only on the slice that finishes the plan with no source ended in a gap or left unattempted (a source that is unsupported is neither), so a slice that leaves a cursor is partial.'
+        description: 'cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. propbytes: the chunk of the raw value of the property as base64, text and bytes alike. discover: coverage=complete or partial; complete only on the slice that finishes the plan with no source ended in a gap or left unattempted (a source that is unsupported is neither), so a slice that leaves a cursor is partial.'
         example: "2024-01-09T00:00:00Z"
         platforms: [windows, linux, darwin]
       - name: field_7
@@ -1407,7 +1418,11 @@ metadata:
     certificate are read as the scan action reads them, each as an object of its own kind (revocation lists,
     certificate requests and attribute certificates in PEM or DER; certificate trust lists, OCSP responses,
     timestamp tokens and card-verifiable certificates in DER), and a file under a relatives' extension that holds none of these is partial with unreadable_file
-    (over_object_bound when it is over 4 MiB). A certificate request is reported with its decoded data
+    (over_object_bound when it is over 4 MiB; a revocation list over 4 MiB and up to 16 MiB is delivered in
+    pieces). A certificate over 4 MiB and up to 16 MiB is delivered in pieces too, each piece a bytes-row chunk
+    of its own at its absolute offset, and a property over 64 KiB (a PKCS#12 friendly name or a JWK kid, for one)
+    is returned whole as propbytes rows while the long properties of one place total at most 4 MiB; any other
+    object over 4 MiB is over_object_bound. A certificate request is reported with its decoded data
     points and without bytes rows, because its attributes can hold a challenge password in clear text; its
     object id is the SHA-256 of the whole request, attributes included, and a value of it over 4,096 bytes is
     written as a dash and the notes column of its cert row says so. A key comment, an
@@ -1638,38 +1653,38 @@ spec:
     columns:
       - name: row_kind
         type: string
-        values: [cert, ext, name, san, field, occ, prop, bytes, coverage, gap, cursor, discover]
-        description: 'Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), bytes (the exact encoded bytes, in chunks), coverage (one per source read), gap (one place a source could not read), cursor (the token to continue) and discover (the last row of every slice).'
+        values: [cert, ext, name, san, field, occ, prop, propbytes, bytes, coverage, gap, cursor, discover]
+        description: 'Row shape discriminator (field 0). Values: cert (one per certificate), ext, name, san and field (the decoded data points of a certificate), occ (one place a certificate was found), prop (a store property of a place), propbytes (the raw value of a property over 64 KiB, in chunks), bytes (the exact encoded bytes, in chunks), coverage (one per source read), gap (one place a source could not read), cursor (the token to continue) and discover (the last row of every slice).'
         example: cert
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'cert, ext, name, san, field, prop and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. gap: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.'
+        description: 'cert, ext, name, san, field, prop, propbytes and bytes: the object id, the SHA-256 of the exact bytes (lowercase hex). occ: the object id as well. coverage: the source id. gap: the source id. cursor: the token to pass back as the cursor parameter. discover: the status, ok, invalid, busy or internal_error.'
         example: 0f7c2a51e9d3b6a84c1d0e5f7a9b2c3d4e6f8091a2b3c4d5e6f708192a3b4c5d
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware, file or disk). gap: the reason, one token of the closed list. discover: the reason, or "-".'
+        description: 'cert: the object kind (x509, ssh_cert, ssh_key, openpgp, crl, ctl, csr, attr_cert, ocsp_response, timestamp_token, cvc or jwk). ext: the order of the extension in the certificate. name: subject or issuer. san: subject or issuer. field: the key. occ: the occurrence id (occ_id), 32 hex digits naming one place the object sits; (id, occ_id) is the key of an occ row and the join key of its prop rows. prop and propbytes: the occurrence id. bytes: the offset of this chunk. coverage: the source kind (machine, user, service, policy, enterprise, trust, firmware, file or disk). gap: the reason, one token of the closed list. discover: the reason, or "-".'
         example: x509
         platforms: [windows, linux, darwin]
       - name: field_3
         type: string
-        description: 'cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported, not_attempted or continuing). gap: the path of the file, directory or link the source could not read, cut at 1024 bytes. discover: seq=<n>, the slice number.'
+        description: 'cert: how far the object decoded (ok, failed, skipped, unsupported or raw). ext: the extension OID. name: the RDN index. san: the index of the name. field: the value type (text, int, time, oid, bytes or bool). occ: the source kind of the place. prop and propbytes: the property key. bytes: the total length of the object. coverage: the state (complete, partial, inaccessible, unsupported, not_attempted or continuing). gap: the path of the file, directory or link the source could not read, cut at 1024 bytes. discover: seq=<n>, the slice number.'
         example: ok
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. bytes: the chunk as base64. coverage: the reasons the source met in this slice, in the order met (at most eight, each followed by *<count> when met more than once, then more_reasons), or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
+        description: 'cert: the subject name (for an SSH certificate its key id, for an OpenPGP key its first user id, "-" for a plain SSH key), or "-" when it is over 4096 bytes (then the field row x509.subject_name locates it). ext: critical, true or false. name: the attribute index. san: the name type. field: the value, or "-" when it is over 4096 bytes and located by its span. occ: the source id. prop: the property type. propbytes: the offset of this chunk of the raw value of the property. bytes: the chunk as base64. coverage: the reasons the source met in this slice, in the order met (at most eight, each followed by *<count> when met more than once, then more_reasons), or "-". discover: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_5
         type: string
-        description: 'cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
+        description: 'cert: the issuer name (for an SSH certificate the fingerprint of its signing key, "-" for a plain SSH key and for an OpenPGP key), or "-". ext: how the extension decoded. name: the attribute OID. san: the name value. field: the offset of the value in the object, or "-" for a computed value. occ: the store id. prop: the value, text as text and bytes as lowercase hex, never a key, or "-" for a property over 64 KiB. propbytes: the total length of the raw value of the property. coverage: objects=<n>, the objects read from the source in this slice. discover: as_of=<RFC 3339 or "-">.'
         example: CN=Example Root CA,O=Example
         platforms: [windows, linux, darwin]
       - name: field_6
         type: string
-        description: 'cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. discover: coverage=complete or partial; complete only on the slice that finishes the plan with no source ended in a gap or left unattempted (a source that is unsupported is neither), so a slice that leaves a cursor is partial.'
+        description: 'cert: not_before as RFC 3339 UTC (for an SSH certificate the start of its validity, for an OpenPGP key its creation time), or "-". ext: the length of the extension value. name: the string type of the attribute. san: the offset of the value in the object, or "-". field: the length of the value in the object, or "-". occ: the store or path. prop: the raw length of the property. propbytes: the chunk of the raw value of the property as base64, text and bytes alike. discover: coverage=complete or partial; complete only on the slice that finishes the plan with no source ended in a gap or left unattempted (a source that is unsupported is neither), so a slice that leaves a cursor is partial.'
         example: "2024-01-09T00:00:00Z"
         platforms: [windows, linux, darwin]
       - name: field_7
