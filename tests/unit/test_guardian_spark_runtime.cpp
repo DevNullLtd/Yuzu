@@ -8,6 +8,9 @@
 
 #include "guardian_spark_runtime.hpp"
 
+#include "guardian_spark_bridge.hpp" // the File default reaches the runtime through the bridge (ruling 118)
+#include "guaranteed_state.pb.h"
+
 #include "guardian_arm_ack.hpp" // rung 9c PR-5e (#4221): ledger-level insertion-gate regression
 #include "guardian_convergence_scheduler.hpp" // up-5 (#4221): scheduler integration test
 #include "guardian_lifecycle_journal.hpp"
@@ -17560,6 +17563,53 @@ TEST_CASE("drifts folded before a compliant edge are carried into the next repor
     REQUIRE(d2.size() == 1);
     CHECK_FALSE(d2[0].drift.compliant);
     CHECK(d2[0].drift.collapsed_count == 1);
+}
+
+// Ruling 118: the File default must reach the runtime THROUGH THE BRIDGE, not through a debounce
+// the test sets by hand (the Registry cases above author `debounce_ms = 72000` themselves). One
+// File rule with no authored event_debounce_ms, built by the real bridge converters: an Event
+// drift is reported, a convergence sweep 30 s later folds, and one 72 s after the report reports
+// with the folded count. A File-only regression that drops the shared last_emit anchor, or a
+// bridge default that drifts back towards the 600 s sweep, goes red here.
+TEST_CASE("a File rule with no authored debounce folds a sweep 30 s after an Event drift and reports "
+          "the folded count at 72 s",
+          "[spark][runtime][9907]") {
+    yuzu::guardian::v1::GuaranteedStateRule rule;
+    rule.set_rule_id("r1");
+    rule.mutable_spark()->set_type("file-change");
+    rule.mutable_assertion()->set_type("file-exists");
+    (*rule.mutable_assertion()->mutable_params())["path"] = "/yuzu9907";
+    const auto spec = spark_spec_from_rule(rule);
+    auto assertion = rule_assertion_from_rule(rule);
+    REQUIRE(spec.has_value());
+    REQUIRE(assertion.has_value());
+    REQUIRE(assertion->debounce_ms == 72'000); // the bridge default, nothing authored
+
+    auto reader = std::make_shared<FakeReader>();
+    auto backend = std::make_shared<FakeBackend>();
+    SettableClock clock;
+    auto rt = make_rt_with_clock(reader, backend, clock);
+    REQUIRE(rt->attach_rule("r1", *spec, *assertion, true));
+    (void)drain_all(*rt); // arm-time entries are not what this test asserts on
+
+    const auto key = spark_key(*spec);
+    reader->file = read_known(FileSnapshot{.exists = false});
+    clock.advance(1000);
+    rt->evaluate_key(key, EvalReason::Event);
+    const auto first = drain_all(*rt);
+    REQUIRE(first.size() == 1);
+    CHECK_FALSE(first[0].drift.compliant);
+
+    clock.advance(30'000); // +30 s: inside 72 s, folded
+    rt->evaluate_key(key, EvalReason::Convergence);
+    CHECK(drain_all(*rt).empty());
+
+    clock.advance(42'000); // +72 s after the report: the window has elapsed
+    rt->evaluate_key(key, EvalReason::Convergence);
+    const auto later = drain_all(*rt);
+    REQUIRE(later.size() == 1);
+    CHECK_FALSE(later[0].drift.compliant);
+    CHECK(later[0].drift.collapsed_count == 1);
 }
 
 // ── #10543: a successful fix write is the server hearing "compliant" too, so the next drift is

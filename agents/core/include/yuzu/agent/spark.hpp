@@ -93,8 +93,10 @@ inline constexpr std::uint32_t kGuardianLaneJitterPct = 20;         ///< +/- thi
 /// purpose) must stay BELOW the
 /// two-sweep minimum (`2 * cadence * (1 - jitter_pct/100)`) - not merely above a
 /// single sweep, which holds trivially for any positive jitter and proves
-/// nothing - so a compliant-edge-then-redrift round trip across one sweep is
-/// never silently swallowed by the first drift's debounce window, only delayed
+/// nothing - so an uninterrupted drift that is only read by sweeps is reported
+/// again by the second sweep at the latest, never suppressed for longer than
+/// that. (A drift after a reported compliant edge or a successful fix write is
+/// never folded at all: those clear the window, see guardian_emit_decider.hpp.)
 /// (Gate 2 security-guardian derivation, corrected at Gate 8 after the same
 /// wrong-inequality mistake showed up in this very comment: `1+j/100 < 2*(1-j/100)`
 /// solves to `j < 33.3%`, comfortably true at 20%). A future jitter_pct raise

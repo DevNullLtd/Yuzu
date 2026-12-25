@@ -257,11 +257,20 @@ TEST_CASE("File lane cadence stays 600s and its jittered gaps stay in [480s, 720
     ConvergenceScheduler sched{*rt, cfg};
 
     std::mt19937 rng{0x5eed};
+    std::int64_t min_ms = 720'000;
+    std::int64_t max_ms = 480'000;
     for (int i = 0; i < 1000; ++i) {
         const auto ms = sched.jittered(kGuardianFileLaneCadenceMs, rng).count();
         REQUIRE(ms >= 480'000);
         REQUIRE(ms <= 720'000);
+        min_ms = std::min(min_ms, ms);
+        max_ms = std::max(max_ms, ms);
     }
+    // Samples on BOTH sides of nominal: a scheduler that stopped jittering the File lane would
+    // return a constant 600'000 and still sit inside the bounds above (same shape as the Service
+    // case before it).
+    REQUIRE(min_ms < 600'000);
+    REQUIRE(max_ms > 600'000);
 }
 
 TEST_CASE("jittered returns base_ms unchanged when jitter_pct is zero",
