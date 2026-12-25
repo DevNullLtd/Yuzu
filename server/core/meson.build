@@ -825,6 +825,7 @@ yuzu_server_core_lib = static_library(
     'src/approval_manager.cpp',
     'src/four_eyes_critical_audit.cpp', # four-eyes P1: the one critical audit row writer
     'src/four_eyes_state.cpp', # four-eyes P1: durable flag state + the enforcing decision
+    'src/account_person_store.cpp', # four-eyes P3: governed account-to-person mapping + resolver
     'src/approval_model.cpp',
     'src/schedule_engine.cpp',
     'src/schedule_runner.cpp',

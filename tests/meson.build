@@ -2444,6 +2444,7 @@ if build_server
       'unit/server/test_four_eyes_gate.cpp', # four-eyes P1: the chokepoint matrix while enforcing (pure)
       'unit/server/test_four_eyes_state.cpp', # four-eyes P1: durable flag state (PG-executed) + boot/stale rules
       'unit/server/test_four_eyes_automation.cpp', # four-eyes P2: the automation refusal header (pure)
+      'unit/server/test_account_person_store.cpp', # four-eyes P3: account-to-person mapping, versions, triggers (PG-executed)
       'unit/server/test_dispatch_secrets.cpp', # ADR-3011: the server seam of per-command secret delivery (pure)
       'unit/server/test_capability_catalogue.cpp',
       'unit/server/test_operator_surface_twins.cpp',

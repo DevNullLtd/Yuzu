@@ -1,0 +1,682 @@
+#include "account_person_store.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <map>
+#include <set>
+#include <utility>
+
+#include <spdlog/spdlog.h>
+
+#include <yuzu/log_token.hpp>
+
+#include "oidc_principal.hpp"
+#include "pg/pg_array.hpp"
+#include "pg/pg_exec.hpp"
+#include "pg/pg_migration_runner.hpp"
+#include "pg/pg_pool.hpp"
+#include "rbac_assignable_principal.hpp"
+#include "saml_principal.hpp"
+
+namespace yuzu::server {
+
+namespace {
+
+constexpr const char* kStoreName = "account_person_store";
+
+/// Bounded acquires (ADR-0012 section 2): reads are on the approve path, writes are an
+/// administrator surface.
+constexpr std::chrono::milliseconds kReadTimeout{1500};
+constexpr std::chrono::milliseconds kWriteTimeout{2500};
+
+/// The longest principal name the resolver reads. Longer is unresolved (a session name is far
+/// shorter; this only bounds a hostile input).
+constexpr std::size_t kMaxPrincipalBytes = 2048;
+/// The most '#' splits one SSO name may yield as link candidates. More is unresolved.
+constexpr std::size_t kMaxLinkCandidates = 32;
+
+constexpr const char* kTriggerNames[] = {"account_person_link_version",
+                                         "account_person_link_truncate"};
+constexpr const char* kLinkTables[] = {"identity_links", "saml_identity_links"};
+
+const std::vector<pg::PgMigration>& migrations() {
+    // Unqualified DDL: the runner sets search_path to this schema for the migration. The
+    // trigger functions qualify every name and pin their own search_path, because a trigger runs
+    // with the search_path of the statement that fired it (a SCIM write).
+    static const std::vector<pg::PgMigration> kMigrations = {
+        {1,
+         "CREATE SEQUENCE mapping_version_seq AS bigint MINVALUE 1 START 1 NO CYCLE;"
+         "CREATE TABLE principal_version ("
+         "  principal          TEXT PRIMARY KEY,"
+         "  person_id          TEXT CHECK (person_id IS NULL OR "
+         "                                 length(person_id) BETWEEN 1 AND 128),"
+         "  manual_version     BIGINT NOT NULL DEFAULT 0,"
+         "  manual_changed_at  TIMESTAMPTZ,"
+         "  manual_changed_by  TEXT NOT NULL DEFAULT '',"
+         "  link_version       BIGINT NOT NULL DEFAULT 0,"
+         "  link_changed_at    TIMESTAMPTZ);"
+         "CREATE INDEX principal_version_person_idx ON principal_version (person_id) "
+         "  WHERE person_id IS NOT NULL;"
+
+         // The row trigger: bump the link high-water of every identity the row names (the old
+         // and the new one of an UPDATE), ascending, so two writers lock in one order. An UPDATE
+         // that keeps the identity and the resource (a re-login's upsert) is not a change.
+         "CREATE FUNCTION account_person_store.bump_link_version() RETURNS trigger "
+         "LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$ "
+         "DECLARE p_old text; p_new text; p text; "
+         "BEGIN "
+         "  IF TG_TABLE_NAME = 'identity_links' THEN "
+         "    IF TG_OP IN ('UPDATE', 'DELETE') THEN p_old := 'oidc:' || OLD.iss || '#' || OLD.sub; END IF; "
+         "    IF TG_OP IN ('UPDATE', 'INSERT') THEN p_new := 'oidc:' || NEW.iss || '#' || NEW.sub; END IF; "
+         "  ELSE "
+         "    IF TG_OP IN ('UPDATE', 'DELETE') THEN "
+         "      p_old := 'saml:' || OLD.entity_id || '#' || OLD.name_id; END IF; "
+         "    IF TG_OP IN ('UPDATE', 'INSERT') THEN "
+         "      p_new := 'saml:' || NEW.entity_id || '#' || NEW.name_id; END IF; "
+         "  END IF; "
+         "  IF TG_OP = 'UPDATE' AND p_old = p_new AND OLD.scim_id IS NOT DISTINCT FROM NEW.scim_id THEN "
+         "    RETURN NULL; "
+         "  END IF; "
+         "  FOR p IN SELECT x FROM unnest(ARRAY[p_old, p_new]) AS x WHERE x IS NOT NULL "
+         "           GROUP BY x ORDER BY x LOOP "
+         "    INSERT INTO account_person_store.principal_version "
+         "        (principal, link_version, link_changed_at) "
+         "      VALUES (p, nextval('account_person_store.mapping_version_seq'), now()) "
+         "      ON CONFLICT (principal) DO UPDATE "
+         "        SET link_version = EXCLUDED.link_version, "
+         "            link_changed_at = EXCLUDED.link_changed_at; "
+         "  END LOOP; "
+         "  RETURN NULL; "
+         "END $fn$;"
+
+         // The statement trigger on TRUNCATE: every principal that ever had a link of that kind
+         // gets a new link high-water (a TRUNCATE names no rows).
+         "CREATE FUNCTION account_person_store.bump_truncated_links() RETURNS trigger "
+         "LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$ "
+         "DECLARE v bigint; "
+         "BEGIN "
+         "  v := nextval('account_person_store.mapping_version_seq'); "
+         "  UPDATE account_person_store.principal_version "
+         "     SET link_version = v, link_changed_at = now() "
+         "   WHERE link_version > 0 AND principal LIKE "
+         "     (CASE WHEN TG_TABLE_NAME = 'identity_links' THEN 'oidc:%' ELSE 'saml:%' END); "
+         "  RETURN NULL; "
+         "END $fn$;"
+
+         "CREATE TRIGGER account_person_link_version "
+         "  AFTER INSERT OR UPDATE OR DELETE ON scim_store.identity_links "
+         "  FOR EACH ROW EXECUTE FUNCTION account_person_store.bump_link_version();"
+         "CREATE TRIGGER account_person_link_truncate "
+         "  AFTER TRUNCATE ON scim_store.identity_links "
+         "  FOR EACH STATEMENT EXECUTE FUNCTION account_person_store.bump_truncated_links();"
+         "CREATE TRIGGER account_person_link_version "
+         "  AFTER INSERT OR UPDATE OR DELETE ON scim_store.saml_identity_links "
+         "  FOR EACH ROW EXECUTE FUNCTION account_person_store.bump_link_version();"
+         "CREATE TRIGGER account_person_link_truncate "
+         "  AFTER TRUNCATE ON scim_store.saml_identity_links "
+         "  FOR EACH STATEMENT EXECUTE FUNCTION account_person_store.bump_truncated_links();"
+
+         // Links that already exist get a high-water row, so the locking read has a row to lock
+         // and a later change raises a version that is already above zero.
+         "INSERT INTO principal_version (principal, link_version, link_changed_at) "
+         "SELECT s.p, nextval('account_person_store.mapping_version_seq'), now() FROM ("
+         "  SELECT 'oidc:' || iss || '#' || sub AS p FROM scim_store.identity_links "
+         "  UNION SELECT 'saml:' || entity_id || '#' || name_id FROM scim_store.saml_identity_links"
+         ") s ORDER BY s.p ON CONFLICT (principal) DO NOTHING;"},
+    };
+    return kMigrations;
+}
+
+constexpr const char* kTriggerCheckSql =
+    "SELECT c.relname, t.tgname, t.tgenabled "
+    "FROM pg_catalog.pg_trigger t "
+    "JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "JOIN pg_catalog.pg_proc f ON f.oid = t.tgfoid "
+    "JOIN pg_catalog.pg_namespace fn ON fn.oid = f.pronamespace "
+    "WHERE n.nspname = 'scim_store' "
+    "  AND c.relname IN ('identity_links', 'saml_identity_links') "
+    "  AND NOT t.tgisinternal "
+    "  AND fn.nspname = 'account_person_store' "
+    "  AND ((t.tgname = 'account_person_link_version' AND f.proname = 'bump_link_version') OR "
+    "       (t.tgname = 'account_person_link_truncate' AND f.proname = 'bump_truncated_links'))";
+
+/// The columns of the principal_version read, in order.
+constexpr const char* kVersionCols =
+    "principal, person_id, manual_version, "
+    "COALESCE((extract(epoch FROM manual_changed_at) * 1000)::bigint, 0), manual_changed_by, "
+    "link_version, COALESCE((extract(epoch FROM link_changed_at) * 1000)::bigint, 0)";
+
+std::string one_line(std::string_view raw) {
+    std::string out = ::yuzu::log_key_token(raw);
+    if (out.size() > 200)
+        out.resize(200);
+    return out;
+}
+
+std::string result_error(const pg::PgResult& r, std::string_view what) {
+    const char* msg = PQresultErrorMessage(r.get());
+    std::string out{what};
+    out += ": ";
+    out += one_line(msg != nullptr && msg[0] != '\0' ? std::string_view(msg)
+                                                     : std::string_view(PQresStatus(r.status())));
+    return out;
+}
+
+std::int64_t to_i64(const char* s) {
+    if (s == nullptr || s[0] == '\0')
+        return 0;
+    try {
+        return std::stoll(s);
+    } catch (...) {
+        return 0;
+    }
+}
+
+struct VersionRow {
+    bool hand_set{false};
+    std::string person;
+    std::int64_t manual_version{0};
+    std::int64_t manual_changed_at_ms{0};
+    std::string manual_changed_by;
+    std::int64_t link_version{0};
+    std::int64_t link_changed_at_ms{0};
+};
+
+/// One resolved principal plus the hand-set facts the list read shows.
+struct ReadRoot {
+    HumanRoot root;
+    std::string hand_set_person;
+    std::string hand_set_by;
+};
+
+HumanRoot unresolved_root(const std::string& p) {
+    HumanRoot r;
+    r.principal = p;
+    r.kind = HumanRootKind::kUnresolved;
+    return r;
+}
+
+HumanRoot no_person_root(const std::string& p) {
+    HumanRoot r;
+    r.principal = p;
+    r.kind = HumanRootKind::kNoPerson;
+    return r;
+}
+
+/// Every '#' split of the part after the prefix, as (left, right) with both non-empty.
+/// `too_many` is set (and nothing returned) past kMaxLinkCandidates.
+std::vector<std::pair<std::string, std::string>> link_candidates(std::string_view rest,
+                                                                 bool& too_many) {
+    std::vector<std::pair<std::string, std::string>> out;
+    too_many = false;
+    for (std::size_t pos = rest.find('#'); pos != std::string_view::npos;
+         pos = rest.find('#', pos + 1)) {
+        if (pos == 0 || pos + 1 >= rest.size())
+            continue;
+        if (out.size() == kMaxLinkCandidates) {
+            too_many = true;
+            return {};
+        }
+        out.emplace_back(std::string(rest.substr(0, pos)), std::string(rest.substr(pos + 1)));
+    }
+    return out;
+}
+
+/// The version rows of `arr` (a text-array literal), locked FOR SHARE in ascending order when
+/// `lock` (after making sure each has a row).
+std::expected<std::map<std::string, VersionRow>, std::string>
+read_version_rows(PGconn* conn, const std::string& arr, bool lock) {
+    if (lock) {
+        auto ins = pg::exec_params(conn,
+                                   "INSERT INTO account_person_store.principal_version (principal) "
+                                   "SELECT p FROM unnest($1::text[]) AS p ORDER BY p "
+                                   "ON CONFLICT (principal) DO NOTHING",
+                                   std::vector<std::string>{arr});
+        if (!ins.ok())
+            return std::unexpected(result_error(ins, "lock rows"));
+    }
+    std::string sql = std::string("SELECT ") + kVersionCols +
+                      " FROM account_person_store.principal_version "
+                      "WHERE principal = ANY($1::text[]) ORDER BY principal";
+    if (lock)
+        sql += " FOR SHARE";
+    auto sel = pg::exec_params(conn, sql.c_str(), std::vector<std::string>{arr});
+    if (!sel.ok())
+        return std::unexpected(result_error(sel, "read versions"));
+    std::map<std::string, VersionRow> rows;
+    for (int i = 0; i < PQntuples(sel.get()); ++i) {
+        VersionRow v;
+        v.hand_set = PQgetisnull(sel.get(), i, 1) == 0;
+        if (v.hand_set)
+            v.person = PQgetvalue(sel.get(), i, 1);
+        v.manual_version = to_i64(PQgetvalue(sel.get(), i, 2));
+        v.manual_changed_at_ms = to_i64(PQgetvalue(sel.get(), i, 3));
+        v.manual_changed_by = PQgetvalue(sel.get(), i, 4);
+        v.link_version = to_i64(PQgetvalue(sel.get(), i, 5));
+        v.link_changed_at_ms = to_i64(PQgetvalue(sel.get(), i, 6));
+        rows.emplace(PQgetvalue(sel.get(), i, 0), std::move(v));
+    }
+    return rows;
+}
+
+/// The link rows naming any of `capable` of one kind: principal -> the scim ids it is linked to.
+/// Names with too many splits go into `too_many_splits`.
+std::expected<void, std::string>
+read_links(PGconn* conn, const std::set<std::string>& capable, PrincipalClass kind,
+           std::map<std::string, std::set<std::string>>& link_scim,
+           std::set<std::string>& too_many_splits) {
+    const bool oidc = kind == PrincipalClass::kOidc;
+    const std::string_view prefix = oidc ? "oidc:" : "saml:";
+    std::vector<std::string> lefts;
+    std::vector<std::string> rights;
+    for (const auto& p : capable) {
+        if (classify_principal(p) != kind)
+            continue;
+        bool too_many = false;
+        auto cands = link_candidates(std::string_view(p).substr(prefix.size()), too_many);
+        if (too_many) {
+            too_many_splits.insert(p);
+            continue;
+        }
+        for (auto& [l, r] : cands) {
+            lefts.push_back(std::move(l));
+            rights.push_back(std::move(r));
+        }
+    }
+    if (lefts.empty())
+        return {};
+    const std::vector<std::string_view> lv(lefts.begin(), lefts.end());
+    const std::vector<std::string_view> rv(rights.begin(), rights.end());
+    const char* sql =
+        oidc ? "SELECT iss, sub, scim_id FROM scim_store.identity_links "
+               "WHERE (iss, sub) IN (SELECT a, b FROM unnest($1::text[], $2::text[]) AS t(a, b))"
+             : "SELECT entity_id, name_id, scim_id FROM scim_store.saml_identity_links "
+               "WHERE (entity_id, name_id) IN "
+               "(SELECT a, b FROM unnest($1::text[], $2::text[]) AS t(a, b))";
+    auto links = pg::exec_params(
+        conn, sql, std::vector<std::string>{pg::to_text_array(lv), pg::to_text_array(rv)});
+    if (!links.ok())
+        return std::unexpected(result_error(links, oidc ? "read oidc links" : "read saml links"));
+    for (int i = 0; i < PQntuples(links.get()); ++i) {
+        const std::string l = PQgetvalue(links.get(), i, 0);
+        const std::string r = PQgetvalue(links.get(), i, 1);
+        link_scim[oidc ? oidc::oidc_principal_id(l, r) : saml::saml_principal_id(l, r)].insert(
+            PQgetvalue(links.get(), i, 2));
+    }
+    return {};
+}
+
+/// THE read both forms share (see the file comment of the header). Statements only; the caller
+/// owns the transaction.
+std::expected<std::vector<ReadRoot>, std::string> read_roots(PGconn* conn,
+                                                             std::span<const std::string> names,
+                                                             bool lock) {
+    std::vector<ReadRoot> out(names.size());
+    std::set<std::string> capable;
+    std::set<std::string> bad;
+    for (const auto& p : names) {
+        if (!class_can_have_person(classify_principal(p)))
+            continue;
+        if (p.empty() || p.size() > kMaxPrincipalBytes || p.find('\0') != std::string::npos)
+            bad.insert(p);
+        else
+            capable.insert(p);
+    }
+
+    std::map<std::string, VersionRow> rows;
+    std::map<std::string, std::set<std::string>> link_scim;
+    std::set<std::string> too_many_splits;
+    if (!capable.empty()) {
+        const std::vector<std::string_view> elems(capable.begin(), capable.end());
+        auto vr = read_version_rows(conn, pg::to_text_array(elems), lock);
+        if (!vr)
+            return std::unexpected(vr.error());
+        rows = std::move(*vr);
+        for (const auto kind : {PrincipalClass::kOidc, PrincipalClass::kSaml}) {
+            if (auto lr = read_links(conn, capable, kind, link_scim, too_many_splits); !lr)
+                return std::unexpected(lr.error());
+        }
+    }
+
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        const auto& p = names[i];
+        const auto cls = classify_principal(p);
+        if (!class_can_have_person(cls)) {
+            out[i].root = no_person_root(p);
+            continue;
+        }
+        if (bad.contains(p) || too_many_splits.contains(p)) {
+            out[i].root = unresolved_root(p);
+            continue;
+        }
+        PersonSources s;
+        if (const auto it = link_scim.find(p); it != link_scim.end()) {
+            if (it->second.size() > 1) {
+                s.link_ambiguous = true;
+            } else {
+                s.link_present = true;
+                s.link_scim_id = *it->second.begin();
+            }
+        }
+        const auto row = rows.find(p);
+        if (row != rows.end() && row->second.hand_set) {
+            s.hand_set_present = true;
+            s.hand_set_person = row->second.person;
+        }
+        out[i].root = pick_person(p, cls, s);
+        if (row != rows.end()) {
+            const auto& v = row->second;
+            const bool link_newer = v.link_version > v.manual_version;
+            out[i].root.version = link_newer ? v.link_version : v.manual_version;
+            out[i].root.changed_at_ms = link_newer ? v.link_changed_at_ms : v.manual_changed_at_ms;
+            out[i].hand_set_person = v.hand_set ? v.person : std::string{};
+            out[i].hand_set_by = v.manual_changed_by;
+        }
+    }
+    return out;
+}
+
+std::vector<HumanRoot> roots_of(std::vector<ReadRoot>&& in) {
+    std::vector<HumanRoot> out;
+    out.reserve(in.size());
+    for (auto& r : in)
+        out.push_back(std::move(r.root));
+    return out;
+}
+
+/// The answer of a failed read: unresolved for every name that can have a person.
+std::vector<HumanRoot> unresolved_all(std::span<const std::string> names) {
+    std::vector<HumanRoot> out;
+    out.reserve(names.size());
+    for (const auto& p : names)
+        out.push_back(class_can_have_person(classify_principal(p)) ? unresolved_root(p)
+                                                                    : no_person_root(p));
+    return out;
+}
+
+bool exec_ok(PGconn* conn, const char* sql) {
+    return pg::exec_params(conn, sql, std::vector<std::string>{}).ok();
+}
+
+} // namespace
+
+bool is_valid_person_id(std::string_view person_id) noexcept {
+    if (person_id.empty() || person_id.size() > kMaxPersonIdBytes)
+        return false;
+    for (const unsigned char c : person_id) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '@' || c == '+' ||
+                        c == ':' || c == '-';
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
+bool is_mappable_principal(const std::string& principal) {
+    return is_rbac_assignable_principal(principal);
+}
+
+AccountPersonStore::AccountPersonStore(pg::PgPool& pool, AuditStore* audit)
+    : pool_(pool), audit_(audit) {
+    // Construction-only unbounded acquire (ADR-0012 section 2); every runtime acquire below is
+    // bounded.
+    auto lease = pool_.acquire();
+    if (!lease) {
+        open_error_ = "no database connection at construction: " + one_line(pool_.last_error());
+        spdlog::error("AccountPersonStore: {}", open_error_);
+        return;
+    }
+    if (!pg::PgMigrationRunner::run(lease.get(), kStoreName, migrations())) {
+        open_error_ = "schema migration failed (the scim_store link tables must exist first)";
+        spdlog::error("AccountPersonStore: {}", open_error_);
+        return;
+    }
+    if (auto missing = missing_link_triggers(lease.get())) {
+        open_error_ = *missing;
+        spdlog::error("AccountPersonStore: {}", open_error_);
+        return;
+    }
+    open_ = true;
+    spdlog::info("AccountPersonStore initialized (schema {}), link triggers present", kStoreName);
+}
+
+std::optional<std::string> AccountPersonStore::missing_link_triggers(PGconn* conn) {
+    auto r = pg::exec_params(conn, kTriggerCheckSql, std::vector<std::string>{});
+    if (!r.ok())
+        return result_error(r, "link trigger check failed");
+    std::set<std::pair<std::string, std::string>> enabled;
+    for (int i = 0; i < PQntuples(r.get()); ++i) {
+        const std::string state = PQgetvalue(r.get(), i, 2);
+        // 'O' fires in an ordinary session and 'A' always; 'D' (disabled) and 'R' (replica only)
+        // do not fire for an ordinary SCIM write.
+        if (state == "O" || state == "A")
+            enabled.emplace(PQgetvalue(r.get(), i, 0), PQgetvalue(r.get(), i, 1));
+    }
+    std::string missing;
+    for (const auto* table : kLinkTables) {
+        for (const auto* trig : kTriggerNames) {
+            if (!enabled.contains({table, trig})) {
+                if (!missing.empty())
+                    missing += ", ";
+                missing += std::string("scim_store.") + table + " " + trig;
+            }
+        }
+    }
+    if (missing.empty())
+        return std::nullopt;
+    return "the SCIM link triggers are missing or disabled (" + missing +
+           "); account-to-person versions would miss link changes";
+}
+
+std::vector<HumanRoot> AccountPersonStore::resolve(std::span<const std::string> principals) const {
+    if (principals.empty())
+        return {};
+    if (!open_)
+        return unresolved_all(principals);
+    std::vector<HumanRoot> result;
+    std::string error;
+    const bool ok = pool_.with_txn_for(kReadTimeout, [&](PGconn* c) {
+        if (!exec_ok(c, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY") ||
+            !exec_ok(c, "SET LOCAL statement_timeout = '3s'")) {
+            error = "transaction setup failed";
+            return false;
+        }
+        auto r = read_roots(c, principals, /*lock=*/false);
+        if (!r) {
+            error = r.error();
+            return false;
+        }
+        result = roots_of(std::move(*r));
+        return true;
+    });
+    if (!ok) {
+        spdlog::warn("AccountPersonStore::resolve: read failed ({}); answering unresolved",
+                     error.empty() ? std::string("no connection") : error);
+        return unresolved_all(principals);
+    }
+    return result;
+}
+
+std::expected<std::vector<HumanRoot>, std::string>
+AccountPersonStore::read_versions_in_txn(PGconn* conn,
+                                         std::span<const std::string> principals) const {
+    if (!open_)
+        return std::unexpected(std::string("account person store is not open"));
+    if (conn == nullptr)
+        return std::unexpected(std::string("no connection"));
+    auto r = read_roots(conn, principals, /*lock=*/true);
+    if (!r)
+        return std::unexpected(r.error());
+    return roots_of(std::move(*r));
+}
+
+std::expected<MappingWriteOutcome, MappingWriteError>
+AccountPersonStore::set_person(const std::string& principal, const std::string& person_id,
+                               const AuditEvent& audit_template) {
+    if (!is_valid_person_id(person_id))
+        return std::unexpected(MappingWriteError::kInvalidPerson);
+    return write_person(principal, person_id, audit_template);
+}
+
+std::expected<MappingWriteOutcome, MappingWriteError>
+AccountPersonStore::clear_person(const std::string& principal, const AuditEvent& audit_template) {
+    return write_person(principal, std::nullopt, audit_template);
+}
+
+std::expected<MappingWriteOutcome, MappingWriteError>
+AccountPersonStore::write_person(const std::string& principal,
+                                 const std::optional<std::string>& person_id,
+                                 const AuditEvent& audit_template) {
+    if (!is_mappable_principal(principal))
+        return std::unexpected(MappingWriteError::kInvalidPrincipal);
+    if (!open_)
+        return std::unexpected(MappingWriteError::kStoreUnavailable);
+    if (audit_ == nullptr) {
+        spdlog::error("AccountPersonStore: no audit store, so a mapping change cannot be "
+                      "recorded and is refused");
+        return std::unexpected(MappingWriteError::kAuditFailed);
+    }
+    MappingWriteOutcome out;
+    bool audit_failed = false;
+    std::string error;
+    const bool committed = pool_.with_txn_for(kWriteTimeout, [&](PGconn* c) {
+        if (!exec_ok(c, "SET LOCAL lock_timeout = '2s'") ||
+            !exec_ok(c, "SET LOCAL statement_timeout = '5s'")) {
+            error = "transaction setup failed";
+            return false;
+        }
+        // Make sure the row exists, then lock it FOR UPDATE: the lock every mapping writer takes
+        // and the in-transaction reader's FOR SHARE waits on.
+        auto ins = pg::exec_params(c,
+                                   "INSERT INTO account_person_store.principal_version (principal) "
+                                   "VALUES ($1) ON CONFLICT (principal) DO NOTHING",
+                                   std::vector<std::string>{principal});
+        if (!ins.ok()) {
+            error = result_error(ins, "insert row");
+            return false;
+        }
+        auto cur = pg::exec_params(c,
+                                   "SELECT person_id, manual_version "
+                                   "FROM account_person_store.principal_version "
+                                   "WHERE principal = $1 FOR UPDATE",
+                                   std::vector<std::string>{principal});
+        if (!cur.ok() || PQntuples(cur.get()) != 1) {
+            error = result_error(cur, "lock row");
+            return false;
+        }
+        const bool had = PQgetisnull(cur.get(), 0, 0) == 0;
+        out.previous_person = had ? std::string(PQgetvalue(cur.get(), 0, 0)) : std::string{};
+        out.manual_version = to_i64(PQgetvalue(cur.get(), 0, 1));
+        const bool same = person_id ? (had && out.previous_person == *person_id) : !had;
+        if (!same) {
+            const std::vector<std::optional<std::string>> params{principal, person_id,
+                                                                 audit_template.principal};
+            auto upd = pg::exec_params(
+                c,
+                "UPDATE account_person_store.principal_version "
+                "SET person_id = $2, "
+                "    manual_version = nextval('account_person_store.mapping_version_seq'), "
+                "    manual_changed_at = now(), manual_changed_by = $3 "
+                "WHERE principal = $1 RETURNING manual_version",
+                params);
+            if (!upd.ok() || PQntuples(upd.get()) != 1) {
+                error = result_error(upd, "update row");
+                return false;
+            }
+            out.manual_version = to_i64(PQgetvalue(upd.get(), 0, 0));
+            out.changed = true;
+        }
+        out.person = person_id.value_or(std::string{});
+        const std::string names[1] = {principal};
+        auto root = read_roots(c, names, /*lock=*/false);
+        if (!root) {
+            error = root.error();
+            return false;
+        }
+        out.root = std::move((*root)[0].root);
+        if (!out.changed)
+            return true;
+        AuditEvent ev = audit_template;
+        ev.action = person_id ? kSetAction : kClearAction;
+        ev.result = "success";
+        ev.target_type = kAuditTargetType;
+        ev.target_id = rbac_audit_target(principal);
+        ev.detail = "person=" + ::yuzu::log_token(out.person) +
+                    " previous=" + ::yuzu::log_token(out.previous_person) +
+                    " manual_version=" + std::to_string(out.manual_version) +
+                    " effective_person=" + ::yuzu::log_token(out.root.person_id) +
+                    " effective_source=" + std::string(person_source_name(out.root.source)) +
+                    " effective_version=" + std::to_string(out.root.version);
+        if (!audit_->log_in_txn(c, ev)) {
+            audit_failed = true;
+            return false;
+        }
+        return true;
+    });
+    if (!committed) {
+        if (audit_failed)
+            return std::unexpected(MappingWriteError::kAuditFailed);
+        spdlog::warn("AccountPersonStore: mapping write failed ({})",
+                     error.empty() ? std::string("no connection") : error);
+        return std::unexpected(MappingWriteError::kStoreUnavailable);
+    }
+    if (out.changed)
+        audit_->count_committed("success");
+    return out;
+}
+
+std::optional<AccountPersonList> AccountPersonStore::list(std::size_t limit) const {
+    if (!open_)
+        return std::nullopt;
+    limit = std::clamp<std::size_t>(limit, 1, kAccountPersonListMaxLimit);
+    AccountPersonList result;
+    std::string error;
+    const bool ok = pool_.with_txn_for(kReadTimeout, [&](PGconn* c) {
+        if (!exec_ok(c, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY") ||
+            !exec_ok(c, "SET LOCAL statement_timeout = '5s'")) {
+            error = "transaction setup failed";
+            return false;
+        }
+        auto names_r = pg::exec_params(
+            c,
+            "SELECT p FROM ("
+            "  SELECT principal AS p FROM account_person_store.principal_version "
+            "   WHERE person_id IS NOT NULL "
+            "  UNION SELECT 'oidc:' || iss || '#' || sub FROM scim_store.identity_links "
+            "  UNION SELECT 'saml:' || entity_id || '#' || name_id "
+            "   FROM scim_store.saml_identity_links"
+            ") s ORDER BY p LIMIT $1::bigint",
+            std::vector<std::string>{std::to_string(limit + 1)});
+        if (!names_r.ok()) {
+            error = result_error(names_r, "list names");
+            return false;
+        }
+        std::vector<std::string> names;
+        for (int i = 0; i < PQntuples(names_r.get()); ++i)
+            names.emplace_back(PQgetvalue(names_r.get(), i, 0));
+        if (names.size() > limit) {
+            result.truncated = true;
+            names.resize(limit);
+        }
+        auto roots = read_roots(c, names, /*lock=*/false);
+        if (!roots) {
+            error = roots.error();
+            return false;
+        }
+        for (auto& r : *roots)
+            result.entries.push_back(AccountPersonEntry{std::move(r.root),
+                                                        std::move(r.hand_set_person),
+                                                        std::move(r.hand_set_by)});
+        return true;
+    });
+    if (!ok) {
+        spdlog::warn("AccountPersonStore::list: read failed ({})",
+                     error.empty() ? std::string("no connection") : error);
+        return std::nullopt;
+    }
+    return result;
+}
+
+} // namespace yuzu::server

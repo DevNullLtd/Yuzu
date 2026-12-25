@@ -1,0 +1,249 @@
+#pragma once
+
+/// @file human_root.hpp
+/// Four-eyes P3 (ruling D4 A, ADR-1009 "Excluded roots through one resolver, one commit"): who is
+/// the HUMAN behind a principal name, as the approval decisions ask it.
+///
+/// THE ONE QUESTION. "Is this reviewer the same human as that principal?" is answered here and
+/// nowhere else: `ApprovalManager::approve` (the submitter check and the excluded-roots check),
+/// the redemption integrity re-check, and the Approvals page's Approve and Reject buttons all go
+/// through `compare_human_roots` on roots this resolver produced.
+///
+/// PRINCIPAL CLASS (exhaustive, from the principal string a session carries as `username`):
+///   - local account: no `:` in the name (a local username never contains one);
+///   - `oidc:<iss>#<sub>` (oidc_principal.hpp) and `saml:<entity_id>#<name_id>`
+///     (saml_principal.hpp): an SSO identity;
+///   - `engine:<slug>`: an engine principal, which has no person;
+///   - anything else with a `:` (for example `system:four-eyes` or `ad:`): no person.
+/// A token session carries its OWNING account's name as `username`, so a token resolves to that
+/// account's person; whether a token may act at all is a separate credential-class check.
+///
+/// WHAT A ROOT IS (`HumanRoot`):
+///   - kPerson: a governed person id, from a SCIM link (OIDC or SAML) or from a row an
+///     administrator set. ONE precedence rule (`pick_person`): a live SCIM link wins over a
+///     hand-set row; the hand-set row applies only while the identity has no link.
+///   - kUnmapped: the mapping was read and holds no person for this principal. Comparisons then
+///     fall back to the raw principal name, as before P3.
+///   - kNoPerson: an engine or another non-human class. Raw name comparison.
+///   - kUnresolved: the mapping could not be read, or was ambiguous. NEVER "itself": a comparison
+///     with an unresolved root answers kUnknown and every approval decision refuses on it.
+///
+/// THE VERSION. `version` is the effective mapping version: the greatest high-water value among
+/// the sources the resolver consulted for this principal (account_person_store.hpp). Every
+/// effective change takes a fresh value from one sequence, so any change raises it. 0 means no
+/// source has ever recorded anything for this principal. `changed_at_ms` is the database clock
+/// of that greatest value (0 when `version` is 0).
+///
+/// Pure decision code: no I/O here. The resolver that reads the database is
+/// `AccountPersonStore` (account_person_store.hpp).
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace yuzu::server {
+
+enum class PrincipalClass : std::uint8_t {
+    kLocal,  ///< a local account name (no colon)
+    kOidc,   ///< oidc:<iss>#<sub>
+    kSaml,   ///< saml:<entity_id>#<name_id>
+    kEngine, ///< engine:<slug>, never a person
+    kOther,  ///< any other prefixed name (system principals, ad:), never a person
+};
+
+/// The class of a principal name. Prefixes are matched exactly and in lower case, as every
+/// builder of them writes them (`oidc_principal_id`, `saml_principal_id`, the engine store).
+[[nodiscard]] constexpr PrincipalClass classify_principal(std::string_view p) noexcept {
+    if (p.starts_with("oidc:"))
+        return PrincipalClass::kOidc;
+    if (p.starts_with("saml:"))
+        return PrincipalClass::kSaml;
+    if (p.starts_with("engine:"))
+        return PrincipalClass::kEngine;
+    if (p.find(':') != std::string_view::npos)
+        return PrincipalClass::kOther;
+    return PrincipalClass::kLocal;
+}
+
+/// Whether a principal of this class can have a person at all.
+[[nodiscard]] constexpr bool class_can_have_person(PrincipalClass c) noexcept {
+    switch (c) {
+    case PrincipalClass::kLocal:
+    case PrincipalClass::kOidc:
+    case PrincipalClass::kSaml:
+        return true;
+    case PrincipalClass::kEngine:
+    case PrincipalClass::kOther:
+        return false;
+    }
+    return false;
+}
+
+enum class HumanRootKind : std::uint8_t { kPerson, kUnmapped, kNoPerson, kUnresolved };
+
+/// Where a kPerson root's person id came from.
+enum class PersonSource : std::uint8_t { kNone, kOidcLink, kSamlLink, kHandSet };
+
+[[nodiscard]] constexpr std::string_view person_source_name(PersonSource s) noexcept {
+    switch (s) {
+    case PersonSource::kNone:
+        return "none";
+    case PersonSource::kOidcLink:
+        return "oidc_link";
+    case PersonSource::kSamlLink:
+        return "saml_link";
+    case PersonSource::kHandSet:
+        return "hand_set";
+    }
+    return "none";
+}
+
+/// The person id a SCIM link gives: the linked SCIM resource's id under a fixed prefix, so an
+/// administrator can map a local account to the same person (set its person id to this value).
+inline constexpr std::string_view kScimPersonPrefix = "scim:";
+[[nodiscard]] inline std::string scim_person_id(std::string_view scim_id) {
+    std::string out{kScimPersonPrefix};
+    out.append(scim_id);
+    return out;
+}
+
+struct HumanRoot {
+    std::string principal;
+    HumanRootKind kind{HumanRootKind::kUnresolved};
+    PersonSource source{PersonSource::kNone};
+    std::string person_id;       ///< set only for kPerson
+    std::int64_t version{0};     ///< effective mapping version (see the file comment)
+    std::int64_t changed_at_ms{0}; ///< database clock of `version`, epoch milliseconds
+};
+
+/// What the sources hold for one principal, as read. Input of `pick_person`.
+struct PersonSources {
+    bool link_present{false};   ///< a SCIM link row names this identity
+    bool link_ambiguous{false}; ///< two link rows spell this identity with different resources
+    std::string link_scim_id;
+    bool hand_set_present{false};
+    std::string hand_set_person;
+};
+
+/// THE precedence rule between a SCIM link and a hand-set row, for a principal of a class that
+/// can have a person (the caller handles the other classes). An ambiguous link is unresolved,
+/// never a fall back to the hand-set row.
+[[nodiscard]] inline HumanRoot pick_person(std::string principal, PrincipalClass cls,
+                                           const PersonSources& s) {
+    HumanRoot r;
+    r.principal = std::move(principal);
+    if (s.link_ambiguous) {
+        r.kind = HumanRootKind::kUnresolved;
+        return r;
+    }
+    if (s.link_present) {
+        r.kind = HumanRootKind::kPerson;
+        r.source = cls == PrincipalClass::kSaml ? PersonSource::kSamlLink : PersonSource::kOidcLink;
+        r.person_id = scim_person_id(s.link_scim_id);
+        return r;
+    }
+    if (s.hand_set_present) {
+        r.kind = HumanRootKind::kPerson;
+        r.source = PersonSource::kHandSet;
+        r.person_id = s.hand_set_person;
+        return r;
+    }
+    r.kind = HumanRootKind::kUnmapped;
+    return r;
+}
+
+enum class RootMatch : std::uint8_t {
+    kDifferent, ///< two different humans, as far as the mapping shows
+    kSame,      ///< the same principal, or two principals mapped to one person
+    kUnknown,   ///< a mapping could not be read: refuse, never treat as different
+};
+
+/// THE comparison. Byte-for-byte equal names are always the same human (account names are
+/// case-sensitive keys, and folding case would equate two accounts). Otherwise: an unresolved
+/// side is kUnknown; two persons compare by person id; anything else (unmapped, no person) is
+/// different, which is the raw-name comparison P3 keeps for unmapped accounts.
+[[nodiscard]] inline RootMatch compare_human_roots(const HumanRoot& a, const HumanRoot& b) noexcept {
+    if (a.principal == b.principal)
+        return RootMatch::kSame;
+    if (a.kind == HumanRootKind::kUnresolved || b.kind == HumanRootKind::kUnresolved)
+        return RootMatch::kUnknown;
+    if (a.kind == HumanRootKind::kPerson && b.kind == HumanRootKind::kPerson)
+        return a.person_id == b.person_id ? RootMatch::kSame : RootMatch::kDifferent;
+    return RootMatch::kDifferent;
+}
+
+/// The resolver interface. `resolve` returns one root per input name, in input order. It never
+/// throws; a failed read yields kUnresolved for every name whose class can have a person.
+class HumanRootResolver {
+public:
+    virtual ~HumanRootResolver() = default;
+    [[nodiscard]] virtual std::vector<HumanRoot>
+    resolve(std::span<const std::string> principals) const = 0;
+};
+
+/// The pre-P3 behaviour: every principal is its own root (kUnmapped, or kNoPerson for a class
+/// that has no person). The default of an `ApprovalManager` that was given no resolver, which
+/// tests use; production wires `AccountPersonStore` (server.cpp, pinned by
+/// tests/test_human_root_wiring_lexical.py).
+class RawNameHumanRootResolver final : public HumanRootResolver {
+public:
+    [[nodiscard]] std::vector<HumanRoot>
+    resolve(std::span<const std::string> principals) const override {
+        std::vector<HumanRoot> out;
+        out.reserve(principals.size());
+        for (const auto& p : principals) {
+            HumanRoot r;
+            r.principal = p;
+            r.kind = class_can_have_person(classify_principal(p)) ? HumanRootKind::kUnmapped
+                                                                   : HumanRootKind::kNoPerson;
+            out.push_back(std::move(r));
+        }
+        return out;
+    }
+};
+
+/// "Is `reviewer` the same human as `other`?" through `resolver`.
+[[nodiscard]] inline RootMatch same_human_root(const HumanRootResolver& resolver,
+                                               const std::string& reviewer,
+                                               const std::string& other) {
+    if (reviewer == other)
+        return RootMatch::kSame;
+    const std::string names[2] = {reviewer, other};
+    const auto roots = resolver.resolve(names);
+    if (roots.size() != 2)
+        return RootMatch::kUnknown;
+    return compare_human_roots(roots[0], roots[1]);
+}
+
+/// "Is `reviewer` one of `roots`?" through `resolver`, one read for all names: kSame when any
+/// root is the same human, else kUnknown when any comparison could not be decided, else
+/// kDifferent.
+[[nodiscard]] inline RootMatch match_any_human_root(const HumanRootResolver& resolver,
+                                                    const std::string& reviewer,
+                                                    const std::vector<std::string>& roots) {
+    if (roots.empty())
+        return RootMatch::kDifferent;
+    for (const auto& r : roots)
+        if (r == reviewer)
+            return RootMatch::kSame;
+    std::vector<std::string> names;
+    names.reserve(roots.size() + 1);
+    names.push_back(reviewer);
+    names.insert(names.end(), roots.begin(), roots.end());
+    const auto resolved = resolver.resolve(names);
+    if (resolved.size() != names.size())
+        return RootMatch::kUnknown;
+    bool unknown = false;
+    for (std::size_t i = 1; i < resolved.size(); ++i) {
+        const auto m = compare_human_roots(resolved[0], resolved[i]);
+        if (m == RootMatch::kSame)
+            return RootMatch::kSame;
+        if (m == RootMatch::kUnknown)
+            unknown = true;
+    }
+    return unknown ? RootMatch::kUnknown : RootMatch::kDifferent;
+}
+
+} // namespace yuzu::server
