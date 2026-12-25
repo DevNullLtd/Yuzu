@@ -11,14 +11,18 @@ not caught. Checks:
      header (its declaration, so no inline body reads it);
   2. logging: every spdlog call in the key's files is a bare string literal from a frozen set (no format
      arguments at all, so no value can reach a log line), and no other output channel (printf family,
-     std::cout/cerr/clog, syslog, os_log, NSLog, OutputDebugString) appears in them;
+     std::cout/cerr/clog, syslog, os_log, NSLog, OutputDebugString) appears in them; each frozen line occurs
+     once in tag_key_store.cpp, `tag key created` inside open_or_create and `tag key rotated` inside rotate,
+     so a first boot and a rotation each log their own line;
   3. privileges: no backup semantics flag, privilege adjustment, token open or privilege name in any of the
      key's files, so the documented "enables no privilege" holds. The gate reads the key's own files only: the
      shared opener (agents/shared/win_no_reparse_open.hpp) is not one of them, and it passes the backup
      semantics flag on its drive-root directory open, which every directory open needs;
   4. consumers: no file under agents/, server/, common/ or sdk/ outside the key's own files names the key
      store (tag_key_store, tag_key_format, TagKey and its companion types) except the files in CONSUMERS; a
-     change that reads the key adds its file there on purpose, in the same change as its own review;
+     change that reads the key adds its file there on purpose, in the same change as its own review; and no
+     file outside the key's own files spells a call to `TagKey::rotate` (across whitespace or a comment) or
+     aliases `TagKey` with a using-declaration or a typedef, which would hide one;
   5. verify answers: `TagMacCheck` has exactly the two enumerators, so no "trusted" value can appear;
   6. create-side protection (Windows): every `CreateFileW` that asks for CREATE_NEW passes `dacl.sa()`, so the
      key file exists with the owner-only descriptor from its first moment, and `dacl.apply(` comes before the
@@ -65,7 +69,9 @@ ALLOWED_DATA = {"yuzu::shared::SecretArray<32> key_", "std::uint8_t generation_"
 ALLOWED_FRIENDS = {"friend struct TagKeyOpener"}
 SPECIFIERS = re.compile(r"\[\[nodiscard\]\]|\bstatic\b|\bconstexpr\b|\binline\b|\bexplicit\b|\bYUZU_EXPORT\b")
 
-FROZEN_LOG = {("warn", "tag key created")}
+FROZEN_LOG = {("warn", "tag key created"), ("warn", "tag key rotated")}
+# The one function each frozen line is logged in (check_log_homes).
+LOG_HOME = {("warn", "tag key created"): "open_or_create", ("warn", "tag key rotated"): "rotate"}
 LOG_SITE = re.compile(r"\bspdlog\s*::\s*\w+")
 LOG_CALL = re.compile(r'\bspdlog\s*::\s*(\w+)\s*\(\s*"((?:[^"\\]|\\.)*)"\s*\)')
 OTHER_OUTPUT = re.compile(
@@ -189,6 +195,48 @@ def check_logging(name: str, src: str):
     return errs
 
 
+def function_body(code: str, name: str):
+    """The text between the braces of `static TagKeyOpen <name>(...) {...}`, or None."""
+    m = re.search(r"\bstatic\s+TagKeyOpen\s+" + re.escape(name) + r"\s*\(", code)
+    if not m:
+        return None
+    depth, i = 0, m.end() - 1
+    while i < len(code):  # the parameter list
+        depth += code[i] == "("
+        depth -= code[i] == ")"
+        i += 1
+        if depth == 0:
+            break
+    open_at = code.find("{", i)
+    if open_at < 0:
+        return None
+    depth = 0
+    for j in range(open_at, len(code)):
+        depth += code[j] == "{"
+        depth -= code[j] == "}"
+        if depth == 0:
+            return code[open_at + 1:j]
+    return None
+
+
+def check_log_homes(name: str, src: str):
+    """Check 2, second half: each frozen line is logged once in the file, and in its own function."""
+    code = lexh.live_text(src)
+    errs = []
+    for (level, text), fn in LOG_HOME.items():
+        call = re.compile(r"\bspdlog\s*::\s*" + level + r"\s*\(\s*\"" + re.escape(text) + r"\"\s*\)")
+        body = function_body(code, fn)
+        if body is None:
+            errs.append(f"{name}: no function {fn}: its log line cannot be placed")
+        elif len(call.findall(body)) != 1:
+            errs.append(f"{name}: spdlog::{level}({text!r}) occurs {len(call.findall(body))} times in {fn}, "
+                        "not once")
+        if len(call.findall(code)) != 1:
+            errs.append(f"{name}: spdlog::{level}({text!r}) occurs {len(call.findall(code))} times in the "
+                        f"file, not once (it belongs to {fn} alone)")
+    return errs
+
+
 def check_privileges(name: str, src: str):
     """Check 3 (string contents kept: a privilege name in a literal is a site)."""
     return [f"{name}: {m.group(0)!r}: the key's files enable no privilege"
@@ -252,16 +300,31 @@ def check_consumer(rel: str, raw: str):
 
 
 ROTATE_CALL = re.compile(r"\bTagKey\s*::\s*rotate\w*")
+KEY_NAME = re.compile(r"\bTagKey\b")
+ROTATE_NAME = re.compile(r"\brotate")
+# `using K = [const] [ns::]TagKey;` and `typedef [const] [ns::]TagKey K;`: a name for the key type itself. A
+# smart pointer or container of it is not one, because `rotate` is a static member of TagKey alone.
+KEY_ALIAS = re.compile(r"\busing\s+\w+\s*=\s*(?:const\s+)?(?:\w+\s*::\s*)*TagKey\s*;"
+                       r"|\btypedef\s+(?:const\s+)?(?:\w+\s*::\s*)*TagKey\s+\w+\s*;")
 
 
 def check_rotate(rel: str, raw: str):
-    """Check 5: `TagKey::rotate` (and its test seam) is named only by the key's own files. The consumer list above
-    lets a file read the key, never replace it: the custody row makes a rotate caller a security decision, and the
-    two Imprint files are listed consumers whole, so check 4 alone cannot see one."""
-    if rel in OWNING or ROTATE_CALL.search(raw) is None:  # raw is a superset of code_only: skip the slow lexer
+    """Check 4, second half: `TagKey::rotate` (and its test seam) is named only by the key's own files. The
+    consumer list above lets a file read the key, never replace it: the custody row makes a rotate caller a
+    security decision, and the two Imprint files are listed consumers whole, so check 4 alone cannot see one.
+    The raw text is a superset of the lexed code, so a file that does not name `TagKey` is skipped before the
+    slow lexer runs. The match is on the lexed code, so a comment between the tokens does not hide a call. A name
+    for the key type outside its own files is refused whether or not `rotate` is spelled beside it, because the
+    alias can sit in a header and the call in a file that never writes `TagKey`."""
+    if rel in OWNING or KEY_NAME.search(raw) is None:
         return []
-    return [f"{rel}: names {m.group(0)!r}: no production caller of the key's replacement is allowed"
-            for m in list(ROTATE_CALL.finditer(lexh.code_only(raw)))[:1]]
+    code = lexh.code_only(raw)
+    errs = [f"{rel}: gives TagKey another name ({m.group(0)!r}): a call to its replacement would not be seen"
+            for m in list(KEY_ALIAS.finditer(code))[:1]]
+    if ROTATE_NAME.search(raw) is not None:
+        errs += [f"{rel}: names {m.group(0)!r}: no production caller of the key's replacement is allowed"
+                 for m in list(ROTATE_CALL.finditer(code))[:1]]
+    return errs
 
 
 def self_check():
@@ -317,6 +380,33 @@ def self_check():
     expect("std::cerr", check_logging("c", "void f() { std::cerr << 1; }"), True)
     expect("a dead branch", check_logging("c", '#if 0\nspdlog::info("x {}", 1);\n#endif\n' + log_clean), False)
 
+    log_rotated = 'void f() { spdlog::warn("tag key rotated"); }\n'
+    expect("both frozen lines", check_logging("c", log_clean + log_rotated), False)
+    homes = (
+        "struct Opener {\n"
+        "  static TagKeyOpen open_or_create(const std::filesystem::path& d, const TagKeyOps& ops) {\n"
+        '    if (created) spdlog::warn("tag key created");\n    return build(l, created);\n  }\n'
+        "  static TagKeyOpen rotate(const std::filesystem::path& d, const TagKeyOps& ops) {\n"
+        '    spdlog::warn("tag key rotated");\n    return build(l, true);\n  }\n'
+        "};\n")
+    created_line = 'spdlog::warn("tag key created");'
+    rotated_line = 'spdlog::warn("tag key rotated");'
+    expect("each line in its own function", check_log_homes("c", homes), False)
+    expect("a call in a comment is not a site",
+           check_log_homes("c", homes.replace("return build(l, true);", "// spdlog::warn(\"tag key rotated\");\n return build(l, true);")),
+           False)
+    expect("rotate logs the created line", check_log_homes("c", homes.replace(rotated_line, created_line)), True)
+    expect("both lines in rotate", check_log_homes("c", homes.replace(rotated_line, created_line + " " + rotated_line)
+                                                   .replace("if (created) " + created_line, "")), True)
+    expect("swapped", check_log_homes("c", homes.replace(created_line, "@@").replace(rotated_line, created_line)
+                                      .replace("@@", rotated_line)), True)
+    expect("the created line twice", check_log_homes("c", homes.replace(
+        "return build(l, created);", created_line + " return build(l, created);")), True)
+    expect("the rotated line twice", check_log_homes("c", homes.replace(
+        "return build(l, true);", rotated_line + " return build(l, true);")), True)
+    expect("no rotated line", check_log_homes("c", homes.replace(rotated_line, "")), True)
+    expect("no rotate function", check_log_homes("c", homes.replace("TagKeyOpen rotate(", "TagKeyOpen replace(")), True)
+
     for bad in ("FILE_FLAG_BACKUP_SEMANTICS", "AdjustTokenPrivileges(h, FALSE, &t, 0, 0, 0)", "OpenProcessToken(a, b, &c)",
                 "LookupPrivilegeValueW(0, SE_BACKUP_NAME, &l)", "const wchar_t* n = L\"SeBackupPrivilege\"",
                 "auto n = \"SeRestorePrivilege\"", "SE_TAKE_OWNERSHIP_NAME", "OpenThreadToken(a, b, c, &d)"):
@@ -368,6 +458,29 @@ def self_check():
     expect("rotate in a comment", check_rotate("agents/core/src/walk_read.cpp", "// TagKey::rotate has no caller\n"), False)
     expect("rotate in an owning file", check_rotate(COMMON_TU, "TagKey::rotate(d);"), False)
     expect("an unrelated rotate", check_rotate("agents/core/src/walk_read.cpp", "void f(){ Log::rotate(); }"), False)
+    walk = "agents/core/src/walk_read.cpp"
+    expect("a comment between the tokens", check_rotate(walk, "void f(){ TagKey /* x */ :: rotate(d); }"), True)
+    expect("a comment after the scope operator", check_rotate(walk, "void f(){ TagKey::/* x */rotate(d); }"), True)
+    expect("a line comment splitting the call", check_rotate(walk, "void f(){ TagKey // x\n :: rotate(d); }"), True)
+    expect("a line break between the tokens", check_rotate(walk, "void f(){ yuzu::agent::TagKey\n::\nrotate(d); }"), True)
+    expect("a using-alias then its rotate", check_rotate(walk, "using K = TagKey;\nvoid f(){ K::rotate(d); }"), True)
+    expect("a qualified using-alias then its rotate",
+           check_rotate(walk, "using K = yuzu::agent::TagKey;\nvoid f(){ K::rotate(d); }"), True)
+    expect("a using-alias alone", check_rotate(walk, "using K = yuzu::agent::TagKey;"), True)
+    expect("a using-alias split over lines", check_rotate(walk, "using K =\n    TagKey;"), True)
+    expect("a const using-alias", check_rotate(walk, "using K = const TagKey;"), True)
+    expect("a typedef then its rotate", check_rotate(walk, "typedef yuzu::agent::TagKey K;\nvoid f(){ K::rotate(d); }"), True)
+    expect("a typedef alone", check_rotate(walk, "typedef TagKey K;"), True)
+    expect("a using-alias in a plugin header", check_rotate("agents/plugins/imprint/src/imprint_fs.hpp",
+                                                           "using K = TagKey;"), True)
+    expect("an alias in a comment", check_rotate(walk, "// using K = TagKey;\nint x;"), False)
+    expect("an alias in a string", check_rotate(walk, 'const char* s = "using K = TagKey;"; // TagKey'), False)
+    expect("an alias in an owning file", check_rotate(COMMON_TU, "using K = TagKey; K::rotate(d);"), False)
+    expect("a pointer alias", check_rotate(walk, "using KeyPtr = std::shared_ptr<const TagKey>;\nvoid f(){}"), False)
+    expect("a typedef of a pointer", check_rotate(walk, "typedef std::shared_ptr<const TagKey> KeyPtr;"), False)
+    expect("a using-declaration of the name", check_rotate(walk, "using yuzu::agent::TagKey;\nvoid f(){}"), False)
+    expect("TagKey beside an unrelated rotate", check_rotate(walk, "std::shared_ptr<const TagKey> key;\nvoid f(){ Log::rotate(); }"), False)
+    expect("rotate named with no TagKey", check_rotate(walk, "void f(){ Log::rotate(); }"), False)
     return errs
 
 
@@ -393,6 +506,7 @@ def main() -> int:
     errs += check_accessors(HEADER, read(HEADER))
     errs += check_enum(HEADER, read(HEADER))
     errs += check_create_protection(WINDOWS_TU, read(WINDOWS_TU))
+    errs += check_log_homes(COMMON_TU, read(COMMON_TU))
     for rel in KEY_FILES:
         errs += check_logging(rel, read(rel))
         errs += check_privileges(rel, read(rel))

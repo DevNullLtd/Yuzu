@@ -5244,8 +5244,8 @@ row fails to persist, the response carries a `Sec-Audit-Failed: true` header
 | `policy.create` | Policy created via `POST /api/policies`. `result` = `success`. Detail (#2123) records the targeting **as stored**: `scope=<scope_expression>` (`-` when empty; cut to 1024 bytes, then `~` appended; the cut can fall inside a multi-byte character) and `groups=<n>` followed by `:<id>,<id>…` (at most 32 ids, then `,~`; each id cut to 64 bytes, then `~`), each value neutralised with `audit_token` (space, `=`, `,` and control bytes become `_`), e.g. `scope=ostype____"windows"_AND_EXISTS_tag:prod groups=1:abc123def456`. `scope=unreadable groups=unreadable` means the read-back after the write failed. A create refused because its fragment names an instruction policy evaluation does not dispatch (`400`) writes a `result=denied` row with detail `reason=<token> instruction=<id>` and a `target_id` of the `displayName`, name or id the submitted YAML carries (no policy exists yet); A create refused for `Forensics:Read` writes `result=denied` with `reason=instruction_not_authorized dispatch_reason=forensics_read_required`, or `result=error` with `reason=authorization_unavailable` or `reason=authorize_unwired` when the decision cannot be made, on the same `target_id`; any other refused create (`400`/`503`) writes no row. A policy installed from a product pack writes a row only for such a refusal, with ` source=product_pack` at the end of the detail (#7011). |
 | `policy.dispatch` | Written by the server (principal `system`) when policy evaluation refuses to dispatch a check, fix or post-fix check; `result=denied`. When it is written and when it can be lost: see the audit log manual. |
 | `policy.enable` | A policy enabled via `POST /api/policies/{id}/enable`. `result` ∈ {`success`, `denied`}. Denied detail is `reason=<token> instruction=<id>` (400, a fragment instruction policy evaluation does not dispatch). |
-| `policy.evaluate` | Compliance evaluation forced for a policy via `POST /api/policies/{id}/evaluate`. `result` ∈ {`success`, `denied`, `error`}. Success detail format `execution_id=<id>`. A refused dispatch (the check names an action policy evaluation does not run) answers its own `409` and audits `result=denied` with `detail=reason=<token>`. Note: the other `409` rejection (no check instruction / no matching agents) returns without emitting an audit row; the `503` degraded-evaluation case (`policy_evaluator_->evaluate_now` returning an error, e.g. an InstructionStore DB/lease failure per ADR-0058, or #4981 PR-1's scope-evaluation abort) DOES audit, `result=error`, detail = the specific underlying-cause string (not a fixed literal — see the route's own 503 documentation) — matches `policy.remediate`'s own `error`-vs-`denied` convention: an infra degrade is not an operator denial. |
-| `policy.remediate` | Manual remediation triggered via `POST /api/policies/{id}/remediate`. `result` ∈ {`success`, `denied`, `error`}. Success detail `execution_id=<id> agents=<n>` (`agents` = delivered count, see the route doc); denied detail carries the reason (`reason=<token>` when the fix names an action policy evaluation does not run, which answers `409`; or e.g. fragment defines no `fix` instruction, no non-compliant agents, a target is already claimed for remediation, or a target has reached its fix-retry cap for this policy); `error` is a genuine store/evaluator degrade, distinct from `denied`. |
+| `policy.evaluate` | Compliance evaluation forced for a policy via `POST /api/policies/{id}/evaluate`. `result` ∈ {`success`, `denied`, `error`}. Success detail format `execution_id=<id>`. A refused dispatch (the check names an action policy evaluation does not run) answers its own `409` and audits `result=denied` with `detail=reason=<token>`; while four-eyes is enforcing, a check that changes a device answers `403` and audits `denied` with `reason=check_blocked_four_eyes`, or `503` and `error` with `reason=four_eyes_state_unknown` when the four-eyes state cannot be read. Note: the other `409` rejection (no check instruction / no matching agents) returns without emitting an audit row; the `503` degraded-evaluation case (`policy_evaluator_->evaluate_now` returning an error, e.g. an InstructionStore DB/lease failure per ADR-0058, or #4981 PR-1's scope-evaluation abort) DOES audit, `result=error`, detail = the specific underlying-cause string (not a fixed literal — see the route's own 503 documentation) — matches `policy.remediate`'s own `error`-vs-`denied` convention: an infra degrade is not an operator denial. |
+| `policy.remediate` | Manual remediation triggered via `POST /api/policies/{id}/remediate`. `result` ∈ {`success`, `denied`, `error`}. Success detail `execution_id=<id> agents=<n>` (`agents` = delivered count, see the route doc); denied detail carries the reason (`reason=<token>` when the fix names an action policy evaluation does not run, which answers `409`; or e.g. fragment defines no `fix` instruction, no non-compliant agents, a target is already claimed for remediation, a target has reached its fix-retry cap for this policy, or `reason=fix_blocked_four_eyes` (`403`) while four-eyes is enforcing); `error` is a genuine store/evaluator degrade, or `reason=four_eyes_state_unknown` (`503`) when the four-eyes state could not be read, distinct from `denied`. |
 | `quarantine.enable` | Device quarantined (`attempt`, `success` or `failure`; `denied` when the dispatch approval check refuses the request, with `reason=<label> securable=<name>` in the detail, or when the request's two session look-ups named different principals, with `authenticated principal changed during the request now=<account>` in the detail) |
 | `quarantine.disable` | Device released from quarantine (`attempt`, `success` or `failure`; `denied` in the same two cases as `quarantine.enable`) |
 | `ca.cert.issued` | Internal CA signed a per-agent client certificate at enrollment. `target_type=AgentCertificate`, `target_id=<serial>`, `result=success`. Also emitted by `POST /api/v1/ca/issue-code-signing` (gap-matrix #10) / MCP `issue_code_signing_cert`: `target_type=CodeSigningCertificate`, `target_id=<label>` on a rejected request or `<serial_hex>` on success, `detail` carries `purpose=code-signing`; `result=success`, `result=denied` (no CA root, or a bad/unparseable CSR), or `result=failure` (a genuine 5xx — key-load, signing, or `ca_store` write failure). |
@@ -6405,7 +6405,16 @@ two, `error.reason` carries the same token; the text tells the caller to change 
 one recorded when its fragment was approved; `snapshot_missing` is a fragment with no such record.
 Nothing was sent; the policy's devices are `blocked` and the attempt is audited as
 `policy.evaluate` `denied` with `reason=<token>` (`reason=instruction_missing` for a deleted
-instruction). **Response (503):** either the policy evaluator
+instruction). **Response (403):** four-eyes is enforcing and the check names an action that
+changes a device: `error.reason` `check_blocked_four_eyes`, `retry_after_ms` null, nothing sent,
+the policy's devices `blocked` with that reason, audited `policy.evaluate` `denied` with
+`reason=check_blocked_four_eyes` (see [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing)).
+A check that only reads is not refused. **Response (503):** the check changes a device and the
+server could not read its four-eyes state (`error.reason` `four_eyes_state_unknown`,
+`retry_after_ms` 5000, nothing sent and no device status written, audited `error` with
+`reason=four_eyes_state_unknown`; the request still counts as the policy's check for its
+interval, so the next scheduled check comes one interval later, and a retry of this route asks at
+once); or the policy evaluator
 isn't wired, a genuine internal store failure occurred while reading the policy
 or fragment, recording the dispatch claim, or (ADR-0058) resolving the check
 instruction against InstructionStore, **or (#4981 PR-1) the policy's scope
@@ -6475,6 +6484,23 @@ when the action belongs to a Forensics-tier plugin; the fix itself is sent by th
 checked here). The authoriser's own message is the body, no
 device status is written and the claims are released. It is decided after the dispatch gate
 (a gated or destructive fix is still the `409` below) and before the stored-pair check below.
+**Response (403), four-eyes:** four-eyes is enforcing on this server and the fix instruction changes
+a device (`error.reason` `fix_blocked_four_eyes`). It is decided before any target is claimed and
+nothing is sent. The targeted devices that are `non_compliant` (or already `blocked`), that no
+other remediation owns and that are below the retry cap show `blocked`, phase `fix`, reason
+`fix_blocked_four_eyes`; a device with a remediation in flight, at its retry cap, or named in
+`agent_ids` while compliant, unknown, in error or never checked, keeps its status. If four-eyes
+starts enforcing after that check, the operator check or the send refuses with the same answer
+after the targets were claimed: every claimed target then shows `blocked`, phase `fix`,
+reason `fix_blocked_four_eyes` (a device named in `agent_ids` included, whatever its status),
+and the claims are released. A fix whose
+action is also switched off for every OS by its kill switch answers `403`
+`fix_instruction_not_authorized` (the answer it gets with four-eyes off) rather than
+`fix_blocked_four_eyes`, and writes no status. A fix the dispatch gate refuses for another reason
+(the `409` below), an operator refused for another reason (the `401`/`403` above), and a
+fix whose stored pair does not match or is missing (`instruction_pair_mismatch` /
+`snapshot_missing`, the `409` below, still decided before any claim) keep those answers. An
+operator route with no authoriser wired answers `503` and writes no status. See [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing).
 **Response (404):** policy not found. **Response (409):** the fix names an action
 that policy evaluation does not run, or an instruction whose approval mode is not `auto` (a refused dispatch, with the same error body
 as `/evaluate` above; the targets become `blocked` and their claims are released;
@@ -6492,12 +6518,16 @@ per-`(policy, agent)` claim in `PolicyStore`, safe across replicas, HA WS-3
 3.4) or it has exhausted its fix-retry cap for this policy. The response body
 message is `"remediation already in flight or retry cap reached for this
 policy"`.
-**Response (503):** either the policy evaluator isn't wired ("policy evaluation
+**Response (503):** either the four-eyes state could not be read (`error.reason`
+`four_eyes_state_unknown`, `retry_after_ms` 5000; nothing was sent or written, and a claim taken
+before the send found the state unreadable is released; an operator who may not run the fix still gets
+its `403`, and a fix changed since its approval its `409`, first), the policy evaluator isn't wired ("policy evaluation
 not available"), the caller's visible devices could not be read (`error.reason`
 `visibility_unavailable`, `retry_after_ms` 5000; nothing was claimed), the caller authorisation
 could not be answered (`error.reason` `fix_instruction_authorization_unavailable`,
-`retry_after_ms` 5000 when the instruction store, the `Forensics:Read` grant of a Forensics-tier fix, or the
-RBAC or plugin-configuration store behind a refusal, could not be read; `retry_after_ms` `null` when no authoriser is wired, which a retry cannot
+`retry_after_ms` 5000 when the instruction store, the `Forensics:Read` grant of a Forensics-tier fix, the
+RBAC or plugin-configuration store behind a refusal, or the four-eyes state at the operator check,
+could not be read; any claims taken are released; `retry_after_ms` `null` when no authoriser is wired, which a retry cannot
 clear), or a genuine internal store failure occurred while resolving
 the policy or its remediation targets, including (ADR-0058) InstructionStore
 resolving the fix instruction ("policy store degraded" / "policy store
@@ -6523,8 +6553,10 @@ caller is `denied` with `reason=fix_instruction_not_authorized` (`403`),
 `reason=fix_instruction_unauthenticated` (`401`), `reason=fix_instruction_unknown` (`400`) or
 `reason=fix_instruction_changed` (`409`); `error` with
 `reason=fix_instruction_authorization_unavailable` or `reason=visibility_unavailable` (`503`) when the
-check could not be answered. The response's `error.reason` carries the same `fix_instruction_*` or
-`visibility_unavailable` token. A refused dispatch is `denied` with `reason=<token>`. A remediation
+check could not be answered. Four-eyes: `denied` with `reason=fix_blocked_four_eyes` (`403`), and
+`error` with `reason=four_eyes_state_unknown` (`503`). The response's `error.reason` carries the same
+`fix_instruction_*`, `visibility_unavailable` or four-eyes token. A refused dispatch is `denied` with
+`reason=<token>`; the four-eyes refusal also writes a `policy.dispatch` `denied` row. A remediation
 that fails inside the server answers `500` and is audited `error` with `reason=remediate_failed`; if
 the fix may already have been sent, its devices read `fixing`, the attempt counts against the retry
 cap, and the targets stay claimed until `fixing_stale_seconds` passes, so read the policy's device
@@ -8204,10 +8236,29 @@ ticket flow); this route never accepted an operator-tier one.
 |---|---|---|---|
 | `agent_ids` | array of strings | Yes | The agents to run the workflow against (`400` if missing or empty). There is no `scope` field. |
 
-The per-step approval check (a step whose instruction is not `auto` is refused with `403`) and the
+The per-step approval check (a step whose instruction is not `auto` is refused with `403`,
+`error.reason` `approval_required`, and a `workflow.execute` `denied` row; nothing is created or
+sent) and the
 unknown-instruction `400` run only when the approval manager and the instruction store are both
 wired and open; if either is not, this legacy route skips them and goes on to dispatch. The v1 twin
 refuses with `503` instead. The route replies `202` after the steps have been dispatched.
+
+**Four-eyes, before the run:** while four-eyes is enforcing (or this server cannot read its
+four-eyes state), a workflow with any step whose instruction changes a device is refused whole
+before anything is created or sent, as the v1 twin and MCP `execute_workflow` refuse it: `403`
+`second_person_required` (`retry_after_ms` `null`) or `500` `four_eyes_state_unknown`
+(`retry_after_ms` `5000`), an A4 error with `error.reason`, `error.message`, `error.remediation`
+and `error.correlation_id`, and an error toast. No execution row exists yet, so this answer carries
+**no** `execution_id`. The route writes one `workflow.execute` `denied` row,
+`reason=<token> step=<instruction id> action=<plugin>.<action> sent=none`. This check is part of the
+targeting pre-check, which runs after the per-step approval check and only when the instruction
+store is wired and open and the capability registry is set; a step whose instruction no longer
+exists is skipped here, not refused. When four-eyes refuses a step, the caller's own dispatch
+answer for it is asked first: a caller who may not run the step gets that refusal instead (for
+example `403` `forbidden`), with the same body and audit row. Every such refusal is counted in
+`yuzu_server_dispatch_denied_total{reason}`.
+The send-time refusal below still applies to a run that passed it.
+
 A step refused at send time by the targeting gate is recorded failed at once, with no retry and no
 retry sleep. A step refused at send time by four-eyes (`second_person_required`, or
 `four_eyes_state_unknown` once its retries are spent) stops the run whatever its `onFailure` says:
@@ -12098,8 +12149,8 @@ advances the engine and writes no per-poll audit row.
 | `id` | path | Yes | The deployment id (lowercase hex, from the list) |
 | `limit` | query | No | Max device rows (default 500, capped at 5000). The run counts are exact regardless; `truncated` is `true` when the grid holds fewer rows than `total` |
 
-**Response:** `data` is the list row above plus `devices` (ordered by hostname), `device_limit` and
-`truncated`:
+**Response:** `data` is the list row above plus `devices` (ordered by hostname), `device_limit`,
+`truncated` and `four_eyes_hold`:
 
 ```json
 {
@@ -12114,11 +12165,19 @@ advances the engine and writes no per-poll audit row.
         "exit_code": 0, "error": "", "updated_at_ms": 1758000100000 }
     ],
     "device_limit": 500,
-    "truncated": false
+    "truncated": false,
+    "four_eyes_hold": null
   },
   "meta": { "api_version": "v1" }
 }
 ```
+
+`four_eyes_hold` is `null` unless the deployment is `running`, a device is still waiting to be
+staged or run (`pending` or `staged`; when the device rows returned are fewer than `total` this
+is assumed), and four-eyes would refuse staging or running the installer now. Then it is `{"reason": "<second_person_required|four_eyes_state_unknown>",
+"message": "<text>"}`: the engine stages and runs nothing while the hold lasts, and devices waiting to be
+staged or run keep their step. It is worked out when you read the deployment and is not stored, so the
+list endpoint does not carry it. See [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing).
 
 `step` is one of `pending`, `staging`, `staged`, `executing`, `succeeded`, `failed`, `skipped`. A
 device the engine refused (quarantined, kill-switched, out of scope) carries the engine's own text
@@ -14695,6 +14754,7 @@ audit are in [Outbound connections](outbound-connections.md). Requests are submi
 | Method and path | MCP twin | Permission |
 |---|---|---|
 | `GET /api/v1/outbound/connections` | `list_outbound_connections` | `OutboundConnection:Read` |
+| `GET /api/v1/outbound/connections/health` | `list_outbound_connection_health` | `OutboundConnection:Read` and `OutboundRequest:Read` |
 | `GET /api/v1/outbound/connections/{id}` | `get_outbound_connection` | `OutboundConnection:Read` |
 | `POST /api/v1/outbound/connections` | none | `OutboundConnection:Write` |
 | `PUT /api/v1/outbound/connections/{id}` | none | `OutboundConnection:Write` |
@@ -14706,6 +14766,22 @@ audit are in [Outbound connections](outbound-connections.md). Requests are submi
 
 List every connection (at most 1000, not paged). **Permission:** `OutboundConnection:Read`.
 `data` is `{connections, total}`; each entry has the fields of the response below. Not audited.
+
+#### `GET /api/v1/outbound/connections/health`
+
+The health of every connection: its queue depth, circuit state and one health word. **Permission:**
+`OutboundConnection:Read` and `OutboundRequest:Read`, because the counts cover every submitter's
+requests. Not audited; `Cache-Control: no-store, private`. `data` is `{connections, total,
+circuit_known}`; each connection has `id`, `slug`, `origin` (scheme, host and port, no path),
+`auth_scheme` (the scheme's name only), `paused`, `quota_group`, `queue` (`pending`, `sending`,
+`retry_wait`, `needs_resolution`, `total`), `circuit` (`state` `closed`, `open` or `half_open`, with
+`failures` and `retry_in_seconds`; or `state: "unavailable"`) and `health` (`ok`, `paused`,
+`circuit_open`, `circuit_half_open`, `needs_resolution` or `unknown`). The circuit is held in the
+leader replica's memory: on any other replica `circuit_known` is `false`, every `circuit` is
+`unavailable` and `health` is `unknown` unless the connection is paused or holds a request.
+A snapshot when read. `503` (`retry_after_ms` 5000) when a figure cannot be read. No credential, path
+prefix or vendor text is returned. How the figures are built:
+[Outbound connections](outbound-connections.md#rest).
 
 #### `GET /api/v1/outbound/connections/{id}`
 
@@ -17144,7 +17220,7 @@ one `policy.create` audit row (`denied` or `error`, detail `reason=<token>` and,
 **Optional request header (#3481):** `Idempotency-Key` (max 200 characters). A retry carrying the same key and a `yaml_bundle` **identical after sanitization** (the same sanitize-on-write step every free-text column goes through — invalid UTF-8/embedded NULs are normalized before comparison, so this is not a literal byte-for-byte check) returns `201` with the *original* pack id — no sibling-store install delegation runs again. The same key reused with a **different** `yaml_bundle` is rejected as `400` (see below). The key is global (not scoped per-caller/principal), so use a value unlikely to collide across callers (a UUID, for example). Omitting the header preserves prior behavior exactly: every call mints a fresh pack id with no dedup. A narrow race remains between two concurrent installs sharing the same not-yet-used key: both can pass the pre-check before either commits, in which case the loser hits the partial unique index as an ordinary persist failure and is compensated via the same path as any other late failure. A client retry then converges — to the winner's id if the retried body matches the winner's, or to the `400` idempotency-conflict error below if it differs (the loser's original body, not the winner's, is what gets retried in practice).
 
 **Response:**
-- `201 Created` `{"id": "<pack-id>", "status": "installed"}` on success, or on an idempotent replay (same key, same body). **Partial success (#3479):** `install_fn` tolerates a single document failing without failing the whole bundle — when at least one document failed alongside ones that succeeded, the body additionally carries `"errors": [...]` (one entry per failed document, in install order — `"<kind>: <reason>"` for a document whose `install_fn` delegate rejected it, or a bare `"document <N> has no kind"` for one with no inferrable `kind:` at all), `"installed_count"` (how many succeeded), and `"total_items"` (item documents in the bundle, excluding the `ProductPack` metadata document itself). These three fields are OMITTED entirely when every item document succeeded — a client checking `body.errors` (or its absence) can distinguish a clean install from a partial one without parsing anything else. An idempotency-key replay never populates them (`install_fn` doesn't re-run on a replay), even if the ORIGINAL install that minted the key was itself partial (gov Gate 4, unhappy-path UP-1) — the two attempts' audit rows will disagree (the original's `success` row names a failed/total count in `detail`, the replay's does not), which is expected: the replay is reporting "no new install_fn work happened," not re-asserting the original outcome. Check the ORIGINAL attempt's audit row (same `target_id`) for the authoritative partial-failure detail, not the replay's. **A partial install never records its `Idempotency-Key`**: a retry with the same key and body runs the install again and creates a new pack (the documents that installed the first time are attempted again), rather than answering the first pack's id as if it were complete. A fragment refused for its instructions is one of the `errors` entries (`PolicyFragment: policy fragment <role> instruction <id> ...`).
+- `201 Created` `{"id": "<pack-id>", "status": "installed"}` on success, or on an idempotent replay (same key, same body). **Partial success (#3479):** `install_fn` tolerates a single document failing without failing the whole bundle — when at least one document failed alongside ones that succeeded, the body additionally carries `"errors": [...]` (one entry per failed document, in install order — `"<kind>: <reason>"` for a document whose `install_fn` delegate rejected it, or a bare `"document <N> has no kind"` for one with no inferrable `kind:` at all), `"installed_count"` (how many succeeded), and `"total_items"` (item documents in the bundle, excluding the `ProductPack` metadata document itself). These three fields are OMITTED entirely when every item document succeeded — a client checking `body.errors` (or its absence) can distinguish a clean install from a partial one without parsing anything else. An idempotency-key replay never populates them (`install_fn` doesn't re-run on a replay), even if the ORIGINAL install that minted the key was itself partial (gov Gate 4, unhappy-path UP-1) — the two attempts' audit rows will disagree (the original's `success` row names a failed/total count in `detail`, the replay's does not), which is expected: the replay is reporting "no new install_fn work happened," not re-asserting the original outcome. Check the ORIGINAL attempt's audit row (same `target_id`) for the authoritative partial-failure detail, not the replay's. **A partial install never records its `Idempotency-Key`**: a retry with the same key and body runs the install again and creates a new pack (the documents that installed the first time are attempted again), rather than answering the first pack's id as if it were complete. A document refused for authorization is never one of the `errors` entries: it refuses the whole pack (`403` or `503` below, #10614).
 - `400 Bad Request` — malformed YAML, missing required fields, item-install delegation failures, a signature rejection, or an idempotency-key conflict. Distinct error messages:
   - `no items installed: <reason>; <reason>; ...` — EVERY item document in the bundle failed to install, and none failed for its authorisation (see `403` and `503` below) (each `<reason>` is `<kind>: <install_fn's rejection>`, or a bare `document <N> has no kind` for one with no inferrable `kind:` at all — same two shapes as the partial-success `errors[]` array above). `#3479`: every document's reason is joined here (`; `-separated, bundle order), not just the first — a bundle with several independently-wrong documents used to only ever surface one.
   - `pack '<name>' is unsigned and signature enforcement is enabled (set --allow-unsigned-packs / YUZU_ALLOW_UNSIGNED_PACKS=1 to bypass)` — the install was refused because the pack carried no `signature:` field and the server is enforcing signatures (default since #802). Either sign the pack or set the escape-hatch flag.
@@ -17153,11 +17229,11 @@ one `policy.create` audit row (`denied` or `error`, detail `reason=<token>` and,
   - `duplicate item id in bundle: '<item_id>' (compensated N/M item(s))` — two documents in the bundle were assigned the same item id (by their `install_fn` delegate). Detected before any database interaction; this condition is deterministic, so a retry with the same bundle always fails the same way — never retry, fix the bundle instead. The `(compensated N/M item(s))` suffix (#3481, gov Gate 6) is appended whenever a compensation attempt actually ran (the real REST route always supplies `compensate_fn`, so in practice this always appears here) — `N == M` means every already-installed item was cleaned up; `N < M` means a residual orphan needs manual/operator cleanup (see the compensation metric below).
   - `idempotency key already used with a different request body` (#3481) — the `Idempotency-Key` header matches a prior install whose `yaml_bundle` differs from this request's. Use a fresh key for a genuinely new install.
   - `Idempotency-Key header too long (max 200 characters)` (#3481) — rejected before the store is touched; not audited (see below).
-- `403 Forbidden` — no document installed and at least one `PolicyFragment` was refused because the installer may not run an instruction it names (and none was unavailable). The message starts `no items installed:` and lists every document's reason. `error.reason` is the dispatch refusal's token for the first refused `PolicyFragment` document or refused `Policy` document's fragment (`second_person_required` while four-eyes is enforcing, `forbidden`, `forensics_read_required`, ...), and is absent when none named one.
-- `503 Service Unavailable` — no document installed and the installer's authority over a `PolicyFragment`'s instruction could not be checked: `retry_after_ms` 5000 when the instruction store, or the RBAC or plugin-configuration store behind a refusal, could not be read, with `error.reason` `authorization_unavailable`; `retry_after_ms` `null` and no `error.reason` when no authoriser is wired or it answered with no plugin and action (a server defect a retry cannot clear, which wins when both occur in one bundle). Or the product pack store is unreachable (down/unmigrated) or a database error occurred persisting the pack. The response body carries only a generic `"service unavailable"` message; the specific database error is logged server-side, never echoed to the caller (migrated store — ADR-0054, mirrors `sw_deploy_client_message`/`device_token_client_message`'s established rationale for not leaking `PQerrorMessage()` fragments). Sibling-store items already installed before this failure are compensated (rolled back) on a best-effort basis; see `yuzu_server_product_pack_install_compensation_total` in the metrics reference.
+- `403 Forbidden` — a `PolicyFragment` was refused because the installer may not run an instruction it names, or a `Policy` document was refused the decision over its fragment's actions. The whole pack is refused (#10614): every `PolicyFragment` and `Policy` document is checked before the first document is stored, so a refusal stores nothing and the message is `pack refused, nothing stored: <kind>: <reason>` (for a `PolicyFragment` the reason names the instruction it may not run, not the fragment). If an answer changes between that check and the store, the install stops at the refused document; if an earlier document was already stored, it removes what it stored (best effort) and the message is `pack refused: <kind>: <reason>[; <kind>: <reason>...] (compensated N/M item(s))`, listing any earlier document's error too; `N < M` leaves an item behind (see the compensation metric). `error.reason` is the dispatch refusal's token for the first refused `PolicyFragment` document or refused `Policy` document's fragment (`second_person_required` while four-eyes is enforcing, `forbidden`, `forensics_read_required`, ...), and is absent when none named one.
+- `503 Service Unavailable` — the installer's authority over a `PolicyFragment`'s instruction or a `Policy` document's fragment could not be checked, which refuses the whole pack as `403` does: `retry_after_ms` 5000 when the instruction store, the policy store (a `Policy`'s stored fragment), or the RBAC or plugin-configuration store behind a refusal, could not be read, with `error.reason` `authorization_unavailable`; `retry_after_ms` `null` and no `error.reason` when no authoriser is wired or it answered with no plugin and action (a server defect a retry cannot clear, which wins when both occur in one bundle). Or the product pack store is unreachable (down/unmigrated), or a database error occurred persisting the pack or storing one of its documents (the install stops at that document). The response body carries only a generic `"service unavailable"` message (followed by ` (compensated N/M item(s))` when the install had stored something and tried to remove it); the specific database error is logged server-side, never echoed to the caller (migrated store — ADR-0054, mirrors `sw_deploy_client_message`/`device_token_client_message`'s established rationale for not leaking `PQerrorMessage()` fragments). Sibling-store items already installed before this failure are compensated (rolled back) on a best-effort basis, and that count is the suffix above; the undo stops at the first item whose removal also meets a database error, so during an outage `N < M` is likely, and a retry can meet the items left behind; see `yuzu_server_product_pack_install_compensation_total` in the metrics reference.
 - Both the `400` and `503` bodies use the standard **A4 error envelope** (`{"error": {"code", "message", "correlation_id", ...}, "meta": {"api_version": "v1"}}`, see [JSON Envelope](#json-envelope) above). **Breaking change (ADR-0054):** pre-migration, a rejected install returned a bare `{"error": "<message>"}` body — a client parsing that flat shape (rather than treating the body as opaque diagnostic text) must switch to reading `error.message`.
 
-**Audit:** Emits `product_pack.install` with `result=success` and `target_id=<pack-id>` on an accepted install OR an idempotent replay, or, with `target_type=ProductPack`, empty `target_id` and the rejection message in `detail`, `result=error` when the install failed because a store or the authorisation check could not answer (a `503`) and `result=denied` on any other rejection that reaches `ProductPackStore::install()` — this covers every `400`/`503` above **except** an oversized `Idempotency-Key` header, which is rejected before `install()` is ever called and is not audited, the same pre-existing convention this endpoint uses for a malformed request body or an unavailable store (see `audit-log.md`). On a partial success (#3479), the `success` row's `detail` additionally carries `"<failed>/<total> item(s) failed to install"` — an auditor doesn't need to re-fetch the response body to know a partial failure occurred, only its count; the specific per-item reasons live in the response body only.
+**Audit:** Emits `product_pack.install` with `result=success` and `target_id=<pack-id>` on an accepted install OR an idempotent replay, or, with `target_type=ProductPack`, empty `target_id` and the rejection message in `detail`, `result=error` when the install failed because a store or the authorisation check could not answer (a `503`) and `result=denied` on any other rejection that reaches `ProductPackStore::install()` — this covers every `400`/`403`/`503` above **except** an oversized `Idempotency-Key` header, which is rejected before `install()` is ever called and is not audited, the same pre-existing convention this endpoint uses for a malformed request body or an unavailable store (see `audit-log.md`). On a partial success (#3479), the `success` row's `detail` additionally carries `"<failed>/<total> item(s) failed to install"` — an auditor doesn't need to re-fetch the response body to know a partial failure occurred, only its count; the specific per-item reasons live in the response body only.
 
 #### `GET /api/product-packs`
 

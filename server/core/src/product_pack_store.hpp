@@ -263,6 +263,15 @@ using ItemInstallFn = std::function<std::expected<std::string, std::string>(
 using ItemUninstallFn = std::function<std::expected<void, std::string>(const std::string& kind,
                                                                         const std::string& item_id)>;
 
+/// #10614: asked once per content document, in install order, BEFORE `install_fn` stores the
+/// first one. `{}` lets the install go on; an error ends it with nothing stored, returned as
+/// "<its kProductPackAuthz*Prefix>pack refused, nothing stored: <kind>: <rest of the error>". So a
+/// caller returns only an answer that should stop the whole pack (an authorization refusal, outage
+/// or misconfiguration, with its prefix at byte 0); an error with no such prefix still refuses
+/// the pack, as a plain validation error (400).
+using ItemPrecheckFn = std::function<std::expected<void, std::string>(
+    const std::string& kind, const std::string& yaml_source)>;
+
 // ── ProductPackStore ────────────────────────────────────────────────────────
 
 class ProductPackStore {
@@ -323,14 +332,17 @@ public:
     /// `install_fn` is invoked with NO `pool_` lease of ours held (see the file header) — it is
     /// free to call into its own sibling stores without risking pool starvation.
     ///
-    /// `compensate_fn` (F031/#3481): if the final persist transaction fails AFTER one or more
-    /// documents were already installed via `install_fn`, this callback is invoked once per
-    /// already-installed item, in REVERSE install order, to best-effort undo it — same
+    /// `compensate_fn` (F031/#3481): if the install fails AFTER one or more documents were already
+    /// installed via `install_fn` (the final persist transaction or the duplicate-item-id check
+    /// fails, a later document meets a database error, or a later document is refused for
+    /// authorization, #10614), this callback is invoked once per already-installed item, in
+    /// REVERSE install order, to best-effort undo it — same
     /// `bool(kind, item_id)` shape as `uninstall_fn` (in practice callers pass the identical
     /// per-kind delete dispatch). A single item's compensation failing is logged and does not
-    /// abort compensating the rest. Defaults to an empty callback (no compensation attempted) —
-    /// existing callers are unaffected until they opt in. See the file header for the full
-    /// rationale and the reverse-order requirement.
+    /// abort compensating the rest, except a failure that is a database error: the walk stops
+    /// there and the items after it are logged as not tried. Defaults to an empty callback (no
+    /// compensation attempted) — existing callers are unaffected until they opt in. See the file
+    /// header for the full rationale and the reverse-order requirement.
     ///
     /// `idempotency_key` (F033/#3481): when non-empty, a prior successful install with the SAME
     /// key and an IDENTICAL `yaml_bundle` short-circuits before `install_fn` is invoked at all,
@@ -365,11 +377,19 @@ public:
     /// short-circuit replay, but also the store-not-open/missing-install_fn/malformed-bundle/
     /// signature-rejection/idempotency-conflict checks: `install_fn` never ran on any of those
     /// calls, so there is no per-document outcome yet to report.
-    std::expected<std::string, std::string> install(const std::string& yaml_bundle,
-                                                    ItemInstallFn install_fn,
-                                                    ItemUninstallFn compensate_fn = {},
-                                                    const std::string& idempotency_key = {},
-                                                    InstallPartialResult* partial_result = nullptr);
+    ///
+    /// Whole-pack refusal (#10614): `precheck_fn`, when set, is asked for every content document
+    /// (after the signature and idempotency checks, before the first `install_fn` call); its
+    /// first error ends the install with nothing stored (the shape is under `ItemPrecheckFn`). An
+    /// authorization error from `install_fn` itself (an answer that changed after the pre-check)
+    /// stops the loop at once: with nothing stored it is the total failure above, otherwise every
+    /// document this call stored is removed through `compensate_fn` (best effort, the compensation
+    /// count appended) and the error keeps its authorization prefix at byte 0. Any other document
+    /// error keeps the partial install.
+    std::expected<std::string, std::string>
+    install(const std::string& yaml_bundle, ItemInstallFn install_fn,
+            ItemUninstallFn compensate_fn = {}, const std::string& idempotency_key = {},
+            InstallPartialResult* partial_result = nullptr, ItemPrecheckFn precheck_fn = {});
 
     /// List installed product packs, newest-installed first. `unexpected(msg)` (prefixed
     /// `kProductPackDbErrorPrefix`) is a genuine read failure — never treat it as "no packs

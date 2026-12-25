@@ -164,6 +164,10 @@ EXPECTED: list[Row] = [
     Row(SRC + "server.cpp", "derive_live_dispatch_caller", "system", U, 1,
         "DEX perf + device live cards (#9703): the SAME .system = true authorization as command_dispatch_fn, plus the record owner only; "
         "authorization unchanged from command_dispatch_fn (no principal, no ceiling field), the owner added; a service-scoped session stamps an EMPTY owner, so its polls bind to nothing"),
+    # ---- unstamped: never dispatches ----
+    Row(SRC + "four_eyes_automation.hpp", "four_eyes_automation_refusal", "empty", U, 1,
+        "four-eyes P2 pre-check: nothing is sent with this caller; the empty caller only asks four_eyes_denial whether the pair "
+        "needs a second person, and it takes none of that function's exemptions (not system, no approval provenance)"),
 ]
 
 

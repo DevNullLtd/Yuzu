@@ -464,6 +464,44 @@ kill_switch_denial(const CommandCapability& cap, const KillSwitchFn& action_allo
     return std::move(*decision);
 }
 
+/// Four-eyes P2 (Gate 8r): the reader `four_eyes_denial_or_kill_switch` takes, built from the
+/// three-state `PluginConfigStore::kill_switch_decision_checked` answer. A switch READ as off
+/// stays nullopt (killed for every OS); a failed read answers "allowed" (an empty set), so a store
+/// outage keeps the four-eyes reason instead of reading as a switched-off action. Never use this
+/// as a dispatch gate: an admitted pair takes the fail-closed `kill_switch_decision`.
+template <class Error>
+[[nodiscard]] std::optional<std::unordered_set<std::string>>
+kill_switch_read_as_off(std::expected<std::optional<std::unordered_set<std::string>>, Error> read) {
+    if (!read)
+        return std::unordered_set<std::string>{};
+    return std::move(*read);
+}
+
+/// Four-eyes P2 (F1): the answer a dispatch dry run gives for a pair
+/// `classify_and_authorize_dispatch` refused. When the refusal is four-eyes'
+/// (`second_person_required` or `four_eyes_state_unknown`) and the kill switch ALSO refuses the
+/// pair on every OS, the kill switch's refusal is given instead: four-eyes allowing the pair would
+/// not make it run, so the four-eyes reason would point the operator at the wrong cause. Every
+/// other refusal, an unclassified pair, and a pair the kill switch allows (or withholds on some OS
+/// only) keep `denial`. The result is always a refusal; nothing is admitted here. `action_allowed`
+/// answers nullopt only for a switch it READ as off: the production caller (server.cpp's dry run)
+/// passes a reader that answers "allowed" for a failed read, so a store outage keeps the four-eyes
+/// reason (the fail-closed `kill_switch_decision` would answer nullopt for both).
+[[nodiscard]] inline DispatchDenial
+four_eyes_denial_or_kill_switch(const CommandCapabilityRegistry& registry, std::string_view plugin,
+                                std::string_view action, DispatchDenial denial,
+                                const KillSwitchFn& action_allowed) {
+    if (denial.reason != DispatchDenialReason::SecondPersonRequired &&
+        denial.reason != DispatchDenialReason::FourEyesStateUnknown)
+        return denial;
+    const auto cap = registry.classify(plugin, action);
+    if (!cap)
+        return denial;
+    if (auto killed = kill_switch_denial(*cap, action_allowed); !killed)
+        return std::move(killed.error());
+    return denial;
+}
+
 /// The composition step `ServerImpl::build_classified_command` runs AFTER
 /// `classify_and_authorize_dispatch` succeeds — extracted for the identical
 /// reason that function was: a from-scratch copy inside a test is how a
