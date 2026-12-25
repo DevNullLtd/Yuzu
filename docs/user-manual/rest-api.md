@@ -14877,7 +14877,8 @@ reference: untrusted data, show it as text. The variables, the caller key, the o
 vendor text are never returned. The credential failures (unavailable, mismatch, missing) all show as
 one neutral `outcome_reason`. `attempt_no` counts every claim, including claims given back for pacing.
 `audit_pending` means the audit row for the latest finished attempt is not yet confirmed; rows for
-earlier attempts may be missing. It does not cover a lost submit row, which the reconciler repairs
+earlier attempts may be missing. A `retry_wait` request with `audit_pending` set is not retried
+until its row is stored. It does not cover a lost submit row, which the reconciler repairs
 separately.
 
 A single get also returns `accepted_actions` (`["cancel"]` for `pending`, `retry_wait` and a `dead` request that has an ordering key; `["delivered",

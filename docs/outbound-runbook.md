@@ -218,7 +218,7 @@ only after every earlier request of the same connection, submitter and key has e
 
    | State of the request that blocks | What it means | What releases the key |
    |---|---|---|
-   | `pending`, `retry_wait` | it is not being sent now: it is waiting its turn, or out a backoff, a hold or an open breaker (a `retry_wait` request has been tried before) | nothing to do: it is sent first (see the other sections for what holds a connection), or `cancel` it if it should not be sent |
+   | `pending`, `retry_wait` | it is not being sent now: it is waiting its turn, or out a backoff, a hold or an open breaker (a `retry_wait` request has been tried before) | nothing to do: it is sent first (see the other sections for what holds a connection; a `retry_wait` request with `audit_pending` set waits for its audit row, see [An owed audit row is holding retries](#an-owed-audit-row-is-holding-retries)), or `cancel` it if it should not be sent |
    | `sending` | being sent now | nothing: wait for the attempt to finish |
    | `needs_resolution` | the outcome is unknown | decide and `resolve` it (`delivered` or `abandon` releases the key; `send_again` keeps its place and is sent before the requests behind it) |
    | `dead` | it was refused or ended by a check, and the order cannot skip it | `cancel` it (below); there is no replay of a `dead` request |
@@ -503,6 +503,10 @@ when it began.
   alerts](user-manual/server-admin.md#leader-election-metrics-and-alerts-ha-ws-11). Then the
   gauge `yuzu_server_outbound_oldest_due_age_seconds` (seconds the oldest due, unexpired
   `pending` or `retry_wait` request has waited, 0 when none) and the server log of the leader.
+  Another cause is a `retry_wait` request that still owes its outcome audit row: it is due and
+  counts in that gauge, but the claim skips it until the row is stored (`audit_pending` on its
+  single get, and `YuzuOutboundAuditOwedStale`; see [An owed audit row is holding
+  retries](#an-owed-audit-row-is-holding-retries)).
 - **Do.** Restore leadership or the store first. The sender then claims again by itself; a
   request whose life ran out meanwhile ends `expired` (see above). A request is not counted while its connection is paused or
   held after a refused credential (it is dated in the future), so those do not raise this alert.
@@ -513,7 +517,11 @@ when it began.
   (see "When the vendor throttles"). A request held back by its ordering key is also due and also counts
   toward the oldest due age, until the key is released or the waiting request expires: when the age rises and nothing else is
   claimed, check whether the request that is not moving has a `blocked_by` (see [A key is
-  blocked](#a-key-is-blocked)).
+  blocked](#a-key-is-blocked)). A `retry_wait` request that owes its outcome audit row is also due
+  and counts toward the oldest due age while the claim skips it, so an audit store outage with
+  nothing else to send can fire this alert with that as its only cause: check `audit_pending` on
+  the request that is not moving and `YuzuOutboundAuditOwedStale`, and repair the audit store (see
+  [An owed audit row is holding retries](#an-owed-audit-row-is-holding-retries)).
 
 ### The audit trail is behind
 
@@ -567,13 +575,29 @@ when it began.
   behind](#the-audit-trail-is-behind). When the row is stored the request is claimed at the sender's
   next pass; nothing needs to be done to the request. A cancel or resolve of it writes the owed row
   first, so it also waits for the audit store (`503`, nothing changed, while it is down).
+- **How long a backlog takes to clear.** The reconciler stores at most 100 owed rows in a pass and
+  a pass runs every 30 seconds, about 200 rows a minute. After an audit store outage that left
+  many owed requests, the retries of the last of them wait for that long even once the audit store
+  is healthy again; the age gauge falls as the backlog drains.
 - **A row the reconciler cannot build.** If `yuzu_server_outbound_audit_reconciled_total{result="skipped"}`
   rises while the audit store is healthy, the reconciler reports the request as `skipped`, with its
   request id in the warning `request <id> has no outcome to record; skipped`, and the request stays
-  owed. The claim guard holds such a request back only when it is `retry_wait`; a `pending` one is
-  still claimed. A cancel or resolve of it answers `503` too, because the row they must write first
-  cannot be built, so a held `retry_wait` request ends `expired` at its lifetime, which releases its
-  key. Ask the server administrator.
+  owed. This arises only from a hand edit of the database or a restore that breaks the schema:
+  no operation of the server produces such a row. The reconciler skips it on every pass and it stays
+  among the first rows of its page, so 100 or more of them stop the reconciler storing any other
+  owed row. Every owed `retry_wait` request then waits for its row until it expires, and its
+  ordering key stays held until then. The skipped counter rises on every pass, the reconciler's
+  warning names a request it cannot build, and the oldest-owed gauge and
+  `YuzuOutboundAuditOwedStale` show the wait. The claim guard holds such a request back only when
+  it is `retry_wait`; a `pending` one is still claimed and clears itself (below). A cancel or
+  resolve of it answers `503` too, because the row they must write first cannot be built, so a held
+  `retry_wait` request ends `expired` at its lifetime, which releases its key. Ask the server
+  administrator, who repairs or removes the rows.
+- **A `pending` request that carries the flag.** Nothing in the server leaves a `pending` request
+  owed, so this is a hand edit or a restore too. The request needs nothing done to it: the claim
+  takes it, and the row its settle stores describes that later attempt (the earlier attempt gets no
+  row of its own); if it expires first, the reconciler stores the row for the expiry. Until then a
+  cancel of it answers `503`, because the reconciler cannot build a row from a `pending` request.
 
 ### A credential was refused
 
@@ -799,7 +823,13 @@ and the rows of any attempt that was made).
   30 seconds), and while the audit store cannot take the row. A `pending` request that already has the
   flag set is still claimed, and its earlier attempt then gets no row of its own; no current path
   leaves a pending request owed, so this applies only to a row set that way by hand or restored with
-  the flag set. The oldest-owed-age gauge counts such a row, so the alert shows it.
+  the flag set. The oldest-owed-age gauge counts such a row, so the alert shows it. Such a request
+  clears itself at its next claim or at its expiry, with nothing to do to it, and a cancel of it
+  answers `503` until then.
+- A row the reconciler cannot build (only by a hand edit or a restore that breaks the schema) is
+  skipped on every pass and stays first in its page, so 100 or more of them stop the reconciler
+  storing any other owed row, and the owed `retry_wait` requests are then held until they expire.
+  The skipped counter and the reconciler's warning name them.
 - `needs_resolution` requests hold queue capacity until an operator acts. Nothing resolves them
   automatically.
 - The MCP step-up table is data only; the approval ticket is the control for the MCP tools.

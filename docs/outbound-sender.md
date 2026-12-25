@@ -377,7 +377,11 @@ the next pass. The second row has the same attempt number and `reconciled=true`,
 tell. Making it exactly once would need the audit store and the request store in one transaction,
 which they are not. A request whose stored columns cannot be built into a row (no reason, a state
 with no outcome, a row the checked parser refuses) is counted as skipped and left alone: it is never
-deleted and its flag is never cleared. A request that was given back for a denial writes its outcome
+deleted and its flag is never cleared. Only a hand edit of the database or a restore that breaks
+the schema makes such a request, and each one stays among the first rows of its page on every pass:
+100 or more of them stop the reconciler storing any other owed row, so the owed `retry_wait`
+requests are held until they expire. The skipped counter and the reconciler's warning name them. A
+request that was given back for a denial writes its outcome
 row through the same path, so its row reads `outbound.request.outcome` with the state `dead`.
 
 **A request that owes its row is not retried until the row is stored.** The claim statement skips a
@@ -403,7 +407,9 @@ request that already has the flag set is still claimed, because a `pending` requ
 row that could be built. No current path leaves a pending request owed, so this applies only to a
 row set that way by hand or restored with the flag set. Such a request is claimed, and the later
 attempt's settle replaces the earlier attempt's stored outcome, so the earlier attempt gets no row of
-its own (the reconciler reports a `pending` request that owes a row as `skipped`).
+its own (the reconciler reports a `pending` request that owes a row as `skipped`). The request
+clears itself at that claim or at its expiry, with nothing to do to it, and a cancel of it answers
+`503` until then.
 
 ## Recovery
 
