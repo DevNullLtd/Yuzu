@@ -7163,12 +7163,14 @@ TEST_CASE("ScimRoutes: a compensation the guard refuses is a 500 that leaves the
 }
 
 TEST_CASE("ScimRoutes: a revive that loses the externalId race undoes its reactivation and "
-          "answers 409, so the account never stays active without a mapping",
+          "answers 409",
           "[pg][scim][routes][compensation][revive]") {
     Fixture f;
     auto created = json::parse(f.post("/scim/v2/Users", {{"userName", "ivo"}})->body);
     REQUIRE(f.del("/scim/v2/Users/" + created["id"].get<std::string>())->status == 204);
     REQUIRE_FALSE(f.auth_mgr.get_user_role("ivo").has_value()); // a tombstone
+    const auto token = f.token_store->create_token("survivor", "ivo");
+    REQUIRE(token.has_value());
 
     std::unique_ptr<httplib::Response> res;
     {
@@ -7197,6 +7199,12 @@ TEST_CASE("ScimRoutes: a revive that loses the externalId race undoes its reacti
     REQUIRE_FALSE(denied.empty());
     CHECK(denied.back().result == "denied");
     CHECK(denied.back().detail.find("externalId already mapped") != std::string::npos);
+    // The revive and its revoke ran before the mapping write failed (the pre-check, which would
+    // revoke nothing, did not answer): the row names the revoke and the token is dead.
+    CHECK(denied.back().detail.find("credentials_revoked=true api_tokens_revoked=1 ") !=
+          std::string::npos);
+    CHECK(denied.back().detail.find(" revoked_principals=ivo") != std::string::npos);
+    CHECK_FALSE(f.token_store->validate_token(*token).has_value());
 
     // The IdP's retry meets the pre-check 409 with nothing to undo.
     const auto retry = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-revive-race"}});

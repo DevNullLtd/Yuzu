@@ -317,7 +317,7 @@ Recommended order for a fresh install:
 > for the device (`403` `minter_grant_missing`, naming it); per-device and fleet-read routes refuse a
 > deactivated or removed account (`403` `minter_account_inactive`); a failed read is `503`. See
 > [authentication.md](authentication.md#service-scoped-tokens), including the single-sign-on limitation.
-> Accepted residual (owner ruling, 2026-12-22): a single-sign-on creator whose principal id the account
+> Accepted residual: a single-sign-on creator whose principal id the account
 > store cannot hold (a SAML NameID with a space, `=`, `;`, a backslash, a quote or a backtick, or an id over
 > 255 bytes) has no account row, so its token is judged by its SCIM record alone and deactivating an account
 > row cannot stop it; revoke the token, or deactivate or delete the linked SCIM record.

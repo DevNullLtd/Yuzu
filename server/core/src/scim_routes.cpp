@@ -2590,9 +2590,10 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
 
         // UP-N1 (FIX-1): tracks whether THIS call is the one that created the
         // auth row (the fresh-create branch below) vs. revived a pre-existing
-        // one — gates the create_resource-failure rollback further down so a
-        // concurrent revive's rollback can never deactivate a DIFFERENT
-        // call's winning account.
+        // one. It gates the generic create_resource-failure rollback further down
+        // so that path never deactivates a DIFFERENT call's winning account.
+        // The externalId-collision branch also undoes a revive; it re-reads the
+        // mapping first, which narrows that window and does not close it.
         bool created_auth_row_this_call = false;
         std::string revival_detail;   // what a revive revoked, for the success row
         std::string revival_evidence; // the same, for every later row that is not a success
@@ -2848,20 +2849,31 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     // holder is gone, and an account left ACTIVE with no mapping could never be
                     // deprovisioned through SCIM (no scim_id to DELETE or PATCH). The next POST
                     // meets the pre-check 409 above with nothing to undo, and converges once the
-                    // holder is removed. Same guarded undo; a refusal is the 500 below.
+                    // holder's mapping is deleted. Same guarded undo; a refusal is the 500 below.
                     const bool revived_this_call = source_result.has_value();
                     // A concurrent request for the SAME userName may have mapped it since the
-                    // re-read above: that account is its winner's, and the undo would deactivate
-                    // it. Read again right before undoing and leave it alone. This narrows the
-                    // window; it is not atomic (a mapping written after this read is still
-                    // undone), which the guarded undo and the IdP's retry accept.
-                    if (revived_this_call && scim_store->get_by_username(input.user_name)) {
-                        send_scim_error(res, 409, "userName already exists", "uniqueness");
-                        audit(auth_mgr, audit_store, req, "scim.user.provisioned", "denied",
-                              input.user_name,
-                              "userName already exists (concurrent revive/create)");
-                        record_request(auth_mgr, "create", 409);
-                        return;
+                    // `get_by_username` check above: that account is its winner's, and the undo
+                    // would deactivate it. Read again right before undoing and leave it alone.
+                    // This narrows the window; it is not atomic (a mapping written after this
+                    // read is still undone, leaving the winner's account mapped but inactive
+                    // until a PATCH or PUT sets it active). That residual is accepted: it fails
+                    // closed, and closing it needs per-userName serialisation. The checked read
+                    // separates a store fault from "no mapping": on a fault the undo still runs,
+                    // because an account left active with no mapping is the less safe outcome.
+                    if (revived_this_call) {
+                        const auto mapped = scim_store->get_by_username_checked(input.user_name);
+                        if (mapped.has_value() && mapped->has_value()) {
+                            send_scim_error(res, 409, "userName already exists", "uniqueness");
+                            audit(auth_mgr, audit_store, req, "scim.user.provisioned", "denied",
+                                  input.user_name,
+                                  "userName already exists (concurrent revive/create)");
+                            record_request(auth_mgr, "create", 409);
+                            return;
+                        }
+                        if (!mapped.has_value())
+                            spdlog::warn("SCIM: the mapping re-read for '{}' failed before the "
+                                         "revive undo; undoing anyway (the undo fails closed)",
+                                         ::yuzu::log_key_token(input.user_name));
                     }
                     if ((created_auth_row_this_call || revived_this_call) &&
                         !compensate_created_account(auth_mgr, audit_store, analytics_store, req,
@@ -2898,14 +2910,19 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             // revive branch above and adopts it (rolling it back here would
             // just re-tombstone an account the retry has to re-revive for no
             // benefit, and risks racing a DIFFERENT concurrent caller that
-            // is also reviving the same identity).
+            // is also reviving the same identity). The externalId-collision
+            // branch above is the one place a revive is undone.
             const bool undone =
                 !created_auth_row_this_call ||
                 compensate_created_account(auth_mgr, audit_store, analytics_store, req,
                                            input.user_name, "create_resource_failed");
             send_scim_error(res, 500, "failed to create the SCIM resource mapping");
             audit(auth_mgr, audit_store, req, "scim.user.provisioned", "failure",
-                 input.user_name, undone ? "" : "undo did not complete; see scim.user.compensation_failed");
+                 input.user_name,
+                 !undone ? "undo did not complete; see scim.user.compensation_failed"
+                 : !created_auth_row_this_call
+                     ? "revived account left active without a mapping; the retry adopts it"
+                     : "");
             record_request(auth_mgr, "create", 500);
             return;
         }
