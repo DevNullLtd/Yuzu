@@ -228,7 +228,7 @@ only after every earlier request of the same connection, submitter and key has e
    | `pending`, `retry_wait` | it is not being sent now: it is waiting its turn, or out a backoff, a hold or an open breaker (a `retry_wait` request has been tried before) | nothing to do: it is sent first (see the other sections for what holds a connection; a `retry_wait` request with `audit_pending` set waits for its audit row, see [An owed audit row is holding retries](#an-owed-audit-row-is-holding-retries)), or `cancel` it if it should not be sent |
    | `sending` | being sent now | nothing: wait for the attempt to finish |
    | `needs_resolution` | the outcome is unknown | decide and `resolve` it (`delivered` or `abandon` releases the key; `send_again` keeps its place and is sent before the requests behind it) |
-   | `dead` | it was refused or ended by a check, and the order cannot skip it | `replay` it to send it again in its place, or `cancel` it (below) |
+   | `dead` | it was refused or ended by a check, and the order cannot skip it | `cancel` it (below), or `replay` it to send it again in its place: the key stays held until the replayed request ends |
 
 3. To find keyed `dead` requests that may be blocking, list `GET /api/v1/outbound/requests?state=dead`
    and read each one: only the single get shows `has_ordering_key`, and `accepted_actions` is `["cancel", "replay"]` for
