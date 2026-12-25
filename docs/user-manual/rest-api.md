@@ -13195,7 +13195,7 @@ Cancels an open session and tries to discard the partial file (a removal that fa
 
 Operator-facing surface for the Guardian (Guaranteed State) policy engine. See [Guaranteed State](guaranteed-state.md) for the feature guide and YAML rule schema. The Windows registry guard is live end-to-end (detect → enforce write-back → event ingest); per-guard fleet compliance aggregation on the `/status` endpoints lands in Guardian PR 4.
 
-**Supervised-tier tokens.** A token with `mcp_tier` `supervised` needs an approval ticket for every non-read operation, and the REST routes have no ticket flow, so it is refused with `403` on `GuaranteedState:Write`, `:Push` and `:Delete`. The MCP tools that take a ticket, such as `create_guardian_rule` and `update_guardian_rule`, are the way for such a token to change rules. A supervised token cannot create, edit or deploy a Guardian Baseline: those routes have no ticket flow and no MCP tool does it.
+**Supervised-tier tokens.** A token with `mcp_tier` `supervised` needs an approval ticket for every non-read operation, and the REST routes have no ticket flow, so it is refused with `403` on `GuaranteedState:Write`, `:Push` and `:Delete`. The MCP tools that take a ticket, such as `create_guardian_rule` and `update_guardian_rule`, are the way for such a token to change rules. A supervised token cannot create, edit, deploy or delete a Guardian Baseline: those routes have no ticket flow and no MCP tool does it.
 
 **RBAC matrix:**
 
