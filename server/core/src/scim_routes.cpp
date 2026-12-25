@@ -2850,6 +2850,19 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     // meets the pre-check 409 above with nothing to undo, and converges once the
                     // holder is removed. Same guarded undo; a refusal is the 500 below.
                     const bool revived_this_call = source_result.has_value();
+                    // A concurrent request for the SAME userName may have mapped it since the
+                    // re-read above: that account is its winner's, and the undo would deactivate
+                    // it. Read again right before undoing and leave it alone. This narrows the
+                    // window; it is not atomic (a mapping written after this read is still
+                    // undone), which the guarded undo and the IdP's retry accept.
+                    if (revived_this_call && scim_store->get_by_username(input.user_name)) {
+                        send_scim_error(res, 409, "userName already exists", "uniqueness");
+                        audit(auth_mgr, audit_store, req, "scim.user.provisioned", "denied",
+                              input.user_name,
+                              "userName already exists (concurrent revive/create)");
+                        record_request(auth_mgr, "create", 409);
+                        return;
+                    }
                     if ((created_auth_row_this_call || revived_this_call) &&
                         !compensate_created_account(auth_mgr, audit_store, analytics_store, req,
                                                     input.user_name,
