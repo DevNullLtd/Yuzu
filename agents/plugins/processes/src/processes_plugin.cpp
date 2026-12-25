@@ -648,11 +648,11 @@ yuzu::processes::ImageFact detail_row_image(std::uint32_t pid,
         return {};
     return {std::move(path), false};
 #elif defined(__APPLE__)
-    yuzu::processes::ImageFact image{resolve_exe_path(pid, tally), false};
     const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
         deadline - std::chrono::steady_clock::now());
     if (left <= std::chrono::milliseconds::zero())
         return {};
+    yuzu::processes::ImageFact image{resolve_exe_path(pid, tally), false};
     const auto now = yuzu::agent::read_process_details(pid, left);
     if (now.status != yuzu::agent::BoundedStatus::Completed)
         return {};
