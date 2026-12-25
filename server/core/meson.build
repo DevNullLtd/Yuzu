@@ -191,6 +191,21 @@ yuzu_integrations_sync_js_embed = custom_target(
   ],
 )
 
+# Outbound REST engine (PR 2.7): controller for the Integrations "Outbound connections" panel.
+# Symbol: kYuzuIntegrationsOutboundJs (std::string).
+yuzu_integrations_outbound_js_embed = custom_target(
+  'yuzu_integrations_outbound_js_bundle',
+  input: 'static/yuzu-integrations-outbound.js',
+  output: 'yuzu_integrations_outbound_js_bundle.cpp',
+  command: [
+    yuzu_python,
+    files('scripts/embed_js.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'YuzuIntegrationsOutboundJs',
+  ],
+)
+
 # PR 9-pre: per-host renderer module + vendored Cytoscape.js 3.33.3 (MIT).
 # Cytoscape ships as ESM minified (cytoscape.esm.min.mjs from the npm
 # tarball) so the importmap entry in viz_host_page_ui.cpp can resolve
@@ -699,7 +714,8 @@ yuzu_server_core_lib = static_library(
    yuzu_tokens_actions_js_embed, yuzu_audit_js_embed,
    cytoscape_js_embed, yuzu_operate_js_embed,
    yuzu_dialog_js_embed, yuzu_integrations_js_embed,
-   yuzu_integrations_sync_js_embed, yuzu_operate_extras_js_embed,
+   yuzu_integrations_sync_js_embed, yuzu_integrations_outbound_js_embed,
+   yuzu_operate_extras_js_embed,
    yuzu_estate_js_embed, yuzu_device_data_js_embed,
    yuzu_groups_js_embed,
    yuzu_system_js_embed,
@@ -745,6 +761,8 @@ yuzu_server_core_lib = static_library(
     'src/outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure; callers: the request store and the enqueue service)
     'src/outbound_connection_admin.cpp', # outbound REST engine (PR 1.4): connection administration shared by REST and MCP (body, views, destination check, audit detail)
     'src/outbound_backoff.cpp', # outbound REST engine (PR 1.7): retry delay, capped exponential with full jitter (pure; caller: the sender)
+    'src/outbound_connection_health.cpp', # outbound REST engine (PR 2.7): per-connection health view (pure; callers: the REST read, the MCP read, the panel)
+    'src/outbound_circuit_breaker.cpp', # outbound REST engine (PR 2.2): per-connection circuit breaker (in memory, no I/O; caller: the sender)
     'src/outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check (caller: the sender wiring)
     'src/outbound_submitter_authority_reads.cpp', # outbound REST engine (PR 1.8): the production reads behind that check (caller: server.cpp)
     'src/outbound_submit_ticket.cpp', # outbound REST engine (PR 1.8): MCP submit arguments, approval ticket subject and gate checks (callers: mcp_server.cpp, mcp_tools_outbound.cpp)
@@ -950,6 +968,7 @@ yuzu_server_core_lib = static_library(
     'src/config_write.cpp', # the transport-free core shared by the config routes (legacy + v1) and the MCP get/set_runtime_config tools
     'src/instruction_extras_render.cpp', # Instructions extras: YAML-save merge + library fragment helpers
     'src/integrations_sync_render.cpp', # SYS-5: pure webhook / offload / directory-sync panel renderers
+    'src/outbound_panel_render.cpp', # outbound REST engine (PR 2.7): pure renderer of the Integrations outbound panel
     'src/developer_render.cpp', # System > Developer and API: pure renderers (SYS-4)
     'src/enrollment_directory_model.cpp', # #4031: shared row builders — directory/enrollment/OIDC-config read twins
     'src/cel_eval.cpp',
@@ -1003,10 +1022,12 @@ yuzu_server_core_lib = static_library(
     'src/outbound_request_retention.cpp', # outbound REST engine (PR 1.10): clock-guarded prune of ended requests and dedup tombstones
     'src/outbound_sender.cpp', # outbound REST engine (PR 1.6): claim, send intent, settle, recovery, send-time checks; PR 1.7: result table, worker pool
     'src/outbound_send_pacer.cpp', # outbound REST engine (PR 1.7): in-memory spacing of sends per connection
+    'src/outbound_quota_groups.cpp', # outbound REST engine (PR 2.1): quota group holds and budgets learned from declared response headers (in memory; caller: the sender)
     'src/outbound_audit_reconciler.cpp', # outbound REST engine (PR 1.7): writes the outcome audit rows that are still owed
     'src/outbound_resolution_service.cpp', # outbound REST engine (PR 1.9): operator cancel and resolve (service over the request store)
     'src/outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service (no production caller until PR 1.8)
     'src/outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store (Postgres, SecretCodec)
+    'src/outbound_token.cpp', # outbound REST engine (PR 3.1): OAuth2 client credentials token source (fetch, cache, single flight; caller: the sender)
     'src/directory_sync.cpp',
     'src/patch_manager.cpp',
     'src/deployment_store.cpp',
@@ -1164,6 +1185,7 @@ yuzu_server_routes_lib = static_library(
     'src/webhook_routes.cpp',
     'src/offload_routes.cpp',
     'src/integrations_sync_routes.cpp', # SYS-5: the six Integrations read fragments + controller JS route
+    'src/outbound_panel_routes.cpp', # outbound REST engine (PR 2.7): the Integrations outbound panel fragment + controller JS route
     'src/discovery_routes.cpp',
     'src/discover_routes.cpp', # A2 discovery surface: /api/v1/discover/* (Issue 17.1)
     'src/settings_data_ui.cpp', # System > Data and retention page template (SYS-4)

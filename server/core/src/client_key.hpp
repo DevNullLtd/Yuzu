@@ -24,7 +24,19 @@
 ///   - An unusable claim from a trusted peer (no header, too few entries, or a SELECTED entry
 ///     that is empty or not a bare address) is the single `kUnattributed` bucket. A trailing
 ///     comma adds an empty entry, which counts as one place. The bucket is NEVER
-///     the proxy's own address: that would vouch for the proxy as the client.
+///     the proxy's own address: that would vouch for the proxy as the client (one exception: see
+///     RESERVED SOURCES).
+///
+/// RESERVED SOURCES (#10879). `ReservedSources` is a boot-time list of addresses (loopback by
+/// default, plus any management ranges the operator names) that are not squeezed out when the
+/// login work of everyone else fills a bound: they draw on their own rate-limiter instances and,
+/// for password hashing, on a small extra lane. It only ever ADDS capacity: it skips no
+/// authentication, lockout, MFA or audit. `Result::reserved` is the ONE predicate, and it is a
+/// property of the address the bucket is keyed on: the login bucket judges the resolved client (a
+/// claimed loopback address counts only when the peer is loopback too),
+/// the API and probe buckets judge the TCP peer and never read a header. A trusted peer in the
+/// list that sends NO claim is keyed on itself (`Note::kNoClaimReservedPeer`), never reserved on
+/// the shared `unattributed` bucket.
 ///
 /// The result is a CANONICAL parsed address, never header text: IPv4-mapped IPv6 collapses to
 /// IPv4, and an IPv6 address is truncated to the fixed /64 (`kIpv6PrefixBits`, deliberately not
@@ -40,6 +52,7 @@
 #include <expected>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yuzu::server::client_key {
@@ -58,13 +71,14 @@ enum class Note {
     kNoClaim,         // trusted peer, no X-Forwarded-For header: unattributed
     kBadClaim,        // trusted peer, claim unusable (too few entries, not an address): unattributed
     kBadPeer,         // the peer address itself is not an IP literal: unattributed
+    kNoClaimReservedPeer, // trusted AND reserved peer, no X-Forwarded-For: keyed on the peer
     kCount_,          // SENTINEL, always last: add a new Note ABOVE it
 };
 /// Number of `Note` values. A new Note must be added to `to_string` (no default arm: the switch
 /// is exhaustive, -Wswitch catches a miss) AND counted here, which a test pins against the
 /// metric's pre-seeded label set.
 inline constexpr int kNoteCount = static_cast<int>(Note::kCount_);
-static_assert(kNoteCount == 5,
+static_assert(kNoteCount == 6,
               "a new Note (added above kCount_) needs a to_string arm, a metric label, the "
               "pre-seeded counter series and this count bumped");
 
@@ -77,6 +91,7 @@ static_assert(kNoteCount == 5,
     case Note::kNoClaim: return "no_claim";
     case Note::kBadClaim: return "bad_claim";
     case Note::kBadPeer: return "bad_peer";
+    case Note::kNoClaimReservedPeer: return "no_claim_reserved_peer";
     case Note::kCount_: break;
     }
     return "invalid"; // only the kCount_ sentinel or a garbage value; never labelled "ok"
@@ -294,6 +309,50 @@ struct Net {
     return s;
 }
 
+/// One `address` or `address/N` list entry of a boot flag (`flag` names it in the error). A bare
+/// address is an exact match; a prefix of 0 is returned as written (each caller refuses it by
+/// its own rule).
+[[nodiscard]] inline std::expected<Net, std::string> parse_cidr(std::string_view flag,
+                                                               const std::string& raw) {
+    const auto bad = [&](std::string_view why) {
+        return std::unexpected(std::string(flag) + " '" + raw + "' " + std::string(why));
+    };
+    std::string_view s = trim(raw);
+    std::string_view addr = s;
+    int bits = -1;
+    if (auto slash = s.find('/'); slash != std::string_view::npos) {
+        addr = s.substr(0, slash);
+        std::string_view p = s.substr(slash + 1);
+        // A leading zero is refused, as it is in an IPv4 octet.
+        if (p.empty() || p.size() > 3 || (p.size() > 1 && p.front() == '0'))
+            return bad("is not valid");
+        int v = 0;
+        for (char ch : p) {
+            if (ch < '0' || ch > '9')
+                return bad("is not valid");
+            v = v * 10 + (ch - '0');
+        }
+        bits = v;
+    }
+    Ip ip;
+    if (!parse_ip(addr, ip))
+        return bad("is not valid");
+    // A /N written on an IPv4-mapped IPv6 network (::ffff:a.b.c.d/N, N >= 96) is that IPv4
+    // network; parse_ip already folded the address, so fold the length too.
+    const bool spelled_v6 = addr.find(':') != std::string_view::npos;
+    if (ip.v4 && spelled_v6 && bits >= 0) {
+        if (bits < 96)
+            return bad("is an IPv4-mapped range wider than ::ffff:0:0/96");
+        bits -= 96;
+    }
+    const int full = ip.v4 ? 32 : 128;
+    if (bits < 0)
+        bits = full;
+    if (bits > full)
+        return bad("has a prefix longer than the address");
+    return Net{ip, bits};
+}
+
 /// The entry `count` places from the right (1 = the last): true and `out` set, or false when the
 /// header has fewer entries. Scans from the right only, so bytes left of the chosen entry are
 /// never examined.
@@ -311,12 +370,72 @@ struct Net {
     return true;
 }
 
+/// 127.0.0.0/8 or ::1.
+[[nodiscard]] inline bool is_loopback(const Ip& a) {
+    if (a.v4)
+        return a.b[0] == 127;
+    for (std::size_t k = 0; k < 15; ++k)
+        if (a.b[k] != 0)
+            return false;
+    return a.b[15] == 1;
+}
+
 } // namespace detail
+
+/// The boot-time reserved-source list (#10879). Default-constructed: nothing is reserved.
+class ReservedSources {
+public:
+    [[nodiscard]] bool empty() const noexcept { return nets_.empty(); }
+    [[nodiscard]] std::size_t network_count() const noexcept { return nets_.size(); }
+    /// The accepted entries as configured, for the boot log.
+    [[nodiscard]] const std::vector<std::string>& entries() const noexcept { return entries_; }
+    [[nodiscard]] bool contains(const detail::Ip& a) const {
+        for (const auto& n : nets_)
+            if (detail::net_contains(n, a))
+                return true;
+        return false;
+    }
+
+    /// Validate and build from `--auth-reserved-source-cidr`. The single entry `none` (or an
+    /// empty list) reserves nothing. An entry wider than /16 (IPv4) or /48 (IPv6) is refused:
+    /// the list bounds how many distinct keys can draw on the reserved capacity. Ranges inside
+    /// 127.0.0.0/8 are the one exception, since only processes on this host can use them.
+    [[nodiscard]] static std::expected<ReservedSources, std::string>
+    make(const std::vector<std::string>& entries) {
+        ReservedSources r;
+        if (entries.size() == 1 && detail::trim(entries.front()) == "none")
+            return r;
+        for (const auto& raw : entries) {
+            if (detail::trim(raw) == "none")
+                return std::unexpected(
+                    "--auth-reserved-source-cidr 'none' cannot be combined with other entries");
+            auto net = detail::parse_cidr("--auth-reserved-source-cidr", raw);
+            if (!net.has_value())
+                return std::unexpected(net.error());
+            const bool loopback_v4 = net->ip.v4 && net->ip.b[0] == 127 && net->bits >= 8;
+            if (!loopback_v4 && net->bits < (net->ip.v4 ? 16 : 48))
+                return std::unexpected("--auth-reserved-source-cidr '" + raw +
+                                       "' is too wide: the widest accepted range is /16 (IPv4) "
+                                       "or /48 (IPv6)");
+            r.nets_.push_back(*net);
+            r.entries_.push_back(std::string(detail::trim(raw)));
+        }
+        return r;
+    }
+
+private:
+    std::vector<detail::Net> nets_;
+    std::vector<std::string> entries_;
+};
 
 /// Boot-time trusted-proxy configuration. Default: none trusted (every peer keyed on itself).
 class TrustedProxyConfig {
 public:
     [[nodiscard]] bool enabled() const noexcept { return count_ > 0; }
+    /// The reserved-source list travels WITH the proxy configuration so the limiter and the
+    /// password-hash budget cannot be given different views of who is reserved.
+    void set_reserved_sources(ReservedSources r) { reserved_ = std::move(r); }
+    [[nodiscard]] const ReservedSources& reserved_sources() const noexcept { return reserved_; }
     [[nodiscard]] int count() const noexcept { return count_; }
     /// Configured entries wider than /16 (IPv4) or /48 (IPv6): legal, but a very wide trusted
     /// range lets any host in it choose its own key. The caller logs a boot WARN for each.
@@ -346,48 +465,15 @@ public:
         TrustedProxyConfig c;
         c.count_ = count;
         for (const auto& raw : cidrs) {
-            std::string_view s = detail::trim(raw);
-            std::string_view addr = s;
-            int bits = -1;
-            if (auto slash = s.find('/'); slash != std::string_view::npos) {
-                addr = s.substr(0, slash);
-                std::string_view p = s.substr(slash + 1);
-                // A leading zero is refused, as it is in an IPv4 octet.
-                if (p.empty() || p.size() > 3 || (p.size() > 1 && p.front() == '0'))
-                    return std::unexpected("--auth-trusted-proxy-cidr '" + raw + "' is not valid");
-                int v = 0;
-                for (char ch : p) {
-                    if (ch < '0' || ch > '9')
-                        return std::unexpected("--auth-trusted-proxy-cidr '" + raw +
-                                               "' is not valid");
-                    v = v * 10 + (ch - '0');
-                }
-                bits = v;
-            }
-            detail::Ip ip;
-            if (!detail::parse_ip(addr, ip))
-                return std::unexpected("--auth-trusted-proxy-cidr '" + raw + "' is not valid");
-            // A /N written on an IPv4-mapped IPv6 network (::ffff:a.b.c.d/N, N >= 96) is that
-            // IPv4 network; parse_ip already folded the address, so fold the length too.
-            const bool spelled_v6 = addr.find(':') != std::string_view::npos;
-            if (ip.v4 && spelled_v6 && bits >= 0) {
-                if (bits < 96)
-                    return std::unexpected("--auth-trusted-proxy-cidr '" + raw +
-                                           "' is an IPv4-mapped range wider than ::ffff:0:0/96");
-                bits -= 96;
-            }
-            const int full = ip.v4 ? 32 : 128;
-            if (bits < 0)
-                bits = full; // a bare address is an exact match
-            if (bits == 0)
+            auto net = detail::parse_cidr("--auth-trusted-proxy-cidr", raw);
+            if (!net.has_value())
+                return std::unexpected(net.error());
+            if (net->bits == 0)
                 return std::unexpected("--auth-trusted-proxy-cidr '" + raw +
                                        "' would trust every address (prefix length 0)");
-            if (bits > full)
-                return std::unexpected("--auth-trusted-proxy-cidr '" + raw +
-                                       "' has a prefix longer than the address");
-            if (bits < (ip.v4 ? 16 : 48))
+            if (net->bits < (net->ip.v4 ? 16 : 48))
                 c.wide_.push_back(raw);
-            c.nets_.push_back({ip, bits});
+            c.nets_.push_back(*net);
         }
         return c;
     }
@@ -396,11 +482,13 @@ private:
     std::vector<detail::Net> nets_;
     int count_{0};
     std::vector<std::string> wide_;
+    ReservedSources reserved_;
 };
 
 struct Result {
     std::string key; // canonical address, or "unattributed"; never header text
     Note note{Note::kOk};
+    bool reserved{false}; // the keyed address is in the reserved-source list
 };
 
 namespace detail {
@@ -426,6 +514,13 @@ namespace detail {
     return detail::canonical_key(p);
 }
 
+/// Is this CONNECTION's peer in the reserved list? The API and probe buckets' predicate: no
+/// trust logic, no header.
+[[nodiscard]] inline bool is_reserved_peer(std::string_view peer, const TrustedProxyConfig& cfg) {
+    detail::Ip p;
+    return detail::parse_ip(detail::strip_peer_zone(peer), p) && cfg.reserved_sources().contains(p);
+}
+
 /// Resolve the client key. `xff` is read ONLY when the peer is trusted; pass a callable
 /// returning the (already joined) header text so an untrusted request never copies it.
 template <class XffFn>
@@ -434,20 +529,31 @@ template <class XffFn>
     detail::Ip p;
     if (!detail::parse_ip(detail::strip_peer_zone(peer), p))
         return {std::string(kUnattributed), Note::kBadPeer};
+    const auto keyed = [&](const detail::Ip& a, Note note) {
+        return Result{detail::canonical_key(a), note, cfg.reserved_sources().contains(a)};
+    };
     if (!cfg.enabled())
-        return {detail::canonical_key(p), Note::kOk};
+        return keyed(p, Note::kOk);
     if (!cfg.is_trusted(p))
-        return {detail::canonical_key(p), Note::kUntrustedSource};
+        return keyed(p, Note::kUntrustedSource);
     const std::string header = xff();
-    if (header.empty())
+    if (header.empty()) {
+        if (cfg.reserved_sources().contains(p))
+            return keyed(p, Note::kNoClaimReservedPeer);
         return {std::string(kUnattributed), Note::kNoClaim};
+    }
     std::string_view entry;
     if (!detail::entry_from_right(header, cfg.count(), entry))
         return {std::string(kUnattributed), Note::kBadClaim};
     detail::Ip c;
     if (!detail::parse_ip(detail::trim(entry), c))
         return {std::string(kUnattributed), Note::kBadClaim};
-    return {detail::canonical_key(c), Note::kOk};
+    Result r = keyed(c, Note::kOk);
+    // A loopback address is reserved only when the connection is loopback too: a remote proxy
+    // cannot have a client on this host, so such a claim is a header the client wrote.
+    if (detail::is_loopback(c) && !detail::is_loopback(p))
+        r.reserved = false;
+    return r;
 }
 
 /// `resolve_client_key(peer, xff_header, TrustedProxyConfig)`: the string-header form.

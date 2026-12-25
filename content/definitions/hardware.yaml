@@ -185,9 +185,13 @@ metadata:
     /proc/cpuinfo on Linux (the socket label from the SMBIOS processor
     structures, the clock from the model name or cpufreq), sysctlbyname(3) on
     macOS. Returns one row per physical CPU socket. macOS reads the package count
-    from hw.packages; a count that cannot be read, or does not divide the core
-    counts, gives one row with the totals and names macos:sysctl_hw_packages:unread
-    or macos:sysctl_hw_packages:uneven.
+    from hw.packages; an unread core count, thread count or brand string is
+    constrained and names macos:sysctl_hw_physicalcpu:unread,
+    macos:sysctl_hw_logicalcpu:unread or macos:sysctl_machdep_cpu_brand_string:unread
+    (the first of them in that order when several are unread); a package count that
+    cannot be read, or does not divide the core counts, gives one row with the
+    totals and names macos:sysctl_hw_packages:unread or
+    macos:sysctl_hw_packages:uneven.
   tags: [hardware, inventory, cpu]
 
 spec:
@@ -226,8 +230,8 @@ spec:
         example: "24"
         platforms: [windows, linux, darwin]
       - name: clock_mhz
-        type: int32
-        description: 'Nominal clock speed in MHz; 0 when the OS exposes no frequency (e.g. Apple Silicon has no hw.cpufrequency). Linux never reads the live "cpu MHz" sample, which moves with load: it takes the "@ 2.60GHz" figure in the CPU model name, else the cpufreq base_frequency, else the cpufreq cpuinfo_max_freq, else 0, so the figure is the same on every run of an unchanged host. Values: integer, or 0 when unreadable.'
+        type: string
+        description: 'Nominal clock speed as a whole number of MHz; "-" when the OS exposes no frequency (e.g. Apple Silicon has no hw.cpufrequency). Linux never reads the live "cpu MHz" sample, which moves with load: it takes the "@ 2.60GHz" figure in the CPU model name, else the cpufreq base_frequency, else the cpufreq cpuinfo_max_freq, else "-", so the figure is the same on every run of an unchanged host. Values: a whole number of MHz, or "-" when unreadable.'
         example: "4200"
         platforms: [windows, linux, darwin]
       - name: socket_designation
@@ -707,14 +711,15 @@ metadata:
     /sys/class/dmi/id answers unavailable (linux:dmi:absent). A value the
     firmware leaves as OEM filler is reported as "-"; a text field is capped at
     256 bytes. macOS has no public source: one unsupported status row,
-    macos:public_smbios_api:absent. It is dispatched by the daily device-record
+    macos:public_smbios_api:absent. The server derives a Mac's device type from
+    its model identifier. It is dispatched by the daily device-record
     sync: its status is recorded as the chassis section, and the chassis columns
     of the record fill from the row.
   tags: [hardware, inventory, chassis]
 
 spec:
   type: question
-  platforms: [windows, linux, darwin]
+  platforms: [windows, linux]
 
   execution:
     plugin: hardware
@@ -734,27 +739,27 @@ spec:
         description: 'Row shape discriminator (the wire row''s leading tag). Values: status (exactly one per result, always first), chassis (one per record read).'
         values: [status, chassis]
         example: status
-        platforms: [windows, linux, darwin]
+        platforms: [windows, linux]
       - name: type
         type: string
         description: 'Chassis type (SMBIOS type 3), or "-" when absent. Status rows: the action name.'
         example: "Desktop"
-        platforms: [windows, linux, darwin]
+        platforms: [windows, linux]
       - name: serial
         type: string
         description: 'Chassis serial number, or "-" when absent. Status rows: the level (supported, constrained or unsupported).'
         example: "-"
-        platforms: [windows, linux, darwin]
+        platforms: [windows, linux]
       - name: asset_tag
         type: string
         description: 'Chassis asset tag, or "-" when absent. Status rows: the reason token (an absent-source or failure token, or "-").'
         example: "-"
-        platforms: [windows, linux, darwin]
+        platforms: [windows, linux]
       - name: source
         type: string
         description: 'Where the value was read from, or "-" when absent: smbios (Windows, and the Linux live table), /sys/class/dmi/id or smbios_snapshot (Linux). Absent on status rows.'
         example: "/sys/class/dmi/id"
-        platforms: [windows, linux, darwin]
+        platforms: [windows, linux]
 
   readablePayload: "Chassis"
 
@@ -796,7 +801,7 @@ metadata:
 
 spec:
   type: question
-  platforms: [windows, linux, darwin]
+  platforms: [windows, linux]
 
   execution:
     plugin: hardware
@@ -816,27 +821,27 @@ spec:
         description: 'Row shape discriminator (the wire row''s leading tag). Values: status (exactly one per result, always first), baseboard (one per record read).'
         values: [status, baseboard]
         example: status
-        platforms: [windows, linux, darwin]
+        platforms: [windows, linux]
       - name: vendor
         type: string
         description: 'Baseboard vendor, or "-" when absent. Status rows: the action name.'
         example: "ASUSTeK COMPUTER INC."
-        platforms: [windows, linux, darwin]
+        platforms: [windows, linux]
       - name: product
         type: string
         description: 'Baseboard product name, or "-" when absent. Status rows: the level (supported, constrained or unsupported).'
         example: "PRIME B450M-A"
-        platforms: [windows, linux, darwin]
+        platforms: [windows, linux]
       - name: serial
         type: string
         description: 'Baseboard serial number, or "-" when absent. Status rows: the reason token (an absent-source or failure token, or "-").'
         example: "-"
-        platforms: [windows, linux, darwin]
+        platforms: [windows, linux]
       - name: source
         type: string
         description: 'Where the value was read from, or "-" when absent: smbios (Windows, and the Linux live table), /sys/class/dmi/id or smbios_snapshot (Linux). Absent on status rows.'
         example: "/sys/class/dmi/id"
-        platforms: [windows, linux, darwin]
+        platforms: [windows, linux]
 
   readablePayload: "Baseboard"
 
@@ -967,7 +972,7 @@ metadata:
 
 spec:
   type: question
-  platforms: [windows, linux, darwin]
+  platforms: [windows, linux]
 
   execution:
     plugin: hardware
@@ -987,24 +992,102 @@ spec:
         description: 'Row shape discriminator (the wire row''s leading tag). Values: status (exactly one per result, always first), machine_id (one per record read).'
         values: [status, machine_id]
         example: status
-        platforms: [windows, linux, darwin]
+        platforms: [windows, linux]
       - name: hash_hex
         type: string
         description: 'Keyed hash of the machine identifier, hex, or "-" when absent. Status rows: the action name.'
         example: "-"
-        platforms: [windows, linux, darwin]
+        platforms: [windows, linux]
       - name: algorithm
         type: string
         description: 'Name of the keyed hash used, or "-" when absent. Status rows: the level (supported, constrained or unsupported).'
         example: "-"
-        platforms: [windows, linux, darwin]
+        platforms: [windows, linux]
       - name: source
         type: string
         description: 'Where the identifier was read from (registry on Windows, /etc/machine-id on Linux), or "-" when absent. Status rows: the reason token (an absent-source or failure token, or "-").'
         example: "/etc/machine-id"
-        platforms: [windows, linux, darwin]
+        platforms: [windows, linux]
 
   readablePayload: "Machine Identifier (Keyed Hash)"
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.1.0
+    requiredPlugins: [hardware]
+
+status:
+  phase: active
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: device.hardware.model_name
+  displayName: Model Name
+  version: 1.0.0
+  description: >
+    Reports the name the machine is sold under. Windows reads the SMBIOS system
+    information structure and Linux reads the sys_vendor, product_name and
+    product_version attributes under /sys/class/dmi/id; both use the product
+    name, except that a Lenovo machine carries its sold name in the version
+    string, which is used when it contains a letter and a space (a revision
+    such as 07, a part number such as 70A5000KUK, a filler or an empty version
+    gives the product name). macOS reads the hw.model identifier
+    through sysctlbyname(3). A firmware string that is filler reads "-" and the
+    section is unavailable (smbios:model_name_absent or
+    linux:dmi:model_name_absent); a missing /sys/class/dmi/id is unavailable
+    (linux:dmi:absent); an unread hw.model is constrained
+    (macos:sysctl_hw_model:unread) and a placeholder hw.model is unavailable
+    (macos:sysctl_hw_model:placeholder). It is separate from device.hardware.model,
+    which the daily device-record sync reads.
+  tags: [hardware, inventory, model]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: hardware
+    action: model_name
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties: {}
+
+  result:
+    # status|model_name|<level>|<reason>   (always first; data rows follow it on a readable section)
+    # model_name|<name>|<source>
+    columns:
+      - name: row_kind
+        type: string
+        description: 'Row shape discriminator (the wire row''s leading tag). Values: status (exactly one per result, always first), model_name (one per record read).'
+        values: [status, model_name]
+        example: status
+        platforms: [windows, linux, darwin]
+      - name: name
+        type: string
+        description: 'The sold model name, free text. Status rows: the action name.'
+        example: "ThinkPad X1 Carbon Gen 11"
+        platforms: [windows, linux, darwin]
+      - name: source
+        type: string
+        description: 'Where the name was read from. Values: smbios, /sys/class/dmi/id, sysctl. Status rows: the level (supported, constrained or unsupported).'
+        example: "smbios"
+        platforms: [windows, linux, darwin]
+      - name: reason
+        type: string
+        description: 'Status rows only: the reason token (an absent-source or failure token, or "-"). Data rows have no fourth cell.'
+        example: "-"
+        platforms: [windows, linux, darwin]
+
+  readablePayload: "Model Name"
 
   approval:
     mode: auto

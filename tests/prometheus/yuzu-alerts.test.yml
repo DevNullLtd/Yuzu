@@ -15844,3 +15844,135 @@ tests:
       - expr: 'ALERTS{alertname="YuzuOutboundRetentionDeclined", alertstate="firing"}'
         eval_time: 10m
         exp_samples: []
+
+  # CASE - ended requests holding their values past the window for six hours raise
+  # the warning, and it clears when the count returns to zero. RED if the series
+  # name, the 6h hold or the severity changes.
+  - interval: 1m
+    name: outbound payloads overdue - a held count fires after six hours, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_retention_payloads_overdue{job="yuzu",instance="s1"}'
+        values: "0x10 3x600 0x300"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 5h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 7h
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 13h
+        exp_samples: []
+
+  # CASE - a count that is gone again before six hours, and a count that is always
+  # zero, stay quiet.
+  - interval: 1m
+    name: outbound payloads overdue - a short-lived or zero count stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_retention_payloads_overdue{job="yuzu",instance="s1"}'
+        values: "0x10 2x120 0x600"
+      - series: 'yuzu_server_outbound_retention_payloads_overdue{job="yuzu",instance="s2"}'
+        values: "0x800"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 3h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 9h
+        exp_samples: []
+
+  # CASE - a target whose hourly pass is blocked by a held lock every hour fires the
+  # warning for that target, and a quiet target does not. Hourly samples from one
+  # replica: one lock_held result an hour, as one failed pass ends a drain on a replica. The rule
+  # sums over replicas; this case uses one. RED if the result label, the six hour window or the
+  # threshold of five drifts.
+  - interval: 1h
+    name: outbound retention lock held - a target blocked every hour fires
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="payload",result="lock_held"}'
+        values: "0+1x30"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="lock_held"}'
+        values: "0x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 3h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 12h
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing", job="yuzu", target="payload", severity="warning"}'
+            value: 1
+
+  # CASE - a single blocked pass, a second replica overlapping the first (skipped_lock)
+  # and an error pass do not fire the lock-held rule.
+  - interval: 1h
+    name: outbound retention lock held - one blocked pass, an overlap or an error stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="payload",result="lock_held"}'
+        values: "0 0 0 1 1x30"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="request",result="skipped_lock"}'
+        values: "0+1x30"
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="tombstone",result="error"}'
+        values: "0+1x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 12h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 24h
+        exp_samples: []
+
+  # CASE - the `for: 6h` hold of the payloads-overdue warning, at its edge. The count is zero for
+  # 11 minutes, then 3 from minute 11; the rule is first true at minute 11 and has held for exactly
+  # 6h at minute 371. Pending (not firing) one minute before, firing at 371m. RED if the hold is
+  # shortened or lengthened by even one evaluation.
+  - interval: 1m
+    name: outbound payloads overdue - quiet one minute before six hours of hold, firing at six hours
+    input_series:
+      - series: 'yuzu_server_outbound_retention_payloads_overdue{job="yuzu",instance="s1"}'
+        values: "0x10 3x700"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 370m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing"}'
+        eval_time: 371m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRetentionPayloadsOverdue", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE - the lock-held threshold at its edge. One replica's counter rises by one at minute 60,
+  # 120, 180 and 240 (an increase of 4 over the six hours), and stays: the rule, `>= 5`, is quiet.
+  # The counter starts at 0 and the samples are a minute apart, so the increase is not
+  # extrapolated and equals the rise. RED if the threshold is lowered to 4.
+  - interval: 1m
+    name: outbound retention lock held - an increase of four in six hours stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="payload",result="lock_held"}'
+        values: "0x59 1x59 2x59 3x59 4x400"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 300m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 340m
+        exp_samples: []
+
+  # CASE - the same series with a fifth rise at minute 300: quiet at minute 299 (an increase of
+  # 4), firing at minute 300 (an increase of 5). RED if the threshold is raised to 6.
+  - interval: 1m
+    name: outbound retention lock held - an increase of five in six hours fires
+    input_series:
+      - series: 'yuzu_server_outbound_retention_passes_total{job="yuzu",instance="s1",target="payload",result="lock_held"}'
+        values: "0x59 1x59 2x59 3x59 4x59 5x100"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 299m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing"}'
+        eval_time: 300m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing", job="yuzu", target="payload", severity="warning"}'
+            value: 1

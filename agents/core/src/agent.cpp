@@ -1877,8 +1877,8 @@ public:
                                      "(opt-in; floor {} ms){}; not enabled in any shipped agent "
                                      "today: no Registry spark watch is armed, so this setting "
                                      "currently changes nothing; each check re-opens every watched "
-                                     "Registry key, duplicates the held handle and reads canonical "
-                                     "names, and every establishment, re-arm and retry of a "
+                                     "Registry key and reads canonical names, and every "
+                                     "establishment, re-arm and retry of a "
                                      "non-root Target watch whose first name read succeeds opens "
                                      "the key a second time to confirm its name; the interval "
                                      "also arms the ancestor event chain (not for HKCR watches "
@@ -3732,8 +3732,9 @@ public:
                               // outstanding-compensation age; absent while nothing is
                               // pending, never a fabricated 0). One helper, the ONE place
                               // this assembly lives (guardian_health_heartbeat.hpp); a call
-                              // dropped INSIDE the helper is a red unit test, but deleting
-                              // THIS single call site is not caught by any test. Never gated
+                              // dropped INSIDE the helper is a red unit test, and this single
+                              // call site is pinned lexically (check (h) of
+                              // test_guardian_heartbeat_wiring_lexical.py). Never gated
                               // on prefer_spark_.
                               try {
                                 yuzu::agent::collect_guardian_spark_health_tags(

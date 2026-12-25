@@ -1,4 +1,4 @@
-captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501; serial and UUID replaced with synthetic values · leg-hash 675dea358c90
+captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-10 · euid 501; serial and UUID replaced with synthetic values; the model_name block and the processors clock cell were captured 2026-12-23 as euid 501 · leg-hash af573d73ad55
 == action=manufacturer
 manufacturer|Apple Inc.
 [result_status] UNDECLARED / UNKNOWN / 
@@ -7,6 +7,11 @@ manufacturer|Apple Inc.
 model|Mac16,10
 [result_status] UNDECLARED / UNKNOWN / 
 
+== action=model_name
+status|model_name|supported|-
+model_name|Mac16,10|sysctl
+[result_status] OK / FULL / 
+
 == action=bios
 bios_vendor|Apple
 bios_version|20457.41.3
@@ -14,7 +19,7 @@ bios_date|N/A
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=processors
-cpu|0|Apple M4|10|10|0|-|-
+cpu|0|Apple M4|10|10|-|-|-
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=memory

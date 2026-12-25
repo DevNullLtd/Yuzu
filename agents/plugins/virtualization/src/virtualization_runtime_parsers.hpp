@@ -32,6 +32,8 @@
 
 #include "virtualization_parsers.hpp"
 
+#include <network_fstype.hpp>
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -43,6 +45,7 @@
 #include <format>
 #include <initializer_list>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -502,19 +505,6 @@ inline std::string socket_present_field(const StatResult& s) {
     return std::format("present:{:04o}:{}:{}", s.perm(), s.uid, s.gid);
 }
 
-/// `a` is `b` or lies under it, on a '/' boundary (`/ab` is not under `/a`). Callers special-case
-/// `b` == "/".
-inline bool path_is_or_under(std::string_view a, std::string_view b) {
-    return a == b || (a.size() > b.size() && a.substr(0, b.size()) == b && a[b.size()] == '/');
-}
-
-/// `p` is `m`, is under `m`, or contains `m` (the mount table speaks in mount points).
-inline bool path_touches_mount(std::string_view p, std::string_view m) {
-    if (m == "/" || p == "/")
-        return true;
-    return path_is_or_under(p, m) || path_is_or_under(m, p);
-}
-
 /// The agent can connect to this present default socket without the operator proxy: a group the
 /// agent holds with the group-write bit, or other-write.
 inline bool socket_overprivileged(const StatResult& s, const std::vector<std::uint32_t>& groups) {
@@ -896,7 +886,7 @@ inline bool mount_exposes_runtime_socket(std::string_view source) {
     if (s.empty() || s.front() != '/')
         return false;
     for (const auto d : kDefaultSockets)
-        if (s == "/" || path_is_or_under(d, s))
+        if (yuzu::shared::under_network_mount(d, std::span<const std::string>{&s, 1}))
             return true;
     return false;
 }
