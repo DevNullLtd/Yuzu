@@ -241,9 +241,7 @@ constexpr DescriptorKind win_kind_of(const WinFileFacts& facts) {
 }
 
 /// A handle whose standard query failed for a reason the kind table does not expect, so it settled as `other` with
-/// no cause on the row. The classes the table reads as designed answers are not this: a socket (`not implemented`),
-/// a volume or raw disk (`invalid device request`, `invalid parameter`), a mailslot or unknown device (`other` by
-/// type), and a refusal (counted as a refusal). A disk file, directory or pipe answers the query with success.
+/// no cause. Designed answers (a socket, a volume or raw disk, a mailslot or unknown device, a refusal) are not this.
 constexpr bool win_standard_unread(const WinFileFacts& facts) {
     return facts.device_status == 0 && facts.standard_status != 0 &&
            facts.standard_win32 != kWinAccessDenied && facts.device_type != kWinDevMailslot &&

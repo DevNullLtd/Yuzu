@@ -461,7 +461,7 @@ constexpr std::size_t kMaxNameUnits = 32768;
 /// and before any data-right open or cache lookup; nothing when it may be. In this order: a volume that is not
 /// NTFS is `unverifiable_filesystem` (a remote volume was refused by the reopen); a name that is not the file's
 /// default data stream is `named_stream`; and, when the request carries the object id the listing saw, a file
-/// whose index or volume is another one is `descriptor_reused` (0 is not checked). A query that fails, or a name that does
+/// whose index or volume is another one, or a request that carries no index (0), is `descriptor_reused`. A query that fails, or a name that does
 /// not fit, is `failed` with its code.
 [[nodiscard]] std::optional<DescriptorHashRead> refuse_own_handle(HANDLE own, std::uint64_t expected_object_id,
                                                          std::uint64_t expected_object_dev) {
