@@ -3,8 +3,9 @@
 An administrator can submit an outbound request over REST or MCP, read the queue back, and cancel a
 request or resolve one whose outcome is unknown. A request
 is a call to a configured [outbound connection](outbound-connections.md) that the server's sender
-sends. There is no dashboard page. The rules of the queue are described for developers in
-[`docs/outbound-requests.md`](../outbound-requests.md).
+sends. The Integrations page lists the requests held in `needs_resolution` and resolves them (see
+[the panel](outbound-connections.md#panel)); submit and cancel are REST and MCP only. The rules of
+the queue are described for developers in [`docs/outbound-requests.md`](../outbound-requests.md).
 
 ## Who can submit
 
@@ -104,6 +105,9 @@ was given, never its value.
   vendor may already have acted on it. You must confirm this (`confirm_duplicate_risk: true`), and a
   browser session needs MFA step-up. Over MCP the call is held for an approval ticket (supervised
   tier); operator-tier tokens cannot cancel or resolve.
+- The **Resolve** button of the [Outbound connections panel](outbound-connections.md#panel) makes the
+  same call, with the same permission, MFA step-up and duplicate-risk confirmation; the panel has no
+  Cancel button.
 - Yuzu does not check your "delivered": the request is marked as resolved by an operator.
 - A request in `needs_resolution` holds a queue slot until you act. Nothing resolves it automatically.
   A request in `needs_resolution` or `dead` with an ordering key also holds the later requests of its key.

@@ -3,7 +3,11 @@
 // Connections: the two reads, twins of GET /api/v1/outbound/connections[/{id}]
 // (outbound_connection_routes.cpp). MCP has no tool that creates, changes, pauses or deletes a
 // connection, and none takes or returns a credential. The reply is connection_projection
-// (outbound_connection_admin.hpp): no path prefix, header name or has_credential.
+// (outbound_connection_admin.hpp): no path prefix, header name or has_credential. The third read,
+// list_outbound_connection_health, is the twin of GET /api/v1/outbound/connections/health: it
+// answers the same health_json (outbound_connection_health.hpp) as the REST route, and needs
+// OutboundConnection:Read and OutboundRequest:Read because its counts cover every submitter's
+// requests.
 //
 // Requests (PR 1.8): submit_outbound_request, list_outbound_requests and get_outbound_request,
 // twins of POST and GET /api/v1/outbound/requests (outbound_request_routes.cpp). The reads show
@@ -24,8 +28,8 @@
 // in mcp_server.cpp; the ticket's subject is the canonical arguments) and the operator and
 // readonly tiers are refused by tier_allows(). The handlers repeat the tier, permission and
 // principal checks, read the arguments with the REST routes' own body parsers
-// (parse_cancel_body, parse_resolve_body), and call ResolutionService through ToolDeps closures. The
-// service writes the audit rows and makes the one store change; a handler writes no SQL and no
+// (parse_cancel_body, parse_resolve_body), and call ResolutionService through ToolDeps closures.
+// The service writes the audit rows and makes the one store change; a handler writes no SQL and no
 // audit row of an action. A `note` and an `external_ref` reach the service only; the generic
 // mcp.<tool> row names the request, the action and a repeat flag, never either of them.
 //
@@ -52,6 +56,7 @@
 #include "mcp_tool_deps.hpp"    // ToolDeps (provider closures)
 #include "mcp_tool_helpers.hpp" // answer, answer_unwired, dump_replace
 #include "outbound_connection_admin.hpp" // connection_projection, refusal_of
+#include "outbound_connection_health.hpp" // health_json
 #include "outbound_request_routes.hpp"    // request_item_view, request_view
 #include "outbound_resolution_routes.hpp" // parse_cancel_body, parse_resolve_body, resolution_refusal_of
 #include "outbound_submit_common.hpp"     // is_federated_principal, submit_refusal_of
@@ -69,12 +74,13 @@ constexpr const char* kGetInputSchema =
 
 constexpr const char* kListOutputSchema =
     R"j({"type":"object","properties":{"connections":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"slug":{"type":"string"},"paused":{"type":"boolean"},"auth_scheme":{"type":"string","enum":["none","basic","bearer_static","api_key_header","oauth2_client_credentials"]},"origin":{"type":"string","description":"https, host and port; no path or query"},"quota_group":{"type":"string","description":"Connections with the same non-empty group share one request budget and one throttle pause; empty means this connection alone"},"allowed_definitions":{"type":"array","items":{"type":"object","properties":{"pack":{"type":"string"},"definition_id":{"type":"string"}},"required":["pack","definition_id"],"additionalProperties":false}}},"required":["id","slug","paused","auth_scheme","origin","quota_group","allowed_definitions"],"additionalProperties":false}},"total":{"type":"integer"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read failed to persist"}},"required":["connections","total"],"additionalProperties":false})j";
+constexpr const char* kHealthOutputSchema =
+    R"j({"type":"object","properties":{"connections":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"slug":{"type":"string"},"origin":{"type":"string","description":"https, host and port; no path or query"},"auth_scheme":{"type":"string","enum":["none","basic","bearer_static","api_key_header","oauth2_client_credentials"],"description":"The scheme's name only; no credential or header value is returned"},"paused":{"type":"boolean"},"quota_group":{"type":"string"},"queue":{"type":"object","properties":{"pending":{"type":"integer"},"sending":{"type":"integer"},"retry_wait":{"type":"integer"},"needs_resolution":{"type":"integer","description":"Requests held for an operator: a send whose outcome is unknown"},"total":{"type":"integer"}},"required":["pending","sending","retry_wait","needs_resolution","total"]},"circuit":{"type":"object","properties":{"state":{"type":"string","enum":["closed","open","half_open","unavailable"],"description":"unavailable: this replica is not the leader, so it does not hold the circuit state"},"failures":{"type":"integer"},"retry_in_seconds":{"type":"integer"}},"required":["state"]},"health":{"type":"string","enum":["ok","paused","circuit_open","circuit_half_open","needs_resolution","unknown"],"description":"The first of paused, an open circuit, a half-open circuit and held requests that applies, else ok; unknown when the circuit state is unavailable and nothing earlier applies"}},"required":["id","slug","origin","auth_scheme","paused","quota_group","queue","circuit","health"]}},"total":{"type":"integer"},"circuit_known":{"type":"boolean","description":"False when this replica is not the leader and so holds no circuit state"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read failed to persist"}},"required":["connections","total","circuit_known"],"additionalProperties":false})j";
 constexpr const char* kGetOutputSchema =
     R"j({"type":"object","properties":{"id":{"type":"integer"},"slug":{"type":"string"},"paused":{"type":"boolean"},"auth_scheme":{"type":"string","enum":["none","basic","bearer_static","api_key_header","oauth2_client_credentials"]},"origin":{"type":"string","description":"https, host and port; no path or query"},"quota_group":{"type":"string","description":"Connections with the same non-empty group share one request budget and one throttle pause; empty means this connection alone"},"allowed_definitions":{"type":"array","items":{"type":"object","properties":{"pack":{"type":"string"},"definition_id":{"type":"string"}},"required":["pack","definition_id"],"additionalProperties":false}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read failed to persist"}},"required":["id","slug","paused","auth_scheme","origin","quota_group","allowed_definitions"],"additionalProperties":false})j";
 
-/// The handler's own tier and RBAC checks. False = the call is answered.
-bool admitted(const ToolCallContext& ctx, const char* securable = kSecurable,
-              const char* operation = "Read") {
+/// The handler's own tier check. False = the call is answered.
+bool tier_admitted(const ToolCallContext& ctx, const char* securable, const char* operation) {
     if (!tier_allows(ctx.tier, securable, operation)) {
         (void)ctx.audit("denied", "tier does not allow this operation");
         answer(ctx,
@@ -82,7 +88,14 @@ bool admitted(const ToolCallContext& ctx, const char* securable = kSecurable,
                             -1, {}, true)); // retry-hint-exempt: the token's tier never changes
         return false;
     }
-    return ctx.perm_fn(ctx.req, ctx.res, securable, operation);
+    return true;
+}
+
+/// The handler's own tier and RBAC checks. False = the call is answered.
+bool admitted(const ToolCallContext& ctx, const char* securable = kSecurable,
+              const char* operation = "Read") {
+    return tier_admitted(ctx, securable, operation) &&
+           ctx.perm_fn(ctx.req, ctx.res, securable, operation);
 }
 
 /// A bad argument: a caller fault, with no retry hint.
@@ -181,6 +194,34 @@ void handle_get_outbound_connection(const ToolCallContext& ctx) {
     }
     succeed(ctx, outbound::connection_projection(*found), kGetOutputSchema,
             "id=" + std::to_string(*id));
+}
+
+void handle_list_outbound_connection_health(const ToolCallContext& ctx) {
+    const ToolDeps* deps = ctx.deps;
+    if (deps == nullptr || !deps->outbound_health_fn) {
+        answer_unwired(ctx, "service unavailable", "dependency unwired; failing closed", {},
+                       "list_outbound_connection_health: ToolDeps or its closure unwired - "
+                       "misconfigured call site; failing closed");
+        return;
+    }
+    // The counts cover every submitter's requests, so both reads are needed: the connection's and
+    // the request's.
+    // The second read is spelled out with literals so the REST and MCP gates can be compared.
+    if (!admitted(ctx) || !tier_admitted(ctx, "OutboundRequest", "Read") ||
+        !ctx.perm_fn(ctx.req, ctx.res, "OutboundRequest", "Read")) {
+        return;
+    }
+    if (!ctx.args.empty()) {
+        refuse_arguments(ctx, "list_outbound_connection_health takes no arguments");
+        return;
+    }
+    const auto report = deps->outbound_health_fn();
+    if (!report) {
+        refuse_read(ctx, report.error());
+        return;
+    }
+    succeed(ctx, outbound::health_json(*report), kHealthOutputSchema,
+            "returned=" + std::to_string(report->connections.size()));
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -660,6 +701,20 @@ constexpr ToolRecord kToolRecords[] = {
      "refused as invalid params. Requires OutboundConnection:Read.",
      kGetInputSchema, kGetOutputSchema, "OutboundConnection", "Read", ServiceScopeClass::denied,
      ToolEffect::ReadOnly, true, "Get outbound connection", &handle_get_outbound_connection},
+    {"list_outbound_connection_health",
+     "The health of every outbound connection: its id, slug, origin (https, host and port), "
+     "paused flag and quota group, how many of its requests are pending, sending, in retry_wait "
+     "and held in needs_resolution, its circuit state (closed, open with the seconds until a "
+     "retry, half_open, or unavailable) and one health word: the first of paused, "
+     "circuit_open, circuit_half_open and needs_resolution that applies, else ok. The circuit "
+     "is held in memory by the leader replica: on any other replica it is unavailable and the "
+     "health is unknown unless an earlier word applies. Read-only. A snapshot when called, not "
+     "live. The counts cover every submitter's requests. No credential, path prefix or "
+     "vendor text is returned. Takes no arguments. A store fault is an internal error that "
+     "carries retry_after_ms. Requires OutboundConnection:Read and OutboundRequest:Read.",
+     kListInputSchema, kHealthOutputSchema, "OutboundConnection", "Read", ServiceScopeClass::denied,
+     ToolEffect::ReadOnly, true, "List outbound connection health",
+     &handle_list_outbound_connection_health},
     {"submit_outbound_request",
      "Queue one outbound request: a call to an external service (for example a ticket in an "
      "incident system) through a connection and a request definition of an installed pack. Find "

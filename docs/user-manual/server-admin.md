@@ -255,6 +255,11 @@ targets, Directory Read for directory sync), so a fragment is never wider than i
   for that one request and never stored. "Show directory users" loads the list on request, audited
   as `directory.users.view`; it is withheld if the audit row cannot be written and shows the first
   200 users. Group-to-role mappings are recorded for reference; nothing reads them at sign-in.
+- **Outbound connections** shows each connection's authentication scheme, queue counts and circuit
+  state, and the requests held in `needs_resolution`, with **Pause**, **Resume** and **Resolve**
+  buttons that call the existing REST routes. The section needs both `OutboundConnection:Read` and
+  `OutboundRequest:Read`; each button also needs the matching `Write`. See
+  [outbound connections](outbound-connections.md#panel).
 
 **Upgrade note.** `POST /api/settings/mcp` now requires exactly one `enabled` and exactly one
 `read_only` field, each the literal `true` or `false`, and answers `400` otherwise. Scripts that

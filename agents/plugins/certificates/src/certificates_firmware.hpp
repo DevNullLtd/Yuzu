@@ -68,6 +68,9 @@ namespace sc = ::yuzu::shared::cert;
 namespace cd = ::yuzu::certificates_discover;
 namespace ya = ::yuzu::agent;
 
+/// A certificate of a variable is within the object bound, so no item here is over it and none is pieced.
+static_assert(ya::kMaxEfiVariableBytes <= sc::kMaxObjectBytes, "a variable read holds no object over the object bound");
+
 /// The reader of one variable: agent core's bounded read in the Linux shell, a fake handing in fixture bytes in a test.
 using EfiReadFn = std::function<ya::EfiVariableRead(ya::EfiVar)>;
 
@@ -149,9 +152,6 @@ struct VariableResult {
             item.bytes.assign(e.der); // a copy: the entry is a view into `got.data`
             item.id = sc::object_id(e.der);
             item.der_len = item.bytes.size();
-            item.over_object_bound = item.bytes.size() > sc::kMaxObjectBytes;
-            if (item.over_object_bound)
-                item.bytes.clear();
             cd::place_occurrence(item.occ, "firmware", source_id, store, store);
             item.occ.ordinal = out.items.size();
             item.occ.discriminator = e.owner + "#" + std::to_string(met[e.owner + item.id]++); // a repeat under one owner is a second place

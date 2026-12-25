@@ -86,7 +86,12 @@ request does not show it. The gauge counts a circuit as `open` until
 the connection's next claim finds its wait over, so a connection with nothing queued can keep it
 above 0. The log line is not throttled and shows each time the circuit opened. What to do:
 
-1. Find the connection from the audit row or the log line, and check the vendor.
+1. Find the connection from the audit row or the log line, and check the vendor. In the Outbound
+   connections panel of the Integrations page the connection's state reads **Circuit open**, with the
+   seconds until the next test. The panel shows the leader's breaker: on a replica that is not the
+   leader it reads **Not available on this replica**, so use the leader's panel or the leader's gauge
+   `yuzu_server_outbound_circuit_connections{state}` (0 on any other replica). The leader is the
+   replica where `yuzu_server_leader_is_leader` reads 1.
 2. Fix the cause (the vendor's outage, the network path, the connection's host). Nothing needs
    resetting: the next test that gets an answer closes the breaker (`outbound.request.circuit_closed`)
    and the queue is sent at the connection's usual pace. There is no manual reset, and pausing,
@@ -143,6 +148,15 @@ Do not guess. Look at the vendor first.
 
 Yuzu does not verify your answer. "Delivered" is your word, and the view and the audit row say it was
 resolved by an operator.
+
+In the panel, the **Held requests** table of the Outbound connections section on the Integrations page
+lists each request waiting here, oldest first, with a **Resolve** button that opens the same three
+choices. A resolve needs the same fresh second factor as the REST call (an account with an enrolled factor
+is asked for its code in the dialog; an OIDC account is sent to its provider; a SAML session is
+refused; an account with no factor enrolled passes), **Send again** is allowed only
+after you answer **Yes, I accept the risk** to the duplicate-risk question in the same dialog, and the call names the
+attempt the screen shows, so a request that has moved on since the page loaded is refused with
+`attempt_mismatch`: refresh and read it again. The panel is a snapshot when loaded.
 
 ### What `send_again` does
 
@@ -405,7 +419,8 @@ when it began.
   work (1 to 99 waiting, and the oldest has not waited over 4 hours). The backlog alert replaces it at 100 or more and says many are waiting at once, which usually means the vendor was
   failing or slow for a while. The overdue alert says the oldest has waited over 4 hours: a possible
   duplicate or lost action is ageing, and the request holds queue capacity. While the oldest has waited over 4 hours, the first alert does not fire.
-- **Read.** `GET /api/v1/outbound/requests?state=needs_resolution`; the gauges
+- **Read.** `GET /api/v1/outbound/requests?state=needs_resolution`, or the Held requests table in the
+  Outbound connections panel (the first 100); the gauges
   `yuzu_server_outbound_needs_resolution` and
   `yuzu_server_outbound_needs_resolution_oldest_age_seconds`.
 - **Do.** Decide each request as in [How to decide: delivered or not
@@ -450,6 +465,10 @@ when it began.
   claims, so a backlog alone does not fire this. A missing leader, a stopped sender thread or a
   store that cannot be written does. It can overlap `YuzuLeaderNoLeader`: that alert says why, this
   one says the effect.
+- **Not shown by the panel.** The panel, the health read and the MCP tool describe the breaker and
+  the stored counts only: `ok` and **Circuit closed** say nothing about whether the sender is running
+  or a quota group is holding a connection. A `pending` count that keeps growing while `sending`
+  stays at 0 is the cue to check this alert.
 - **Read first.** Is there a leader? `yuzu_server_leader_is_leader` (one replica should read 1) and
   `YuzuLeaderNoLeader`; see [leader election metrics and
   alerts](user-manual/server-admin.md#leader-election-metrics-and-alerts-ha-ws-11). Then the

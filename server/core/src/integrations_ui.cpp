@@ -2,7 +2,9 @@
 //
 // HTMX-first: each panel is a server-rendered fragment loaded by hx-get, at the URLs and ids
 // the /settings monolith already uses (#mcp-section, #gateway-section). The page script is
-// static/yuzu-integrations.js (embedded; not subject to MSVC's raw-literal cap). The
+// static/yuzu-integrations.js (embedded; not subject to MSVC's raw-literal cap). The outbound
+// connections panel keeps its result note in this static shell, so a message survives the swap
+// of its fragment, and loads the shared dialog helper before its own script. The
 // template is assembled at static init from named raw parts, each pinned under 15,000 bytes
 // (MSVC C2026 is 16,380).
 
@@ -27,6 +29,7 @@ constexpr char kHead[] = R"HTM(<!DOCTYPE html>
     .panel .pb { display: flex; flex-direction: column; gap: 10px; }
     .panel .pb p { margin: 0; }
     .panel .pb a { color: var(--primary); }
+    .panel .ob-result { margin: 12px 16px 0; }
     .panel details summary { cursor: pointer; color: var(--ink2); font-weight: 500; }
     .panel details .tw { margin-top: 8px; }
     @media (max-width: 820px) { .pg { padding: 16px; } }
@@ -41,7 +44,7 @@ constexpr char kBody[] = R"HTM(<body>
 <main class="pg">
   <div class="page-header"><div>
     <h1>Integrations</h1>
-    <p class="subtitle">Directory sync, webhooks, offload targets, the MCP endpoint and the gateway.</p>
+    <p class="subtitle">Directory sync, webhooks, offload targets, outbound connections, the MCP endpoint and the gateway.</p>
   </div></div>
 
   <section class="panel" id="mcp-panel" aria-labelledby="h-mcp">
@@ -63,11 +66,22 @@ constexpr char kBody[] = R"HTM(<body>
   <section id="webhooks-section" hx-get="/fragments/settings/webhooks" hx-trigger="load, refreshWebhooks from:body" hx-swap="innerHTML"></section>
   <section id="offload-section" hx-get="/fragments/settings/offload-targets" hx-trigger="load, refreshOffload from:body" hx-swap="innerHTML"></section>
   <section id="directory-section" hx-get="/fragments/settings/directory-sync" hx-trigger="load, refreshDirectory from:body" hx-swap="innerHTML"></section>
+
+  <section class="panel" id="outbound-panel" aria-labelledby="h-outbound">
+    <div class="hd"><h2 id="h-outbound">Outbound connections</h2><span class="sub">Queued and held requests and the circuit breaker for each connection. Pause, resume and resolve use the REST routes, with the same permissions and step-up.</span><span class="end"><button class="btn sm" type="button" data-ob-refresh>Refresh</button></span></div>
+    <div class="note warn ob-result" data-ob-result hidden role="status"></div>
+    <div class="pb" id="outbound-body"
+         hx-get="/fragments/settings/outbound"
+         hx-trigger="load, refreshOutbound from:body"
+         hx-swap="innerHTML">Loading...</div>
+  </section>
 </main>
 
 <div id="toast-container" class="toast-container"></div>
 <script src="/static/yuzu-integrations.js" defer></script>
 <script src="/static/yuzu-integrations-sync.js" defer></script>
+<script src="/static/yuzu-dialog.js" defer></script>
+<script src="/static/yuzu-integrations-outbound.js" defer></script>
 </body>
 </html>
 )HTM";
