@@ -405,7 +405,7 @@ TEST_CASE("guardian baseline mcp: both tools are served with their security rows
         bool idempotent;
     };
     const Row rows[] = {{"create_guardian_baseline", false, false},
-                        {"update_guardian_baseline", true, true}};
+                        {"update_guardian_baseline", true, false}};
     for (const auto& r : rows) {
         INFO(r.name);
         const auto it =
@@ -452,6 +452,9 @@ TEST_CASE("guardian baseline mcp: both tools are served with their security rows
     CHECK(udesc.find("ABSENT member_rule_ids leaves the members") != std::string::npos);
     CHECK(udesc.find("PRESENT one replaces the whole member set") != std::string::npos);
     CHECK(udesc.find("redeploy_required") != std::string::npos);
+    // The hint and the prose agree: a successful write advances the version token.
+    CHECK(udesc.find("NOT idempotent") != std::string::npos);
+    CHECK(udesc.find("advances updated_at") != std::string::npos);
 }
 
 // ───────────────────────── create ─────────────────────────────────────────────────

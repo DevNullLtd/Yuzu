@@ -533,9 +533,10 @@ constexpr ToolRecord kToolRecords[] = {
      "0-9, '.', '_' and '-'. Every length here is in bytes, not characters. The answer is the "
      "Baseline as stored after the change: baseline_id, name, description, lifecycle, "
      "member_rule_ids, members_changed_since_deploy and redeploy_required. Destructive to the "
-     "stored name, description and member set it replaces, and idempotent: repeating a call "
-     "never changes more than the first one did (the same input stores the same Baseline and "
-     "refreshes the updated-by stamp; a repeat that carries if_match is refused as stale). "
+     "stored name, description and member set it replaces, and NOT idempotent: every "
+     "successful call advances updated_at, so a repeat of the same call stores the same "
+     "Baseline but moves the version token, and a repeat that carries the old if_match is "
+     "refused as stale. Do not retry blindly after a lost answer: read the Baseline first. "
      "if_match is the updated_at that get_guardian_baseline or an earlier answer returned. It is "
      "REQUIRED whenever member_rule_ids is sent (an empty array too): without it the call is "
      "-32602 and nothing is changed, because replacing the whole member list must say which "
@@ -573,7 +574,7 @@ constexpr ToolRecord kToolRecords[] = {
      R"j("member_rule_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9._-]{1,256}$"},"description":"The FULL member set to store, replacing the current one (an empty array clears it); rule ids of existing Guards. Requires if_match. Omit to keep the members"})j"
      R"j(},"required":["baseline_id"],"additionalProperties":false})j",
      kOutputSchema, "GuaranteedState", "Write", ServiceScopeClass::denied, ToolEffect::Destructive,
-     true, "Update a Guardian Baseline", &handle_update_guardian_baseline},
+     false, "Update a Guardian Baseline", &handle_update_guardian_baseline},
 };
 
 static_assert(records_well_formed(kToolRecords),
