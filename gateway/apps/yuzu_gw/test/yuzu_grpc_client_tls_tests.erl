@@ -28,6 +28,18 @@
 %%%
 %%% Nothing sleeps to make an assertion true: the waits are bounded retry loops
 %%% on the channel's table rows.
+%%%
+%%% Time bounds (#10979). Every case is built by tc/2, so every case has the same
+%%% EUnit budget, ?CASE_TIMEOUT_S. That budget is a backstop, set above the sum of
+%%% a case's own bounds: a wait_for polls for at most ?WAIT_ATTEMPTS x 25 ms
+%%% (10 s), and a call gives up after ?CALL_TIMEOUT_MS. The largest sum is
+%%% oversized_response's: two channels, each with one wait and four calls, so
+%%% 2 x (10 s + 4 x 5 s) = 60 s. A slow case therefore fails on its own bound,
+%%% with an assertion that names it, instead of being cancelled by EUnit. A
+%%% cancellation also cancels every later case in the fixture. setup/0 makes one
+%%% throwaway TLS call before any case runs, so the first case does not pay the
+%%% one-off cost of the first TLS connection and the first call. On a loaded host
+%%% that cost alone was over 5 s.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_grpc_client_tls_tests).
@@ -38,6 +50,9 @@
 -define(SVC, 'yuzu.agent.v1.AgentService').
 -define(HEARTBEAT, <<"/yuzu.agent.v1.AgentService/Heartbeat">>).
 -define(WAIT_ATTEMPTS, 400).
+-define(CALL_TIMEOUT_MS, 5000).
+-define(CASE_TIMEOUT_S, 120).
+-define(WARM_TIMEOUT_MS, 60000).
 -define(LOG_HANDLER, yuzu_grpc_client_tls_tests_log).
 -define(LOG_TAB, yuzu_grpc_client_tls_tests_log_tab).
 
@@ -48,54 +63,64 @@ tls_test_() ->
      fun(State) ->
         case State of
             #{} ->
-                [{"one-way TLS, verify_peer + cacertfile: a call succeeds",
-                  fun() -> oneway_ok(State) end},
-                 {"one-way TLS: a verify_none client connects too",
-                  fun() -> verify_none_ok(State) end},
-                 {"hostname mismatch: {tls_alert, _} from pick/2 and unary/5, handler never runs",
-                  {timeout, 30, fun() -> hostname_mismatch(State) end}},
-                 {"unknown CA: {tls_alert, unknown_ca}, handler never runs",
-                  {timeout, 30, fun() -> unknown_ca(State) end}},
-                 {"no plaintext fallback: an https channel to a plaintext listener fails",
-                  {timeout, 30, fun() -> https_to_plaintext(State) end}},
-                 {"no plaintext fallback: a plaintext channel to a TLS listener fails",
-                  {timeout, 30, fun() -> http_to_tls(State) end}},
-                 {"a TLS failure is classified as a handshake failure by the upstream",
-                  {timeout, 30, fun() -> failure_is_classified(State) end}},
-                 {"mTLS: the client certificate is presented and the handler sees it",
-                  fun() -> mtls_ok(State) end},
-                 {"mTLS: a client without a certificate is refused and the handler never runs",
-                  {timeout, 30, fun() -> mtls_no_cert(State) end}},
-                 {"witness listener (WP01): a client with no certificate is served, the handler sees none",
-                  fun() -> witness_no_cert(State) end},
-                 {"witness listener (WP01): a certificate the gateway cannot chain is witnessed, not refused",
-                  fun() -> witness_foreign_cert(State) end},
-                 {"witness listener (WP01 CH-3): a victim's certificate WITHOUT its private key fails the handshake",
-                  {timeout, 30, fun() -> witness_no_key_possession(State) end}},
-                 {"verify_peer without witness: the same foreign certificate aborts the handshake",
-                  {timeout, 30, fun() -> request_only_foreign_cert(State) end}},
-                 {"TCP_NODELAY is on a live TLS socket by default",
-                  fun() -> nodelay_tls_default(State) end},
-                 {"an operator's {nodelay, false} wins on a TLS socket",
-                  fun() -> nodelay_tls_operator_false(State) end},
-                 {"an operator's {nodelay, false} wins on a plaintext socket",
-                  fun() -> nodelay_plain_operator_false(State) end},
-                 {"TCP_NODELAY is on a live plaintext socket by default",
-                  fun() -> nodelay_plain_default(State) end},
-                 {"a response over max_receive_message_bytes is {error, response_too_large}; the channel stays usable",
-                  {timeout, 30, fun() -> oversized_response(State) end}},
-                 {"a response within the limit passes",
-                  fun() -> response_within_limit(State) end},
-                 {"a failed TLS connection leaks no key path and no key material",
-                  {timeout, 30, fun() -> failure_leaks_nothing(State) end}},
-                 {"pick/2 during a slow TLS handshake returns the connection as soon as it is up",
-                  {timeout, 30, fun() -> pick_waits_for_a_connecting_slot(State) end}},
-                 {"a first call during a slow TLS handshake succeeds once the connection is up",
-                  {timeout, 30, fun() -> first_call_waits_for_a_connecting_slot(State) end}}];
+                [tc("one-way TLS, verify_peer + cacertfile: a call succeeds",
+                    fun() -> oneway_ok(State) end),
+                 tc("one-way TLS: a verify_none client connects too",
+                    fun() -> verify_none_ok(State) end),
+                 tc("hostname mismatch: {tls_alert, _} from pick/2 and unary/5, handler never runs",
+                    fun() -> hostname_mismatch(State) end),
+                 tc("unknown CA: {tls_alert, unknown_ca}, handler never runs",
+                    fun() -> unknown_ca(State) end),
+                 tc("no plaintext fallback: an https channel to a plaintext listener fails",
+                    fun() -> https_to_plaintext(State) end),
+                 tc("no plaintext fallback: a plaintext channel to a TLS listener fails",
+                    fun() -> http_to_tls(State) end),
+                 tc("a TLS failure is classified as a handshake failure by the upstream",
+                    fun() -> failure_is_classified(State) end),
+                 tc("mTLS: the client certificate is presented and the handler sees it",
+                    fun() -> mtls_ok(State) end),
+                 tc("mTLS: a client without a certificate is refused and the handler never runs",
+                    fun() -> mtls_no_cert(State) end),
+                 tc("witness listener (WP01): a client with no certificate is served, the handler sees none",
+                    fun() -> witness_no_cert(State) end),
+                 tc("witness listener (WP01): a certificate the gateway cannot chain is witnessed, not refused",
+                    fun() -> witness_foreign_cert(State) end),
+                 tc("witness listener (WP01 CH-3): a victim's certificate WITHOUT its private key fails the handshake",
+                    fun() -> witness_no_key_possession(State) end),
+                 tc("verify_peer without witness: the same foreign certificate aborts the handshake",
+                    fun() -> request_only_foreign_cert(State) end),
+                 tc("TCP_NODELAY is on a live TLS socket by default",
+                    fun() -> nodelay_tls_default(State) end),
+                 tc("an operator's {nodelay, false} wins on a TLS socket",
+                    fun() -> nodelay_tls_operator_false(State) end),
+                 tc("an operator's {nodelay, false} wins on a plaintext socket",
+                    fun() -> nodelay_plain_operator_false(State) end),
+                 tc("TCP_NODELAY is on a live plaintext socket by default",
+                    fun() -> nodelay_plain_default(State) end),
+                 tc("a response over max_receive_message_bytes is {error, response_too_large}; the channel stays usable",
+                    fun() -> oversized_response(State) end),
+                 tc("a response within the limit passes",
+                    fun() -> response_within_limit(State) end),
+                 tc("a failed TLS connection leaks no key path and no key material",
+                    fun() -> failure_leaks_nothing(State) end),
+                 tc("pick/2 during a slow TLS handshake returns the connection as soon as it is up",
+                    fun() -> pick_waits_for_a_connecting_slot(State) end),
+                 tc("a first call during a slow TLS handshake succeeds once the connection is up",
+                    fun() -> first_call_waits_for_a_connecting_slot(State) end)];
             {error, Why} ->
                 yuzu_gw_authz_tests:certs_unavailable("yuzu_grpc_client_tls_tests", Why)
         end
      end}.
+
+%% Every case of the fixture carries the same EUnit budget (#10979). Building
+%% the list runs no case: the fixture function only makes closures.
+every_case_is_bounded_test() ->
+    {setup, _, _, Instantiate} = tls_test_(),
+    Cases = Instantiate(#{}),
+    ?assertNotEqual([], Cases),
+    [?assertMatch({Title, {timeout, ?CASE_TIMEOUT_S, F}}
+                    when is_list(Title) andalso is_function(F, 0), Case)
+     || Case <- Cases].
 
 %%%-------------------------------------------------------------------
 %%% Fixture
@@ -128,11 +153,30 @@ setup() ->
                                   Base#{name => cli_tls_request_only,
                                         tls => Tls#{verify => verify_peer,
                                                     fail_if_no_peer_cert => false}}),
-            #{certs => Certs, counter => counters:new(1, []),
-              plain_port => PlainPort, oneway_port => OnePort, mutual_port => MutualPort,
-              witness_port => WitnessPort, request_only_port => ReqPort,
-              listeners => [PlainPid, OnePid, MutualPid, WitnessPid, ReqPid]}
+            State = #{certs => Certs, counter => counters:new(1, []),
+                      plain_port => PlainPort, oneway_port => OnePort, mutual_port => MutualPort,
+                      witness_port => WitnessPort, request_only_port => ReqPort,
+                      listeners => [PlainPid, OnePid, MutualPid, WitnessPid, ReqPid]},
+            warm_up(State),
+            State
     end.
+
+%% One throwaway TLS call before any case runs (#10979). It takes the one-off
+%% cost of the first connection and the first call, so that cost does not land in
+%% the first case. The result is deliberately not asserted: the cases own every
+%% assertion, and a warm-up that fails leaves them to report the real fault.
+warm_up(#{certs := Certs, oneway_port := Port} = State) ->
+    _ = (catch with_channel(State, https, Port, ssl_opts(Certs, undefined), #{}, #{},
+                            fun(Name) ->
+                                _ = wait_for(fun() -> length(up_slots(Name)) =:= 2 end,
+                                             ?WARM_TIMEOUT_MS div 25),
+                                call(Name, <<"ok">>, ?WARM_TIMEOUT_MS)
+                            end)),
+    ok.
+
+%% Every case is built here, so no case can be left on EUnit's 5 s default.
+tc(Title, Fun) ->
+    {Title, {timeout, ?CASE_TIMEOUT_S, Fun}}.
 
 cleanup({error, _}) ->
     ok;
@@ -613,8 +657,29 @@ wait_for(Fun, N) ->
     end.
 
 heartbeat(Name, Command) ->
-    yuzu_grpc_client:unary(#{<<"x-test">> => <<"t">>}, ?HEARTBEAT, #{session_id => Command}, def(),
-                           #{channel => Name, timeout => 5000}).
+    call(Name, Command, ?CALL_TIMEOUT_MS).
+
+%% A call that times out prints what the channel was doing when it gave up: the
+%% time spent, its slot rows and its last connection error. That tells a host too
+%% loaded to answer in time from a connection that never answered (#10979). The
+%% rows and the error carry no key or certificate path (failure_leaks_nothing
+%% pins the error); gun's connection options, which do, are not printed.
+call(Name, Command, Timeout) ->
+    T0 = erlang:monotonic_time(millisecond),
+    Result = yuzu_grpc_client:unary(#{<<"x-test">> => <<"t">>}, ?HEARTBEAT,
+                                    #{session_id => Command}, def(),
+                                    #{channel => Name, timeout => Timeout}),
+    case Result of
+        {error, timeout} ->
+            io:format(user, "~n~p: call on ~p timed out after ~p ms (deadline ~p ms); "
+                            "slots ~p; last_error ~p~n",
+                      [?MODULE, Name, erlang:monotonic_time(millisecond) - T0, Timeout,
+                       (catch ets:match_object(Name, {{slot, '_'}, '_', '_'})),
+                       (catch last_error(Name))]);
+        _ ->
+            ok
+    end,
+    Result.
 
 def() ->
     #{marshal => fun(M) -> agent_pb:encode_msg(M, 'yuzu.agent.v1.HeartbeatRequest') end,
