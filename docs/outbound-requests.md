@@ -18,7 +18,7 @@ is, and the rules the queue keeps.
 |---|---|
 | `pending` | queued, not yet claimed |
 | `sending` | claimed by the sender: it holds an attempt token and a claim that ends two minutes after it began |
-| `retry_wait` | not sent or not delivered; waits to be tried again (the sender moves a request here, [outbound sender](outbound-sender.md)) |
+| `retry_wait` | not sent or not delivered; waits to be tried again (the sender moves a request here, [outbound sender](outbound-sender.md)). While its outcome audit row is still owed (`audit_pending`) the sender does not claim it again; it waits until that row is stored |
 | `needs_resolution` | the outcome is unknown; the sender puts a request here, and only an operator moves it on (resolve, below). It never expires |
 | `delivered`, `dead` | finished (the sender settles a request into one of these). An operator can send a `dead` request again ([Replay and preview](#replay-and-preview)) |
 | `cancelled`, `abandoned` | finished by an operator: `cancelled` from `pending` or `retry_wait` (not being sent) or from a `dead` request that has an ordering key, `abandoned` from `needs_resolution` |
@@ -236,6 +236,14 @@ as for the caller key) and, for a request that is waiting because of its key, `b
 the earliest request ahead of it that has not ended. It is always a request of the same submitter. A
 request that is the head of its key, or that can be sent, has no `blocked_by`. Follow `blocked_by` to the
 request that needs an operator ([runbook](outbound-runbook.md#a-key-is-blocked)).
+
+A request in `retry_wait` that still owes its outcome audit row is not claimed until the row is stored
+(the sender's own write, the reconciler, or an operator's cancel or resolve, which writes it first).
+That request has no `blocked_by` of its own for this reason: the single get shows `audit_pending`, and
+the later requests of its key show it as their `blocked_by`, as they would any earlier request of the
+key. The wait is at least until the reconciler's first pass after the request has been unchanged for
+10 seconds (passes run every 30 seconds), and lasts as long as the audit store cannot take the row
+([runbook](outbound-runbook.md#an-owed-audit-row-is-holding-retries)).
 
 **Whose key it is.** The key belongs to the submitting account: a token acts as the account that minted it,
 so every token of one account shares that account's keys, and two integrations that use one account's tokens

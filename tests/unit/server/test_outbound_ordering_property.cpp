@@ -9,7 +9,11 @@
  * One schedule is a seeded random walk over the store's public writes: submit, claim (sometimes
  * with a connection held back), send intent, settle to each outcome, a crash (the claim is made
  * to expire and the store reclaims it), a settle by a former token, expiry, the operator's cancel,
- * the three resolutions and a retention pass with the database's rows aged past every window.
+ * the three resolutions, the reconciler's pass and a retention pass with the database's rows aged
+ * past every window. A settle to retry_wait leaves the attempt's outcome audit row owed: the model
+ * stores the sender's row at once (and clears the flag) in some schedules and leaves it owed in
+ * the others, where the request is not claimed again until the reconciler's step, a cancel or the
+ * final drain stores the row.
  * A model of the requests in the test is advanced with each step and compared with the table
  * after it. The safety rule is checked on every successful claim, against the model and against
  * a query of the table: every earlier request of the claimed request's connection, submitter and
@@ -111,6 +115,9 @@ struct Row {
     bool intent = false;              ///< the current claim has recorded its send intent
     std::int32_t attempt_no = 0;
     bool due = true; ///< next_attempt_at has passed
+    /// A settle to retry_wait left the attempt's outcome audit row owed and nothing has stored it:
+    /// the store does not claim the request until it is stored.
+    bool owed = false;
     bool deleted = false;
 };
 
@@ -157,11 +164,14 @@ const Row* earlier_unended(const std::vector<Row>& rows, const Row& row) {
 }
 
 /// Whether the claim may take `row`, by the rule in the header of the store: pending or
-/// retry_wait, due, its connection not held back and with no request sending, and, for a keyed
-/// request, no earlier request of its scope in a state that holds the key.
+/// retry_wait, due, not a retry_wait request that still owes its outcome audit row, its connection
+/// not held back and with no request sending, and, for a keyed request, no earlier request of its
+/// scope in a state that holds the key.
 bool claimable(const std::vector<Row>& rows, const Row& row,
                const std::vector<std::int64_t>& excluded) {
     if (row.deleted || (row.state != S::Pending && row.state != S::RetryWait) || !row.due)
+        return false;
+    if (row.state == S::RetryWait && row.owed)
         return false;
     if (std::find(excluded.begin(), excluded.end(), row.connection) != excluded.end())
         return false;
@@ -354,8 +364,8 @@ private:
 
     void one_step() {
         // Weights: submit 30, claim 18, settle 16, crash 4, stale settle 4, expiry 4, cancel 6,
-        // resolve 6, time passes 4, retention 3.
-        const std::size_t roll = rnd(95);
+        // resolve 6, time passes 4, reconciler 4, retention 3.
+        const std::size_t roll = rnd(99);
         if (roll < 30)
             step_submit();
         else if (roll < 48)
@@ -374,6 +384,8 @@ private:
             step_resolve();
         else if (roll < 92)
             step_time_passes();
+        else if (roll < 96)
+            step_reconcile();
         else
             step_retention();
     }
@@ -463,6 +475,8 @@ private:
                    "SAFETY: " + brief(rec.id) + " was claimed while " + blocking +
                        " earlier request(s) of its key in the table had not ended");
         }
+        expect(!rec.audit_owed, "SAFETY: " + brief(rec.id) +
+                                    " was claimed while it still owed its earlier attempt's row");
         expect(want.count(rec.id) == 1, "the claim took " + brief(rec.id) +
                                             ", which the model holds back (state " +
                                             std::string{state_name(row->state)} + ")");
@@ -558,7 +572,17 @@ private:
         expect(need(env_.store->settle(row->id, *row->token, spec, fence()), "settle"),
                "the settle of the current claim was refused");
         end_claim(*row, spec.to, spec.delay);
-        note("settle " + brief(row->id) + " -> " + std::string{state_name(spec.to)});
+        if (spec.to == S::RetryWait) {
+            // The settle left the attempt's row owed. In some schedules the sender stores it and
+            // clears the flag at once (the usual case); in the others the audit store is down and
+            // the request waits, owed, for the reconciler.
+            if (rnd(100) < 60)
+                clear_owed_flag(*row);
+            else
+                row->owed = true;
+        }
+        note("settle " + brief(row->id) + " -> " + std::string{state_name(spec.to)} +
+             (row->owed ? " (its outcome row is owed)" : ""));
     }
 
     void step_crash() {
@@ -619,8 +643,21 @@ private:
     /// that row. In production the sender's own write or the reconciler clears the flag, and the
     /// resolution service writes the owed row first; this model calls the store directly, so it
     /// clears the flag the same way (false from the store means nothing was owed).
-    void clear_owed_flag(const Row& row) {
+    void clear_owed_flag(Row& row) {
         (void)need(env_.store->mark_audit_written(row.id, row.attempt_no), "mark_audit_written");
+        row.owed = false;
+    }
+
+    /// The reconciler's pass: one request that owes its outcome row has it stored and its flag
+    /// cleared, so the sender may claim it again.
+    void step_reconcile() {
+        Row* row = pick_row([](const Row& r) { return r.owed; });
+        if (!row) {
+            note("reconcile: no request owes its row");
+            return;
+        }
+        clear_owed_flag(*row);
+        note("reconcile " + brief(row->id));
     }
 
     void step_cancel() {
@@ -802,7 +839,10 @@ private:
             for (Row& row : rows_) {
                 if (row.deleted)
                     continue;
-                if (row.state == S::Sending) {
+                if (row.state == S::RetryWait && row.owed) {
+                    clear_owed_flag(row);
+                    progress = true;
+                } else if (row.state == S::Sending) {
                     settle_delivered(row);
                     progress = true;
                 } else if (row.state == S::NeedsResolution) {
@@ -944,6 +984,14 @@ TEST_CASE("ordering property: the model's claim rule follows the scope of a key"
     CHECK(claimable(rows, rows[3], {}));
     // A connection held back is never claimed.
     CHECK_FALSE(claimable(rows, rows[3], {8}));
+    // A retry_wait request that owes its outcome row waits until it is stored; a pending one with
+    // the same flag does not (the store claims it).
+    rows[3].state = S::RetryWait;
+    rows[3].owed = true;
+    CHECK_FALSE(claimable(rows, rows[3], {}));
+    rows[3].state = S::Pending;
+    CHECK(claimable(rows, rows[3], {}));
+    rows[3].owed = false;
     // A request that is not due waits, and so does one behind a sending request of its connection.
     rows[3].due = false;
     CHECK_FALSE(claimable(rows, rows[3], {}));

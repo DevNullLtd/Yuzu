@@ -873,6 +873,40 @@ TEST_CASE("request store[pg]: a connection held back by the sender does not let 
     CHECK(f.column(later, "state") == "pending");
 }
 
+TEST_CASE("request store[pg]: a keyed retry_wait head that owes its outcome row holds its key, "
+          "and is not claimed itself, until the flag is cleared",
+          "[pg][outbound_request][outbound_ordering]") {
+    Fixture f;
+    const auto head = f.enqueue("head", "order-a");
+    const auto next = f.enqueue("next", "order-a");
+    const auto rec = f.claim_with_intent(head);
+    // Due again at once (no delay), with the attempt's outcome row owed.
+    REQUIRE(
+        f.store->settle(rec.id, *rec.attempt_token, settle_to(S::RetryWait, "no_effect"), fence())
+            .value());
+    REQUIRE(f.column(head, "audit_owed") == "true");
+    REQUIRE(f.column(head, "next_attempt_at <= now()") == "true");
+
+    CHECK_FALSE(f.claim().has_value());
+    CHECK(f.column(head, "attempt_no") == "1");
+    CHECK(f.column(next, "attempt_no") == "0");
+    CHECK(f.column(next, "state") == "pending");
+    // The head is what the later request waits on.
+    const auto waiting = f.store->get(next).value();
+    REQUIRE(waiting.blocked_by.has_value());
+    CHECK(*waiting.blocked_by == head);
+    CHECK(f.store->get(head).value().audit_owed);
+
+    // The row is stored: the head is claimed again, and the later request still waits for it.
+    REQUIRE(f.store->mark_audit_written(head, 1).value());
+    const auto again = f.claim_exactly(head);
+    CHECK(again.attempt_no == 2);
+    CHECK_FALSE(f.claim().has_value());
+    CHECK(f.column(next, "attempt_no") == "0");
+    f.end_by_sql(head);
+    f.claim_exactly(next);
+}
+
 TEST_CASE("request store[pg]: a request that waits on its key reaches its lifetime and ends "
           "expired; the one behind it waits on the head, not on it",
           "[pg][outbound_request][outbound_ordering]") {

@@ -4,7 +4,8 @@ and its scope, the list of states that hold a key, the retention expressions tha
 `dead` request, the operator's cancel of a keyed `dead` request, the key in the payload digest, the
 key's syntax, the sequence's cache size, the sequence's owner, its move forward at start, the
 refusal to start at the largest ordering number, the cap statement's per-submitter figure, and the
-guard that keeps a keyed position above every stored one while the server serves.
+guard that keeps a keyed position above every stored one while the server serves, and the
+claim's wait for a retry_wait request that still owes its earlier attempt's outcome audit row.
 
 Each mutant is one patch (or a few, in one file) applied to a COPY of the server sources in a fresh
 temporary directory. The sources under test (the request types, the request store, the enqueue
@@ -114,6 +115,8 @@ T_BOOT_WAIT = "request store[pg]: starting the store waits for the enqueue lock 
               "enqueue does"
 T_LARGEST = "request store[pg]: starting the store refuses a sequence or a stored position at the " \
             "largest number, and opens once it is moved off it"
+T_OWED_HEAD = "request store[pg]: a keyed retry_wait head that owes its outcome row holds its key, " \
+              "and is not claimed itself, until the flag is cleared"
 T_SUBMITTER_FIGURE = "request store[pg]: the per-submitter figure counts that submitter's own held " \
                      "rows only, and the global figure counts queued rows only"
 
@@ -247,6 +250,15 @@ MUTANTS = [
     ("12f-cap-figure-not-restricted-to-the-submitter", T_SUBMITTER_FIGURE, [
         (STORE_CPP, in_region("const std::string& cap_sql() {", FN_END, "WHERE submitter = $1 ",
                               "WHERE $1::text = $1::text "))]),
+    # 12g the claim takes a retry_wait request that still owes its earlier attempt's outcome row
+    # (the pick and its re-check): a keyed head so held is claimed, and the property test's claim
+    # of an owed request is refused
+    ("12g-claim-takes-an-owed-retry-wait-request", T_OWED_HEAD, [
+        (STORE_CPP, in_region(CLAIM, FN_END, "\"AND NOT (r.audit_owed AND r.state = 'retry_wait') \"",
+                              '""')),
+        (STORE_CPP, in_region(CLAIM, FN_END,
+                              "\"('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait') "
+                              "AND \" +", "\"('pending','retry_wait') AND \" +"))]),
     ("13-keyed-position-not-guarded-by-the-highest-stored-one", T_GUARD, [
         (STORE_CPP, in_region(ENQUEUE, FN_END,
                               '"(SELECT COALESCE(max(ordering_seq), 0) + 1 FROM '

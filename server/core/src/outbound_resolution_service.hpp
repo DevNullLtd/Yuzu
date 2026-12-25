@@ -44,10 +44,13 @@
 /// `needs_resolution` with that attempt number) gets the change made once more, because the sender
 /// set and cleared the flag in between. Anything else is refused from the fresh read (WrongState,
 /// InFlight, AttemptMismatch, or for a replay PayloadExpired when the payload was dropped). The
-/// loop does not address a request that owes its row and that the sender claims again before the
-/// row is stored. When the second change is made from a read that shows another state or attempt
-/// number than the first, the rows written after it carry `changed_from` and `changed_attempt_no`,
-/// the state and attempt that read showed (`from` and `attempt_no` stay what the first read saw).
+/// sender does not claim a `retry_wait` request while it owes its row, so no claim moves such a
+/// request before its row is stored; a `pending` request that carries the flag would be claimed,
+/// but no statement of the store leaves one (the resolve changes and replay_dead do not match a
+/// request that owes its row), so the loop does not address it. When the second change is made from
+/// a read that shows another state or attempt number than the first, the rows written after it
+/// carry `changed_from` and `changed_attempt_no`, the state and attempt that read showed (`from`
+/// and `attempt_no` stay what the first read saw).
 ///
 /// REPEAT. A repeat of an action already applied (same action on a request already in that end
 /// state, with the same attempt number) answers success with `repeat = true`, changes nothing and

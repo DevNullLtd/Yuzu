@@ -1437,7 +1437,7 @@ TEST_CASE("resolution service[pg]: each resolve of a request whose claim was los
 }
 
 TEST_CASE("resolution service[pg]: a cancel of a request that is being sent is in_flight, not "
-          "unavailable, even when an earlier attempt's row is still owed",
+          "unavailable, even when it still carries an earlier attempt's flag",
           "[pg][outbound_request][outbound_resolution]") {
     Fixture f;
     const auto id = f.enqueue("k-sending-owed");
@@ -1445,8 +1445,17 @@ TEST_CASE("resolution service[pg]: a cancel of a request that is being sent is i
     REQUIRE(f.store->record_send_intent(id, *first.attempt_token, fence()).value());
     REQUIRE(f.store->settle(id, *first.attempt_token, retry_wait_spec(), fence()).value());
     REQUIRE(f.column(id, "audit_owed") == "true");
-    // The sender claims the request for its next attempt before the first attempt's row was
-    // stored: the request is being sent and still carries the flag.
+    // The claim does not take a retry_wait request that owes its row, so a request that is being
+    // sent and still carries the first attempt's flag cannot come from the sender's own writes.
+    // The one way left is a pending request that carries the flag (a row from before the claim
+    // guard, or one edited by hand), which the claim takes: the service's branch for a request
+    // that is being sent stays reachable from it, and this case covers that branch.
+    const auto none = f.store->claim_next(fence());
+    REQUIRE(none.has_value());
+    REQUIRE_FALSE(none->has_value());
+    f.sql("UPDATE outbound_request_store.request SET state = 'pending', next_attempt_at = now() "
+          "WHERE id = '" +
+          id + "'");
     const auto second = f.claim();
     REQUIRE(second.id == id);
     REQUIRE(second.attempt_no == 2);

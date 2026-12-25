@@ -15696,6 +15696,62 @@ tests:
         eval_time: 24m
         exp_samples: []
 
+  # CASE - an oldest owed audit row older than 300 seconds on the replica that leads, for
+  # 5 minutes, fires a warning. RED if the leader leg is dropped, the threshold lowers or
+  # `for:` shortens.
+  - interval: 1m
+    name: outbound audit owed stale - older than 300 seconds on the leader for 5 minutes fires
+    input_series:
+      - series: 'yuzu_server_outbound_audit_owed_oldest_seconds{job="yuzu",instance="s1"}'
+        values: "400x20"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s1"}'
+        values: "1x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+
+  # CASE - an age of exactly 300 seconds stays quiet (the comparison is strict). RED if the
+  # threshold lowers or the comparison turns non-strict.
+  - interval: 1m
+    name: outbound audit owed stale - exactly 300 seconds stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_audit_owed_oldest_seconds{job="yuzu",instance="s1"}'
+        values: "300x20"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s1"}'
+        values: "1x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+
+  # CASE - a former leader's gauge is frozen at its last value (400). Only the current
+  # leader's value counts, and the current leader has no owed row: quiet. RED if the leader
+  # leg is dropped (the frozen value would page).
+  - interval: 1m
+    name: outbound audit owed stale - a frozen gauge on a former leader stays quiet
+    input_series:
+      - series: 'yuzu_server_outbound_audit_owed_oldest_seconds{job="yuzu",instance="s1"}'
+        values: "400x20"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s1"}'
+        values: "0x20"
+      - series: 'yuzu_server_outbound_audit_owed_oldest_seconds{job="yuzu",instance="s2"}'
+        values: "0x20"
+      - series: 'yuzu_server_leader_is_leader{job="yuzu",instance="s2"}'
+        values: "1x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundAuditOwedStale", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+
   # CASE - a retry for a refused credential fires a warning and clears after the
   # 30 minute window. RED if the reason label drifts.
   - interval: 1m

@@ -20,9 +20,18 @@ Not a meson test: it is run by hand, one C++ build at a time:
   nice -n 19 python3 <this file> --build DIR --report FILE
 
 usage: outbound_sender_mutants.py --build DIR [--source DIR] [--only SUBSTR] [--jobs N]
-                                      [--report FILE]
+                                      [--report FILE] [--baseline-only] [--check-anchors]
 --build is a configured and built meson directory whose source tree is at the commit under test.
 Exit 0 only when the baseline passes and every selected mutant is killed.
+
+  --baseline-only   build, link and run the unmodified copy, print its case count, and stop (no
+                    mutant). Run it as soon as the suite is changed, before a final run:
+                      YUZU_TEST_POSTGRES_DSN=... nice -n 19 python3 \\
+                        tests/unit/server/mutants/outbound_sender_mutants.py \\
+                        --build DIR --baseline-only --report FILE
+  --check-anchors   no build and no database: apply every patch of every mutant to the real file
+                    in memory (an anchor that is not found exactly once is an ERROR). Needs no
+                    --build.
 """
 import argparse
 import concurrent.futures
@@ -119,6 +128,53 @@ MUTANTS = [
     ("28-submitter-active-account-check-removed", "auth.cpp", [
         ('        note_lifecycle_store_failure("grant_read");\n        return std::nullopt;\n    }\n    return *active;',
          '        note_lifecycle_store_failure("grant_read");\n        return std::nullopt;\n    }\n    return true;')]),
+    # The claim does not take a retry_wait request that owes its earlier attempt's outcome row.
+    # Killed by "an owed retry_wait request is not claimed until its row is stored".
+    ("33-claim-takes-an-owed-retry-wait-request", "outbound_request_store.cpp", [
+        ("\"AND NOT (r.audit_owed AND r.state = 'retry_wait') \"", '""'),
+        ("\"('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait') AND \" +",
+         "\"('pending','retry_wait') AND \" +")]),
+    # The pick (the inner term) alone is dropped: the outer re-check refuses the picked row, so
+    # the claim answers nothing while another request is due. Killed by the same case.
+    ("33b-claim-picks-an-owed-retry-wait-request", "outbound_request_store.cpp", [
+        ("\"AND NOT (r.audit_owed AND r.state = 'retry_wait') \"", '""')]),
+    # The guard also holds a pending request that carries the flag. Killed by "a pending request
+    # is claimed whatever its audit flag says".
+    ("34-claim-holds-a-pending-request-that-owes-a-row", "outbound_request_store.cpp", [
+        ("\"AND NOT (r.audit_owed AND r.state = 'retry_wait') \"", "\"AND NOT r.audit_owed \""),
+        ("\"('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait') AND \" +",
+         "\"('pending','retry_wait') AND NOT audit_owed AND \" +")]),
+    # The guard reads the submit flag too. Killed by "an owed retry_wait request is not claimed
+    # until its row is stored" (the submit flag stays set after the row is stored).
+    ("35-claim-guard-reads-the-submit-flag", "outbound_request_store.cpp", [
+        ("\"AND NOT (r.audit_owed AND r.state = 'retry_wait') \"",
+         "\"AND NOT ((r.audit_owed OR r.submit_audit_owed) AND r.state = 'retry_wait') \""),
+        ("\"('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait') AND \" +",
+         "\"('pending','retry_wait') AND NOT ((audit_owed OR submit_audit_owed) AND state = "
+         "'retry_wait') AND \" +")]),
+    # The oldest-owed read counts a request that is being sent. Killed by "the oldest owed row is
+    # the age of the oldest owed request that is not sending".
+    ("36-oldest-owed-read-counts-a-sending-request", "outbound_request_store.cpp", [
+        ("\"0)::bigint FROM outbound_request_store.request WHERE audit_owed AND state <> 'sending'\",",
+         "\"0)::bigint FROM outbound_request_store.request WHERE audit_owed\",")]),
+    # The oldest-owed read reads the submit flag too (the enqueue sets it on every new request).
+    ("37-oldest-owed-read-counts-the-submit-flag", "outbound_request_store.cpp", [
+        ("\"0)::bigint FROM outbound_request_store.request WHERE audit_owed AND state <> 'sending'\",",
+         "\"0)::bigint FROM outbound_request_store.request WHERE (audit_owed OR submit_audit_owed) \"\n"
+         "        \"AND state <> 'sending'\",")]),
+    # The oldest-owed read answers the youngest owed row's age, not the oldest's.
+    ("38-oldest-owed-read-answers-the-youngest", "outbound_request_store.cpp", [
+        ("now() - min(updated_at)", "now() - max(updated_at)")]),
+    # The sender does not set the gauge from the read. Killed by "the oldest-owed gauge is seeded
+    # at zero, is set from the backend's read, and keeps its last value when the read fails".
+    ("39-oldest-owed-gauge-not-set-from-the-read", "outbound_sender.cpp", [
+        ("deps_.metrics->gauge(kAuditOwedOldestMetric).set(static_cast<double>(*oldest));",
+         "static_cast<void>(oldest);")]),
+    # The gauge is zeroed when the read fails, instead of keeping its last value.
+    ("40-oldest-owed-gauge-zeroed-when-the-read-fails", "outbound_sender.cpp", [
+        ("            deps_.metrics->gauge(kAuditOwedOldestMetric).set(static_cast<double>(*oldest));\n",
+         "            deps_.metrics->gauge(kAuditOwedOldestMetric).set(static_cast<double>(*oldest));\n"
+         "        else\n            deps_.metrics->gauge(kAuditOwedOldestMetric).set(0);\n")]),
 ]
 # name, old, new, check (14 or 16 of tests/test_outbound_seam_lexical.py)
 WIRING_MUTANTS = [
@@ -264,11 +320,26 @@ def wiring_mutant(name, old, new, check):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--build", required=True, type=Path)
+    ap.add_argument("--build", type=Path)
     ap.add_argument("--only", default="")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--report")
+    ap.add_argument("--baseline-only", action="store_true")
+    ap.add_argument("--check-anchors", action="store_true")
     args = ap.parse_args()
+    if args.check_anchors:
+        bad = 0
+        for name, target, patches in MUTANTS:
+            try:
+                patch((REPO / SRC / target).read_text(encoding="utf-8"), patches, name)
+                print(f"{name}: anchors found")
+            except ValueError as e:
+                bad += 1
+                print(f"{name}: ERROR {e}")
+        return 1 if bad else 0
+    if args.build is None:
+        print("--build is required")
+        return 2
     if not os.environ.get("YUZU_TEST_POSTGRES_DSN"):
         print("YUZU_TEST_POSTGRES_DSN is not set: the store mutants would survive by skipping")
         return 2
@@ -296,6 +367,8 @@ def main():
         note(f"baseline: {cases} cases, {failed} failed, {skipped} skipped")
         if failed or skipped or not cases:
             ok = False
+        elif args.baseline_only:
+            note("BASELINE ONLY: no mutant was run")
         else:
             for name, target, patches in selected:
                 try:
@@ -314,7 +387,8 @@ def main():
     if hashes() != before:
         note("ERROR: a real source file changed during the run")
         ok = False
-    scope = "PARTIAL RUN" if args.only else "ALL MUTANTS KILLED"
+    scope = ("BASELINE ONLY" if args.baseline_only
+             else "PARTIAL RUN" if args.only else "ALL MUTANTS KILLED")
     note(scope if ok else "FAILED")
     if args.report:
         Path(args.report).write_text("\n".join(lines) + "\n")

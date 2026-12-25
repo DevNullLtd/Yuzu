@@ -1544,7 +1544,14 @@ OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds 
         // fence. The check counts ANY sending row, one whose claim has expired included: its
         // sender may still be sending, so the connection is used again only once reclaim has
         // resolved it. A connection in the caller's exclusion set is never picked, so the row
-        // keeps its attempt count. The clock is now().
+        // keeps its attempt count. The clock is now(). A `retry_wait` request that still owes its
+        // earlier attempt's outcome audit row (`audit_owed`) is not picked: a claim would end in
+        // a settle that replaces the state and reason the reconciler builds that row from, so the
+        // row would be lost. It is picked once the row is stored (the sender's own write, the
+        // reconciler, or an operator action that writes it first). The guard reads `audit_owed`
+        // only, never `submit_audit_owed`. A `pending` request is picked whatever its flag says:
+        // no statement of this store leaves one owed, and a row built from `pending` is refused,
+        // so holding it would only hold it (and its key) until it expires.
         const std::string sql =
             "UPDATE outbound_request_store.request SET state = 'sending', "
             "attempt_token = gen_random_uuid(), "
@@ -1553,6 +1560,7 @@ OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds 
             "SELECT r.id FROM outbound_request_store.request r WHERE r.state IN "
             "('pending','retry_wait') AND r.next_attempt_at <= now() AND r.expires_at > now() "
             "AND r.connection_id <> ALL($2::bigint[]) "
+            "AND NOT (r.audit_owed AND r.state = 'retry_wait') "
             "AND NOT EXISTS (SELECT 1 FROM outbound_request_store.request s WHERE "
             "s.connection_id = r.connection_id AND s.state = 'sending') "
             // A keyed request waits for every earlier request of its connection, submitter and
@@ -1566,7 +1574,7 @@ OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds 
             std::string{kOrderingBlockingStatesSql} +
             "))) ORDER BY "
             "r.next_attempt_at, r.created_at LIMIT 1 FOR UPDATE OF r SKIP LOCKED) AND state IN "
-            "('pending','retry_wait') AND " +
+            "('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait') AND " +
             fence_sql(fence) + " RETURNING " + record_columns(true);
         const pg::PgResult res =
             pg::exec_params(conn, sql.c_str(),
@@ -1712,8 +1720,10 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::release_unsent(std::str
     const auto done = in_write_txn(pool_, [&](PGconn* conn, Error& fault) {
         // A request with an attempt row is never released: it may have been sent, so only a
         // settle or the reclaim ends it.
-        // When the audit flag is already set, a give-back to retry_wait keeps the stored reason
-        // (it belongs to the earlier attempt's outcome, which the reconciler still owes a row
+        // The claim does not take a `retry_wait` request that owes its row, so a claimed request
+        // carries the flag only if it was claimed from `pending` with the flag set (no statement
+        // of this store leaves a pending request so). When the flag is set, a give-back to
+        // retry_wait keeps the stored reason (the earlier outcome's, which a row is still owed
         // for); a release to dead always writes its own reason.
         const std::string sql =
             "UPDATE outbound_request_store.request r SET state = $3, outcome_reason = CASE WHEN "
@@ -1923,6 +1933,35 @@ OutboundRequestStore::Result<std::int64_t> OutboundRequestStore::count_audit_owe
         return std::unexpected(Error::DbError);
     }
     return *n;
+}
+
+OutboundRequestStore::Result<std::int64_t>
+OutboundRequestStore::oldest_audit_owed_age_seconds() const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    // The database's clock on both sides. A `sending` request is a new attempt that will set the
+    // flag itself, so it is left out, as in list_audit_owed.
+    const pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT COALESCE(GREATEST(floor(extract(epoch FROM (now() - min(updated_at)))), 0), "
+        "0)::bigint FROM outbound_request_store.request WHERE audit_owed AND state <> 'sending'",
+        std::vector<std::string>{});
+    const auto age = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1
+                         ? int_at(res, 0, 0)
+                         : std::nullopt;
+    if (!age) {
+        spdlog::error("outbound_request_store: {}", failure(res, "audit age failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    return *age;
 }
 
 OutboundRequestStore::Result<AuditOwedPage>

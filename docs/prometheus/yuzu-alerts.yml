@@ -10648,9 +10648,10 @@ groups:
       - alert: YuzuOutboundAuditOwed
         # The leader's reconcile pass runs every 30 seconds and writes the outcome audit row of a
         # request that settled; 15 minutes of an owed row means the audit store is failing. An
-        # owed row never causes a second send (a request waiting in retry_wait is still retried as
-        # usual), but the trail is incomplete. Only the replica that currently leads
-        # is read: a former leader's gauge is frozen at its last value.
+        # owed row never causes a second send, but the trail is incomplete, and a request waiting
+        # in retry_wait is not claimed again until its owed row is stored (see
+        # YuzuOutboundAuditOwedStale). Only the replica that currently leads is read: a former
+        # leader's gauge is frozen at its last value.
         expr: |
           max by (job) (
             yuzu_server_outbound_audit_owed
@@ -10665,8 +10666,36 @@ groups:
             {{ $value | printf "%.0f" }} outbound requests currently have an audit row that could
             not be written, and for at least the last 15 minutes there has been at least one.
             Check that the audit store is reachable and writable. The owed row does not cause a
-            second send; a request waiting in retry_wait is retried as usual.
+            second send, but a request waiting in retry_wait is not sent again until its owed row
+            is stored.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundAuditOwedStale
+        # The oldest request that owes its outcome audit row and is not being sent has been
+        # unchanged for more than 5 minutes, for 5 minutes. A request in retry_wait that owes its
+        # row is not claimed until the row is stored, so its retry is waiting, and a request with
+        # an ordering key holds its key meanwhile, as any earlier request of the key does. The
+        # reconciler writes the row on a pass (every 30 seconds) once the request has been
+        # unchanged for 10 seconds, so this fires when the audit store cannot take the row or the
+        # reconciler cannot build it. Only the replica that currently leads is read: a former
+        # leader's gauge is frozen at its last value.
+        expr: |
+          max by (job) (
+            yuzu_server_outbound_audit_owed_oldest_seconds
+            and on (job, instance) (yuzu_server_leader_is_leader == 1)
+          ) > 300
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "An outbound request has waited on its owed audit row ({{ $labels.job }})"
+          description: >-
+            The oldest outbound request whose outcome audit row is owed has waited
+            {{ $value | printf "%.0f" }} seconds. The retries of the affected requests are waiting
+            for that row to be stored, and a request with an ordering key holds its key meanwhile.
+            Check that the audit store is reachable and writable, then read the request views for
+            audit_pending and blocked_by.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#an-owed-audit-row-is-holding-retries"
 
       - alert: YuzuOutboundCredentialRefused
         # A credential was refused by the vendor (the connection is then held for 15 minutes) or

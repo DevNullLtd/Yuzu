@@ -136,7 +136,8 @@ Two things to know:
   `attempted` row, the sender's owed row for the earlier attempt, then your outcome row. If the owed
   row cannot be stored, nothing is changed and the call answers `503`: retry it, and if it repeats see
   [The audit trail is behind](#the-audit-trail-is-behind). A request that is `sending` is never
-  cancelled: the answer is `in_flight`, not `503`.
+  cancelled: once your `attempted` row is stored, the answer is `in_flight`, not `503` (with the audit
+  store down, the `attempted` write fails first and the answer is `503`).
 
 ## How to decide: delivered or not delivered
 
@@ -200,6 +201,12 @@ only after every earlier request of the same connection, submitter and key has e
   flight: a request in `needs_resolution` may have reached the vendor, and the vendor may still act on it
   after you resolve it and a later request is sent.
 - Two submitters' requests for one record are not ordered against each other.
+- A head in `retry_wait` that still owes its outcome audit row is not claimed until that row is stored
+  (see [An owed audit row is holding retries](#an-owed-audit-row-is-holding-retries)). It has no
+  `blocked_by`: the single get shows `audit_pending`, and the later requests of the key show it as
+  their `blocked_by`. The wait is at least until the reconciler's first pass after the request has been
+  unchanged for 10 seconds (passes run every 30 seconds), and lasts while the audit store cannot take
+  the row.
 - A request at the head of a key that is still `pending` or `retry_wait` when its lifetime ends becomes
   `expired`, never sent. That releases the key, and the next request of the key is sent at the sender's
   next pass; the lifetime the submitter chose is the bound on how long a request can hold up the ones
@@ -294,8 +301,8 @@ the vendor.
 A cancel writes its `attempted` audit row first, and the sender's owed outcome row too when the request
 still owes it, so while the audit store cannot take rows the cancel answers `503` and changes nothing.
 The `503` then comes from the audit store, not from the vendor or the request store. During such an
-outage a cancel cannot be relied on to stop a delivery, because the request may be sent before the
-audit store is back (the sender needs its own `send_intent` audit row to send, so a full outage stops
+outage a cancel cannot be relied on to stop a delivery, because a request that does not owe a row
+may be sent before the audit store is back (a `retry_wait` request that owes one is not claimed; the sender needs its own `send_intent` audit row to send, so a full outage stops
 sending as well; a partial or intermittent one may not). Restore the audit store, then cancel: see
 [The audit trail is behind](#the-audit-trail-is-behind) and the alert `YuzuOutboundAuditOwed`.
 
@@ -443,6 +450,7 @@ the detail: `GET /api/v1/outbound/requests?state=<state>` (or `list_outbound_req
 | `YuzuOutboundSubmitsRefusedQueueFull` | warning | a submit was refused as `queue_full` in the last 10 minutes | [The queue is filling](#the-queue-is-filling) |
 | `YuzuOutboundSenderStalled` | critical | work has been due for over 5 minutes and nothing was claimed in 5 minutes (for 5 minutes) | [The sender is not claiming](#the-sender-is-not-claiming) |
 | `YuzuOutboundAuditOwed` | warning | the leader has owed an outcome audit row for 15 minutes | [The audit trail is behind](#the-audit-trail-is-behind) |
+| `YuzuOutboundAuditOwedStale` | warning | the oldest owed outcome audit row (not being sent) is over 5 minutes old on the leader, for 5 minutes | [An owed audit row is holding retries](#an-owed-audit-row-is-holding-retries) |
 | `YuzuOutboundCredentialRefused` | warning | a credential was refused or could not be opened in the last 30 minutes | [A credential was refused](#a-credential-was-refused) |
 | `YuzuOutboundRetentionPassFailed` | warning | a retention pass ended `error` in the last hour | [Retention is not deleting](#retention-is-not-deleting) |
 | `YuzuOutboundRetentionDeclined` | info | a retention pass was declined by the clock guard or for want of a clock reading in the last 24 hours | [Retention is not deleting](#retention-is-not-deleting) |
@@ -574,9 +582,11 @@ when it began.
 
 - **Meaning.** A request's outcome audit row could not be stored and has been owed for 15
   minutes, so the reconciler (which retries every 30 seconds) is failing: the audit store is
-  unavailable or refusing. The owed row does not cause a second send: a request whose settle
-  left it in `retry_wait` is retried as usual, and any other request is not sent again. The audit
-  trail is incomplete until the row is written.
+  unavailable or refusing. The owed row does not cause a second send: any request that is not
+  `retry_wait` is not sent again, and a request whose settle left it in `retry_wait` is retried only
+  after its row is stored (see [An owed audit row is holding
+  retries](#an-owed-audit-row-is-holding-retries)). The audit trail is incomplete until the row is
+  written.
 - **Read.** `yuzu_server_outbound_audit_owed`, read from the leader's replica only (the gauge is
   written by the leader's sender and holds its last value on a replica that is no longer leader),
   and `yuzu_server_outbound_audit_reconciled_total{result}`.
@@ -590,9 +600,44 @@ when it began.
 - **Operator actions wait for the audit store.** While the audit store cannot take rows, `cancel`,
   `resolve` and `replay` answer `503` and change nothing, because each writes its `attempted` row first (and the
   sender's owed row, for a request that owes it). The sender is not stopped by that refusal: where
-  it can still store its own rows it keeps sending, so a cancel cannot be relied on to stop a delivery
-  in that window, and a keyed `dead` head cannot be released, so its key stays blocked. Restore the
+  it can still store its own rows it keeps sending the requests that do not owe a row (a `retry_wait`
+  request that owes its row waits, see [An owed audit row is holding
+  retries](#an-owed-audit-row-is-holding-retries)), so a cancel cannot be relied on to stop a
+  delivery in that window, and a keyed `dead` head cannot be released, so its key stays blocked. Restore the
   audit store first, then act on the requests (see [A key is blocked](#a-key-is-blocked)).
+
+### An owed audit row is holding retries
+
+`YuzuOutboundAuditOwedStale`.
+
+- **Meaning.** The oldest request whose outcome audit row is owed, and that is not being sent, has
+  been unchanged for more than 5 minutes, for 5 minutes in a row. The sender does not claim a
+  `retry_wait` request that owes its row, so the retry of such a request is waiting until the row is
+  stored, and a request with an ordering key holds its key, as any earlier request of the key does:
+  the later requests of the key wait too. Nothing is sent twice and no request is left in
+  `sending`. The reconciler normally stores the row on its first pass after the request has been
+  unchanged for 10 seconds (passes run every 30 seconds), so a wait of this length means the audit
+  store cannot take the row, or the reconciler cannot build it (see below). A request in another
+  state that owes its row (a `needs_resolution` or `dead` one, for example) raises the alert too; for
+  it only the audit row is late, and the retry wait applies to `retry_wait` requests only.
+- **Read.** `yuzu_server_outbound_audit_owed_oldest_seconds`, read from the leader's replica only:
+  the age in seconds of the oldest owed request that is not `sending` (a `pending` one is counted
+  too), 0 when there is none; if the store read fails the gauge keeps its last value. On the single
+  get of the waiting request `audit_pending` is `true`; the later requests of its key show it as
+  their `blocked_by`. Also `yuzu_server_outbound_audit_owed` and
+  `yuzu_server_outbound_audit_reconciled_total{result}`.
+- **Do.** Repair the audit store first, as in [The audit trail is
+  behind](#the-audit-trail-is-behind). When the row is stored the request is claimed at the sender's
+  next pass; nothing needs to be done to the request. A cancel or resolve of it writes the owed row
+  first, so it also waits for the audit store (`503`, nothing changed, while it is down). A replay of it
+  is refused (`wrong_state`), because only a `dead` request can be replayed.
+- **A row the reconciler cannot build.** If `yuzu_server_outbound_audit_reconciled_total{result="skipped"}`
+  rises while the audit store is healthy, the reconciler reports the request as `skipped`, with its
+  request id in the warning `request <id> has no outcome to record; skipped`, and the request stays
+  owed. The claim guard holds such a request back only when it is `retry_wait`; a `pending` one is
+  still claimed. A cancel or resolve of it answers `503` too, because the row they must write first
+  cannot be built, so a held `retry_wait` request ends `expired` at its lifetime, which releases its
+  key. Ask the server administrator.
 
 ### A credential was refused
 
@@ -794,11 +839,12 @@ and the rows of any attempt that was made).
   row written first, so the owed row is written after your `attempted` row and before your outcome row.
   The sender itself (which may only just have settled the request and not yet stored its own row) or
   the background reconciler can write the same row at the same moment, which leaves two rows for one
-  attempt. Your cancel or resolve does not wait for the reconciler's minimum age, so when the sender
+  attempt. Your cancel, resolve or replay does not wait for the reconciler's minimum age, so when the sender
   was only a moment behind, two rows are the usual result. The row your action writes is marked
   `reconciled=true`; the duplicate is over-recording, not a lost row and not a second send.
 - While the audit store cannot take rows, `cancel`, `resolve` and `replay` answer `503` and change nothing. The
-  sender is not stopped by that refusal and can keep sending while it can store its own rows, so a
+  sender is not stopped by that refusal and, while it can store its own rows, keeps sending the
+  requests that do not owe a row (a `retry_wait` request that owes its row waits), so a
   cancel cannot be relied on to stop a delivery in that window, and a keyed `dead` head cannot be
   released. Restore the audit store first (alert `YuzuOutboundAuditOwed`; see [The audit trail is
   behind](#the-audit-trail-is-behind)).
@@ -823,7 +869,16 @@ and the rows of any attempt that was made).
 - An unreleased keyed `dead` request keeps its row and variable values until an operator cancels it, and
   holds its own submitter's share of the queue cap (not the global count or byte cap); one submitter's
   unreleased keyed `dead` requests fill only that submitter's own cap.
-- A blocked key has no metric or alert of its own in this release; use the single get (`blocked_by`).
+- A key held by a `dead` or `needs_resolution` request has no metric or alert of its own in this
+  release; use the single get (`blocked_by`). A key held by a `retry_wait` request that owes its audit
+  row raises `YuzuOutboundAuditOwedStale` once the oldest owed row has been unchanged for over 5
+  minutes, for 5 minutes in a row.
+- A `retry_wait` request that owes its outcome audit row is not retried until the row is stored: at
+  least until the reconciler's first pass after it has been unchanged for 10 seconds (passes run every
+  30 seconds), and while the audit store cannot take the row. A `pending` request that already has the
+  flag set is still claimed, and its earlier attempt then gets no row of its own; no statement of the
+  store leaves a pending request owed, so this applies only to a row set that way by hand or restored with
+  the flag set. The oldest-owed-age gauge counts such a row, so the alert shows it.
 - `needs_resolution` requests hold queue capacity until an operator acts. Nothing resolves them
   automatically.
 - The MCP step-up table is data only; the approval ticket is the control for the MCP tools.

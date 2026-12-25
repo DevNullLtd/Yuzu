@@ -29,14 +29,16 @@
 /// has ended: `claim_next` skips a keyed request while an earlier one of its scope is `pending`,
 /// `sending`, `retry_wait`, `needs_resolution` or `dead` (kOrderingBlockingStatesSql). `dead` and
 /// `needs_resolution` hold the key until an operator acts; the operator's cancel releases a keyed
-/// `dead` request. The order is the `ordering_seq` the store takes from a sequence inside the
-/// enqueue transaction, while the enqueue lock is held to the commit, so a later sequence number is
-/// a later commit. The number taken is never at or below one held by a request committed when the
-/// insert ran: it is the larger of the sequence's next number and one more than the highest stored
-/// number, and the sequence is moved forward when the second was larger. Not promised: that the
-/// vendor sees requests in that order while an earlier ambiguous attempt may still be in flight.
-/// Two submitters' requests for one record are not ordered against each other (a design limit); a
-/// key is the scope of one submitter on one connection.
+/// `dead` request. A `retry_wait` request that still owes its earlier attempt's outcome audit row
+/// is not claimed until the row is stored, so a keyed one held this way holds its key like any
+/// earlier request of the key. The order is the `ordering_seq` the store takes from a sequence
+/// inside the enqueue transaction, while the enqueue lock is held to the commit, so a later
+/// sequence number is a later commit. The number taken is never at or below one held by a request
+/// committed when the insert ran: it is the larger of the sequence's next number and one more than
+/// the highest stored number, and the sequence is moved forward when the second was larger. Not
+/// promised: that the vendor sees requests in that order while an earlier ambiguous attempt may
+/// still be in flight. Two submitters' requests for one record are not ordered against each other
+/// (a design limit); a key is the scope of one submitter on one connection.
 ///
 /// Dropping a payload: the retention pass (outbound_request_retention.hpp) empties `variables` of
 /// an ended request and sets `payload_dropped_at` (migration 4), leaving every other column, the
@@ -253,7 +255,14 @@ public:
     /// `sending`, `retry_wait`, `needs_resolution` or `dead`. A request of a connection id in
     /// `excluded_connections` is never claimed, so it keeps its `attempt_no` and its place; an
     /// empty set excludes nothing. The caller names the connections it is holding work back for;
-    /// the store applies no policy of its own to them.
+    /// the store applies no policy of its own to them. A `retry_wait` request whose outcome audit
+    /// row is still owed (`audit_owed`) is not claimed until that row is stored (the sender's own
+    /// write, the reconciler, or an operator action that writes it first): a claim would end in a
+    /// settle that replaces the state and reason the row is built from. The retry therefore waits
+    /// at least until the reconciler's pass after its minimum age, and for as long as the row
+    /// cannot be stored; a keyed request held this way still holds its key. A `pending` request
+    /// is claimed whatever its flag says (no statement of this store leaves one owed). Nothing is
+    /// sent twice and no request is left `sending` by the wait.
     [[nodiscard]] Result<std::optional<RequestRecord>>
     claim_next(const LeaderFence& fence, std::chrono::seconds ttl = kClaimTtl,
                std::span<const std::int64_t> excluded_connections = {});
@@ -271,8 +280,9 @@ public:
     [[nodiscard]] Result<bool> settle(std::string_view id, std::string_view token,
                                       const SettleSpec& spec, const LeaderFence& fence);
     /// Ends a claim that sent nothing (no attempt row): `sending` to retry_wait or dead. A
-    /// give-back to retry_wait keeps the stored reason while `audit_owed` is set; dead writes its
-    /// own. false as for settle.
+    /// give-back to retry_wait keeps the stored reason while `audit_owed` is set (a claimed
+    /// request carries the flag only if it was claimed from `pending` with the flag set); dead
+    /// writes its own. false as for settle.
     [[nodiscard]] Result<bool> release_unsent(std::string_view id, std::string_view token,
                                               const ReleaseSpec& spec, const LeaderFence& fence);
     /// Stores the result of an attempt whose settle was refused as stale. Evidence only: it
@@ -292,6 +302,11 @@ public:
     [[nodiscard]] Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no);
     /// Requests whose outcome audit row is still owed (the `audit_owed` flag is set).
     [[nodiscard]] Result<std::int64_t> count_audit_owed() const;
+    /// The age in whole seconds (the database's `now()` minus `updated_at`) of the oldest request
+    /// whose outcome audit row is owed (`audit_owed`) and that is not `sending`, in any other
+    /// state (`pending` included); 0 when there is none. The submit flag is not read. A failed
+    /// read is counted as a read degrade, as for `count_audit_owed`.
+    [[nodiscard]] Result<std::int64_t> oldest_audit_owed_age_seconds() const;
     /// Up to `limit` (at most kMaxRequestPage) requests with an audit row owed (either flag),
     /// oldest first: not `sending`, and last changed at least `min_age` ago by the database's
     /// clock. Never with variables. A row the checked parser refuses is counted, not returned.

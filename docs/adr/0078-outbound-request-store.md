@@ -62,7 +62,9 @@ schema change.
     sets it in the statement that settles a request (a denial release and a reclaim to
     `needs_resolution` also set it) and clears it once that attempt's outcome audit row is stored,
     so a failed audit write after an effect never causes a second send of that request. A request
-    that settles to `retry_wait` is sent again by design. That is the sender's release, not this one.
+    that settles to `retry_wait` is sent again by design, once its row is stored: the sender does
+    not claim a `retry_wait` request that still owes its row (ADR-0079, Decision 13). That is the
+    sender's release, not this one.
 
 ## Consequences
 
