@@ -70,15 +70,17 @@ namespace yuzu::win {
 
 // UTF-8 -> UTF-16. Converts an explicit length (not NUL-terminated) so embedded
 // NULs survive and a non-NUL-terminated string_view is handled correctly. Returns
-// an empty wstring for empty or untranslatable input.
-inline std::wstring to_wide(std::string_view s) {
+// an empty wstring for empty or untranslatable input. `strict` also refuses invalid UTF-8
+// (MB_ERR_INVALID_CHARS) instead of substituting for the bad bytes.
+inline std::wstring to_wide(std::string_view s, bool strict = false) {
     if (s.empty())
         return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    const DWORD flags = strict ? MB_ERR_INVALID_CHARS : 0;
+    int len = MultiByteToWideChar(CP_UTF8, flags, s.data(), static_cast<int>(s.size()), nullptr, 0);
     if (len <= 0)
         return {};
     std::wstring ws(static_cast<size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), ws.data(), len);
+    MultiByteToWideChar(CP_UTF8, flags, s.data(), static_cast<int>(s.size()), ws.data(), len);
     return ws;
 }
 
