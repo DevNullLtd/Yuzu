@@ -393,6 +393,21 @@ TEST_CASE("open_files answer: a descriptor whose kind could not be read never ma
     CHECK(summary_of(answer(whole, filters_of({{"kind", "file"}}), hashes))[14] == "complete");
 }
 
+TEST_CASE("open_files answer: a file whose path was not judged is not hashed unless a digest filter needs it",
+          "[processes][agent]") {
+    OpenDescriptor nameless = file(3, "");
+    nameless.name = std::unexpected(yuzu::shared::FieldCause::unreadable);
+    const auto list = listing({process(10, {nameless, file(4, "/a/b")})});
+    Hashes hashes;
+    auto out = answer(list, filters_of({{"path", "/a"}}), hashes);
+    CHECK(hashes.asked == std::vector<std::uint64_t>{4}); // the unnamed file spent no hash
+    CHECK(summary_of(out)[14] == "partial");
+    CHECK(summary_of(out)[15] == "filter_unevaluated");
+    Hashes with_digest;
+    out = answer(list, filters_of({{"path", "/a"}, {"sha256", kOther}}), with_digest);
+    CHECK(with_digest.asked == std::vector<std::uint64_t>{3, 4}); // a digest can still rule it out
+}
+
 TEST_CASE("open_files answer: the sha256 filter regards regular files only", "[processes][agent]") {
     Hashes hashes;
     const auto list = listing({process(10, {file(3, "/a"), other_kind(4, DescriptorKind::socket, "socket:[1]"),
