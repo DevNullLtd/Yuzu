@@ -185,8 +185,19 @@ struct DosPath {
     bool mapped{false}; ///< a volume with a mount point matched; `text` is the path under it
 };
 
+/// Whether `text` starts with `prefix`, ignoring ASCII case: NT device names are case-insensitive.
+[[nodiscard]] inline bool starts_with_ascii_nocase(std::string_view text, std::string_view prefix) {
+    if (text.size() < prefix.size())
+        return false;
+    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+    for (std::size_t i = 0; i < prefix.size(); ++i)
+        if (lower(text[i]) != lower(prefix[i]))
+            return false;
+    return true;
+}
+
 /// `nt_path` (`\Device\HarddiskVolume3\Windows\x.dll`) under the mount point of the volume whose
-/// NT device name is its longest prefix on a component boundary, so HarddiskVolume1 never matches a
+/// NT device name is its longest prefix on a component boundary (ASCII case ignored), so HarddiskVolume1 never matches a
 /// path on HarddiskVolume10. A drive letter is preferred to a folder mount; the first of either
 /// kind wins. A path no volume names, or one whose volume has no mount point, is returned
 /// unchanged and not mapped.
@@ -195,7 +206,7 @@ struct DosPath {
     const yuzu::agent::win::VolumeFacts* best = nullptr;
     for (const auto& volume : volumes.volumes) {
         const std::string_view device = volume.device_name;
-        if (volume.unread || device.empty() || !nt_path.starts_with(device) ||
+        if (volume.unread || device.empty() || !starts_with_ascii_nocase(nt_path, device) ||
             (nt_path.size() > device.size() && nt_path[device.size()] != '\\'))
             continue;
         if (!best || device.size() > best->device_name.size())

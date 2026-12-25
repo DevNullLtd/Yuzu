@@ -176,7 +176,7 @@ build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
                            FilterVerdict::yes) {
                     verdict = FilterVerdict::yes;
                 } else if (!shown.mapped && !volume_map_complete &&
-                           shown.text.starts_with(open_files_detail::kDeviceFormPrefix)) {
+                           starts_with_ascii_nocase(shown.text, open_files_detail::kDeviceFormPrefix)) {
                     verdict = FilterVerdict::unevaluated;
                     by_map = true;
                 } else {

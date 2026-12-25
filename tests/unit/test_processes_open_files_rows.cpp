@@ -281,6 +281,10 @@ TEST_CASE("open_files rows: a device path is shown under its drive letter", "[pr
     shown = pr::dos_path("\\Device\\HarddiskVolume10\\data\\y.txt", one);
     CHECK_FALSE(shown.mapped);
     CHECK(shown.text == "\\Device\\HarddiskVolume10\\data\\y.txt");
+    // Device names are case-insensitive; the rest of the path keeps its case.
+    shown = pr::dos_path("\\device\\HARDDISKVOLUME3\\Windows\\x.dll", map);
+    CHECK(shown.mapped);
+    CHECK(shown.text == "C:\\Windows\\x.dll");
     // The volume's root.
     CHECK(pr::dos_path("\\Device\\HarddiskVolume3", map).text == "C:\\");
     CHECK(pr::dos_path("\\Device\\HarddiskVolume3\\", map).text == "C:\\");
