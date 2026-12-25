@@ -1,6 +1,7 @@
 #pragma once
 
 #include "command_outbox_store.hpp" // WS-3 3.3: OutboxEnqueueRequest / OutboxEnqueueOutcome
+#include "four_eyes_automation.hpp" // four-eyes P2: FourEyesRefusalFn
 
 /// @file schedule_runner.hpp
 /// Drives the recurring-instruction schedules that were previously dead.
@@ -136,6 +137,9 @@ public:
         ArmingCheckFn arming_check;                      // fail-closed when unset — see above
         OutboxOccurrencesFn outbox_occurrences_fn;       // #6096 ledger; fail-closed when unset
         OutboxExistsFn outbox_exists_fn;                 // #6096 ledger; fail-closed when unset
+        // Four-eyes P2: the refusal a fire of plugin.action meets while four-eyes is enforcing
+        // (four_eyes_automation.hpp). Unset = never asked; the chokepoint still refuses at send.
+        yuzu::server::FourEyesRefusalFn four_eyes_refusal;
         // #3495: lets a shutdown request stop tick() from firing further due
         // schedules once stop_requested_ flips — checked once per schedule,
         // before fire() runs, so a schedule already firing still completes
@@ -157,8 +161,8 @@ public:
     void tick();
 
     /// Called by the owner's loop on a tick it is NOT the leader for: drops every arming hold and
-    /// zeroes `yuzu_schedule_due_held` so a demoted replica does not keep reporting held work it is
-    /// no longer responsible for. Same thread as tick().
+    /// every four-eyes hold, and zeroes `yuzu_schedule_due_held` so a demoted replica does not keep
+    /// reporting held work it is no longer responsible for. Same thread as tick().
     void on_demoted();
 
 private:
@@ -176,6 +180,11 @@ private:
     // that needs no auth-store read - was starved for the whole outage. Erased on any answer and
     // pruned of ids no longer due. Touched only by the single tick thread.
     std::unordered_map<std::string, std::int64_t> arming_held_until_;
+    // Per-schedule hold on an UNKNOWN four-eyes state (four-eyes P2, F5): the schedule is not asked
+    // again until this epoch second. Separate from arming_held_until_ so yuzu_schedule_due_held and
+    // YuzuScheduleDueHeld keep meaning the auth store. Pruned, cleared on demotion and touched only
+    // by the tick thread, as the arming hold is.
+    std::unordered_map<std::string, std::int64_t> four_eyes_held_until_;
     [[nodiscard]] std::int64_t now_secs() const;
 
     // Fire one due schedule: approval gate, tracked dispatch, advance.
