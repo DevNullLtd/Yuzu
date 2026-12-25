@@ -16,6 +16,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <yuzu/metrics.hpp>
+#include <yuzu/server/server.hpp>
 
 #include "client_key_http.hpp"
 #include "pbkdf2_budget.hpp"
@@ -393,7 +394,7 @@ TEST_CASE("client key: the closed Note set and the degraded counter", "[client_k
     CHECK(labels.size() == static_cast<std::size_t>(kNoteCount));
     CHECK(std::string(to_string(Note::kCount_)) == "invalid"); // the sentinel is never labelled ok
     CHECK(labels == std::set<std::string>{"ok", "untrusted_source", "no_claim", "bad_claim",
-                                          "bad_peer"});
+                                          "bad_peer", "no_claim_reserved_peer"});
 
     yuzu::MetricsRegistry m;
     count_degraded(m, Note::kOk); // counts nothing
@@ -707,4 +708,184 @@ TEST_CASE("rate limiter: sizes and bounds are what the docs say", "[client_key][
     CHECK(RateLimiter::kMaxBuckets == (std::size_t{1} << 20));
     CHECK(RateLimiter::kStaleAfter == std::chrono::seconds(60));
     CHECK(RateLimiter::kInlinePurgeInterval == std::chrono::seconds(1));
+}
+
+// ---- reserved sources (#10879) -----------------------------------------------------------------
+
+namespace {
+TrustedProxyConfig with_reserved(std::vector<std::string> reserved,
+                                 std::vector<std::string> cidrs = {}, int count = 0) {
+    auto c = proxies(std::move(cidrs), count);
+    auto r = ReservedSources::make(reserved);
+    REQUIRE(r.has_value());
+    c.set_reserved_sources(std::move(*r));
+    return c;
+}
+const std::vector<std::string> kDefaultReserved = Config{}.auth_reserved_source_cidrs;
+
+/// The four limiters the server holds, with a tiny ordinary key ceiling and a frozen clock.
+struct Limiters {
+    FakeClock clk;
+    RateLimiter login, api, login_reserved, api_reserved;
+    explicit Limiters(int rate = 3, std::size_t cap = 4)
+        : login(rate, cap, clk.fn()), api(rate, cap, clk.fn()),
+          login_reserved(rate, kReservedMaxBuckets, clk.fn()),
+          api_reserved(rate, kReservedMaxBuckets, clk.fn()) {}
+    LimiterSet set() { return {login, api, login_reserved, api_reserved}; }
+};
+
+bool admit(Limiters& l, const TrustedProxyConfig& cfg, const char* peer, const char* xff = "",
+           bool is_login = true) {
+    return admit_rate_limit(l.set(), make_req(peer, xff), is_login, cfg).admitted;
+}
+} // namespace
+
+TEST_CASE("reserved sources: the default list is loopback", "[client_key][10879]") {
+    CHECK(kDefaultReserved == std::vector<std::string>{"127.0.0.0/8", "::1/128"});
+    const auto cfg = with_reserved(kDefaultReserved);
+    CHECK(resolve_client_key("127.0.0.1", "", cfg).reserved);
+    CHECK(resolve_client_key("127.9.9.9", "", cfg).reserved);
+    CHECK(resolve_client_key("::1", "", cfg).reserved);
+    CHECK(resolve_client_key("::ffff:127.0.0.1", "", cfg).reserved);
+    CHECK_FALSE(resolve_client_key("128.0.0.1", "", cfg).reserved);
+    CHECK_FALSE(resolve_client_key("::2", "", cfg).reserved); // same /64 as ::1, not listed
+    CHECK_FALSE(resolve_client_key("garbage", "", cfg).reserved);
+    CHECK_FALSE(resolve_client_key("127.0.0.1", "", kNone).reserved); // nothing installed
+}
+
+TEST_CASE("reserved sources: boot validation", "[client_key][10879]") {
+    CHECK(ReservedSources::make({}).value().empty());
+    CHECK(ReservedSources::make({"none"}).value().empty());
+    CHECK(ReservedSources::make({"10.1.0.0/16", "2001:db8:5::/48", "192.0.2.7"}).has_value());
+    CHECK(ReservedSources::make({"127.0.0.0/8"}).has_value()); // the loopback exception
+    for (const char* bad : {"10.0.0.0/15", "0.0.0.0/0", "::/0", "2001:db8::/47", "126.0.0.0/7", "127.0.0.0/7", "127.0.0.0/1",
+                            "::/8", "10.0.0.1/33", "example.org", "", "10.0.0.0/"}) {
+        INFO(bad);
+        CHECK_FALSE(ReservedSources::make({bad}).has_value());
+    }
+    CHECK_FALSE(ReservedSources::make({"none", "127.0.0.1"}).has_value());
+}
+
+TEST_CASE("reserved sources: the login bucket judges the resolved client", "[client_key][10879]") {
+    // A trusted proxy on this host.
+    const auto cfg = with_reserved(kDefaultReserved, {"127.0.0.1"}, 1);
+    CHECK_FALSE(resolve_client_key("127.0.0.1", "198.51.100.1", cfg).reserved);
+    CHECK(resolve_client_key("127.0.0.1", "127.0.0.1", cfg).reserved); // a local client of it
+    // A loopback claim through a proxy that is not on this host is client-written text.
+    const auto remote_proxy = with_reserved({"127.0.0.0/8", "::1/128"}, {"10.0.0.0/24"}, 1);
+    CHECK_FALSE(resolve_client_key("10.0.0.1", "127.0.0.9", remote_proxy).reserved);
+    CHECK_FALSE(resolve_client_key("10.0.0.1", "::1", remote_proxy).reserved);
+    // A direct peer outside the proxy list keeps the reservation.
+    CHECK(resolve_client_key("127.0.0.1", "", remote_proxy).reserved);
+    // Header text from a peer outside the proxy list is never read.
+    const auto spoof = resolve_client_key("203.0.113.9", "127.0.0.1", cfg);
+    CHECK_FALSE(spoof.reserved);
+    CHECK(spoof.key == "203.0.113.9");
+    // An unusable claim is unattributed and never reserved.
+    const auto bad = resolve_client_key("127.0.0.1", "garbage", cfg);
+    CHECK(bad.key == std::string(kUnattributed));
+    CHECK_FALSE(bad.reserved);
+    // No claim from a reserved trusted peer: keyed on the peer, not on `unattributed`.
+    const auto none = resolve_client_key("127.0.0.1", "", cfg);
+    CHECK(none.key == "127.0.0.1");
+    CHECK(none.reserved);
+    CHECK(none.note == Note::kNoClaimReservedPeer);
+    // The same request with the peer not reserved stays in the unattributed bucket.
+    const auto other = resolve_client_key("127.0.0.1", "", with_reserved({"none"}, {"127.0.0.1"}, 1));
+    CHECK(other.key == std::string(kUnattributed));
+    CHECK(other.note == Note::kNoClaim);
+    CHECK_FALSE(other.reserved);
+    // A management /64 is judged on the address; IPv6 keys stay /64.
+    const auto v6 = with_reserved({"2001:db8:5::/64"});
+    CHECK(resolve_client_key("2001:db8:5::9", "", v6).reserved);
+    CHECK_FALSE(resolve_client_key("2001:db8:6::9", "", v6).reserved);
+    yuzu::MetricsRegistry m;
+    count_degraded(m, Note::kNoClaimReservedPeer);
+    CHECK(m.counter("yuzu_auth_client_key_degraded_total", {{"reason", "no_claim_reserved_peer"}})
+              .value() == 1.0);
+}
+
+TEST_CASE("reserved sources: the API bucket judges the TCP peer and never reads the header",
+          "[client_key][rate_limiter][10879]") {
+    const auto cfg = with_reserved(kDefaultReserved, {"10.0.0.0/24"}, 1);
+    CHECK_FALSE(limiter_key_for(make_req("10.0.0.1", "127.0.0.1"), false, cfg).reserved);
+    CHECK_FALSE(limiter_key_for(make_req("203.0.113.9", "127.0.0.1"), false, cfg).reserved);
+    CHECK(limiter_key_for(make_req("127.0.0.1", "203.0.113.9"), false, cfg).reserved);
+    CHECK_FALSE(is_reserved_peer("10.0.0.1", cfg));
+    CHECK(is_reserved_peer("::1", cfg));
+    // The login bucket, through the same trusted proxy, does read it.
+    const auto mgmt = with_reserved({"192.0.2.0/24"}, {"10.0.0.0/24"}, 1);
+    CHECK(limiter_key_for(make_req("10.0.0.1", "192.0.2.5"), true, mgmt).reserved);
+    CHECK_FALSE(limiter_key_for(make_req("10.0.0.1", "192.0.2.5"), false, mgmt).reserved);
+}
+
+TEST_CASE("reserved sources: an unseen reserved address is admitted with the limiters at their cap",
+          "[client_key][rate_limiter][10879]") {
+    Limiters l;
+    const auto cfg = with_reserved({"10.9.0.0/24", "127.0.0.0/8"});
+    for (const bool is_login : {true, false}) {
+        INFO((is_login ? "login" : "api"));
+        RateLimiter& ordinary = is_login ? l.login : l.api;
+        // Fill the key map, then spend the overflow bucket.
+        for (int i = 0; i < 4; ++i)
+            REQUIRE(admit(l, cfg, ("198.51.100." + std::to_string(i)).c_str(), "", is_login));
+        for (int i = 0; i < 3; ++i)
+            REQUIRE(admit(l, cfg, ("198.51.100." + std::to_string(10 + i)).c_str(), "", is_login));
+        REQUIRE(ordinary.bucket_count() == 4);
+        CHECK_FALSE(admit(l, cfg, "203.0.113.50", "", is_login)); // unseen, not reserved: 429
+        // Unseen reserved addresses are served, each from its own bucket.
+        for (const char* peer : {"10.9.0.77", "127.0.0.1"}) {
+            for (int i = 0; i < 3; ++i)
+                CHECK(admit(l, cfg, peer, "", is_login));
+            CHECK_FALSE(admit(l, cfg, peer, "", is_login)); // still rate limited
+        }
+        CHECK(ordinary.bucket_count() == 4); // reserved keys never enter the ordinary map
+    }
+}
+
+TEST_CASE("reserved sources: every client loopback loosens no rate bound",
+          "[client_key][rate_limiter][10879]") {
+    // A proxy on this host with no proxy flags: every client is 127.0.0.1, all of them one
+    // reserved source. The bound is one bucket at the configured rate, as for any one source.
+    Limiters l(/*rate=*/5);
+    const auto cfg = with_reserved(kDefaultReserved);
+    for (const bool is_login : {true, false}) {
+        int admitted = 0;
+        for (int i = 0; i < 100; ++i) {
+            const auto xff = "198.51.100." + std::to_string(i);
+            if (admit(l, cfg, "127.0.0.1", xff.c_str(), is_login))
+                ++admitted;
+        }
+        CHECK(admitted == 5);
+    }
+    CHECK(l.login_reserved.bucket_count() == 1);
+    CHECK(l.api_reserved.bucket_count() == 1);
+    CHECK(l.login.bucket_count() == 0);
+    CHECK(l.api.bucket_count() == 0);
+}
+
+TEST_CASE("pbkdf2 reserved lane: two extra slots outside the cap, no other bound moves",
+          "[pbkdf2][10879]") {
+    Pbkdf2Budget b(66, 4);
+    // Everything one source can hold without the lane.
+    std::vector<Pbkdf2Budget::Slot> held;
+    for (int i = 0; i < 10; ++i)
+        if (auto s = b.try_acquire(Pbkdf2Class::kUnauthenticated, "127.0.0.1"); s.ok())
+            held.push_back(std::move(s));
+    CHECK(held.size() == 4);
+    const int before = b.in_flight();
+    {
+        auto one = b.try_acquire(Pbkdf2Class::kReserved);
+        auto two = b.try_acquire(Pbkdf2Class::kReserved);
+        CHECK(one.ok());
+        CHECK(two.ok());
+        auto three = b.try_acquire(Pbkdf2Class::kReserved);
+        CHECK_FALSE(three.ok());
+        CHECK(three.refusal() == Pbkdf2Refusal::kClassFull);
+        CHECK(b.in_flight() == before);
+        CHECK(b.break_glass_cap() == 4);
+        CHECK(b.unauthenticated_cap() == 31);
+    }
+    CHECK(b.try_acquire(Pbkdf2Class::kReserved).ok()); // released
+    CHECK(b.in_flight() == before);
 }

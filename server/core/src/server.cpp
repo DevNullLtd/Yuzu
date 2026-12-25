@@ -746,6 +746,8 @@ public:
           agent_service_(registry_, event_bus_, cfg_.tls_enabled && !cfg_.tls_ca_cert.empty(),
                          auth_mgr, auto_approve_, metrics_, cfg_.gateway_mode),
           api_rate_limiter_(cfg_.rate_limit), login_rate_limiter_(cfg_.login_rate_limit),
+          reserved_api_rate_limiter_(cfg_.rate_limit, client_key::kReservedMaxBuckets),
+          reserved_login_rate_limiter_(cfg_.login_rate_limit, client_key::kReservedMaxBuckets),
           principal_quota_(PrincipalQuotaConfig{.max_concurrency = cfg_.principal_max_concurrency,
                                                  .rate_per_second = cfg_.principal_rate_limit,
                                                  .burst = 2.0 * cfg_.principal_rate_limit}) {
@@ -1202,24 +1204,29 @@ public:
                           "the peer is not one, its header was ignored; no_claim / bad_claim = a "
                           "trusted proxy sent no usable X-Forwarded-For entry, so the request is "
                           "in the shared unattributed bucket; bad_peer = the peer is not an IP "
-                          "literal). Never labelled by the key itself",
+                          "literal; no_claim_reserved_peer = a trusted proxy address that is "
+                          "also a reserved source sent no header, keyed on that address). Never "
+                          "labelled by the key itself",
                           "counter");
-        for (const char* reason : {"untrusted_source", "no_claim", "bad_claim", "bad_peer"})
+        for (const char* reason : {"untrusted_source", "no_claim", "bad_claim", "bad_peer",
+                                   "no_claim_reserved_peer"})
             metrics_.counter("yuzu_auth_client_key_degraded_total", {{"reason", reason}});
         metrics_.describe("yuzu_rate_limiter_overflow_total",
                           "Requests from a NEW key that arrived while a per-address rate limiter "
                           "held its maximum number of keys, so they shared ONE overflow bucket "
-                          "(label limiter: login or api). A sustained rate means a many-address "
+                          "(label limiter: login or api, and login_reserved or api_reserved "
+                          "for the reserved-source instances). A sustained rate means a many-address "
                           "flood on this replica. Never labelled by the key",
                           "counter");
-        for (const char* limiter : {"login", "api"})
+        for (const char* limiter : {"login", "api", "login_reserved", "api_reserved"})
             metrics_.counter("yuzu_rate_limiter_overflow_total", {{"limiter", limiter}});
         metrics_.describe("yuzu_auth_pbkdf2_budget_in_flight_peak",
-                          "Peak password-hash (PBKDF2) slots in use since the previous periodic sweep",
+                          "Peak password-hash (PBKDF2) slots in use since the previous periodic sweep; "
+                          "excludes the 2 reserved-source slots",
                           "gauge");
         metrics_.describe("yuzu_auth_pbkdf2_budget_break_glass_lane",
                           "Concurrent break-glass password attempts allowed (one per source "
-                          "address): min(4, cap/4)",
+                          "address): min(4, cap/4); reserved sources also use 2 slots outside it",
                           "gauge");
         metrics_.describe("yuzu_auth_pbkdf2_budget_capacity",
                           "Process-wide cap on concurrent password-hash (PBKDF2) work", "gauge");
@@ -11748,7 +11755,11 @@ public:
                 // API limiter's purge.
                 for (const auto& [name, lim] :
                      {std::pair<const char*, RateLimiter*>{"login", &login_rate_limiter_},
-                      std::pair<const char*, RateLimiter*>{"api", &api_rate_limiter_}}) {
+                      std::pair<const char*, RateLimiter*>{"api", &api_rate_limiter_},
+                      std::pair<const char*, RateLimiter*>{"login_reserved",
+                                                           &reserved_login_rate_limiter_},
+                      std::pair<const char*, RateLimiter*>{"api_reserved",
+                                                           &reserved_api_rate_limiter_}}) {
                     try {
                         lim->purge_stale();
                         const auto over = lim->take_overflow_count();
@@ -11762,7 +11773,7 @@ public:
                                          "from new keys shared ONE overflow bucket in the last "
                                          "tick (429 once it is spent). Likely a many-address "
                                          "flood; this replica only.",
-                                         name, RateLimiter::kMaxBuckets, over);
+                                         name, lim->max_buckets(), over);
                         }
                     } catch (const std::exception& e) {
                         spdlog::warn("rate limiter sweep failed ({}): {}", name, e.what());
@@ -18547,8 +18558,14 @@ private:
                                                            cfg_.auth_trusted_proxy_count);
             if (!tp.has_value())
                 throw std::logic_error("Invalid login client-key configuration: " + tp.error());
+            auto reserved =
+                client_key::ReservedSources::make(cfg_.auth_reserved_source_cidrs);
+            if (!reserved.has_value())
+                throw std::logic_error("Invalid login client-key configuration: " +
+                                       reserved.error());
+            tp->set_reserved_sources(std::move(*reserved));
             client_key_cfg_ = *tp;
-            client_key::log_client_key_posture(client_key_cfg_);
+            client_key::log_client_key_posture(client_key_cfg_, cfg_.auth_lockout_threshold > 0);
             if (auth_routes_)
                 auth_routes_->set_client_key_config(*tp);
         }
@@ -18609,6 +18626,10 @@ private:
         web_server_->set_pre_routing_handler([this](const httplib::Request& req,
                                                     httplib::Response& res)
                                                  -> httplib::Server::HandlerResponse {
+            // #10879: the two ordinary limiters and the two only reserved sources use.
+            const client_key::LimiterSet rate_limiters{login_rate_limiter_, api_rate_limiter_,
+                                                       reserved_login_rate_limiter_,
+                                                       reserved_api_rate_limiter_};
             // Per-principal quota (PR 4.4) — defensive reset at the TOP of
             // pre-routing. httplib's worker-thread affinity means a QuotaSlot
             // stashed in tls_quota_slot() on this thread by a PRIOR request is
@@ -19065,7 +19086,11 @@ private:
             // path, and a bricked orchestrator hides the misconfiguration the
             // guard exists to surface. Every other path rejects below.
             if (yuzu::server::health::is_probe_path(req.path)) {
-                if (!yuzu::server::health::admit_probe_request(api_rate_limiter_, req, res))
+                if (!yuzu::server::health::admit_probe_request(
+                        client_key::limiter_for(
+                            rate_limiters, false,
+                            client_key::is_reserved_peer(req.remote_addr, client_key_cfg_)),
+                        req, res))
                     return httplib::Server::HandlerResponse::Handled;
                 if (enforce_pre_auth_body_cap())
                     return httplib::Server::HandlerResponse::Handled;
@@ -19157,16 +19182,15 @@ private:
             is_login = is_login ||
                        (req.method == "POST" && req.path.starts_with("/api/v1/users/") &&
                         req.path.ends_with("/password"));
-            auto& limiter = is_login ? login_rate_limiter_ : api_rate_limiter_;
             // #8307: the LOGIN bucket is keyed on the resolved client (the same helper and
             // config as AuthRoutes::acquire_pbkdf2, so the limiter and the PBKDF2 budget agree
             // on who a client is); the API bucket is the TCP peer.
-            // ONE function (client_key_http.hpp) decides the key for both buckets, so the unit
-            // tests exercise exactly this glue: the resolved key for the LOGIN bucket, the pure
-            // /64 canonicaliser (no trust logic, no header) for the API bucket.
-            const auto limiter_key = client_key::limiter_key_for(req, is_login, client_key_cfg_);
-            client_key::count_degraded(metrics_, limiter_key.note);
-            if (!limiter.allow(limiter_key.key)) {
+            // ONE function (client_key_http.hpp) decides the key and, for a reserved source
+            // (#10879), the reserved limiter instance, so the unit tests exercise exactly this.
+            const auto admission =
+                client_key::admit_rate_limit(rate_limiters, req, is_login, client_key_cfg_);
+            client_key::count_degraded(metrics_, admission.key.note);
+            if (!admission.admitted) {
                 write_rate_limited_response(res);
                 return httplib::Server::HandlerResponse::Handled;
             }
@@ -21559,21 +21583,43 @@ private:
                                       "continuing");
                     }
                 }
-                // Outbound request retention (PR 1.10): ended requests 30 days after they ended,
-                // then their dedup tombstones 30 days after the row went. Hourly, on its own tick
-                // constant. Each drain repeats a pass that deleted a full cap, at most
-                // kPruneDrainPasses times; any other result (under the cap, a decline, an error)
-                // ends it until the next hour. ReplicaSafe, no leader_gate call: the guard's
+                // Outbound request retention: the variables of an ended request are dropped 30
+                // days after it ended, the row and its attempt records are deleted 180 days after
+                // it ended, then its dedup tombstone is deleted 30 days after the row went.
+                // Hourly, on its own tick constant, in that order (payload, request, tombstone).
+                // Each drain repeats a pass that changed a full cap and ends at the first of: a
+                // result that is not a full cap (under the cap, a decline, an error), a stop
+                // request, kPruneDrainPasses statements, or kPruneDrainBudget spent, counted on a
+                // steady clock from the drain's own first statement. What a drain leaves is
+                // taken on the next hour. ReplicaSafe, no leader_gate call: the guard's
                 // advisory lock lets one replica win a tick. stop() joins this thread before it
-                // resets the retention object, and a stop request ends a drain.
+                // resets the retention object.
                 constexpr int kOutboundRetentionPruneEveryNTicks = 60; // ~1h at 60s/tick
                 if (outbound_request_retention_ &&
                     !stop_requested_.load(std::memory_order_acquire) &&
                     tick % kOutboundRetentionPruneEveryNTicks == 1) {
                     try {
                         YUZU_ASSERT_BACKGROUND_JOB("outbound_request_store.run_retention_prune");
-                        for (int drain = 0; drain < outbound::kPruneDrainPasses &&
-                                            !stop_requested_.load(std::memory_order_acquire);
+                        const auto payload_drain_start = std::chrono::steady_clock::now();
+                        for (int drain = 0;
+                             drain < outbound::kPruneDrainPasses &&
+                             !stop_requested_.load(std::memory_order_acquire) &&
+                             !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
+                                                           payload_drain_start);
+                             ++drain) {
+                            const int dropped = outbound_request_retention_->run_payload_pass();
+                            if (dropped < 0)
+                                spdlog::warn("outbound payload drop did not run (store not open "
+                                             "or the pass failed); retrying next hour");
+                            if (dropped != outbound::kPayloadDropCapPerPass)
+                                break;
+                        }
+                        const auto request_drain_start = std::chrono::steady_clock::now();
+                        for (int drain = 0;
+                             drain < outbound::kPruneDrainPasses &&
+                             !stop_requested_.load(std::memory_order_acquire) &&
+                             !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
+                                                           request_drain_start);
                              ++drain) {
                             const int pruned = outbound_request_retention_->run_request_pass();
                             if (pruned < 0)
@@ -21582,8 +21628,15 @@ private:
                             if (pruned != outbound::kRowPruneCapPerPass)
                                 break;
                         }
-                        for (int drain = 0; drain < outbound::kPruneDrainPasses &&
-                                            !stop_requested_.load(std::memory_order_acquire);
+                        // The store's depth gauges are read once per drain, here, when the
+                        // drain deleted rows.
+                        outbound_request_retention_->finish_request_drain();
+                        const auto tombstone_drain_start = std::chrono::steady_clock::now();
+                        for (int drain = 0;
+                             drain < outbound::kPruneDrainPasses &&
+                             !stop_requested_.load(std::memory_order_acquire) &&
+                             !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
+                                                           tombstone_drain_start);
                              ++drain) {
                             const int pruned = outbound_request_retention_->run_tombstone_pass();
                             if (pruned < 0)
@@ -22921,7 +22974,8 @@ private:
                         }
 
                         // 2g2) outbound liveness gauges (PR 1.9, PR 1.12): the depth and byte
-                        // gauges, the needs_resolution count and oldest age, and the oldest due
+                        // gauges, the needs_resolution count and oldest age, the count of ended
+                        // requests whose variables are overdue for removal, and the oldest due
                         // age, all read-only and set on this replica only (a gauge, no write, no
                         // claim). Every operator action refreshes some of them too; this keeps
                         // them current while nothing changes. ~30 seconds at 2s/tick.
@@ -29804,6 +29858,9 @@ private:
     // Rate limiting
     RateLimiter api_rate_limiter_;
     RateLimiter login_rate_limiter_;
+    // #10879: used only by reserved sources (client_key_cfg_.reserved_sources()).
+    RateLimiter reserved_api_rate_limiter_;
+    RateLimiter reserved_login_rate_limiter_;
     // #8307: boot-validated trusted-proxy config for the login client key (default: none).
     client_key::TrustedProxyConfig client_key_cfg_;
 
