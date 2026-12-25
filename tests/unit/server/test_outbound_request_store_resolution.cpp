@@ -972,21 +972,32 @@ TEST_CASE("request store[pg]: two replays of one dead request race and one wins"
     Fixture f(24);
     const auto id = f.enqueue_ordered("k-replay-race", "order-r", 7);
     f.make_dead(id);
-    std::atomic<int> start{0};
     std::atomic<int> applied{0};
-    std::vector<std::thread> threads;
-    for (int t = 0; t < 4; ++t) {
-        threads.emplace_back([&] {
-            while (start.load() == 0)
-                std::this_thread::yield();
-            const auto out = f.store->replay_dead(id, 1, kDefaultTtl);
-            if (out && out->applied)
-                applied.fetch_add(1);
-        });
+    {
+        // Leaving this scope, also by an exception from a later thread launch, opens the gate and
+        // then joins, so no thread is left spinning or destroyed while joinable.
+        struct Gate {
+            std::atomic<bool> open{false};
+            std::vector<std::thread> threads;
+            Gate() = default;
+            Gate(const Gate&) = delete;
+            Gate& operator=(const Gate&) = delete;
+            ~Gate() {
+                open.store(true);
+                for (auto& thread : threads)
+                    thread.join();
+            }
+        } gate;
+        for (int t = 0; t < 4; ++t) {
+            gate.threads.emplace_back([&] {
+                while (!gate.open.load())
+                    std::this_thread::yield();
+                const auto out = f.store->replay_dead(id, 1, kDefaultTtl);
+                if (out && out->applied)
+                    applied.fetch_add(1);
+            });
+        }
     }
-    start.store(1);
-    for (auto& t : threads)
-        t.join();
     CHECK(applied.load() == 1);
     CHECK(f.column(id, "state") == "pending");
     CHECK(f.column(id, "generation") == "2");
