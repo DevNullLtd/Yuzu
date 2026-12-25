@@ -1158,7 +1158,9 @@ TEST_CASE("guardian baseline mcp: if_match applies on a match and refuses a stal
         }
     }
     SECTION("a stale token is refused before the attempted row and changes nothing") {
-        REQUIRE(t.baselines->rename_baseline(id, std::nullopt, std::string{"theirs"}, "bob")
+        REQUIRE(t.baselines
+                    ->update_baseline_atomic(id, std::nullopt, std::string{"theirs"}, "bob",
+                                             std::nullopt)
                     .has_value());
         t.clear_audit();
         const json r = t.call("update_guardian_baseline",
@@ -1176,7 +1178,9 @@ TEST_CASE("guardian baseline mcp: if_match applies on a match and refuses a stal
     }
     SECTION("a change that lands after the attempted row is caught by the write") {
         t.after_attempt = [&] {
-            REQUIRE(t.baselines->rename_baseline(id, std::nullopt, std::string{"theirs"}, "bob")
+            REQUIRE(t.baselines
+                        ->update_baseline_atomic(id, std::nullopt, std::string{"theirs"}, "bob",
+                                                 std::nullopt)
                         .has_value());
             t.after_attempt = nullptr;
         };
@@ -1191,7 +1195,9 @@ TEST_CASE("guardian baseline mcp: if_match applies on a match and refuses a stal
     }
     SECTION("without if_match the later write wins") {
         t.after_attempt = [&] {
-            REQUIRE(t.baselines->rename_baseline(id, std::nullopt, std::string{"theirs"}, "bob")
+            REQUIRE(t.baselines
+                        ->update_baseline_atomic(id, std::nullopt, std::string{"theirs"}, "bob",
+                                                 std::nullopt)
                         .has_value());
             t.after_attempt = nullptr;
         };

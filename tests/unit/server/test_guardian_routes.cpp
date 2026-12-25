@@ -3646,7 +3646,8 @@ constexpr const char* kBaselineChangedText =
 // and the version token with them.
 void change_baseline_elsewhere(Harness& h, const std::string& id, const std::string& name,
                                const std::vector<std::string>& members) {
-    REQUIRE(h.baselines->rename_baseline(id, name, std::nullopt, "other-writer"));
+    REQUIRE(
+        h.baselines->update_baseline_atomic(id, name, std::nullopt, "other-writer", std::nullopt));
     REQUIRE(h.baselines->set_members(id, members));
 }
 } // namespace
@@ -3726,8 +3727,9 @@ TEST_CASE("baseline update (fragment): a token that goes stale between the read 
     h.on_auth_call = [&](int n) {
         if (n == 2 && !moved) { // the update's own actor look-up: after its read, before its write
             moved = true;
-            renamed = h.baselines->rename_baseline("bl1", "Interleaved", std::nullopt,
-                                                   "other-writer")
+            renamed = h.baselines
+                          ->update_baseline_atomic("bl1", "Interleaved", std::nullopt,
+                                                   "other-writer", std::nullopt)
                           .has_value();
         }
     };

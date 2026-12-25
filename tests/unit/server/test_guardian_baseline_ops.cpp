@@ -936,7 +936,9 @@ TEST_CASE("update_baseline: an update that sends no name leaves the name column 
     // sends no name, so it writes no name column.
     auto d = h.deps();
     d.attempt_fn = [&]() {
-        REQUIRE(h.baselines->rename_baseline(id, std::string{"Other"}, std::nullopt, "bob")
+        REQUIRE(h.baselines
+                    ->update_baseline_atomic(id, std::string{"Other"}, std::nullopt, "bob",
+                                             std::nullopt)
                     .has_value());
         return true;
     };
@@ -962,7 +964,9 @@ TEST_CASE("update_baseline: prev_name is the name the row held at write time, wi
     const auto id = h.seed_baseline("Old");
     auto d = h.deps();
     d.attempt_fn = [&]() {
-        REQUIRE(h.baselines->rename_baseline(id, std::string{"Other"}, std::nullopt, "bob")
+        REQUIRE(h.baselines
+                    ->update_baseline_atomic(id, std::string{"Other"}, std::nullopt, "bob",
+                                             std::nullopt)
                     .has_value());
         return true;
     };
@@ -984,7 +988,9 @@ TEST_CASE("update_baseline: a name that was never sent cannot collide with anoth
     // An update that sends only a description writes no name, so it cannot conflict.
     auto d = h.deps();
     d.attempt_fn = [&]() {
-        REQUIRE(h.baselines->rename_baseline(id, std::string{"Moved"}, std::nullopt, "bob")
+        REQUIRE(h.baselines
+                    ->update_baseline_atomic(id, std::string{"Moved"}, std::nullopt, "bob",
+                                             std::nullopt)
                     .has_value());
         h.seed_baseline("Old");
         return true;
@@ -1093,7 +1099,9 @@ TEST_CASE("update_baseline: the compare is part of the first write, so a change 
     auto d = h.deps();
     d.attempt_fn = [&]() {
         h.events.push_back("attempt");
-        REQUIRE(h.baselines->rename_baseline(id, std::nullopt, std::string{"theirs"}, "bob")
+        REQUIRE(h.baselines
+                    ->update_baseline_atomic(id, std::nullopt, std::string{"theirs"}, "bob",
+                                             std::nullopt)
                     .has_value());
         return true;
     };
@@ -1116,7 +1124,9 @@ TEST_CASE("update_baseline: without If-Match the later write wins and keeps the 
     const auto id = h.seed_baseline("Old");
     auto d = h.deps();
     d.attempt_fn = [&]() {
-        REQUIRE(h.baselines->rename_baseline(id, std::nullopt, std::string{"theirs"}, "bob")
+        REQUIRE(h.baselines
+                    ->update_baseline_atomic(id, std::nullopt, std::string{"theirs"}, "bob",
+                                             std::nullopt)
                     .has_value());
         return true;
     };
@@ -1399,7 +1409,8 @@ TEST_CASE("the store's own refusal texts classify the way the operations read th
     h.seed_baseline("B");
     // Each store error string the update path can meet, produced by the store itself.
     SECTION("unknown id") {
-        auto rn = h.baselines->rename_baseline("ffffffffffff", std::string{"x"}, std::nullopt, "u");
+        auto rn = h.baselines->update_baseline_atomic("ffffffffffff", std::string{"x"},
+                                                      std::nullopt, "u", std::nullopt);
         REQUIRE_FALSE(rn.has_value());
         CHECK(rn.error().starts_with(kBaselineRowGonePrefix));
         auto ms = h.baselines->set_members("ffffffffffff", {});
@@ -1411,13 +1422,15 @@ TEST_CASE("the store's own refusal texts classify the way the operations read th
         CHECK(h.baselines->delete_baseline("ffffffffffff").error().starts_with(kBaselineRowGonePrefix));
     }
     SECTION("name collision") {
-        auto rn = h.baselines->rename_baseline(id, std::string{"B"}, std::nullopt, "u");
+        auto rn = h.baselines->update_baseline_atomic(id, std::string{"B"}, std::nullopt, "u",
+                                                      std::nullopt);
         REQUIRE_FALSE(rn.has_value());
         CHECK(is_conflict_error(rn.error()));
     }
     SECTION("stale token") {
-        auto rn = h.baselines->rename_baseline(id, std::string{"C"}, std::nullopt, "u",
-                                               h.baselines->get_baseline(id)->updated_at + 5);
+        auto rn = h.baselines->update_baseline_atomic(
+            id, std::string{"C"}, std::nullopt, "u", std::nullopt,
+            h.baselines->get_baseline(id)->updated_at + 5);
         REQUIRE_FALSE(rn.has_value());
         CHECK(rn.error().starts_with(kBaselineStalePrefix));
         CHECK_FALSE(is_conflict_error(rn.error()));

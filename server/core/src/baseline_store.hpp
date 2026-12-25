@@ -210,20 +210,9 @@ public:
     // a chosen state (a stored snapshot of any text, a lifecycle).
     std::expected<void, std::string> update_baseline(const Baseline& b);
     // Narrow writers: each writes only the columns its action owns. update_baseline above
-    // writes every scalar column; these two write a fixed subset.
+    // writes every scalar column; update_baseline_atomic and mark_deployed write a fixed subset.
     //
-    // rename_baseline writes `updated_by` and `updated_at`, plus `name` and `description` when
-    // each is given (nullopt leaves the stored column alone). It never touches lifecycle,
-    // deployed_snapshot, deployed_by or deployed_at. An empty name, an unknown id
-    // (kBaselineRowGonePrefix error) and a name collision (kConflictPrefix error) behave as in
-    // update_baseline, and a committed rename fires the mutation hook. `updated_at` moves strictly
-    // forward on every write of this store, so it is a version token: when `expected_updated_at`
-    // is set the write happens only if the row still carries it (compared in the same statement),
-    // and a row that has moved on is a kBaselineStalePrefix error with nothing written.
-    std::expected<void, std::string>
-    rename_baseline(const std::string& baseline_id, const std::optional<std::string>& name,
-                    const std::optional<std::string>& description, const std::string& updated_by,
-                    std::optional<std::int64_t> expected_updated_at = std::nullopt);
+    // `updated_at` moves strictly forward on every write of this store, so it is a version token.
     // update_baseline_atomic is the Baseline update's one write: in ONE transaction on one
     // lease it (1) locks the row and reads the name it holds at that moment, (2) refuses a stale
     // `expected_updated_at` (when set) against the locked row, (3) updates `updated_by`,
@@ -237,8 +226,9 @@ public:
     // transaction that reached its commit and did not confirm it is a
     // kBaselineOutcomeUnconfirmedPrefix error: the row may or may not carry the change. It never
     // touches lifecycle or the deploy columns. The mutation hook fires after the commit only when
-    // the row is deployed (a draft's edit changes nothing an agent enforces). `updated_at` is whole epoch seconds and moves strictly forward on every
-    // write (`GREATEST(now, old + 1)`), so two writes in one second still carry different tokens.
+    // the row is deployed (a draft's edit changes nothing an agent enforces). `updated_at` is whole
+    // epoch seconds and moves strictly forward on every write (`GREATEST(now, old + 1)`), so two
+    // writes in one second still carry different tokens.
     struct AtomicUpdateResult {
         std::int64_t updated_at{0};
         bool deployed{false};
@@ -261,14 +251,14 @@ public:
     // rows. Unknown id is a non-conflict error.
     std::expected<void, std::string> delete_baseline(const std::string& baseline_id);
 
-    /// Post-mutation hook (#5513). Called by update_baseline, rename_baseline, mark_deployed,
-    /// delete_baseline and a deployed create_baseline after the change COMMITTED and the pool
-    /// lease was released: a deploy writes the new `deployed_snapshot`, a delete tears the
+    /// Post-mutation hook (#5513). Called by update_baseline, update_baseline_atomic,
+    /// mark_deployed, delete_baseline and a deployed create_baseline after the change COMMITTED and
+    /// the pool lease was released: a deploy writes the new `deployed_snapshot`, a delete tears the
     /// Baseline down, and either changes the deployed member set the heartbeat reconcile pushes.
     /// The hook exists so a reconcile that is already running can be told BEFORE the caller's own
     /// policy-generation bump (a separate lease, up to its write timeout) and fan-out run.
-    /// update_baseline, rename_baseline and delete_baseline fire on every committed change
-    /// (the store does not read the old row, and an extra invalidation only costs a reload).
+    /// update_baseline and delete_baseline fire on every committed change (the store does not
+    /// read the old row, and an extra invalidation only costs a reload).
     /// update_baseline_atomic, the one write behind the REST, MCP and dashboard updates, fires
     /// only when the row it wrote is deployed: a draft's edit changes nothing an agent enforces.
     /// Contract: called on the MUTATING thread with no pool lease held; must be cheap and

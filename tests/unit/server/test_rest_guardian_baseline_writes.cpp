@@ -1135,7 +1135,9 @@ TEST_CASE("baseline REST update: a change that lands after the read is caught by
     const auto token = h.token_of(id);
     // The window between the route's read and its first write: another editor lands a change.
     h.after_attempt = [&] {
-        REQUIRE(h.baselines->rename_baseline(id, std::nullopt, std::string{"theirs"}, "bob")
+        REQUIRE(h.baselines
+                    ->update_baseline_atomic(id, std::nullopt, std::string{"theirs"}, "bob",
+                                             std::nullopt)
                     .has_value());
         h.after_attempt = nullptr;
     };
@@ -1154,7 +1156,9 @@ TEST_CASE("baseline REST update: without If-Match the later write wins and the o
     Harness h;
     const auto id = h.seed_baseline("B");
     h.after_attempt = [&] {
-        REQUIRE(h.baselines->rename_baseline(id, std::nullopt, std::string{"theirs"}, "bob")
+        REQUIRE(h.baselines
+                    ->update_baseline_atomic(id, std::nullopt, std::string{"theirs"}, "bob",
+                                             std::nullopt)
                     .has_value());
         h.after_attempt = nullptr;
     };
