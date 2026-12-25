@@ -10691,10 +10691,10 @@ groups:
           summary: "An outbound request has waited on its owed audit row ({{ $labels.job }})"
           description: >-
             The oldest outbound request whose outcome audit row is owed has waited
-            {{ $value | printf "%.0f" }} seconds. The retries of the affected requests are waiting
-            for that row to be stored, and a request with an ordering key holds its key meanwhile.
-            Check that the audit store is reachable and writable, then read the request views for
-            audit_pending and blocked_by.
+            {{ $value | printf "%.0f" }} seconds. An owed request in retry_wait waits for that row
+            before it is retried, and a request with an ordering key holds its key meanwhile; the
+            runbook covers the other states. Check that the audit store is reachable and writable,
+            then read the request views for audit_pending and blocked_by.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#an-owed-audit-row-is-holding-retries"
 
       - alert: YuzuOutboundCredentialRefused
