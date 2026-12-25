@@ -579,18 +579,20 @@ when it began.
   a pass runs every 30 seconds, about 200 rows a minute. After an audit store outage that left
   many owed requests, the retries of the last of them wait for that long even once the audit store
   is healthy again; the age gauge falls as the backlog drains.
-- **A row the reconciler cannot build.** If `yuzu_server_outbound_audit_reconciled_total{result="skipped"}`
-  rises while the audit store is healthy, the reconciler reports the request as `skipped`, with its
-  request id in the warning `request <id> has no outcome to record; skipped`, and the request stays
-  owed. This arises only from a hand edit of the database or a restore that breaks the schema:
-  no operation of the server produces such a row. The reconciler skips it on every pass and it stays
+- **A row the reconciler cannot build.** If
+  `yuzu_server_outbound_audit_reconciled_total{result="skipped"}` rises while the audit store is
+  healthy, the reconciler counts the request as `skipped` and the request stays owed. When its
+  stored columns give no outcome to record, the warning `request <id> has no outcome to record;
+  skipped` names it; a row the checked parser refuses is logged by the store without its request id.
+  This arises only from a hand edit of the database or a restore that breaks the schema: no
+  operation of the server produces such a row. The reconciler skips it on every pass and it stays
   among the first rows of its page, so 100 or more of them stop the reconciler storing any other
   owed row. Every owed `retry_wait` request then waits for its row until it expires, and its
   ordering key stays held until then. The skipped counter rises on every pass, the reconciler's
-  warning names a request it cannot build, and the oldest-owed gauge and
-  `YuzuOutboundAuditOwedStale` show the wait. The claim guard holds such a request back only when
-  it is `retry_wait`; a `pending` one is still claimed and clears itself (below). A cancel or
-  resolve of it answers `503` too, because the row they must write first cannot be built, so a held
+  warning names each such request whose columns give no outcome, and the oldest-owed gauge and
+  `YuzuOutboundAuditOwedStale` show the wait. The claim guard holds such a request back only when it
+  is `retry_wait`; a `pending` one is still claimed and clears itself (below). A cancel or resolve
+  of it answers `503` too, because the row they must write first cannot be built, so a held
   `retry_wait` request ends `expired` at its lifetime, which releases its key. Ask the server
   administrator, who repairs or removes the rows.
 - **A `pending` request that carries the flag.** Nothing in the server leaves a `pending` request
@@ -830,9 +832,9 @@ and the rows of any attempt that was made).
   skipped on every pass and stays first in its page, so 100 or more of them stop the reconciler
   storing any other owed row, and the owed `retry_wait` requests are then held until they expire.
   The reconciler's warning names a request whose stored columns give no outcome to record. A row
-  the checked parser refuses shows only in
-  `yuzu_server_outbound_audit_reconciled_total{result="skipped"}` and in the store's error log,
-  which name no request.
+  the checked parser refuses shows in
+  `yuzu_server_outbound_audit_reconciled_total{result="skipped"}`, the owed-row gauges and the
+  store's error log, none of which names the request.
 - `needs_resolution` requests hold queue capacity until an operator acts. Nothing resolves them
   automatically.
 - The MCP step-up table is data only; the approval ticket is the control for the MCP tools.
