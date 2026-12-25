@@ -1018,17 +1018,6 @@ std::uint64_t own_start_token() {
     return token;
 }
 
-/// The handle's value in this process, the process's stamp and the action's token. No file index is expected (0 is
-/// not checked): a case that asks for the check sets `expected_object_id` itself.
-DescriptorHashRequest handle_request(const WinHandle& handle, std::uint64_t action_token = 0) {
-    DescriptorHashRequest request;
-    request.pid = static_cast<std::uint32_t>(::GetCurrentProcessId());
-    request.start_token = own_start_token();
-    request.descriptor = value_of(handle);
-    request.action_token = action_token;
-    return request;
-}
-
 /// The file index the listing of this process gives `handle`: its row's object id, 0 when the row has none.
 std::uint64_t listed_file_index(const WinHandle& handle) {
     const auto read = yuzu::agent::read_open_descriptors(static_cast<std::uint32_t>(::GetCurrentProcessId()), 20s);
@@ -1038,6 +1027,18 @@ std::uint64_t listed_file_index(const WinHandle& handle) {
         if (row.number == value_of(handle))
             return row.object_id;
     return 0;
+}
+
+/// The handle's value in this process, the process's stamp, the action's token and the file index the listing gives
+/// the handle: a request without one is refused.
+DescriptorHashRequest handle_request(const WinHandle& handle, std::uint64_t action_token = 0) {
+    DescriptorHashRequest request;
+    request.pid = static_cast<std::uint32_t>(::GetCurrentProcessId());
+    request.start_token = own_start_token();
+    request.descriptor = value_of(handle);
+    request.action_token = action_token;
+    request.expected_object_id = listed_file_index(handle);
+    return request;
 }
 
 WinHandle open_for_read(const std::filesystem::path& path, DWORD share) {
@@ -1216,7 +1217,7 @@ TEST_CASE("a file on a volume the leg does not trust is unverifiable_filesystem 
     CHECK(hashed.bytes == 0);
 }
 
-TEST_CASE("a file index that is not the handle's is descriptor_reused, and 0 is not checked",
+TEST_CASE("a file index that is not the handle's is descriptor_reused, and so is 0",
           "[open_descriptors][bounded_os_call][agent]") {
     WinFile file;
     const WinHandle holder = open_for_read(file.file.path, kShareAll);
@@ -1239,9 +1240,14 @@ TEST_CASE("a file index that is not the handle's is descriptor_reused, and 0 is 
     const auto checked = yuzu::agent::hash_open_descriptor(right, 20s);
     CHECK(checked.outcome == DescriptorHashOutcome::ok);
     CHECK(checked.hex == file.digest());
-    const auto unchecked = yuzu::agent::hash_open_descriptor(handle_request(holder), 20s); // 0: not checked
-    CHECK(unchecked.outcome == DescriptorHashOutcome::ok);
-    CHECK(unchecked.hex == file.digest());
+
+    auto none = handle_request(holder);
+    none.expected_object_id = 0; // the listing read no index: no file to compare
+    const auto refused_none = yuzu::agent::hash_open_descriptor(none, 20s);
+    REQUIRE(refused_none.status == BoundedStatus::Completed);
+    CHECK(refused_none.outcome == DescriptorHashOutcome::descriptor_reused);
+    CHECK(refused_none.hex.empty());
+    CHECK(refused_none.bytes == 0);
 }
 
 TEST_CASE("a handle value reused for another file is descriptor_reused, then hashes the new file and misses the cache",
