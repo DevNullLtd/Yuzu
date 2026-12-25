@@ -263,12 +263,12 @@ TEST_CASE("File lane cadence stays 600s and its jittered gaps stay in [480s, 720
         const auto ms = sched.jittered(kGuardianFileLaneCadenceMs, rng).count();
         REQUIRE(ms >= 480'000);
         REQUIRE(ms <= 720'000);
-        min_ms = std::min(min_ms, ms);
-        max_ms = std::max(max_ms, ms);
+        min_ms = std::min<std::int64_t>(min_ms, ms);
+        max_ms = std::max<std::int64_t>(max_ms, ms);
     }
-    // Samples on BOTH sides of nominal: a scheduler that stopped jittering the File lane would
-    // return a constant 600'000 and still sit inside the bounds above (same shape as the Service
-    // case before it).
+    // Samples on BOTH sides of nominal: a jittered() that stopped jittering the File cadence
+    // would return a constant 600'000 and still sit inside the bounds above (same shape as the
+    // Service case before it). This pins jittered(), not the lane loop's use of it.
     REQUIRE(min_ms < 600'000);
     REQUIRE(max_ms > 600'000);
 }

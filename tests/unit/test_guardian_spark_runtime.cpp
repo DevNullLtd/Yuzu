@@ -17570,7 +17570,8 @@ TEST_CASE("drifts folded before a compliant edge are carried into the next repor
 // File rule with no authored event_debounce_ms, built by the real bridge converters: an Event
 // drift is reported, a convergence sweep 30 s later folds, and one 72 s after the report reports
 // with the folded count. A File-only regression that drops the shared last_emit anchor, or a
-// bridge default that drifts back towards the 600 s sweep, goes red here.
+// bridge default that moves back towards the 600 s sweep, goes red here. The last read lands
+// exactly 72 s after the report and is reported, because the fold test is strict (`<`).
 TEST_CASE("a File rule with no authored debounce folds a sweep 30 s after an Event drift and reports "
           "the folded count at 72 s",
           "[spark][runtime][9907]") {
@@ -17590,7 +17591,7 @@ TEST_CASE("a File rule with no authored debounce folds a sweep 30 s after an Eve
     SettableClock clock;
     auto rt = make_rt_with_clock(reader, backend, clock);
     REQUIRE(rt->attach_rule("r1", *spec, *assertion, true));
-    (void)drain_all(*rt); // arm-time entries are not what this test asserts on
+    (void)drain_all(*rt); // discard what the attach queued; the first drift below emits because last_emit is empty
 
     const auto key = spark_key(*spec);
     reader->file = read_known(FileSnapshot{.exists = false});

@@ -94,14 +94,13 @@ inline constexpr std::uint32_t kGuardianLaneJitterPct = 20;         ///< +/- thi
 /// two-sweep minimum (`2 * cadence * (1 - jitter_pct/100)`) - not merely above a
 /// single sweep, which holds trivially for any positive jitter and proves
 /// nothing - so an uninterrupted drift that is only read by sweeps is reported
-/// again by the second sweep at the latest, never suppressed for longer than
-/// that. (A drift after a reported compliant edge or a successful fix write is
-/// never folded at all: those clear the window, see guardian_emit_decider.hpp.)
-/// (Gate 2 security-guardian derivation, corrected at Gate 8 after the same
-/// wrong-inequality mistake showed up in this very comment: `1+j/100 < 2*(1-j/100)`
-/// solves to `j < 33.3%`, comfortably true at 20%). A future jitter_pct raise
-/// past that bound should fail loud here, not silently reintroduce
-/// flap-suppression.
+/// again by the second sweep after its previous report at the latest. (A drift
+/// after a reported compliant edge or a successful fix write is never folded at
+/// all: those clear the window, see guardian_emit_decider.hpp.) The bound is
+/// `1+j/100 < 2*(1-j/100)`, which solves to `j < 33.3%` and holds at 20% (derived
+/// at Gate 2, corrected at Gate 8 after the same wrong-inequality mistake showed
+/// up in this very comment). A future jitter_pct raise past that bound should
+/// fail loud here, not silently reintroduce flap-suppression.
 static_assert(kGuardianLaneJitterPct < 34,
              "raising jitter past ~1/3 needs re-deriving guardian_spark_bridge.hpp's "
              "debounce-vs-two-sweep-minimum margin (#3388), not just bumping this constant");
