@@ -36,9 +36,11 @@ Source keychain_source(const std::string& path, const std::string& kind) {
     Source s;
     s.id = "mac:" + path;
     s.kind = kind;
-    s.read = keyed_reader([path, kind, id = s.id](const std::string& floor, std::size_t items, std::size_t bytes) {
+    s.read = keyed_reader([path, kind, id = s.id](const std::string& floor, std::size_t items, std::size_t bytes, const std::string& piece_id,
+                                         std::size_t piece_offset) {
         KeyedPage page;
-        const ya::KeychainPage read = ya::read_keychain_page_bounded(path, floor, items, bytes, ya::kKeychainPageDeadline);
+        const ya::KeychainPage read = ya::read_keychain_page_bounded(path, floor, items, bytes, piece_id, piece_offset,
+                                                                  ya::kKeychainPageDeadline);
         if (read.status != ya::BoundedStatus::Completed) {
             page.ok = false;
             page.failure = *bounded_gap(read.status);
@@ -65,10 +67,11 @@ Source trust_source(ya::TrustDomain domain) {
     const std::string name = ya::trust_domain_name(domain);
     s.id = "mac:trust:" + name;
     s.kind = "trust";
-    s.read = keyed_reader([domain, name, id = s.id](const std::string& floor, std::size_t items, std::size_t bytes) {
+    s.read = keyed_reader([domain, name, id = s.id](const std::string& floor, std::size_t items, std::size_t bytes, const std::string& piece_id,
+                                           std::size_t piece_offset) {
         KeyedPage page;
         const ya::TrustSettingsRead read =
-            ya::read_trust_settings_page_bounded(domain, floor, items, bytes, ya::kTrustSettingsDeadline);
+            ya::read_trust_settings_page_bounded(domain, floor, items, bytes, piece_id, piece_offset, ya::kTrustSettingsDeadline);
         if (read.status != ya::BoundedStatus::Completed) {
             page.ok = false;
             page.failure = *bounded_gap(read.status);
@@ -123,7 +126,7 @@ Source login_source(const PlatformCtx& ctx) {
         if (scan.cut)
             chunk.gaps.push_back(budget_gap(budget));
         // the position names an index and the occurrence there: a list that shifted between two slices is found by id
-        pem_list_chunk(chunk, scan, position, {"user", "mac:login", lk.path, lk.user});
+        pem_list_chunk(chunk, scan, lk.pem, position, {"user", "mac:login", lk.path, lk.user});
         return chunk;
     };
     return s;

@@ -54,6 +54,7 @@ constexpr const char* kCorrelation = "outbound-sender";
 constexpr const char* kIntentAction = "outbound.request.send_intent";
 constexpr const char* kOutcomeAction = "outbound.request.outcome";
 constexpr const char* kRevokedAction = "outbound.request.authorization_revoked";
+constexpr const char* kTokenFetchAction = "outbound.request.token_fetch";
 constexpr const char* kCircuitOpenedAction = "outbound.request.circuit_opened";
 constexpr const char* kCircuitClosedAction = "outbound.request.circuit_closed";
 
@@ -104,6 +105,28 @@ retry_after_or_reset(ContractOutcome outcome, const std::optional<RetryAfter>& r
         return read;
     const std::chrono::seconds horizon = retry_horizon(ctx);
     return RetryAfter{*reading->reset_in, horizon, *reading->reset_in > horizon};
+}
+
+/// How long a request waits after the vendor refused an access token that had been accepted
+/// before: the next attempt fetches a new token.
+constexpr std::chrono::seconds kTokenRefreshDelay{1};
+
+/// The refusal that names why a sealed credential could not be opened.
+[[nodiscard]] SendRefusal credential_refusal(ConnectionError error) noexcept {
+    switch (error) {
+    case ConnectionError::CredentialMismatch:
+        return SendRefusal::CredentialMismatch;
+    case ConnectionError::CredentialMissing:
+        return SendRefusal::CredentialMissing;
+    case ConnectionError::CredentialUnavailable:
+        return SendRefusal::CredentialUnavailable;
+    case ConnectionError::Changed:
+        return SendRefusal::ConnectionChanged;
+    case ConnectionError::NotFound:
+        return SendRefusal::ConnectionRemoved;
+    default:
+        return SendRefusal::StoreUnavailable;
+    }
 }
 
 /// The extra worker threads of `OutboundSender::run`. Every thread started here is joined by
@@ -255,10 +278,11 @@ private:
 class AttemptRun {
 public:
     AttemptRun(SenderDeps& deps, AuditThrottle& hold_throttle, OutboundSendPacer& pacer,
-               const JitterFn& jitter, const RequestRecord& record, Clock::time_point claimed_at,
-               OutboundQuotaGroups& quota, ConnectionGroups& groups)
-        : deps_(deps), throttle_(hold_throttle), pacer_(pacer), jitter_(jitter), rec_(record),
-          claimed_at_(claimed_at), wipe_(deps.wipe_observer), quota_(quota), groups_(groups) {}
+               OAuthTokenSource& tokens, const JitterFn& jitter, const RequestRecord& record,
+               Clock::time_point claimed_at, OutboundQuotaGroups& quota, ConnectionGroups& groups)
+        : deps_(deps), throttle_(hold_throttle), pacer_(pacer), tokens_(tokens), jitter_(jitter),
+          rec_(record), claimed_at_(claimed_at), wipe_(deps.wipe_observer), quota_(quota),
+          groups_(groups) {}
 
     void run() {
         if (!rec_.attempt_token) {
@@ -319,7 +343,7 @@ private:
             return false;
         try {
             return deps_.audit(
-                SubmitAuditRow{kPrincipal, kCorrelation, action, result, rec_.id, detail});
+                SubmitAuditRow{kPrincipal, kCorrelation, action, result, rec_.id, detail, {}});
         } catch (...) {
             return false;
         }
@@ -339,6 +363,8 @@ private:
     /// row. `reason_text` is a fixed name.
     void finish_unsent(SendRefusal r, const std::string& reason_text) {
         count_refusal(r);
+        if (r == SendRefusal::ConnectionRemoved)
+            tokens_.forget(rec_.connection_id);
         const bool hold = send_refusal_is_hold(r);
         const auto f = fence();
         if (!f) {
@@ -703,26 +729,23 @@ private:
             ticket_.emplace(std::move(admission.ticket));
         }
 
-        // 5. Open the credential on that snapshot. Scheme none has no credential.
+        // 5. Open the credential on that snapshot. Scheme none has no credential. The OAuth scheme
+        // gets an access token instead (a cached one or a fetch from its token endpoint): nothing
+        // is sent to the resource yet and no attempt row exists, so a token fault is a hold. It
+        // comes after the quota admission, so a token fault gives the reserved unit back and the
+        // circuit permit, if one was issued, is freed unresolved: neither counts a result.
         std::optional<OpenedCredential> opened;
-        if (snapshot.spec.auth != AuthScheme::None) {
+        std::optional<TokenLease> lease;
+        if (snapshot.spec.auth == AuthScheme::OAuth2ClientCredentials) {
+            auto token = tokens_.acquire(snapshot);
+            if (!token)
+                return refuse_token_fault(token.error());
+            lease.emplace(std::move(*token));
+            audit_token_fetch(lease->fetch());
+        } else if (snapshot.spec.auth != AuthScheme::None) {
             auto got = deps_.backend.open_credential(snapshot);
-            if (!got) {
-                switch (got.error()) {
-                case ConnectionError::CredentialMismatch:
-                    return refuse(SendRefusal::CredentialMismatch);
-                case ConnectionError::CredentialMissing:
-                    return refuse(SendRefusal::CredentialMissing);
-                case ConnectionError::CredentialUnavailable:
-                    return refuse(SendRefusal::CredentialUnavailable);
-                case ConnectionError::Changed:
-                    return refuse(SendRefusal::ConnectionChanged);
-                case ConnectionError::NotFound:
-                    return refuse(SendRefusal::ConnectionRemoved);
-                default:
-                    return refuse(SendRefusal::StoreUnavailable);
-                }
-            }
+            if (!got)
+                return refuse(credential_refusal(got.error()));
             opened.emplace(std::move(*got));
         }
 
@@ -763,7 +786,15 @@ private:
                 return refuse(SendRefusal::InjectFailed);
             wipe_.injected_at(prepared_->request.headers.size() - 1);
         }
+        if (lease) {
+            const CredentialView view{{}, lease->bytes()};
+            if (!inject_credential(prepared_->request, prepared_->auth, view).has_value())
+                return refuse(SendRefusal::InjectFailed);
+            wipe_.injected_at(prepared_->request.headers.size() - 1);
+            token_generation_ = lease->generation();
+        }
         opened.reset(); // the credential bytes are wiped here; only the header value remains
+        lease.reset();  // the token copy is wiped here too
 
         // 8. The send intent: the audit row first (fail closed), then the durable attempt row.
         if (!deps_.fence || !fence()) {
@@ -792,6 +823,69 @@ private:
             return BeforeSend::Stop;
         }
         return BeforeSend::Proceed;
+    }
+
+    /// The audit row of one call to the token endpoint, written by the attempt whose own call made
+    /// it (the note is set for no other). Best effort: it never blocks or fails an attempt. A row
+    /// of a failed call is written once per connection and result per window, as the held rows
+    /// are; a successful call is written every time (one per token lifetime). The row holds only
+    /// the result and the status class.
+    void audit_token_fetch(const std::optional<TokenFetchNote>& note) {
+        if (!note)
+            return;
+        const std::string result{note->result};
+        if (note->result != "ok" &&
+            !throttle_.admit(std::to_string(rec_.connection_id) + ":token_fetch:" + result))
+            return;
+        (void)audit(kTokenFetchAction, result.c_str(),
+                    token_fetch_audit_detail(rec_.connection_id, *note));
+    }
+
+    /// End the claim before any send because no access token could be had. A token fault holds
+    /// the connection in the pacer for the wait the token source states, so the requests queued
+    /// behind it are given back unsent before anything is read; a fault of the sealed credential
+    /// keeps the refusal of step 5.
+    BeforeSend refuse_token_fault(const TokenFault& fault) {
+        SendRefusal r = SendRefusal::TokenUnavailable;
+        switch (fault.kind) {
+        case TokenFaultKind::Credential:
+            r = credential_refusal(fault.credential_error);
+            break;
+        case TokenFaultKind::Refused:
+            r = SendRefusal::TokenRefused;
+            break;
+        case TokenFaultKind::Unavailable:
+        case TokenFaultKind::InvalidResponse:
+        case TokenFaultKind::kCount:
+            break;
+        }
+        if (fault.kind != TokenFaultKind::Credential && fault.retry_in > std::chrono::seconds{0})
+            pacer_.hold_for(rec_.connection_id, fault.retry_in, now());
+        audit_token_fetch(fault.fetch);
+        finish_unsent(r, std::string{send_refusal_name(r)});
+        return BeforeSend::Stop;
+    }
+
+    /// What the answer says about the access token this attempt sent. A complete answer that is
+    /// not a refusal of the credential shows the token was accepted. A refusal the pack declares
+    /// (a rule decided it) asks the token source whether the token had been accepted before: if so
+    /// it is dropped and the request retries after a second with a new token; if not, the
+    /// request and the connection keep the full hold. A refusal no rule decided keeps the full
+    /// hold and leaves the token alone.
+    [[nodiscard]] MappedResult token_feedback(MappedResult mapped, const Evaluation& evaluation,
+                                              SendOutcome transport) {
+        if (transport != SendOutcome::Definite)
+            return mapped;
+        if (evaluation.outcome != ContractOutcome::AuthFailed) {
+            tokens_.report_accepted(rec_.connection_id, *token_generation_);
+            return mapped;
+        }
+        if (evaluation.by_rule && tokens_.report_rejected(rec_.connection_id, *token_generation_) ==
+                                      RejectAction::Refresh) {
+            mapped.spec.delay = kTokenRefreshDelay;
+            mapped.pacer_hold = std::chrono::seconds{0};
+        }
+        return mapped;
     }
 
     /// Steps 9 to 14.
@@ -855,9 +949,17 @@ private:
             const MappedResult mapped = map_result(in, jitter_);
             note_circuit(breaker_signal(result.core.outcome, result.core.reason, result.core.status,
                                         mapped.throttled));
-            spec = mapped.spec;
-            throttled_ = mapped.throttled;
-            apply_holds(mapped, observed, result.core.outcome);
+            // The circuit signal above is the send's own result. The token feedback tells the
+            // token source whether the token was accepted or refused, which can drop the cached
+            // token; the result it returns changes only how long the request and the connection
+            // wait.
+            const MappedResult settled =
+                token_generation_
+                    ? token_feedback(mapped, verdict.verdict.evaluation, result.core.outcome)
+                    : mapped;
+            spec = settled.spec;
+            throttled_ = settled.throttled;
+            apply_holds(settled, observed, result.core.outcome);
         } catch (...) {
             spec = exception_result();
         }
@@ -953,6 +1055,7 @@ private:
     SenderDeps& deps_;
     AuditThrottle& throttle_;
     OutboundSendPacer& pacer_;
+    OAuthTokenSource& tokens_;
     const JitterFn& jitter_;
     bool throttled_ = false;
     const RequestRecord& rec_;
@@ -960,6 +1063,7 @@ private:
     std::string token_;
     const RequestDefinition* definition_ = nullptr;
     std::optional<PreparedSend> prepared_;
+    std::optional<std::uint64_t> token_generation_; ///< the access token this attempt sent
     HeaderWipe wipe_;
     OutboundQuotaGroups& quota_;
     ConnectionGroups& groups_;
@@ -1176,7 +1280,15 @@ std::int64_t process_jitter(std::int64_t ceiling) {
 
 OutboundSender::OutboundSender(SenderDeps deps)
     : deps_(std::move(deps)), jitter_fn_(deps_.jitter ? deps_.jitter : JitterFn{process_jitter}),
-      pacer_(deps_.min_send_interval) {}
+      pacer_(deps_.min_send_interval),
+      tokens_(OAuthTokenSource::Config{
+          .transport = deps_.transport,
+          .open = [this](const Connection& c) { return deps_.backend.open_credential(c); },
+          .now = [this] { return now(); },
+          .jitter = jitter_fn_,
+          .metrics = deps_.metrics,
+          .url_scheme = "https",
+          .policy = std::nullopt}) {}
 
 Clock::time_point OutboundSender::now() const {
     return deps_.now ? deps_.now() : Clock::now();
@@ -1224,6 +1336,7 @@ void OutboundSender::seed_metrics() {
     m->gauge(kInFlightMetric);
     m->counter(kPacedMetric);
     OutboundQuotaGroups::seed_metrics(*m);
+    tokens_.seed_metrics();
 }
 
 std::size_t OutboundSender::tick() {
@@ -1353,7 +1466,8 @@ void OutboundSender::run() {
 
 void OutboundSender::attempt_one(const RequestRecord& record, Clock::time_point claimed) {
     const InFlightScope in_flight{in_flight_mutex_, in_flight_, deps_.metrics};
-    AttemptRun run{deps_, hold_throttle_, pacer_, jitter_fn_, record, claimed, quota_, groups_};
+    AttemptRun run{deps_,  hold_throttle_, pacer_, tokens_, jitter_fn_,
+                   record, claimed,        quota_, groups_};
     run.run();
 }
 

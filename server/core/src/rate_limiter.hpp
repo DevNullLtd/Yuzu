@@ -77,6 +77,9 @@ public:
     /// Number of tracked keys (for monitoring).
     size_t bucket_count() const;
 
+    /// The key ceiling this instance was built with.
+    std::size_t max_buckets() const noexcept { return max_buckets_; }
+
     /// Requests served from the shared overflow bucket since the last call (then reset).
     std::uint64_t take_overflow_count() { return overflow_count_.exchange(0); }
 

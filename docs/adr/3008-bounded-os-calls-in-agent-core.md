@@ -156,8 +156,8 @@ call together.
 - The `CONSTRAINED` rule above covers reporting actions. A dispatched Echo collect reports the
   events it recorded and sets no status; the skip shows in `echo.status` health and in `snapshot`.
 - The return code follows each plugin's existing convention: an unanswered read returns 1 in
-  `users`, `network_config` and `device_identity.domain`, and 0 in `shares` and
-  `filesystem_posture`.
+  `users`, `network_config` and `device_identity` `domain` and `ou`, and 0 in `shares`,
+  `filesystem_posture` and `device_identity.site`.
 - Completeness is separate from the deadline. An agent-core read that stopped at an entry cap or a
   page bound is `Completed` with `truncated` or `no_progress` set, and it is partial: reporting
   actions write the rows and mark them `CONSTRAINED` + `PARTIAL`, and Echo skips the tick and keeps
@@ -271,6 +271,8 @@ call together.
 | `read_local_group_members` | `win_account_enum.hpp` | `kGroupMembersDeadline` | 5000 ms | `g_members_slot` | all pages, up to 16,384 members |
 | `read_adapters` | `win_adapter_list.hpp` | `kAdapterListDeadline` | 5000 ms | `g_adapter_slot` | the adapter list |
 | `read_join_info` | `win_join_info.hpp` | `kJoinInfoDeadline` | 5000 ms | `g_join_slot` | one call |
+| `read_computer_dn` | `win_directory_read.hpp` | `kComputerDnDeadline` | 5000 ms | `g_dn_slot` | the size probe and the fill of one `GetComputerObjectNameW` read, up to 4,096 characters |
+| `read_directory_site` | `win_directory_read.hpp` | `kDirectorySiteDeadline` | 5000 ms | `g_site_slot` | one `DsGetSiteNameW` call |
 | `read_etw_sessions` | `win_etw_sessions.hpp` | `kEtwSessionsDeadline` | 5000 ms | `g_etw_slot` | the caller-token check, the logger-limit query and one session query (up to 256 sessions) |
 | `read_ntfs_volume` | `win_ntfs_enum.hpp` | `kNtfsVolumeDeadline` | 5000 ms | `g_volume_slot` | the volume open and the four control calls of one volume's facts |
 | `read_usn_enum_page` | `win_ntfs_enum.hpp` | `kUsnEnumDeadline` | 60000 ms | `g_usn_slot` | one `FSCTL_GET_NTFS_VOLUME_DATA` call for the serial and one `FSCTL_ENUM_USN_DATA` call into a 1 MiB buffer; one such page spanning 2,894,239 MFT record slots, with 6,292 records, ran past 5000 ms twice (the figures are at the constant in the header) |
@@ -614,6 +616,8 @@ Measurement for the macOS tag attribute calls and `open_walk_tag_key` (2026-12-2
 
 A tag set on macOS that lands late is a recorded limit: a set already entered completes and can land after the caller was told `TimedOut`. It moves the change time only (the walk's stamp holds the device, file id, size and modification time the hash read), so the next hash of that file reads the stored bytes, finds them equal and sets nothing, and a set that did not land is made then. Past the outer wait's end the worker starts no confirming hash, and its answer is a `timeout` that drops the digest.
 
+Measurement for `read_directory_site` (2026-12-23, one Windows 11 host that is not joined to a domain, MSVC debug build, an elevated administrator token and the LocalSystem account): 25 consecutive runs of the plugin's `site` action per account, whole-process wall time including process start, with `device_name` as the baseline for the process cost; every run answered, `N/A`, the answer for a host in no site. As administrator, `site` took 22 ms at the fastest, 23 ms at the median and 36 ms at the slowest; as LocalSystem, 21, 22 and 25 ms; the baseline took 20, 23 and 73 ms as administrator and 19, 22 and 25 ms as LocalSystem. The read is not timed apart from the process. `kDirectorySiteDeadline` holds only if the worst healthy time is 1,250 ms or less (4x, D6): the slowest run is under 3% of that bar, and the 5000 ms deadline is about 140 times the slowest run, so the constant stays at 5000 ms. `read_computer_dn` is not measured: the `ou` action makes no directory call on a host that is not joined (it answers `N/A` after the join-status read), so its 25 runs timed that read and not the call to `GetComputerObjectNameW`, and the 5000 ms of `kComputerDnDeadline` is not shown against a worst healthy time. Not measured: a host joined to a domain, where each call reaches a domain controller, a slow or unreachable controller, a release build and a standard-user token; a host that measures a healthy call over 1,250 ms raises the constants.
+
 The walk reads of the Imprint baseline (`yuzu::agent`, `walk_read.hpp`, ADR-3019) run on the same driver on
 every OS. Each takes the caller's stop flag: once it is set, the wait ends within `kGiveUpGrace` (2000 ms) and
 the call reads `TimedOut`. The page, stamp and hash reads below have one slot per volume each, keyed by the volume's walk root, so a call that never returns holds its own volume's slot only; past 384 distinct (read, root) pairs the later roots share one slot per read. Windows holds four slots for a root (page, stamp, hash and the handle hash inside it), so 96 roots fit before slots are shared; the other systems hold three, 128 roots.
@@ -686,8 +690,6 @@ cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is 
 - The account-name lookups of agent-core's process enumerator (`agents/core/src/process_enum.cpp`:
   `LookupAccountSidW` on Windows, `getpwuid_r` on Linux and macOS). `enumerate_processes()` runs them on its
   caller's thread with no deadline; `read_account_names` does not bound them.
-- `device_identity.ou` (`GetComputerObjectNameA`), which the daily sync runs right after the
-  bounded `domain` read.
 - Reads of a fixed local path no operator or caller named, on the plugin's action thread with no deadline.
   The `os_info` plugin makes these: the `/etc/localtime` link read (Linux and macOS), and on Linux
   `/etc/os-release`, `/etc/timezone`, `/proc/version`, `/proc/uptime`, `/proc/stat` and the `statx` of `/` for
@@ -695,9 +697,19 @@ cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is 
   `/var/db/.AppleSetupDone` stat. They are files of the kernel or the base system, not network mounts, so the
   residual is the one #4875 tracks for a hang on a local filesystem. `os-release`, `timezone` and `proc/stat`
   go through the byte-capped shared readers (`read_file`, `read_file_no_follow`); the `proc/version`,
-  `proc/uptime` and `SystemVersion.plist` reads are plain stream reads with no byte cap. A new fixed-path
-  read of the same kind joins this entry only when the file belongs to the kernel or the base system and no
-  path comes from a caller; any other path needs its own agent-core function (D1).
+  `proc/uptime` and `SystemVersion.plist` reads are plain stream reads with no byte cap. The `hardware`
+  plugin's reads of the attributes under `/sys/class/dmi/id` are of this kind: the directory is the
+  kernel's, each attribute name is a literal, no path comes from a caller, and each is one no-follow read
+  capped at 256 bytes (`read_file_no_follow_at`); `model_name` reads `sys_vendor`, `product_name` and
+  `product_version` this way. A new fixed-path read of the same kind joins this entry only when the file
+  belongs to the kernel or the base system and no path comes from a caller; any other path needs its own
+  agent-core function (D1).
+- The `device_identity` reads of `/etc/sssd/sssd.conf` on Linux, on the plugin's action thread with no
+  deadline. `domain` reads it through `read_file_no_follow`, capped at 64 KiB, with links refused; `ou` reads
+  it with a plain stream, with no byte cap and following links. The path is fixed and no caller names it, but
+  the file is the sssd daemon's configuration, not a file of the kernel or the base system, so the fixed-path
+  entry above does not cover it. The residual is the one #4875 tracks for a hang on a local filesystem. A
+  further read of this file joins this entry only while the path stays fixed.
 - The frozen plugin-local `bounded_call` sites (the gate's table; a wrapper definition counts):
 
 | File under `agents/plugins/` | Sites |

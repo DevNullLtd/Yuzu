@@ -2444,8 +2444,8 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
     // 2. PBKDF2 slot (WP03 perf-F1): bound the concurrent hashing process-wide, by class and per
     // source. NON-blocking, so a full lane answers 429 at once and never pins a worker. The armed
     // break-glass account (lockout-exempt on /login) keeps no lockout counter and takes its own
-    // capped lane: ONE per TCP peer address, in a lane of min(4, cap/4) slots (1 on pools of
-    // 10-15); a refusal is answered with the generic 401 by the /login handler (never a
+    // capped lane: ONE per client key, in a lane of min(4, cap/4) slots (1 on pools of
+    // 10-15), and a reserved source also tries the 2 reserved slots first (#10879); a refusal is answered with the generic 401 by the /login handler (never a
     // distinguishable 429), so the busy lane does not tell a caller which name is the break-glass
     // user. Every other attempt takes its ordinary lane slot BEFORE the reservation below, so a
     // full budget answers 429 the same for a locked and an unlocked account (no lock-state
@@ -2746,6 +2746,15 @@ Pbkdf2Budget::Slot AuthRoutes::acquire_pbkdf2(Pbkdf2Class cls, const httplib::Re
     // IPv6 on its /64, a trusted proxy's X-Forwarded-For claim), not the raw TCP peer. Not
     // counted here: the pre-routing login limiter counts each login-bucket request once.
     const auto client = client_key::resolve_login_client_key(req, client_key_cfg_);
+    // #10879: a login or recovery-code hash from a reserved source tries the extra lane first and
+    // falls back to its ordinary class. It does not depend on the submitted name, so it tells a
+    // caller nothing about which account is the break-glass one.
+    // The authenticated step-up recovery check keeps its per-principal cap: it takes no extra slot.
+    if (client.reserved && (route == "login" || (route == "mfa_recovery" &&
+                                                 cls == Pbkdf2Class::kUnauthenticated))) {
+        if (auto extra = pbkdf2_budget_.try_acquire(Pbkdf2Class::kReserved); extra.ok())
+            return extra;
+    }
     auto slot = pbkdf2_budget_.try_acquire(cls, client.key, principal);
     if (!slot.ok()) {
         if (auto* m = auth_mgr_.metrics_registry())

@@ -41,6 +41,25 @@ struct ListPage {
     std::optional<ListCursor> next;
 };
 
+/// How many requests one connection holds in each queued state. Never carries a request, a
+/// variable or a reference.
+struct QueueDepth {
+    std::int64_t pending = 0;
+    std::int64_t sending = 0;
+    std::int64_t retry_wait = 0;
+    std::int64_t needs_resolution = 0;
+    [[nodiscard]] std::int64_t total() const noexcept {
+        return pending + sending + retry_wait + needs_resolution;
+    }
+};
+
+/// One connection's queued counts, as `count_by_connection` reads them. A connection with no
+/// queued request has no row.
+struct ConnectionQueueCounts {
+    std::int64_t connection_id = 0;
+    QueueDepth depth;
+};
+
 /// `<created_at_ms>.<id>`: digits, a dot, a lower-case uuid. Opaque to callers.
 [[nodiscard]] std::string encode_list_cursor(const ListCursor& cursor);
 /// The strict inverse of encode_list_cursor; nullopt for anything else (no sign, no leading zero
