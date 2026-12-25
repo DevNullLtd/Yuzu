@@ -1509,6 +1509,7 @@
     "tests": [
       "tests/test_status_tag_classes_complete.py",
       "tests/unit/server/test_status_tag_classes_server_pins.cpp",
+      "tests/unit/test_status_tag_cost.cpp",
       "tests/unit/test_status_tag_digest.cpp"
     ]
   },
