@@ -250,7 +250,7 @@ Multi-step workflows (`WorkflowEngine`) can be started over REST v1 (`POST /api/
 
 ### 3.3 Device Identity :white_check_mark: `T1`
 
-`device_identity` plugin (`device_name`, `domain`, `ou`). `agent_id` (UUID) in protocol.
+`device_identity` plugin (`device_name`, `domain`, `ou`, and `site` on Windows). `agent_id` (UUID) in protocol.
 
 > **Gap:** No FQDN-based server-side lookup.
 
