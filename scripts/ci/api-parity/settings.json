@@ -205,6 +205,17 @@
   },
   {
     "method": "GET",
+    "path": "/fragments/settings/outbound",
+    "capability_id": "get.fragments-settings-outbound",
+    "rest_v1_twin": {
+      "method": "GET",
+      "path": "/api/v1/outbound/connections/health"
+    },
+    "mcp_twin": "list_outbound_connection_health",
+    "status": "twinned"
+  },
+  {
+    "method": "GET",
     "path": "/fragments/settings/plugin-config",
     "capability_id": "get.fragments-settings-plugin-config",
     "rest_v1_twin": {

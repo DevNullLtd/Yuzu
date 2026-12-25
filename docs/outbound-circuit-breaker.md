@@ -150,8 +150,16 @@ database.
   whatever it counted. A lower epoch (a late worker of an older term) is let through untracked and
   its result is not counted, and a call with no fence is let through untracked and stopped later by
   the fence check.
-- A replica that is not the leader clears the breaker and sets its gauge to 0, so a follower never
-  exports a stale count of open circuits.
+- A replica that is not the leader clears the breaker and sets its gauge to 0, so a follower does not
+  keep exporting a count of open circuits. The clear happens when the replica's sender next finds it
+  is no longer the leader, not at the instant the lease is lost.
+- The health read and the panel (see "Seeing it") show the **leader's** breaker only. The server reads
+  a snapshot of the table only while this replica believes it holds leadership, and passes that
+  leadership's epoch; a snapshot for any other epoch is empty. On a replica that does not believe it
+  is the leader, the circuit is unavailable, not closed. The one window is between a lost lease and
+  the replica's next leadership check: until that check notices the loss, the replica still answers
+  from its old table. More than one server replica is not supported today (a second replica may be
+  enabled only after the safe-to-scale gate in the HA delivery matrix is met).
 
 ## Safety properties
 
@@ -173,6 +181,24 @@ database.
   classified it and affects only whether a later request is sent now or later.
 
 ## Seeing it
+
+### The panel and the health read
+
+The state of each connection's breaker is shown in the **Outbound connections** panel of the
+Integrations page, and answered by `GET /api/v1/outbound/connections/health` and the MCP tool
+`list_outbound_connection_health`. Each gives the circuit state (closed, half-open or open with the
+seconds until the next test), the failure count of a run that is going, and one health word. It is a
+snapshot of the moment it is read.
+
+The figures are the **leader's**: the breaker is in the leader replica's memory and nothing is stored.
+A replica that does not believe it holds leadership reads the circuit as unavailable (the panel says
+"Not available on this replica") and the health word is `unknown`, unless the connection is paused or
+holds a request. A replica that has just lost leadership still answers from its old table until its
+next leadership check notices the loss; with the one replica supported today, there is no second
+replica whose figures could differ. After a change of leader the new leader's figures start closed,
+as described in "Leadership and restarts".
+The snapshot is one lock and a copy of the table; it is not `noexcept`, and a failure to take it is
+shown as an unavailable circuit. See [the connections guide](outbound-connections.md#health-and-the-panel).
 
 ### Metrics
 
@@ -241,7 +267,8 @@ closes.
   without a further send. See "A request's own expiry".
 - **No per-connection thresholds, no manual reset, no per-definition breaker.** The constants are
   fixed, and a pause, a resume or an edit does not reset the breaker.
-- **No read surface and no alert rule.** The gauge, the audit rows and the log are the ways to see a
-  breaker; the state of one connection is not shown in the connection screens or tools. Queued
-  requests behind an open breaker stay due and unclaimed, so a reading that only looks at the age of
-  the oldest due request does not show the cause: the gauge does.
+- **The read surface is the leader's, and there is no alert rule.** The panel and the health read show
+  the state of one connection, but only from the leader's memory and only as a snapshot; another
+  replica shows it as unavailable. The gauge, the audit rows and the log remain the ways to watch for
+  a change. Queued requests behind an open breaker stay due and unclaimed, so a reading that only looks
+  at the age of the oldest due request does not show the cause: the gauge and the health read do.
