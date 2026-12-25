@@ -20,7 +20,6 @@
 /// Spark / Assertion); the RBAC securable stays "GuaranteedState" and the REST
 /// surface stays /api/v1/guaranteed-state/* until the dedicated rename PR.
 
-#include "guardian_audit_only.hpp" // guardian::AuditFact
 #include "auth_routes.hpp" // ListReadGate (S3, #4041)
 #include "mfa_step_up.hpp" // StepUpFn
 
@@ -168,15 +167,11 @@ private:
     /// real gate rather than a copy-pasted placeholder — governance found
     /// that mismatch on several sibling helpers elsewhere in this branch.
     /// Same call/return contract as `deny_service_scoped_` otherwise.
-    /// `session_out` (optional) receives the session this guard resolved, so a route that needs
-    /// the caller before its gate (the audit-only admission) does not resolve it a second time.
     [[nodiscard]] bool deny_service_scoped_mutation_(const httplib::Request& req,
                                                       httplib::Response& res,
                                                       const std::string& operation,
                                                       const std::string& audit_action,
-                                                      const std::string& target_id,
-                                                      std::optional<auth::Session>* session_out =
-                                                          nullptr) const;
+                                                      const std::string& target_id) const;
 
     // -- Fragment renderers (called by route handlers) -------------------------
     std::string render_status_fragment(const std::string& view) const;
@@ -276,19 +271,6 @@ private:
     /// `POST /fragments/guardian/baseline/<id>/delete`.
     void delete_baseline_action(const httplib::Request& req, httplib::Response& res,
                                 const std::string& baseline_id);
-
-    // -- Audit-only admission facts (guardian_audit_only.hpp) -------------------
-    // Computed BEFORE the gate for a supervised token only; they read the stores and never write.
-    // A failed read is kUnreadable (a retryable 503 at the gate), never an admission.
-    /// True when the caller holds GuaranteedState:Read. The facts below read stored rules and
-    /// Baselines, and their refusal differs from a permission refusal, so they are computed only
-    /// for a caller who could read that state anyway.
-    [[nodiscard]] bool may_read_guardian_(const httplib::Request& req) const;
-    [[nodiscard]] guardian::AuditFact posted_guards_fact(const httplib::Request& req) const;
-    /// An edit: the posted guards, and the members the Baseline holds now (an empty Baseline
-    /// counts), since the edit replaces that set.
-    [[nodiscard]] guardian::AuditFact baseline_edit_fact(const std::string& baseline_id,
-                                                         const httplib::Request& req) const;
 
     // -- Dependency pointers (stored by register_routes) -----------------------
     AuthFn auth_fn_;

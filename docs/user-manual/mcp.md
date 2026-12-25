@@ -405,10 +405,7 @@ The approval column has two exceptions, both closed lists: the tools `cancel_exe
 `create_file_search_job` and `cancel_file_search_job`, and the two permission pairs
 `AccessReview:Attest` and `Approval:Approve` (`approve_request` and `reject_request` are refused
 over MCP for a different reason, see their rows). A supervised token calls `cancel_execution` and `cancel_file_search_job` with no ticket, and so it does the tools on the `AccessReview:Attest` pair.
-`create_file_search_job` takes no MCP ticket and runs under the file search job's own approval. Over REST, three
-Guardian routes (not deploy or push) admit a call that creates or stores only audit-mode rules on
-allow-listed targets without a ticket for a supervised token (see "Supervised-tier tokens" under Guaranteed State in
-[the REST API reference](rest-api.md)). See "Tier details" below.
+`create_file_search_job` takes no MCP ticket and runs under the file search job's own approval. See "Tier details" below.
 
 ### Tier details
 

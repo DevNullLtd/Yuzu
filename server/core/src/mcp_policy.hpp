@@ -221,9 +221,6 @@ inline bool requires_approval(std::string_view mcp_tier,
     // Do NOT layer a default under per-pair rules and do NOT add a pair-by-pair list back: a new
     // pair is covered by this rule, and an exemption is a row on `kApprovalExemptPairs` (or a
     // name on `kApprovalExemptTools`), each a security decision recorded where it is declared.
-    // The REST audit-only admission (guardian_audit_only.hpp) is NOT an exemption from this
-    // rule: it is a second, request-scoped decision the REST mirror takes AFTER this one says
-    // "ticket", for three Guardian routes only, and it never changes what this function returns.
     //
     // Record of the per-pair decisions this rule replaced, kept because several carried a
     // reason that still binds the code around them:

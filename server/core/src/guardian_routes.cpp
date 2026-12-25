@@ -3,8 +3,6 @@
 /// for the coordination/mock contract.
 
 #include "guardian_routes.hpp"
-#include "guardian_policy_write_lock.hpp"
-#include "guardian_audit_only.hpp" // the audit-only admission scope and predicate (supervised tier)
 #include "mcp_policy.hpp" // mcp::approval_gated_hint (render probes write no denial row)
 
 #include "guardian_rule_body_shape.hpp" // the ONE rule type table and value sets (SG-5)
@@ -27,7 +25,6 @@
 #include "guardian_rule_spec.hpp"
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
 #include "rest_audit.hpp" // detail::emit_behavioral_audit — audit-before-mutate, fail closed (ADR-0033 §9)
-#include "audited_write.hpp" // detail::audit_attempted: the `attempted` row an admission without a ticket writes first
 #include "rest_a4_envelope_http.hpp" // detail::a4_denial — mints/reuses X-Correlation-Id so
                                      // header and body always agree
 #include "secure_random.hpp"
@@ -478,13 +475,10 @@ bool GuardianRoutes::deny_service_scoped_mutation_(const httplib::Request& req,
                                                     httplib::Response& res,
                                                     const std::string& operation,
                                                     const std::string& audit_action,
-                                                    const std::string& target_id,
-                                                    std::optional<auth::Session>* session_out) const {
+                                                    const std::string& target_id) const {
     auto session = auth_fn_(req, res);
     if (!session)
         return true; // auth_fn_ already wrote 401/redirect; caller returns.
-    if (session_out)
-        *session_out = session;
     if (session->token_scope_service.empty())
         return false;
     // Write the 403 FIRST, audit after — same throw-safety rationale as
@@ -1183,11 +1177,7 @@ void GuardianRoutes::apply_guard_change(const httplib::Request& req, httplib::Re
                                        "success", "GuaranteedState", rule_id, audit_detail))
         return fail("The audit record could not be written, so the change was not applied. "
                     "Try again.");
-    if (auto r = [&] {
-            const std::lock_guard lock(guardian::policy_write_mutex());
-            return store_->update_rule(**rule, &read_rule);
-        }();
-        !r) {
+    if (auto r = store_->update_rule(**rule, &read_rule); !r) {
         if (guardian_rule_error_is_store_fault(r.error())) {
             spdlog::warn("guaranteed_state.rule.update store failure: {}",
                          ::yuzu::log_key_token(r.error()));
@@ -1342,11 +1332,7 @@ void GuardianRoutes::update_guard_action(const httplib::Request& req, httplib::R
     if (!detail::emit_behavioral_audit(audit_fn_, req, res, kVerb, "success", "GuaranteedState",
                                        rule_id, updated.name))
         return audit_unavailable(res);
-    if (auto r = [&] {
-            const std::lock_guard lock(guardian::policy_write_mutex());
-            return store_->update_rule(updated, &**found);
-        }();
-        !r) {
+    if (auto r = store_->update_rule(updated, &**found); !r) {
         if (guardian_rule_error_is_store_fault(r.error())) {
             spdlog::warn("guaranteed_state.rule.update store failure: {}",
                          ::yuzu::log_key_token(r.error()));
@@ -1603,90 +1589,6 @@ void GuardianRoutes::create_guard_from_form(const httplib::Request& req, httplib
     res.set_content(html, "text/html; charset=utf-8");
 }
 
-namespace {
-
-/// An admission without a ticket writes its `attempted` row first and refuses the change when the
-/// row cannot be stored (503, nothing changed). True when the caller may go on.
-template <class AuditFn>
-[[nodiscard]] bool admission_audit_ok(const AuditFn& audit_fn, const httplib::Request& req,
-                                      httplib::Response& res, const std::string& action,
-                                      const std::string& target_id) {
-    if (!guardian::admitted_without_ticket())
-        return true;
-    return detail::audit_attempted(audit_fn, req, res, action, "GuaranteedState", target_id,
-                                   std::string(guardian::kAdmissionMarker));
-}
-
-/// The set `ids` resolves to in `rules`, judged. A dangling id (a rule deleted after it was saved
-/// into a member list or a deployed snapshot) is dropped by the same filter the fan-out uses, so
-/// create and edit judge the set the fan-out would send; an empty or all-dangling set is not admitted.
-bool ids_admitted(const std::vector<GuaranteedStateRuleRow>& rules,
-                  const std::unordered_set<std::string>& ids) {
-    return guardian::audit_set_admitted(guardian::filter_deployed_members(rules, ids));
-}
-
-/// The posted `guards` (names) of a Baseline form, resolved against one rule read.
-bool posted_guards_admitted(const std::vector<GuaranteedStateRuleRow>& rules,
-                            const httplib::Request& req) {
-    std::unordered_map<std::string, std::string> name_to_id;
-    for (const auto& r : rules)
-        name_to_id.emplace(r.name, r.rule_id);
-    std::unordered_set<std::string> ids;
-    // One pass over the posted values (a multimap range), capped: indexing the n-th value walks
-    // the map from its start, which is quadratic in the number of posted names.
-    constexpr size_t kMaxPostedGuards = 1000;
-    size_t seen = 0;
-    const auto [first, last] = req.params.equal_range("guards");
-    for (auto p = first; p != last; ++p) {
-        if (++seen > kMaxPostedGuards)
-            return false; // far past any real Baseline: leave it to the ticket path
-        const std::string& gname = p->second;
-        if (gname.empty())
-            continue;
-        const auto it = name_to_id.find(gname);
-        if (it == name_to_id.end())
-            return false; // the handler refuses an unknown name; never admit on a guess
-        ids.insert(it->second);
-    }
-    return ids_admitted(rules, ids);
-}
-
-guardian::AuditFact fact_of(bool admitted) {
-    return admitted ? guardian::AuditFact::kAuditOnly : guardian::AuditFact::kNeedsTicket;
-}
-
-} // namespace
-
-bool GuardianRoutes::may_read_guardian_(const httplib::Request& req) const {
-    httplib::Response scratch; // the refusal, if any, is discarded: the route's gate answers
-    return perm_fn_(req, scratch, "GuaranteedState", "Read");
-}
-
-guardian::AuditFact GuardianRoutes::posted_guards_fact(const httplib::Request& req) const {
-    if (!store_ || !store_->is_open())
-        return guardian::AuditFact::kUnreadable;
-    const auto rules = store_->list_rules();
-    if (!rules)
-        return guardian::AuditFact::kUnreadable;
-    return fact_of(posted_guards_admitted(*rules, req));
-}
-
-guardian::AuditFact GuardianRoutes::baseline_edit_fact(const std::string& baseline_id,
-                                                       const httplib::Request& req) const {
-    if (!baseline_store_ || !baseline_store_->is_open() || !store_ || !store_->is_open())
-        return guardian::AuditFact::kUnreadable;
-    const auto members = baseline_store_->get_members_checked(baseline_id);
-    const auto rules = store_->list_rules();
-    if (!members || !rules)
-        return guardian::AuditFact::kUnreadable;
-    const std::unordered_set<std::string> ids(members->begin(), members->end());
-    // An edit replaces the member set, so no member the Baseline holds today may be an enforce
-    // rule (it would be dropped without the ticket the enforce rule's removal needs). An empty
-    // Baseline holds nothing to drop.
-    return fact_of(posted_guards_admitted(*rules, req) &&
-                   guardian::rules_are_audit_only(guardian::filter_deployed_members(*rules, ids)));
-}
-
 void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
                                                httplib::Response& res) {
     // Errors return 200 + the form re-rendered with an inline banner (htmx's
@@ -1746,48 +1648,14 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
         return; // as the Guard create: nothing is created
     b.created_by = session->username;
     b.updated_by = session->username;
-    if (!admission_audit_ok(audit_fn_, req, res, "guaranteed_state.baseline.create", ""))
-        return; // admitted without a ticket and the audit row could not be stored: 503, no change
-    // After the `attempted` row of an admission without a ticket, every failure writes its own
-    // outcome row, so the trail never stops at "attempted".
-    const auto fail_after_attempt = [&](const std::string& target, const std::string& msg) {
-        if (guardian::admitted_without_ticket())
-            (void)detail::emit_behavioral_audit(audit_fn_, req, res,
-                                                "guaranteed_state.baseline.create", "failure",
-                                                "GuaranteedState", target, "name=" + name);
-        fail(msg);
-    };
-    std::unique_lock write_lock(guardian::policy_write_mutex());
-    if (guardian::admitted_without_ticket()) {
-        // Judge the ids about to be stored again, under the write lock.
-        const auto rules = store_ && store_->is_open()
-                               ? std::optional(store_->list_rules())
-                               : std::nullopt;
-        const bool readable = rules && *rules;
-        if (!readable ||
-            !ids_admitted(**rules, {member_ids.begin(), member_ids.end()})) {
-            write_lock.unlock();
-            return fail_after_attempt(
-                "", readable ? "The Guards changed while saving. Try again."
-                             : "Create failed: the rule store is unavailable. Try again.");
-        }
-    }
     auto created = baseline_store_->create_baseline(b);
-    if (!created) {
-        write_lock.unlock();
-        return fail_after_attempt(
-            "", "Create failed: " + std::string(strip_conflict_prefix(created.error())));
-    }
+    if (!created)
+        return fail("Create failed: " + std::string(strip_conflict_prefix(created.error())));
     const std::string id = *created;
 
     if (!member_ids.empty())
-        if (auto r = baseline_store_->set_members(id, member_ids); !r) {
-            write_lock.unlock();
-            return fail_after_attempt(id,
-                                      "Baseline created, but adding Guards failed: " + r.error());
-        }
-
-    write_lock.unlock(); // not held while the list fragments render
+        if (auto r = baseline_store_->set_members(id, member_ids); !r)
+            return fail("Baseline created, but adding Guards failed: " + r.error());
 
     (void)detail::emit_behavioral_audit(
         audit_fn_, req, res, "guaranteed_state.baseline.create", "success", "GuaranteedState", id,
@@ -1856,22 +1724,14 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         return;
     }
 
-    const auto session = auth_fn_(req, res);
-    if (!session)
-        return; // 401 written: the gate's credential is gone, so nothing is deployed
-
     // Read the live member set via the degrade-DISTINGUISHABLE twin
     // (get_members_checked, not the plain get_members()) — this read is about
     // to be written into a DURABLE enforced snapshot below, so a pool-lease
     // timeout or query error here MUST abort the deploy, never persist an
     // empty "[]" snapshot (a durable fleet-wide disarm of this Baseline).
     // ADR-0055 (baseline_store.hpp get_members_checked doc).
-    // Held from the member read to the snapshot write, so a ticket-free edit lands wholly before
-    // or wholly after what is deployed.
-    std::unique_lock write_lock(guardian::policy_write_mutex());
     auto members_result = baseline_store_->get_members_checked(baseline_id);
     if (!members_result) {
-        write_lock.unlock();
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "degraded", "GuaranteedState", baseline_id,
                                             "member read degraded: " + members_result.error());
@@ -1893,11 +1753,12 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     // it, clearing the flag and converging the fleet to the new set. Format: a JSON
     // array of rule_id strings (parsed back in baseline_store.cpp).
     b->deployed_snapshot = nlohmann::json(*members_result).dump();
+    const auto session = auth_fn_(req, res);
+    if (!session)
+        return; // 401 written: the gate's credential is gone, so nothing is deployed
     b->deployed_by = session->username;
     b->updated_by = session->username;
-    auto recorded = baseline_store_->record_deploy(*b);
-    write_lock.unlock(); // not held across the fan-out
-    if (auto r = std::move(recorded); !r) {
+    if (auto r = baseline_store_->record_deploy(*b); !r) {
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "failure", "GuaranteedState", baseline_id,
                                             "update failed: " + r.error());
@@ -2010,43 +1871,11 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
     if (!session)
         return; // as the Guard create: nothing is saved
     b->updated_by = session->username;
-    if (!admission_audit_ok(audit_fn_, req, res, "guaranteed_state.baseline.update", baseline_id))
-        return; // admitted without a ticket and the audit row could not be stored: 503, no change
-    // After the `attempted` row of an admission without a ticket, every failure writes its own
-    // outcome row, so the trail never stops at "attempted".
-    const auto fail_after_attempt = [&](const std::string& msg) {
-        if (guardian::admitted_without_ticket())
-            (void)detail::emit_behavioral_audit(audit_fn_, req, res,
-                                                "guaranteed_state.baseline.update", "failure",
-                                                "GuaranteedState", baseline_id, "name=" + name);
-        fail(msg);
-    };
-    std::unique_lock write_lock(guardian::policy_write_mutex());
-    if (guardian::admitted_without_ticket()) {
-        // Judge what is replaced and what is stored again, under the write lock.
-        const auto held = baseline_store_->get_members_checked(baseline_id);
-        const auto rules = store_ && store_->is_open()
-                               ? std::optional(store_->list_rules())
-                               : std::nullopt;
-        const bool readable = held && rules && *rules;
-        if (!readable ||
-            !ids_admitted(**rules, {member_ids.begin(), member_ids.end()}) ||
-            !guardian::rules_are_audit_only(guardian::filter_deployed_members(
-                **rules, {held->begin(), held->end()}))) {
-            write_lock.unlock();
-            return fail_after_attempt(
-                readable ? "The Baseline or its Guards changed while saving. Try again."
-                         : "Save failed: the store is unavailable. Try again.");
-        }
-    }
     // Name and members in one transaction: a failure leaves the Baseline as it was.
     if (auto r = baseline_store_->update_name_and_members(baseline_id, b->name, b->updated_by,
-                                                          member_ids); !r) {
-        write_lock.unlock();
-        return fail_after_attempt("Save failed: " + std::string(strip_conflict_prefix(r.error())));
-    }
+                                                          member_ids); !r)
+        return fail("Save failed: " + std::string(strip_conflict_prefix(r.error())));
 
-    write_lock.unlock();
     const bool deployed = b->lifecycle == kBaselineDeployed;
     (void)detail::emit_behavioral_audit(
         audit_fn_, req, res, "guaranteed_state.baseline.update", "success", "GuaranteedState",
@@ -3202,7 +3031,7 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                     // Render-only capability probe, once per page load: a scratch response
                     // absorbs perm_fn_'s 403 so a denial never touches the real one.
                     // A supervised-tier token is ticketed on both pairs on this
-                    // transport (a render is not one of the three audit-only routes); the hint
+                    // transport (a render has no ticket flow); the hint
                     // answers from the session so the probe writes no auth.approval_required
                     // row (mcp::approval_gated_hint).
                     std::string tier;
@@ -3350,19 +3179,10 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
     // targeting (management-group assignment) + deploy are set afterwards.
     sink.Post("/fragments/guardian/baselines",
              [this](const httplib::Request& req, httplib::Response& res) {
-                 std::optional<auth::Session> who;
                  if (deny_service_scoped_mutation_(req, res, "Write",
-                                                   "guaranteed_state.baseline.create", "", &who))
+                                                   "guaranteed_state.baseline.create", ""))
                      return;
                  if (deny_cross_origin_(req, res, "guaranteed_state.baseline.create", "")) return;
-                 // Audit-only admission, supervised token only: the fact is computed before the
-                 // gate and the gate reads it (guardian_audit_only.hpp).
-                 std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
-                 if (who && who->mcp_tier == "supervised")
-                     audit_only_scope.emplace(guardian::AuditOnlyRoute::kBaselineCreate,
-                                              may_read_guardian_(req)
-                                                  ? posted_guards_fact(req)
-                                                  : guardian::AuditFact::kNeedsTicket);
                  if (!perm_fn_(req, res, "GuaranteedState", "Write")) return;
                  create_baseline_from_form(req, res);
              });
@@ -3398,21 +3218,10 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
     sink.Post(R"(/fragments/guardian/baseline/([A-Za-z0-9._\-]+))",
              [this](const httplib::Request& req, httplib::Response& res) {
                  const std::string id = req.matches[1].str();
-                 std::optional<auth::Session> who;
                  if (deny_service_scoped_mutation_(req, res, "Write",
-                                                   "guaranteed_state.baseline.update", id, &who))
+                                                   "guaranteed_state.baseline.update", id))
                      return;
                  if (deny_cross_origin_(req, res, "guaranteed_state.baseline.update", id)) return;
-                 // Audit-only admission, supervised token only (see the create route above). An edit
-                 // replaces the member set, so both the posted guards and the members the baseline
-                 // holds now must be audit-only: no enforce member is dropped. An edit sends nothing: the change
-                 // reaches devices only through a deploy, which takes a ticket.
-                 std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
-                 if (who && who->mcp_tier == "supervised")
-                     audit_only_scope.emplace(guardian::AuditOnlyRoute::kBaselineEdit,
-                                              may_read_guardian_(req)
-                                                  ? baseline_edit_fact(id, req)
-                                                  : guardian::AuditFact::kNeedsTicket);
                  if (!perm_fn_(req, res, "GuaranteedState", "Write")) return;
                  update_baseline_from_form(req, res, id);
              });

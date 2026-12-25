@@ -23,7 +23,6 @@
 #include "agent_registry.hpp" // classify_and_authorize_dispatch: the real chokepoint over the real registry
 #include "auth_routes.hpp"
 #include "baseline_store.hpp"
-#include "guardian_audit_only.hpp"
 #include "mcp_policy.hpp"
 #include "dex_app_perf_model.hpp" // the app-perf read types (slice-2)
 #include "dex_perf_model.hpp"     // kDexPerfSql: the canned SQL the perf-live read must send
@@ -295,7 +294,7 @@ struct RestGsHarness {
     std::string session_user{"alice"};
     /// The MCP tier of the token the stub session carries ("" = a cookie session). With
     /// `mirror_supervised_gate` the stub perm_fn applies the supervised ticket rule exactly as the
-    /// production mirror does (requires_approval, then the audit-only admission).
+    /// production mirror does (requires_approval).
     std::string session_mcp_tier;
     bool mirror_supervised_gate{false};
     /// The stub auth_fn holds the request to one credential, as `resolve_session` does.
@@ -735,10 +734,8 @@ struct RestGsHarness {
                  req.path == "/api/v1/dex/apps/usage"))
                 return auth_routes_->require_permission(req, res, securable_type, operation);
             if (mirror_supervised_gate && session_mcp_tier == "supervised" &&
-                mcp::requires_approval(session_mcp_tier, securable_type, operation) &&
-                !guardian::rest_audit_only_admits(session_mcp_tier, securable_type, operation,
-                                                  req.method, req.path)) {
-                res.status = guardian::admission_unreadable() ? 503 : 403; // as the mirror
+                mcp::requires_approval(session_mcp_tier, securable_type, operation)) {
+                res.status = 403;
                 return false;
             }
             if (grant_perms)
@@ -14696,7 +14693,7 @@ TEST_CASE("REST gs.status: a confined caller counts neither offline nor out-of-s
 }
 
 
-// ── the audit-only admission (guardian_audit_only.hpp) on the REST rule create and push ──────────
+// ── the supervised tier on the REST push ──────────
 
 namespace {
 
@@ -14718,62 +14715,9 @@ nlohmann::json audit_rule_body(const std::string& rule_id, const std::string& na
 
 } // namespace
 
-TEST_CASE("REST gs.rules create: a supervised token needs no ticket for an explicit audit rule on an "
-          "allow-listed target, and is refused for everything else",
-          "[pg][rest][guaranteed_state][create][audit_only][security]") {
-    RestGsHarness h;
-    h.mirror_supervised_gate = true;
-    h.session_mcp_tier = "supervised";
-
-    auto ok = h.sink.Post("/api/v1/guaranteed-state/rules", audit_rule_body("r-audit", "AuditRule").dump());
-    REQUIRE(ok);
-    CHECK(ok->status == 201);
-    auto stored = h.store->get_rule("r-audit");
-    REQUIRE(stored.has_value());
-    REQUIRE(stored->has_value());
-    CHECK((*stored)->enforcement_mode == "audit");
-
-    struct Case {
-        const char* what;
-        nlohmann::json body;
-    };
-    auto enforce = audit_rule_body("r-enf", "EnforceRule");
-    enforce["enforcement_mode"] = "enforce";
-    auto omitted = audit_rule_body("r-omit", "OmittedMode");
-    omitted.erase("enforcement_mode"); // an omitted mode defaults to enforce
-    auto upper = audit_rule_body("r-up", "UpperMode");
-    upper["enforcement_mode"] = "AUDIT";
-    auto sam = audit_rule_body("r-sam", "SamRule", "SAM\\SAM\\Domains", "F");
-    auto hash = audit_rule_body("r-hash", "HashRule");
-    hash["spark"] = {{"type", "file-change"}};
-    hash["assertion"] = {{"type", "file-hash-equals"},
-                         {"params", {{"path", "C:\\Windows\\notepad.exe"}, {"expected_hash", std::string(64, 'a')}}}};
-    auto legacy = nlohmann::json{{"rule_id", "r-yaml"}, {"name", "Yaml"}, {"enforcement_mode", "audit"},
-                                 {"yaml_source", "name: x\n"}};
-    for (const auto& c : {Case{"enforce", enforce}, Case{"omitted mode", omitted},
-                          Case{"upper-case mode", upper}, Case{"credential target", sam},
-                          Case{"file hash", hash}, Case{"legacy yaml only", legacy}}) {
-        INFO(c.what);
-        auto res = h.sink.Post("/api/v1/guaranteed-state/rules", c.body.dump());
-        REQUIRE(res);
-        CHECK(res->status == 403);
-        const std::string rid = c.body["rule_id"];
-        auto row = h.store->get_rule(rid);
-        REQUIRE(row.has_value());
-        CHECK_FALSE(row->has_value()); // nothing was stored
-    }
-
-    // Unchanged for every other caller: an untiered session still creates an enforce rule, and a
-    // supervised token gets no pre-authorization parse of a body it would be refused anyway.
-    h.session_mcp_tier.clear();
-    auto cookie = h.sink.Post("/api/v1/guaranteed-state/rules", enforce.dump());
-    REQUIRE(cookie);
-    CHECK(cookie->status == 201);
-}
-
 TEST_CASE("REST gs.push: a supervised token is ticketed even when every deployed rule is "
-          "audit-only",
-          "[pg][rest][guaranteed_state][push][audit_only][security]") {
+          "audit-mode",
+          "[pg][rest][guaranteed_state][push][security]") {
     RestGsHarness h;
     h.mirror_supervised_gate = true;
     REQUIRE(h.baseline_store != nullptr);
@@ -14805,111 +14749,9 @@ TEST_CASE("REST gs.push: a supervised token is ticketed even when every deployed
     REQUIRE(refused);
     CHECK(refused->status == 403);
 
-    // The same push by an untiered session is unchanged by the admission.
+    // The same push by an untiered session is unchanged.
     h.session_mcp_tier.clear();
     auto cookie = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
     REQUIRE(cookie);
     CHECK(cookie->status == 202);
-}
-
-TEST_CASE("REST gs.rules create: an admitted ticket-free call writes its attempted row with the "
-          "admission marker first and is refused when that row cannot be stored",
-          "[pg][rest][guaranteed_state][create][audit_only][security]") {
-    RestGsHarness h;
-    h.mirror_supervised_gate = true;
-    REQUIRE(h.baseline_store != nullptr);
-    const auto marked = [&](const char* action) {
-        for (const auto& r : h.audit_log)
-            if (r.action == action && r.result == "attempted" &&
-                r.detail.find("admission=audit_only_no_ticket") != std::string::npos)
-                return true;
-        return false;
-    };
-
-    // Create: the marker row is written, and the rule is stored.
-    h.session_mcp_tier = "supervised";
-    auto ok = h.sink.Post("/api/v1/guaranteed-state/rules", audit_rule_body("r-a", "A").dump());
-    REQUIRE(ok);
-    CHECK(ok->status == 201);
-    CHECK(marked("guaranteed_state.rule.create"));
-
-    // Create with a failing audit store: 503 and nothing stored.
-    h.audit_succeeds = false;
-    auto refused = h.sink.Post("/api/v1/guaranteed-state/rules", audit_rule_body("r-b", "B").dump());
-    REQUIRE(refused);
-    CHECK(refused->status == 503);
-    auto none = h.store->get_rule("r-b");
-    REQUIRE(none.has_value());
-    CHECK_FALSE(none->has_value());
-    h.audit_succeeds = true;
-
-    // An untiered caller writes no marker row.
-    h.audit_log.clear();
-    h.session_mcp_tier.clear();
-    auto cookie = h.sink.Post("/api/v1/guaranteed-state/rules", audit_rule_body("r-c", "C").dump());
-    REQUIRE(cookie);
-    CHECK(cookie->status == 201);
-    CHECK_FALSE(marked("guaranteed_state.rule.create"));
-}
-
-TEST_CASE("REST gs.rules create: a supervised token cannot re-use a rule id a deployed Baseline "
-          "still lists",
-          "[pg][rest][guaranteed_state][create][audit_only][security]") {
-    RestGsHarness h;
-    h.mirror_supervised_gate = true;
-    REQUIRE(h.baseline_store != nullptr);
-    Baseline b;
-    b.baseline_id = "bl-old";
-    b.name = "bl-old";
-    REQUIRE(h.baseline_store->create_baseline(b));
-    auto got = h.baseline_store->get_baseline("bl-old");
-    REQUIRE(got.has_value());
-    got->lifecycle = kBaselineDeployed;
-    got->deployed_snapshot = nlohmann::json(std::vector<std::string>{"r-gone"}).dump();
-    REQUIRE(h.baseline_store->update_baseline(*got));
-
-    h.session_mcp_tier = "supervised";
-    auto reused = h.sink.Post("/api/v1/guaranteed-state/rules", audit_rule_body("r-gone", "Back").dump());
-    REQUIRE(reused);
-    CHECK(reused->status == 403);
-    auto row = h.store->get_rule("r-gone");
-    REQUIRE(row.has_value());
-    CHECK_FALSE(row->has_value());
-    auto fresh = h.sink.Post("/api/v1/guaranteed-state/rules", audit_rule_body("r-new", "New").dump());
-    REQUIRE(fresh);
-    CHECK(fresh->status == 201);
-}
-
-TEST_CASE("REST gs.rules create: a deploy that lists the rule id after the admission is seen "
-          "before the write",
-          "[pg][rest][guaranteed_state][create][audit_only][security]") {
-    RestGsHarness h;
-    h.mirror_supervised_gate = true;
-    h.session_mcp_tier = "supervised";
-    REQUIRE(h.baseline_store != nullptr);
-    Baseline b;
-    b.baseline_id = "bl-late";
-    b.name = "bl-late";
-    REQUIRE(h.baseline_store->create_baseline(b));
-    // The `attempted` row is written between the admission and the write.
-    h.on_audit = [&](const std::string& result) {
-        if (result != "attempted")
-            return;
-        auto got = h.baseline_store->get_baseline("bl-late");
-        REQUIRE(got.has_value());
-        got->lifecycle = kBaselineDeployed;
-        got->deployed_snapshot = nlohmann::json(std::vector<std::string>{"r-late"}).dump();
-        REQUIRE(h.baseline_store->update_baseline(*got));
-    };
-
-    auto res = h.sink.Post("/api/v1/guaranteed-state/rules", audit_rule_body("r-late", "L").dump());
-    REQUIRE(res);
-    CHECK(res->status == 403);
-    bool rechecked = false;
-    for (const auto& r : h.audit_log)
-        rechecked = rechecked || r.detail == "rule id deployed since admission";
-    CHECK(rechecked);
-    auto none = h.store->get_rule("r-late");
-    REQUIRE(none.has_value());
-    CHECK_FALSE(none->has_value());
 }

@@ -25,7 +25,6 @@
 #include "home_ui.hpp" // the landing and sign-in page (GET /home; GET /login redirects there)
 #include "http_route_sink.hpp"
 #include "legacy_self_service_allow.hpp"
-#include "guardian_audit_only.hpp" // rest_audit_only_admits: the one conditional exemption beside the two closed lists
 #include "mcp_policy.hpp"
 #include "mfa_entropy_signal.hpp" // #6995 — the MFA CSPRNG-failure counter (not a store outage)
 #include "mfa_qr.hpp"
@@ -250,26 +249,8 @@ struct AuditProbeScope {
 // definition tools' REST twins from the response-templates routes, which share the pair and have
 // no tool. EXTEND this function when a pair gains a tool, never fork.
 std::string approval_gated_remediation(std::string_view securable_type, std::string_view operation,
-                                       std::string_view method, std::string_view path,
+                                       std::string_view path,
                                        const AuthRoutes::ApprovalGatedToolsFn& tools_for_pair) {
-    // The three Guardian routes that admit an audit-only call without a ticket. A refused call on
-    // one of them held an enforce rule, an audit rule outside the lists, an empty set (nothing to
-    // store), an unarmable Baseline, an edit of a Baseline holding a non-admitted rule, a rule id a
-    // deployed Baseline still lists, or a principal without Read; there is no ticket flow on the
-    // route for it. A failed store read is answered 503 before this text is reached.
-    if (securable_type == "GuaranteedState" && guardian::is_audit_only_route(method, path))
-        return "this call is approval-gated for the supervised MCP tier and this route has no "
-               "ticket flow for it. A supervised token needs no ticket when everything the call "
-               "creates or stores is an audit-mode rule on an ordinary target, meaning a "
-               "registry value, service or file path on the server's exact lists; this call held "
-               "an enforce-mode rule, an audit rule whose target is not on those lists (or a file "
-               "hash), an empty set, a Baseline with no enabled rule that can be armed, an edit of a "
-               "Baseline that holds a rule outside those terms, an unknown guard name or more than 1000 guard names, a new rule under an id a deployed "
-               "Baseline still lists, or it came from a principal without GuaranteedState:Read. "
-               "Use audit-mode rules on ordinary targets or a credential without an MCP tier; a "
-               "rule create or update (not the Baseline routes, which have no MCP twin) can "
-               "instead use the MCP tools create_guardian_rule and update_guardian_rule "
-               "(ticket-then-recall)";
     if (securable_type == "Workflow" && operation == "Execute")
         return "this operation is approval-gated for the supervised MCP tier; call the MCP "
                "execute_workflow tool (POST /mcp/v1/) with an idempotency_key: the first call "
@@ -1594,27 +1575,7 @@ bool AuthRoutes::require_tier_policy(const httplib::Request& req, httplib::Respo
     // would break that recall (consume-then-deny) — so skip it on the MCP
     // endpoint. Keep the denial for EVERY OTHER transport: a REST route hit
     // by an MCP token must not bypass the ticket flow (#520).
-    // One conditional exemption beside the two closed lists in mcp_policy.hpp: a supervised token
-    // on one of the three Guardian routes whose handler computed, BEFORE this gate, that
-    // everything the call creates or stores is an audit rule on the allow-list (see
-    // guardian_audit_only.hpp). Absent scope, a different route or a refused fact: the ticket
-    // denial below stands. require_scoped_permission_outcome carries the identical test.
-    if (req.path != "/mcp/v1/" &&
-        mcp::requires_approval(session.mcp_tier, securable_type, operation) &&
-        !guardian::rest_audit_only_admits(session.mcp_tier, securable_type, operation, req.method,
-                                          req.path)) {
-        // A handler that could not read what it needed to judge the call admits nothing, and
-        // says so: a retry can succeed, a ticket is not what was missing.
-        if (guardian::admission_unreadable() && guardian::is_audit_only_route(req.method, req.path)) {
-            audit_log(req, "auth.approval_required", "denied", "", "",
-                      "MCP token tier '" + session.mcp_tier + "': " + securable_type + ":" + operation +
-                          " could not be checked (store read failed)");
-            res.status = 503;
-            res.set_content(detail::a4_error(res, "cannot check this call right now; nothing was changed",
-                                             {.retry_after_ms = 5000}),
-                            "application/json");
-            return false;
-        }
+    if (req.path != "/mcp/v1/" && mcp::requires_approval(session.mcp_tier, securable_type, operation)) {
         audit_log(req, "auth.approval_required", "denied", "", "",
                   "MCP token tier '" + session.mcp_tier + "' requires approval for " +
                       securable_type + ":" + operation + " on a non-MCP transport");
@@ -1627,7 +1588,7 @@ bool AuthRoutes::require_tier_policy(const httplib::Request& req, httplib::Respo
         // would separately admit the caller).
         // Named local: the A4 options hold views, so the text must outlive the a4_denial call.
         const std::string remediation =
-            approval_gated_remediation(securable_type, operation, req.method, req.path,
+            approval_gated_remediation(securable_type, operation, req.path,
                                        approval_gated_tools_fn_);
         res.set_content(
             detail::a4_denial(
@@ -1755,27 +1716,13 @@ ScopedGateOutcome AuthRoutes::require_scoped_permission_outcome(const httplib::R
         // consume-then-denied. Do not remove it as "dead defense-in-depth".
         // Mirrors require_permission exactly (gov: architect/consistency/security).
         if (req.path != "/mcp/v1/" &&
-            mcp::requires_approval(session->mcp_tier, securable_type, operation) &&
-            !guardian::rest_audit_only_admits(session->mcp_tier, securable_type, operation,
-                                              req.method, req.path)) {
-            // A handler that could not read what it needed to judge the call admits nothing, and
-            // says so: a retry can succeed, a ticket is not what was missing.
-            if (guardian::admission_unreadable() && guardian::is_audit_only_route(req.method, req.path)) {
-                audit_log(req, "auth.approval_required", "denied", "", "",
-                          "MCP token tier '" + session->mcp_tier + "': " + securable_type + ":" + operation +
-                              " could not be checked (store read failed)");
-                res.status = 503;
-                res.set_content(detail::a4_error(res, "cannot check this call right now; nothing was changed",
-                                                 {.retry_after_ms = 5000}),
-                                "application/json");
-                return ScopedGateOutcome::Unavailable;
-            }
+            mcp::requires_approval(session->mcp_tier, securable_type, operation)) {
             audit_log(req, "auth.approval_required", "denied", "", "",
                       "MCP token tier '" + session->mcp_tier + "' requires approval for " +
                           securable_type + ":" + operation + " on a non-MCP transport");
             res.status = 403;
             const std::string remediation =
-                approval_gated_remediation(securable_type, operation, req.method, req.path,
+                approval_gated_remediation(securable_type, operation, req.path,
                                        approval_gated_tools_fn_);
             res.set_content(
                 detail::a4_denial(

@@ -12,7 +12,6 @@
  */
 
 #include "auth_routes.hpp"
-#include "guardian_audit_only.hpp"
 #include "mcp_server.hpp"
 #include "mcp_stream.hpp"
 
@@ -902,6 +901,27 @@ TEST_CASE("AuthRoutes::require_permission - supervised MCP token blocked from ap
     CHECK_FALSE(ok);
     CHECK(res.status == 403);
     CHECK(res.body.find("approval") != std::string::npos);
+}
+
+// No Guardian write is ticket-free: an audit-mode rule body is refused like any other.
+TEST_CASE("AuthRoutes::require_permission - supervised MCP token blocked from every Guardian "
+          "write on a REST transport",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    auto raw = fix.api_tokens->create_token("mcp-gsw-sup", "test_user",
+                                            now + 3600, "", "supervised");
+    REQUIRE(raw.has_value());
+    for (const char* op : {"Write", "Push", "Delete"}) {
+        auto req = request_with_header("Authorization", "Bearer " + *raw);
+        req.method = "POST";
+        req.path = "/api/v1/guaranteed-state/rules";
+        req.body = R"({"enforcement_mode":"audit"})";
+        httplib::Response res;
+        CHECK_FALSE(fix.ar->require_permission(req, res, "GuaranteedState", op));
+        CHECK(res.status == 403);
+    }
 }
 
 // Workflow:Execute joined the supervised-tier requires_approval() list (owner ruling 2026-10-30).
@@ -3260,171 +3280,4 @@ TEST_CASE("LogCapture nested captures restore the outer logger and leave no regi
     }
     CHECK(spdlog::default_logger() == before);
     CHECK(spdlog::get("test_log_capture") == nullptr);
-}
-
-
-// ── the audit-only admission at the REAL mirror (guardian_audit_only.hpp) ────────────────────────
-// A supervised token is ticketed on GuaranteedState:Write and :Push on a REST transport, except for Write on
-// the three Guardian routes whose handler computed, before the gate, an audit-only fact. Both mirror
-// sites (require_tier_policy here, require_scoped_permission_outcome through the same predicate)
-// call ONE function; this pins the global one with exact outcomes.
-
-TEST_CASE("AuthRoutes::require_tier_policy - a supervised token's Guardian write is admitted only "
-          "under an audit-only scope for that exact route",
-          "[pg][auth_routes][mcp][tier_policy][audit_only][security]") {
-    AuthRoutesFixture fix;
-    auth::Session session;
-    session.username = "test_user";
-    session.mcp_tier = "supervised";
-    const auto gate = [&](const char* path, const char* op) {
-        httplib::Request req;
-        req.method = "POST";
-        req.path = path;
-        httplib::Response res;
-        const bool ok = fix.ar->require_tier_policy(req, res, session, "GuaranteedState", op, true);
-        return std::pair<bool, httplib::Response>{ok, std::move(res)};
-    };
-
-    // No scope: the ticket denial, with the text that names what is admitted instead.
-    auto none = gate("/api/v1/guaranteed-state/rules", "Write");
-    CHECK_FALSE(none.first);
-    CHECK(none.second.status == 403);
-    CHECK(none.second.body.find("audit-mode rule on an ordinary target") != std::string::npos);
-    CHECK(none.second.body.find("no ticket flow") != std::string::npos);
-    CHECK(none.second.body.find("create_guardian_rule") != std::string::npos);
-
-    {
-        yuzu::server::guardian::AuditOnlyAdmissionScope scope(
-            yuzu::server::guardian::AuditOnlyRoute::kRuleCreate, /*audit_only=*/true);
-        CHECK(gate("/api/v1/guaranteed-state/rules", "Write").first);
-        // The scope names ONE route: another Write route, the Push pair, and a different method
-        // all keep the ticket denial.
-        CHECK_FALSE(gate("/fragments/guardian/baselines", "Write").first);
-        CHECK_FALSE(gate("/api/v1/guaranteed-state/rules", "Push").first);
-        CHECK_FALSE(gate("/api/v1/guaranteed-state/rules", "Delete").first);
-        CHECK_FALSE(gate("/api/v1/guaranteed-state/push", "Push").first);
-    }
-    {
-        yuzu::server::guardian::AuditOnlyAdmissionScope refused(
-            yuzu::server::guardian::AuditOnlyRoute::kRuleCreate, /*audit_only=*/false);
-        auto res = gate("/api/v1/guaranteed-state/rules", "Write");
-        CHECK_FALSE(res.first);
-        CHECK(res.second.status == 403);
-    }
-    // After the scope is gone nothing lingers.
-    CHECK_FALSE(gate("/api/v1/guaranteed-state/rules", "Write").first);
-
-    // An operator token, an untiered one and a readonly one never consult the scope: the
-    // supervised ticket rule is what this admission relaxes, and only for that tier.
-    yuzu::server::guardian::AuditOnlyAdmissionScope scope(
-        yuzu::server::guardian::AuditOnlyRoute::kRuleCreate, true);
-    session.mcp_tier = "operator";
-    httplib::Request req;
-    req.method = "POST";
-    req.path = "/api/v1/guaranteed-state/rules";
-    httplib::Response res;
-    CHECK_FALSE(fix.ar->require_tier_policy(req, res, session, "GuaranteedState", "Write", true));
-    CHECK(res.body.find("does not allow") != std::string::npos); // refused by tier_allows, not by tickets
-}
-
-TEST_CASE("AuthRoutes::require_scoped_permission_outcome - the second mirror site admits a supervised "
-          "token's audit-only Guardian write only under the scope, and falls through to the "
-          "caller's own permission",
-          "[pg][auth_routes][mcp][tier_policy][audit_only][security]") {
-    AuthRoutesFixture fix;
-    REQUIRE(fix.auth_mgr.upsert_user("plain_user", "password1234", auth::Role::user));
-    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
-                         std::chrono::system_clock::now().time_since_epoch())
-                         .count();
-    const auto bearer = [&](const char* who, const char* tier) {
-        auto raw = fix.api_tokens->create_token("t", who, now + 3600, "", tier);
-        REQUIRE(raw.has_value());
-        return "Bearer " + *raw;
-    };
-    const auto gate = [&](const std::string& auth_header, const char* path) {
-        httplib::Request req;
-        req.method = "POST";
-        req.path = path;
-        req.set_header("Authorization", auth_header);
-        httplib::Response res;
-        const auto out = fix.ar->require_scoped_permission_outcome(req, res, "GuaranteedState",
-                                                                   "Write", "agent-1");
-        return std::pair<ScopedGateOutcome, httplib::Response>{out, std::move(res)};
-    };
-    const auto supervised_admin = bearer("test_user", "supervised");
-
-    // No scope: the ticket denial.
-    auto none = gate(supervised_admin, "/api/v1/guaranteed-state/rules");
-    CHECK(none.first != ScopedGateOutcome::Admitted);
-    CHECK(none.second.status == 403);
-    {
-        yuzu::server::guardian::AuditOnlyAdmissionScope scope(
-            yuzu::server::guardian::AuditOnlyRoute::kRuleCreate, /*audit_only=*/true);
-        CHECK(gate(supervised_admin, "/api/v1/guaranteed-state/rules").first ==
-              ScopedGateOutcome::Admitted);
-        // Another route, and a false fact, keep the ticket denial.
-        CHECK(gate(supervised_admin, "/fragments/guardian/baselines").first !=
-              ScopedGateOutcome::Admitted);
-        yuzu::server::guardian::AuditOnlyAdmissionScope refused(
-            yuzu::server::guardian::AuditOnlyRoute::kRuleCreate, /*audit_only=*/false);
-        CHECK(gate(supervised_admin, "/api/v1/guaranteed-state/rules").first !=
-              ScopedGateOutcome::Admitted);
-    }
-    // The carve-out relaxes only the ticket: a principal the permission check refuses is refused
-    // exactly as an untiered token of the same user is.
-    yuzu::server::guardian::AuditOnlyAdmissionScope scope(
-        yuzu::server::guardian::AuditOnlyRoute::kRuleCreate, true);
-    const auto admin_untiered = gate(bearer("test_user", ""), "/api/v1/guaranteed-state/rules");
-    CHECK(admin_untiered.first == ScopedGateOutcome::Admitted); // the baseline the comparison rests on
-    const auto plain_untiered = gate(bearer("plain_user", ""), "/api/v1/guaranteed-state/rules");
-    const auto plain_supervised =
-        gate(bearer("plain_user", "supervised"), "/api/v1/guaranteed-state/rules");
-    CHECK(plain_supervised.first == plain_untiered.first);
-}
-
-TEST_CASE("AuthRoutes::require_tier_policy - a call the handler could not judge is a retryable 503, "
-          "not a ticket refusal",
-          "[pg][auth_routes][mcp][tier_policy][audit_only][security]") {
-    AuthRoutesFixture fix;
-    yuzu::test::PostgresTestDb audit_db{admin_gate_table_audit_tpl};
-    REQUIRE(audit_db.available());
-    pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
-    AuditStore audit_store{audit_pool};
-    REQUIRE(audit_store.is_open());
-    AuthRoutes ar{fix.cfg, fix.auth_mgr, /*rbac_store=*/nullptr, fix.api_tokens.get(),
-                  &audit_store, /*mgmt_group_store=*/nullptr, /*tag_store=*/nullptr,
-                  fix.analytics.get(), fix.oidc_mu, fix.oidc_provider};
-    auth::Session session;
-    session.username = "test_user";
-    session.mcp_tier = "supervised";
-    httplib::Request req;
-    req.method = "POST";
-    req.path = "/api/v1/guaranteed-state/rules";
-    httplib::Response res;
-    yuzu::server::guardian::AuditOnlyAdmissionScope scope(
-        yuzu::server::guardian::AuditOnlyRoute::kRuleCreate,
-        yuzu::server::guardian::AuditFact::kUnreadable);
-    CHECK_FALSE(ar.require_tier_policy(req, res, session, "GuaranteedState", "Write", true));
-    CHECK(res.status == 503);
-    CHECK(res.body.find("retry_after_ms") != std::string::npos);
-
-    // The second mirror site answers the same.
-    REQUIRE(fix.auth_mgr.upsert_user("test_user", "password1234", auth::Role::admin));
-    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
-                         std::chrono::system_clock::now().time_since_epoch())
-                         .count();
-    auto raw = fix.api_tokens->create_token("t", "test_user", now + 3600, "", "supervised");
-    REQUIRE(raw.has_value());
-    req.set_header("Authorization", "Bearer " + *raw);
-    httplib::Response scoped;
-    CHECK(ar.require_scoped_permission_outcome(req, scoped, "GuaranteedState", "Write",
-                                                    "agent-1") == ScopedGateOutcome::Unavailable);
-    CHECK(scoped.status == 503);
-
-    // Each refusal left its own audit row.
-    const auto rows = audit_store.query(AuditQuery{.action = "auth.approval_required"});
-    REQUIRE(rows.has_value());
-    REQUIRE(rows->size() == 2);
-    for (const auto& row : *rows)
-        CHECK(row.detail.find("could not be checked") != std::string::npos);
 }

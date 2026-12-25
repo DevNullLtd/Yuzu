@@ -75,8 +75,6 @@
                                      // the #3789 GET /api/executions precedent, not re-derived
 #include "guardian_order_json.hpp" // UP-14: the shared JSON of a device's ordering block
 #include "guardian_rule_body_shape.hpp" // SG-5: the one rule type table and value sets
-#include "guardian_policy_write_lock.hpp"
-#include "guardian_audit_only.hpp" // the audit-only admission scope (supervised tier, three Guardian routes)
 #include "guardian_rule_spec.hpp"
 #include "guardian_schema_registry.hpp"
 #include "http_route_sink.hpp"
@@ -20411,18 +20409,10 @@ void RestApiV1::register_routes(
                  res.set_content(catalog.json, "application/json");
              });
 
-    // Not a gate: it refuses nothing (the response is discarded and the route's own gate answers).
-    // It decides only whether stored Guardian state may be consulted for the audit-only fact, so a
-    // caller who cannot read that state learns nothing from the refusal it gets.
-    auto may_read_guardian = [perm_fn](const httplib::Request& req) -> bool {
-        httplib::Response discarded;
-        return perm_fn(req, discarded, "GuaranteedState", "Read");
-    };
-
     sink.Post("/api/v1/guaranteed-state/rules", [auth_fn, perm_fn, audit_fn, step_up_fn,
                                                  guaranteed_state_store,
                                                  iso_now,
-                                                 deny_fleet_wide_service_scoped, baseline_store, may_read_guardian](
+                                                 deny_fleet_wide_service_scoped](
                                                      const httplib::Request& req,
                                                      httplib::Response& res) {
         // Same confinement gap as the read routes above, on the mutating
@@ -20449,26 +20439,6 @@ void RestApiV1::register_routes(
         auto session = auth_fn(req, res);
         if (!session)
             return;
-        // The audit-only admission (guardian_audit_only.hpp): for a supervised token only, the
-        // fact "this body is one explicit audit-mode rule on an allow-listed target" is computed
-        // from the raw body BEFORE the gate, and the gate reads it. Every other caller keeps the
-        // order it had: no scope, no pre-authorization parse. Default and failure: ticket required.
-        std::optional<guardian::AuditOnlyAdmissionScope> audit_only_scope;
-        if (session->mcp_tier == "supervised") {
-            auto fact = guardian::AuditFact::kNeedsTicket;
-            if (guardian::rule_create_body_is_audit_only(req.body) && may_read_guardian(req)) {
-                // A rule id a deployed Baseline still lists (its rule was deleted) would put the
-                // new rule straight into the enforced set: that keeps its ticket.
-                const auto deployed = baseline_store && baseline_store->is_open()
-                                          ? std::optional(baseline_store->deployed_member_rule_ids())
-                                          : std::nullopt;
-                if (!deployed || !*deployed)
-                    fact = guardian::AuditFact::kUnreadable;
-                else if (!guardian::rule_create_reuses_deployed_id(req.body, **deployed))
-                    fact = guardian::AuditFact::kAuditOnly;
-            }
-            audit_only_scope.emplace(guardian::AuditOnlyRoute::kRuleCreate, fact);
-        }
         if (!perm_fn(req, res, "GuaranteedState", "Write"))
             return;
         if (step_up_fn && !step_up_fn(req, res, *session, "POST /api/v1/guaranteed-state/rules"))
@@ -20616,66 +20586,12 @@ void RestApiV1::register_routes(
                 audit_rid, "invalid rule_id, missing name, or missing yaml_source");
             return;
         }
-        // The rule that is about to be stored is judged again when the admission above rested on
-        // the audit-only fact: the stored spec, not the body text, is what agents will receive.
-        if (audit_only_scope && audit_only_scope->audit_only() &&
-            !guardian::judge_audit_only(row.enforcement_mode, row.spec_json).admitted()) {
-            res.status = 403;
-            res.set_content(detail::error_json_a4(
-                                403, "the rule is not an audit-mode rule on an ordinary target",
-                                cid, "send enforcement_mode \"audit\" with a target on the "
-                                     "audit-only allow-list, or use the MCP "
-                                     "create_guardian_rule tool, which takes an approval ticket"),
-                            "application/json");
-            (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.rule.create",
-                                                "denied", "GuaranteedState", audit_rid,
-                                                "audit-only admission refused the stored spec");
-            return;
-        }
         row.created_by = session->username;
         row.updated_by = session->username;
         row.created_at = iso_now();
         row.updated_at = row.created_at;
 
-        // Admitted without a ticket: no audit row, no change. The `attempted` row carries the
-        // admission marker; a row that cannot be stored refuses the create (503, nothing stored).
-        if (guardian::admitted_without_ticket() &&
-            !detail::audit_attempted(audit_fn, req, res, "guaranteed_state.rule.create",
-                                     "GuaranteedState", audit_rid,
-                                     std::string(guardian::kAdmissionMarker)))
-            return;
-
-        // A ticket-free create judges the deployed list again under the write lock: a deploy that
-        // landed since the admission may now list this rule id.
-        std::unique_lock write_lock(guardian::policy_write_mutex(), std::defer_lock);
-        if (guardian::admitted_without_ticket()) {
-            write_lock.lock();
-            const auto deployed = baseline_store && baseline_store->is_open()
-                                      ? std::optional(baseline_store->deployed_member_rule_ids())
-                                      : std::nullopt;
-            const bool readable = deployed && *deployed;
-            if (!readable || (**deployed).contains(row.rule_id)) {
-                write_lock.unlock();
-                res.status = readable ? 403 : 503;
-                res.set_content(
-                    readable ? detail::error_json_a4(403, "a deployed Baseline now lists this rule id",
-                                                     cid, "use another rule_id")
-                             : detail::a4_error(res, "Guardian baseline store unavailable",
-                                                detail::A4ErrorOpts{
-                                                    .retry_after_ms = mcp::kMcpStoreFaultRetryMs,
-                                                    .remediation = "retry shortly"}),
-                    "application/json");
-                (void)detail::emit_behavioral_audit(
-                    audit_fn, req, res, "guaranteed_state.rule.create", "failure",
-                    "GuaranteedState", audit_rid,
-                    readable ? "rule id deployed since admission" : "baseline read degraded");
-                return;
-            }
-        }
-
         auto result = guaranteed_state_store->create_rule(row);
-        if (write_lock.owns_lock())
-            write_lock.unlock();
         if (!result) {
             if (guardian_rule_error_is_store_fault(result.error())) {
                 spdlog::warn("guaranteed_state.rule.create store failure: {}",
@@ -21198,10 +21114,7 @@ void RestApiV1::register_routes(
 
                  // `existing_rule` is the row `updated` was merged from: the store lands the
                  // write only while the stored rule still equals it (#8952 D-up-1, D-up-2).
-                 const auto result = [&] {
-                     const std::lock_guard lock(guardian::policy_write_mutex());
-                     return guaranteed_state_store->update_rule(updated, &existing_rule);
-                 }();
+                 auto result = guaranteed_state_store->update_rule(updated, &existing_rule);
                  if (!result) {
                      if (guardian_rule_error_is_store_fault(result.error())) {
                          spdlog::warn("guaranteed_state.rule.update store failure: {}",

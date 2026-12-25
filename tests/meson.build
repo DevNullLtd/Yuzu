@@ -2450,7 +2450,6 @@ if build_server
       'unit/server/test_guardian_ingest.cpp',
       'unit/server/test_baseline_store.cpp',
       'unit/server/test_guardian_push_builder.cpp',
-      'unit/server/test_guardian_audit_only.cpp', # the audit-only admission predicate, route table and scope
       'unit/server/test_guardian_resilience_schema.cpp',
       'unit/server/test_guardian_rule_body_shape.cpp', # SG-5: the shared Guardian rule type table and value sets
       'unit/server/test_guardian_routes.cpp',
@@ -6381,14 +6380,6 @@ test('access audit production wiring lexical gate',
 test('same-site gate production wiring lexical gate',
   _python3_test,
   args: [files('test_same_site_wiring_lexical.py')],
-  suite: 'docs',
-  timeout: 30,
-)
-# The audit-only Guardian admission (guardian_audit_only.hpp): who builds the request-scoped scope,
-# who reads it, where the one admission decision is called (source-text only, so Python).
-test('audit-only Guardian admission scope lexical gate',
-  _python3_test,
-  args: [files('test_audit_only_scope_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )
