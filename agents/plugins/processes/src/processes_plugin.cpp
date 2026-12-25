@@ -630,7 +630,7 @@ void resolve_user_filter(yuzu::processes::Filters& filters) {
 // The image behind one row of the detail listing, asked for only to name a process whose name is
 // cut. `start_token` is the start time the row was read with: on Linux it is the stat start time,
 // and an image read for another start time is no answer. On macOS the start stamp is read again after the
-// image, through agent core's bounded detail read, and a pid that no longer has the row's token is no answer.
+// image, through agent core's bounded detail read, and a pid whose stamp differs from the row's token is no answer.
 yuzu::processes::ImageFact detail_row_image(std::uint32_t pid,
                                             [[maybe_unused]] std::optional<std::uint64_t> start_token) {
     yuzu::shared::ProcAccessTally tally; // the refusal is the row's filter being unevaluated

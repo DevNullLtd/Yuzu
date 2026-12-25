@@ -225,7 +225,7 @@ windows_reopen_refusal(const WinFileFacts& facts) noexcept {
 }
 
 /// Whether a file the listing named (`expected_id` and `expected_dev`, each 0 when not read) is the one a
-/// handle now names: an id the listing read must match, and so must the device or volume it read, since an
+/// handle names at hash time: an id the listing read must match, and so must the device or volume it read, since an
 /// id is unique on one device only.
 [[nodiscard]] constexpr bool same_listed_object(std::uint64_t id, std::uint64_t dev, std::uint64_t expected_id,
                                                 std::uint64_t expected_dev) noexcept {
@@ -233,7 +233,7 @@ windows_reopen_refusal(const WinFileFacts& facts) noexcept {
 }
 
 /// The outcome of a refused descriptor once the listing's identity is weighed first. Hashing is asked only of
-/// a row the listing named a file, so a descriptor that now names an object of another type (a pipe, a
+/// a row the listing named a file, so a descriptor that names an object of another type (a pipe, a
 /// directory) is another object than the listing's, not a miss for the file: `not_regular` becomes
 /// `descriptor_reused` when the listing read an identity (`expected_id` != 0).
 [[nodiscard]] constexpr DescriptorHashOutcome identity_change_first(DescriptorHashOutcome outcome,
