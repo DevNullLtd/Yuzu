@@ -271,12 +271,8 @@ A cancel ends the request only in the state and attempt number the service read 
 and never while the sender's own outcome row for it is still owed: that row is stored first, so the
 sender's record of the attempt is not replaced by an operator cancel. A `dead` request that another
 operator replayed in the meantime is `pending` again, and the cancel is refused `wrong_state` naming
-`pending`: it never ends the replay. When the sender moved or settled the request after that read (the
-request changed state or attempt number, or now owes its own outcome row) and no operator has replayed or
-sent it again since, the service reads it again, stores the owed row and clears its flag, and makes the cancel once more from what it read, once and
-no more, if the request is `pending`, `retry_wait` or `dead`. The outcome audit row of such a cancel carries
-`changed_from` and `changed_attempt_no`, the state and attempt number the change was made from; its `from`
-and `attempt_no` stay what the first read saw.
+`pending`: it never ends the replay. A cancel that finds nothing to change is read again and tried once
+more under the rule given with the repeats below.
 
 **Resolve.** `POST /api/v1/outbound/requests/{id}/resolve` (MCP `resolve_outbound_request`) acts on a
 `needs_resolution` request. The body is strict JSON (an unknown or repeated key is refused):
@@ -310,12 +306,26 @@ only as present or absent with a length in bytes, never their text; the ticket b
 by a SHA-256 digest, so a call that changes either does not use the approval.
 
 A repeat of an action that already took effect on the request (same end state) answers `200` and changes
-nothing; a different action on a finished request is `409` `wrong_state`. Both routes write the audit
-row `attempted` before the change (no row, no change: `503`) and the outcome row after. When the request
-still owes the sender's outcome row for its earlier attempt, that row is written between the two (from the
-state and reason before the change) and its flag is cleared first; if it cannot be stored, nothing changes
-(`503`). Neither route
-opens a credential, resolves a name or sends.
+nothing; a different action on a finished request is `409` `wrong_state`. These routes and the replay
+route write the audit row `attempted` before the change (no row, no change: `503`) and the outcome row
+after. The store refuses every one of the five changes (cancel, `delivered`, `send_again`, `abandon`,
+replay) while the request still owes the sender's outcome row for its earlier attempt. So when it owes
+that row, the row is written between the two (from the state and reason before the change) and its flag
+is cleared first; if it cannot be stored, nothing changes (`503`). If the change then applies nothing,
+the request is read again and the change is tried once more, never more than twice in all, but only
+when the request is still the one the operator read: its generation is the one first read (only an
+operator's replay or send again raises it, so a request at another generation is another operator's
+work, which a cancel must not end and a preview token does not name). Then, when the request owes its
+row after all (the sender settled it in between), that row is written and the change is tried once more,
+and when it is not owed but still meets the conditions of the action (a cancel: `pending`, `retry_wait`
+or `dead`; a replay: `dead` with the attempt number the caller saw; a resolve: `needs_resolution` with
+that attempt number), the sender having set and cleared the flag in between, the change is tried once
+more. Any other answer is given from that fresh read. When the second change is made from a read that
+shows another state or attempt number than the first, the outcome audit row carries `changed_from` and
+`changed_attempt_no`, the state and attempt number that read showed; its `from` and `attempt_no` stay
+what the first read saw. A cancel of a request that is `sending` is `409` `in_flight`, whether or not it
+owes a row. While the audit store cannot take rows, these routes answer `503` and change nothing. None
+of them opens a credential, resolves a name or sends.
 
 The get view lists the actions a request accepts (`accepted_actions`) and marks a request an operator
 ended or moved (`resolved_by_operator`). For a request in `needs_resolution` it also lists the attempts
@@ -394,6 +404,9 @@ A replay moves the request from `dead` back to `pending`, reason `operator_repla
   count would pass the cap. A keyed `dead` request already counts toward its submitter's count (see [The
   queue cap](#the-queue-cap)), so a replay does not count it a second time there.
 - **A paused connection does not refuse a replay.** The request waits until the connection is resumed.
+- **An owed sender row is written first.** A `dead` request that still owes the sender's outcome row
+  gets that row stored and its flag cleared before the replay, as for the other actions (see the
+  repeats of [Cancel and resolve](#cancel-and-resolve)).
 
 The refusals of a replay, in the order they are made (the first that applies is the answer):
 
@@ -644,14 +657,15 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
 Cancel, resolve and replay write `outbound.request.cancel`, `outbound.request.resolve` and
 `outbound.request.replay` rows. A body that does not parse writes one `denied` row and nothing else.
 Otherwise the service writes an `attempted` row first (if it cannot be stored, nothing changes and the
-call answers `503`), then one outcome row:
+call answers `503`). A request that still owes the sender's outcome row then also gets that row (a
+system row marked `reconciled=true`) before the change. The outcome row follows, one of:
 
 - `success` when the change was applied;
 - `denied` when the request is refused because of what it is or what the caller sent: `wrong_state`,
   `attempt_mismatch`, `in_flight`, and, for a replay, `payload_expired`, `effect_unknown`,
   `not_replayable` (with the fixed refusal token) and `preview_stale`, with the reason;
-- `failure` when the store fails, or when a replay is refused as `queue_full` (the row names
-  `reason=queue_full`).
+- `failure` when the store fails, when the sender's owed row could not be written (nothing changed), or
+  when a replay is refused as `queue_full` (the row names `reason=queue_full`).
 
 A request that does not exist when it is first read (`not_found`) and a request store that is not open write no row.
 The detail names the request id, generation, the states before and after, the attempt number, the surface

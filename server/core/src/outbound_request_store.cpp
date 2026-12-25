@@ -2250,12 +2250,16 @@ OutboundRequestStore::resolve_delivered(std::string_view id, std::int32_t attemp
     if (!transition_allowed(RequestState::NeedsResolution, RequestState::Delivered) ||
         attempt_no < 0 || ref.size() > kMaxExternalRefBytes)
         return std::unexpected(Error::DbError);
+    // As for cancel, no resolve statement matches a request that still owes the sender's outcome
+    // row (`audit_owed`): that row is built from the state and reason the statement would replace
+    // (after a send again the request is `pending`, from which the builder makes no row), so the
+    // resolution service stores it first and then tries again.
     const auto out = run_transition(
         pool_,
         "UPDATE outbound_request_store.request SET state = 'delivered', outcome_reason = $3, "
         "external_ref = $4::text, attempt_token = NULL, claim_expires_at = NULL, "
-        "updated_at = now() WHERE id = $1::uuid AND state = 'needs_resolution' AND "
-        "attempt_no = $2::integer RETURNING state, generation",
+        "updated_at = now() WHERE id = $1::uuid AND NOT audit_owed AND "
+        "state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation",
         {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorDelivered},
          ref.empty() ? std::optional<std::string>{} : std::optional<std::string>{std::string{ref}}},
         "resolve delivered failed");
@@ -2286,7 +2290,7 @@ OutboundRequestStore::resolve_send_again(std::string_view id, std::int32_t attem
         "UPDATE outbound_request_store.request SET state = 'pending', outcome_reason = $3, "
         "generation = generation + 1, attempt_token = NULL, claim_expires_at = NULL, "
         "next_attempt_at = now(), expires_at = now() + make_interval(secs => "
-        "$4::double precision), updated_at = now() WHERE id = $1::uuid AND "
+        "$4::double precision), updated_at = now() WHERE id = $1::uuid AND NOT audit_owed AND "
         "state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation",
         {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorResend},
          std::to_string(ttl.count())},
@@ -2322,7 +2326,7 @@ OutboundRequestStore::replay_dead(std::string_view id, std::int32_t attempt_no,
         const pg::PgResult head = pg::exec_params(
             conn,
             "SELECT state, attempt_no, submitter, body_bytes, ordering_key IS NOT NULL, "
-            "payload_dropped_at IS NOT NULL FROM outbound_request_store.request "
+            "payload_dropped_at IS NOT NULL, audit_owed FROM outbound_request_store.request "
             "WHERE id = $1::uuid FOR UPDATE",
             std::vector<std::string>{std::string{id}});
         const auto head_rows = returning_rows(head, "replay read failed", fault);
@@ -2342,8 +2346,12 @@ OutboundRequestStore::replay_dead(std::string_view id, std::int32_t attempt_no,
         }
         const bool keyed = text_at(head, 0, 4) == "t";
         const bool dropped = text_at(head, 0, 5) == "t";
-        if (*state != RequestState::Dead || *attempt != attempt_no || dropped)
-            return true; // not applied: the row is left as it was
+        const bool owed = text_at(head, 0, 6) == "t";
+        // Not applied, before the cap check: the row is left as it was. A request that owes the
+        // sender's outcome row is refused as the other operator changes refuse it (the owed row is
+        // stored and the flag cleared first).
+        if (*state != RequestState::Dead || *attempt != attempt_no || dropped || owed)
+            return true;
 
         // The caps, as for an enqueue. The replayed row is read by the count only when it is keyed
         // (and then for its submitter's figure only), so it is counted once: the global count and
@@ -2370,14 +2378,14 @@ OutboundRequestStore::replay_dead(std::string_view id, std::int32_t attempt_no,
         // generation + 1 changes the wire key the vendor sees. `attempt_no` keeps counting, and
         // `expires_at` is reset so the expiry pass does not end the request at once. The ordering
         // key and sequence, the caller key and the payload digest are not touched, and a request
-        // whose payload was dropped never matches.
+        // whose payload was dropped or that owes the sender's outcome row never matches.
         const pg::PgResult res = pg::exec_params(
             conn,
             "UPDATE outbound_request_store.request SET state = 'pending', outcome_reason = $3, "
             "generation = generation + 1, attempt_token = NULL, claim_expires_at = NULL, "
             "next_attempt_at = now(), expires_at = now() + make_interval(secs => "
             "$4::double precision), updated_at = now() WHERE id = $1::uuid AND state = 'dead' "
-            "AND attempt_no = $2::integer AND payload_dropped_at IS NULL "
+            "AND attempt_no = $2::integer AND payload_dropped_at IS NULL AND NOT audit_owed "
             "RETURNING state, generation",
             std::vector<std::optional<std::string>>{std::string{id}, std::to_string(attempt_no),
                                                     std::string{reason::kOperatorReplayed},
@@ -2451,7 +2459,8 @@ OutboundRequestStore::resolve_abandon(std::string_view id, std::int32_t attempt_
         pool_,
         "UPDATE outbound_request_store.request SET state = 'abandoned', outcome_reason = $3, "
         "attempt_token = NULL, claim_expires_at = NULL, updated_at = now() WHERE id = $1::uuid "
-        "AND state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation",
+        "AND NOT audit_owed AND state = 'needs_resolution' AND attempt_no = $2::integer "
+        "RETURNING state, generation",
         {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorAbandoned}},
         "resolve abandon failed");
     if (out && out->applied) {

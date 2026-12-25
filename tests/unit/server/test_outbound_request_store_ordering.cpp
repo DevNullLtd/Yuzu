@@ -218,8 +218,12 @@ struct Fixture {
                         ->settle(rec.id, *rec.attempt_token,
                                  settle_to(S::NeedsResolution, "ambiguous_send"), fence())
                         .value());
-            if (state == "abandoned")
+            if (state == "abandoned") {
+                // The settle left the sender's outcome row owed, and the store's resolve does not
+                // match a request that owes it: store it (clear the flag) first.
+                REQUIRE(store->mark_audit_written(id, 1).value());
                 REQUIRE(store->resolve_abandon(id, 1).value().applied);
+            }
         } else if (state == "dead") {
             const auto rec = claim_with_intent(id);
             REQUIRE(store
@@ -977,6 +981,9 @@ TEST_CASE("request store[pg]: sending a needs_resolution head again keeps its po
     REQUIRE_FALSE(position.empty());
     CHECK_FALSE(f.claim().has_value()); // ambiguous: the key is held
 
+    // The sender's outcome row of the ambiguous attempt is stored (flag cleared) first: the
+    // store's resolve does not match a request that still owes it.
+    REQUIRE(f.store->mark_audit_written(head, 1).value());
     const auto again = f.store->resolve_send_again(head, 1, std::chrono::seconds{3600});
     REQUIRE(again.has_value());
     REQUIRE(again->applied);

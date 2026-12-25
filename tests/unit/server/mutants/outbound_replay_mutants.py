@@ -25,7 +25,7 @@ their SHA-256 is checked before and after.
 Every patch names an anchor that must occur exactly once in its region (a whole file, or the one
 function it names), or the mutant is an ERROR.
 
-The store cases (the first eight mutants, and 20 and 21) need Postgres: YUZU_TEST_POSTGRES_DSN must
+The store cases (the first eight mutants, and 20, 21 and 25) need Postgres: YUZU_TEST_POSTGRES_DSN must
 be set (docs/postgres-store-playbook.md step 7). The preview and service cases need no database.
 
 Not a meson test: it is run by hand, one C++ build at a time:
@@ -122,6 +122,14 @@ T_SVC_CANCEL_REPLAYED = ("resolution service: a cancel does not end a dead reque
 T_SVC_SEND_AGAIN_STATE = ("resolution service: send_again with a token of a request in another "
                           "state or attempt is refused as without a token")
 T_SVC_IN_FLIGHT = "resolution service: cancel of a request that is being sent is in_flight"
+T_STORE_OWED = ("request store[pg]: a dead request that still owes the sender's outcome row is not "
+                "replayed until the flag is cleared")
+T_SVC_GENERATION = ("resolution service: a miss on a request whose generation is not the one first "
+                    "read is refused, with one change and no owed row")
+T_SVC_REPLAY_OWED = ("resolution service: a replay whose first change misses because the request "
+                     "became owed is made again after the owed row is written")
+T_SVC_NO_MATCH = ("resolution service: a miss on a request that is not owed and no longer matches "
+                  "the action is refused from the fresh read, with one change")
 T_PV_PAUSED = "preview: a paused connection is shown, not refused"
 T_PV_MASK = "preview: personal values are masked by their type"
 T_PV_CREDENTIAL = "preview: the credential header is listed by name and never has a value"
@@ -165,9 +173,10 @@ EFFECT_FN = "bool effect_unknown(const std::vector<AttemptEvidence>& attempts,"
 BUILD_PREVIEW = "std::expected<ReplayPreview, PreviewRefusal> build_preview(const PreviewInput& in) {"
 TOKEN_FN = "std::string preview_token(const RequestRecord& record, const Connection& connection,"
 
-# The pre-check of the store: the state, the attempt number and the payload.
-PRECHECK_LINE = "if (*state != RequestState::Dead || *attempt != attempt_no || dropped)"
-UPDATE_ATTEMPT = '"AND attempt_no = $2::integer AND payload_dropped_at IS NULL "'
+# The pre-check of the store: the state, the attempt number, the payload and the owed row.
+PRECHECK_LINE = ("if (*state != RequestState::Dead || *attempt != attempt_no || dropped || "
+                 "owed)")
+UPDATE_ATTEMPT = ('"AND attempt_no = $2::integer AND payload_dropped_at IS NULL AND NOT audit_owed "')
 
 
 def store(old, new):
@@ -179,18 +188,18 @@ MUTANTS = [
     # 1 the payload predicate is dropped, in the read and in the UPDATE: a request whose payload
     # was dropped is moved to pending
     ("01-replay-ignores-the-dropped-payload", T_STORE_PAYLOAD, [
-        store(PRECHECK_LINE, "if (*state != RequestState::Dead || *attempt != attempt_no)"),
-        store(UPDATE_ATTEMPT, '"AND attempt_no = $2::integer "')]),
+        store(PRECHECK_LINE, "if (*state != RequestState::Dead || *attempt != attempt_no || owed)"),
+        store(UPDATE_ATTEMPT, '"AND attempt_no = $2::integer AND NOT audit_owed "')]),
     # 2 the state guard is dropped, in the read and in the UPDATE: any state is moved to pending
     ("02-replay-ignores-the-state", T_STORE_GUARDS, [
-        store(PRECHECK_LINE, "if (*attempt != attempt_no || dropped)"),
+        store(PRECHECK_LINE, "if (*attempt != attempt_no || dropped || owed)"),
         store("updated_at = now() WHERE id = $1::uuid AND state = 'dead' \"",
               "updated_at = now() WHERE id = $1::uuid AND true \"")]),
     # 3 the attempt guard is dropped, in the read and in the UPDATE: a stale screen replays
     ("03-replay-ignores-the-attempt-number", T_STORE_GUARDS, [
-        store(PRECHECK_LINE, "if (*state != RequestState::Dead || dropped)"),
+        store(PRECHECK_LINE, "if (*state != RequestState::Dead || dropped || owed)"),
         store(UPDATE_ATTEMPT,
-              '"AND $2::integer = $2::integer AND payload_dropped_at IS NULL "')]),
+              '"AND $2::integer = $2::integer AND payload_dropped_at IS NULL AND NOT audit_owed "')]),
     # 4 a keyed request is counted twice against its submitter's cap: the replay of the head that
     # fills the cap exactly is refused
     ("04-keyed-row-counted-twice-in-the-submitter-cap", T_STORE_SUBMITTER, [
@@ -287,14 +296,17 @@ MUTANTS = [
     ("21-cancel-ignores-the-attempt-read", T_STORE_CANCEL_READ, [
         (STORE_CPP, in_region(CANCEL, FN_END, "attempt_no = $4::integer RETURNING",
                               "$4::integer = $4::integer RETURNING"))]),
-    # 22 the generation of the fresh read is not compared: a request that another operator
-    # replayed (pending again, or sent, dead and replayed) is cancelled by the retry
-    ("22-cancel-retry-ignores-the-generation", T_SVC_CANCEL_REPLAYED, [
-        (SERVICE_CPP, replace_once("now->generation == head->generation && ", ""))]),
-    # 23 the fresh state is not tested against the cancellable ones: a request that moved to a state
-    # a cancel does not take is made a second change
-    ("23-cancel-retried-into-a-state-it-does-not-take", T_SVC_IN_FLIGHT, [
-        (SERVICE_CPP, replace_once("&&\n                           cancellable;", ";"))]),
+    # 22 the generation of the fresh read is not compared, for any kind of action: a request that
+    # another operator replayed (pending again, or sent, dead and replayed) is cancelled by the
+    # second change, and a request at another generation than the one read is replayed or resolved
+    ("22-retry-ignores-the-generation", T_SVC_CANCEL_REPLAYED, [
+        (SERVICE_CPP, replace_once("        if (now.generation != head->generation)\n"
+                                   "            return Step::Refuse;\n", ""))]),
+    # 23 the fresh state is not tested against what the action takes: a request that moved to a
+    # state or attempt the action does not take is made a second change
+    ("23-retry-into-a-state-the-action-does-not-take", T_SVC_NO_MATCH, [
+        (SERVICE_CPP, replace_once("        if (guard_may_match(now))\n            return Step::Retry;",
+                                   "        if (true)\n            return Step::Retry;"))]),
     # 24 a send_again that carries a token and finds the request in another state or attempt is
     # left to the guarded change again: a request that settles after the read is changed with the
     # token unchecked
@@ -308,9 +320,24 @@ MUTANTS = [
                                 "    if (head.state != required)\n"
                                 "        return ResolutionFailure{ResolutionError::WrongState, "
                                 "head.state, std::nullopt};\n"))]),
+    # 25 the replay takes a request that still owes the sender's outcome row, in the read and in
+    # the UPDATE (either alone leaves the other guard standing)
+    ("25-replay-takes-a-request-that-owes-its-row", T_STORE_OWED, [
+        store("|| dropped || owed)", "|| dropped)"),
+        store(" AND NOT audit_owed \"", " \"")]),
+    # 26 the generation refusal is kept for a cancel only: a replay or a resolve of a request at
+    # another generation than the one read is made a second change
+    ("26-generation-refusal-for-a-cancel-only", T_SVC_GENERATION, [
+        (SERVICE_CPP, replace_once("        if (now.generation != head->generation)\n",
+                                   "        if (plan.kind == Kind::Cancel && "
+                                   "now.generation != head->generation)\n"))]),
+    # 27 a replay is not made again after its owed row is stored
+    ("27-replay-not-made-again-after-the-owed-row", T_SVC_REPLAY_OWED, [
+        (SERVICE_CPP, replace_once("        if (step == Step::Refuse)\n            return deny(now->state, now->attempt_no);",
+                                   "        if (step == Step::Refuse || plan.kind == Kind::Replay)\n"
+                                   "            return deny(now->state, now->attempt_no);"))]),
 ]
 
-STORE_MUTANTS = 8  # the first eight, and 20 and 21, need Postgres
 
 
 def hashes():

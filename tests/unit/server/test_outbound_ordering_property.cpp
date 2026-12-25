@@ -615,10 +615,10 @@ private:
     }
 
     /// The sender's outcome row of the request's last attempt is stored and its flag cleared, which
-    /// the store's cancel requires: it does not match a request that still owes that row. In
-    /// production the sender's own write or the reconciler clears the flag, and the resolution
-    /// service writes the owed row first; this model calls the store directly, so it clears the
-    /// flag the same way (false from the store means nothing was owed).
+    /// the store's cancel and resolves require: none of them matches a request that still owes
+    /// that row. In production the sender's own write or the reconciler clears the flag, and the
+    /// resolution service writes the owed row first; this model calls the store directly, so it
+    /// clears the flag the same way (false from the store means nothing was owed).
     void clear_owed_flag(const Row& row) {
         (void)need(env_.store->mark_audit_written(row.id, row.attempt_no), "mark_audit_written");
     }
@@ -656,6 +656,7 @@ private:
             return;
         }
         const std::size_t roll = rnd(3);
+        clear_owed_flag(*row);
         TransitionOutcome out;
         S to = S::Delivered;
         if (roll == 0) {
@@ -806,6 +807,7 @@ private:
                     progress = true;
                 } else if (row.state == S::NeedsResolution) {
                     const bool delivered = (alternate++ % 2) == 0;
+                    clear_owed_flag(row);
                     const auto out =
                         delivered ? need(env_.store->resolve_delivered(row.id, row.attempt_no,
                                                                        "operator-ref"),

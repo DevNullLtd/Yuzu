@@ -26,10 +26,15 @@ tool cases that run the service) need Postgres: YUZU_TEST_POSTGRES_DSN must be s
 Not a meson test: it is run by hand, one C++ build at a time:
   nice -n 19 python3 <this file> --build DIR --report FILE
 
-usage: outbound_resolution_mutants.py [--check-anchors] --build DIR [--only SUBSTR] [--jobs N] [--report FILE]
+usage: outbound_resolution_mutants.py [--check-anchors] [--baseline-only] --build DIR [--only SUBSTR]
+                                      [--jobs N] [--report FILE]
 --build is a configured and built meson directory whose source tree is at the commit under test.
 --check-anchors only reads the real sources and reports every patch anchor that does not occur
 exactly once; it builds and runs nothing.
+--baseline-only builds, links and runs the unmodified copy, prints its case count, and stops (no
+mutant). Run it as soon as the suite is written or changed, before a final run:
+  YUZU_TEST_POSTGRES_DSN=... nice -n 19 python3 tests/unit/server/mutants/outbound_resolution_mutants.py \\
+    --build DIR --baseline-only --report FILE
 Exit 0 only when the baseline passes and every selected mutant is killed.
 """
 import argparse
@@ -63,29 +68,37 @@ SERVICE = "outbound_resolution_service.cpp"
 ROUTES = "outbound_resolution_routes.cpp"
 MCP = "mcp_tools_outbound.cpp"
 
+# The tails of the three resolve statements, each one anchor that occurs once in the store: the
+# `NOT audit_owed` guard (mutants 30 to 32 drop it), the state, the attempt number and the reason
+# the statement binds.
+DELIVERED_TAIL = (
+    "AND NOT audit_owed AND \"\n        \"state = 'needs_resolution' AND attempt_no = $2::integer "
+    "RETURNING state, generation\",\n        {std::string{id}, std::to_string(attempt_no), "
+    "std::string{reason::kOperatorDelivered}")
+SEND_AGAIN_TAIL = (
+    "AND NOT audit_owed AND \"\n        \"state = 'needs_resolution' AND attempt_no = $2::integer "
+    "RETURNING state, generation\",\n        {std::string{id}, std::to_string(attempt_no), "
+    "std::string{reason::kOperatorResend}")
+ABANDON_TAIL = (
+    "AND NOT audit_owed AND state = 'needs_resolution' AND attempt_no = $2::integer \"")
+
 # name, file, [(old, new)]
 MUTANTS = [
     ("01-cancel-allowed-on-sending", STORE, [
         ("\"((state IN ('pending','retry_wait') AND attempt_token IS NULL) OR \"",
          "\"((state IN ('pending','retry_wait','sending') AND true) OR \"")]),
     ("02-delivered-state-guard-removed", STORE, [
-        ("updated_at = now() WHERE id = $1::uuid AND state = 'needs_resolution' AND \"\n        \"attempt_no = $2::integer RETURNING state, generation\"",
-         "updated_at = now() WHERE id = $1::uuid AND true AND \"\n        \"attempt_no = $2::integer RETURNING state, generation\"")]),
+        (DELIVERED_TAIL, DELIVERED_TAIL.replace("state = 'needs_resolution' AND ", "true AND ", 1))]),
     ("03-send-again-state-guard-removed", STORE, [
-        ("\"state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation\"",
-         "\"true AND attempt_no = $2::integer RETURNING state, generation\"")]),
+        (SEND_AGAIN_TAIL, SEND_AGAIN_TAIL.replace("state = 'needs_resolution' AND ", "true AND ", 1))]),
     ("04-abandon-state-guard-removed", STORE, [
-        ("\"AND state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation\"",
-         "\"AND attempt_no = $2::integer RETURNING state, generation\"")]),
+        (ABANDON_TAIL, ABANDON_TAIL.replace("state = 'needs_resolution' AND ", "", 1))]),
     ("05-delivered-attempt-no-check-removed", STORE, [
-        ("\"attempt_no = $2::integer RETURNING state, generation\",\n        {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorDelivered}",
-         "\"$2::integer = $2::integer RETURNING state, generation\",\n        {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorDelivered}")]),
+        (DELIVERED_TAIL, DELIVERED_TAIL.replace("attempt_no = $2::integer", "$2::integer = $2::integer", 1))]),
     ("06-send-again-attempt-no-check-removed", STORE, [
-        ("\"state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation\"",
-         "\"state = 'needs_resolution' AND $2::integer = $2::integer RETURNING state, generation\"")]),
+        (SEND_AGAIN_TAIL, SEND_AGAIN_TAIL.replace("attempt_no = $2::integer", "$2::integer = $2::integer", 1))]),
     ("07-abandon-attempt-no-check-removed", STORE, [
-        ("\"AND state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation\"",
-         "\"AND state = 'needs_resolution' AND $2::integer = $2::integer RETURNING state, generation\"")]),
+        (ABANDON_TAIL, ABANDON_TAIL.replace("attempt_no = $2::integer", "$2::integer = $2::integer", 1))]),
     ("08-generation-not-incremented", STORE, [
         # The replay statement has the same text one indent deeper, so the anchor starts at the
         # line break and the 8-space indent of the send-again statement.
@@ -93,9 +106,9 @@ MUTANTS = [
          "outcome_reason = $3, \"\n        \"generation = generation, attempt_token = NULL")]),
     ("09-expires-at-not-reset", STORE, [
         # The replay statement continues with `AND state = 'dead'` on the line after this one; the
-        # send-again statement ends that line at `AND`.
-        ("next_attempt_at = now(), expires_at = now() + make_interval(secs => \"\n        \"$4::double precision), updated_at = now() WHERE id = $1::uuid AND \"",
-         "next_attempt_at = now(), expires_at = expires_at - make_interval(secs => \"\n        \"$4::double precision), updated_at = now() WHERE id = $1::uuid AND \"")]),
+        # send-again statement continues with `NOT audit_owed`.
+        ("next_attempt_at = now(), expires_at = now() + make_interval(secs => \"\n        \"$4::double precision), updated_at = now() WHERE id = $1::uuid AND NOT audit_owed AND \"",
+         "next_attempt_at = now(), expires_at = expires_at - make_interval(secs => \"\n        \"$4::double precision), updated_at = now() WHERE id = $1::uuid AND NOT audit_owed AND \"")]),
     # Not a mutant: dropping "attempt_token = NULL, claim_expires_at = NULL" from the send-again
     # UPDATE changes nothing observable. The statement only matches `needs_resolution` rows, and
     # the schema constraint request_sending_has_claim already forces a NULL token and claim on
@@ -112,9 +125,9 @@ MUTANTS = [
         ("    if (is_repeat(*head))\n        return repeat_result(*head);",
          "    if (false && is_repeat(*head))\n        return repeat_result(*head);")]),
     ("15-attempt-mismatch-not-reported", SERVICE, [
-        ("now->attempt_no != plan.expected_attempt_no) {", "false) {")]),
+        ("attempt_no != plan.expected_attempt_no) {", "attempt_no != plan.expected_attempt_no && false) {")]),
     ("16-in-flight-not-reported", SERVICE, [
-        ("            if (now->state == RequestState::Sending)\n                error = ResolutionError::InFlight;", "")]),
+        ("            if (state == RequestState::Sending)\n                error = ResolutionError::InFlight;", "")]),
     ("17-outcome-audit-failure-not-counted", SERVICE, [
         ("        if (metrics_ != nullptr)\n            metrics_->counter(std::string{kResolutionAuditFailuresMetric},",
          "        if (false && metrics_ != nullptr)\n            metrics_->counter(std::string{kResolutionAuditFailuresMetric},")]),
@@ -147,11 +160,39 @@ MUTANTS = [
         ('ServiceScopeClass::denied, ToolEffect::Destructive, true, "Cancel outbound request",',
          'ServiceScopeClass::denied, ToolEffect::Additive, true, "Cancel outbound request",')]),
     ("28-cancel-takes-a-request-that-owes-its-row", STORE, [
-        ("\"updated_at = now() WHERE id = $1::uuid AND NOT audit_owed AND \"",
-         "\"updated_at = now() WHERE id = $1::uuid AND \"")]),
-    ("29-cancel-not-tried-again-after-the-owed-row", SERVICE, [
-        ("const bool again = plan.kind == Kind::Cancel && !retried &&",
-         "const bool again = false && plan.kind == Kind::Cancel && !retried &&")]),
+        ("\"updated_at = now() WHERE id = $1::uuid AND NOT audit_owed AND \"\n        \"((state IN",
+         "\"updated_at = now() WHERE id = $1::uuid AND \"\n        \"((state IN")]),
+    # 29: after the owed row is stored the change is not made again
+    ("29-change-not-made-again-after-the-owed-row", SERVICE, [
+        ("        if (step == Step::Refuse)\n            return deny(now->state, now->attempt_no);",
+         "        if (step != Step::Retry)\n            return deny(now->state, now->attempt_no);")]),
+    # 30 to 32: a resolve statement takes a request that still owes the sender's outcome row
+    ("30-delivered-takes-a-request-that-owes-its-row", STORE, [
+        (DELIVERED_TAIL, DELIVERED_TAIL.replace("AND NOT audit_owed AND ", "AND ", 1))]),
+    ("31-send-again-takes-a-request-that-owes-its-row", STORE, [
+        (SEND_AGAIN_TAIL, SEND_AGAIN_TAIL.replace("AND NOT audit_owed AND ", "AND ", 1))]),
+    ("32-abandon-takes-a-request-that-owes-its-row", STORE, [
+        (ABANDON_TAIL, ABANDON_TAIL.replace("AND NOT audit_owed AND ", "AND ", 1))]),
+    # 33: the owed-row retry is only for a cancel, as before the shared loop
+    ("33-owed-row-retry-only-for-a-cancel", SERVICE, [
+        ("        if (now.audit_owed)\n            return Step::WriteOwedRowThenRetry;",
+         "        if (plan.kind == Kind::Cancel && now.audit_owed)\n            return Step::WriteOwedRowThenRetry;")]),
+    # 34: a request that is not owed but still matches the action is not tried again
+    ("34-matching-request-not-tried-again", SERVICE, [
+        ("        if (guard_may_match(now))\n            return Step::Retry;",
+         "        if (false && guard_may_match(now))\n            return Step::Retry;")]),
+    # 35: the bound of two changes is raised to four
+    ("35-second-miss-is-retried", SERVICE, [
+        ("        if (attempt != 0)\n            return Step::Refuse;",
+         "        if (attempt > 2)\n            return Step::Refuse;")]),
+    # 36 to 38: a request that is being sent is not refused as in flight without an owed row
+    ("36-sending-after-a-miss-not-refused-first", SERVICE, [
+        ("        if (now.state == RequestState::Sending)\n            return Step::Refuse;", "")]),
+    ("37-owed-row-built-for-a-request-being-sent", SERVICE, [
+        ("        if (owed->state == RequestState::Sending)\n            return deny(owed->state, owed->attempt_no);", "")]),
+    ("38-owed-row-written-at-the-first-read-of-a-request-being-sent", SERVICE, [
+        ("    if (head->audit_owed && head->state != RequestState::Sending) {",
+         "    if (head->audit_owed) {")]),
 ]
 
 
@@ -307,6 +348,8 @@ def build_and_run(build, args, work, name, target, patches, cache):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--check-anchors", action="store_true")
+    ap.add_argument("--baseline-only", action="store_true",
+                    help="build and run the unmodified copy only, then stop")
     ap.add_argument("--build", type=Path)
     ap.add_argument("--only", default="")
     ap.add_argument("--jobs", type=int, default=4)
@@ -321,7 +364,7 @@ def main():
         return 2
     before = hashes()
     selected = [m for m in MUTANTS if args.only in m[0]]
-    if not selected:
+    if not selected and not args.baseline_only:
         print("no mutant matches --only")
         return 2
     commit = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True,
@@ -342,6 +385,8 @@ def main():
         note(f"baseline: {cases} cases, {failed} failed, {skipped} skipped")
         if failed or skipped or not cases:
             ok = False
+        elif args.baseline_only:
+            note("BASELINE ONLY: no mutant was run")
         else:
             for name, target, patches in selected:
                 try:
@@ -358,7 +403,8 @@ def main():
     if hashes() != before:
         note("ERROR: a real source file changed during the run")
         ok = False
-    scope = "PARTIAL RUN" if args.only else "ALL MUTANTS KILLED"
+    scope = ("BASELINE ONLY" if args.baseline_only
+             else "PARTIAL RUN" if args.only else "ALL MUTANTS KILLED")
     note(scope if ok else "FAILED")
     if args.report:
         Path(args.report).write_text("\n".join(lines) + "\n")

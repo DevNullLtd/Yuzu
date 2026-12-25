@@ -95,9 +95,10 @@ was given, never its value.
 - **Cancel** ends a queued request (`pending` or `retry_wait`; one in `retry_wait` may already have been
   attempted) that is not being sent. A request that is being sent cannot be cancelled; wait for the
   attempt to finish. Cancel also ends a `dead` request that has an ordering key, even though the vendor
-  may already have received it: that releases the key, so the requests waiting behind it can be sent. A `dead`
-  request without an ordering key cannot be cancelled. To resubmit work whose earlier request ended `dead`
-  with an ordering key, cancel that request first (or replay it): a new request on the same key queues behind it.
+  may already have received it: that releases the key, so the requests waiting behind it can be sent. A
+  `dead` request without an ordering key cannot be cancelled. To resubmit work whose earlier request
+  ended `dead` with an ordering key, cancel that request first (or replay it): a new request on the same
+  key queues behind it.
 - **Resolve** acts on a request in `needs_resolution` (the outcome is unknown). Choose `delivered`
   (you found the record in the vendor; give its reference if you have it), `send_again` or `abandon`.
   Every resolve names the attempt number you read (`expected_attempt_no`), so a request that has moved
@@ -110,6 +111,11 @@ was given, never its value.
   same call, with the same permission, MFA step-up and duplicate-risk confirmation; the panel has no
   Cancel button.
 - Yuzu does not check your "delivered": the request is marked as resolved by an operator.
+- A request can still owe the audit row for its earlier attempt (`audit_pending`). Cancel, resolve and
+  replay then write that row first and change the request after it; if the row cannot be stored,
+  nothing is changed and the call answers `503`, so retry it. The same happens while the audit store
+  cannot take rows: cancel, resolve and replay answer `503` and change nothing until it is back (see the
+  [operator runbook](../outbound-runbook.md#the-audit-trail-is-behind)).
 - A request in `needs_resolution` holds a queue slot until you act. Nothing resolves it automatically.
   A request in `needs_resolution` or `dead` with an ordering key also holds the later requests of its key.
 - A cancelled, abandoned, dead or expired request keeps its caller key; use a new key to send the

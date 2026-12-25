@@ -367,6 +367,11 @@ settle and the audit write. The request then keeps `audit_owed`. A reconciler, a
 - it never changes a request's state and never sends: it holds no transport, so no path from an
   audit failure leads to a second send.
 
+An operator cancel, resolve or replay of a request that owes its row does not wait for the reconciler: it
+writes the same row itself, first, and clears the flag (see [Cancel and
+resolve](outbound-requests.md#cancel-and-resolve)); the store refuses every operator change while the
+row is owed.
+
 It is **at least once**: a stop between the audit write and the flag clear writes the row again at
 the next pass. The second row has the same attempt number and `reconciled=true`, so a reader can
 tell. Making it exactly once would need the audit store and the request store in one transaction,

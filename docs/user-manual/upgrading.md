@@ -374,7 +374,10 @@ and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this b
   after). That repairs a database restored from a dump of the `request` table alone, or a sequence that was
   changed by hand, at the next start; stop every replica before such a restore and start them after it. At
   start the check waits up to about 15 seconds for the enqueue lock; if it cannot run, the server does not
-  start. A replica that is running while the table is restored or the sequence is set back is guarded too:
+  start. The server also does not start when a keyed request is stored and the sequence has handed out the
+  largest number a position can hold, or a stored position is that number (the log says which); nothing is
+  repaired for you, and the repair is in the [operator
+  runbook](../outbound-runbook.md#retention-is-not-deleting). A replica that is running while the table is restored or the sequence is set back is guarded too:
   a keyed submit takes the larger of the sequence's next number and one more than the highest stored
   number, moves the sequence forward in the same transaction when the second was larger, and logs one
   warning (`the ordering sequence was behind the stored requests while serving`). That guard reads the

@@ -9,21 +9,45 @@
 /// SQL or an audit row.
 ///
 /// ORDER. Validate, read the request, answer an idempotent repeat, write the `attempted` audit row,
-/// make the one guarded store change, write the outcome audit row. The `attempted` row comes first
-/// and fails closed: when it cannot be stored nothing changes (Unavailable). When the outcome row
-/// cannot be stored after the change committed, the change stands, the result says
-/// `audit_persisted = false` and `yuzu_server_outbound_audit_failures_total` counts it; the
-/// `attempted` row is the durable record, and nothing retries the outcome row.
+/// check a replay (see REPLAY), write the sender's owed outcome row when the request owes one (see
+/// OWED ROW), make the one guarded store change (see RETRY), write the outcome audit row. The
+/// `attempted` row comes first and fails closed: when it cannot be stored nothing changes
+/// (Unavailable). When the outcome row cannot be stored after the change committed, the change
+/// stands, the result says `audit_persisted = false` and
+/// `yuzu_server_outbound_audit_failures_total` counts it; the `attempted` row is the durable
+/// record, and nothing retries the outcome row.
 ///
-/// OWED ROW. A request that reached `needs_resolution` by a lost claim, or sits in `retry_wait`
-/// after an attempt whose audit write failed, still has `audit_owed` set: the sender's outcome row
-/// for that attempt is not stored yet, and the reconciler would build it from the columns the
-/// request has when it runs. An operator action changes those columns (state, reason, attempt
-/// guard), so for every action the service first writes that owed row itself, from the columns the
-/// request has now and with the reconciler's own row builder (build_outcome_row), and clears the
-/// flag of that attempt; only then does it make the change. When the owed row or the flag clear
-/// fails, nothing is changed (Unavailable). The trail therefore shows the sender's row for the
-/// earlier attempt first, then the operator's rows.
+/// OWED ROW. A request that reached `needs_resolution` by a lost claim, or sits in `retry_wait` or
+/// `dead` after an attempt whose audit write failed, still has `audit_owed` set: the sender's
+/// outcome row for that attempt is not stored yet, and the reconciler would build it from the
+/// columns the request has when it runs. An operator action changes those columns (state, reason,
+/// attempt guard), so the store's guarded change of each of the five actions (cancel, delivered,
+/// send again, abandon, replay) does not match a request that owes its row. For every action the
+/// service writes that owed row itself, from the columns the request has now and with the
+/// reconciler's own row builder (build_outcome_row), and clears the flag of that attempt; only then
+/// does the change match. When the owed row or the flag clear fails, nothing is changed
+/// (Unavailable). The trail therefore shows the sender's row for the earlier attempt first, then
+/// the operator's rows.
+///
+/// RETRY. The sender can settle or reclaim the request after the service's first read, so the first
+/// change can match nothing for a request that is owed after all. One loop, the same for all five
+/// actions, makes at most two changes. After a change that matched nothing the service reads the
+/// request again. A repeat is answered as one. After the first change only (a second miss is
+/// always refused), and only when the fresh read shows the generation the first read showed (only
+/// an operator's replay or send again raises it, so another generation is another request than
+/// the one this operator read: a second cancel would end what another operator just replayed, and
+/// the token of a replay or send again names the earlier generation): a request that is being sent
+/// is refused (a cancel is InFlight, the others WrongState) and no owed row is built for it; a
+/// request whose fresh read shows `audit_owed` gets its owed row written and the change made once
+/// more; a request that is not owed but still reads as one the action takes (a cancel: `pending`,
+/// `retry_wait` or `dead`; a replay: `dead` with the attempt number the caller saw; a resolve:
+/// `needs_resolution` with that attempt number) gets the change made once more, because the sender
+/// set and cleared the flag in between. Anything else is refused from the fresh read (WrongState,
+/// InFlight, AttemptMismatch, or for a replay PayloadExpired when the payload was dropped). The
+/// loop does not address a request that owes its row and that the sender claims again before the
+/// row is stored. When the second change is made from a read that shows another state or attempt
+/// number than the first, the rows written after it carry `changed_from` and `changed_attempt_no`,
+/// the state and attempt that read showed (`from` and `attempt_no` stay what the first read saw).
 ///
 /// REPEAT. A repeat of an action already applied (same action on a request already in that end
 /// state, with the same attempt number) answers success with `repeat = true`, changes nothing and
@@ -40,15 +64,8 @@
 /// request as this service read it, and does not match a request that still owes its sender row
 /// (`audit_owed`). So a cancel never ends a request that moved on since: a `dead` head that another
 /// operator replayed is `pending` again and its cancel is WrongState (naming `pending`), not a
-/// cancel of the replay. A cancel that matched nothing is made once more, never more than once,
-/// from a fresh read, when the generation is the one first read (only a replay or a send_again
-/// raises it), the request moved (state or attempt number) or now owes its row, and it is
-/// `pending`, `retry_wait` or `dead`: that is the sender having moved or settled it after the
-/// read. A `dead` request with no ordering key still misses and is WrongState. Before the second
-/// change the owed row of the fresh read is stored and its flag cleared as above, and when that
-/// fails nothing is changed (Unavailable). The outcome rows of a retried cancel carry
-/// `changed_from` and `changed_attempt_no`, the state and attempt the change was made from (`from`
-/// and `attempt_no` stay what the first read saw).
+/// cancel of the replay. The one more try of a cancel that matched nothing is the RETRY loop above;
+/// a `dead` request with no ordering key still misses and is WrongState.
 ///
 /// REPLAY. A `dead` request is replayed only with the preview token the operator was shown. It is
 /// audit-first like every other action: after the repeat check the `attempted` row is written
@@ -411,10 +428,9 @@ public:
     /// Cancel a request in `pending` or `retry_wait`, or a `dead` request that has an ordering key
     /// (cancelling it lets the later requests of its key be sent; the store makes the change and
     /// refuses a `dead` request with no key, and any request that still owes its sender row: the
-    /// service writes that row first, see the owed row notes above). The change applies only to
-    /// the state and attempt the service read, with one more try when the request moved or owes
-    /// its row since (see CANCEL OF WHAT WAS READ). A request being sent is InFlight; any other
-    /// state is WrongState (a `cancelled` request answers success, repeat).
+    /// service writes that row first, see OWED ROW and RETRY above). The change applies only to
+    /// the state and attempt the service read (see CANCEL OF WHAT WAS READ). A request being sent
+    /// is InFlight; any other state is WrongState (a `cancelled` request answers success, repeat).
     [[nodiscard]] Result<ResolutionResult> cancel(const Actor& actor, std::string_view id,
                                                   const std::optional<std::string>& note);
 
