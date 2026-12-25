@@ -2759,7 +2759,8 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "unsupported, never parsed; a revocation list, certificate request and attribute certificate are read in PEM "
          "or DER and a certificate trust list, OCSP response, timestamp token and card-verifiable certificate in DER, "
          "and a file under a relative's extension that holds none of them is partial with unreadable_file "
-         "(over_object_bound over 4 MiB); a certificate request is reported with its decoded data points and without "
+         "(over_object_bound over 4 MiB; a revocation list over 4 MiB and up to 16 MiB is delivered in pieces); a "
+         "certificate request is reported with its decoded data points and without "
          "bytes rows (its attributes can hold a challenge password in clear text), and its object id is the SHA-256 of "
          "the whole request, attributes included; the firmware source kind is refused with bad_source_kinds"},
         /* .macos_leg   = */
