@@ -512,6 +512,10 @@ BaselineStore::update_baseline_atomic(const std::string& baseline_id_in,
 
     std::string error;
     AtomicUpdateResult out;
+    // Set only where the callback hands the transaction back to be committed. A failure with no
+    // statement error and this still false never ran a statement: no connection was leased or
+    // BEGIN failed, so nothing was changed.
+    bool reached_commit = false;
     const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* c) -> bool {
         // Lock the row first and read what it holds at this moment: the rest of the transaction
         // runs against exactly that state, so a concurrent write or delete either waits behind
@@ -585,19 +589,25 @@ BaselineStore::update_baseline_atomic(const std::string& baseline_id_in,
         }
         out.updated_at = std::strtoll(PQgetvalue(res.get(), 0, 0), nullptr, 10);
         out.deployed = std::string_view{PQgetvalue(res.get(), 0, 1)} == kBaselineDeployed;
-        if (!members)
-            return true;
-        error = replace_member_rows(c, baseline_id, *members);
-        return error.empty();
+        if (members) {
+            error = replace_member_rows(c, baseline_id, *members);
+            if (!error.empty())
+                return false;
+        }
+        reached_commit = true;
+        return true;
     });
     if (!ok) {
-        // No statement named a cause: the transaction did not begin, or its commit was not
-        // confirmed. The row may carry the change, so the answer says so rather than "nothing
-        // was changed".
-        if (error.empty())
-            return std::unexpected(std::string(kBaselineOutcomeUnconfirmedPrefix) +
-                                   " the transaction did not report completion");
-        return std::unexpected(error);
+        if (!error.empty())
+            return std::unexpected(error);
+        // No statement named a cause. Before the commit point nothing ran (no connection, or
+        // BEGIN failed): nothing was changed, and the caller may retry. After it, the COMMIT did
+        // not confirm (or the transaction was found aborted and rolled back): the row may carry
+        // the change, so the answer says so rather than "nothing was changed".
+        if (!reached_commit)
+            return std::unexpected("transaction did not start (see the pool log)");
+        return std::unexpected(std::string(kBaselineOutcomeUnconfirmedPrefix) +
+                               " the transaction did not report completion");
     }
     if (out.deployed)
         notify_baseline_mutation();

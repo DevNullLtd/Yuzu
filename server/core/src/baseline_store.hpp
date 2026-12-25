@@ -118,8 +118,8 @@ inline constexpr std::string_view kBaselineRowGonePrefix = "not found: baseline_
 inline constexpr std::string_view kBaselineStalePrefix = "precondition failed:";
 /// Start of the refusal text of an update whose transaction ended without reporting completion
 /// (its commit was not confirmed): the row may or may not carry the change. A refusal whose cause
-/// is known to have rolled back (a stale token, an absent row, a name collision, a failed
-/// statement) never starts with it.
+/// is known to have changed nothing (a stale token, an absent row, a name collision, a failed
+/// statement, a transaction that never began) never starts with it.
 inline constexpr std::string_view kBaselineOutcomeUnconfirmedPrefix = "outcome unconfirmed:";
 
 // Disposition of a management group within a Baseline's assignment.
@@ -232,11 +232,12 @@ public:
     // new `updated_at`, the name the row held before this update, and whether the row is
     // deployed. Any failure rolls the whole transaction back, so nothing is half applied: a stale
     // token is a kBaselineStalePrefix error, a missing row a kBaselineRowGonePrefix error, a name
-    // collision a kConflictPrefix error. A transaction that ends without reporting completion
-    // (its commit is not confirmed) is a kBaselineOutcomeUnconfirmedPrefix error: the row may or
-    // may not carry the change. It never touches lifecycle or the deploy columns. The mutation
-    // hook fires after the commit only when the row is deployed (a draft's edit changes nothing
-    // an agent enforces). `updated_at` is whole epoch seconds and moves strictly forward on every
+    // collision a kConflictPrefix error, and a transaction that never began (no connection, or
+    // BEGIN failed) a plain "transaction did not start" error: nothing was changed. Only a
+    // transaction that reached its commit and did not confirm it is a
+    // kBaselineOutcomeUnconfirmedPrefix error: the row may or may not carry the change. It never
+    // touches lifecycle or the deploy columns. The mutation hook fires after the commit only when
+    // the row is deployed (a draft's edit changes nothing an agent enforces). `updated_at` is whole epoch seconds and moves strictly forward on every
     // write (`GREATEST(now, old + 1)`), so two writes in one second still carry different tokens.
     struct AtomicUpdateResult {
         std::int64_t updated_at{0};
