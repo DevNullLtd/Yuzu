@@ -76,6 +76,7 @@
 
 #include <bounded_wait.hpp> // yuzu::shared::bounded_call_ex (agents/shared) -- detail::bounded_keychain_call below is built on it
 #include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/agent/cert_page_budget.hpp>
 #include <yuzu/plugin.h> // YUZU_EXPORT
 
 namespace yuzu::agent {
@@ -232,13 +233,47 @@ inline constexpr std::chrono::milliseconds kTrustSettingsDeadline{15000};
 
 /// The most certificates one page read looks at in a keychain or a trust domain; past it the read says so.
 inline constexpr std::size_t kMaxKeychainPageCerts = 20000;
-/// The most bytes one text read from a keychain is kept at (kMaxPropBytes of the row layer): a trust-constraint text is
-/// cut at it, and a label or policy text over it is refused whole.
+/// The most bytes one text read from a keychain has inline in its row (kMaxPropBytes of the row layer); a longer text is
+/// a long property (keychain_text_kept), kept whole while the long texts of one certificate stay within
+/// kMaxKeychainPiecedPropBytes.
 inline constexpr std::size_t kMaxTrustConstraintBytes = 64u * 1024;
+/// The most the long texts (each over kMaxTrustConstraintBytes) of one certificate hold in total: the row layer's
+/// kMaxPiecedPropBytes, pinned by certificates_discover.hpp. A single text over it is refused whole with its length; a
+/// trust-constraint text is cut at it.
+inline constexpr std::size_t kMaxKeychainPiecedPropBytes = 4u * 1024 * 1024;
+
+/// Whether a text of `len` bytes is kept, when the long texts of the certificate already kept hold `long_kept` bytes: one
+/// of at most kMaxTrustConstraintBytes always; a longer one while it fits kMaxKeychainPiecedPropBytes with them. The row
+/// layer's prop_fit states the same rule, pinned by certificates_discover.hpp. Pure.
+[[nodiscard]] constexpr bool keychain_text_kept(std::uint64_t len, std::uint64_t long_kept) noexcept {
+    return len <= kMaxTrustConstraintBytes ||
+           (long_kept <= kMaxKeychainPiecedPropBytes && len <= kMaxKeychainPiecedPropBytes - long_kept);
+}
 /// The most keychains the search-list read names.
 inline constexpr std::size_t kMaxKeychainListPaths = 64;
-/// An object over this many bytes is returned with its id and length and no bytes (kMaxObjectBytes).
+/// An object over this many bytes is returned as one window of it, or with its id and length and no bytes when it is also
+/// over kMaxKeychainPiecedBytes (kMaxObjectBytes).
 inline constexpr std::size_t kMaxKeychainObjectBytes = 4u * 1024 * 1024;
+/// The most one certificate delivered in pieces is, and the bytes of one piece (85 rows of 48 KiB): the row layer's
+/// kMaxPiecedObjectBytes and kPieceBytes, pinned by certificates_discover.hpp.
+inline constexpr std::size_t kMaxKeychainPiecedBytes = 16u * 1024 * 1024;
+inline constexpr std::size_t kKeychainPieceBytes = 85u * 48 * 1024;
+
+/// The bytes of an object of `size` that one item carries, and where they start: the whole object up to
+/// kMaxKeychainObjectBytes; over it and up to kMaxKeychainPiecedBytes the piece of kKeychainPieceBytes at `asked`, or at 0
+/// when `asked` is not the start of a piece inside the object; none past kMaxKeychainPiecedBytes. Pure.
+struct KeychainWindow {
+    std::size_t offset = 0;
+    std::size_t length = 0;
+};
+[[nodiscard]] constexpr KeychainWindow keychain_window(std::size_t size, std::size_t asked) noexcept {
+    if (size <= kMaxKeychainObjectBytes)
+        return {0, size};
+    if (size > kMaxKeychainPiecedBytes)
+        return {0, 0};
+    const std::size_t at = asked < size && asked % kKeychainPieceBytes == 0 ? asked : 0;
+    return {at, (std::min)(kKeychainPieceBytes, size - at)};
+}
 
 /// Whether a private key with the certificate's public key hash is in the keychain, read from attributes
 /// only: the key itself is never read.
@@ -246,13 +281,14 @@ enum class KeychainKeyAssociation { present, none, unknown };
 
 struct KeychainItem {
     std::string id;                     ///< SHA-256 of the DER, 64 lowercase hex digits
-    std::vector<unsigned char> der;     ///< empty when over_object_bound
-    std::uint64_t der_len = 0;
-    bool over_object_bound = false;
+    std::vector<unsigned char> der;     ///< the DER, or the window of it at piece_offset; empty when over_object_bound
+    std::uint64_t der_len = 0;          ///< the whole DER's length
+    std::uint64_t piece_offset = 0;     ///< where `der` starts: 0, or the start of a piece of an object over kMaxKeychainObjectBytes
+    bool over_object_bound = false;     ///< der_len is over kMaxKeychainPiecedBytes: not copied
     std::uint32_t dup_index = 0;        ///< among items of the same id in the keychain, in result order
     std::string label;                  ///< kSecAttrLabel, UTF-8; empty when over_bound
     std::uint64_t label_length = 0;     ///< the label's length in UTF-8 octets (0: no label)
-    bool label_over_bound = false;      ///< the label was over kMaxTrustConstraintBytes: refused whole, its length kept, no value
+    bool label_over_bound = false;      ///< the label was over kMaxKeychainPiecedPropBytes: refused whole, its length kept, no value
     std::optional<std::int64_t> created;  ///< kSecAttrCreationDate, Unix seconds
     std::optional<std::int64_t> modified; ///< kSecAttrModificationDate, Unix seconds
     KeychainKeyAssociation key_association = KeychainKeyAssociation::unknown;
@@ -285,15 +321,16 @@ enum class TrustDomain { System, Admin };
 
 struct TrustSettingsItem {
     std::string id;
-    std::vector<unsigned char> der;
+    std::vector<unsigned char> der;     ///< the DER, or the window of it at piece_offset; empty when over_object_bound
     std::uint64_t der_len = 0;
+    std::uint64_t piece_offset = 0;
     bool over_object_bound = false;
     std::uint32_t dup_index = 0;
     /// One canonical `key=value;...` text per constraint dictionary; an empty settings array is the single
     /// text `trusted_for_all`.
     std::vector<std::string> constraints;
     bool settings_unreadable = false; ///< the settings of this certificate could not be copied
-    bool constraint_over_bound = false; ///< a constraint text was cut at kMaxTrustConstraintBytes
+    bool constraint_over_bound = false; ///< a constraint text was cut or left out past kMaxKeychainPiecedPropBytes
 };
 
 struct TrustSettingsRead {
@@ -307,19 +344,27 @@ struct TrustSettingsRead {
 };
 
 /// One page of `keychain_path`'s certificates (attributes included) with ids above `floor_id` (empty: from
-/// the start), at most `max_items` and, past the first, about `max_bytes` of DER. `max_items` of 0 reads one.
-/// Off macOS, or without the Security framework: Completed with keychain OpenFailed.
+/// the start), at most `max_items` and, past the first, about `max_bytes` of certificate windows and labels (the one page
+/// rule, cert_page_budget.hpp: whole runs of one id, the copies at most `max_bytes` (or the first item when it alone is
+/// more) and one place beyond it, a label never cut to fit). `max_items` of 0 reads one.
+/// `piece_id` and `piece_offset` name the window of a certificate over kMaxKeychainObjectBytes that the caller goes on
+/// from: the window at `piece_offset` is copied only for a certificate whose RECOMPUTED id is `piece_id`, and the window at
+/// offset 0 for any other (empty and 0: none). Off macOS, or without the Security framework: Completed with keychain
+/// OpenFailed.
 YUZU_EXPORT KeychainPage read_keychain_page_bounded(const std::string& keychain_path, const std::string& floor_id,
                                                     std::size_t max_items, std::size_t max_bytes,
+                                                    const std::string& piece_id, std::size_t piece_offset,
                                                     std::chrono::milliseconds deadline);
 
 /// The keychains of the system and common search-list domains.
 YUZU_EXPORT KeychainList read_keychain_search_list_bounded(std::chrono::milliseconds deadline);
 
 /// One page of the certificates that carry trust settings in `domain`, each with its constraints: at most
-/// `max_items` and, past the first, about `max_bytes` of DER (the same page rule as the keychain page).
+/// `max_items` and, past the first, about `max_bytes` of certificate windows and constraint texts (the same page rule as
+/// the keychain page, and the same `piece_id` and `piece_offset`).
 YUZU_EXPORT TrustSettingsRead read_trust_settings_page_bounded(TrustDomain domain, const std::string& floor_id,
                                                                std::size_t max_items, std::size_t max_bytes,
+                                                               const std::string& piece_id, std::size_t piece_offset,
                                                                std::chrono::milliseconds deadline);
 
 /// Test seams: same driver and process-wide slot of the read, injected reader. The reader must own
@@ -343,8 +388,11 @@ struct PageCandidate {
 /// The page of a snapshot: the indexes (into the candidates' `index`) of the certificates above `floor_id`
 /// in id order, whole runs of equal ids only, at most `max_items` of them and, past the first run, about
 /// `max_bytes`. `dup[i]` is the position of selected[i] in its run. `more` is set when a candidate above the
-/// floor was left for the next page. A run longer than `max_items` yields an empty page with `more` set
-/// (the caller reports duplicate_run_over_page). Pure.
+/// floor was left for the next page. A run longer than `max_items`, or of several certificates whose windows alone are
+/// over `max_bytes` (the one page rule, cert_page_budget.hpp), yields an empty page with `more` set (the caller reports
+/// duplicate_run_over_page). A run is counted by the bytes its items carry as windows: the whole of a certificate up to
+/// kMaxKeychainObjectBytes, the window of one over it at `piece_offset` for the id `piece_id` and at 0 for any other; the
+/// copy adds the values (PageTally). Pure.
 struct PagePlan {
     std::vector<std::size_t> selected;
     std::vector<std::uint32_t> dup;
@@ -352,7 +400,8 @@ struct PagePlan {
 };
 
 [[nodiscard]] inline PagePlan plan_page(std::vector<PageCandidate> candidates, const std::string& floor_id,
-                                        std::size_t max_items, std::size_t max_bytes) {
+                                        std::size_t max_items, std::size_t max_bytes, const std::string& piece_id,
+                                        std::size_t piece_offset) {
     PagePlan plan;
     if (max_items == 0)
         max_items = 1;
@@ -362,15 +411,16 @@ struct PagePlan {
     std::size_t at = 0;
     while (at < candidates.size() && candidates[at].id <= floor_id)
         ++at;
-    std::size_t bytes = 0;
+    PageHold planned;
     while (at < candidates.size()) {
         std::size_t end = at, run_bytes = 0;
+        const std::size_t window_asked = candidates[at].id == piece_id ? piece_offset : 0;
         while (end < candidates.size() && candidates[end].id == candidates[at].id) {
-            run_bytes += static_cast<std::size_t>(candidates[end].der_len);
+            run_bytes += keychain_window(static_cast<std::size_t>(candidates[end].der_len), window_asked).length;
             ++end;
         }
         const std::size_t run = end - at;
-        if (plan.selected.size() + run > max_items || (!plan.selected.empty() && bytes + run_bytes > max_bytes)) {
+        if (plan.selected.size() + run > max_items || !page_run_held(planned, run, run_bytes, max_bytes)) {
             plan.more = true;
             break;
         }
@@ -378,29 +428,84 @@ struct PagePlan {
             plan.selected.push_back(candidates[k].index);
             plan.dup.push_back(static_cast<std::uint32_t>(k - at));
         }
-        bytes += run_bytes;
+        planned.items += run;
+        planned.bytes += run_bytes;
         at = end;
     }
     return plan;
 }
 
+/// The tally of a page copied in id order, one item at a time: the runs it holds and the run being copied. The plan chose
+/// the page by the windows alone; the copy adds every value an item carries (a label, a constraint text), so the page is
+/// charged what it holds by the same rule (page_run_held). `add` says whether the page still holds the open run: when it
+/// does not, the caller drops the run's items (from `run_from`) and ends the page with `more` set. A run only grows, so a
+/// run not held after an item is not held after the next. Pure.
+class PageTally {
+public:
+    explicit PageTally(std::uint64_t budget) noexcept : budget_(budget) {}
+
+    /// The next certificate's run begins: the open run is held. `items_so_far` is the page's item count, where the run starts.
+    void next_run(std::size_t items_so_far) noexcept {
+        held_.items += run_items_;
+        held_.bytes += run_bytes_;
+        run_items_ = 0;
+        run_bytes_ = 0;
+        run_from_ = items_so_far;
+    }
+
+    /// One more item of `bytes` in the open run; whether the page holds the run as it is.
+    [[nodiscard]] bool add(std::uint64_t bytes) noexcept {
+        ++run_items_;
+        run_bytes_ += bytes;
+        return page_run_held(held_, run_items_, run_bytes_, budget_);
+    }
+
+    /// Where the open run starts among the page's items.
+    [[nodiscard]] std::size_t run_from() const noexcept { return run_from_; }
+
+private:
+    std::uint64_t budget_;
+    PageHold held_;
+    std::size_t run_items_ = 0;
+    std::uint64_t run_bytes_ = 0;
+    std::size_t run_from_ = 0;
+};
+
+/// The bytes a keychain item charges its page: its window and its label. Pure.
+[[nodiscard]] inline std::uint64_t keychain_item_bytes(const KeychainItem& item) noexcept {
+    return item.der.size() + item.label.size();
+}
+
+/// The bytes a trust-settings item charges its page: its window and every constraint text. Pure.
+[[nodiscard]] inline std::uint64_t trust_item_bytes(const TrustSettingsItem& item) noexcept {
+    std::uint64_t n = item.der.size();
+    for (const std::string& text : item.constraints)
+        n += text.size();
+    return n;
+}
+
 /// A selected certificate's second copy of its DER, filled into its item (KeychainItem or TrustSettingsItem). `bytes` is
 /// nullopt when the copy failed or answered nothing: the item is left untouched and the answer is false, because the plan
 /// chose the certificate under an id these bytes do not carry, and the caller leaves the item out and reports its page
-/// changed. `id` is the SHA-256 of `bytes` as 64 lowercase hex digits. A certificate over kMaxKeychainObjectBytes is
-/// measured and named, never copied. Pure.
+/// changed. `id` is the SHA-256 of `bytes` as 64 lowercase hex digits. A certificate over kMaxKeychainObjectBytes is copied
+/// as one window (keychain_window): the one at `piece_offset` when `id` is `piece_id`, the one at 0 for any other id. One
+/// over kMaxKeychainPiecedBytes is measured and named, never copied. Pure.
 template <class Item>
 [[nodiscard]] bool take_certificate_copy(Item& item, const std::optional<std::span<const unsigned char>>& bytes,
-                                         std::string id, std::uint32_t dup_index) {
+                                         std::string id, std::uint32_t dup_index, const std::string& piece_id,
+                                         std::size_t piece_offset) {
     if (!bytes)
         return false;
+    const KeychainWindow window = keychain_window(bytes->size(), id == piece_id ? piece_offset : 0);
     item.id = std::move(id);
     item.der_len = bytes->size();
     item.dup_index = dup_index;
-    if (bytes->size() > kMaxKeychainObjectBytes)
+    item.piece_offset = window.offset;
+    if (bytes->size() > kMaxKeychainPiecedBytes)
         item.over_object_bound = true;
     else
-        item.der.assign(bytes->begin(), bytes->end());
+        item.der.assign(bytes->begin() + static_cast<std::ptrdiff_t>(window.offset),
+                        bytes->begin() + static_cast<std::ptrdiff_t>(window.offset + window.length));
     return true;
 }
 
@@ -424,7 +529,7 @@ template <class Item>
 /// Whether a text of `count` code units or bytes fits the field bound. A UTF-16 unit is at least one UTF-8 byte, so a
 /// string longer than the bound in units is over it in bytes: the length is judged before any buffer is built. Pure.
 [[nodiscard]] constexpr bool fits_field_bound(std::uint64_t count) noexcept {
-    return count <= kMaxTrustConstraintBytes;
+    return count <= kMaxKeychainPiecedPropBytes;
 }
 
 /// A text read from a CoreFoundation string: not a string at all, the whole UTF-8 text, or a text over the field bound,
@@ -475,14 +580,15 @@ struct ListCut {
 }
 
 /// One constraint dictionary as canonical text: its keys in alphabetical order, `key=value` joined by `;`,
-/// at most kMaxTrustConstraintBytes (cut at a pair boundary; `cut` says so).
+/// at most kMaxKeychainPiecedPropBytes (cut at a pair boundary; `cut` says so). A pair is charged its own bytes and the
+/// `;` before it, which the first pair has none of: a text of exactly the ceiling is whole.
 [[nodiscard]] inline std::string flatten_trust_constraint(std::vector<std::pair<std::string, std::string>> kv,
                                                           bool* cut = nullptr) {
     std::ranges::sort(kv, [](const auto& a, const auto& b) { return a.first < b.first; });
     std::string out;
     for (const auto& [k, v] : kv) {
         const std::string pair = k + "=" + escape_trust_value(v);
-        if (out.size() + pair.size() + 1 > kMaxTrustConstraintBytes) {
+        if (out.size() + pair.size() + (out.empty() ? 0 : 1) > kMaxKeychainPiecedPropBytes) {
             if (cut)
                 *cut = true;
             break;
@@ -495,15 +601,26 @@ struct ListCut {
 }
 
 /// The constraint texts of one certificate's settings array: one per dictionary, an empty array is
-/// `trusted_for_all`.
+/// `trusted_for_all`. A text over kMaxTrustConstraintBytes is kept while the long texts kept hold at most
+/// kMaxKeychainPiecedPropBytes (keychain_text_kept); one that does not fit is left out and `cut` says so.
 [[nodiscard]] inline std::vector<std::string>
 flatten_trust_settings(const std::vector<std::vector<std::pair<std::string, std::string>>>& dictionaries,
                        bool* cut = nullptr) {
     if (dictionaries.empty())
         return {"trusted_for_all"};
     std::vector<std::string> out;
-    for (const auto& d : dictionaries)
-        out.push_back(flatten_trust_constraint(d, cut));
+    std::uint64_t long_kept = 0;
+    for (const auto& d : dictionaries) {
+        std::string text = flatten_trust_constraint(d, cut);
+        if (!keychain_text_kept(text.size(), long_kept)) {
+            if (cut)
+                *cut = true;
+            continue;
+        }
+        if (text.size() > kMaxTrustConstraintBytes)
+            long_kept += text.size();
+        out.push_back(std::move(text));
+    }
     return out;
 }
 
