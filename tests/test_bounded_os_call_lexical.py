@@ -70,7 +70,18 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       returned (`hashed.stamp`) and the walk's stop flag (`cancel`) and the unit's deadline, every
       bounded<WalkStampRead> and bounded<WalkHashRead> call of walk_read.cpp takes its outer wait from
       walk_stamp_wait( or walk_hash_wait( (walk_tag.hpp, which test_walk_tag.cpp tests), never a bare deadline,
-      and neither file names a privilege, a token call or a backup flag;
+      every such call is spelled (volume, deadline) so the wait is the volume's own and never a bool the walk
+      computes, the outer end the confirming hash is cut at comes from walk_hash_wait(volume, deadline), and
+      neither file names a privilege, a token call or a backup flag;
+  (w) over agent-core's macOS tag attribute unit, agents/core/src/mac_file_tag.hpp (ADR-3019 D10, ADR-3008 D1, D6):
+      exactly one `fgetxattr(` and one `fsetxattr(` call, each naming kMacFileTagName and passing no option
+      (position 0, options 0), so the attribute name is fixed and the calls are made on a descriptor; no path-form
+      attribute call (getxattr, setxattr and their l-forms), no remove or list call, no XATTR_ constant (so no
+      XATTR_NOFOLLOW), no spdlog and no key type or key store name. The unit has no exported function of its own: its
+      one includer under agents/ is core/src/walk_read.cpp, so the calls run only inside read_walk_stamp and
+      hash_walk_file, the exported functions that bound them (D1); and no other file under agents/ spells fgetxattr,
+      fsetxattr, setxattr, removexattr or their l- and f-forms. The files plugin's path-form `getxattr` of a Linux ACL
+      is neither, and stays;
   (l) over agent-core's own win_file_ea.hpp and win_file_ea.cpp (not plugins): the unit enables no privilege and
       opens nothing with backup intent, spells no access right but its own four (FILE_READ_EA, FILE_WRITE_EA,
       FILE_READ_ATTRIBUTES, SYNCHRONIZE): not GENERIC_*, FILE_GENERIC_*, STANDARD_RIGHTS_*, SPECIFIC_RIGHTS_ALL,
@@ -139,6 +150,8 @@ not the `detail::` readers beneath them (read_dpkg, read_rpm_host); (g), (h) and
 (j) and (l) see the named files' text, so a spelling behind a macro or in another file is not seen; (l) refuses
 the access-right spellings it lists, so a numeric mask or a right reached through a variable is not seen;
 (k) sees the two public names only;
+(w) reads the unit's text and the spellings it lists, so an attribute call reached through a macro, a function
+pointer or a name built at run time is not seen;
 (o) sees the one public name;
 (q) sees the three public names in the plugin's own files, not a helper that
 calls them from another plugin's header.
@@ -385,11 +398,38 @@ WALK_READ_NAME = re.compile(r"\bread_tag_ea_bounded\b")
 WALK_WRITE_CALL = re.compile(
     r"\bwrite_tag_ea_bounded\s*\([^;]*?,\s*hashed\.stamp\s*,\s*cancel\s*,\s*win::kFileEaDeadline\s*\)")
 # The outer waits of the walk's stamp read and hash are the two helpers' (ADR-3008 D6): the allowances they hold are
-# tested in test_walk_tag.cpp, so a call that spells its own sum would leave them untested.
+# tested in test_walk_tag.cpp, so a call that spells its own sum would leave them untested. Each call is spelled with
+# the volume and the deadline: the volume form holds the per-OS rule that test_walk_tag.cpp checks over a WalkVolume,
+# so a bool the walk computes (which no test reads) is not a wait of this build (ADR-3008 D2).
 WALK_WAITS = (("WalkStampRead", "walk_stamp_wait"), ("WalkHashRead", "walk_hash_wait"))
+WALK_OUTER_END = re.compile(r"\bouter_end\s*=[^;]*\bwalk_hash_wait\s*\(\s*volume\s*,\s*deadline\s*\)")
 WALK_PRIVILEGE = re.compile(
     r"\b(FILE_FLAG_BACKUP_SEMANTICS|AdjustTokenPrivileges|LookupPrivilegeValue\w*|OpenProcessToken|OpenThreadToken|"
     r"RtlAdjustPrivilege|Se[A-Z]\w*Privilege|SE_\w+_NAME)\b")
+# (w): the macOS tag attribute unit, relative to agents/. The one includer is the walk, so the two calls run only on
+# the worker of read_walk_stamp and hash_walk_file; the calls name the fixed attribute and pass position 0 and options 0.
+MAC_TAG_UNIT = "core/src/mac_file_tag.hpp"
+MAC_TAG_INCLUDER = "core/src/walk_read.cpp"
+MAC_TAG_INCLUDE = re.compile(r'[ \t]*[<"][^<>"\n]*\bmac_file_tag\.hpp[>"]')
+MAC_TAG_NEEDLES = ("xattr", "mac_file_tag")  # every call and the include name spell one: the raw text is a superset of the code
+
+
+def mac_tag_candidate(raw):
+    """Plain substring tests, because a regex over all of agents/ for each of the self-test's passes costs seconds."""
+    return any(needle in raw for needle in MAC_TAG_NEEDLES)
+
+
+MAC_TAG_CALLS = (
+    ("fgetxattr", re.compile(r"\bfgetxattr\s*\(")),
+    ("fsetxattr", re.compile(r"\bfsetxattr\s*\(")))
+MAC_TAG_PINNED = {
+    name: re.compile(rf"\b{name}\s*\(\s*\w+\s*,\s*kMacFileTagName\s*\.\s*data\s*\(\s*\)\s*,[^;]*?,\s*0\s*,\s*0\s*\)")
+    for name, _ in MAC_TAG_CALLS}
+MAC_TAG_FORBIDDEN = re.compile(
+    r"\b(l?getxattr|l?setxattr|l?removexattr|l?listxattr|fremovexattr|flistxattr|XATTR_\w+|spdlog|TagKey|"
+    r"tag_key_store)\b")
+MAC_TAG_ELSEWHERE = re.compile(
+    r"\b(fgetxattr|fsetxattr|l?setxattr|l?removexattr|fremovexattr)\b")
 # (l): agent-core's tag attribute unit, relative to agents/core. Its one open is ReOpenFile on the duplicate with
 # attribute rights only (FILE_READ_EA, FILE_WRITE_EA, FILE_READ_ATTRIBUTES, SYNCHRONIZE), so no other access right
 # the gate can name, no CreateFile and no privilege or backup spelling. A list of spellings: a numeric mask, or a
@@ -449,6 +489,12 @@ def blank(text):
 def blank_core(text):
     """`blank` after the compiler's line splice: an identifier split by backslash-newline is one token to it."""
     return blank(re.sub(r"\\\r?\n", "", text))
+
+
+def replace_last(text, old, new):
+    """`text` with the LAST occurrence of `old` replaced: the self-tests aim at the branch that ends the file."""
+    i = text.rindex(old)
+    return text[:i] + new + text[i + len(old):]
 
 
 def sources():
@@ -605,6 +651,15 @@ def walk_tag_problems(core_srcs, outside):
         if calls == 0 or calls != from_helper:
             found.append(f"{WALK_UNIT}: {calls - from_helper} of {calls} bounded<{result}> calls do not take their wait from "
                          f"{helper}(: its allowances are tested in test_walk_tag.cpp and a spelled sum is not (ADR-3008 D6)")
+        named = len(re.findall(rf"\b{helper}\s*\(", walk))
+        spelled = len(re.findall(rf"\b{helper}\s*\(\s*volume\s*,\s*deadline\s*\)", walk))
+        if named != spelled:
+            found.append(f"{WALK_UNIT}: {named - spelled} of {named} {helper}( calls are not spelled (volume, deadline): "
+                         "the wait is the volume's own, never a bool the walk computes (ADR-3008 D2, D6)")
+    if len(WALK_OUTER_END.findall(walk)) != 1:
+        found.append(f"{WALK_UNIT}: the outer end the confirming hash is cut at does not come from "
+                     "walk_hash_wait(volume, deadline): a second pass would start past the wait that covers it "
+                     "(ADR-3008 D2)")
     for rel in WALK_TAG_FILES:
         for m in WALK_PRIVILEGE.finditer(blank_core(core_srcs[rel])):
             found.append(f"{rel}: spells {m[1]}: the tag leg enables no privilege and opens nothing with backup "
@@ -617,6 +672,46 @@ def walk_tag_problems(core_srcs, outside):
         if m:
             found.append(f"{rel}: names {m[1]}: the walk (agents/core/src/walk_read.cpp) is the one caller of the tag "
                          "attribute calls (ADR-3019 D10)")
+    return found
+
+
+def agents_sources():
+    """(w): every source under agents/, keyed relative to agents/, for the includer and spelling rules."""
+    root = ROOT / "agents"
+    return {p.relative_to(root).as_posix(): p.read_text(encoding="utf-8", errors="replace")
+            for ext in ("*.cpp", "*.hpp", "*.mm", "*.h") for p in root.rglob(ext)}
+
+
+def mac_tag_problems(agents):
+    """(w): the macOS tag attribute unit makes its two descriptor calls on the one fixed attribute and nothing
+    else, walk_read.cpp is its one includer under agents/, and no other file spells those calls."""
+    unit = agents.get(MAC_TAG_UNIT)
+    if unit is None:
+        return [f"{MAC_TAG_UNIT}: missing: the macOS tag attribute unit is gated here (ADR-3019 D10, ADR-3008)"]
+    found, code = [], blank_core(unit)
+    for name, pattern in MAC_TAG_CALLS:
+        calls, pinned = len(pattern.findall(code)), len(MAC_TAG_PINNED[name].findall(code))
+        if (calls, pinned) != (1, 1):
+            found.append(f"{MAC_TAG_UNIT}: {calls} {name}( call(s), {pinned} naming kMacFileTagName with position 0 "
+                         "and options 0: 1 and 1 expected, one call on the fixed attribute and no flag "
+                         "(ADR-3019 D10)")
+    for m in MAC_TAG_FORBIDDEN.finditer(code):
+        found.append(f"{MAC_TAG_UNIT}: spells {m[1]}: the unit makes two descriptor calls on one fixed attribute and "
+                     "no path-form, remove, list or flagged call, logs nothing and names no key (ADR-3019 D10, "
+                     "ADR-3008)")
+    includers = []
+    for rel, raw in sorted(agents.items()):
+        if rel == MAC_TAG_UNIT or not mac_tag_candidate(raw):
+            continue
+        if any(MAC_TAG_INCLUDE.match(raw, m.end()) for m in INCLUDE.finditer(blank(raw))):
+            includers.append(rel)
+        for m in MAC_TAG_ELSEWHERE.finditer(blank_core(raw)):
+            found.append(f"{rel}: spells {m[1]}: the attribute calls are made only in {MAC_TAG_UNIT}, which "
+                         f"{MAC_TAG_INCLUDER} alone includes (ADR-3019 D10, ADR-3008 D1)")
+    if includers != [MAC_TAG_INCLUDER]:
+        found.append(f"{MAC_TAG_UNIT}: included by {includers or 'no file'}, [{MAC_TAG_INCLUDER!r}] expected: the "
+                     "walk is the one includer, so the calls run only inside read_walk_stamp and hash_walk_file, "
+                     "the exported functions that bound them (ADR-3008 D1)")
     return found
 
 
@@ -761,6 +856,7 @@ class BoundedOsCall(unittest.TestCase):
     def setUpClass(cls):
         cls.srcs, cls.seams, cls.core = sources(), seams(), core_sources()  # one read of the tree; no test edits it
         cls.outside = outside_sources()
+        cls.agents = agents_sources()
 
     def run_gate(self, edits=None, table=GRANDFATHERED):
         return problems({**self.srcs, **(edits or {})}, table, self.seams)
@@ -797,6 +893,7 @@ class BoundedOsCall(unittest.TestCase):
         self.assertEqual(self.run_gate(), [])
         self.assertEqual(core_problems(self.core), [])
         self.assertEqual(walk_tag_problems(self.core, self.outside), [])
+        self.assertEqual(mac_tag_problems(self.agents), [])
 
     def test_selftest_planted_violations_are_caught(self):
         new = "shares/src/planted.cpp"
@@ -1404,16 +1501,30 @@ class BoundedOsCall(unittest.TestCase):
             ("a second read", write + "\nvoid again() { win::read_tag_ea_bounded(h, d); }\n", "2 read_tag_ea_bounded"),
             ("another stamp", write.replace(pinned, "out.after, cancel,", 1), "does not pass `hashed.stamp`"),
             ("no stop flag", write.replace(pinned, "hashed.stamp, nullptr,", 1), "does not pass `hashed.stamp`"),
-            ("another deadline", write.replace("cancel,\n            win::kFileEaDeadline", "cancel,\n            deadline", 1),
+            ("another deadline", write.replace("cancel, win::kFileEaDeadline", "cancel, deadline", 1),
              "does not pass `hashed.stamp`"),
-            ("a bare stamp wait", write.replace("walk_stamp_wait(deadline, reads_tag)", "deadline", 1),
+            ("a bare stamp wait", write.replace("walk_stamp_wait(volume, deadline)", "deadline", 1),
              "do not take their wait from walk_stamp_wait("),
-            ("a bare hash wait", write.replace("walk_hash_wait(deadline, volume.tag_key != nullptr)", "deadline", 1),
+            ("a bare hash wait", write.replace("walk_hash_wait(volume, deadline)", "deadline", 1),
              "do not take their wait from walk_hash_wait("),
-            ("a bare hash wait off Windows", write.replace("walk_hash_wait(deadline, false)", "deadline", 1),
+            ("a bare hash wait off Windows", replace_last(write, "bounded<WalkHashRead>(*slot, walk_hash_wait(volume, deadline)",
+                                                          "bounded<WalkHashRead>(*slot, deadline"),
              "do not take their wait from walk_hash_wait("),
-            ("a spelled hash wait", write.replace("walk_hash_wait(deadline, false)", "deadline + kWalkStampDeadline", 1),
+            ("a spelled hash wait", replace_last(write, "bounded<WalkHashRead>(*slot, walk_hash_wait(volume, deadline)",
+                                                 "bounded<WalkHashRead>(*slot, deadline + kWalkStampDeadline"),
              "do not take their wait from walk_hash_wait("),
+            ("a bool stamp wait", write.replace("walk_stamp_wait(volume, deadline)",
+                                                "walk_stamp_wait(deadline, volume.read_tags)", 1),
+             "walk_stamp_wait( calls are not spelled (volume, deadline)"),
+            ("a bool hash wait", write.replace("walk_hash_wait(volume, deadline)",
+                                               "walk_hash_wait(deadline, volume.tag_key != nullptr)", 1),
+             "walk_hash_wait( calls are not spelled (volume, deadline)"),
+            ("a bool hash wait off Windows", replace_last(write, "bounded<WalkHashRead>(*slot, walk_hash_wait(volume, deadline)",
+                                                          "bounded<WalkHashRead>(*slot, walk_hash_wait(deadline, false)"),
+             "walk_hash_wait( calls are not spelled (volume, deadline)"),
+            ("a bare outer end", write.replace("HashClock::now() + walk_hash_wait(volume, deadline);",
+                                               "HashClock::now() + deadline;", 1),
+             "the outer end the confirming hash is cut at"),
             ("a backup flag", write + "\nauto f = FILE_FLAG_BACKUP_SEMANTICS;\n", "spells FILE_FLAG_BACKUP_SEMANTICS"),
             ("a privilege call", write + "\nAdjustTokenPrivileges(t, 0, &n, 0, 0, 0);\n", "spells AdjustTokenPrivileges"),
             ("a token open", write + "\nOpenProcessToken(p, 8, &t);\n", "spells OpenProcessToken"),
@@ -1441,6 +1552,72 @@ class BoundedOsCall(unittest.TestCase):
                          '// write_tag_ea_bounded(h)\nauto s = "read_tag_ea_bounded(";\n'}), [])
         # a missing file is flagged
         self.assertTrue(walk_tag_problems({k: v for k, v in self.core.items() if k != header}, self.outside))
+
+    def test_selftest_the_macos_tag_unit_makes_two_descriptor_calls_and_the_walk_alone_includes_it(self):
+        unit, walk = MAC_TAG_UNIT, MAC_TAG_INCLUDER
+        text = self.agents[unit]
+        get_call = "::fgetxattr(fd, kMacFileTagName.data(), buffer, size, 0, 0)"
+        set_call = "::fsetxattr(fd, kMacFileTagName.data(), value.data(), value.size(), 0, 0)"
+        self.assertIn(get_call, text)  # else the mutations below plant nothing
+        self.assertIn(set_call, text)
+        self.assertIn("mac_file_tag.hpp", self.agents[walk])
+        clean = lambda **edits: mac_tag_problems({**self.agents, **edits})
+        self.assertEqual(clean(), [])
+        for label, edit, needle in (
+            ("a second get", text + "\nssize_t again() { return ::fgetxattr(fd, kMacFileTagName.data(), b, n, 0, 0); }\n",
+             "2 fgetxattr( call(s), 2 naming"),
+            ("a second set", text + "\nint again() { return ::fsetxattr(fd, kMacFileTagName.data(), v, 3, 0, 0); }\n",
+             "2 fsetxattr( call(s), 2 naming"),
+            ("a get of another name", text.replace(get_call, "::fgetxattr(fd, \"com.apple.quarantine\", buffer, size, 0, 0)"),
+             "1 fgetxattr( call(s), 0 naming"),
+            ("a set of a name in a variable", text.replace(set_call, "::fsetxattr(fd, name.c_str(), value.data(), value.size(), 0, 0)"),
+             "1 fsetxattr( call(s), 0 naming"),
+            ("a get with an option", text.replace(get_call, get_call.replace("0, 0)", "0, XATTR_NOFOLLOW)")),
+             "1 fgetxattr( call(s), 0 naming"),
+            ("a set with a position", text.replace(set_call, set_call.replace("0, 0)", "8, 0)")), "1 fsetxattr( call(s), 0 naming"),
+            ("a flag constant", text + "\nconstexpr int f = XATTR_NOFOLLOW;\n", "spells XATTR_NOFOLLOW"),
+            ("a create flag", text + "\nconstexpr int f = XATTR_CREATE;\n", "spells XATTR_CREATE"),
+            ("a path-form get", text + "\nvoid p(const char* path) { ::getxattr(path, n, b, s, 0, 0); }\n", "spells getxattr"),
+            ("a path-form set", text + "\nvoid p(const char* path) { ::setxattr(path, n, v, 3, 0, 0); }\n", "spells setxattr"),
+            ("a link-form set", text + "\nvoid p(const char* path) { ::lsetxattr(path, n, v, 3, 0); }\n", "spells lsetxattr"),
+            ("a remove", text + "\nvoid r(const char* path) { ::removexattr(path, n, 0); }\n", "spells removexattr"),
+            ("a descriptor remove", text + "\nvoid r(int fd) { ::fremovexattr(fd, n, 0); }\n", "spells fremovexattr"),
+            ("a list", text + "\nvoid l(const char* path) { ::listxattr(path, b, s, 0); }\n", "spells listxattr"),
+            ("a descriptor list", text + "\nvoid l(int fd) { ::flistxattr(fd, b, s, 0); }\n", "spells flistxattr"),
+            ("a log call", text + "\nvoid g() { spdlog::warn(\"tag\"); }\n", "spells spdlog"),
+            ("a key type", text + "\nvoid k(const yuzu::agent::TagKey&) {}\n", "spells TagKey"),
+            ("the key store header", text + "\n#include <yuzu/agent/tag_key_store.hpp>\n", "spells tag_key_store"),
+        ):
+            with self.subTest(label=label):
+                got = clean(**{unit: edit})
+                self.assertTrue(got, "the mutation was not caught")
+                self.assertTrue(any(needle in g and g.startswith(unit + ":") for g in got), got)
+        # a second file of agents/ that makes either call, or the remove calls, is a second site
+        for rel in ("plugins/imprint/src/planted.cpp", "core/src/planted.cpp", "shared/planted.hpp"):
+            for call, needle in (("::fsetxattr(fd, n, v, 3, 0, 0);", "fsetxattr"), ("::fgetxattr(fd, n, b, s, 0, 0);", "fgetxattr"),
+                                 ("::setxattr(p, n, v, 3, 0, 0);", "setxattr"), ("::removexattr(p, n, 0);", "removexattr"),
+                                 ("::fremovexattr(fd, n, 0);", "fremovexattr")):
+                with self.subTest(rel=rel, call=call):
+                    got = clean(**{rel: "void f() { " + call + " }\n"})
+                    self.assertEqual(len(got), 1, got)
+                    self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
+        # a second includer, in either spelling, and a walk that does not include it
+        for rel in ("core/src/planted.cpp", "plugins/imprint/src/planted.cpp"):
+            for include in ('#include "mac_file_tag.hpp"', "#  include <mac_file_tag.hpp>"):
+                with self.subTest(rel=rel, include=include):
+                    got = clean(**{rel: include + "\n"})
+                    self.assertEqual(len(got), 1, got)
+                    self.assertIn("the walk is the one includer", got[0])
+        got = clean(**{walk: re.sub(r'#include "mac_file_tag.hpp"[^\n]*\n', "", self.agents[walk])})
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("included by no file", got[0])
+        # the files plugin's path-form getxattr of a Linux ACL, a comment and a string name nothing
+        self.assertEqual(clean(**{"plugins/files/src/planted.cpp":
+                                  "void f() { ::getxattr(path, name, buf, n); }\n"
+                                  '// ::fsetxattr(fd, n, v, 3, 0, 0) mac_file_tag.hpp\nauto s = "removexattr fsetxattr";\n'
+                                  'auto i = "#include <mac_file_tag.hpp>";\nvoid g() { my_fsetxattr_x(); }\n'}), [])
+        # a missing unit is flagged
+        self.assertTrue(mac_tag_problems({k: v for k, v in self.agents.items() if k != unit}))
 
     def test_selftest_the_table_only_ratchets_down(self):
         name = "processes/src/processes_plugin.cpp"

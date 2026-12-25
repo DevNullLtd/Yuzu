@@ -1,4 +1,4 @@
-captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-21 · euid 501 · leg-hash 4414b4b0579d
+captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-23 · euid 501 · leg-hash 4414b4b0579d
 == action=configure
 setting|enabled|true
 setting|tags_enabled|true
@@ -6,8 +6,8 @@ setting|budget_bytes|4294967296
 setting|free_disk_floor_bytes|1073741824
 setting|excluded_dirs|[]
 indexing|state|active
-store|data_bytes|94208
-store|physical_bytes|189000
+store|data_bytes|98304
+store|physical_bytes|197216
 store|entries|0
 [result_status] OK / FULL / 
 
@@ -20,14 +20,15 @@ find|ok|-|digests=1|matches=0|unverified=0|cut=0|unnamed=0|volumes=0|gaps=0|rows
 
 == action=status
 indexing|state|active
-store|data_bytes|94208
-store|physical_bytes|189000
+store|data_bytes|98304
+store|physical_bytes|197216
 store|entries|0
 baseline|starting
+tags|key|pending
 exclusions_dropped|0
 volumes_dropped|0
 gaps_dropped|0
 coverage|partial|no_volume=1
-status|ok|-|volumes=0|gaps=0|exclusions=0|rows=9
+status|ok|-|volumes=0|gaps=0|exclusions=0|rows=10
 [result_status] OK / PARTIAL / 
 
