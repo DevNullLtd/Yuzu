@@ -2109,6 +2109,57 @@ account policy)"* — this ships **both** halves.
   the password is never evaluated; wrong attempts are still audited
   (`auth.login_failed`) + per-IP rate-limited. Normal lockout still applies in
   standard mode.
+- **One login client key (#8307 part A).** `server/core/src/client_key.hpp` is the ONE
+  pure resolver (`resolve_client_key`; httplib glue in `client_key_http.hpp`) of "which
+  client is this login request". It keys three things and nothing else: the LOGIN bucket of
+  the pre-routing per-address rate limiter (`server.cpp`), and the per-source and
+  break-glass keys of `AuthRoutes::acquire_pbkdf2` (all four callers). The API and
+  health-probe rate-limit buckets do NOT use the trust-resolved key: they use the pure
+  `canonical_peer_key` (the same IPv6 /64 collapse of the TCP peer, no trust logic, the header
+  is never read), and every audit `source_ip` is the raw TCP peer (`req.remote_addr`). The result is a canonical parsed address only, never header text:
+  IPv4-mapped IPv6 collapses to IPv4, IPv6 is truncated to a fixed /64
+  (`kIpv6PrefixBits`, deliberately not a flag). Trust mirrors the gateway origin rules
+  (ADR-0074; `yuzu_grpc_origin.erl`): decided by WHO CONNECTED. With nothing configured
+  the header is never read. A peer inside a boot-time `--auth-trusted-proxy-cidr` list is
+  a trusted proxy and its key is the `X-Forwarded-For` entry `--auth-trusted-proxy-count`
+  places from the right (the NUMBER of proxies, 1 = the last entry; the gateway's
+  `trusted_hops` is 0-based, which is why this flag is not called `hops`); entries to
+  its left are never examined. A trusted peer's missing or short claim, or an empty or
+  non-IP selected entry, is the single `unattributed` bucket, NEVER the proxy's own address (the one exception is a reserved proxy that sends no header, below). A peer
+  outside the list is keyed on itself (counted `untrusted_source`) and its claim ignored.
+  Boot validation (`TrustedProxyConfig::make`, called in `main.cpp` and again in
+  `server.cpp`): the count and the CIDRs come together, no `0.0.0.0/0` or `::/0`, count at most 16 (a range wider than /16 or /48 is a boot WARN).
+  EXTEND the one resolver and the one helper; a third resolution site would let the
+  limiter and the PBKDF2 budget disagree about who a client is. The key for the limiter is
+  built by ONE function (`limiter_key_for`, `client_key_http.hpp`) that the unit tests call and
+  the lexical gate pins; the API and probe buckets use its pure `canonical_peer_key` (the /64
+  collapse, no trust logic, no header read). NOT closed: a flood from
+  many distinct keys fills the unauthenticated lane (#8307 remainder, and #8215).
+  The limiters' key space is client-influenced, so `RateLimiter::purge_stale()` runs from the
+  15 s sweep in short batches (the mutex is released between them), and each limiter is capped
+  at `kMaxBuckets` keys: an at-cap miss runs at most one batch per second, and a still-full
+  map serves a NEW key from one shared overflow bucket (never an unconditional refusal of every new key, never
+  a scan per miss). Counted in `yuzu_rate_limiter_overflow_total{limiter}`.
+- **Reserved sources: the break-glass path (#10879).** The pre-routing limiter cannot know the
+  submitted name, and a path open to every address can be flooded, so admission that survives a
+  flood has to depend on where the request comes from. `--auth-reserved-source-cidr` (default
+  loopback; `ReservedSources` in `client_key.hpp`) gives such a source its own limiter instances
+  (`admit_rate_limit` / `limiter_for`, `client_key_http.hpp`) and `kReservedLaneSlots` (2) PBKDF2
+  slots outside the cap (`Pbkdf2Class::kReserved`, tried first by `acquire_pbkdf2` for the `login`
+  and sign-in `mfa_recovery` routes (not the authenticated step-up), falling back to the ordinary class). Standing invariants:
+  (1) reservedness only ADDS capacity; it never skips authentication, lockout, MFA, the arm check
+  or audit; (2) it is a property of the address the bucket is keyed on: the login bucket judges
+  the resolved client (a claimed loopback address counts only when the peer is loopback
+  too), the API and probe buckets judge the TCP peer and never read `X-Forwarded-For`; (3) a trusted, reserved peer with no claim is keyed on the peer
+  (`no_claim_reserved_peer`, counted and WARNed), never reserved on `unattributed`; (4) the list
+  is width-bounded (/16, /48; loopback excepted) and each reserved limiter is capped at
+  `kReservedMaxBuckets`; (5) the lane does not depend on the submitted name, so it adds no name
+  oracle; (6) with every client on one loopback address no bound is looser than for one source,
+  apart from the 2 slots. Rejected alternatives: a separate break-glass login path or limiter
+  (floodable by many keys), deferring the overflow `429` until the body names the user (a name
+  oracle and pre-auth body reads), a separate listener (much more surface), a larger cap (does
+  not admit an unseen address). Limits and operator guidance:
+  [user manual](user-manual/authentication.md#reserved-sources-break-glass-during-a-login-flood).
 - **The second-factor failure budget is NOT exempted for break-glass (WP03).** The
   lockout exemption above covers failed *passwords* only. Wrong TOTP/recovery codes
   count against the durable per-account MFA budget (`auth.users.mfa_failed_count` /

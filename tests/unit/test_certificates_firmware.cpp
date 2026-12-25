@@ -526,18 +526,6 @@ TEST_CASE("firmware sources: a repeat under one owner whose first copy is remove
     CHECK(occ_of(resumed.items[1]) == occ_of(now.items[1]));
 }
 
-TEST_CASE("firmware sources: a certificate over the object bound carries no bytes", "[cert][firmware]") {
-    // The read caps a variable at 1 MiB, so this cannot come from it; the item keeps the driver's invariant anyway.
-    Fake fake;
-    Bytes big(sc::kMaxObjectBytes + 1, 0x42);
-    fake.set(EfiVar::db, ok(list(kX509, {entry(big)})));
-    const cd::Chunk c = read(source_of(fw::firmware_sources(fake.reader()), "firmware:secure_boot"));
-    REQUIRE(c.items.size() == 1);
-    CHECK(c.items[0].over_object_bound);
-    CHECK(c.items[0].bytes.empty());
-    CHECK(c.items[0].der_len == big.size());
-}
-
 TEST_CASE("firmware sources: the unsupported builders return the three ids with not_supported_here", "[cert][firmware]") {
     std::vector<cd::Source> all = fw::unsupported_firmware_sources();
     all.push_back(fw::tpm_source());

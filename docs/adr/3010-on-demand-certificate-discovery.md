@@ -276,7 +276,8 @@ kind of gap row and one trailer, from one model (`agents/shared/cert_coverage.hp
 
 ### D6. Windows certificate properties
 
-A property is copied raw, bounded at 64 KiB, and written as one `prop` row. A property that yields
+A property is copied raw and written as one `prop` row up to 64 KiB; one over that is a long property (D7), kept whole
+while the long properties of the certificate total at most 4 MiB. A property that yields
 or transfers a key handle, or carries smart-card or key-container data, is refused by its id; the
 rule is a pure function (`cert_prop_readable`, `agents/core/include/yuzu/agent/win_cert_store_read.hpp`)
 and the refused ids are the only place their symbols are spelled (`tests/test_certificates_no_key_material.py`).
@@ -297,20 +298,30 @@ Enumerated against the Windows SDK header (`wincrypt.h`):
 | 99 | `CERT_NCRYPT_KEY_HANDLE_TRANSFER_PROP_ID` | refused (key handle transfer) |
 | 100 | `CERT_HCRYPTPROV_TRANSFER_PROP_ID` | refused (key handle transfer) |
 | 2 | `CERT_KEY_PROV_INFO_PROP_ID` | never copied raw (it holds pointers); read once and flattened to provider, container, type and key spec text |
-| every other | | sized first, copied when at most 64 KiB; an id the extractor has no name for is emitted as `win.prop.<id>` with its raw value |
+| every other | | sized first; copied when at most 64 KiB, or when over it and the long properties already copied plus this one are at most 4 MiB (`cert_prop_copied`), else returned with its real length and no value; an id the extractor has no name for is emitted as `win.prop.<id>` with its raw value |
 
 Key association is the presence of id 2 in the enumerated ids. No key API is called on any
 operating system.
 
 ### D7. Bounds
 
-- An object over 4 MiB (`kMaxObjectBytes`) is the most the agent decodes and keeps after hashing it. It is
-  reported with decode `skipped`, note `over_object_bound`, no `bytes` rows, and
-  makes its source's coverage `partial`. An object up to that size is delivered with its exact bytes,
-  except a certificate request (kind `csr`), which is delivered without `bytes` rows (D9). The bytes
-  are as the content reader read them: discover adds no control against a torn read beyond the reader's own
-  stamp check (#9364), so a file over one 1 MiB chunk can be spliced by a rewrite the stamp cannot see,
-  and the `id` and the `bytes` rows then describe the spliced read.
+- An object of at most 4 MiB (`kMaxObjectBytes`) is decoded and delivered with its exact bytes, except a certificate
+  request (kind `csr`), which is delivered without `bytes` rows (D9). A certificate (`x509`) or a revocation list
+  (`crl`) over 4 MiB and at most 16 MiB (`kMaxPiecedObjectBytes`) is delivered in ordered pieces of 4,080 KiB
+  (`kPieceBytes`, 85 chunks of 48 KiB). Each piece is one item and ends its read, so a slice, a chunk and a carried
+  tail hold at most one piece of an object. The first piece writes the `occ`, `prop` and `cert` rows (decode `skipped`,
+  note `delivered_in_pieces`) and its `bytes` rows; a later piece writes `bytes` rows only, at their absolute offsets
+  of the whole length. The object is not decoded and no filter hides it. A piece is delivered only when the
+  object's opening reads as the kind the source offered (`oversize_ruling`: a certificate through its validity period,
+  a revocation list through its `thisUpdate`) and a later piece only when the cursor holds the place its first piece was
+  written for. The ruling reads the opening only: it stops a private key or a foreign file being delivered by accident,
+  not a file built to open like a certificate or a list, which is delivered as one, as a crafted object within 4 MiB
+  is. An object over 4 MiB of any other kind, an object over 16 MiB, and an object whose opening does not read as its
+  kind where the kind is pieced, are not delivered in pieces: the first two are reported with decode `skipped`, note
+  `over_object_bound`, no `bytes` rows, and make their source `partial`; the last is `partial` with `unreadable_file`.
+  The bytes are as the content reader read them: discover adds no control against a torn read beyond the reader's own
+  stamp check (#9364), so a file over one 1 MiB chunk can be spliced by a rewrite the stamp cannot see, and the `id` and
+  the `bytes` rows then describe the spliced read.
 - The bounds limit what is reported, not the transient memory of a read. A reader holds the object it is
   hashing before the bound is judged: a Linux file is read in 1 MiB chunks into a window of at most 16 MiB
   and a PEM body within the object bound is stripped and decoded from that window, while a body whose text can
@@ -321,17 +332,23 @@ operating system.
   hashed, identified and dropped, never walked as X.509 or delivered. The key-attribute query asks for the page
   bound plus one result as the certificate queries do, and the string read (`cfstring_text`) asks CoreFoundation for a
   string's UTF-8 length with no buffer and judges it against the field bound ahead of building one: a label over the bound
-  is reported with its length, no value and `prop_over_bound`, and a policy string or OID over it marks its trust
-  constraint cut. Where a count or byte cap can be enforced before a copy it is (the Windows page
+  is reported with its length, no value and `prop_over_bound` when it is over 4 MiB, and a policy string or OID over
+  it marks its trust constraint cut. A piece of an object is one window of `kPieceBytes`, read again for each piece (a
+  store object is enumerated and hashed again, a PEM body is decoded a window at a time from its text), so an object
+  of 16 MiB is read five times. Where a count or byte cap can be enforced before a copy it is (the Windows page
   copies no more contexts than its first pass counted, the trust-settings page has a byte budget, and a
-  p11-kit value over 64 KiB is measured before it is copied); where it cannot, the peak is a small multiple
-  of the read window.
+  p11-kit value is measured before it is copied); where it cannot, the peak is a small multiple
+  of the read window. The long properties of a place are held whole while its page is read: at most 4 MiB for each place,
+  and the page's byte budget counts them.
 - One walk keeps at most 65,536 records (`kMaxWalkRecords`: fields, name attributes, alternative
   names and extension records counted together), because a record costs several times the bytes it
   came from. Past it the walk stops with note `walk_stopped:record_cap`, decode is `failed`, and the
   object is still delivered with what was read and its exact bytes. The limit is one constant.
-- A property over 64 KiB (`kMaxPropBytes`) is a `prop` row with value `-`, its real length and
-  note `prop_over_bound`, and makes coverage `partial`.
+- A property over 64 KiB (`kMaxPropBytes`) is kept whole while the long properties of its occurrence total at most
+  4 MiB (`kMaxPiecedPropBytes`, decided by `prop_fit` in every reader): its `prop` row has value `-` and its real
+  length, and `propbytes` rows carry its raw value in chunks of 48 KiB. A property past that ceiling is a `prop` row
+  with value `-`, its real length and note `prop_over_bound`, and makes coverage `partial`. No value filter matches a
+  long property.
 - A firmware variable is read whole, at most 1 MiB of data after its four attribute octets (`kMaxEfiVariableBytes`): a
   larger one is `too_large`, gives no row and makes its source `partial` with `walk_budget`, and is never a truncated
   read. The signature lists of one variable give at most 4,096 certificates (`kMaxCertsPerSource`, the one cap of a
@@ -355,13 +372,17 @@ operating system.
   octets (`kMaxDecodedBytes`), the key-derivation limits of D10, and the action's stop and deadline, asked at every
   nested read, so a long decode ends between two reads (a decoder of one bounded object charges none). Its first
   refusal is final and its cause is one table: the stop or the deadline is `deadline_exceeded`, one derivation over
-  its limit is `kdf_over_bound`, and every other limit (a count, the octets, the nested reads, the derivation total
+  its limit is `kdf_over_bound`, the key-derivation work of a whole scan, over all its slices, running out is
+  `walk_budget` (D10d), and every other limit (a count, the octets, the nested reads, the derivation total
   or the safe count, an allocation failure) is `resource_exhausted`. What the container delivered before the refusal
   is reported, and a read that ends at a budget never says the container held nothing more: a secret check the budget
   cut gives no object (D10a). A parser the action's stop cut is read again by the next slice while tries remain
   (D10f); a cap refusal is delivered at once with `resource_exhausted`. A PKCS#12 file (every safe of it, a bag being
   one nested read and a certificate one delivered object) and the regions of one signed image together spend the same
-  budget and report the same cap as `resource_exhausted` (D10b); no reader keeps a count of its own.
+  budget and report the same cap as `resource_exhausted` (D10b); no reader keeps a count of its own. The certificates
+  of a PKCS#7 file are counted before OpenSSL decodes any of them: a DER SignedData is framed, and over the cap the first
+  4,096 elements are taken by their framed bytes and OpenSSL is never given the file; one the framing cannot read is
+  handed to OpenSSL only up to 1 MiB, and a larger one ends as an allocation refusal does, `resource_exhausted`.
 - A slice is 8 MiB less a 1 MiB tail reserve (`kSliceBytes`, `kTailReserve`); the largest row is
   192 KiB, and a `static_assert` proves a fresh slice always writes at least one row, so no
   cursor can repeat forever.
@@ -379,11 +400,15 @@ operating system.
   listings, the synchronous parse of each file (PEM, DER, PKCS#7, PKCS#12 with its key derivation, the keystores) and the
   in-memory SQLite image of a cert9, bounded by the deadline the driver checks between two reads and by the bounds of D10
   (one key derivation cannot be interrupted).
-- A property over its bound on any occurrence, whichever shell produced it, makes its source `partial`
+- A property past its ceiling on any occurrence, whichever shell produced it, makes its source `partial`
   with reason `prop_over_bound`; an object neither reader reads as a certificate through its validity
   period is not delivered (D9).
 
-Streaming delivery of objects over 4 MiB and of properties over 64 KiB is a follow-up.
+Delivery is by pieces and `propbytes` rows. A carried tail holds at most one piece. A store page holds at most its byte
+budget, which counts each place's window of the object and the values of its long properties, and the one place that
+opens the page when that place alone is over the budget: one piece and up to 4 MiB of long properties. A file source
+holds the read window of a file (at most 16 MiB, above) and the piece cut from it, and a batch of files counts the
+property values of its files.
 
 ### D8. Paging is replayable, not a snapshot
 
@@ -396,11 +421,14 @@ source the list does not hold when the cursor comes back ends with its own cover
 and the stage goes on at the first source above its key; sources before the cursor's that are not the ones it was issued
 over (a digest of their keys differs) are one coverage row of their own, `plan`, `partial` with `plan_changed`, counted
 once; a source added before the cursor's is read by the next call of the action, not this one. A source that three slices
-in a row leave where they found it (`kMaxSliceStalls`) is closed `partial` with `no_progress` by the next call before any
+in a row leave where they found it, or in which one object starts over from its first row because its value differs from the last read
+(`kMaxSliceStalls` restarts, counted in the cursor; progress inside the object does not clear the count, the object finishing
+does), is closed `partial` with `no_progress` by the next call before any
 read, and the call goes on at the next source; a slice the device's load cut before it moved anything is answered `busy`
 with the cursor it was given and counts none of the three. A keyed source (a store, a keychain)
 resumes strictly above the floor identity it last delivered, so a certificate added below the floor
-between two slices is missed and one added above it is seen. Inside a run of identical certificates
+between two slices is missed and one added above it is seen by the slice that reads that place (a tail held from an
+earlier read is as old as that read, below). Inside a run of identical certificates
 the position carries the run's identity and length with the count already delivered; the count is
 used only while the run is still that run at that length, and otherwise the whole run is delivered
 again (a duplicate, never a skip). The console user's login keychain, like a firmware source (D5), is positioned by
@@ -414,14 +442,51 @@ file search uses): a directory over it is skipped whole, none of its entries is 
 the cap is read in pages. A page is served from the names of one pass over the directory: the leg keeps the smallest names of
 that pass (a byte-bounded set, 8 MiB by default) and gives the pages after the first from it for as long as the directory
 reports the identity the pass read, and a directory whose names do not fit the set takes a further pass for each refill.
-One pass is the unit the slice budget must fit: a pass that outlasts the slice makes no progress in that slice, the next
-slice makes the same pass, and the walker's stall governor counts it. The pass is interruptible: it asks the slice's stop hook
+One pass is the unit the slice budget must fit: a pass the slice's stop cuts after it had read names (its stop hook
+was asked at least twice) is progress, the leg keeps the pass and the next slice continues it, the cut spends no try and counts
+no stall, and the position counts the pass (`passes`); the sixteenth such slice in a row gives the directory up as `partial`
+with `walk_budget`. A pass cut at its first ask is a try, and the walker's stall governor counts it. The pass is interruptible: it asks the slice's stop hook
 as it reads names (the POSIX leg on the first name and every 1,024; the Windows leg before each 64 KiB batch of records)
 and answers an interrupted page, and a call already in flight is not interrupted. It builds no entry for a name the page
 cannot take, and the Windows leg compares a UTF-16 name with the page's floor without converting it (#9607). The names and
 types of a page are those of the pass that read them: an entry created after the pass is not in the pages it serves. A file source resumes by name between two slices, so an entry created below the
 resume point between two slices is not visited, and nothing reports a gap. A replayed cursor repeats
-its slice and never skips. The
+its slice and never skips.
+
+A pieced object (D7) is read one piece at a time and its position names the next piece: a keyed or indexed position
+carries `+<offset>@<object id>` after its identity, and a file source's position carries the piece's index beside its
+file stamp and count. A replayed cursor resumes at the same offset and never skips a piece. A position whose stamp,
+count or object does not match the file or store reads the object again from its first piece: a file source counts
+a restart and reports `changed`, and a keyed store that does not hold the object at that offset answers from the first
+piece and adds `store_changed_during_read`. A later piece is written only when the cursor holds the place its first
+piece was written for, so a piece never travels without its first. The cursor is version 6; the one format carries
+every position.
+
+A resumed slice does not read again what the cursor already paid for. A `discover`, `scan` or `walk` file source delivers
+a batch from one walk: the walk ends at the first whole file after which 256 objects or 8 MiB are held, or at the 999th
+file that passes the name rules (`kBatchCandidates`; a file the name alone refuses and a file whose read gives nothing
+count, and the first writes its gap as the walk goes). A position inside a batch is the walker's position, the count of
+candidates already passed and a guard, 14 hex digits of the SHA-256 of the path of the last candidate passed; a resume passes that many
+candidates unread, and a last candidate that does not carry the guard or fewer candidates than the count restart the batch from its first candidate
+(a duplicate, never a skip, and a restart of D10f). A slice lists a directory page once however many batches read it (the
+reader keeps the listings on its current path, at most `kMaxOrderedRetainedBytes`) and the next slice lists it once more
+from the cursor's floor, so a directory replaced between two slices is seen. What a slice read and could not write is written
+by the next slice from agent memory: for `discover`, `scan` and `walk` the leading run of the undelivered tail of the chunk
+that fits 4,352 objects and 16 MiB per action, each object charged for its own size and the capacity of every string it
+owns and each gap the read met charged for its entry (a gap the tail holds keeps its state and reason and no place: the slice
+that serves it counts it in its source's coverage again, and its gap row was written by the slice that made the read), and for the protocols report the unresolved rows of one source (D11). The tail is kept under the SHA-256 of the
+cursor the slice answered with and served only to a call that presents exactly that cursor (a `busy` answer gives back the
+cursor the call presented and keeps the tail under it); it is dropped when its action
+has been idle five minutes (checked at the next call), when an answer carries no cursor, an answer is invalid or failed,
+another cursor comes, and at shutdown, and its object bytes are in the wiping buffer type. Worst case 64 MiB of held
+state in the process, by this accounting. The cursor stays the one authority for where a scan stands: its resume position
+is in the token, and held state is never part of it. A kept directory pass is state of the process only (ADR-3013 D4); the tail
+of a read and the collected rows of a protocols source are held by this decision, which ADR-3013 D4 does not speak of, under
+the same rule, and a call with the held state dropped reads the source from the position. Two runs of one scan over a source that did not change, paged and unpaged, with the
+tail held and with it dropped, write the same object and occurrence rows in the same order (identity rows once per
+identity in a slice), the same coverage for every source and the same set of gap places; they may differ in the slice a row
+lands in, and a read made again writes its gap rows and identity rows again. For a source that changed between two slices
+the rows of a held tail are as old as the read that made them. The
 `(id, occ_id)` pair is the dedupe key of an `occ` row and the join key of its `prop` rows.
 
 ### D9. Where the extractor lives, and how it decodes
@@ -537,8 +602,9 @@ member) is left out and the file is `partial` with `format_unsupported`; the cer
 read all the same, as is an `x5c` that is not an array or holds an entry that is malformed or over its bound (that entry
 is left out the same way). The keys and certificates that did read are objects. The `id` of a key is the SHA-256 of its RFC 7638 thumbprint input (the required
 members in lexicographic order, no whitespace), so two entries with one thumbprint are two occurrences of one object. The
-`kid`, `use` and `alg` of an entry are properties of the occurrence, copied when printable ASCII text of at most 64 KiB
-(`kMaxPropBytes`); a value over that bound is a `-` property row with its real length, the note `prop_over_bound` and the
+`kid`, `use` and `alg` of an entry are properties of the occurrence, copied when printable ASCII text of at most 4 MiB
+(`kMaxPiecedPropBytes`) and kept whole over 64 KiB under the rule of D7 (the three share the occurrence's 4 MiB); a value
+past that ceiling is a `-` property row with its real length, the note `prop_over_bound` and the
 source `partial`, with none of its bytes, and any other value is left out. `x5u` is never read and nothing is fetched; each `x5c` entry is an `x509` object of
 its own. A file is parsed only up to 8 MiB (`kMaxFileBytes`), 16 levels of nesting, 65,536 values (`kMaxValues`: every
 scalar, array and object) and 1,024 entries of a `keys` member; a file past a bound yields nothing (`unsupported` with
@@ -777,7 +843,8 @@ rows sees `ks.opened_with` directly. One planted file is one equality guess, so 
 planted files a scan reaches (at most 50,000 names in a directory, and 400,000 entries in the walk of one root,
 `WalkLimits::max_entries`) times the number of scans run with the reference. The per-derivation figure is the cost of
 the derivation alone; no end-to-end timing run has been made. If the secret changes between two slices of one scan, a
-keystore whose certificates were part-delivered is read again from its start when the number of certificates it gives
+keystore whose certificates were part-delivered is read again from its start (a tail the earlier slice held is served as it
+read it, with the secret it was read with) when the number of certificates it gives
 differs from the number its delivered block came from (the sealed position carries that number), so its certificates
 can be reported twice and its later rows can carry another `ks.opened_with` or a `keystore_locked` gap; no readable
 certificate is left out.
@@ -843,6 +910,12 @@ iterations, a file's derivations together 3,000,000 iteration units, 16 encrypte
 stop predicate asked before every derivation, with the iteration count read from the structure first. A scheme
 whose cost cannot be read that way (scrypt, an unknown PBES2 key function) is never run. A refusal ends the
 file's derivations with `kdf_over_bound` (one derivation over the per-call limit), `resource_exhausted` (the total or the safe count passed) or `deadline_exceeded`; what was already read is reported.
+A scan has one more limit, over all its slices: its derivations together are at most 64 files' worth of the per-file total,
+192,000,000 iteration units, and the cursor carries the work spent as a u32 of exact iteration units (a value over the budget
+is refused before any read). The refusal order is one derivation over its limit (`kdf_over_bound`), the file's total
+(`resource_exhausted`), then the scan's remainder: a file that needs a derivation the scan has no work left for is `partial`
+with `walk_budget`, an existing token, so the three causes read apart. A file parsed again spends its derivations again
+from the scan's work.
 The delivered secret is a fourth candidate on a machine root and its derivations come out of the same per-file budget as
 the other three: with a reference named and a secret that does not match, a default-password PKCS#12 with one
 encrypted safe and 600,001 to 750,000 iterations ends `resource_exhausted`, where a scan that names no reference opens it
@@ -862,7 +935,8 @@ time and the two reads compared byte for byte; a mismatch is `partial` with `sto
 nothing from that file is reported. A read, a second read, a sniff or a key derivation that the action's stop
 predicate cut is read again by the next slice from the same position. A cut that was the slice's first read spends one of
 the file's three tries and the third such cut is `partial` with `deadline_exceeded`; a cut that follows an earlier read of
-the slice (the slice ends where that read was asked), a cut the device's load made (the governor's yield) and an
+the slice, whether a read of a file or a carried tail (the slice ends where that read was asked), a cut after a batch that
+holds a file (the files it holds are delivered), a cut the device's load made (the governor's yield) and an
 exception outside a listing spend none, and the repeats these allow are bounded by the three-slice rule of D8. A read
 cut by the file's own 30 second deadline is `deadline_exceeded` at once.
 A second read that fails or is cut is that, never a change; the one exception is a second read that finds the file
@@ -873,8 +947,13 @@ a directory, completed an entry or restarted is tried again: each such stall at 
 third skips the innermost directory of the position, or ends the root, with `partial` and `no_progress`. A stall the
 device's load made, one the action's stop made after an earlier read of the slice and a walk that ends with an exception
 outside a listing spend none, with the same three-slice bound. A listing that ends with an exception is that directory's gap,
-`partial` with `unreadable_directory`, and the walk goes on. `paged_dirs` is off for
-`discover` and `scan`: a directory over the entry cap is `partial` with `walk_budget`.
+`partial` with `unreadable_directory`, and the walk goes on. A read that restarts (a directory on its resume path changed
+identity, a file's stamp moved, a batch's guard differed) counts one in the cursor, as the shared walker's rule does
+(`file_search_governor.hpp`, `max_restarts` 3): a slice that restarts nothing clears the count, and the third restart in a
+row gives up the outermost changed directory of the resume path as `partial` with `walk_budget` and a gap naming it, the
+walk going on in the directory above it (a changed root ends the source, a file whose stamp moved while it was delivered is
+skipped). A guard that differs, or fewer candidates than the count says, with no directory found replaced and no stamp moved,
+gives up the directory the batch was read in, the innermost directory of the position, and in the root the source ends. `paged_dirs` is off for `discover` and `scan`: a directory over the entry cap is `partial` with `walk_budget`.
 
 **A ranged read of a signature region (D10b) follows the same rule.** Each region is read twice and compared byte for byte
 before it is parsed, every chunk call of the file carries the stamp the sniff read (a file that moved is
@@ -951,9 +1030,18 @@ that is wiped, and no block labelled as a key is decoded), spawns nothing and fo
   (measured on one Ubuntu 26.04 host). An OpenSSL include of a directory is read as a single file, so the drop-in
   files inside a directory that does exist are not read; both stand until #9591 is fixed, which reads an include
   directory as a listing and treats an absent target as not installed.
-- **Paging.** One source at a time under the driver's cursor, sealed under the key `discover` draws; a resumed source
-  validates a digest of the rows already delivered, taken before certificates are resolved, and is never complete
-  without it. A slice that cannot reach its cursor row in 30 seconds closes the source (`source_work_budget`).
+- **Paging.** One source at a time under the driver's cursor, sealed under the key `discover` draws. A source is
+  collected once into its unresolved rows (at most 20,000 rows, `kMaxSourceRows`, and 16 MiB, `kMaxCollectionBytes`, each
+  row charged for the size of its entry, the row and the 16-byte digest after it, and for the capacity of every string the row owns) with a running 16-byte digest of the rows before each row,
+  and every read serves rows from the collection and resolves certificate references as it delivers them. The cursor
+  carries the row and the digest of the rows already delivered (taken before certificates are
+  resolved); the collection is held in agent memory between two dispatches while the report has a cursor, and a read at
+  the cursor's row serves from it only when its digest at that row equals the cursor's sealed digest, a read at row 0
+  always collecting anew. Otherwise the source is collected again and the prefix is checked against the cursor's digest
+  (`source_changed` when it differs), and a source is never complete without it. A source over the bounds is collected in
+  windows, one replay of its prefix for each window, and a slice that cannot reach its cursor row in 30 seconds closes the
+  source (`source_work_budget`): a collector that resumes from a parser state is not part of this design. For a source
+  that changed between two slices the held rows are as old as their collection.
 - **Unsupported sources.** `win.winrm`, `win.ipsec`, `mac.profiles` and `mac.managed_prefs` ship unsupported with
   a closed reason because no capture proves their format; a source is added with the capture that proves it.
   `win.ldaps` ends unsupported with `implicit_certificate_selection` (the service picks its certificate itself, so
@@ -981,7 +1069,8 @@ marked *plan not set*: it carries no digest, index or position, and the next sli
 first source. A plan that throws again answers `internal_error` with `plan_failed`, and the cursor that was sent stays the one to
 send. The cursor is sealed under its own label (`yuzu.certificates.walk.cursor`), so a `discover` or `scan` cursor never opens as
 a walk cursor and the reverse; its bound is 65,408 bytes, the 64 KiB instruction-parameter limit less the request allowance,
-and the walk's depth, 45 levels, is the deepest position of 765-byte names that seals within it (`static_assert`s in
+and the walk's depth, 45 levels, is the deepest position of 765-byte names that seals within it with every field of a file
+position at its bound (skip, count, candidates passed, guard, passes; `static_assert`s in
 `certificates_walk.hpp`). A directory deeper is `partial` with `walk_budget`, never an unsealable cursor. `source_kinds` accepts
 `discover`'s seven kinds, `file` and `disk`; `discover` and `scan` refuse `disk`.
 
@@ -1075,7 +1164,7 @@ whole (up to 256 MiB, a line up to 1 MiB) on Linux, the kernel's cached table (`
 `read_failed` and no disk is walked, the bound the file search and the component inventory hold. On Windows the
 plan makes the same kind of call on the command thread, with no deadline and no pacing: `GetLogicalDrives`, `GetDriveTypeW` once
 per letter (and again inside each root-state open) and one root-state open per profile record; the ProfileList is the bounded agent-core read of `read_profile_list`. The volume of each drive letter comes from one bounded agent-core listing of volume names (`read_volume_names`, ADR-3008), which opens no volume. A read
-the bounded content reader does not answer ends the slice at its source (the rows read before it are written, the source's coverage row is `continuing` and names no gap), and the next slice asks the same read again; a second miss makes the source `inaccessible` with the cause it gave (`deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`), never a clean miss, and the cursor moves one source on, while a read that answers leaves the source `complete`; the slice is counted `gapped` and logs `unanswered|<cause>`; a container-layer store's metadata read that does not answer is reported differently, the store is `partial` with `read_failed`; a file that cannot be read or parsed is `partial` with `unreadable_file` and the next file is read; a file reached by two stages is
+the bounded content reader does not answer ends the slice at its source (the rows read before it are written, the source's coverage row is `continuing` and names no gap), and the next slice asks the same read again; a second miss makes the source `inaccessible` with the cause it gave (`deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`), never a clean miss, and the cursor moves one source on, while a read that answers leaves the source `complete`; the slice is counted `gapped` and logs `unanswered|<cause>`; a container-layer store's metadata read that does not answer is reported differently, the store is `partial` with `read_failed`; a file that cannot be read or parsed is `partial` with `unreadable_file`, except that a read the operating system answers as busy is `partial` with `file_busy`, and the next file is read; a file reached by two stages is
 reported by each; a slice is not a snapshot (D8). Antivirus cost, with Defender real-time protection on, was measured on two Windows hosts: a local Windows host, 0.07 of one core over a walk
 of 452 seconds (the host excludes the Yuzu and build paths from Defender, so the figure covers only paths outside them); and a Windows 11 ARM64
 virtual machine with the x64 agent under emulation and no exclusions, 0.159 of one core over the first walk after boot (the whole small `C:`

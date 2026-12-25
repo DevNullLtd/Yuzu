@@ -5,8 +5,9 @@
 /// gate closure. Nothing here needs a store, a socket or a sleep.
 ///
 ///   - the page is admin-gated and a refused caller is redirected to `/`
-///   - one h1, two loaders at the existing ids, no hx-on / inline handlers / script-side
-///     HTML writes / eval, and nothing on the page that the code cannot back
+///   - one h1, two loaders at the existing ids, the outbound connections panel shell and its
+///     two scripts, no hx-on / inline handlers / script-side HTML writes / eval, and nothing on
+///     the page that the code cannot back
 ///   - the script: delegated listeners, textContent only
 
 #include "integrations_routes.hpp"
@@ -84,9 +85,10 @@ TEST_CASE("integrations page: structure and loaders at the existing ids and CSP-
     CHECK(count_of(html, "<h1>") == 1);
     CHECK(count_of(html, "fetch('/api/me')") == 1);
 
-    // Five panels: MCP and Gateway at the ids the monolith and the ledger already use,
-    // plus the three sync panels (webhooks, offload targets, directory sync).
-    CHECK(count_of(html, "hx-get=\"/fragments/settings/") == 5);
+    // Six panels: MCP and Gateway at the ids the monolith and the ledger already use,
+    // plus the three sync panels (webhooks, offload targets, directory sync) and the outbound
+    // connections panel.
+    CHECK(count_of(html, "hx-get=\"/fragments/settings/") == 6);
     CHECK_THAT(html, ContainsSubstring("id=\"mcp-section\""));
     CHECK_THAT(html, ContainsSubstring("hx-get=\"/fragments/settings/mcp\""));
     CHECK_THAT(html, ContainsSubstring("id=\"gateway-section\""));
@@ -100,7 +102,8 @@ TEST_CASE("integrations page: structure and loaders at the existing ids and CSP-
 
     // The page names only what it hosts; nothing is promised that is not on it.
     CHECK_THAT(html, ContainsSubstring(
-                         "Directory sync, webhooks, offload targets, the MCP endpoint and the gateway."));
+                         "Directory sync, webhooks, offload targets, outbound connections, the MCP "
+                         "endpoint and the gateway."));
     for (const char* absent : {"SIEM", "Syslog", "Healthy", "Gateway nodes"})
         CHECK_THAT(html, !ContainsSubstring(absent));
 
@@ -112,6 +115,25 @@ TEST_CASE("integrations page: structure and loaders at the existing ids and CSP-
     CHECK_THAT(html, ContainsSubstring("refreshOffload from:body"));
     CHECK_THAT(html, ContainsSubstring("refreshDirectory from:body"));
     CHECK_THAT(html, ContainsSubstring("<script src=\"/static/yuzu-integrations-sync.js\" defer></script>"));
+    // The outbound connections panel: a static shell (heading, refresh button, result note that
+    // survives the fragment swap) and a body loaded on page load and after an action. The shared
+    // dialog helper loads before the panel's own script, which needs it for every action.
+    CHECK_THAT(
+        html,
+        ContainsSubstring(
+            "<section class=\"panel\" id=\"outbound-panel\" aria-labelledby=\"h-outbound\">"));
+    CHECK_THAT(html, ContainsSubstring("<h2 id=\"h-outbound\">Outbound connections</h2>"));
+    CHECK_THAT(html, ContainsSubstring("data-ob-refresh>Refresh</button>"));
+    CHECK_THAT(html, ContainsSubstring("data-ob-result hidden role=\"status\""));
+    CHECK_THAT(html, ContainsSubstring("id=\"outbound-body\""));
+    CHECK_THAT(html, ContainsSubstring("hx-get=\"/fragments/settings/outbound\""));
+    CHECK_THAT(html, ContainsSubstring("hx-trigger=\"load, refreshOutbound from:body\""));
+    const auto dialog_tag = html.find("<script src=\"/static/yuzu-dialog.js\" defer></script>");
+    const auto panel_tag =
+        html.find("<script src=\"/static/yuzu-integrations-outbound.js\" defer></script>");
+    REQUIRE(dialog_tag != std::string::npos);
+    REQUIRE(panel_tag != std::string::npos);
+    CHECK(dialog_tag < panel_tag);
     // No inline script at all on this page: the script is the static file.
     CHECK(count_of(html, "<script>") == 3); // the shell's own three: theme boot, identity/online, header bell
 

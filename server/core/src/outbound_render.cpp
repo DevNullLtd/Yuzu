@@ -137,6 +137,7 @@ struct Env {
     const VariableValues& values;
     std::string_view wire_key;
     bool wire_key_in_body;
+    std::string_view request_id;
 };
 
 /// The text of a variable the template names; nullptr when the definition does not declare it.
@@ -156,6 +157,7 @@ Check check_auth(const RequestDefinition& def, const AuthInjection& auth, const 
     case AuthScheme::None:
     case AuthScheme::Basic:
     case AuthScheme::BearerStatic:
+    case AuthScheme::OAuth2ClientCredentials:
         return auth.header_name.empty() ? std::nullopt : Check{Fault::BadAuthHeader};
     case AuthScheme::ApiKeyHeader: {
         if (!connection_header_allowed(auth.header_name))
@@ -360,6 +362,13 @@ Check BodyWriter::placeholder(const Json& j) {
             return Fault::BadDefinition;
         return put_string(env_.wire_key, false);
     }
+    if (it.key() == "$request_id") {
+        if (!it->is_boolean() || !it->get<bool>())
+            return Fault::BadDefinition;
+        if (!is_wire_key(env_.request_id))
+            return Fault::BadServerValue;
+        return put_string(env_.request_id, false);
+    }
     return Fault::BadDefinition;
 }
 
@@ -486,7 +495,7 @@ std::expected<RenderedRequest, RenderFault> render(const RequestDefinition& def,
     if (const auto f = check_auth(def, in.auth, key))
         return std::unexpected(*f);
 
-    const Env env{*vars, in.variables, in.wire_key, key.in_body};
+    const Env env{*vars, in.variables, in.wire_key, key.in_body, in.request_id};
     RenderedRequest out;
     out.method = def.method;
     out.auth = in.auth;

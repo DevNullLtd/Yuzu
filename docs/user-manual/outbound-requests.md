@@ -3,8 +3,9 @@
 An administrator can submit an outbound request over REST or MCP, read the queue back, and cancel a
 request or resolve one whose outcome is unknown. A request
 is a call to a configured [outbound connection](outbound-connections.md) that the server's sender
-sends. There is no dashboard page. The rules of the queue are described for developers in
-[`docs/outbound-requests.md`](../outbound-requests.md).
+sends. The Integrations page lists the requests held in `needs_resolution` and resolves them (see
+[the panel](outbound-connections.md#panel)); submit and cancel are REST and MCP only. The rules of
+the queue are described for developers in [`docs/outbound-requests.md`](../outbound-requests.md).
 
 ## Who can submit
 
@@ -63,6 +64,9 @@ carry `Retry-After`; a queue held by stuck requests needs an operator, not a ret
   vendor may already have acted on it. You must confirm this (`confirm_duplicate_risk: true`), and a
   browser session needs MFA step-up. Over MCP the call is held for an approval ticket (supervised
   tier); operator-tier tokens cannot cancel or resolve.
+- The **Resolve** button of the [Outbound connections panel](outbound-connections.md#panel) makes the
+  same call, with the same permission, MFA step-up and duplicate-risk confirmation; the panel has no
+  Cancel button.
 - Yuzu does not check your "delivered": the request is marked as resolved by an operator.
 - A request in `needs_resolution` holds a queue slot until you act. Nothing resolves it automatically.
 - A cancelled, abandoned, dead or expired request keeps its caller key; use a new key to send the
@@ -83,10 +87,32 @@ written to the audit row.
   `yuzu_server_outbound_needs_resolution` and
   `yuzu_server_outbound_needs_resolution_oldest_age_seconds` (see [metrics](metrics.md)), and the
   retention series `yuzu_server_outbound_retention_passes_total{target,result}`,
-  `yuzu_server_outbound_retention_deleted_total{target}` and `yuzu_server_outbound_tombstones`.
+  `yuzu_server_outbound_retention_deleted_total{target}`,
+  `yuzu_server_outbound_retention_payloads_dropped_total`,
+  `yuzu_server_outbound_retention_declines_total{target,reason}`, `yuzu_server_outbound_tombstones`
+  and the gauge `yuzu_server_outbound_retention_payloads_overdue` (ended requests that still hold
+  their variable values more than 31 days after they ended; 0 when retention keeps up).
 - The audit actions `outbound.request.submit`, `outbound.request.cancel` and `outbound.request.resolve` are written for each submit, cancel and resolve (see [audit log](audit-log.md)).
 - A read shows `audit_pending`: the audit row for the latest finished attempt is not yet confirmed.
   It is advisory, not a delivery state.
+
+## When a vendor throttles
+
+A throttled answer puts the request in `retry_wait` with the reason `throttled`; it is tried again
+after the larger of the retry backoff and the wait the vendor states. A wait longer than the
+request's remaining life or longer than 72 hours, whichever is shorter, or an answer that arrives
+after the request's own expiry, ends it `dead` with the reason `throttle_beyond_horizon`.
+
+The throttle also holds the connection's quota group (every connection with the same `quota_group`;
+a connection with none is its own group) for the same time, never more than 72 hours. Requests of a
+held connection stay queued in `pending` or `retry_wait` and are tried when the hold ends, unless
+they expire first. Nothing is written for them while they wait, so a queue that is not moving behind
+a throttled vendor is not stuck and needs no action; `cancel` still works on it. The rise of
+`yuzu_server_outbound_throttled_total` and `yuzu_server_outbound_quota_group_holds_total` shows that
+the vendor is throttling, and `yuzu_server_outbound_quota_deferred_total{reason}` counts the claims
+given back by a hold or a budget (see [metrics](metrics.md)). The holds are kept in memory on the
+leader and are dropped by a restart or a change of leader. The
+[runbook](../outbound-runbook.md) has the detail.
 
 ## Limits
 
@@ -94,8 +120,9 @@ written to the audit row.
 - Revoking a token does not recall requests it already queued.
 - A pack change after a request is queued ends the request `dead`; resubmitting with the same
   caller key then conflicts, so use a new key. A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key
-  for 60 days after it ended (see "Data kept").
-- One outbound pack ships ([ServiceNow](../outbound-servicenow-pack.md)). Data leaves only when an account holding `OutboundConnection:Write`
+  for 210 days after it ended (see "Data kept").
+- One outbound pack ships ([ServiceNow](../outbound-servicenow-pack.md): create an incident, or create a
+  normal change request; only normal changes are supported). Data leaves only when an account holding `OutboundConnection:Write`
   creates a connection that allows one of its definitions and a local account holding
   `OutboundRequest:Execute` (an Administrator by default) submits a request for it.
 - Any caller allowed to submit (see the rules at the top of this page) can submit against every
@@ -105,21 +132,38 @@ written to the audit row.
 
 ## Data kept
 
-A request keeps its variable values in Postgres in clear text until it is deleted. A request that has
-ended (delivered, dead, cancelled, expired or abandoned) is deleted 30 days after it ended, with its
-variable values and its attempt records. A request that has not ended is never deleted, however
-old. For a request submitted with a caller key, a small record (the key, the payload digest, the
-final state and reason, the vendor reference and the request id) is kept for another 30 days, so a
-repeat of the same key and payload within 60 days of the request ending still returns the original
-answer. A request id read after deletion answers not found. No sooner than 60 days after the request
-ended the same caller key is free again; the hourly pass, a declined pass or a backlog can make it
-later.
+A request keeps its variable values in Postgres in clear text until they are removed. A request that
+has ended (delivered, dead, cancelled, expired or abandoned) loses its variable values 30 days after
+it ended, at the first successful hourly pass after day 30 that reaches it. A declined pass, a failed pass,
+a backlog above one hour's cap, or a request another transaction holds at that moment (the pass skips it and takes it on a later one) can make the removal later; the gauge `yuzu_server_outbound_retention_payloads_overdue`
+and the alert `YuzuOutboundRetentionPayloadsOverdue` (a sample rule) show it when it is more than a
+day late. Its other fields (its state, outcome, reason, vendor reference, submitter, token id, caller
+key, connection, definition and payload digest) and its attempt records are kept until the request is
+deleted, 180 days after it ended. A request whose variable values were removed cannot be sent again.
+A request that has not ended is never changed or deleted, however old. For a request submitted with
+a caller key, a small record (the key, the payload digest, the final state and reason, the vendor
+reference and the request id) is kept for another 30 days after the request is deleted, so a repeat
+of the same key and payload within 210 days of the request ending returns the original answer.
+The digest is a SHA-256 with no secret key, over the pack, its version and digest, the definition,
+the connection, the registry version and the values. A reader of the database or of a backup who
+already holds a candidate set of values can check whether it matches, so for a short or guessable
+value the digest is not a pseudonym. This is a design limit: keep database and backup access to the
+people who may see the values themselves. Keying the digest is tracked in #10961.
+A request id stays readable until the request is deleted and then answers not found. No sooner than
+210 days after the request ended the same caller key is free again; the hourly pass, a declined pass
+or a backlog can make it later.
 
-Deleted rows remain in database backups and write-ahead log until those expire, so your backup policy
-applies. A caller key is stored in the clear; do not put personal data in one. Credentials are never
+Removed values and deleted rows remain in database backups and write-ahead log until those expire,
+and PostgreSQL keeps the earlier version of an updated row until vacuum reclaims it, so your backup
+policy applies. No route or tool deletes a single request before its 180 days have passed. A caller key is stored in the clear; do not put personal data in one. Credentials are never
 stored in a request. Reads never return the variables.
 
-The prune runs every hour on every replica. When it has no stored clock reading, or after the server was stopped for a
-day or more with requests then due, the first pass can decline with a warning in the log and
-delete nothing; the next pass deletes, or the one after it when every ended request (one whose
-audit row is written) is already old enough to delete. There is nothing to configure and no switch.
+Three passes run every hour on every replica: one removes variable values, one deletes requests and
+one deletes dedup records. Each pass handles up to 1,000 requests (5,000 dedup records) at a time, up
+to 240 times an hour or 5 minutes, whichever comes first. The sender is paced per
+connection and has no fixed hourly rate, and requests also end without a send (expiry, denial,
+operator cancel), so the limit is not a bound on how fast requests end. If values fall behind for any reason, the overdue gauge
+and its alert are the signal. When a pass has no stored clock reading, or after the server was stopped
+for a day or more with requests then due, the first pass can decline with a warning in the log and
+change nothing; the next pass runs, or the one after it when every ended request (one whose audit
+row is written) is already old enough to change. There is nothing to configure and no switch.

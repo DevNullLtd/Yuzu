@@ -1,0 +1,9 @@
+- **macOS user-session bridge: a helper's connection goes only to the start that waits for its own audit session (#10079).** Any other peer is dropped at accept with a warning, and the start keeps waiting for its own session's helper and ends `macos:helper_connect_timeout` if none dials in.
+- **macOS user-session bridge: a refused peer code-signing requirement cancels the listener before it accepts a connection (#10079).** Every start then ends `macos:mach_service_unavailable`.
+- **A non-debug build configured with the macOS development peer identity stops at configure (#10079).** `-Dmacos_session_peer_identity=adhoc` is accepted only with `--buildtype=debug` or `debugoptimized`.
+- **`uid:0` is never an account key of the macOS user-session bridge (#10079).**
+- **A change of the console user wakes the macOS user-session bridge at once (#10074).** A store subscription pokes the bridge, so a survey member waiting for a sign-in starts without waiting for the relist; the five-minute relist is the backstop.
+- **The macOS session helper writes its lifecycle to the unified log (#10081).** Subsystem `com.yuzu.session-helper`, category `lifecycle`: `log show --predicate 'subsystem == "com.yuzu.session-helper"'`. A helper that ends with a form or a plugin call still running writes its exit line before it ends the process.
+- **The macOS installer boots the helper job out of each signed-in user's session (#10081).** launchd keeps a loaded definition, so install, restore and uninstall boot the job out and the agent's next call loads the plist now on disk.
+- **The macOS interaction limit formatter refuses when its own check throws (#10080), and the macOS survey note says which calls are asked now and which wait for the answer window (#10258).**
+- **The loose-lane macOS package build refuses a Mach-O whose deployment target is not the project's (#10076).**

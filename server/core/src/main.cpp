@@ -5,6 +5,7 @@
 #include "analytics_sink_destination.hpp" // parse_clickhouse_url (#8277)
 #include "audit_store.hpp"
 #include "bulk_read_slots.hpp" // kMaxBulkReadSlots (--hardware-ci-read-concurrency bound)
+#include "client_key.hpp" // #8307: --auth-trusted-proxy-* boot validation
 #include <yuzu/server/server.hpp>
 #include <yuzu/version.hpp>
 
@@ -672,6 +673,37 @@ int main(int argc, char* argv[]) {
         ->default_val(4)
         ->check(CLI::Range(1, 64))
         ->envname("YUZU_AUTH_PBKDF2_PER_SOURCE_CAP");
+
+    app.add_option("--auth-trusted-proxy-cidr", cfg.auth_trusted_proxy_cidrs,
+                   "CIDR(s) of the reverse proxy / load balancer addresses that connect to this "
+                   "server (e.g. 10.0.0.0/24,2001:db8::/64). A request from a peer INSIDE one is "
+                   "keyed, for the login rate limiter and the password-hash budget (including the "
+                   "break-glass lane), on the X-Forwarded-For entry --auth-trusted-proxy-count "
+                   "places from the right; a peer outside is keyed on its own address and its "
+                   "header is ignored. Default: none (every client is its TCP peer; IPv6 is "
+                   "always keyed on its /64). Needs --auth-trusted-proxy-count; 0.0.0.0/0 and ::/0 "
+                   "are refused. Repeatable or comma-separated.")
+        ->delimiter(',')
+        ->envname("YUZU_AUTH_TRUSTED_PROXY_CIDR");
+    app.add_option("--auth-trusted-proxy-count", cfg.auth_trusted_proxy_count,
+                   "Number of trusted proxies in front of this server (default 0 = none; 1 = the "
+                   "last X-Forwarded-For entry, the one the nearest proxy appended). Too large a "
+                   "value lets a client choose its own key; every proxy must APPEND to the header "
+                   "rather than replace it. Needs --auth-trusted-proxy-cidr.")
+        ->default_val(0)
+        ->check(CLI::Range(0, 16))
+        ->envname("YUZU_AUTH_TRUSTED_PROXY_COUNT");
+
+    app.add_option("--auth-reserved-source-cidr", cfg.auth_reserved_source_cidrs,
+                   "Addresses that keep login capacity of their own when other sources have filled "
+                   "the rate limiters and password-hash lanes: a separate rate-limit budget (same "
+                   "rate) and 2 extra hash slots. This is how break-glass stays reachable during a "
+                   "flood. It skips no authentication, lockout, MFA or audit. Default: "
+                   "127.0.0.0/8,::1/128. A list REPLACES the default; 'none' reserves nothing. "
+                   "Ranges wider than /16 (IPv4) or /48 (IPv6) are refused, except inside "
+                   "127.0.0.0/8. Repeatable or comma-separated.")
+        ->delimiter(',')
+        ->envname("YUZU_AUTH_RESERVED_SOURCE_CIDRS");
 
     // JIT admin elevation — SOC 2 CC6.3/CC6.6. See docs/auth-architecture.md.
     app.add_option("--jit-max-elevation-secs", cfg.jit_max_elevation_secs,
@@ -1443,6 +1475,20 @@ int main(int argc, char* argv[]) {
         cfg.gateway_cluster_addresses = std::move(*parsed);
     } else {
         std::cerr << "Invalid --gateway-cluster-addr: " << parsed.error() << "\n";
+        return EXIT_FAILURE;
+    }
+
+    // #8307: the login client-key flags are validated at boot (both or neither; 0.0.0.0/0 and ::/0
+    // refused). The server logs the resolved posture where it installs it, after the log sinks.
+    if (auto tp = yuzu::server::client_key::TrustedProxyConfig::make(
+            cfg.auth_trusted_proxy_cidrs, cfg.auth_trusted_proxy_count);
+        !tp.has_value()) {
+        std::cerr << "Invalid login client-key configuration: " << tp.error() << "\n";
+        return EXIT_FAILURE;
+    }
+    if (auto rs = yuzu::server::client_key::ReservedSources::make(cfg.auth_reserved_source_cidrs);
+        !rs.has_value()) {
+        std::cerr << "Invalid login client-key configuration: " << rs.error() << "\n";
         return EXIT_FAILURE;
     }
 

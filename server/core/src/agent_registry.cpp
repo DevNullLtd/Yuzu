@@ -1286,6 +1286,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"hardware.baseboard", "Baseboard vendor, product and serial (read on Windows and Linux; macOS has no public source and answers one unsupported status row)"},
         {"hardware.swap", "Swap devices and page files with total and used size (read on Windows, Linux and macOS; the macOS total is the swap allocated at the time of the read)"},
         {"hardware.machine_id", "Fixed-label HMAC-SHA256 of the OS machine identifier, a stable pseudonym that is not secret from a holder of the raw id (read on Windows and Linux; macOS has no OS machine identifier beyond the hardware UUID and answers one unsupported status row)"},
+        {"hardware.model_name", "Sold model name of the machine: SMBIOS system information on Windows and Linux (the product name; on a Lenovo machine the version field when it contains a letter and a space), the hw.model identifier on macOS"},
         // disk_actions
         {"disk_actions.smart", "Per-physical-drive health: model, transport, media type and, where the OS exposes it, wear indicators"},
         {"disk_actions.volumes", "Mapping between physical drives and the logical volumes they back, with mount points (block-device mounts only on Linux)"},
@@ -1383,6 +1384,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"device_identity.device_name", "Machine hostname"},
         {"device_identity.domain", "DNS/AD domain and join status"},
         {"device_identity.ou", "Active Directory organizational unit path"},
+        {"device_identity.site", "Active Directory site (Windows)"},
         // discovery
         {"discovery.scan_subnet", "ARP scan + ping sweep of a subnet to find live hosts"},
         // firewall

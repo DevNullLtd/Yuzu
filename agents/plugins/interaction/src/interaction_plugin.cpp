@@ -222,17 +222,20 @@ int platform_notify(yuzu::CommandContext& ctx, const std::string& title,
 #elif defined(__APPLE__)
 
 /// A transient panel in the corner of the screen, in the user's session (interaction_form_mac.mm), for
-/// the shorter of kNotifyShow and what the call has left less the form return margin. A panel that could
-/// not be made shows nothing, and the answer says so.
+/// the shorter of kNotifyShow and what the call has left less the form return margin. With less than
+/// kFormMinShow left, as a form call does (run_form_call), nothing is shown and the answer says so. A
+/// panel that could not be made shows nothing, and the answer says so.
 int platform_notify(yuzu::CommandContext& ctx, const std::string& title,
                     const std::string& message, const std::string& /*type*/) {
+    using namespace yuzu::interaction;
     constexpr std::chrono::seconds kNotifyShow{5};
-    const bool shown = yuzu::interaction::show_notify(
-        title, message, yuzu::interaction::form_wait(kNotifyShow, ctx.time_left_ms()));
-    const auto decision = yuzu::interaction::classify_notify_add(shown);
+    const auto wait = form_wait(kNotifyShow, ctx.time_left_ms());
+    const auto decision = form_may_show(wait) ? classify_notify_add(show_notify(title, message, wait))
+                                              : classify_notify_no_time();
     if (decision.unavailable)
         ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              "interaction:notify_icon_failed");
+                              decision.provenance.empty() ? std::string_view{"interaction:notify_icon_failed"}
+                                                          : decision.provenance);
     ctx.write_output(decision.output_line);
     return decision.rc;
 }
@@ -491,9 +494,12 @@ constexpr const char* kMacSessionNote =
     "not signed in, when the session helper is not installed, or when this build carries no "
     "signing identity for it";
 constexpr const char* kMacSurveyNote =
-    "runs in the console user's session, whatever session_user names; not_reachable when nobody is "
-    "signed in on the console, when session_user names a user who is not the console user, when "
-    "the session helper is not installed, or when this build carries no signing identity for it";
+    "runs in the console user's session, whatever session_user names; asked now, not_reachable when "
+    "nobody is signed in on the console, when session_user names a user who is not the console user, "
+    "when the session helper is not installed, or when this build carries no signing identity for it; "
+    "with answer_window_minutes the call answers pending: a named user who is not on the console, or "
+    "whose helper cannot start, stays pending until the window ends, and one who is not signed in starts "
+    "when signing in; an unnamed call with nobody signed in answers not_reachable";
 constexpr const char* kLinuxSessionNote =
     "runs in the signed-in user's graphical session; not_reachable when nobody is signed in to one, "
     "on a kernel without SO_PEERPIDFD, or when the session helper units are not installed; "

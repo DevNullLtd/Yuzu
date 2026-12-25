@@ -160,6 +160,7 @@ TEST_CASE("windows root: label split, volume root path and profile root labels",
     CHECK(volume_root_path(std::string("Volume{") + kGuidLower + "}") ==
           std::string("\\\\?\\Volume{") + kGuidLower + "}\\");
     CHECK(volume_root_path("nonsense").empty());
+    CHECK(volume_root_path("\xC3:").empty()); // a non-ASCII byte before the colon is no drive letter
 
     CHECK(profile_root_label("/C:", "C:\\", "C:\\Users\\alice") == "/C:/Users/alice");
     CHECK(profile_root_label("/C:", "C:\\", "C:\\Users/alice\\") == "/C:/Users/alice");

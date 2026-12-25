@@ -101,13 +101,16 @@ inline constexpr std::size_t kMaxWalkPathBytes = 240;
 inline constexpr std::size_t kMaxWalkUnitIdBytes = 5 + kMaxWalkPathBytes;
 
 /// The sealed token of the deepest position of `depth` directories of the longest names, in a unit of the longest id: the
-/// file position `<walker token>|<skip>|<stamp>|<count>|<tries>` (skip and count at most 20 digits, a stamp of seven 64-bit
-/// fields at most 20 characters each and six colons, tries one digit below kMaxReadTries) inside the cursor body, sealed
-/// and encoded. Mirrors the layout in file_search_cursor.hpp; the walk tests seal the real thing.
+/// file position `<walker token>|<skip>|<stamp>|<count>|<tries>|<passed>|<guard>|<passes>|<piece>` (skip and count at most six
+/// digits, a stamp of seven 64-bit fields at most 20 characters each and six colons, tries one digit below kMaxReadTries,
+/// passed at most three digits, the guard fourteen hex digits, passes two digits, the piece index one digit) inside the cursor
+/// body, sealed and encoded. The sum below gives skip and count seven digits and has no piece field: the piece field's
+/// separator and digit are the two digits skip and count give up. Mirrors the layout in file_search_cursor.hpp and the
+/// bounds of decode_file_pos (certificates_cursor.hpp); the walk tests seal the real thing.
 [[nodiscard]] constexpr std::size_t sealed_bytes_of_deepest_walk_cursor(std::size_t depth) noexcept {
     const std::size_t walker_token =
         4 + 4 * ((57 + depth * (2 + fsr::kMaxNameBytes + 23) + 2 + fsr::kMaxNameBytes + 2) / 3);
-    const std::size_t position = walker_token + 1 + 20 + 1 + (7 * 20 + 6) + 1 + 20 + 1 + 1;
+    const std::size_t position = walker_token + 1 + 7 + 1 + (7 * 20 + 6) + 1 + 7 + 1 + 1 + 1 + 3 + 1 + cd::kPosGuardHex + 1 + 2;
     return cd::sealed_cursor_bytes(cd::cursor_body_bytes(kMaxWalkUnitIdBytes, kDiskKind.size(), position));
 }
 static_assert(kMaxWalkUnitIdBytes <= cd::kMaxSourceKeyBytes, "a unit id is its own cursor key");

@@ -48,6 +48,7 @@
 #include "dex_score_policy_writer.hpp" // dex_score_policy_in_force_json: the data envelope's keys
 #include "file_search_job_api.hpp"      // the refusal table and the id-list bound the file search job text restates
 #include "guaranteed_state_store.hpp" // kUnrepresentedPendingIdCap: the cap the maxItems literals mirror
+#include "hardware_list_model.hpp" // hardware_ci_scalars_json, hardware_ci_json: the bodies the schemas describe
 #include "guardian_backend_fleet_tags.hpp" // #2240: the closed backend token table the device enum mirrors
 #include "license_store.hpp"
 #include "openapi_body_check.hpp"
@@ -2645,7 +2646,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"fe0f89340f610f4e\"";
+    static const std::string kOperationIdChecksum = "\"2a921aab22752b47\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));
@@ -4181,4 +4182,83 @@ TEST_CASE("openapi documents: the Guardian Baseline detail schema names every ke
         CHECK(key_set(list["properties"]["pagination"].at("properties")) ==
               std::set<std::string>{"total", "start", "page_size", "truncated"});
     }
+}
+
+// The eight derived hardware keys are declared on both closed record schemas and the bodies the
+// serializers emit validate against them, derivable or not. Kills a schema that lacks a key (the
+// closed checker reports it as undeclared), one that drops a key from `required`, or a key typed
+// differently from what the serializer writes.
+TEST_CASE("openapi_spec_json(): the derived hardware keys are declared and the served bodies conform",
+          "[openapi][value][derived]") {
+    namespace oa = yuzu::test::openapi;
+    const json spec = json::parse(openapi_spec_json());
+    const auto& schemas = spec["components"]["schemas"];
+    constexpr std::array<const char*, 4> value_keys{"device_type", "cpu_family", "cpu_generation",
+                                                    "marketing_name"};
+    for (const char* name : {"HardwareCiRecord", "HardwareCiScalars"}) {
+        INFO(name);
+        const json& schema = schemas[name];
+        for (const char* key : value_keys) {
+            INFO(key);
+            const std::string source = std::string(key) + "_source";
+            const bool integer = std::string(key) == "cpu_generation";
+            REQUIRE(schema["properties"].contains(key));
+            REQUIRE(schema["properties"].contains(source));
+            CHECK(schema["properties"][key]["type"] == (integer ? "integer" : "string"));
+            CHECK(schema["properties"][key]["nullable"] == true);
+            CHECK(schema["properties"][source]["type"] == "string");
+            CHECK(schema["properties"][source]["nullable"] == true);
+            for (const auto& k : {std::string(key), source})
+                CHECK(std::find(schema["required"].begin(), schema["required"].end(), k) !=
+                      schema["required"].end());
+        }
+    }
+
+    const json scalars_schema = {{"$ref", "#/components/schemas/HardwareCiScalars"}};
+    const json record_schema = {{"$ref", "#/components/schemas/HardwareCiRecord"}};
+    DeviceCiSection cpu;
+    cpu.kind = "cpu";
+    cpu.level = "ok";
+    cpu.rows = {{"0", "Apple M4", "10", "10", "-", "-", "-"}};
+    for (const bool derivable : {true, false}) {
+        INFO(derivable);
+        DeviceCiRecord rec;
+        rec.blob_version = 2;
+        if (derivable) {
+            rec.model = "Mac16,10";
+            rec.cpu_model = "Apple M4";
+        }
+        const json scalars = hardware_ci_scalars_json(rec);
+        CHECK(oa::body_violations(spec, scalars_schema, scalars).empty());
+        HardwareCiDetail detail;
+        detail.ci = std::optional<DeviceCiRecord>(rec);
+        detail.ci_sections = std::vector<DeviceCiSection>{cpu};
+        // The inner `ci` object (sections included), never the outer HardwareRecord.
+        const json ci = hardware_ci_json(detail, 0)["ci"];
+        REQUIRE(ci.contains("sections"));
+        CHECK(oa::body_violations(spec, record_schema, ci).empty());
+        // A body with a derived key removed is reported.
+        json missing = scalars;
+        missing.erase("device_type_source");
+        CHECK_FALSE(oa::body_violations(spec, scalars_schema, missing).empty());
+    }
+}
+
+// The refresh contract is stated where a consumer reads it: both change signals on the bulk row
+// say the derived cells are not covered by them.
+TEST_CASE("openapi_spec_json(): HardwareCiPageRow states the derived cells are outside content_hash "
+          "and changed_at",
+          "[openapi][derived]") {
+    const json spec = json::parse(openapi_spec_json());
+    const json& row = spec["components"]["schemas"]["HardwareCiPageRow"]["properties"];
+    for (const char* key : {"content_hash", "changed_at"}) {
+        INFO(key);
+        const std::string d = row[key]["description"].get<std::string>();
+        CHECK(d.find("derived cells") != std::string::npos);
+        CHECK(d.find("not covered by") != std::string::npos);
+    }
+    CHECK(row["content_hash"]["description"].get<std::string>().find(
+              "taken from the row whether or not the hash is equal") != std::string::npos);
+    CHECK(row["changed_at"]["description"].get<std::string>().find("every row of a full walk") !=
+          std::string::npos);
 }
