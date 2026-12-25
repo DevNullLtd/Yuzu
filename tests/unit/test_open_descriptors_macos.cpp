@@ -303,7 +303,7 @@ TEST_CASE("an error on one descriptor keeps the row with the cause as its name",
     fake.vnodes[4].err = ENOENT; // a vnode path that could not be read: never "exited"
     fake.sockets[6].err = EACCES;
     const auto p = run(fake);
-    CHECK(p.outcome == ProcessOutcome::complete);
+    CHECK(p.outcome == ProcessOutcome::partial_enumeration_error); // ENOENT left a descriptor unread
     CHECK(p.rows.size() == 4);
     REQUIRE_FALSE(row_of(p, 3).name.has_value());
     CHECK(row_of(p, 3).name.error() == FieldCause::permission_denied);
@@ -314,6 +314,24 @@ TEST_CASE("an error on one descriptor keeps the row with the cause as its name",
     CHECK(row_of(p, 6).endpoint_state == EndpointState::unavailable);
     CHECK(p.refused == 2);
     CHECK(p.error == EPERM); // the first failing call's
+}
+
+TEST_CASE("a refusal alone keeps the process complete; an I/O error on one descriptor does not",
+          "[open_descriptors][agent]") {
+    FakeMac refused;
+    refused.vnode(3, "/a").vnode(4, "/b");
+    refused.vnodes[3].err = EPERM;
+    const auto only_refused = run(refused);
+    CHECK(only_refused.outcome == ProcessOutcome::complete);
+    CHECK(only_refused.refused == 1);
+
+    FakeMac io;
+    io.vnode(3, "/a").vnode(4, "/b");
+    io.vnodes[3].err = EIO;
+    const auto p = run(io);
+    CHECK(p.outcome == ProcessOutcome::partial_enumeration_error);
+    CHECK(p.rows.size() == 2); // the row stays, with the cause as its name
+    CHECK(p.error == EIO);
 }
 
 TEST_CASE("the closing sample refused gives refused with no rows; refusals already counted are kept",

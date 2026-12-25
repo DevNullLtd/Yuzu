@@ -233,6 +233,10 @@ inline ProcessDescriptors assemble_macos_descriptors(std::uint32_t pid, const Ma
             // Any other cause is that one name's: the row is kept, with the cause as its name.
             errors.note(err);
             row.name = std::unexpected(cause);
+            // A refusal is counted as one; any other failed read leaves the descriptor unread, so the
+            // process is not complete (a kind or digest filter cannot rule the row out).
+            if (cause != FieldCause::permission_denied)
+                note_cut(partial_enumeration_error);
             if (row.kind == DescriptorKind::socket)
                 row.endpoint_state = EndpointState::unavailable;
         }
