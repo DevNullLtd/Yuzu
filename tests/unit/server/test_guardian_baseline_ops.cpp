@@ -256,6 +256,23 @@ TEST_CASE("parse_baseline_write: name bounds", "[guardian_baseline_ops][parse]")
     CHECK(parse_baseline_write(json{{"name", "a b"}}, BaselineWriteMode::Create).has_value());
 }
 
+TEST_CASE("parse_baseline_write: a NUL byte in a description is refused",
+          "[guardian_baseline_ops][parse][description]") {
+    // The store rewrites a NUL as a longer escape, so a description cut at the byte bound could
+    // otherwise be stored longer than the bound.
+    for (const auto mode : {BaselineWriteMode::Create, BaselineWriteMode::Update}) {
+        json body{{"description", std::string("a\0b", 3)}};
+        if (mode == BaselineWriteMode::Create)
+            body["name"] = "n";
+        const auto r = parse_baseline_write(body, mode);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == "description must not contain NUL bytes");
+    }
+    CHECK(parse_baseline_write(json{{"name", "n"}, {"description", "a b"}},
+                               BaselineWriteMode::Create)
+              .has_value());
+}
+
 TEST_CASE("normalise_baseline_name: trims spaces and applies the shared name rules",
           "[guardian_baseline_ops][parse][name]") {
     const auto ok = [](std::string_view in) {

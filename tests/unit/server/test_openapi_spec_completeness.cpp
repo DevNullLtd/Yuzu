@@ -4141,6 +4141,30 @@ TEST_CASE("openapi documents: the Guardian Baseline detail schema names every ke
         const json& get =
             spec["paths"].at("/guaranteed-state/baselines/{baseline_id}").at("get");
         CHECK(get.at("operationId") == "getGuaranteedStateBaselinesByBaselineId");
+        // The detail answer carries the version token as an ETag header, and so do the writes.
+        CHECK(get.at("responses").at("200").at("headers").contains("ETag"));
+        const json& baseline_paths = spec["paths"];
+        CHECK(baseline_paths.at("/guaranteed-state/baselines")
+                  .at("post")
+                  .at("responses")
+                  .at("201")
+                  .at("headers")
+                  .contains("ETag"));
+        CHECK(baseline_paths.at("/guaranteed-state/baselines/{baseline_id}")
+                  .at("put")
+                  .at("responses")
+                  .at("200")
+                  .at("headers")
+                  .contains("ETag"));
+        // The size cap is not claimed to act before the body is read.
+        for (const char* method : {"post", "put"}) {
+            const json& op = (std::string(method) == "post"
+                                  ? baseline_paths.at("/guaranteed-state/baselines")
+                                  : baseline_paths.at("/guaranteed-state/baselines/{baseline_id}"))
+                                 .at(method);
+            const std::string d = op.at("responses").at("413").at("description");
+            CHECK(d.find("before the body is read") == std::string::npos);
+        }
         const json& schema = get.at("responses")
                                  .at("200")
                                  .at("content")

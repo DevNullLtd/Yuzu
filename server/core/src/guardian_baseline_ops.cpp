@@ -409,6 +409,11 @@ std::expected<BaselineWriteInput, std::string> parse_baseline_write(const nlohma
             if (s.size() > kBaselineDescriptionMaxBytes)
                 return Err("description must be at most " +
                            std::to_string(kBaselineDescriptionMaxBytes) + " bytes");
+            // A NUL is refused rather than rewritten: the store replaces it with a longer
+            // escape, which would let a stored description pass the byte bound it was checked
+            // against.
+            if (s.find('\0') != std::string::npos)
+                return Err("description must not contain NUL bytes");
             out.description = s;
         } else if (key == "member_rule_ids") {
             if (!value.is_array())
@@ -588,10 +593,15 @@ std::optional<BaselineFailure> baseline_failure(BaselineSurface surface, Baselin
             // list: a repeat of a create that did succeed is refused as a name conflict.
             f.message = "the outcome is not confirmed; list the Baselines before repeating";
             f.remediation = rest ? "list the Baselines with GET /api/v1/guaranteed-state/baselines "
-                                   "and look for the name, then repeat the POST only if it is not "
-                                   "there"
+                                   "and look for the name (a list cut at its 500-row cap, "
+                                   "pagination.truncated true, may not show it, and a repeated "
+                                   "POST is then refused 409 if the name was stored), then repeat "
+                                   "the POST only if it is not there"
                                  : "list the Baselines with list_guardian_baselines and look for "
-                                   "the name, then repeat the call only if it is not there";
+                                   "the name (a list cut at its row cap, truncated true, may not "
+                                   "show it, and a repeated call is then refused as a name "
+                                   "conflict if the name was stored), then repeat the call only "
+                                   "if it is not there";
         } else {
             f.message = "the outcome is not confirmed; read the Baseline before repeating";
             f.remediation = rest ? "read the Baseline with GET "
