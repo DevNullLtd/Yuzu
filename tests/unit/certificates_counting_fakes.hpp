@@ -208,7 +208,7 @@ struct CountingKeyedStore {
         cd::Source s;
         s.id = id;
         s.kind = kind;
-        s.read = cd::keyed_reader([this](const std::string& floor, std::size_t items, std::size_t) { return page(floor, items); });
+        s.read = cd::keyed_reader([this](const std::string& floor, std::size_t items, std::size_t, const std::string&, std::size_t) { return page(floor, items); });
         return s;
     }
 

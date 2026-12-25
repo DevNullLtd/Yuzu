@@ -1547,6 +1547,29 @@ endif
 # with its case count and the commit it was measured at, belongs in docs/ci-architecture.md (paragraph on
 # shard H) because it rots. Shard C keeps its 480 s (#7177 stays open).
 #
+# SHARD I (the certificates plugin's pieces cases): tag [pieces], a DEDICATED shard
+# (agent_shard_i_tags), carved after H and J and ahead of G, E, F, D, A and B, which all carry ~[pieces], so a
+# [pieces] case runs in I only, whatever else it is tagged (one carries [agent] and would otherwise run in
+# B), unless it also carries [pieces_heavy], which is J's. Every case in it reads a certificate or a
+# revocation list of 4 MiB or more, in pieces, or builds one to ask whether its opening is admitted (the four
+# [cert_der][head] cases), and every object in it is the smallest that crosses its bound. Shard C is the
+# AND-NOT complement and would carry all of it. I is non-empty on every platform (the cases compile on all
+# three). The Windows MSVC debug figure, with its case count and the commit it was measured at, belongs in
+# docs/ci-architecture.md (paragraph on shard I) because it rots. Budget: at most 120 s standalone on the
+# slowest leg (50% of 240 s); past that, split I, never raise its timeout.
+#
+# SHARD J (the certificates plugin's heaviest pieces cases): tag [pieces_heavy], a DEDICATED shard
+# (agent_shard_j_tags), carved after H and ahead of I, G, E, F, D, A and B, which all carry ~[pieces_heavy], so
+# a [pieces_heavy] case runs in J only, whatever else it is tagged (each also carries [pieces], which I would
+# otherwise take). It holds the six cases that each read an object of exactly 16 MiB, one per ceiling (the file
+# leg, the scan, the keyed store, the PEM list, the Windows store page and the row rule), and the cases that
+# read a file through the file leg (tests/unit/test_certificates_discover_legs.cpp and the [file] cases of
+# tests/unit/test_certificates_discover.cpp): 24 cases. A new case that reads an object of 16 MiB, or that
+# reads a file in pieces, MUST carry [pieces_heavy] beside [pieces]. J is non-empty on every platform. The
+# per-leg figures, with their case counts and the commit they were measured at, belong in
+# docs/ci-architecture.md (paragraph on shard J) because they rot. Budget: at most 120 s standalone on the
+# slowest leg (50% of 240 s); past that, split J, never raise its timeout.
+#
 # [cert_bounds]: the certificates plugin's costliest bound and hostile-input cases (large store
 # reads and joins, mutation and prefix sweeps), about 20 s on the Windows MSVC debug leg. They run
 # in E, the lightest shard there, to keep them out of C, and count toward E's 100 s budget.
@@ -1610,57 +1633,73 @@ agent_shard_e_tags = ['f2sentinel', 'cert_bounds']
 agent_shard_f_tags = ['r3chain']
 agent_shard_g_tags = ['imprint']
 agent_shard_h_tags = ['echo']
+agent_shard_i_tags = ['pieces']
+agent_shard_j_tags = ['pieces_heavy']
 _agent_h_terms = []
 _agent_h_excl = ''
 foreach t : agent_shard_h_tags
   _agent_h_terms += ['[' + t + ']' + agent_shard_suffix]
   _agent_h_excl += '~[' + t + ']'
 endforeach
+_agent_j_terms = []
+_agent_j_excl = ''
+foreach t : agent_shard_j_tags
+  _agent_j_terms += ['[' + t + ']' + _agent_h_excl + agent_shard_suffix]
+  _agent_j_excl += '~[' + t + ']'
+endforeach
+_agent_i_terms = []
+_agent_i_excl = ''
+foreach t : agent_shard_i_tags
+  _agent_i_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + agent_shard_suffix]
+  _agent_i_excl += '~[' + t + ']'
+endforeach
 _agent_g_terms = []
 _agent_g_excl = ''
 foreach t : agent_shard_g_tags
-  _agent_g_terms += ['[' + t + ']' + _agent_h_excl + agent_shard_suffix]
+  _agent_g_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + agent_shard_suffix]
   _agent_g_excl += '~[' + t + ']'
 endforeach
 _agent_e_terms = []
 _agent_e_excl = ''
 foreach t : agent_shard_e_tags
-  _agent_e_terms += ['[' + t + ']' + _agent_h_excl + _agent_g_excl + agent_shard_suffix]
+  _agent_e_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + agent_shard_suffix]
   _agent_e_excl += '~[' + t + ']'
 endforeach
 _agent_f_terms = []
 _agent_f_excl = ''
 foreach t : agent_shard_f_tags
-  _agent_f_terms += ['[' + t + ']' + _agent_h_excl + _agent_g_excl + _agent_e_excl + agent_shard_suffix]
+  _agent_f_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + _agent_e_excl + agent_shard_suffix]
   _agent_f_excl += '~[' + t + ']'
 endforeach
 _agent_d_terms = []
 _agent_d_excl = ''
 foreach t : agent_shard_d_tags
-  _agent_d_terms += ['[' + t + ']' + _agent_h_excl + _agent_g_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
+  _agent_d_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
   _agent_d_excl += '~[' + t + ']'
 endforeach
 _agent_a_terms = []
 _agent_a_excl = ''
 foreach t : agent_shard_a_tags
-  _agent_a_terms += ['[' + t + ']' + _agent_h_excl + _agent_g_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
+  _agent_a_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
   _agent_a_excl += '~[' + t + ']'
 endforeach
 _agent_b_terms = []
 _agent_b_excl = ''
 foreach t : agent_shard_b_tags
-  _agent_b_terms += ['[' + t + ']' + _agent_h_excl + _agent_g_excl + _agent_a_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
+  _agent_b_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + _agent_a_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
   _agent_b_excl += '~[' + t + ']'
 endforeach
 agent_shard_specs = {
   'A': ','.join(_agent_a_terms),
   'B': ','.join(_agent_b_terms),
-  'C': _agent_h_excl + _agent_g_excl + _agent_a_excl + _agent_b_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix,
+  'C': _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + _agent_a_excl + _agent_b_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix,
   'D': ','.join(_agent_d_terms),
   'E': ','.join(_agent_e_terms),
   'F': ','.join(_agent_f_terms),
   'G': ','.join(_agent_g_terms),
   'H': ','.join(_agent_h_terms),
+  'I': ','.join(_agent_i_terms),
+  'J': ','.join(_agent_j_terms),
 }
 # firewall_plugin_lib (agents/plugins/firewall/meson.build): the [firewall_quarantine]
 # action-boundary cases load the real plugin by path and FAIL when it is missing under
@@ -1695,7 +1734,7 @@ agent_shard_deps = [reserved_name_fixture_plugin, invalid_name_fixture_plugin, r
 # one other measured contention figure is for SERVER `~[pg]` (c0 289s -> c4 603s, ~2.1x,
 # across jobs, on the pre-#3443 combined step; docs/ci-architecture.md "Windows test-phase
 # concurrency gate"). A real hang is also bounded by the job-level timeouts.
-agent_shard_timeouts = {'A': 240, 'B': 240, 'C': 480, 'D': 240, 'E': 240, 'F': 240, 'G': 240, 'H': 240}
+agent_shard_timeouts = {'A': 240, 'B': 240, 'C': 480, 'D': 240, 'E': 240, 'F': 240, 'G': 240, 'H': 240, 'I': 240, 'J': 240}
 foreach shard, spec : agent_shard_specs
   test(
     'agent unit tests shard ' + shard,
