@@ -829,7 +829,10 @@ and the rows of any attempt that was made).
 - A row the reconciler cannot build (only by a hand edit or a restore that breaks the schema) is
   skipped on every pass and stays first in its page, so 100 or more of them stop the reconciler
   storing any other owed row, and the owed `retry_wait` requests are then held until they expire.
-  The skipped counter and the reconciler's warning name them.
+  The reconciler's warning names a request whose stored columns give no outcome to record. A row
+  the checked parser refuses shows only in
+  `yuzu_server_outbound_audit_reconciled_total{result="skipped"}` and in the store's error log,
+  which name no request.
 - `needs_resolution` requests hold queue capacity until an operator acts. Nothing resolves them
   automatically.
 - The MCP step-up table is data only; the approval ticket is the control for the MCP tools.

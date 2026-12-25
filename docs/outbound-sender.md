@@ -380,9 +380,11 @@ with no outcome, a row the checked parser refuses) is counted as skipped and lef
 deleted and its flag is never cleared. Only a hand edit of the database or a restore that breaks
 the schema makes such a request, and each one stays among the first rows of its page on every pass:
 100 or more of them stop the reconciler storing any other owed row, so the owed `retry_wait`
-requests are held until they expire. The skipped counter and the reconciler's warning name them. A
-request that was given back for a denial writes its outcome
-row through the same path, so its row reads `outbound.request.outcome` with the state `dead`.
+requests are held until they expire. The reconciler's warning names a request whose stored columns
+give no outcome to record. A row the checked parser refuses shows only in
+`yuzu_server_outbound_audit_reconciled_total{result="skipped"}` and in the store's error log, which
+name no request. A request that was given back for a denial writes its outcome row through the same
+path, so its row reads `outbound.request.outcome` with the state `dead`.
 
 **A request that owes its row is not retried until the row is stored.** The claim statement skips a
 `retry_wait` request whose `audit_owed` flag is set. The row is stored by the sender's own write, by
