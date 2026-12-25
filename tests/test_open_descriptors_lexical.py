@@ -301,16 +301,18 @@ WIN_NT_CALLS = (
 )
 # A regular disk file's index (ADR-3012 D4, G1): asked once, on the probe thread, of the job's own duplicate, after
 # the name, while the job is not retired and only for the kind the facts name `file`, and decoded from the bytes the
-# call returned (the status block's length, never the buffer's size).
+# call returned (the status block's length, never the buffer's size); an answer that is not exactly the class's size
+# marks the index unread.
 WIN_FILE_ID = re.compile(
     r"\bif\s*\(\s*!\s*retired\s*&&\s*sh\s*::\s*win_kind_of\s*\(\s*out\s*\)\s*==\s*sh\s*::\s*DescriptorKind\s*::\s*file\s*\)\s*\{"
     r"\s*alignas\s*\(\s*8\s*\)\s*unsigned\s+char\s+index\s*\[\s*sh\s*::\s*file_internal_information\s*::\s*kSize\s*\]\s*;"
     r"\s*IO_STATUS_BLOCK\s+io\s*\{\s*\}\s*;"
     r"\s*const\s+NTSTATUS\s+status\s*=\s*nt\s*\.\s*file\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*&io\s*,\s*index\s*,"
     r"\s*sizeof\s+index\s*,\s*kFileInternalInformation\s*\)\s*;"
-    r"\s*if\s*\(\s*status\s*==\s*0\s*&&\s*io\s*\.\s*Information\s*<=\s*sizeof\s+index\s*\)"
+    r"\s*if\s*\(\s*status\s*==\s*0\s*&&\s*io\s*\.\s*Information\s*==\s*sizeof\s+index\s*\)"
     r"\s*out\s*\.\s*file_id\s*=\s*sh\s*::\s*decode_file_index\s*\(\s*std\s*::\s*span\s*<\s*const\s+unsigned\s+char\s*>"
-    r"\s*\{\s*index\s*,\s*io\s*\.\s*Information\s*\}\s*\)\s*;")
+    r"\s*\{\s*index\s*,\s*io\s*\.\s*Information\s*\}\s*\)\s*;"
+    r"\s*else\s*out\s*\.\s*file_index_unread\s*=\s*true\s*;")
 WIN_NT_CALLS_RE = {member: re.compile(shape) for member, shape, _, _ in WIN_NT_CALLS}
 WIN_SNAPSHOT = re.compile(r"\bkSystemExtendedHandleInformation\s*=\s*64\s*;")
 WIN_SNAPSHOT_CALL = re.compile(r"\bnt\.query_system\s*\(\s*kSystemExtendedHandleInformation\s*,")
@@ -832,7 +834,10 @@ def win_self_check(win: str) -> list[str]:
              swap("std::span<const unsigned char>{index, io.Information}", "std::span<const unsigned char>{index, sizeof index}"),
              "a regular disk file's index is asked"),
             ("a file index with no returned-length bound",
-             swap("if (status == 0 && io.Information <= sizeof index)", "if (status == 0)"),
+             swap("if (status == 0 && io.Information == sizeof index)", "if (status == 0)"),
+             "a regular disk file's index is asked"),
+            ("a file index whose failed answer is not marked unread",
+             swap("else\n                out.file_index_unread = true;", ""),
              "a regular disk file's index is asked"),
             ("a file index of another class",
              swap("sizeof index, kFileInternalInformation)", "sizeof index, kFileStandardInformation)"),
@@ -944,16 +949,17 @@ HASH_WIN_OWN = re.compile(r"const\s+HANDLE\s+own\s*=\s*reopened\.file\.get\s*\(\
 HASH_WIN_REFUSAL = re.compile(r"if\s*\(\s*auto\s+refused\s*=\s*refuse_own_handle\s*\(\s*own\s*,\s*request\.expected_object_id\s*,"
                               r"\s*request\.expected_object_dev\s*\)\s*\)"
                               r"\s*return\s+\*refused\s*;")
-# The object id the listing saw (0 is not checked) is compared with the file index of the agent's OWN attribute handle,
+# The object id the listing saw (a request without one is refused) is compared with the file index of the agent's OWN attribute handle,
 # after the volume, name and stream refusals and before the cache is asked or the data right is taken (ADR-3012 D4).
 HASH_WIN_ID = re.compile(
-    r"if\s*\(\s*expected_object_id\s*!=\s*0\s*\|\|\s*expected_object_dev\s*!=\s*0\s*\)\s*\{\s*BY_HANDLE_FILE_INFORMATION\s+file\s*\{\s*\}\s*;\s*"
+    r"if\s*\(\s*expected_object_id\s*==\s*0\s*\)\s*return\s+refusal\s*\(\s*sh::DescriptorHashOutcome::descriptor_reused\s*\)\s*;\s*"
+    r"BY_HANDLE_FILE_INFORMATION\s+file\s*\{\s*\}\s*;\s*"
     r"if\s*\(\s*!\s*::\s*GetFileInformationByHandle\s*\(\s*own\s*,\s*&file\s*\)\s*\)\s*return\s+refusal\s*\(\s*"
     r"sh::DescriptorHashOutcome::failed\s*,\s*static_cast\s*<\s*int\s*>\s*\(\s*::\s*GetLastError\s*\(\s*\)\s*\)\s*\)\s*;\s*"
     r"const\s+std::uint64_t\s+index\s*=\s*\(\s*std::uint64_t\s*\{\s*file\.nFileIndexHigh\s*\}\s*<<\s*32\s*\)\s*\|\s*"
     r"file\.nFileIndexLow\s*;\s*if\s*\(\s*!\s*sh::same_listed_object\s*\(\s*index\s*,\s*"
     r"file\.dwVolumeSerialNumber\s*,\s*expected_object_id\s*,\s*expected_object_dev\s*\)\s*\)\s*return\s+refusal\s*\(\s*"
-    r"sh::DescriptorHashOutcome::descriptor_reused\s*\)\s*;\s*\}")
+    r"sh::DescriptorHashOutcome::descriptor_reused\s*\)\s*;")
 HASH_WIN_HASH = re.compile(r"win::detail::hash_held_file_on_worker\s*\(\s*own\s*,\s*request\.max_bytes\s*,\s*stop_at\s*,"
                            r"\s*nullptr\s*,\s*token\s*!=\s*0\s*\?\s*&cache\s*:\s*nullptr\s*\)")
 HASH_WIN_LOOKUP = re.compile(r"g_action_cache\.lookup\s*\(\s*token\s*,\s*sh::descriptor_identity_key\s*\(\s*stamp\s*\)\s*\)")
@@ -1165,8 +1171,8 @@ def hash_self_check(hash_tu: str) -> list[str]:
         ("the own handle's refusals not returned", swap(refusal, ""), "refusals are returned"),
         ("the listing's object id not passed", swap("refuse_own_handle(own, request.expected_object_id, request.expected_object_dev)", "refuse_own_handle(own, 0, request.expected_object_dev)"),
          "refusals are returned"),
-        ("an object id never compared", swap("if (expected_object_id != 0 || expected_object_dev != 0) {", "if (false) {"), "file index of the agent's own handle"),
-        ("an object id compared when 0", swap("if (expected_object_id != 0 || expected_object_dev != 0) {", "if (true) {"), "file index of the agent's own handle"),
+        ("an object id never compared", swap("if (expected_object_id == 0)", "if (false)"), "file index of the agent's own handle"),
+        ("an object id of 0 passed", swap("if (expected_object_id == 0)", "if (expected_object_id == 1)"), "file index of the agent's own handle"),
         ("an index asked of another handle", swap("::GetFileInformationByHandle(own, &file)", "::GetFileInformationByHandle(other, &file)"),
          "file index of the agent's own handle"),
         ("an index that must differ", swap("if (!sh::same_listed_object(index,", "if (sh::same_listed_object(index,"),
