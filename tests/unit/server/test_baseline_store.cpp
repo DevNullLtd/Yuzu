@@ -51,6 +51,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <optional>
 #include <stdexcept>
@@ -1592,6 +1593,54 @@ TEST_CASE("create_baseline_atomic: a taken name is a conflict that stores nothin
     CHECK(is_conflict_error(again.error()));
     CHECK(store.get_members(*first).empty());
     CHECK(store.list_baselines().size() == 1);
+}
+
+TEST_CASE("create_baseline_atomic: two concurrent creates of one name store exactly one Baseline",
+          "[pg][baseline_store][baseline_write][concurrency]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    // The operation layer trims a name before it reaches the store, so ' dup ' and 'dup' arrive
+    // here as the same string; the store's unique name is what decides the race. Each round uses
+    // a fresh name and two threads released together. The threads only record their result: the
+    // assertions run on this thread after both are joined.
+    constexpr int kRounds = 20;
+    for (int round = 0; round < kRounds; ++round) {
+        const std::string name = "dup-" + std::to_string(round);
+        std::atomic<bool> go{false};
+        std::expected<std::string, std::string> r1 = std::unexpected(std::string{"unset"});
+        std::expected<std::string, std::string> r2 = std::unexpected(std::string{"unset"});
+        auto attempt = [&](std::expected<std::string, std::string>& out,
+                           std::vector<std::string> members) {
+            while (!go.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            out = store.create_baseline_atomic(make_baseline(name), members);
+        };
+        std::thread t1{attempt, std::ref(r1), std::vector<std::string>{"r1", "r2"}};
+        std::thread t2{attempt, std::ref(r2), std::vector<std::string>{"r3"}};
+        go.store(true, std::memory_order_release);
+        t1.join();
+        t2.join();
+
+        INFO("round " << round);
+        REQUIRE(r1.has_value() != r2.has_value()); // exactly one winner
+        const auto& loser = r1.has_value() ? r2 : r1;
+        const auto& winner = r1.has_value() ? r1 : r2;
+        CHECK(is_conflict_error(loser.error()));
+        // One row for the name, carrying the winner's members and nothing from the loser.
+        const auto stored = store.get_baseline_by_name(name);
+        REQUIRE(stored.has_value());
+        CHECK(stored->baseline_id == *winner);
+        const std::vector<std::string> expected_members =
+            r1.has_value() ? std::vector<std::string>{"r1", "r2"} : std::vector<std::string>{"r3"};
+        CHECK(store.get_members(*winner) == expected_members);
+    }
+    // Twenty names, twenty rows: no member-less or duplicate row from a losing attempt.
+    const auto all = store.list_baselines();
+    CHECK(all.size() == static_cast<std::size_t>(kRounds));
+    for (const auto& b : all)
+        CHECK_FALSE(store.get_members(b.baseline_id).empty());
 }
 
 TEST_CASE("create_baseline_atomic: a refused COMMIT is an unconfirmed outcome and keeps nothing",
