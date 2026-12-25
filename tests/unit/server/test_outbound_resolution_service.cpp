@@ -1675,12 +1675,39 @@ TEST_CASE("resolution service: send_again with a token of a request in another s
     command.preview_token = std::string(32, '0');
     CHECK(error_of(mismatch.service.resolve(mismatch.actor, command)) == Err::AttemptMismatch);
     CHECK(mismatch.rows.back().result == "denied");
+    // The refusal comes from the first read, before any change is made.
+    CHECK(mismatch.backend.changes == 0);
+    CHECK(mismatch.events == Events{"audit:attempted", "audit:denied"});
 
     Harness wrong;
     wrong.make_dead();
     auto again = wrong.command(ResolveAction::SendAgain);
     again.preview_token = std::string(32, '0');
     CHECK(error_of(wrong.service.resolve(wrong.actor, again)) == Err::WrongState);
+    CHECK(wrong.backend.changes == 0);
+
+    // The first read is a request being sent; the sender settles that attempt to needs_resolution
+    // before the change. The token was never checked against it, so the send is refused from the
+    // first read, whatever the request is by then.
+    Harness sending;
+    sending.backend.head.state = S::Sending;
+    sending.backend.head.outcome_reason.reset();
+    sending.backend.after_first_read = [](FakeBackend& b) {
+        b.head.state = S::NeedsResolution;
+        b.head.outcome_reason = std::string{reason::kClaimLostAfterIntent};
+    };
+    auto sent = sending.command(ResolveAction::SendAgain);
+    sent.preview_token = std::string(32, '0');
+    const auto lost = sending.service.resolve(sending.actor, sent);
+    REQUIRE_FALSE(lost.has_value());
+    CHECK(lost.error().error == Err::WrongState);
+    REQUIRE(lost.error().current_state.has_value());
+    CHECK(*lost.error().current_state == S::Sending);
+    CHECK(sending.backend.changes == 0);
+    CHECK(sending.backend.head.state == S::NeedsResolution);
+    CHECK(sending.events == Events{"audit:attempted", "audit:denied"});
+    CHECK(sending.rows.back().result == "denied");
+    CHECK(sending.rows.back().detail.find("reason=wrong_state") != std::string::npos);
 }
 
 TEST_CASE("resolution service: a preview token is refused on any other action and when badly "

@@ -406,17 +406,14 @@ ResolutionService::Result<ReplayPreview> ResolutionService::preview(const Actor&
 std::optional<ResolutionFailure> ResolutionService::precheck(const Plan& plan,
                                                              const RequestHead& head) const {
     const bool replay = plan.kind == Plan::Kind::Replay;
-    if (replay) {
-        if (head.state != RequestState::Dead)
-            return ResolutionFailure{ResolutionError::WrongState, head.state, std::nullopt};
-        if (head.attempt_no != plan.expected_attempt_no)
-            return ResolutionFailure{ResolutionError::AttemptMismatch, head.state, std::nullopt};
-    } else if (head.state != RequestState::NeedsResolution ||
-               head.attempt_no != plan.expected_attempt_no) {
-        // A send_again of a request in another state or attempt: the guarded change refuses it
-        // below and says which, as it does without a token.
-        return std::nullopt;
-    }
+    // The request must be in the state the action works on, at the attempt the caller saw, before
+    // its token is looked at: a refusal here changes nothing, so a token that was never checked
+    // cannot be followed by a change.
+    const RequestState required = replay ? RequestState::Dead : RequestState::NeedsResolution;
+    if (head.state != required)
+        return ResolutionFailure{ResolutionError::WrongState, head.state, std::nullopt};
+    if (head.attempt_no != plan.expected_attempt_no)
+        return ResolutionFailure{ResolutionError::AttemptMismatch, head.state, std::nullopt};
     const auto dropped = backend_.payload_dropped(plan.id);
     if (!dropped)
         return read_fault(dropped.error());
@@ -429,9 +426,7 @@ std::optional<ResolutionFailure> ResolutionService::precheck(const Plan& plan,
         if (effect_unknown(*attempts, head.attempt_no))
             return ResolutionFailure{ResolutionError::EffectUnknown, head.state, std::nullopt};
     }
-    const auto built =
-        build(backend_, plan.id, replay ? RequestState::Dead : RequestState::NeedsResolution,
-              plan.expected_attempt_no, *dropped);
+    const auto built = build(backend_, plan.id, required, plan.expected_attempt_no, *dropped);
     if (!built)
         return built.error();
     if (!tokens_equal(built->token, plan.token))

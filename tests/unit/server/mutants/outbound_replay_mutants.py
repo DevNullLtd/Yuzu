@@ -119,6 +119,8 @@ T_STORE_CANCEL_READ = ("request store[pg]: cancel ends a request only in the sta
                        "the caller read")
 T_SVC_CANCEL_REPLAYED = ("resolution service: a cancel does not end a dead request replayed since "
                          "the read")
+T_SVC_SEND_AGAIN_STATE = ("resolution service: send_again with a token of a request in another "
+                          "state or attempt is refused as without a token")
 T_SVC_IN_FLIGHT = "resolution service: cancel of a request that is being sent is in_flight"
 T_PV_PAUSED = "preview: a paused connection is shown, not refused"
 T_PV_MASK = "preview: personal values are masked by their type"
@@ -293,6 +295,19 @@ MUTANTS = [
     # a cancel does not take is made a second change
     ("23-cancel-retried-into-a-state-it-does-not-take", T_SVC_IN_FLIGHT, [
         (SERVICE_CPP, replace_once("&&\n                           cancellable;", ";"))]),
+    # 24 a send_again that carries a token and finds the request in another state or attempt is
+    # left to the guarded change again: a request that settles after the read is changed with the
+    # token unchecked
+    ("24-send-again-token-unchecked-in-another-state", T_SVC_SEND_AGAIN_STATE, [
+        (SERVICE_CPP, in_region(PRECHECK, FN_END,
+                                "    if (head.state != required)\n"
+                                "        return ResolutionFailure{ResolutionError::WrongState, "
+                                "head.state, std::nullopt};\n",
+                                "    if (!replay && head.state != required)\n"
+                                "        return std::nullopt;\n"
+                                "    if (head.state != required)\n"
+                                "        return ResolutionFailure{ResolutionError::WrongState, "
+                                "head.state, std::nullopt};\n"))]),
 ]
 
 STORE_MUTANTS = 8  # the first eight, and 20 and 21, need Postgres
