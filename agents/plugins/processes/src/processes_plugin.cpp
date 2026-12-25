@@ -631,8 +631,11 @@ void resolve_user_filter(yuzu::processes::Filters& filters) {
 // cut. `start_token` is the start time the row was read with: on Linux it is the stat start time,
 // and an image read for another start time is no answer. On macOS the start stamp is read again after the
 // image, through agent core's bounded detail read, and a pid whose stamp differs from the row's token is no answer.
+// `deadline` is shared by every row of one detail listing, so the reads together stay inside one
+// kProcessDetailDeadline; a row asked for after it has passed is no answer.
 yuzu::processes::ImageFact detail_row_image(std::uint32_t pid,
-                                            [[maybe_unused]] std::optional<std::uint64_t> start_token) {
+                                            [[maybe_unused]] std::optional<std::uint64_t> start_token,
+                                            [[maybe_unused]] std::chrono::steady_clock::time_point deadline) {
     yuzu::shared::ProcAccessTally tally; // the refusal is the row's filter being unevaluated
 #if defined(__linux__)
     const auto before = read_stat_facts(pid);
@@ -646,7 +649,11 @@ yuzu::processes::ImageFact detail_row_image(std::uint32_t pid,
     return {std::move(path), false};
 #elif defined(__APPLE__)
     yuzu::processes::ImageFact image{resolve_exe_path(pid, tally), false};
-    const auto now = yuzu::agent::read_process_details(pid, yuzu::agent::kProcessDetailDeadline);
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now());
+    if (left <= std::chrono::milliseconds::zero())
+        return {};
+    const auto now = yuzu::agent::read_process_details(pid, left);
     if (now.status != yuzu::agent::BoundedStatus::Completed)
         return {};
     return yuzu::processes::image_of_listed_process(std::move(image), start_token, now.list, pid);
@@ -986,8 +993,12 @@ private:
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch())
                 .count();
+        const auto image_deadline = std::chrono::steady_clock::now() + yuzu::agent::kProcessDetailDeadline;
         const auto name_facts = yuzu::processes::resolve_name_facts(
-            read.list, *filters, yuzu::processes::kHostDetailNames, detail_row_image);
+            read.list, *filters, yuzu::processes::kHostDetailNames,
+            [image_deadline](std::uint32_t pid, std::optional<std::uint64_t> token) {
+                return detail_row_image(pid, token, image_deadline);
+            });
         const auto ids = yuzu::processes::owner_ids_to_look_up(
             read.list, *filters, name_facts, now_unix_ms, yuzu::processes::kHostNameRule,
             yuzu::processes::kHostDetailNames, kHostNameEqual);
