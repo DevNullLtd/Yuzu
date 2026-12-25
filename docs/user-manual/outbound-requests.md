@@ -1,7 +1,7 @@
 # Outbound requests
 
-An administrator can submit an outbound request over REST or MCP, read the queue back, and cancel a
-request or resolve one whose outcome is unknown. A request
+An administrator can submit an outbound request over REST or MCP, read the queue back, cancel a
+request, resolve one whose outcome is unknown, and send a `dead` one again. A request
 is a call to a configured [outbound connection](outbound-connections.md) that the server's sender
 sends. The Integrations page lists the requests held in `needs_resolution` and resolves them (see
 [the panel](outbound-connections.md#panel)); submit and cancel are REST and MCP only. The rules of
@@ -62,7 +62,7 @@ was given, never its value.
 - **The guarantee.** Yuzu does not start sending a keyed request until every earlier request with the same
   key, from the same account and on the same connection, has ended (`delivered`, `cancelled`, `expired` or
   `abandoned`). A request that ended `dead`, and one in `needs_resolution`, holds the key until an operator
-  acts, so a later request is not sent ahead of a failed or unknown one. A request that passes its lifetime
+  acts (a `dead` one is cancelled, or replayed and then ends), so a later request is not sent ahead of a failed or unknown one. A request that passes its lifetime
   and ends `expired`, never sent, also releases the key: the next request of the key is then sent. The
   lifetime you chose is the bound on how long a request can hold up the ones behind it.
 - **What it does not promise.** Arrival order at the vendor is not promised while an earlier attempt may
@@ -106,7 +106,7 @@ was given, never its value.
 - **Sending again can deliver the request twice.** If the first attempt reached the vendor, the
   vendor may already have acted on it. You must confirm this (`confirm_duplicate_risk: true`), and a
   browser session needs MFA step-up. Over MCP the call is held for an approval ticket (supervised
-  tier); operator-tier tokens cannot cancel or resolve.
+  tier); operator-tier tokens cannot cancel, resolve or replay.
 - The **Resolve** button of the [Outbound connections panel](outbound-connections.md#panel) makes the
   same call, with the same permission, MFA step-up and duplicate-risk confirmation; the panel has no
   Cancel button.
@@ -179,7 +179,7 @@ The steps are in the [operator runbook](../outbound-runbook.md#a-dead-request-is
   `yuzu_server_outbound_retention_declines_total{target,reason}`, `yuzu_server_outbound_tombstones`
   and the gauge `yuzu_server_outbound_retention_payloads_overdue` (ended requests that still hold
   their variable values more than 31 days after they ended; 0 when retention keeps up).
-- The audit actions `outbound.request.submit`, `outbound.request.cancel` and `outbound.request.resolve` are written for each submit, cancel and resolve (see [audit log](audit-log.md)).
+- The audit actions `outbound.request.submit`, `outbound.request.cancel`, `outbound.request.resolve` and `outbound.request.replay` are written for each submit, cancel, resolve and replay (see [audit log](audit-log.md)).
 - A read shows `audit_pending`: the audit row for the latest finished attempt is not yet confirmed.
   It is advisory, not a delivery state.
 
@@ -208,7 +208,7 @@ leader and are dropped by a restart or a change of leader. The
 - A pack change after a request is queued ends the request `dead`; resubmitting with the same
   caller key then conflicts, so use a new key. A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key
   for 210 days after it ended (see "Data kept").
-- A `dead` request with an ordering key keeps its row until an operator cancels it, and counts toward its
+- A `dead` request with an ordering key keeps its row until an operator cancels it, or replays it and it then ends, and counts toward its
   submitter's own queue cap (2,500) until then. It does not count toward the global request cap or the
   body-byte cap, so one submitter's unreleased keyed `dead` requests fill only that submitter's own cap.
   The worst case for one submitter is 2,500 held rows, each holding variable values of up to 262,144
@@ -233,9 +233,10 @@ day late. Its other fields (its state, outcome, reason, vendor reference, submit
 key, connection, definition and payload digest) and its attempt records are kept until the request is
 deleted, 180 days after it ended. A request whose variable values were removed cannot be sent again.
 A request that has not ended is never changed or deleted, however old; a `dead` request that has an
-ordering key counts as not ended until an operator cancels it, and keeps its variable values and its row
-until then. So the variable values of a held request cannot be erased before its key is released: cancel
-the request, and the 30 and 180 day windows run from the cancel. No alert reports the age of a held
+ordering key counts as not ended until an operator cancels it, or replays it and it then ends, and keeps its variable
+values and its row until then. So the variable values of a held request cannot be erased before its key
+is released: cancel the request, and the 30 and 180 day windows run from the cancel (or from the end of
+its replay). No alert reports the age of a held
 key. For a request submitted with
 a caller key, a small record (the key, the payload digest, the final state and reason, the vendor
 reference and the request id) is kept for another 30 days after the request is deleted, so a repeat

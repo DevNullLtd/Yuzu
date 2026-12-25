@@ -550,8 +550,8 @@ constexpr std::array<ToolFamily, 45> kFamilies{{
      "one that holds an ordering key, settle one whose "
      "send outcome is unknown, send a dead one again, and preview the next "
      "send (a supervised token needs a second "
-     "administrator's approval for each of the four writes; success means "
-     "queued, not delivered)",
+     "administrator's approval for submit, cancel, resolve, replay and "
+     "preview; success means queued, not delivered)",
      kOutboundRequests},
 }};
 

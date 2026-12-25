@@ -928,9 +928,10 @@ TEST_CASE("outbound request tools: the submit schema offers an optional ordering
     CHECK(std::find(required.begin(), required.end(), "ordering_key") == required.end());
     // The guarantee and its limits are in the property text and in the tool text.
     const std::string property_text = props["ordering_key"]["description"].get<std::string>();
-    for (const char* needle : {"does not start sending", "same submitter", "same connection",
-                               "dead", "needs_resolution", "operator cancels or resolves", "expire",
-                               "does not promise", "in flight", "not ordered against each other"})
+    for (const char* needle :
+         {"does not start sending", "same submitter", "same connection", "dead", "needs_resolution",
+          "operator cancels it, or replays it and it then ends", "operator resolves it", "expire",
+          "does not promise", "in flight", "not ordered against each other"})
         CHECK(property_text.find(needle) != std::string::npos);
     const std::string description = tool["description"].get<std::string>();
     for (const char* needle : {"ordering_key", "does not promise the order", "bad_ordering_key"})

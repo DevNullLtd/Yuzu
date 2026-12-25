@@ -10488,8 +10488,9 @@ groups:
     rules:
       - alert: YuzuOutboundRequestDead
         # A request ended `dead`, for example because the vendor refused it, a throttle outlasted
-        # it, its pack changed or its submitter lost the right. It is not sent again. The 15 minute window gives one
-        # alert for a burst and clears 15 minutes after the last one.
+        # it, its pack changed or its submitter lost the right. It is not sent again by itself: an
+        # operator can replay it. The 15 minute window gives one alert for a burst and clears 15
+        # minutes after the last one.
         expr: |
           sum by (job) (increase(yuzu_server_outbound_requests_total{state="dead"}[15m])) > 0
         for: 0m
@@ -10499,9 +10500,13 @@ groups:
           summary: "An outbound request ended dead ({{ $labels.job }})"
           description: >-
             One or more outbound requests ended dead in the last 15 minutes. A dead request is not
-            sent again. Read them with GET /api/v1/outbound/requests?state=dead for the reason, then
-            decide whether to submit a new request. A dead request that has an ordering key holds
-            its key: a new request on that key queues behind it, so cancel the dead request first.
+            sent again by itself. Read them with GET /api/v1/outbound/requests?state=dead for the
+            reason. Once the cause is fixed, preview a request (GET
+            /api/v1/outbound/requests/{id}/preview) and replay it, or cancel one that has an
+            ordering key, or submit a new request when it cannot be replayed (its payload is
+            gone, an earlier attempt may have reached the vendor, or the payload itself must
+            change). A dead request that has an ordering key holds its key until it is cancelled,
+            or replayed and then ends: a new request on that key queues behind it.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundRequestExpiredUnsent
@@ -10628,7 +10633,7 @@ groups:
         # counts only due, unexpired work, so a paused connection or an authentication hold does
         # not raise it. A request held back by its ordering key is due and does raise it, until the
         # key is released or the waiting request expires (a keyed dead request holds its key until
-        # an operator cancels it). A retry_wait request that still owes its outcome audit row is
+        # an operator cancels it, or replays it and it then ends). A retry_wait request that still owes its outcome audit row is
         # due and counts too, although the claim skips it until the row is stored, so an audit
         # store outage can fire this alert with that as the only cause (YuzuOutboundAuditOwedStale
         # fires beside it and names it).
@@ -10646,7 +10651,8 @@ groups:
             claimed for sending in 5 minutes. Check yuzu_server_leader_is_leader and
             YuzuLeaderNoLeader first, then the server log for the sender. If the leader and the
             sender are healthy, look for a request held back by its ordering key (blocked_by on the
-            single get): a dead request that has an ordering key holds its key until it is cancelled.
+            single get): a dead request that has an ordering key holds its key until it is cancelled, or replayed
+            and then ends.
             A retry_wait request that owes its outcome audit row is due but is not claimed until
             the row is stored (audit_pending on its single get, and YuzuOutboundAuditOwedStale);
             see "An owed audit row is holding retries" in the runbook,

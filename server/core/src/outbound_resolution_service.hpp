@@ -68,7 +68,8 @@
 /// (`audit_owed`). So a cancel never ends a request that moved on since: a `dead` head that another
 /// operator replayed is `pending` again and its cancel is WrongState (naming `pending`), not a
 /// cancel of the replay. The one more try of a cancel that matched nothing is the RETRY loop above;
-/// a `dead` request with no ordering key still misses and is WrongState.
+/// a `dead` request with no ordering key misses, and because the read does not show the key the
+/// change is made a second time from the same state and attempt, misses again and is WrongState.
 ///
 /// REPLAY. A `dead` request is replayed only with the preview token the operator was shown. It is
 /// audit-first like every other action: after the repeat check the `attempted` row is written

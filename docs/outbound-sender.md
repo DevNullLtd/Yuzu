@@ -240,7 +240,8 @@ submits committed. A request without an ordering key is not checked and is claim
 
 - **Only the ended states release a key.** A key is free for the next request once the earlier ones are
   `delivered`, `cancelled`, `expired` or `abandoned`. `dead` and `needs_resolution` hold it until an
-  operator acts: a `dead` request is released by cancelling it or sent again by replaying it, a `needs_resolution`
+  operator acts: a `dead` request is released by cancelling it, or sent in its place by replaying it (it then holds the
+  key until it ends), a `needs_resolution`
   request by resolving it ([operator runbook](outbound-runbook.md#a-key-is-blocked)). An operator's `send_again` returns the request to
   `pending` with the position it had, so it is sent before the requests queued after it.
 - **A request that is not sent yet holds the key too.** A `retry_wait` request waits out its backoff, and
@@ -458,7 +459,8 @@ settled to `retry_wait` is sent again once its row is stored) and `audit_owed` s
 ## Known limits
 
 - **A blocked key holds its later requests back.** A `dead` or `needs_resolution` request with an ordering
-  key blocks every later request of that key, at any age, until an operator cancels or resolves it. The
+  key blocks every later request of that key, at any age: a `dead` one until an operator cancels it, or replays it and it then ends, a
+  `needs_resolution` one until an operator resolves it. The
   held requests are still due, so they count in `yuzu_server_outbound_oldest_due_age_seconds`, and when
   nothing else is claimed they can raise `YuzuOutboundSenderStalled`. They end `expired` at their lifetime.
   No metric or alert names a blocked key in this release.
@@ -528,8 +530,9 @@ settled to `retry_wait` is sent again once its row is stored) and `audit_owed` s
   retention); it fires only when an operator
   loads that file and routes the alerts, and the [runbook](outbound-runbook.md#alerts-and-what-to-do)
   says what to do for each. Without it the metrics and the audit rows are the signals; an
-  operator cancels or resolves a stuck or `needs_resolution` request through the REST routes or MCP
-  tools described in [outbound requests](outbound-requests.md#cancel-and-resolve). A request waiting for an operator holds queue slots until then.
+  operator cancels, resolves or replays a stuck, `needs_resolution` or `dead` request through the REST
+  routes or MCP tools described in [outbound requests](outbound-requests.md#cancel-and-resolve) and
+  [Replay and preview](outbound-requests.md#replay-and-preview). A request waiting for an operator holds queue slots until then.
 - **A send in flight is not stopped.** Pausing or deleting a connection lands for the next request,
   not the current one (up to 30 seconds). The transport has no cancel.
 - **A delayed former leader can still finish an HTTP request.** The fence and the attempt token stop
@@ -540,8 +543,8 @@ settled to `retry_wait` is sent again once its row is stored) and `audit_owed` s
   ended has its variable values removed 30 days after it ended and is deleted 180 days after it
   ended, with its `attempt` rows (one per send intent, including each retry of a not-sent answer); a
   request that has not ended is never changed or deleted, and a `dead` request that has an ordering
-  key counts as not ended until an operator cancels it, so its payload is erased only after that
-  cancel; there is no age alert for a held key
+  key counts as not ended until an operator cancels it, or replays it and it then ends, so its payload
+  is erased only after that; there is no age alert for a held key
   ([outbound requests](outbound-requests.md#retention)).
 - **Real-socket cases beyond the transport tests are not covered.** The sender's tests run it over a
   scripted transport and the real request store; the transport's own tests use a fake vendor.

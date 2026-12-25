@@ -7,7 +7,7 @@ Postgres (schema `outbound_request_store`, [ADR-0078](adr/0078-outbound-request-
 queues them through one door, the enqueue service.
 
 An administrator submits a request over REST (`POST /api/v1/outbound/requests`) or MCP
-(`submit_outbound_request`), cancels or resolves one ([Cancel and resolve](#cancel-and-resolve)), and reads requests back over `GET /api/v1/outbound/requests` and the
+(`submit_outbound_request`), cancels or resolves one ([Cancel and resolve](#cancel-and-resolve)), sends a `dead` one again ([Replay and preview](#replay-and-preview)), and reads requests back over `GET /api/v1/outbound/requests` and the
 two MCP read tools. The sender takes a queued request, repeats the checks below and sends it
 ([outbound sender](outbound-sender.md)). This page describes how to submit, what a queued request
 is, and the rules the queue keeps.
@@ -31,7 +31,7 @@ request (`sending`), settles it, releases an unsent claim and reclaims an expire
 `outbound_request.hpp` and is checked by a test over every pair of states. A request submitted with an
 ordering key can also wait in `pending` or `retry_wait` for an earlier request of its key (see [Ordering
 key](#ordering-key)); a `dead` request that has an ordering key is moved on by an operator, who cancels it
-or sends it again.
+(which releases the key) or sends it again (it is then sent in its place, and holds the key until it ends).
 
 ## How to submit
 
@@ -275,7 +275,8 @@ the later requests of the key be sent. A `dead` request without an ordering key 
 still refused. A request that is `sending` is refused with `409` `in_flight`: its attempt finishes first.
 Any other state is `409` `wrong_state`, naming the current state. Cancelling never calls the vendor.
 
-A cancel ends the request only in the state and attempt number the service read when the call began,
+A cancel ends the request only in the state and attempt number of the read it makes the change from (the one
+it made when the call began, or a fresh one for the second change),
 and never while the sender's own outcome row for it is still owed: that row is stored first, so the
 sender's record of the attempt is not replaced by an operator cancel. A `dead` request that another
 operator replayed in the meantime is `pending` again, and the cancel is refused `wrong_state` naming
@@ -438,14 +439,15 @@ previewed and replayed again.
 
 A request whose variables were removed cannot be replayed. A `dead` request that has no ordering key
 loses its variables 30 days after it ended; one that has an ordering key keeps them until an operator
-cancels it. A request that cannot be replayed is tried again by a new submit with a new caller key.
+cancels it, or replays it and it then ends. A request that cannot be replayed is tried again by a new submit with a new caller key.
 
 `send_again` on a `needs_resolution` request also accepts the preview token (optional, REST and MCP). When
 it is given it is checked the same way and a mismatch is `409` `preview_stale`; when it is absent nothing
 is checked, and `confirm_duplicate_risk` is still required.
 
 The MCP approval ticket of `replay_outbound_request` shows the request id, the action `replay`,
-`expected_attempt_no`, and `note` and the token only as present or absent, never their text; the
+`expected_attempt_no`, `note` as absent or present with a length in bytes, and the token only as
+present or absent, never their text; the
 ticket binds their exact bytes by a SHA-256 digest, so a call that changes either does not use the
 approval. The ticket of `preview_outbound_request` shows the request id and the action `preview`.
 
@@ -461,7 +463,7 @@ over the cap is refused as `queue_full` (retry after 30 seconds), and so is a re
 that would pass a cap (a replay adds a queued request as a submit does; a keyed `dead` request already
 counts toward its submitter's cap and is not counted twice). A request waiting for an operator
 holds capacity until an operator cancels, resolves or abandons it. An unreleased keyed
-`dead` request holds its submitter's share until an operator cancels it. A request that waits behind its
+`dead` request holds its submitter's share until an operator cancels it, or replays it and it then ends. A request that waits behind its
 key counts like any other queued request. A design limit: one submitter's unreleased keyed `dead`
 requests fill only that submitter's own cap, so the submitter is then refused `queue_full` until an
 operator releases some; the total number of such rows is bounded per submitter, not globally. The worst
@@ -498,8 +500,9 @@ operator releases it (see below).
   together with their attempt records.
 - **A keyed `dead` request keeps its row and its values.** A `dead` request that has an ordering key
   holds its key, so retention neither removes its variable values nor deletes it, at any age, until an
-  operator cancels it. Once cancelled it is `cancelled`, ended, and its 30 and 180 day windows run from
-  the moment it was cancelled. The values stay because a replay of the `dead` request
+  operator cancels it, or replays it and it then ends. Once cancelled it is `cancelled`, ended, and its 30
+  and 180 day windows run from the moment it was cancelled (after a replay, from the moment the replayed
+  request ended). The values stay because a replay of the `dead` request
   needs them, and the row stays because deleting it would let the later requests of its key
   overtake a request that never happened. A `dead` request without an ordering key is removed and deleted
   like the other ended states. A request submitted without an ordering key is retained like any other.
@@ -675,7 +678,8 @@ system row marked `reconciled=true`) before the change. The outcome row follows,
 - `failure` when the store fails, when the sender's owed row could not be written (nothing changed), or
   when a replay is refused as `queue_full` (the row names `reason=queue_full`).
 
-A request that does not exist when it is first read (`not_found`) and a request store that is not open write no row.
+A request that does not exist when it is first read (`not_found`), a request store that is not open, and a repeat of an action
+that already took effect when the request is first read (see the repeats under Cancel and resolve) write no row.
 The detail names the request id, generation, the states before and after, the attempt number, the surface
 and the note; it holds whether a reference was given and its length, never the reference. A replay's row
 names the same fields and never the preview token. A preview writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row that an engine principal's refused call writes. The system also writes the rows it writes for any call: over MCP the generic `mcp.preview_outbound_request` row, and over REST the standard `auth.permission_required` denied row when the permission gate refuses the caller (`auth.approval_required` for a supervised MCP-tier token). A failure to store the outcome row after the change is counted in

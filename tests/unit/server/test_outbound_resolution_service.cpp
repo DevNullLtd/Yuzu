@@ -403,7 +403,15 @@ TEST_CASE("resolution service: cancel of a dead request with no ordering key is 
     const auto r = h.service.cancel(h.actor, kId, std::nullopt);
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error().error == Err::WrongState);
-    CHECK(h.backend.cancels.size() == 1); // a `dead` head is never made twice
+    // The read of a `dead` request does not show whether it has an ordering key, so the fresh read
+    // after the first miss (the same state, attempt and generation) still reads as a request a
+    // cancel may take, and the change is made once more, from the same state and attempt. The
+    // store refuses it again and nothing is changed.
+    REQUIRE(h.backend.cancels.size() == 2);
+    CHECK(h.backend.cancels[0] == std::make_pair(S::Dead, std::int32_t{2}));
+    CHECK(h.backend.cancels[1] == h.backend.cancels[0]);
+    CHECK(h.backend.changes == 2);
+    CHECK(h.backend.head.attempt_no == 2);
     REQUIRE(r.error().current_state.has_value());
     CHECK(*r.error().current_state == S::Dead);
     CHECK(h.backend.head.state == S::Dead);

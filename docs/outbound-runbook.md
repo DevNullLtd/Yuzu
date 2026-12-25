@@ -30,7 +30,7 @@ decision is yours, and the server asks you to confirm it each time. This is the 
 | `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). Nothing moves this request on its own. If it has an ordering key, the later requests of the key wait for your decision |
 | `delivered` | finished: sent, or marked delivered by an operator | none |
-| `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. Or submit a new request with a new caller key. A `dead` request that has an ordering key still holds its key: `replay` it, or `cancel` it to let the later requests of the key be sent ([A key is blocked](#a-key-is-blocked)) |
+| `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. Or submit a new request with a new caller key. A `dead` request that has an ordering key still holds its key: `replay` it (it is then sent in its place and holds the key until it ends), or `cancel` it to release the key and let the later requests be sent ([A key is blocked](#a-key-is-blocked)) |
 | `expired` | finished undelivered: it ran out of life before it was delivered | none. Submit again with a new caller key |
 | `cancelled` | finished: an operator cancelled it while it was queued and not being sent, or released it from `dead` with an ordering key | none |
 | `abandoned` | finished: an operator decided it was not delivered and should not be sent again | none |
@@ -196,7 +196,8 @@ only after every earlier request of the same connection, submitter and key has e
 `pending` or `retry_wait` until then. The guarantee has limits you should know when you act:
 
 - `dead` and `needs_resolution` are not ended for ordering. They hold the key until an operator acts, at
-  any age, and retention does not delete a keyed `dead` request.
+  any age (a `dead` one is cancelled, or replayed and then ends; a `needs_resolution` one is resolved),
+  and retention does not delete a keyed `dead` request.
 - Yuzu does not promise the vendor sees the calls in order while an earlier attempt may still be in
   flight: a request in `needs_resolution` may have reached the vendor, and the vendor may still act on it
   after you resolve it and a later request is sent.
@@ -316,7 +317,8 @@ and its place in the key's order.
 1. Read the request: `GET /api/v1/outbound/requests/{id}`. Note `attempt_no`, the reason, and that
    `accepted_actions` lists `replay`. A request that is not `dead` is refused (`wrong_state`).
 2. Fix the cause first. The reason says what it was: a pack or definition that is no longer allowed or
-   shipped, a removed connection, a credential that was refused, a vendor that rejected the payload (a
+   shipped, a pack that changed, a removed or invalid connection, a submitter who is no longer permitted, a credential
+   that is missing or was sealed for another destination, a vendor that rejected the payload (a
    replay sends the same variables: it cannot correct them, so submit a new request for that).
 3. Preview it: `GET /api/v1/outbound/requests/{id}/preview` (or `preview_outbound_request`). Read what the
    next send would be: the method, URL, headers and body, with personal values replaced by a stand-in
@@ -468,16 +470,17 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
 - **Meaning.** A request ended `dead` (the vendor refused it, a throttle outlasted its life, its
   pack or definition changed, or its submitter lost the right to send) or `expired` (it ran
   out of life before it was delivered: it was never sent, or it was tried without effect and was
-  waiting for another try). Neither state is sent again and no other alert reports the request
+  waiting for another try). Neither state is sent again by itself (an operator can replay a `dead` request) and no other alert reports the request
   itself: the action its submitter asked for did not happen through this request (if an operator
   sent it again, an earlier attempt may have taken effect).
 - **Read.** `GET /api/v1/outbound/requests?state=dead` (or `state=expired`). The reason is on the
   request. The alert does not split by reason; the request read is where the reason is. An `expired` request writes no audit row of its own when it
   ends (see [What the audit trail records](#what-the-audit-trail-records)).
-- **Do.** Decide whether the action still matters. If it does, fix the cause (a refused
-  credential, a definition that is no longer allowed, a vendor that rejects the payload) and submit
-  a new request with a new caller key (for a `dead` request that has an ordering key, `cancel` it
-  first: the new request would queue behind it). A request that expired usually means the sender could not
+- **Do.** Decide whether the action still matters. If it does, fix the cause (a missing
+  credential, a definition that is no longer allowed, a vendor that rejects the payload) and then
+  `replay` a `dead` request when its cause did not depend on the payload, or submit a new request with a
+  new caller key (for a `dead` request that has an ordering key, `cancel` it first: the new request
+  would queue behind it). A request that expired usually means the sender could not
   send for its whole life: check [The sender is not claiming](#the-sender-is-not-claiming) and the
   connection (paused, or held after a refused credential). Before you submit again, look at the
   request's `generation` and `attempt_no`. If `generation` is above 1, an operator sent it again
@@ -490,7 +493,7 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
   A `dead` request can also be sent again as the same request: [A `dead` request is to be sent
   again](#a-dead-request-is-to-be-sent-again).
   If the `dead` request has an ordering key (`has_ordering_key` on the single get), it also holds the
-  later requests of its key until you `replay` or `cancel` it, and it is never deleted before that: see [A key is
+  later requests of its key until you `cancel` it, or `replay` it and it then ends, and it is never deleted before that: see [A key is
   blocked](#a-key-is-blocked).
 - **Resolves** 15 minutes after the last such request. One alert covers a burst.
 
@@ -543,7 +546,7 @@ when it began.
   the sender can send (one request is in flight per connection, with a minimum interval between
   sends); look at the submitter, or at a paused or credential-held connection. A refused submit is not queued: the submitter retries after the
   `queue_full` answer's wait. If one submitter alone is refused, look for its `dead` requests with an
-  ordering key: they count toward its 2,500 until an operator cancels them, so the wait the answer names
+  ordering key: they count toward its 2,500 until an operator cancels them, or replays them and they then end, so the wait the answer names
   does not end the refusal (see [A key is blocked](#a-key-is-blocked)).
 
 ### The sender is not claiming
@@ -837,8 +840,9 @@ written to the audit row (only whether one was given and its length), and neithe
 replay. A replay refused as `wrong_state`, `attempt_mismatch`, `payload_expired`, `effect_unknown`,
 `not_replayable` (with the refusal) or `preview_stale` writes an `attempted` row and then a `denied`
 row with the reason. A replay refused as `queue_full` writes `attempted` and then a `failure` row
-(`reason=queue_full`). A request that does not exist when it is first read, and a request store that is not open, write no row; a
-malformed body writes one `denied` row. A preview writes no `outbound.request.*` audit row, except
+(`reason=queue_full`). A request that does not exist when it is first read, a request store that is not open, and a repeat of an
+action that already took effect when the request is first read write no row; a malformed body writes one
+`denied` row. A preview writes no `outbound.request.*` audit row, except
 the `outbound.request.preview` denied row that an engine principal's refused call writes. The system also writes the rows it writes for any call: over MCP the generic `mcp.preview_outbound_request` row, and over REST the standard `auth.permission_required` denied row when the permission gate refuses the caller (`auth.approval_required` for a supervised MCP-tier token). See the
 [audit log](user-manual/audit-log.md).
 
@@ -882,7 +886,7 @@ and the rows of any attempt that was made).
 - A cancelled, abandoned, dead or expired request keeps its caller key; a retry needs a new key.
 - A replay works on a `dead` request that still holds its variables: a `dead` request without an
   ordering key loses them 30 days after it ended (`payload_expired`), and one that has an ordering key
-  keeps them until an operator cancels it. A replay sends the stored variables, so it cannot correct
+  keeps them until an operator cancels it, or replays it and it then ends. A replay sends the stored variables, so it cannot correct
   them. A request an earlier attempt of which may have reached the vendor is refused (`effect_unknown`).
   There is no bulk replay.
 - A preview is what the next send would be now. It does not promise success: it does not run the
@@ -892,7 +896,7 @@ and the rows of any attempt that was made).
   order at the vendor while an earlier attempt may still be in flight (the vendor can act on a request
   whose outcome was unknown after you resolve it). Two submitters' requests are not ordered against each
   other.
-- An unreleased keyed `dead` request keeps its row and variable values until an operator cancels it, and
+- An unreleased keyed `dead` request keeps its row and variable values until an operator cancels it, or replays it and it then ends, and
   holds its own submitter's share of the queue cap (not the global count or byte cap); one submitter's
   unreleased keyed `dead` requests fill only that submitter's own cap.
 - A key held by a `dead` or `needs_resolution` request has no metric or alert of its own in this

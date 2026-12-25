@@ -240,7 +240,8 @@ residual of ADR-0079), and two submitters' requests for one record are not order
    `ordering_seq`, so it stays the head.
 5. **Retention never prunes a blocking head.** Both selecting expressions, `kPrunableAtSql` and
    `kPayloadDroppableAtSql`, select `dead` only when `ordering_key IS NULL`. A keyed `dead` request keeps its
-   row and its variable values at any age until it is cancelled, then ages like the other ended states. The
+   row and its variable values at any age until it is cancelled, or replayed and then ends, then ages like
+   the other ended states. The
    expressions stay row-local, so they remain valid index expressions. Migration 5 drops and recreates
    `request_prune_idx` and `request_payload_drop_idx` for the new expressions; migrations 3 and 4 keep their
    frozen literal text.
