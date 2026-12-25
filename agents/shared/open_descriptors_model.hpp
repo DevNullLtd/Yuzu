@@ -75,6 +75,7 @@ struct OpenDescriptor {
     DescriptorKind kind{DescriptorKind::other};
     Field<std::string> name; ///< the target's text byte for byte; empty is a value (a pipe)
     std::uint64_t object_id{0}; ///< inode (Linux, macOS vnode), pipe handle or socket id
+    std::uint64_t object_dev{0}; ///< the device (Linux, macOS) or volume serial (Windows) of a file's object_id; 0 = not read
     LinkState link_state{LinkState::unknown};
     EndpointState endpoint_state{EndpointState::none};
     std::uint32_t endpoint_index{0}; ///< into OpenDescriptorList::endpoints when joined

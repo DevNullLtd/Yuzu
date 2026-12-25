@@ -45,6 +45,7 @@ struct LinuxFdStat {
     std::uint32_t mask{0};
     std::uint16_t mode{0};
     std::uint64_t ino{0};
+    std::uint64_t dev{0}; ///< st_dev of the object
     std::uint32_t nlink{0};
 };
 
@@ -238,6 +239,7 @@ inline ProcessDescriptors assemble_linux_descriptors(std::uint32_t pid, const Li
         row.number = fd;
         row.kind = kind_of_mode(st.mode);
         row.object_id = st.ino;
+        row.object_dev = st.dev;
         // The name and the kind are two calls: a kernel-named object must agree with its stat.
         if (const auto named = detail::kernel_named(link.target);
             named && (named->first != row.kind || named->second != st.ino)) {

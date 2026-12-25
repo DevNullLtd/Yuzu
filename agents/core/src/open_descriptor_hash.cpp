@@ -129,7 +129,8 @@ std::atomic<std::uint64_t> g_next_action_token{1};
         }};
     const sh::StableHash hashed =
         sh::hash_pinned_descriptor(source, request.start_token, request.descriptor, request.expected_object_id,
-                                   request.max_bytes, stop_at, token != 0 ? &cache : nullptr);
+                                   request.max_bytes, stop_at, token != 0 ? &cache : nullptr,
+                                   request.expected_object_dev);
     DescriptorHashRead out;
     out.outcome = hashed.outcome;
     out.error = hashed.err;
@@ -459,9 +460,10 @@ constexpr std::size_t kMaxNameUnits = 32768;
 /// and before any data-right open or cache lookup; nothing when it may be. In this order: a volume that is not
 /// NTFS is `unverifiable_filesystem` (a remote volume was refused by the reopen); a name that is not the file's
 /// default data stream is `named_stream`; and, when the request carries the object id the listing saw, a file
-/// whose index is another one is `descriptor_reused` (0 is not checked). A query that fails, or a name that does
+/// whose index or volume is another one is `descriptor_reused` (0 is not checked). A query that fails, or a name that does
 /// not fit, is `failed` with its code.
-[[nodiscard]] std::optional<DescriptorHashRead> refuse_own_handle(HANDLE own, std::uint64_t expected_object_id) {
+[[nodiscard]] std::optional<DescriptorHashRead> refuse_own_handle(HANDLE own, std::uint64_t expected_object_id,
+                                                         std::uint64_t expected_object_dev) {
     wchar_t volume[MAX_PATH + 1] = {};
     if (!::GetVolumeInformationByHandleW(own, nullptr, 0, nullptr, nullptr, nullptr, volume,
                                          static_cast<DWORD>(std::size(volume))))
@@ -484,12 +486,12 @@ constexpr std::size_t kMaxNameUnits = 32768;
     if (!sh::names_default_stream(name))
         return refusal(sh::DescriptorHashOutcome::named_stream);
 
-    if (expected_object_id != 0) {
+    if (expected_object_id != 0 || expected_object_dev != 0) {
         BY_HANDLE_FILE_INFORMATION file{};
         if (!::GetFileInformationByHandle(own, &file))
             return refusal(sh::DescriptorHashOutcome::failed, static_cast<int>(::GetLastError()));
         const std::uint64_t index = (std::uint64_t{file.nFileIndexHigh} << 32) | file.nFileIndexLow;
-        if (index != expected_object_id)
+        if (!sh::same_listed_object(index, file.dwVolumeSerialNumber, expected_object_id, expected_object_dev))
             return refusal(sh::DescriptorHashOutcome::descriptor_reused);
     }
     return std::nullopt;
@@ -505,9 +507,10 @@ constexpr std::size_t kMaxNameUnits = 32768;
     const detail::ReopenedFile reopened =
         detail::reopen_descriptor_file(request.pid, request.start_token, request.descriptor, stop_at);
     if (reopened.outcome != sh::DescriptorHashOutcome::ok)
-        return refusal(reopened.outcome, static_cast<int>(reopened.win32));
+        return refusal(sh::identity_change_first(reopened.outcome, request.expected_object_id),
+                       static_cast<int>(reopened.win32));
     const HANDLE own = reopened.file.get();
-    if (auto refused = refuse_own_handle(own, request.expected_object_id))
+    if (auto refused = refuse_own_handle(own, request.expected_object_id, request.expected_object_dev))
         return *refused;
 
     g_action_cache.adopt(request.action_token);

@@ -172,6 +172,20 @@ inline constexpr std::size_t kIndexNumber = 0, kSize = 8;
     return answer.size() == fi::kSize ? detail::load_at<std::uint64_t>(answer, fi::kIndexNumber) : 0;
 }
 
+/// FILE_FS_VOLUME_INFORMATION (FileFsVolumeInformation, class 1): the creation time, then the 4-byte volume
+/// serial, then the label's length and the label. The fixed part is what is read; a longer label makes the
+/// call answer a buffer overflow with the fixed part filled.
+namespace file_fs_volume_information {
+inline constexpr std::size_t kSerial = 8, kFixedSize = 12;
+} // namespace file_fs_volume_information
+
+/// The volume serial in a FileFsVolumeInformation answer, decoded from the bytes the call RETURNED: 0 for an
+/// answer shorter than the fixed part, which reads as "no volume".
+[[nodiscard]] inline std::uint64_t decode_volume_serial(std::span<const unsigned char> answer) noexcept {
+    namespace fv = file_fs_volume_information;
+    return answer.size() >= fv::kFixedSize ? detail::load_at<std::uint32_t>(answer, fv::kSerial) : 0;
+}
+
 /// What the queries on one duplicated handle answered: each query's raw NTSTATUS and its Win32
 /// code. The name is asked for only when the type query answered. A query not made reads as failed.
 struct WinFileFacts {
@@ -188,6 +202,7 @@ struct WinFileFacts {
     std::uint32_t name_win32{0};
     std::u16string name{}; ///< owned: it outlives the probe that read it
     std::uint64_t file_id{0}; ///< a disk file's file index (class 6); 0 when not asked, refused or short
+    std::uint64_t volume_serial{0}; ///< the volume's serial (class 1); 0 when not asked, refused or short
 };
 
 /// The kind from numbers only, never from the name. A socket is the named-pipe device type whose
@@ -269,8 +284,10 @@ inline OpenDescriptor settle_windows_row(std::uint64_t number, const WinFileFact
     if (row.kind == DescriptorKind::file || row.kind == DescriptorKind::directory)
         row.link_state =
             facts.delete_pending || facts.links == 0 ? LinkState::unlinked : LinkState::linked;
-    if (row.kind == DescriptorKind::file)
+    if (row.kind == DescriptorKind::file) {
         row.object_id = facts.file_id;
+        row.object_dev = facts.volume_serial;
+    }
 
     bool oversized = facts.name_status == kNtBufferOverflow ||
                      facts.name_status == kNtBufferTooSmall ||

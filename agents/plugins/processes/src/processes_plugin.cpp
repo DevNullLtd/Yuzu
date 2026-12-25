@@ -1041,6 +1041,7 @@ private:
                     request.start_token = process.start_token;
                     request.descriptor = descriptor.number;
                     request.expected_object_id = descriptor.object_id;
+                    request.expected_object_dev = descriptor.object_dev;
                     request.max_bytes = max_bytes;
                     request.action_token = action_token;
                     return yuzu::agent::hash_open_descriptor(request, deadline);

@@ -44,7 +44,7 @@ constexpr std::uint32_t kAllBits = kStatxType | kStatxNlink | kStatxIno;
 
 LinuxFdStat stat_of(std::uint16_t mode, std::uint64_t ino, std::uint32_t nlink = 1,
                     std::uint32_t mask = kAllBits) {
-    return {.err = 0, .mask = mask, .mode = mode, .ino = ino, .nlink = nlink};
+    return {.err = 0, .mask = mask, .mode = mode, .ino = ino, .dev = 70, .nlink = nlink};
 }
 
 LinuxFdStat stat_error(int err) { return {.err = err}; }
@@ -154,6 +154,7 @@ TEST_CASE("linux descriptors: a clean walk returns every row with its kind, name
     CHECK(row_of(p, 3).kind == DescriptorKind::file);
     CHECK(*row_of(p, 3).name == "/etc/hosts");
     CHECK(row_of(p, 3).object_id == 11);
+    CHECK(row_of(p, 3).object_dev == 70);
     CHECK(row_of(p, 3).link_state == LinkState::linked);
     CHECK(row_of(p, 4).kind == DescriptorKind::pipe);
     CHECK(row_of(p, 5).kind == DescriptorKind::device);

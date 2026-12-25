@@ -347,6 +347,16 @@ TEST_CASE("file index: the 8 returned bytes are the index, anything else is none
     CHECK(decode_file_index(zero) == 0);
 }
 
+TEST_CASE("volume serial: the 4 bytes after the creation time, from the returned bytes only",
+          "[open_descriptors][agent]") {
+    std::vector<unsigned char> buffer(64, 0);
+    put<std::uint32_t>(buffer, file_fs_volume_information::kSerial, 0xA1B2C3D4u);
+    CHECK(decode_volume_serial(std::span{buffer}.first(file_fs_volume_information::kFixedSize)) == 0xA1B2C3D4u);
+    CHECK(decode_volume_serial(buffer) == 0xA1B2C3D4u); // a label after the fixed part
+    CHECK(decode_volume_serial(std::span{buffer}.first(file_fs_volume_information::kFixedSize - 1)) == 0);
+    CHECK(decode_volume_serial({}) == 0);
+}
+
 TEST_CASE("object name: a string that does not lie inside the answer is rejected",
           "[open_descriptors][agent]") {
     std::u16string out = u"kept";
@@ -407,7 +417,9 @@ TEST_CASE("link state is a file's or a directory's, and the object id is a disk 
     CHECK(settle(f).row.object_id == 0); // no index answered
 
     f.file_id = 0x0001000000001234ull;
+    f.volume_serial = 0xA1B2C3D4u;
     CHECK(settle(f).row.object_id == 0x0001000000001234ull);
+    CHECK(settle(f).row.object_dev == 0xA1B2C3D4u);
     // The index is a regular file's alone: a directory, a pipe, a socket and a device carry none even when facts
     // hold one.
     auto directory = facts_of(kWinDevDisk);
@@ -417,7 +429,9 @@ TEST_CASE("link state is a file's or a directory's, and the object id is a disk 
     auto device = facts_of(kWinDevDisk, kNtInvalidDeviceRequest);
     for (auto* other : {&directory, &pipe, &sock, &device}) {
         other->file_id = 0x0001000000001234ull;
+        other->volume_serial = 0xA1B2C3D4u;
         CHECK(settle(*other).row.object_id == 0);
+        CHECK(settle(*other).row.object_dev == 0);
     }
 }
 

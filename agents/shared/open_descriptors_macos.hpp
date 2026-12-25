@@ -54,6 +54,7 @@ struct MacVnodeFd {
     std::uint32_t mode{0};
     std::uint32_t nlink{0};
     std::uint64_t ino{0};
+    std::uint64_t dev{0};
     bool path_full{false}; ///< the path buffer filled
     std::string path;
 };
@@ -178,6 +179,7 @@ inline ProcessDescriptors assemble_macos_descriptors(std::uint32_t pid, const Ma
                 break;
             row.kind = kind_of_mode(v.mode);
             row.object_id = v.ino;
+            row.object_dev = v.dev;
             row.link_state = v.nlink == 0 ? LinkState::unlinked : LinkState::linked;
             if (v.path_full) {
                 row.name = std::unexpected(FieldCause::oversized);

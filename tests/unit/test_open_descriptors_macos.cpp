@@ -42,7 +42,7 @@ struct FakeMac {
     FakeMac& vnode(std::uint32_t fd, std::string path, std::uint32_t mode = kRegular,
                    std::uint64_t ino = 0, std::uint32_t nlink = 1) {
         entries.push_back({fd, kMacFdVnode});
-        vnodes[fd] = {.mode = mode, .nlink = nlink, .ino = ino != 0 ? ino : 100 + fd, .path = std::move(path)};
+        vnodes[fd] = {.mode = mode, .nlink = nlink, .ino = ino != 0 ? ino : 100 + fd, .dev = 21, .path = std::move(path)};
         return *this;
     }
     FakeMac& pipe(std::uint32_t fd, std::uint64_t handle) {
@@ -128,6 +128,7 @@ TEST_CASE("macos descriptors: a clean walk returns every row with its kind, name
     CHECK(row_of(p, 3).kind == DescriptorKind::file);
     CHECK(*row_of(p, 3).name == "/etc/hosts");
     CHECK(row_of(p, 3).object_id == 11);
+    CHECK(row_of(p, 3).object_dev == 21);
     CHECK(row_of(p, 3).link_state == LinkState::linked);
     CHECK(row_of(p, 4).kind == DescriptorKind::directory);
     CHECK(row_of(p, 5).kind == DescriptorKind::device);
