@@ -6884,7 +6884,7 @@ TEST_CASE("#10432/#10476/#10475 valve spent by AGE through the engine: the push 
 }
 
 // #10476: the same age bound through the engine in the two other held states the ledger tests
-// name - a compensating wedge and a Recovered entry. (The retained hung wedge is the test above.)
+// name - a compensating wedge and a Recovered entry. (The retained hung wedge is the `[10475]` test above.)
 TEST_CASE("#10476 valve spent by AGE through the engine while a compensating teardown is "
           "outstanding: the push 270 s after the application opened is a Reapply and an age force; "
           "the generation stays held",

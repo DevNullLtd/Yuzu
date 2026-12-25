@@ -1703,7 +1703,8 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): a Committed-only hold is never 
     SECTION("delta carry: the carried wedge's age and count restart with the new application") {
         // Owner ruling 120 (2026-12-23): a delta application that carries an omitted wedge
         // starts a NEW application, so a wedge carried across successive deltas never reaches
-        // the age bound. Accepted, not a defect; the server's own repeat pushes are full pushes.
+        // the age bound. Accepted, not a defect; the server's own repeat pushes are full pushes,
+        // so only an operator or MCP merge push (full_sync=false) can keep restarting the budget.
         Rig5459 f;
         f.ledger.set_clock_for_test([&now] { return now; });
         auto w = f.wedge("r1", "/a");
@@ -1717,7 +1718,7 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): a Committed-only hold is never 
         f.open_delta({"r2"}); // omits r1: its retained wedge is carried
         REQUIRE(f.ledger.failed_receipt_count_for_test() == 1);
         CHECK(f.ledger.wedge_suppress_count_for_test() == 0); // the count restarted
-        CHECK(f.retry() == RD::Suppress); // age restarted: the old opening was 1 ns short of the bound
+        CHECK(f.retry() == RD::Suppress); // young either way; the later steps prove the restart
         CHECK_FALSE(f.ledger.last_valve_force().has_value());
 
         now += kWedgeSuppressMaxAge - std::chrono::nanoseconds{1};
