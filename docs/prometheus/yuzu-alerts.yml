@@ -10473,8 +10473,9 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
   - name: yuzu-outbound
     # Outbound request engine (docs/outbound-runbook.md, "Alerts and what to do"). A request that
-    # ends `dead` or `expired` is never sent again (there is no replay), and a `needs_resolution`
-    # request waits for a person, so these rules exist to make sure a person looks.
+    # ends `dead` or `expired` is never sent again by itself (an operator can replay a `dead` one),
+    # and a `needs_resolution` request waits for a person, so these rules exist to make sure a
+    # person looks.
     # The requests counter is pre-seeded at 0 for every state, so `increase` is right across a
     # restart; an event in the first scrape interval after a restart is not seen (the first sample
     # after a restart is the baseline). The state-based rules (age, depth, owed) have no such gap.
@@ -10627,7 +10628,10 @@ groups:
         # counts only due, unexpired work, so a paused connection or an authentication hold does
         # not raise it. A request held back by its ordering key is due and does raise it, until the
         # key is released or the waiting request expires (a keyed dead request holds its key until
-        # an operator cancels it).
+        # an operator cancels it). A retry_wait request that still owes its outcome audit row is
+        # due and counts too, although the claim skips it until the row is stored, so an audit
+        # store outage can fire this alert with that as the only cause (YuzuOutboundAuditOwedStale
+        # fires beside it and names it).
         expr: |
           max by (job) (yuzu_server_outbound_oldest_due_age_seconds) > 300
           and on (job)
@@ -10643,6 +10647,10 @@ groups:
             YuzuLeaderNoLeader first, then the server log for the sender. If the leader and the
             sender are healthy, look for a request held back by its ordering key (blocked_by on the
             single get): a dead request that has an ordering key holds its key until it is cancelled.
+            A retry_wait request that owes its outcome audit row is due but is not claimed until
+            the row is stored (audit_pending on its single get, and YuzuOutboundAuditOwedStale);
+            see "An owed audit row is holding retries" in the runbook,
+            outbound-runbook.md#an-owed-audit-row-is-holding-retries.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundAuditOwed

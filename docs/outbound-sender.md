@@ -377,8 +377,15 @@ the next pass. The second row has the same attempt number and `reconciled=true`,
 tell. Making it exactly once would need the audit store and the request store in one transaction,
 which they are not. A request whose stored columns cannot be built into a row (no reason, a state
 with no outcome, a row the checked parser refuses) is counted as skipped and left alone: it is never
-deleted and its flag is never cleared. A request that was given back for a denial writes its outcome
-row through the same path, so its row reads `outbound.request.outcome` with the state `dead`.
+deleted and its flag is never cleared. Only a hand edit of the database or a restore that breaks the
+schema makes such a request, and each one stays among the first rows of its page on every pass: 100
+or more of them stop the reconciler storing any other owed row, so the owed `retry_wait` requests
+are held until they expire. The reconciler's warning names a request whose stored columns give no
+outcome to record. A row the checked parser refuses shows in
+`yuzu_server_outbound_audit_reconciled_total{result="skipped"}`, the owed-row gauges and the store's
+error log, none of which names the request. A request that was given back for a denial writes its
+outcome row through the same path, so its row reads `outbound.request.outcome` with the state
+`dead`.
 
 **A request that owes its row is not retried until the row is stored.** The claim statement skips a
 `retry_wait` request whose `audit_owed` flag is set. The row is stored by the sender's own write, by
@@ -408,7 +415,9 @@ row that could be built. No statement of the store leaves a pending request owed
 changes and the replay do not match a request that owes its row), so this applies only to a row set
 that way by hand or restored with the flag set. Such a request is claimed, and the later
 attempt's settle replaces the earlier attempt's stored outcome, so the earlier attempt gets no row of
-its own (the reconciler reports a `pending` request that owes a row as `skipped`).
+its own (the reconciler reports a `pending` request that owes a row as `skipped`). The request
+clears itself at that claim or at its expiry, with nothing to do to it, and a cancel of it answers
+`503` until then.
 
 ## Recovery
 

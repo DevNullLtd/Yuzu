@@ -2607,8 +2607,9 @@ void OutboundRequestStore::refresh_due_gauge() const {
         count_degrade(metrics_, kReasonPoolTimeout);
         return;
     }
-    // The same due test as the claim. Every row counted has next_attempt_at <= now(), so the age
-    // is never negative; no row gives NULL, read as 0.
+    // The due test of the claim, without its owed-row exclusion: a `retry_wait` request that
+    // still owes its outcome audit row is counted although the claim skips it. Every row counted
+    // has next_attempt_at <= now(), so the age is never negative; no row gives NULL, read as 0.
     const pg::PgResult res = pg::exec_params(
         lease.get(),
         "SELECT COALESCE(floor(EXTRACT(EPOCH FROM (now() - min(next_attempt_at))))::bigint, 0) "

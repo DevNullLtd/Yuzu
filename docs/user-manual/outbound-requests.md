@@ -123,7 +123,9 @@ was given, never its value.
   key wait as well, and show it as their `blocked_by`. Nothing is sent twice. The alert
   `YuzuOutboundAuditOwedStale` fires once the oldest owed row has been waiting for more than 5
   minutes for a further 5 minutes, so about 10 minutes after the row was first owed (see the [operator
-  runbook](../outbound-runbook.md#an-owed-audit-row-is-holding-retries)).
+  runbook](../outbound-runbook.md#an-owed-audit-row-is-holding-retries)). So while the audit store
+  is down, a request that needs a retry and whose outcome row could not be stored is not retried,
+  and it ends `expired` if the outage outlasts its lifetime.
 - A request in `needs_resolution` holds a queue slot until you act. Nothing resolves it automatically.
   A request in `needs_resolution` or `dead` with an ordering key also holds the later requests of its key.
 - A cancelled, abandoned, dead or expired request keeps its caller key; use a new key to send the
