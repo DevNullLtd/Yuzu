@@ -27997,6 +27997,8 @@ private:
                         ops.guards = guaranteed_state_store_.get();
                         ops.actor_fn = [&actor]() -> std::optional<std::string> { return actor; };
                         ops.attempt_fn = std::move(attempt);
+                        // A call that replaces the members must carry if_match.
+                        ops.members_need_precondition = true;
                         return mode == guardian::BaselineWriteMode::Create
                                    ? guardian::create_baseline(ops, input)
                                    : guardian::update_baseline(ops, baseline_id, input);

@@ -3285,10 +3285,10 @@ TEST_CASE("baseline create (fragment): a store degraded after open shows the raw
     CHECK(h.baseline_mutations == 0);
 }
 
-TEST_CASE("baseline create (fragment): members failing after the row is written leaves a member-less draft",
+TEST_CASE("baseline create (fragment): members failing leave no Baseline and write no audit row",
           "[pg][guardian_routes][baseline][create][partial][characterization]") {
-    // As it stands: the Baseline row persists, the banner says so, and NO audit row is written for
-    // the row that now exists.
+    // One transaction: the Baseline row goes with its members, so a member failure leaves nothing
+    // behind and the same form can be sent again.
     Harness h;
     h.seed_guard("g1", "GuardOne");
     drop_member_table(h);
@@ -3296,13 +3296,81 @@ TEST_CASE("baseline create (fragment): members failing after the row is written 
     auto res = post_form(h, std::string(kBaselinesPath) + "?name=BL1&guards=GuardOne");
     REQUIRE(res != nullptr);
     CHECK(res->status == 200);
-    CHECK(has(res->body, "<div class=\"gs-error-banner gs-banner err\">"
-                         "Baseline created, but adding Guards failed: "));
+    CHECK(has(res->body, "<div class=\"gs-error-banner gs-banner err\">Create failed: "));
+    CHECK_FALSE(has(res->body, "Baseline created"));
     CHECK(res->get_header_value("HX-Trigger").empty());
-    auto bl = h.baseline_named("BL1");
-    REQUIRE(bl.has_value());
-    CHECK(bl->lifecycle == kBaselineDraft);
+    CHECK_FALSE(h.baseline_named("BL1").has_value());
     CHECK(h.audit_log.empty());
+    CHECK(h.baseline_mutations == 0);
+}
+
+TEST_CASE("baseline create (fragment): a refused commit says the outcome is not confirmed",
+          "[pg][guardian_routes][baseline][create][partial]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    yuzu::test::install_baseline_commit_fault(h.bl_db_pg->dsn(), "INSERT");
+    auto res = post_form(h, std::string(kBaselinesPath) + "?name=BL1&guards=GuardOne");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(has(res->body, "Create failed: the outcome is not confirmed. Check the Baselines list to "
+                         "see whether it was created before trying again."));
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    CHECK(h.audit_log.empty());
+    CHECK(h.baseline_mutations == 0);
+}
+
+TEST_CASE("baseline create (fragment): the stored name is the trimmed one",
+          "[pg][guardian_routes][baseline][create][name]") {
+    Harness h;
+    auto res = post_form(h, std::string(kBaselinesPath) + "?name=++Padded++");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    auto bl = h.baseline_named("Padded");
+    REQUIRE(bl.has_value());
+    CHECK(bl->name == "Padded");
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].detail == "Padded (members=0, draft)");
+    CHECK(res->body == created_card("Padded", 0) + baselines_oob(h));
+
+    // The same name with different padding is the same name.
+    h.audit_log.clear();
+    auto again = post_form(h, std::string(kBaselinesPath) + "?name=Padded+");
+    REQUIRE(again != nullptr);
+    CHECK(again->body == form_banner("Create failed: baseline name 'Padded' already exists") +
+                             create_form_body(h));
+    CHECK(h.baselines->list_baselines().size() == 1);
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("baseline create (fragment): names the REST and MCP twins refuse are refused here too",
+          "[pg][guardian_routes][baseline][create][name]") {
+    Harness h;
+    struct Case {
+        std::string query_name;
+        std::string message;
+    };
+    const std::vector<Case> cases{
+        {"+++", "name must not be blank"},
+        {"Core%09x", "name must not contain control characters"},
+        {"Core%0A", "name must not contain control characters"},
+        {"Co%7Fre", "name must not contain control characters"},
+        {"%FF%FE", "name must be valid UTF-8"},
+        {std::string(201, 'n'), "name must be 1 to 200 bytes"},
+        {"+" + std::string(201, 'n') + "+", "name must be 1 to 200 bytes"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.message);
+        auto res = post_form(h, std::string(kBaselinesPath) + "?name=" + c.query_name);
+        REQUIRE(res != nullptr);
+        CHECK(res->body == form_banner(c.message) + create_form_body(h));
+        CHECK(res->get_header_value("HX-Trigger").empty());
+    }
+    CHECK(h.baselines->list_baselines().empty());
+    CHECK(h.audit_log.empty());
+    // 200 bytes after trimming is accepted.
+    auto ok = post_form(h, std::string(kBaselinesPath) + "?name=+" + std::string(200, 'n') + "+");
+    REQUIRE(ok != nullptr);
+    CHECK(h.baseline_named(std::string(200, 'n')).has_value());
 }
 
 TEST_CASE("baseline create (fragment): a caller that stops resolving after validation creates nothing",
@@ -3514,6 +3582,32 @@ TEST_CASE("baseline update (fragment): renaming onto another Baseline's name is 
     CHECK(h.baselines->get_members("bl2") == std::vector<std::string>{"g1"}); // not reached
     CHECK(h.audit_log.empty());
     CHECK(h.baseline_mutations == 0);
+}
+
+TEST_CASE("baseline update (fragment): the name is trimmed and the shared name rules apply",
+          "[pg][guardian_routes][baseline][update][name]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "Taken", {});
+    h.seed_baseline("bl2", "Mine", {"g1"});
+    // Padding around the name is removed: the trimmed name is what is stored and audited.
+    auto ok = post_form(h, "/fragments/guardian/baseline/bl2?name=++Renamed++&guards=GuardOne");
+    REQUIRE(ok != nullptr);
+    CHECK(ok->get_header_value("HX-Trigger") == kSavedToast);
+    CHECK(h.baselines->get_baseline("bl2")->name == "Renamed");
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].detail == "Renamed (members=1)");
+    // Padding does not make a taken name a free one.
+    auto clash = post_form(h, "/fragments/guardian/baseline/bl2?name=+Taken&guards=GuardOne");
+    REQUIRE(clash != nullptr);
+    CHECK(clash->body == form_banner("Save failed: baseline name 'Taken' already exists") +
+                             edit_form_body(h, "bl2"));
+    // A control byte is refused with the same text the REST and MCP twins give.
+    auto ctrl = post_form(h, "/fragments/guardian/baseline/bl2?name=Re%09named&guards=GuardOne");
+    REQUIRE(ctrl != nullptr);
+    CHECK(ctrl->body ==
+          form_banner("name must not contain control characters") + edit_form_body(h, "bl2"));
+    CHECK(h.baselines->get_baseline("bl2")->name == "Renamed");
 }
 
 TEST_CASE("baseline update (fragment): a refused row write shows the store error and keeps the members",

@@ -579,26 +579,41 @@ TEST_CASE(
     CHECK(h.audit[1].detail == "store unavailable");
 }
 
-TEST_CASE("baseline REST create: members that cannot be saved leave the draft and name its id",
+TEST_CASE("baseline REST create: members that cannot be saved store no Baseline and can be retried",
           "[guardian][baseline_write][rest][pg]") {
     Harness h;
     h.seed_guard("g.a");
     h.bl_exec("DROP TABLE baseline_store.baseline_rules");
     auto r = h.create(json{{"name", "Core"}, {"member_rule_ids", {"g.a"}}});
+    // One transaction: the row went with its members, so this is the plain store fault.
     CHECK(r.status == 503);
-    // Repeating a create would be refused as a name conflict: no retry hint, and the remediation
-    // says to set the members with a PUT.
+    CHECK(r.body["error"]["retry_after_ms"] == 5000);
+    CHECK(message_of(r.body) == "Guardian Baseline store unavailable; nothing was changed");
+    CHECK(h.baseline_count() == 0);
+    CHECK(h.mutations == 0);
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].result == "attempted");
+    CHECK(h.audit[1].result == "failure");
+    CHECK(h.audit[1].detail == "store unavailable");
+}
+
+TEST_CASE("baseline REST create: a create whose outcome is not confirmed says to list first",
+          "[guardian][baseline_write][rest][pg][fault]") {
+    Harness h;
+    h.seed_guard("g.a");
+    h.audit_fail_results.clear();
+    yuzu::test::install_baseline_commit_fault(h.bl_db->dsn(), "INSERT");
+    auto r = h.create(json{{"name", "Core"}, {"member_rule_ids", {"g.a"}}});
+    CHECK(r.status == 503);
+    CHECK(message_of(r.body) ==
+          "the outcome is not confirmed; list the Baselines before repeating");
     CHECK(r.body["error"]["retry_after_ms"].is_null());
-    CHECK(r.body["error"]["remediation"].get<std::string>().find("PUT /api/v1/guaranteed-state/"
-                                                                 "baselines/") !=
-          std::string::npos);
-    auto all = h.baselines->list_baselines();
-    REQUIRE(all.size() == 1);
-    CHECK(message_of(r.body).find(all[0].baseline_id) != std::string::npos);
+    CHECK(r.body["error"]["remediation"].get<std::string>().find(
+              "GET /api/v1/guaranteed-state/baselines and look for the name") != std::string::npos);
+    CHECK(h.mutations == 0);
     REQUIRE(h.audit.size() == 2);
     CHECK(h.audit[1].result == "failure");
-    CHECK(h.audit[1].target_id == all[0].baseline_id);
-    CHECK(h.audit[1].detail == "created without members");
+    CHECK(h.audit[1].detail == "outcome unconfirmed");
 }
 
 // ── update ──────────────────────────────────────────────────────────────────────────────────────
@@ -645,12 +660,14 @@ TEST_CASE("baseline REST update: a present member list replaces the set, an empt
     h.seed_guard("g.c");
     const auto id = h.seed_baseline("B", {"g.a", "g.b"});
 
-    auto replaced = h.update(id, json{{"member_rule_ids", {"g.c"}}});
+    auto replaced =
+        h.update(id, json{{"member_rule_ids", {"g.c"}}}, {{"If-Match", h.token_of(id)}});
     REQUIRE(replaced.status == 200);
     CHECK(replaced.body["data"]["member_rule_ids"] == json::array({"g.c"}));
     CHECK(replaced.body["data"]["name"] == "B"); // the name was not sent and is kept
 
-    auto cleared = h.update(id, json{{"member_rule_ids", json::array()}});
+    auto cleared =
+        h.update(id, json{{"member_rule_ids", json::array()}}, {{"If-Match", h.token_of(id)}});
     REQUIRE(cleared.status == 200);
     CHECK(cleared.body["data"]["member_rule_ids"] == json::array());
     auto members = h.baselines->get_members_checked(id);
@@ -718,13 +735,15 @@ TEST_CASE("baseline REST update: unknown rule ids and a taken name change nothin
     h.seed_baseline("Taken");
     const auto id = h.seed_baseline("Mine", {"g.a"});
 
-    auto bad = h.update(id, json{{"name", "Renamed"}, {"member_rule_ids", {"g.a", "ghost"}}});
+    auto bad = h.update(id, json{{"name", "Renamed"}, {"member_rule_ids", {"g.a", "ghost"}}},
+                        {{"If-Match", h.token_of(id)}});
     CHECK(bad.status == 400);
     CHECK(message_of(bad.body).find("ghost") != std::string::npos);
     CHECK(h.baselines->get_baseline(id)->name == "Mine");
 
     h.audit.clear();
-    auto taken = h.update(id, json{{"name", "Taken"}, {"member_rule_ids", json::array()}});
+    auto taken = h.update(id, json{{"name", "Taken"}, {"member_rule_ids", json::array()}},
+                          {{"If-Match", h.token_of(id)}});
     CHECK(taken.status == 409);
     CHECK(h.baselines->get_baseline(id)->name == "Mine");
     // The members were not touched by the refused rename.
@@ -751,7 +770,8 @@ TEST_CASE("baseline REST update: a deployed Baseline stays deployed and needs a 
     CHECK(renamed.body["data"]["members_changed_since_deploy"] == false);
     CHECK(renamed.body["data"]["redeploy_required"] == false);
 
-    auto changed = h.update(id, json{{"member_rule_ids", {"g.a", "g.b"}}});
+    auto changed =
+        h.update(id, json{{"member_rule_ids", {"g.a", "g.b"}}}, {{"If-Match", h.token_of(id)}});
     REQUIRE(changed.status == 200);
     CHECK(changed.body["data"]["lifecycle"] == "deployed");
     CHECK(changed.body["data"]["members_changed_since_deploy"] == true);
@@ -774,7 +794,8 @@ TEST_CASE("baseline REST update: an attempted row that cannot be stored changes 
     h.seed_guard("g.a");
     const auto id = h.seed_baseline("B", {"g.a"});
     h.audit_fail_results = {"attempted"};
-    auto r = h.update(id, json{{"name", "Changed"}, {"member_rule_ids", json::array()}});
+    auto r = h.update(id, json{{"name", "Changed"}, {"member_rule_ids", json::array()}},
+                      {{"If-Match", h.token_of(id)}});
     CHECK(r.status == 503);
     CHECK(r.audit_failed_header);
     CHECK(r.body["error"]["retry_after_ms"] == 5000);
@@ -837,7 +858,8 @@ TEST_CASE("baseline REST update: members that cannot be replaced roll the whole 
     h.seed_guard("g.a");
     const auto id = h.seed_baseline("B");
     h.bl_exec("DROP TABLE baseline_store.baseline_rules");
-    auto r = h.update(id, json{{"name", "Renamed"}, {"member_rule_ids", {"g.a"}}});
+    auto r = h.update(id, json{{"name", "Renamed"}, {"member_rule_ids", {"g.a"}}},
+                      {{"If-Match", h.token_of(id)}});
     CHECK(r.status == 503);
     CHECK(r.body["error"]["retry_after_ms"] == 5000);
     CHECK(h.baselines->get_baseline(id)->name == "B"); // nothing is half applied
@@ -1353,7 +1375,7 @@ TEST_CASE("baseline REST update: replacing the members of a deployed Baseline do
     REQUIRE(h.baselines->mark_deployed(id, R"(["g.a"])", "carol").has_value());
     const auto before = h.baselines->get_baseline(id);
     const auto generation_before = h.generation();
-    auto r = h.update(id, json{{"member_rule_ids", {"g.b"}}});
+    auto r = h.update(id, json{{"member_rule_ids", {"g.b"}}}, {{"If-Match", h.token_of(id)}});
     REQUIRE(r.status == 200);
     const auto after = h.baselines->get_baseline(id);
     CHECK(after->lifecycle == before->lifecycle);
@@ -1393,7 +1415,8 @@ TEST_CASE("baseline REST update: a row deleted during the request is a 404 and n
         REQUIRE(h.baselines->delete_baseline(id).has_value());
         h.after_attempt = nullptr;
     };
-    auto r = h.update(id, json{{"name", "C"}, {"member_rule_ids", {"g.a"}}});
+    auto r = h.update(id, json{{"name", "C"}, {"member_rule_ids", {"g.a"}}},
+                      {{"If-Match", h.token_of(id)}});
     CHECK(r.status == 404);
     CHECK(h.baseline_count() == 0);
     REQUIRE(h.audit.size() == 2);
@@ -1431,10 +1454,10 @@ TEST_CASE("baseline REST writes: a name with a control byte or only spaces is re
     }
     CHECK(h.baseline_count() == 1);
     CHECK(h.baselines->get_baseline(id)->name == "B");
-    // Leading and trailing spaces around a visible character are stored as sent.
+    // Leading and trailing spaces are removed: the trimmed name is stored.
     auto kept = h.create(json{{"name", " padded "}});
     REQUIRE(kept.status == 201);
-    CHECK(kept.body["data"]["name"] == " padded ");
+    CHECK(kept.body["data"]["name"] == "padded");
 }
 
 TEST_CASE("baseline REST create: unknown rule ids beyond ten are counted, not all listed",
@@ -1450,5 +1473,138 @@ TEST_CASE("baseline REST create: unknown rule ids beyond ten are counted, not al
     CHECK(msg.find("u109") != std::string::npos);
     CHECK(msg.find("u110") == std::string::npos);
     CHECK(msg.find("and 3 more") != std::string::npos);
+    CHECK(h.baseline_count() == 0);
+}
+
+// ── If-Match is required when members are sent ──────────────────────────────────────────────────
+
+TEST_CASE("baseline REST update: member_rule_ids without If-Match is a 428 that changes nothing",
+          "[guardian][baseline_write][rest][ifmatch][pg]") {
+    Harness h;
+    h.seed_guard("g.a");
+    h.seed_guard("g.b");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    const auto before = h.token_of(id);
+    for (const json& body :
+         {json{{"member_rule_ids", {"g.b"}}}, json{{"member_rule_ids", json::array()}},
+          json{{"name", "Renamed"}, {"member_rule_ids", {"g.b"}}}}) {
+        INFO(body.dump());
+        h.audit.clear();
+        auto r = h.update(id, body);
+        CHECK(r.status == 428);
+        REQUIRE(r.body.contains("error"));
+        CHECK(r.body["error"]["code"] == 428);
+        CHECK(message_of(r.body) == "If-Match is required when member_rule_ids is sent");
+        CHECK(r.body["error"]["retry_after_ms"].is_null());
+        const auto remediation = r.body["error"]["remediation"].get<std::string>();
+        CHECK(remediation.find("GET /api/v1/guaranteed-state/baselines/{baseline_id}") !=
+              std::string::npos);
+        CHECK(remediation.find("updated_at") != std::string::npos);
+        // Decided before the attempted row, like the other refusals of the request itself.
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(h.audit[0].detail == "precondition required");
+        CHECK(h.audit[0].target_id == id);
+    }
+    CHECK(h.token_of(id) == before); // nothing was written
+    CHECK(h.baselines->get_baseline(id)->name == "B");
+    CHECK(h.baselines->get_members(id) == std::vector<std::string>{"g.a"});
+    CHECK(h.mutations == 0);
+}
+
+TEST_CASE(
+    "baseline REST update: a name or description alone may omit If-Match, members with it pass",
+    "[guardian][baseline_write][rest][ifmatch][pg]") {
+    Harness h;
+    h.seed_guard("g.a");
+    h.seed_guard("g.b");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    CHECK(h.update(id, json{{"name", "B2"}}).status == 200);
+    CHECK(h.update(id, json{{"description", "d"}}).status == 200);
+    auto r = h.update(id, json{{"member_rule_ids", {"g.b"}}}, {{"If-Match", h.token_of(id)}});
+    REQUIRE(r.status == 200);
+    CHECK(r.body["data"]["member_rule_ids"] == json::array({"g.b"}));
+    // A POST has no precondition: members are accepted and an If-Match header is ignored.
+    auto c =
+        h.send("POST", kBaselines, json{{"name", "Fresh"}, {"member_rule_ids", {"g.a"}}}.dump(),
+               {{"If-Match", "\"1\""}});
+    CHECK(c.status == 201);
+}
+
+TEST_CASE("baseline REST update: a malformed If-Match with members stays a 400, a stale one a 412",
+          "[guardian][baseline_write][rest][ifmatch][pg]") {
+    Harness h;
+    h.seed_guard("g.a");
+    const auto id = h.seed_baseline("B");
+    auto bad = h.update(id, json{{"member_rule_ids", {"g.a"}}}, {{"If-Match", "*"}});
+    CHECK(bad.status == 400);
+    auto stale = h.update(id, json{{"member_rule_ids", {"g.a"}}}, {{"If-Match", "1"}});
+    CHECK(stale.status == 412);
+    CHECK(h.baselines->get_members(id).empty());
+}
+
+// ── names are trimmed and checked by the shared operation ───────────────────────────────────────
+
+TEST_CASE("baseline REST names: surrounding spaces are removed and the trimmed name is what counts",
+          "[guardian][baseline_write][rest][name][pg]") {
+    Harness h;
+    auto created = h.create(json{{"name", "  Core  "}});
+    REQUIRE(created.status == 201);
+    CHECK(created.body["data"]["name"] == "Core");
+    const auto id = created.body["data"]["baseline_id"].get<std::string>();
+    CHECK(h.baselines->get_baseline(id)->name == "Core");
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].detail == "name=Core"); // the attempted row names the stored name
+    CHECK(h.audit[1].detail.rfind("name=Core ", 0) == 0);
+
+    // Two names that differ only in padding are one name.
+    auto again = h.create(json{{"name", "Core "}});
+    CHECK(again.status == 409);
+    CHECK(h.baseline_count() == 1);
+    const auto other = h.seed_baseline("Other");
+    auto clash = h.update(other, json{{"name", " Core"}});
+    CHECK(clash.status == 409);
+    CHECK(h.baselines->get_baseline(other)->name == "Other");
+
+    // An update stores and reports the trimmed name too.
+    auto renamed = h.update(other, json{{"name", "  Renamed  "}});
+    REQUIRE(renamed.status == 200);
+    CHECK(renamed.body["data"]["name"] == "Renamed");
+    CHECK(h.baselines->get_baseline(other)->name == "Renamed");
+}
+
+TEST_CASE("baseline REST names: the 200-byte bound applies after trimming",
+          "[guardian][baseline_write][rest][name][pg]") {
+    Harness h;
+    auto fits = h.create(json{{"name", " " + std::string(200, 'a') + " "}});
+    REQUIRE(fits.status == 201);
+    CHECK(fits.body["data"]["name"] == std::string(200, 'a'));
+    auto over = h.create(json{{"name", " " + std::string(201, 'b') + " "}});
+    CHECK(over.status == 400);
+    CHECK(message_of(over.body) == "name must be 1 to 200 bytes");
+    CHECK(h.baseline_count() == 1);
+}
+
+TEST_CASE("baseline REST names: blank, control byte and a tab at the edge are refused",
+          "[guardian][baseline_write][rest][name][pg]") {
+    Harness h;
+    struct Case {
+        std::string name;
+        std::string message;
+    };
+    const std::vector<Case> cases{
+        {"   ", "name must not be blank"},
+        {"\tCore", "name must not contain control characters"},
+        {"Core\n", "name must not contain control characters"},
+        {"Co\x7f"
+         "re",
+         "name must not contain control characters"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.message);
+        auto r = h.create(json{{"name", c.name}});
+        CHECK(r.status == 400);
+        CHECK(message_of(r.body) == c.message);
+    }
     CHECK(h.baseline_count() == 0);
 }

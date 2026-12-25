@@ -15,8 +15,8 @@
 
 namespace yuzu::server::guardian {
 
-/// Bounds the twin surfaces enforce through `parse_baseline_write`. The dashboard form does not
-/// apply them.
+/// Bounds the twin surfaces enforce through `parse_baseline_write`. The dashboard form applies
+/// only the name bound (`normalise_baseline_name`, which every create and update runs).
 inline constexpr std::size_t kBaselineNameMaxBytes = 200;
 inline constexpr std::size_t kBaselineDescriptionMaxBytes = 2048;
 inline constexpr std::size_t kBaselineMemberIdsMax = 500;
@@ -52,9 +52,6 @@ enum class BaselineOpStatus {
     Conflict,
     /// A write was refused for any other reason. `error` is the store's text.
     StoreFailure,
-    /// The Baseline row was written but replacing its member set was not. The row stays as written;
-    /// `baseline_id` is set and `error` is the store's text.
-    MembersFailedAfterWrite,
     /// The actor hook returned no principal. Nothing was written.
     ActorUnavailable,
     /// The attempt hook reported that its audit row was not recorded. Nothing was written.
@@ -63,10 +60,15 @@ enum class BaselineOpStatus {
     /// it (compared against the row read for the operation, and again inside the first write's own
     /// statement). Nothing was written.
     PreconditionFailed,
-    /// An update's one transaction ended without reporting completion (its commit was not
-    /// confirmed), so the Baseline may or may not carry the change. `error` is the store's text,
-    /// `kBaselineOutcomeUnconfirmedPrefix` included. A caller reads the Baseline before it repeats.
+    /// A create's or an update's one transaction ended without reporting completion (its commit
+    /// was not confirmed), so the Baseline may or may not carry the change (a create: may or may
+    /// not exist). `error` is the store's text, `kBaselineOutcomeUnconfirmedPrefix` included. A
+    /// caller reads the Baseline (a create: lists the Baselines) before it repeats.
     OutcomeUnconfirmed,
+    /// An update that replaces the member set carried no `expected_updated_at`, and the caller
+    /// asked for one to be required (`BaselineOpsDeps::members_need_precondition`). Nothing was
+    /// written.
+    PreconditionRequired,
 };
 
 /// What the caller asks a create or an update to write. `member_rule_ids` present means "replace
@@ -85,13 +87,12 @@ struct BaselineWriteInput {
 struct BaselineOpResult {
     BaselineOpStatus status{BaselineOpStatus::Ok};
     /// Human-readable detail for every status but Ok. For Conflict, StoreFailure,
-    /// MembersFailedAfterWrite, MemberReadDegraded and ReadDegraded it is the store's own text,
-    /// unmodified.
+    /// MemberReadDegraded and ReadDegraded it is the store's own text, unmodified.
     std::string error;
     std::string baseline_id;
-    /// Create: the name written. Update: the name written, or the name the row held when the write
-    /// took it when the input had none. Deploy and delete: the name of the Baseline as read before
-    /// the write.
+    /// Create: the name written (the trimmed name). Update: the name written (the trimmed name), or
+    /// the name the row held when the write took it when the input had none. Deploy and delete: the
+    /// name of the Baseline as read before the write.
     std::string name;
     /// Update: the name the row held when the update's write took it, answered by that same
     /// transaction (empty for the others).
@@ -154,8 +155,6 @@ constexpr std::string_view baseline_op_status_name(BaselineOpStatus s) noexcept 
         return "conflict";
     case BaselineOpStatus::StoreFailure:
         return "store_failure";
-    case BaselineOpStatus::MembersFailedAfterWrite:
-        return "members_failed_after_write";
     case BaselineOpStatus::ActorUnavailable:
         return "actor_unavailable";
     case BaselineOpStatus::AuditRefused:
@@ -164,6 +163,8 @@ constexpr std::string_view baseline_op_status_name(BaselineOpStatus s) noexcept 
         return "precondition_failed";
     case BaselineOpStatus::OutcomeUnconfirmed:
         return "outcome_unconfirmed";
+    case BaselineOpStatus::PreconditionRequired:
+        return "precondition_required";
     }
     return "unknown";
 }

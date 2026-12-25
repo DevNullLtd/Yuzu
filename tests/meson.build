@@ -7556,6 +7556,14 @@ test('baseline store update_baseline test-only lexical gate',
   timeout: 30,
 )
 
+# A members-replacing Baseline update must carry the version token on the REST and MCP twins.
+test('baseline member precondition wiring lexical gate',
+  _python3_test,
+  args: [files('test_baseline_member_precondition_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # Runner-local CI telemetry contract: schema upgrades preserve history,
 # GitHub reruns remain distinct, and Meson suite durations/timeouts plus known
 # flake recoveries land in the persistent per-runner test-runs.db.

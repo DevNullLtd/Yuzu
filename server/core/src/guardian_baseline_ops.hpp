@@ -58,9 +58,19 @@ struct BaselineOpsDeps {
     std::function<std::optional<std::string>()> actor_fn;
     std::function<bool()> attempt_fn;
     std::function<std::expected<std::vector<std::string>, std::string>()> resolve_members;
+    /// An update whose input replaces the member set must carry `expected_updated_at`; without it
+    /// the update is `PreconditionRequired` and nothing is written. The REST and MCP twins set it
+    /// (a caller that replaces the whole member list says which version of the Baseline it read).
+    /// The dashboard leaves it false: its form carries the token itself when it has one. Ignored
+    /// by a create.
+    bool members_need_precondition{false};
 };
 
-/// Create a draft Baseline. The name is required and non-empty.
+/// Create a draft Baseline. The name is required; it is trimmed and checked by
+/// `normalise_baseline_name`, and the trimmed name is what is stored and reported. The row and its
+/// members are stored in ONE transaction (`BaselineStore::create_baseline_atomic`): a refused or
+/// failed create stores nothing. A transaction that ends without reporting completion is
+/// `OutcomeUnconfirmed`: the Baseline may exist.
 BaselineOpResult create_baseline(const BaselineOpsDeps& deps, const BaselineWriteInput& input);
 
 /// Update a Baseline's name, description and members. Writes only the columns of the update
@@ -72,9 +82,11 @@ BaselineOpResult create_baseline(const BaselineOpsDeps& deps, const BaselineWrit
 /// applied only if the Baseline still carries that `updated_at`: a stale token is
 /// `PreconditionFailed` and nothing is written. The write is ONE transaction (fields, compare and
 /// member replace together), so the compare also catches a change that lands after the read and
-/// covers the member replace; a failure whose cause is known rolls the whole update back and never
-/// yields `MembersFailedAfterWrite`. A transaction that ends without reporting completion is
-/// `OutcomeUnconfirmed`: the Baseline may carry the change.
+/// covers the member replace; a failure whose cause is known rolls the whole update back. A
+/// transaction that ends without reporting completion is `OutcomeUnconfirmed`: the Baseline may
+/// carry the change. A name in the input is trimmed and checked by `normalise_baseline_name` like a
+/// create's. With `deps.members_need_precondition` an input that replaces the members without
+/// `expected_updated_at` is `PreconditionRequired`.
 BaselineOpResult update_baseline(const BaselineOpsDeps& deps, const std::string& baseline_id,
                                  const BaselineWriteInput& input);
 
@@ -98,9 +110,18 @@ read_baseline_view(const BaselineOpsDeps& deps, const std::string& baseline_id);
 /// projection the REST and MCP twins share.
 nlohmann::ordered_json baseline_view_json(const BaselineView& view);
 
+/// The name rules every surface shares, applied by create_baseline and update_baseline (so the
+/// dashboard form is covered) and by `parse_baseline_write`: leading and trailing ASCII spaces
+/// (0x20 only) are removed, then the name must be 1 to kBaselineNameMaxBytes bytes of valid UTF-8
+/// with no byte below 0x20 or 0x7f, and not blank. Returns the trimmed name, which is the name that
+/// is stored, compared for uniqueness and reported. Text on refusal: "name must be 1 to 200 bytes"
+/// (empty, or over the bound after trimming), "name must not be blank" (only spaces), "name must
+/// not contain control characters", "name must be valid UTF-8". Other Unicode (invisible or
+/// direction-changing characters, other spaces) is accepted as sent. Idempotent.
+[[nodiscard]] std::expected<std::string, std::string> normalise_baseline_name(std::string_view raw);
+
 /// Pure parse and bounds check of a twin request body. Strict: an unknown field is refused.
-/// Fields: `name` (string, 1..kBaselineNameMaxBytes bytes, no ASCII control byte (below 0x20, or
-/// 0x7f), not made only of spaces), `description`
+/// Fields: `name` (string, checked and trimmed by `normalise_baseline_name`), `description`
 /// (string, at most kBaselineDescriptionMaxBytes bytes), `member_rule_ids` (array of at most
 /// kBaselineMemberIdsMax strings, each a valid rule id (`is_valid_rule_id`:
 /// [A-Za-z0-9._-]{1,kBaselineMemberIdMaxBytes}). Create
@@ -126,11 +147,12 @@ bool baseline_id_is_wellformed(std::string_view id) noexcept;
 enum class BaselineSurface { Rest, Mcp };
 
 /// How a twin refuses a create or an update that did not succeed. InvalidInput, NotFound,
-/// Conflict and PreconditionFailed refuse the request (REST 400, 404, 409, 412; MCP -32602).
-/// StoreFault (REST 503), ActorUnavailable (REST 500), MembersFailedAfterWrite (REST 503) and
-/// OutcomeUnconfirmed (REST 503) are faults (MCP -32603). Only a failure with `retryable` set
-/// carries retry advice (`retry_after_ms`): a StoreFault, where repeating the request as sent can
-/// succeed. OutcomeUnconfirmed carries none: the caller reads the Baseline first.
+/// Conflict, PreconditionFailed and PreconditionRequired refuse the request (REST 400, 404, 409,
+/// 412, 428; MCP -32602). StoreFault (REST 503), ActorUnavailable (the dashboard's session gone:
+/// the twins always have an actor) and OutcomeUnconfirmed (REST 503) are faults (MCP -32603). Only
+/// a failure with `retryable` set carries retry advice (`retry_after_ms`): a StoreFault, where
+/// repeating the request as sent can succeed. OutcomeUnconfirmed carries none: the caller reads the
+/// Baseline first.
 enum class BaselineFailureKind {
     InvalidInput,
     NotFound,
@@ -138,8 +160,8 @@ enum class BaselineFailureKind {
     PreconditionFailed,
     StoreFault,
     ActorUnavailable,
-    MembersFailedAfterWrite,
     OutcomeUnconfirmed,
+    PreconditionRequired,
 };
 
 /// A stable lower-case token for a kind, for logs and tests; "unknown" for a value past the last.
@@ -157,10 +179,10 @@ constexpr std::string_view baseline_failure_kind_name(BaselineFailureKind k) noe
         return "store_fault";
     case BaselineFailureKind::ActorUnavailable:
         return "actor_unavailable";
-    case BaselineFailureKind::MembersFailedAfterWrite:
-        return "members_failed_after_write";
     case BaselineFailureKind::OutcomeUnconfirmed:
         return "outcome_unconfirmed";
+    case BaselineFailureKind::PreconditionRequired:
+        return "precondition_required";
     }
     return "unknown";
 }

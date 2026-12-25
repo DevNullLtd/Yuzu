@@ -19,6 +19,10 @@
 //     and neither applies the MFA step-up the REST routes apply.
 //   * An update's absent `member_rule_ids` keeps the members and a present one replaces them;
 //     the dashboard form differs on purpose (there an absent guard list clears all members).
+//   * An update that sends `member_rule_ids` must carry `if_match` (the shared operation answers
+//     PreconditionRequired, -32602, before any audit row is spent on it); a name or description
+//     update may omit it. The dashboard form differs: it posts its own version token when it has
+//     one.
 //
 // Audit. Domain rows carry the REST twin's verbs (guaranteed_state.baseline.create / .update):
 // an `attempted` row is written by the operation's attempt hook after its reads and before its
@@ -324,7 +328,6 @@ Run run_baseline_write(const ToolCallContext& ctx, guardian_ops::BaselineWriteMo
     if (auto failure = guardian_ops::baseline_failure(guardian_ops::BaselineSurface::Mcp, mode,
                                                       request_target, result)) {
         if (failure->kind == guardian_ops::BaselineFailureKind::StoreFault ||
-            failure->kind == guardian_ops::BaselineFailureKind::MembersFailedAfterWrite ||
             failure->kind == guardian_ops::BaselineFailureKind::OutcomeUnconfirmed)
             spdlog::warn("{}: {} ({})", tool, guardian_ops::baseline_op_status_name(result.status),
                          ::yuzu::log_key_token(result.error));
@@ -376,8 +379,7 @@ constexpr std::string_view kReadBackRemediation =
 /// The -32603 kinds; every other failure kind is a caller or lookup refusal (-32602).
 bool is_internal_failure(guardian_ops::BaselineFailureKind k) {
     using Kind = guardian_ops::BaselineFailureKind;
-    return k == Kind::StoreFault || k == Kind::MembersFailedAfterWrite ||
-           k == Kind::ActorUnavailable || k == Kind::OutcomeUnconfirmed;
+    return k == Kind::StoreFault || k == Kind::ActorUnavailable || k == Kind::OutcomeUnconfirmed;
 }
 
 // ── create_guardian_baseline ──────────────────────────────────────────────────────────────
@@ -406,9 +408,18 @@ void handle_create_guardian_baseline(const ToolCallContext& ctx) {
                                      /*retry_after_ms=*/static_cast<long>(kMcpStoreFaultRetryMs),
                                      {}, run.audited));
         } else if (is_internal_failure(f.kind)) {
-            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves, or the Baseline was created without its members; resending as sent fails or repeats (set the members with update_guardian_baseline)
+            answer(ctx,
+                   ctx.a4_error(
+                       kInternalError, f.message, f.remediation, -1, {},
+                       run.audited)); // retry-hint-exempt: the acting principal no longer resolves,
+                                      // or the create's outcome is not confirmed (a repeat could be
+                                      // a second create; the caller lists the Baselines first)
         } else {
-            answer(ctx, ctx.a4_error(kInvalidParams, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: input, unknown rule ids, no such Baseline or a name conflict; resending fails identically
+            answer(ctx,
+                   ctx.a4_error(
+                       kInvalidParams, f.message, f.remediation, -1, {},
+                       run.audited)); // retry-hint-exempt: input, unknown rule ids, a name conflict
+                                      // or a name that is not allowed; resending fails identically
         }
         return;
     }
@@ -446,7 +457,10 @@ void handle_update_guardian_baseline(const ToolCallContext& ctx) {
         } else if (is_internal_failure(f.kind)) {
             answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves, or the update's outcome is not confirmed (a repeat could be a second change; the caller reads first)
         } else {
-            answer(ctx, ctx.a4_error(kInvalidParams, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: input, unknown rule ids, no such Baseline, a name conflict or a stale if_match; resending fails identically
+            answer(ctx, ctx.a4_error(kInvalidParams, f.message, f.remediation, -1, {},
+                                     run.audited)); // retry-hint-exempt: input, unknown rule ids,
+                                                    // no such Baseline, a name conflict, a stale or
+                                                    // missing if_match; resending fails identically
         }
         return;
     }
@@ -465,9 +479,11 @@ constexpr ToolRecord kToolRecords[] = {
      "deploy makes agents enforce a Baseline, and a deploy is not available over MCP yet (use the "
      "Guardian dashboard). The answer is the Baseline as stored: baseline_id, name, description, "
      "lifecycle (draft), member_rule_ids, members_changed_since_deploy and redeploy_required "
-     "(both false for a draft). name is required, 1 to 200 bytes, with no ASCII control character "
-     "(a byte below 0x20 or 0x7f), not made only of spaces, and must not be used by another "
-     "Baseline. description is optional, at most 2048 bytes. "
+     "(both false for a draft). name is required: leading and trailing spaces are removed and "
+     "the trimmed name is the one stored, which must be 1 to 200 bytes of valid UTF-8 with no "
+     "ASCII control character (a byte below 0x20 or 0x7f), not made only of spaces, and not used "
+     "by another Baseline (two names that differ only in surrounding spaces are the same name). "
+     "description is optional, at most 2048 bytes. "
      "member_rule_ids is optional, at most 500 rule ids of 1 to 256 characters from A-Z, a-z, "
      "0-9, '.', '_' and '-', each naming an existing Guard (create_guardian_rule makes Guards); "
      "duplicates collapse. Every length here is in bytes, not characters. NOT idempotent: each "
@@ -481,22 +497,23 @@ constexpr ToolRecord kToolRecords[] = {
      "Guard (the message lists the first ten) or a name another Baseline uses; -32603 with "
      "retry_after_ms for an unavailable Baseline or Guard store and for an audit store that "
      "refused the attempted row (nothing was changed); -32603 without retry_after_ms for a "
-     "Baseline that was stored but whose members could not be saved (the message names the new "
-     "baseline_id: set the members with update_guardian_baseline) and for a change that was "
+     "create whose outcome is not confirmed (the message says so: list the Baselines with "
+     "list_guardian_baselines and look for the name before repeating) and for a change that was "
      "applied but could not be read back (read it with get_guardian_baseline before changing it "
-     "again). audit_persisted:false appears only when an audit row failed to "
+     "again). A create is one transaction: the Baseline and its members are stored together or "
+     "not at all, except in the unconfirmed case. audit_persisted:false appears only when an audit "
+     "row failed to "
      "persist: on a success the change stands and a row after it is missing; on an error answer "
      "the row recording that refusal was not stored. Audited as guaranteed_state.baseline.create "
      "(an attempted row first: if it cannot be written nothing is created), plus the generic "
      "mcp.create_guardian_baseline row. Mirrors POST /api/v1/guaranteed-state/baselines.",
      R"j({"type":"object","properties":{)j"
-     R"j("name":{"type":"string","minLength":1,"maxLength":200,"description":"Unique Baseline name; at most 200 bytes (not characters; a JSON Schema validator counts code points, the server counts bytes), no ASCII control characters, not only spaces"},)j"
+     R"j("name":{"type":"string","minLength":1,"maxLength":200,"description":"Unique Baseline name. Leading and trailing spaces are removed and the trimmed name is stored; it is at most 200 bytes after trimming (not characters; a JSON Schema validator counts code points, the server counts bytes), valid UTF-8, no ASCII control characters, not only spaces"},)j"
      R"j("description":{"type":"string","maxLength":2048,"description":"Free text; at most 2048 bytes (not characters)"},)j"
      R"j("member_rule_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9._-]{1,256}$"},"description":"Rule ids of existing Guards (list_guardian_rules); duplicates collapse. Omitted means no members"})j"
      R"j(},"required":["name"],"additionalProperties":false})j",
-     kOutputSchema,
-     "GuaranteedState", "Write", ServiceScopeClass::denied, ToolEffect::Additive, false,
-     "Create a Guardian Baseline", &handle_create_guardian_baseline},
+     kOutputSchema, "GuaranteedState", "Write", ServiceScopeClass::denied, ToolEffect::Additive,
+     false, "Create a Guardian Baseline", &handle_create_guardian_baseline},
 
     {"update_guardian_baseline",
      "Update a Guardian Baseline's name, description and members. At least one of name, "
@@ -508,26 +525,34 @@ constexpr ToolRecord kToolRecords[] = {
      "they are; a PRESENT one replaces the whole member set (an empty array clears it), so send "
      "the full list you want. An absent name or description is kept. Each member rule id must name "
      "an existing Guard (unknown ids are refused; the message lists the first ten); duplicates "
-     "collapse. name is 1 to 200 bytes, with no ASCII control character (a byte below 0x20 or "
-     "0x7f), not made only of spaces, and must not be used by another Baseline; description is at "
-     "most 2048 bytes; member_rule_ids holds at most 500 ids of 1 to 256 characters from A-Z, a-z, "
+     "collapse. A name has its leading and trailing spaces removed and the trimmed name is the one "
+     "stored: it must be 1 to 200 bytes of valid UTF-8 with no ASCII control character (a byte "
+     "below 0x20 or 0x7f), not made only of spaces, and not used by another Baseline; description "
+     "is at most 2048 bytes; member_rule_ids holds at most 500 ids of 1 to 256 characters from "
+     "A-Z, a-z, "
      "0-9, '.', '_' and '-'. Every length here is in bytes, not characters. The answer is the "
      "Baseline as stored after the change: baseline_id, name, description, lifecycle, "
      "member_rule_ids, members_changed_since_deploy and redeploy_required. Destructive to the "
-     "stored name, description and member set it replaces, and idempotent: the same input twice "
-     "stores the same Baseline (the updated-by stamp is refreshed). OPTIONAL if_match: the "
-     "updated_at that get_guardian_baseline or an earlier answer returned. When given, the "
-     "update is applied only if the Baseline still carries it (checked atomically with the first "
-     "write), otherwise -32602 and nothing is changed: read the Baseline again and repeat with its "
-     "current updated_at. When omitted the update applies whatever the Baseline holds now (last "
-     "write wins). With if_match, a repeat after a lost response reads as stale because the first "
-     "call may have applied: read the Baseline first. Fleet-wide configuration: "
+     "stored name, description and member set it replaces, and idempotent: repeating a call "
+     "never changes more than the first one did (the same input stores the same Baseline and "
+     "refreshes the updated-by stamp; a repeat that carries if_match is refused as stale). "
+     "if_match is the updated_at that get_guardian_baseline or an earlier answer returned. It is "
+     "REQUIRED whenever member_rule_ids is sent (an empty array too): without it the call is "
+     "-32602 and nothing is changed, because replacing the whole member list must say which "
+     "version of the Baseline it was built from. It is optional for an update of name or "
+     "description only (then, when omitted, the update applies whatever the Baseline holds now: "
+     "last write wins). When given, the update is applied only if the Baseline still carries it "
+     "(checked atomically with the first write), otherwise -32602 and nothing is changed: read "
+     "the Baseline again and repeat with its current updated_at. A repeat after a lost response "
+     "reads as stale because the first call may have applied: read the Baseline first. "
+     "Fleet-wide configuration: "
      "requires GuaranteedState:Write held outright (a management-group-scoped grant alone does "
      "not pass) at the supervised MCP tier, and is denied outright to a service-scoped API token; "
      "no approval ticket. REST's twin applies an MFA step-up check; MCP applies none. Errors: "
      "-32602 (not retryable) for a baseline_id that is not 12 lower-case hex characters, an "
-     "unknown argument, nothing to update, a value outside its bound, a malformed or stale "
-     "if_match, member rule ids that name no Guard, no such Baseline, or a name another Baseline "
+     "unknown argument, nothing to update, a value outside its bound, a malformed, stale or "
+     "missing if_match (missing matters only when member_rule_ids is sent), member rule ids that "
+     "name no Guard, no such Baseline, or a name another Baseline "
      "uses; -32603 with retry_after_ms for "
      "an unavailable Baseline or Guard store and for an audit store that refused the attempted "
      "row (nothing was changed); -32603 without retry_after_ms for a change that was applied but "
@@ -542,14 +567,13 @@ constexpr ToolRecord kToolRecords[] = {
      "/api/v1/guaranteed-state/baselines/{baseline_id}.",
      R"j({"type":"object","properties":{)j"
      R"j("baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$","minLength":12,"maxLength":12,"description":"The Baseline to update (create_guardian_baseline or list_guardian_baselines returns it): 12 lower-case hex characters"},)j"
-     R"j("if_match":{"type":"string","maxLength":24,"description":"Optional precondition: the updated_at that get_guardian_baseline (or an earlier create or update answer) returned, as digits. The update is applied only if the Baseline still carries it; a stale value is refused and nothing is changed. Omit for last-write-wins"},)j"
-     R"j("name":{"type":"string","minLength":1,"maxLength":200,"description":"New unique name; at most 200 bytes (not characters; a JSON Schema validator counts code points, the server counts bytes), no ASCII control characters, not only spaces. Omit to keep the name"},)j"
+     R"j("if_match":{"type":"string","maxLength":24,"description":"The updated_at that get_guardian_baseline (or an earlier create or update answer) returned, as digits. Required when member_rule_ids is sent; optional otherwise. The update is applied only if the Baseline still carries it; a stale value is refused and nothing is changed. When omitted (a name or description update) the update applies whatever the Baseline holds now"},)j"
+     R"j("name":{"type":"string","minLength":1,"maxLength":200,"description":"New unique name. Leading and trailing spaces are removed and the trimmed name is stored; it is at most 200 bytes after trimming (not characters; a JSON Schema validator counts code points, the server counts bytes), valid UTF-8, no ASCII control characters, not only spaces. Omit to keep the name"},)j"
      R"j("description":{"type":"string","maxLength":2048,"description":"New description; at most 2048 bytes (not characters). Omit to keep it"},)j"
-     R"j("member_rule_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9._-]{1,256}$"},"description":"The FULL member set to store, replacing the current one (an empty array clears it); rule ids of existing Guards. Omit to keep the members"})j"
+     R"j("member_rule_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9._-]{1,256}$"},"description":"The FULL member set to store, replacing the current one (an empty array clears it); rule ids of existing Guards. Requires if_match. Omit to keep the members"})j"
      R"j(},"required":["baseline_id"],"additionalProperties":false})j",
-     kOutputSchema,
-     "GuaranteedState", "Write", ServiceScopeClass::denied, ToolEffect::Destructive, true,
-     "Update a Guardian Baseline", &handle_update_guardian_baseline},
+     kOutputSchema, "GuaranteedState", "Write", ServiceScopeClass::denied, ToolEffect::Destructive,
+     true, "Update a Guardian Baseline", &handle_update_guardian_baseline},
 };
 
 static_assert(records_well_formed(kToolRecords),

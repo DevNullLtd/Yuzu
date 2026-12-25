@@ -1679,8 +1679,6 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
     auto get = [&](const std::string& k) -> std::string {
         return req.has_param(k) ? req.get_param_value(k) : std::string{};
     };
-    const std::string name = get("name");
-
     // The order of the checks is the shared operation's: store, name, member names, then the
     // acting session, then the writes.
     auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_);
@@ -1694,7 +1692,7 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
         return session->username;
     };
     guardian::BaselineWriteInput input;
-    input.name = name;
+    input.name = get("name");
     input.description = get("description");
     const auto op = guardian::create_baseline(deps, input);
     switch (op.status) {
@@ -1705,8 +1703,9 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
         return fail(op.error);
     case guardian::BaselineOpStatus::ActorUnavailable:
         return; // as the Guard create: nothing is created
-    case guardian::BaselineOpStatus::MembersFailedAfterWrite:
-        return fail("Baseline created, but adding Guards failed: " + op.error);
+    case guardian::BaselineOpStatus::OutcomeUnconfirmed:
+        return fail("Create failed: the outcome is not confirmed. Check the Baselines list to see "
+                    "whether it was created before trying again.");
     // The dashboard attaches no attempt hook and no precondition, so the last three cannot occur
     // here; they are named so a new status is a compile error rather than a silent fall-through.
     case guardian::BaselineOpStatus::Conflict:
@@ -1716,9 +1715,11 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
     case guardian::BaselineOpStatus::NotFound:
     case guardian::BaselineOpStatus::AuditRefused:
     case guardian::BaselineOpStatus::PreconditionFailed:
-    case guardian::BaselineOpStatus::OutcomeUnconfirmed:
+    case guardian::BaselineOpStatus::PreconditionRequired:
         return fail("Create failed: " + std::string(strip_conflict_prefix(op.error)));
     }
+    // The stored name is the trimmed one: the audit row and the card say what was stored.
+    const std::string& name = op.name;
     const std::string id = op.baseline_id;
     const size_t member_count = op.member_count;
 
@@ -1813,9 +1814,9 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
     case guardian::BaselineOpStatus::StoreFailure:
     case guardian::BaselineOpStatus::Invalid:
     case guardian::BaselineOpStatus::Conflict:
-    case guardian::BaselineOpStatus::MembersFailedAfterWrite:
     case guardian::BaselineOpStatus::AuditRefused:
     case guardian::BaselineOpStatus::PreconditionFailed:
+    case guardian::BaselineOpStatus::PreconditionRequired:
     case guardian::BaselineOpStatus::OutcomeUnconfirmed:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "failure", "GuaranteedState", baseline_id,
@@ -1877,8 +1878,6 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
     auto get = [&](const std::string& k) -> std::string {
         return req.has_param(k) ? req.get_param_value(k) : std::string{};
     };
-    const std::string name = get("name");
-
     // A form that carries the version token it was built from saves only if the Baseline still
     // carries it; a form without the field saves as it always did. A malformed token writes
     // nothing.
@@ -1900,7 +1899,7 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
         return session->username;
     };
     guardian::BaselineWriteInput input;
-    input.name = name;
+    input.name = get("name");
     input.expected_updated_at = token.value;
     const auto op = guardian::update_baseline(deps, baseline_id, input);
     switch (op.status) {
@@ -1929,9 +1928,9 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
     // The dashboard attaches no attempt hook, and an update is one transaction (it never leaves
     // the row written without its members), so the last three cannot occur here; they are named
     // so a new status is a compile error.
-    case guardian::BaselineOpStatus::MembersFailedAfterWrite:
     case guardian::BaselineOpStatus::MemberReadDegraded:
     case guardian::BaselineOpStatus::AuditRefused:
+    case guardian::BaselineOpStatus::PreconditionRequired:
         return fail("Save failed: " + std::string(strip_conflict_prefix(op.error)));
     }
 
@@ -1939,7 +1938,7 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
     const bool deployed = op.was_deployed;
     (void)detail::emit_behavioral_audit(
         audit_fn_, req, res, "guaranteed_state.baseline.update", "success", "GuaranteedState",
-        baseline_id, name + " (members=" + std::to_string(member_count) + ")");
+        baseline_id, op.name + " (members=" + std::to_string(member_count) + ")");
 
     // Member edits to a DEPLOYED baseline only reach agents on the next Re-deploy
     // (no generation bump here — the deferred Q-A behaviour). Nudge the operator.
@@ -1992,10 +1991,10 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
     case guardian::BaselineOpStatus::MemberReadDegraded:
     case guardian::BaselineOpStatus::Invalid:
     case guardian::BaselineOpStatus::Conflict:
-    case guardian::BaselineOpStatus::MembersFailedAfterWrite:
     case guardian::BaselineOpStatus::ActorUnavailable:
     case guardian::BaselineOpStatus::AuditRefused:
     case guardian::BaselineOpStatus::PreconditionFailed:
+    case guardian::BaselineOpStatus::PreconditionRequired:
     case guardian::BaselineOpStatus::OutcomeUnconfirmed:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
                                             "failure", "GuaranteedState", baseline_id,

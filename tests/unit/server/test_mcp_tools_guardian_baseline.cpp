@@ -196,6 +196,7 @@ struct Twin {
                     ops.guards = guards.get();
                     ops.actor_fn = [&actor]() -> std::optional<std::string> { return actor; };
                     ops.attempt_fn = std::move(attempt);
+                    ops.members_need_precondition = true; // as server.cpp wires it
                     return mode == gops::BaselineWriteMode::Create
                                ? gops::create_baseline(ops, input)
                                : gops::update_baseline(ops, baseline_id, input);
@@ -286,6 +287,13 @@ struct Twin {
     json output_schema(const std::string& tool) { return tool_listing(tool)["outputSchema"]; }
 
     void seed_guard(const std::string& id) { REQUIRE(guards->create_rule(make_rule(id))); }
+
+    /// The version token a read of the Baseline hands out now (its updated_at, as digits).
+    std::string token_of(const std::string& id) {
+        auto b = baselines->get_baseline(id);
+        REQUIRE(b.has_value());
+        return std::to_string(b->updated_at);
+    }
 
     /// Create a Baseline through the shared operation (no audit rows) and return its id.
     std::string seed_baseline(const std::string& name,
@@ -635,16 +643,18 @@ TEST_CASE("update_guardian_baseline: a rename keeps the members, a present list 
         CHECK(count_rows(t.generic_rows, "mcp.update_guardian_baseline|success") == 1);
     }
     SECTION("a present list replaces the whole member set") {
-        const json r = t.call("update_guardian_baseline",
-                              {{"baseline_id", id}, {"member_rule_ids", json::array({"r3"})}});
+        const json r = t.call("update_guardian_baseline", {{"baseline_id", id},
+                                                           {"member_rule_ids", json::array({"r3"})},
+                                                           {"if_match", t.token_of(id)}});
         REQUIRE_FALSE(r.contains("error"));
         CHECK(r["result"]["structuredContent"]["member_rule_ids"] == json::array({"r3"}));
         CHECK(r["result"]["structuredContent"]["name"] == "Old"); // an absent name is kept
         CHECK(t.baselines->get_members(id) == std::vector<std::string>{"r3"});
     }
     SECTION("an empty list clears the members") {
-        const json r = t.call("update_guardian_baseline",
-                              {{"baseline_id", id}, {"member_rule_ids", json::array()}});
+        const json r = t.call("update_guardian_baseline", {{"baseline_id", id},
+                                                           {"member_rule_ids", json::array()},
+                                                           {"if_match", t.token_of(id)}});
         REQUIRE_FALSE(r.contains("error"));
         CHECK(r["result"]["structuredContent"]["member_rule_ids"] == json::array());
         CHECK(t.baselines->get_members(id).empty());
@@ -674,8 +684,10 @@ TEST_CASE("update_guardian_baseline: a deployed Baseline keeps its snapshot and 
     const std::string id = t.seed_baseline("Live", {"r1"});
     REQUIRE(t.baselines->mark_deployed(id, R"(["r1"])", "deployer"));
     t.mutations = 0;
-    const json r = t.call("update_guardian_baseline",
-                          {{"baseline_id", id}, {"member_rule_ids", json::array({"r1", "r2"})}});
+    const json r =
+        t.call("update_guardian_baseline", {{"baseline_id", id},
+                                            {"member_rule_ids", json::array({"r1", "r2"})},
+                                            {"if_match", t.token_of(id)}});
     REQUIRE_FALSE(r.contains("error"));
     const json& sc = r["result"]["structuredContent"];
     CHECK(sc["lifecycle"] == "deployed");
@@ -747,8 +759,10 @@ TEST_CASE("update_guardian_baseline: an unknown id, a malformed id, nothing to u
         CHECK(t.domain[1].detail == "name conflict");
     }
     SECTION("unknown member rule ids are listed and nothing is written") {
-        const json r = t.call("update_guardian_baseline",
-                              {{"baseline_id", id}, {"member_rule_ids", json::array({"r1", "nope"})}});
+        const json r =
+            t.call("update_guardian_baseline", {{"baseline_id", id},
+                                                {"member_rule_ids", json::array({"r1", "nope"})},
+                                                {"if_match", t.token_of(id)}});
         check_a4_refusal(r, "nope");
         CHECK(t.baselines->get_members(id).empty());
         REQUIRE(t.domain.size() == 1);
@@ -912,31 +926,29 @@ TEST_CASE("guardian baseline mcp: a refused Baseline write is a retryable store 
     CHECK(count_rows(t.generic_rows, "mcp.create_guardian_baseline|failure") == 1);
 }
 
-TEST_CASE("guardian baseline mcp: a Baseline stored without its members names the baseline",
+TEST_CASE("guardian baseline mcp: a member step that fails stores no Baseline and changes nothing",
           "[mcp][guardian_baseline_mcp][fault]") {
     Twin t;
     t.seed_guard("r1");
     const std::string id = t.seed_baseline("Base");
+    const std::string token = t.token_of(id);
     t.drop_member_table();
 
     SECTION("create") {
         const json r = t.call("create_guardian_baseline",
                               {{"name", "N"}, {"member_rule_ids", json::array({"r1"})}});
-        // Repeating a create would be refused as a name conflict: no retry hint, and the
-        // remediation says to set the members with an update.
-        check_internal_no_retry(r, "could not be saved", "update_guardian_baseline");
-        const auto row = t.baselines->get_baseline_by_name("N");
-        REQUIRE(row.has_value());
-        CHECK(r["error"]["message"].get<std::string>().find(row->baseline_id) != std::string::npos);
+        // One transaction: nothing was stored, so the call can be repeated as sent.
+        check_retryable(r, "store unavailable");
+        CHECK_FALSE(t.baselines->get_baseline_by_name("N").has_value());
         REQUIRE_FALSE(t.domain.empty());
-        CHECK(t.domain.back().line() ==
-              std::string(kCreateAction) + "|failure|GuaranteedState|" + row->baseline_id);
-        CHECK(t.domain.back().detail == "created without members");
+        CHECK(t.domain.back().line() == std::string(kCreateAction) + "|failure|GuaranteedState|");
+        CHECK(t.domain.back().detail == "store unavailable");
     }
     SECTION("update") {
-        const json r = t.call("update_guardian_baseline",
-                              {{"baseline_id", id}, {"name", "Renamed"},
-                               {"member_rule_ids", json::array({"r1"})}});
+        const json r = t.call("update_guardian_baseline", {{"baseline_id", id},
+                                                           {"name", "Renamed"},
+                                                           {"member_rule_ids", json::array({"r1"})},
+                                                           {"if_match", token}});
         check_retryable(r, "store unavailable");
         CHECK(t.baselines->get_baseline(id)->name == "Base"); // the whole update rolled back
         CHECK(t.domain.back().line() ==
@@ -958,6 +970,24 @@ TEST_CASE("guardian baseline mcp: a change that cannot be read back names the ba
     CHECK(r["error"]["message"].get<std::string>().find(row->baseline_id) != std::string::npos);
     REQUIRE(t.domain.size() == 2);
     CHECK(t.domain[1].result == "success");
+    CHECK(count_rows(t.generic_rows, "mcp.create_guardian_baseline|failure") == 1);
+}
+
+TEST_CASE("guardian baseline mcp: a create whose outcome is not confirmed says to list first",
+          "[mcp][guardian_baseline_mcp][fault]") {
+    Twin t;
+    t.seed_guard("r1");
+    t.clear_audit();
+    yuzu::test::install_baseline_commit_fault(t.bl_db->dsn(), "INSERT");
+    const json r = t.call("create_guardian_baseline",
+                          {{"name", "N"}, {"member_rule_ids", json::array({"r1"})}});
+    check_internal_no_retry(r, "the outcome is not confirmed; list the Baselines before repeating",
+                            "list_guardian_baselines");
+    CHECK(t.mutations == 0);
+    REQUIRE(t.domain.size() == 2);
+    CHECK(t.domain[0].result == "attempted");
+    CHECK(t.domain[1].line() == std::string(kCreateAction) + "|failure|GuaranteedState|");
+    CHECK(t.domain[1].detail == "outcome unconfirmed");
     CHECK(count_rows(t.generic_rows, "mcp.create_guardian_baseline|failure") == 1);
 }
 
@@ -1174,7 +1204,7 @@ TEST_CASE("guardian baseline mcp: if_match applies on a match and refuses a stal
         REQUIRE(t.domain.size() == 1);
         CHECK(t.domain[0].result == "denied");
         CHECK(t.domain[0].detail == "precondition failed");
-        CHECK(t.mutations == 1); // only the competing rename
+        CHECK(t.mutations == 0); // the competing edit was a draft edit
     }
     SECTION("a change that lands after the attempted row is caught by the write") {
         t.after_attempt = [&] {
@@ -1228,6 +1258,74 @@ TEST_CASE("guardian baseline mcp: a malformed if_match is refused with a denied 
     REQUIRE(r.contains("error"));
     CHECK(r["error"]["code"] == mcp::kInvalidParams);
     CHECK(t.baselines->get_baseline(id)->name == "A");
+}
+
+TEST_CASE(
+    "update_guardian_baseline: member_rule_ids without if_match is -32602 and changes nothing",
+    "[mcp][guardian_baseline_mcp][ifmatch][baseline_write]") {
+    Twin t;
+    t.seed_guard("r1");
+    t.seed_guard("r2");
+    const std::string id = t.seed_baseline("A", {"r1"});
+    const std::string before = t.token_of(id);
+    for (const json& members : {json::array({"r2"}), json::array()}) {
+        INFO(members.dump());
+        t.clear_audit();
+        const json r =
+            t.call("update_guardian_baseline", {{"baseline_id", id}, {"member_rule_ids", members}});
+        check_a4_refusal(r, "if_match is required when member_rule_ids is sent");
+        const std::string remediation = r["error"]["data"]["remediation"];
+        CHECK(remediation.find("get_guardian_baseline") != std::string::npos);
+        CHECK(remediation.find("if_match") != std::string::npos);
+        // Decided before the attempted row, with a denied row like the other refusals.
+        REQUIRE(t.domain.size() == 1);
+        CHECK(t.domain[0].line() == std::string(kUpdateAction) + "|denied|GuaranteedState|" + id);
+        CHECK(t.domain[0].detail == "precondition required");
+        CHECK(count_rows(t.generic_rows, "mcp.update_guardian_baseline|denied") == 1);
+    }
+    CHECK(t.token_of(id) == before);
+    CHECK(t.baselines->get_members(id) == std::vector<std::string>{"r1"});
+    CHECK(t.mutations == 0);
+
+    // A name or description alone may omit it; the members with it are applied.
+    CHECK_FALSE(t.call("update_guardian_baseline", {{"baseline_id", id}, {"name", "A2"}})
+                    .contains("error"));
+    const json ok = t.call("update_guardian_baseline", {{"baseline_id", id},
+                                                        {"member_rule_ids", json::array({"r2"})},
+                                                        {"if_match", t.token_of(id)}});
+    REQUIRE_FALSE(ok.contains("error"));
+    CHECK(t.baselines->get_members(id) == std::vector<std::string>{"r2"});
+}
+
+TEST_CASE("guardian baseline mcp: names are trimmed and the shared name rules apply",
+          "[mcp][guardian_baseline_mcp][name][baseline_write]") {
+    Twin t;
+    const json c = t.call("create_guardian_baseline", {{"name", "  Core  "}});
+    REQUIRE_FALSE(c.contains("error"));
+    CHECK(c["result"]["structuredContent"]["name"] == "Core");
+    const std::string id = c["result"]["structuredContent"]["baseline_id"];
+    CHECK(t.baselines->get_baseline(id)->name == "Core");
+    CHECK(t.domain[0].detail.rfind("name=Core", 0) == 0);
+
+    // Names that differ only in padding are one name.
+    check_a4_refusal(t.call("create_guardian_baseline", {{"name", "Core "}}), "already exists");
+    const std::string other = t.seed_baseline("Other");
+    check_a4_refusal(
+        t.call("update_guardian_baseline", {{"baseline_id", other}, {"name", " Core"}}),
+        "already exists");
+    const json renamed =
+        t.call("update_guardian_baseline", {{"baseline_id", other}, {"name", "  Renamed "}});
+    REQUIRE_FALSE(renamed.contains("error"));
+    CHECK(renamed["result"]["structuredContent"]["name"] == "Renamed");
+
+    // The 200-byte bound applies after trimming.
+    CHECK_FALSE(t.call("create_guardian_baseline", {{"name", " " + std::string(200, 'a') + " "}})
+                    .contains("error"));
+    check_a4_refusal(
+        t.call("create_guardian_baseline", {{"name", " " + std::string(201, 'b') + " "}}),
+        "name must be 1 to 200 bytes");
+    check_a4_refusal(t.call("create_guardian_baseline", {{"name", "\tCore2"}}),
+                     "control characters");
 }
 
 // ───────────────────────── update outcomes the caller must be able to tell apart ───────────────

@@ -256,6 +256,52 @@ TEST_CASE("parse_baseline_write: name bounds", "[guardian_baseline_ops][parse]")
     CHECK(parse_baseline_write(json{{"name", "a b"}}, BaselineWriteMode::Create).has_value());
 }
 
+TEST_CASE("normalise_baseline_name: trims spaces and applies the shared name rules",
+          "[guardian_baseline_ops][parse][name]") {
+    const auto ok = [](std::string_view in) {
+        auto r = normalise_baseline_name(in);
+        REQUIRE(r.has_value());
+        return *r;
+    };
+    const auto err = [](std::string_view in) {
+        auto r = normalise_baseline_name(in);
+        REQUIRE_FALSE(r.has_value());
+        return r.error();
+    };
+    CHECK(ok("name") == "name");
+    CHECK(ok("  name  ") == "name");
+    CHECK(ok(" a b ") == "a b"); // interior spaces stay
+    CHECK(ok(" " + std::string(200, 'a') + " ") == std::string(200, 'a'));
+    CHECK(err(" " + std::string(201, 'a') + " ") == "name must be 1 to 200 bytes");
+    CHECK(err("") == "name must be 1 to 200 bytes");
+    CHECK(err("   ") == "name must not be blank");
+    // Only the ASCII space is trimmed: a tab or a line break is a control byte.
+    CHECK(err("\tname") == "name must not contain control characters");
+    CHECK(err("name\n") == "name must not contain control characters");
+    CHECK(err(std::string("a\0b", 3)) == "name must not contain control characters");
+    CHECK(err("a\x7f"
+              "b") == "name must not contain control characters");
+    CHECK(err("\xFF\xFE") == "name must be valid UTF-8");
+    CHECK(err("\xC3") == "name must be valid UTF-8");
+    // Valid multi-byte text is accepted (non-ASCII format characters are a documented residual).
+    CHECK(ok(" caf\xC3\xA9 ") == "caf\xC3\xA9");
+    // It is idempotent: a trimmed name is its own normal form.
+    CHECK(ok(ok("  x  ")) == "x");
+}
+
+TEST_CASE("parse_baseline_write: the parsed name is the trimmed one",
+          "[guardian_baseline_ops][parse][name]") {
+    auto r = parse_baseline_write(json{{"name", "  Core  "}}, BaselineWriteMode::Create);
+    REQUIRE(r.has_value());
+    CHECK(*r->name == "Core");
+    auto u = parse_baseline_write(json{{"name", " New "}}, BaselineWriteMode::Update);
+    REQUIRE(u.has_value());
+    CHECK(*u->name == "New");
+    auto blank = parse_baseline_write(json{{"name", "   "}}, BaselineWriteMode::Update);
+    REQUIRE_FALSE(blank.has_value());
+    CHECK(blank.error() == "name must not be blank");
+}
+
 TEST_CASE("parse_baseline_write: description bounds", "[guardian_baseline_ops][parse]") {
     CHECK(parse_baseline_write(json{{"name", "n"}, {"description", std::string(2048, 'd')}},
                                BaselineWriteMode::Create)
@@ -298,8 +344,8 @@ TEST_CASE("baseline_op_status_name gives each status its own token",
     for (auto s :
          {Status::Ok, Status::StoreUnavailable, Status::ReadDegraded, Status::MemberReadDegraded,
           Status::NotFound, Status::Invalid, Status::Conflict, Status::StoreFailure,
-          Status::MembersFailedAfterWrite, Status::ActorUnavailable, Status::AuditRefused,
-          Status::PreconditionFailed, Status::OutcomeUnconfirmed}) {
+          Status::ActorUnavailable, Status::AuditRefused, Status::PreconditionFailed,
+          Status::OutcomeUnconfirmed, Status::PreconditionRequired}) {
         const auto n = baseline_op_status_name(s);
         CHECK_FALSE(n.empty());
         CHECK(n != "unknown");
@@ -460,18 +506,83 @@ TEST_CASE("create_baseline: a refused write is StoreFailure",
     CHECK(r.error.find("yuzu_test_refused") != std::string::npos);
 }
 
-TEST_CASE("create_baseline: members failing after the row is written leaves the row",
-          "[pg][guardian_baseline_ops][create]") {
+TEST_CASE("create_baseline: a member step that fails stores no Baseline at all",
+          "[pg][guardian_baseline_ops][create][baseline_write]") {
     OpsHarness h;
     h.seed_guard("g1");
     h.bl_exec("DROP TABLE baseline_store.baseline_rules");
     auto in = named("Core");
     in.member_rule_ids = std::vector<std::string>{"g1"};
     const auto r = create_baseline(h.deps(), in);
-    CHECK(r.status == Status::MembersFailedAfterWrite);
+    CHECK(r.status == Status::StoreFailure);
     CHECK_FALSE(r.error.empty());
-    CHECK_FALSE(r.baseline_id.empty());
-    CHECK(h.baselines->get_baseline(r.baseline_id).has_value());
+    CHECK_FALSE(r.error.starts_with(kBaselineOutcomeUnconfirmedPrefix));
+    CHECK(r.baseline_id.empty());
+    CHECK_FALSE(r.members_written);
+    // The row is not there: the name is free to use again and nothing fired the hook.
+    CHECK(h.baselines->list_baselines().empty());
+    CHECK(h.baselines->get_baseline_by_name("Core") == std::nullopt);
+    CHECK(h.mutations == 0);
+    // It reads as a store fault that changed nothing, so a repeat as sent can succeed.
+    const auto f = baseline_failure(BaselineSurface::Rest, BaselineWriteMode::Create, "", r);
+    REQUIRE(f.has_value());
+    CHECK(f->kind == BaselineFailureKind::StoreFault);
+    CHECK(f->retryable);
+}
+
+TEST_CASE("create_baseline: the row and its members arrive together",
+          "[pg][guardian_baseline_ops][create][baseline_write]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    h.seed_guard("g2");
+    auto in = named("Pair");
+    in.member_rule_ids = std::vector<std::string>{"g1", "g2"};
+    const auto r = create_baseline(h.deps(), in);
+    REQUIRE(r.status == Status::Ok);
+    const auto got = h.baselines->get_baseline_with_members(r.baseline_id);
+    REQUIRE(got.has_value());
+    REQUIRE(got->has_value());
+    CHECK((*got)->members == std::vector<std::string>{"g1", "g2"});
+}
+
+TEST_CASE("create_baseline: a name that is taken stores neither the row nor the members",
+          "[pg][guardian_baseline_ops][create][baseline_write]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    const auto taken = h.seed_baseline("Taken");
+    auto in = named("Taken");
+    in.member_rule_ids = std::vector<std::string>{"g1"};
+    const auto r = create_baseline(h.deps(), in);
+    CHECK(r.status == Status::Conflict);
+    CHECK(r.baseline_id.empty());
+    CHECK(h.baselines->list_baselines().size() == 1);
+    CHECK(h.baselines->get_members(taken).empty());
+    CHECK(h.mutations == 0);
+}
+
+TEST_CASE(
+    "create_baseline: a commit that is refused is OutcomeUnconfirmed, a refused insert is not",
+    "[pg][guardian_baseline_ops][create][baseline_write]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    yuzu::test::install_baseline_commit_fault(h.bl_db->dsn(), "INSERT");
+    auto in = named("Core");
+    in.member_rule_ids = std::vector<std::string>{"g1"};
+    const auto r = create_baseline(h.deps(), in);
+    CHECK(r.status == Status::OutcomeUnconfirmed);
+    CHECK(r.error.starts_with(kBaselineOutcomeUnconfirmedPrefix));
+    CHECK(h.mutations == 0);
+    for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
+        const auto f = baseline_failure(surface, BaselineWriteMode::Create, "", r);
+        REQUIRE(f.has_value());
+        CHECK(f->kind == BaselineFailureKind::OutcomeUnconfirmed);
+        CHECK_FALSE(f->retryable);
+        // A create names no Baseline yet: the way to find out is the list, not a read by id.
+        CHECK(f->remediation.find(surface == BaselineSurface::Rest
+                                      ? "GET /api/v1/guaranteed-state/baselines "
+                                      : "list_guardian_baselines") != std::string::npos);
+        CHECK(f->remediation.find("{baseline_id}") == std::string::npos);
+    }
 }
 
 TEST_CASE("create_baseline: hook order, actor then attempt, both before the first write",
@@ -594,6 +705,72 @@ TEST_CASE("update_baseline: statuses before any write", "[pg][guardian_baseline_
     CHECK(h.events.empty()); // none of them reached the hooks
     CHECK(h.baselines->get_baseline(id)->name == "B");
     CHECK(h.mutations == 0);
+}
+
+TEST_CASE("create_baseline and update_baseline store the trimmed name and refuse the rest",
+          "[pg][guardian_baseline_ops][create][update][name]") {
+    OpsHarness h;
+    auto r = create_baseline(h.deps(), named("  Core  "));
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.name == "Core");
+    CHECK(h.baselines->get_baseline(r.baseline_id)->name == "Core");
+    // Padding does not make a taken name a free one, on a create or on an update.
+    CHECK(create_baseline(h.deps(), named(" Core")).status == Status::Conflict);
+    const auto other = h.seed_baseline("Other");
+    CHECK(update_baseline(h.deps(), other, named("Core  ")).status == Status::Conflict);
+    auto renamed = update_baseline(h.deps(), other, named("  Renamed "));
+    REQUIRE(renamed.status == Status::Ok);
+    CHECK(renamed.name == "Renamed");
+    CHECK(h.baselines->get_baseline(other)->name == "Renamed");
+
+    // The operation refuses what the parser refuses, so a surface that skips the parser cannot
+    // store it (the dashboard form).
+    for (const std::string bad : {std::string("   "), std::string("a\tb"), std::string("a\x7f"),
+                                  std::string("\xFF"), std::string(201, 'x')}) {
+        INFO(bad);
+        const auto c = create_baseline(h.deps(), named(bad));
+        CHECK(c.status == Status::Invalid);
+        CHECK(c.baseline_id.empty());
+        CHECK(update_baseline(h.deps(), other, named(bad)).status == Status::Invalid);
+    }
+    CHECK(h.baselines->get_baseline(other)->name == "Renamed");
+    // The 200-byte bound applies after trimming.
+    CHECK(create_baseline(h.deps(), named(" " + std::string(200, 'z') + " ")).status == Status::Ok);
+}
+
+TEST_CASE("update_baseline: members need the version token only when the twin asks for it",
+          "[pg][guardian_baseline_ops][update][baseline_write]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    h.seed_guard("g2");
+    const auto id = h.seed_baseline("B", {"g1"});
+    auto in = BaselineWriteInput{};
+    in.member_rule_ids = std::vector<std::string>{"g2"};
+
+    // The dashboard leaves the flag off: an absent token is "no precondition".
+    CHECK_FALSE(h.deps().members_need_precondition);
+
+    auto d = h.deps();
+    d.members_need_precondition = true;
+    auto r = update_baseline(d, id, in);
+    CHECK(r.status == Status::PreconditionRequired);
+    CHECK(h.events.empty()); // before any read, actor lookup or attempted row
+    CHECK(h.baselines->get_members(id) == std::vector<std::string>{"g1"});
+    CHECK(h.mutations == 0);
+    // An empty list is a member list too.
+    in.member_rule_ids = std::vector<std::string>{};
+    CHECK(update_baseline(d, id, in).status == Status::PreconditionRequired);
+    // A name or description alone does not need it.
+    CHECK(update_baseline(d, id, named("B2")).status == Status::Ok);
+    // With the token the members apply.
+    in.member_rule_ids = std::vector<std::string>{"g2"};
+    in.expected_updated_at = h.baselines->get_baseline(id)->updated_at;
+    CHECK(update_baseline(d, id, in).status == Status::Ok);
+    CHECK(h.baselines->get_members(id) == std::vector<std::string>{"g2"});
+    // The flag off: members without a token apply (last write wins).
+    in.expected_updated_at = std::nullopt;
+    in.member_rule_ids = std::vector<std::string>{"g1"};
+    CHECK(update_baseline(h.deps(), id, in).status == Status::Ok);
 }
 
 TEST_CASE("update_baseline: a degraded Baseline read is ReadDegraded, not NotFound",
@@ -1291,10 +1468,6 @@ TEST_CASE("baseline_failure: each status maps to one kind, row result and retry 
         std::optional<BaselineFailureKind> kind; // nullopt: no failure to describe
         const char* audit_result;
         bool retryable;
-        // A create reads MembersFailedAfterWrite as its own kind; an update, being one
-        // transaction, reads it as the plain store fault. Nullopt: the same for both modes.
-        std::optional<BaselineFailureKind> update_kind{};
-        bool update_retryable{false};
     };
     using K = BaselineFailureKind;
     const std::vector<Row> rows{
@@ -1302,28 +1475,30 @@ TEST_CASE("baseline_failure: each status maps to one kind, row result and retry 
         {Status::AuditRefused, "", std::nullopt, "", false},
         {Status::Invalid, "Name is required.", K::InvalidInput, "denied", false},
         {Status::NotFound, "no such baseline", K::NotFound, "denied", false},
-        {Status::PreconditionFailed, "precondition failed: x", K::PreconditionFailed, "denied", false},
+        {Status::PreconditionFailed, "precondition failed: x", K::PreconditionFailed, "denied",
+         false},
         {Status::Conflict, std::string(kConflictPrefix) + " baseline name 'x' already exists",
          K::Conflict, "failure", false},
         {Status::StoreFailure, "update failed: boom", K::StoreFault, "failure", true},
         // Store texts that changed nothing and may be retried: a transaction that never began, a
         // lock timeout (55P03) and a deadlock victim (40P01).
-        {Status::StoreFailure, "transaction did not start: no connection", K::StoreFault,
-         "failure", true},
-        {Status::StoreFailure,
-         "update failed: ERROR:  canceling statement due to lock timeout", K::StoreFault,
-         "failure", true},
-        {Status::StoreFailure, "update failed: ERROR:  deadlock detected", K::StoreFault,
-         "failure", true},
+        {Status::StoreFailure, "transaction did not start: no connection", K::StoreFault, "failure",
+         true},
+        {Status::StoreFailure, "update failed: ERROR:  canceling statement due to lock timeout",
+         K::StoreFault, "failure", true},
+        {Status::StoreFailure, "update failed: ERROR:  deadlock detected", K::StoreFault, "failure",
+         true},
         {Status::StoreUnavailable, "database not open", K::StoreFault, "failure", true},
         {Status::ReadDegraded, "baseline read degraded", K::StoreFault, "failure", true},
         {Status::MemberReadDegraded, "query failed", K::StoreFault, "failure", true},
         {Status::ActorUnavailable, "no acting principal", K::ActorUnavailable, "failure", false},
         {Status::OutcomeUnconfirmed,
-         std::string(kBaselineOutcomeUnconfirmedPrefix) + " the transaction did not report completion",
+         std::string(kBaselineOutcomeUnconfirmedPrefix) +
+             " the transaction did not report completion",
          K::OutcomeUnconfirmed, "failure", false},
-        {Status::MembersFailedAfterWrite, "insert member failed", K::MembersFailedAfterWrite,
-         "failure", false, K::StoreFault, true},
+        {Status::StoreFailure, "insert member failed: boom", K::StoreFault, "failure", true},
+        {Status::PreconditionRequired, "precondition required", K::PreconditionRequired, "denied",
+         false},
     };
     // Every status and every kind has a row: a new enumerator that names a token (see
     // baseline_op_status_name, baseline_failure_kind_name) fails here until the table covers it.
@@ -1338,8 +1513,6 @@ TEST_CASE("baseline_failure: each status maps to one kind, row result and retry 
         statuses_covered.insert(static_cast<int>(row.status));
         if (row.kind)
             kinds_covered.insert(static_cast<int>(*row.kind));
-        if (row.update_kind)
-            kinds_covered.insert(static_cast<int>(*row.update_kind));
     }
     CHECK(statuses_covered.size() == statuses);
     CHECK(kinds_covered.size() == kinds);
@@ -1354,10 +1527,9 @@ TEST_CASE("baseline_failure: each status maps to one kind, row result and retry 
                     continue;
                 }
                 REQUIRE(f.has_value());
-                const bool upd = mode == BaselineWriteMode::Update && row.update_kind;
-                CHECK(f->kind == (upd ? *row.update_kind : *row.kind));
+                CHECK(f->kind == *row.kind);
                 CHECK(f->audit_result == row.audit_result);
-                CHECK(f->retryable == (upd ? row.update_retryable : row.retryable));
+                CHECK(f->retryable == row.retryable);
                 CHECK_FALSE(f->message.empty());
                 CHECK_FALSE(f->audit_detail.empty());
             }
@@ -1365,7 +1537,7 @@ TEST_CASE("baseline_failure: each status maps to one kind, row result and retry 
     }
 }
 
-TEST_CASE("baseline_failure: the row-gone text is NotFound for an update only and never a fault",
+TEST_CASE("baseline_failure: the row-gone text is NotFound for an update only",
           "[guardian_baseline_ops][failure][baseline_write]") {
     const std::string gone = std::string(kBaselineRowGonePrefix) + " '0123456789ab'";
     for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
@@ -1379,26 +1551,12 @@ TEST_CASE("baseline_failure: the row-gone text is NotFound for an update only an
                                             result_with(Status::StoreFailure, "x " + gone));
         REQUIRE(other.has_value());
         CHECK(other->kind == BaselineFailureKind::StoreFault);
-        // A members step that finds the row gone is NotFound too, never a retryable fault.
-        for (const auto mode : {BaselineWriteMode::Create, BaselineWriteMode::Update}) {
-            const auto m = baseline_failure(surface, mode, "0123456789ab",
-                                            result_with(Status::MembersFailedAfterWrite, gone));
-            REQUIRE(m.has_value());
-            CHECK(m->kind == BaselineFailureKind::NotFound);
-            CHECK_FALSE(m->retryable);
-        }
-        // An update is one transaction, so this status is read as the plain store fault.
-        const auto boom = baseline_failure(surface, BaselineWriteMode::Update, "0123456789ab",
-                                           result_with(Status::MembersFailedAfterWrite, "delete failed"));
-        REQUIRE(boom.has_value());
-        CHECK(boom->kind == BaselineFailureKind::StoreFault);
-        CHECK(boom->retryable);
+        // A create never meets a row that is gone (its row is inserted in the same transaction),
+        // so the same text on a create is a plain store fault.
         const auto created = baseline_failure(surface, BaselineWriteMode::Create, "",
-                                              result_with(Status::MembersFailedAfterWrite, "delete failed"));
+                                              result_with(Status::StoreFailure, gone));
         REQUIRE(created.has_value());
-        CHECK_FALSE(created->retryable);
-        CHECK(created->remediation.find(surface == BaselineSurface::Rest ? "PUT" : "update_guardian_baseline") !=
-              std::string::npos);
+        CHECK(created->kind == BaselineFailureKind::StoreFault);
     }
 }
 
