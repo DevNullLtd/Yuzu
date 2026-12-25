@@ -275,7 +275,7 @@ TEST_CASE("submit: a request the renderer would refuse is refused now", "[outbou
         body += std::string{i ? "," : ""} + "\"" + name + R"(":{"$var":")" + name + "\"}";
     }
     const std::string json =
-        R"({"pack_format":1,"registry_version":4,"name":"example_api","version":1,"definitions":[)"
+        R"({"pack_format":1,"registry_version":5,"name":"example_api","version":1,"definitions":[)"
         R"({"id":"big","effect":"mutation","method":"post","repeat_safe":true,"path_segments":["api"],)"
         R"("variables":[)" +
         vars + R"(],"body_template":{)" + body + "}}]}";
@@ -303,7 +303,7 @@ namespace {
 
 /// A pack whose one definition writes the request id into its body.
 const char* const kTracedPack =
-    R"({"pack_format":1,"registry_version":4,"name":"example_api","version":1,"definitions":[)"
+    R"({"pack_format":1,"registry_version":5,"name":"example_api","version":1,"definitions":[)"
     R"({"id":"traced","effect":"mutation","method":"post","repeat_safe":true,)"
     R"("path_segments":["api"],)"
     R"("variables":[{"name":"title","type":"string","data_class":"operational","max_len":64}],)"

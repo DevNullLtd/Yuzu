@@ -17,13 +17,17 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <thread>
+#include <cstdint>
+#include <ctime>
 #include <functional>
+#include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace yuzu::server::outbound;
@@ -35,7 +39,7 @@ namespace {
 
 const char* sender_pack_json() {
     return R"json({
-  "pack_format": 1, "registry_version": 4, "name": "example_api", "version": 1,
+  "pack_format": 1, "registry_version": 5, "name": "example_api", "version": 1,
   "evidence": {"receiver_dedup": {"source": "vendor_documentation",
       "reference": "Example API guide, section 4", "note": "One effect per key for 24 hours."}},
   "definitions": [
@@ -63,12 +67,51 @@ const char* sender_pack_json() {
 })json";
 }
 
+/// A pack that declares the headers that carry its budget: the count left in the window and the
+/// time the window ends, as epoch seconds. `scope` is "group" or "definition". It has two
+/// definitions, so a budget shared by both and one kept per definition can be told apart.
+std::string budget_pack_json(const std::string& name, const std::string& scope) {
+    const std::string definition = R"json(
+   {"id": "ID", "effect": "mutation", "method": "post",
+    "path_segments": ["api", "ID"],
+    "variables": [{"name": "title", "type": "string", "data_class": "operational", "max_len": 200}],
+    "body_template": {"title": {"$var": "title"}},
+    "extraction": [{"name": "ref", "source": "json_pointer", "pointer": "/id",
+                    "is_reference": true}],
+    "rules": [{"status_lo": 201, "status_hi": 201, "pointer": "/id", "outcome": "delivered"},
+              {"status_lo": 400, "status_hi": 400, "outcome": "rejected"},
+              {"status_lo": 429, "status_hi": 429, "outcome": "throttled"}],
+    "guarantee": {"class": "receiver_dedup", "carrier": "header", "header": "Idempotency-Key",
+                  "scope": "account", "same_key_diff": "refused", "window_seconds": 86400}})json";
+    const auto one = [&](const std::string& id) {
+        std::string text = definition;
+        for (std::size_t at = text.find("ID"); at != std::string::npos; at = text.find("ID", at))
+            text.replace(at, 2, id);
+        return text;
+    };
+    return R"json({
+  "pack_format": 1, "registry_version": 5, "name": ")json" +
+           name + R"json(", "version": 1,
+  "evidence": {"receiver_dedup": {"source": "vendor_documentation",
+      "reference": "Example API guide, section 4", "note": "One effect per key for 24 hours."}},
+  "throttle": {"limit": "X-RateLimit-Limit", "remaining": "X-RateLimit-Remaining",
+               "reset": {"header": "X-RateLimit-Reset", "form": "epoch_seconds"},
+               "scope": ")json" +
+           scope + R"json("},
+  "definitions": [)json" +
+           one("create_record") + "," + one("create_other") + "\n  ]\n}";
+}
+
 DefinitionCatalogue make_catalogue() {
     std::vector<Pack> packs;
-    auto pack = parse_pack(sender_pack_json());
-    if (!pack)
-        throw std::runtime_error("fixture pack refused at " + pack.error().where);
-    packs.push_back(std::move(*pack));
+    for (const std::string& text :
+         {std::string{sender_pack_json()}, budget_pack_json("budget_api", "group"),
+          budget_pack_json("budget_def_api", "definition")}) {
+        auto pack = parse_pack(text);
+        if (!pack)
+            throw std::runtime_error("fixture pack refused at " + pack.error().where);
+        packs.push_back(std::move(*pack));
+    }
     return DefinitionCatalogue{std::move(packs)};
 }
 
@@ -85,13 +128,16 @@ public:
     std::function<void()> on_claim;          ///< runs inside claim_next, after the claim
     bool is_open = true;
     std::vector<RequestRecord> queue;
-    std::expected<Connection, ConnectionError> conn;
+    std::expected<Connection, ConnectionError> conn; ///< what every connection id answers
+    /// Connections that answer for themselves; any other id gets `conn`.
+    std::map<std::int64_t, std::expected<Connection, ConnectionError>> by_id;
     std::optional<ConnectionError> credential_error; ///< empty: the credential opens
     RequestResult<bool> intent = true;
     RequestResult<bool> settle_result = true;
     RequestResult<bool> release_result = true;
     RequestResult<ReclaimCounts> reclaim = ReclaimCounts{};
     std::optional<Err> expire_error;        ///< empty: expire_due answers
+    std::vector<std::string> expired_ids;   ///< what expire_due answers when it does not fail
     std::optional<Err> claim_error;         ///< empty: claim_next answers
     RequestResult<bool> late_result = true; ///< what record_late_result answers
     RequestResult<bool> mark_result = true; ///< what mark_audit_written answers
@@ -105,6 +151,11 @@ public:
     std::vector<std::pair<std::string, std::string>> late; ///< (token, result)
     std::vector<std::int32_t> marked;
     std::optional<LeaderFence> last_fence;
+    /// True: claim_next skips queued requests of the connections it is told to leave out. False
+    /// (the default): it ignores the set, so a held connection is claimed and given back.
+    bool honour_exclusion = false;
+    std::vector<std::int64_t> excluded_seen; ///< the set the last claim_next was given
+    std::vector<std::int64_t> claimed;       ///< the connection of every request claimed
 
     void note(const std::string& what) const {
         if (log)
@@ -116,23 +167,33 @@ public:
         note("expire");
         if (expire_error)
             return std::unexpected(*expire_error);
-        return std::vector<std::string>{};
+        return expired_ids;
     }
     RequestResult<ReclaimCounts> reclaim_expired(std::size_t, const LeaderFence& f) override {
         note("reclaim");
         last_fence = f;
         return reclaim;
     }
-    RequestResult<std::optional<RequestRecord>> claim_next(const LeaderFence& f,
-                                                           std::chrono::seconds) override {
+    RequestResult<std::optional<RequestRecord>>
+    claim_next(const LeaderFence& f, std::chrono::seconds,
+               std::span<const std::int64_t> excluded_connections) override {
         note("claim");
         last_fence = f;
+        excluded_seen.assign(excluded_connections.begin(), excluded_connections.end());
         if (claim_error)
             return std::unexpected(*claim_error);
-        if (queue.empty())
+        auto next = queue.begin();
+        if (honour_exclusion) {
+            next = std::ranges::find_if(queue, [&](const RequestRecord& request) {
+                return std::ranges::find(excluded_connections, request.connection_id) ==
+                       excluded_connections.end();
+            });
+        }
+        if (next == queue.end())
             return std::optional<RequestRecord>{};
-        auto r = queue.front();
-        queue.erase(queue.begin());
+        auto r = *next;
+        queue.erase(next);
+        claimed.push_back(r.connection_id);
         if (on_claim)
             on_claim();
         return std::optional<RequestRecord>{std::move(r)};
@@ -168,8 +229,10 @@ public:
         return mark_result;
     }
     RequestResult<std::int64_t> count_audit_owed() const override { return owed; }
-    std::expected<Connection, ConnectionError> connection(std::int64_t) const override {
+    std::expected<Connection, ConnectionError> connection(std::int64_t id) const override {
         ++const_cast<FakeBackend*>(this)->connection_reads;
+        if (const auto found = by_id.find(id); found != by_id.end())
+            return found->second;
         return conn;
     }
     std::expected<OpenedCredential, ConnectionError>
@@ -195,6 +258,8 @@ public:
     int sends = 0;
     std::optional<PreparedRequest> seen;
     std::optional<Deadline> deadline;
+    /// When set, answers in place of `result` (it may move a clock or run another attempt).
+    std::function<SendResult(const PreparedRequest&)> script;
     SendResult send(const PreparedRequest& request, Deadline d) override {
         ++sends;
         if (log)
@@ -203,6 +268,8 @@ public:
         deadline = d;
         if (throws)
             throw std::runtime_error("transport blew up");
+        if (script)
+            return script(request);
         return result;
     }
 };
@@ -262,7 +329,9 @@ struct Rig {
         c.spec.host = "records.example.com";
         c.spec.path_prefix = "/a/b";
         c.spec.auth = AuthScheme::BearerStatic;
-        c.spec.allowed = {{"example_api", "create_record"}, {"example_api", "ping"}};
+        c.spec.allowed = {{"example_api", "create_record"},    {"example_api", "ping"},
+                          {"budget_api", "create_record"},     {"budget_api", "create_other"},
+                          {"budget_def_api", "create_record"}, {"budget_def_api", "create_other"}};
         backend.conn = c;
         backend.queue.push_back(record());
         SenderDeps deps{backend,
@@ -323,6 +392,29 @@ struct Rig {
         r.state = S::Sending;
         r.variables = *canonical_variable_bytes(*def, {{"title", kTitle}});
         return r;
+    }
+
+    /// A claimed request of any shipped definition, on any connection.
+    RequestRecord pack_record(const std::string& pack_name, const std::string& definition_id,
+                              std::int64_t connection_id = 7) const {
+        const auto* def = catalogue.find(pack_name, definition_id);
+        const auto* pack = catalogue.find_pack(pack_name);
+        RequestRecord r = record();
+        r.pack = pack_name;
+        r.pack_digest_hex = to_hex(pack->digest());
+        r.definition_id = definition_id;
+        r.connection_id = connection_id;
+        r.variables = *canonical_variable_bytes(*def, {{"title", kTitle}});
+        return r;
+    }
+
+    /// Another connection that answers for itself: the default one with this id and group.
+    void add_connection(std::int64_t id, const std::string& group) {
+        Connection c = *backend.conn;
+        c.id = id;
+        c.spec.slug = "records" + std::to_string(id);
+        c.spec.quota_group = group;
+        backend.by_id[id] = c;
     }
 
     /// A claimed request of the definition that writes the request id into its body, at the given
@@ -774,6 +866,7 @@ TEST_CASE("sender: the result table, row by row", "[outbound_sender]") {
     const auto auth =
         check(input(C::AuthFailed, T::Definite), S::RetryWait, "auth_failed", kAuthHold);
     CHECK(auth.pacer_hold == kAuthHold);
+    CHECK(auth.group_hold == 0s); // a refused credential belongs to one connection
     CHECK_FALSE(auth.throttled);
     // Nothing reached the vendor, or the vendor says nothing happened: backoff.
     check(input(C::NoEffect, T::NotSent, 1), S::RetryWait, "not_sent", kBackoffBase);
@@ -803,22 +896,24 @@ TEST_CASE("sender: the attempt's result text names what happened", "[outbound_se
           "delivered_reference_unknown");
 }
 
-TEST_CASE("sender: a throttle waits the larger of the backoff and Retry-After, and holds the "
-          "connection for it",
+TEST_CASE("sender: a throttle waits the larger of the backoff and Retry-After, and holds the quota "
+          "group for it",
           "[outbound_sender]") {
     auto in = input(C::Throttled, T::Definite, 2);
-    // No header: the backoff of attempt 2, and the pacer waits the same.
+    // No header: the backoff of attempt 2, and the quota group waits the same. The connection's own
+    // pacer hold is for a refused credential only.
     auto mapped = map_result(in, kCeiling);
     CHECK(mapped.spec.to == S::RetryWait);
     CHECK(mapped.spec.reason == "throttled");
     CHECK(mapped.spec.delay == kBackoffBase * 2);
-    CHECK(mapped.pacer_hold == kBackoffBase * 2);
+    CHECK(mapped.group_hold == kBackoffBase * 2);
+    CHECK(mapped.pacer_hold == 0s);
     CHECK(mapped.throttled);
     // A header above the backoff is the floor.
     in.retry_after = stated(300s);
     mapped = map_result(in, kCeiling);
     CHECK(mapped.spec.delay == 300s);
-    CHECK(mapped.pacer_hold == 300s);
+    CHECK(mapped.group_hold == 300s);
     // A header below the backoff does not lower it.
     in.retry_after = stated(2s);
     mapped = map_result(in, kCeiling);
@@ -835,6 +930,7 @@ TEST_CASE("sender: a throttle waits the larger of the backoff and Retry-After, a
     delivered.retry_after = stated(120s);
     CHECK(map_result(delivered, kCeiling).spec.to == S::Delivered);
     CHECK(map_result(delivered, kCeiling).pacer_hold == 0s);
+    CHECK(map_result(delivered, kCeiling).group_hold == 0s);
 }
 
 TEST_CASE("sender: a wait beyond the request's life, or a throttle after its expiry, ends dead",
@@ -846,11 +942,12 @@ TEST_CASE("sender: a wait beyond the request's life, or a throttle after its exp
     CHECK(mapped.spec.reason == "throttle_beyond_horizon");
     CHECK(mapped.spec.delay == 0s);
     CHECK(mapped.throttled);
-    // The request itself ends; the connection still waits the vendor's stated time, capped at the
-    // 72 hour horizon, so the other queued requests respect it.
-    CHECK(mapped.pacer_hold == kRetryAfterHorizonCap);
+    // The request itself ends; the quota group still waits the larger of the backoff and the
+    // vendor's stated time, capped at the 72 hour horizon, so the other queued requests respect it.
+    CHECK(mapped.group_hold == kRetryAfterHorizonCap);
+    CHECK(mapped.pacer_hold == 0s);
     in.retry_after = stated(7200s, true);
-    CHECK(map_result(in, kCeiling).pacer_hold == 7200s);
+    CHECK(map_result(in, kCeiling).group_hold == 7200s);
     // At or past the request's own expiry the reader states delay 0, so the sender decides.
     auto expired = input(C::Throttled, T::Definite);
     expired.expired = true;
@@ -918,7 +1015,7 @@ TEST_CASE("sender: the table applies end to end for a definite answer", "[outbou
         CHECK(rig.backend.releases[0].delay == kAuthHold);
         CHECK(rig.counter("yuzu_server_outbound_retries_total", "reason", "auth_failed") == 1.0);
     }
-    SECTION("429 with Retry-After waits at least that, and holds the connection") {
+    SECTION("429 with Retry-After waits at least that, and holds the quota group") {
         Rig rig;
         rig.backend.queue.push_back(rig.record());
         rig.transport.result = definite(429, "{}");
@@ -934,6 +1031,11 @@ TEST_CASE("sender: the table applies end to end for a definite answer", "[outbou
         CHECK(rig.counter("yuzu_server_outbound_throttled_total") == 1.0);
         CHECK(rig.counter("yuzu_server_outbound_retries_total", "reason", "throttled") == 1.0);
         CHECK(rig.counter("yuzu_server_outbound_throttle_beyond_horizon_total") == 0.0);
+        // The second request was given back by the quota group, not by the pacer.
+        CHECK(rig.counter("yuzu_server_outbound_quota_deferred_total", "reason", "group_held") ==
+              1.0);
+        CHECK(rig.counter("yuzu_server_outbound_quota_group_holds_total") == 1.0);
+        CHECK(rig.counter("yuzu_server_outbound_paced_total") == 0.0);
     }
     SECTION("429 with no header waits the backoff") {
         Rig rig;
@@ -942,7 +1044,7 @@ TEST_CASE("sender: the table applies end to end for a definite answer", "[outbou
         CHECK(rig.backend.settles.at(0).reason == "throttled");
         CHECK(rig.backend.settles.at(0).delay == kBackoffBase);
     }
-    SECTION("429 with a wait beyond the request's life ends dead; the connection still waits") {
+    SECTION("429 with a wait beyond the request's life ends dead; the quota group still waits") {
         Rig rig;
         rig.backend.queue.push_back(rig.record());
         rig.transport.result = definite(429, "{}");
@@ -955,6 +1057,8 @@ TEST_CASE("sender: the table applies end to end for a definite answer", "[outbou
         CHECK(rig.backend.releases[0].delay == kRetryAfterHorizonCap);
         CHECK(rig.counter("yuzu_server_outbound_throttle_beyond_horizon_total") == 1.0);
         CHECK(rig.counter("yuzu_server_outbound_throttled_total") == 1.0);
+        CHECK(rig.counter("yuzu_server_outbound_quota_deferred_total", "reason", "group_held") ==
+              1.0);
     }
     SECTION("429 after the request's own expiry ends dead") {
         Rig rig;
@@ -1100,6 +1204,843 @@ TEST_CASE("sender: a paced claim whose release fails is left to expire, and is n
     CHECK(rig.transport.sends == 1);
     CHECK(rig.backend.settles.size() == 1);
     CHECK(rig.backend.releases.size() == 1);
+}
+
+namespace {
+
+constexpr const char* kDeferred = "yuzu_server_outbound_quota_deferred_total";
+constexpr const char* kObservations = "yuzu_server_outbound_quota_observations_total";
+constexpr const char* kGroupHolds = "yuzu_server_outbound_quota_group_holds_total";
+
+/// Whole seconds since the epoch, now, as text plus `ahead`: what a vendor's reset header holds.
+std::string epoch_in(std::chrono::seconds ahead) {
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch());
+    return std::to_string((now + ahead).count());
+}
+
+/// An HTTP date (IMF-fixdate) `ahead` from now.
+std::string http_date_in(std::chrono::seconds ahead) {
+    const std::time_t at =
+        std::chrono::system_clock::to_time_t(std::chrono::system_clock::now() + ahead);
+    std::tm parts{};
+    gmtime_r(&at, &parts);
+    char text[64];
+    std::strftime(text, sizeof text, "%a, %d %b %Y %H:%M:%S GMT", &parts);
+    return text;
+}
+
+/// A definite answer of a pack that declares its budget: the count left, a window end `reset_in`
+/// from now, and a limit of 10.
+SendResult budget_answer(int status, const std::string& remaining, std::chrono::seconds reset_in) {
+    SendResult r = definite(status, status == 201 ? R"({"id":"abc"})" : "{}");
+    r.core.response_headers = {{"X-RateLimit-Limit", "10"},
+                               {"X-RateLimit-Remaining", remaining},
+                               {"X-RateLimit-Reset", epoch_in(reset_in)}};
+    return r;
+}
+
+/// A send the vendor never answered inside the 30 s deadline.
+SendResult deadline_exceeded() {
+    SendResult r;
+    r.core.outcome = SendOutcome::Ambiguous;
+    r.core.reason = OutcomeReason::DeadlineExceeded;
+    return r;
+}
+
+/// A send that was cut before a byte was written.
+SendResult deadline_during_connect() {
+    SendResult r;
+    r.core.outcome = SendOutcome::NotSent;
+    r.core.reason = OutcomeReason::DeadlineDuringConnect;
+    return r;
+}
+
+/// The delay of the last release.
+std::chrono::seconds last_release_delay(const Rig& rig) {
+    return rig.backend.releases.back().delay;
+}
+
+} // namespace
+
+TEST_CASE("sender: a used-up budget gives the next claim back unsent, before any credential work",
+          "[outbound_sender][quota]") {
+    Rig rig;
+    rig.backend.queue = {rig.pack_record("budget_api", "create_record"),
+                         rig.pack_record("budget_api", "create_record")};
+    rig.transport.result = budget_answer(201, "0", 120s);
+    CHECK(rig.tick() == 2);
+    CHECK(rig.transport.sends == 1);
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].to == S::RetryWait);
+    CHECK(rig.backend.releases[0].reason == "paced");
+    CHECK_FALSE(rig.backend.releases[0].audit_owed);
+    // The window ends about 120 s from now (the epoch is read against the whole second).
+    CHECK(rig.backend.releases[0].delay >= 118s);
+    CHECK(rig.backend.releases[0].delay <= 121s);
+    CHECK(rig.counter(kDeferred, "reason", "budget_exhausted") == 1.0);
+    CHECK(rig.counter(kDeferred, "reason", "group_held") == 0.0);
+    CHECK(rig.counter("yuzu_server_outbound_paced_total") == 0.0);
+    CHECK(rig.counter(kObservations, "result", "budget") == 1.0);
+    // No credential opened, no intent, no audit row for the deferral: only the first send's two.
+    CHECK(rig.backend.credential_opens == 1);
+    CHECK(std::ranges::count(rig.log, "intent") == 1);
+    CHECK(rig.rows.size() == 2);
+    // The window ends: the next claim learns the new one and sends.
+    rig.clock += 121s;
+    rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record"));
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 2);
+}
+
+TEST_CASE("sender: until the first answer of a declared pack one send is in flight, the rest wait",
+          "[outbound_sender][quota]") {
+    Rig rig;
+    rig.backend.conn->spec.quota_group = "g";
+    rig.add_connection(8, "g");
+    rig.backend.queue = {rig.pack_record("budget_api", "create_record", 7)};
+    int calls = 0;
+    rig.transport.script = [&](const PreparedRequest&) -> SendResult {
+        // Inside the first send (no answer yet) another connection of the group is claimed.
+        if (++calls == 1) {
+            rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record", 8));
+            (void)rig.sender->work();
+        }
+        return budget_answer(201, "5", 600s);
+    };
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 1); // the second claim was not sent
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].reason == "paced");
+    CHECK(rig.backend.releases[0].delay == 1s);
+    CHECK(rig.counter(kDeferred, "reason", "learning") == 1.0);
+    // After the answer the group has a budget, and the next claim sends.
+    rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record", 8));
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 2);
+    CHECK(rig.counter(kDeferred, "reason", "learning") == 1.0);
+}
+
+TEST_CASE("sender: an answer with no budget header lifts the restriction",
+          "[outbound_sender][quota]") {
+    Rig rig;
+    rig.backend.conn->spec.quota_group = "g";
+    rig.add_connection(8, "g");
+    rig.backend.queue = {rig.pack_record("budget_api", "create_record", 7)};
+    CHECK(rig.tick() == 1); // a 201 with no budget header
+    CHECK(rig.counter(kObservations, "result", "none") == 1.0);
+    int calls = 0;
+    rig.transport.script = [&](const PreparedRequest&) -> SendResult {
+        if (++calls == 1) {
+            rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record", 8));
+            (void)rig.sender->work();
+        }
+        return definite(201);
+    };
+    rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record", 7));
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 3); // the nested claim was sent, not made to wait
+    CHECK(rig.counter(kDeferred, "reason", "learning") == 0.0);
+    CHECK(rig.backend.releases.empty());
+}
+
+TEST_CASE(
+    "sender: a send that may have reached the vendor keeps its unit, one that did not gives it "
+    "back",
+    "[outbound_sender][quota]") {
+    SECTION("an ambiguous send keeps the unit") {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+        rig.transport.result = budget_answer(201, "1", 600s); // one unit left
+        CHECK(rig.tick() == 1);
+        rig.transport.result = deadline_exceeded();
+        rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record"));
+        CHECK(rig.tick() == 1);
+        CHECK(rig.transport.sends == 2);
+        // The unit is spent: the next claim waits for the window.
+        rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record"));
+        CHECK(rig.tick() == 1);
+        CHECK(rig.transport.sends == 2);
+        REQUIRE(rig.backend.releases.size() == 1);
+        CHECK(rig.counter(kDeferred, "reason", "budget_exhausted") == 1.0);
+    }
+    SECTION("a send that was not made gives the unit back") {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+        rig.transport.result = budget_answer(201, "1", 600s);
+        CHECK(rig.tick() == 1);
+        rig.transport.result = {};
+        rig.transport.result.core.outcome = SendOutcome::NotSent;
+        rig.transport.result.core.reason = OutcomeReason::DestinationRefused;
+        rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record"));
+        CHECK(rig.tick() == 1);
+        rig.transport.result = definite(201);
+        rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record"));
+        CHECK(rig.tick() == 1);
+        CHECK(rig.transport.sends == 3);
+        CHECK(rig.backend.releases.empty());
+        CHECK(rig.counter(kDeferred, "reason", "budget_exhausted") == 0.0);
+    }
+}
+
+TEST_CASE("sender: a budget header that cannot be read is ignored and does not lift the budget",
+          "[outbound_sender][quota]") {
+    Rig rig;
+    rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+    rig.transport.result = budget_answer(201, "1", 600s); // one unit left
+    CHECK(rig.tick() == 1);
+    rig.transport.result = definite(201);
+    rig.transport.result.core.response_headers = {{"X-RateLimit-Remaining", "not a number"}};
+    rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record"));
+    CHECK(rig.tick() == 1); // the last unit is used, and its answer cannot be read
+    CHECK(rig.counter(kObservations, "result", "unreadable") == 1.0);
+    // What was learned stands: the window has no unit left, so the next claim waits for it.
+    rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record"));
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 2);
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.counter(kDeferred, "reason", "budget_exhausted") == 1.0);
+}
+
+TEST_CASE("sender: a throttle on one connection holds every connection of its group, and only "
+          "that group",
+          "[outbound_sender][quota]") {
+    Rig rig;
+    rig.backend.conn->spec.quota_group = "g";
+    rig.add_connection(8, "g");
+    rig.add_connection(9, "h");
+    rig.add_connection(10, ""); // alone: its own group
+    rig.backend.queue = {rig.record()};
+    rig.transport.result = definite(429, "{}");
+    rig.transport.result.core.response_headers = {{"Retry-After", "120"}};
+    CHECK(rig.tick() == 1);
+    CHECK(rig.counter(kGroupHolds) == 1.0);
+    CHECK(rig.counter(kDeferred, "reason", "group_held") == 0.0);
+
+    rig.transport.result = definite(201);
+    const auto queue = [&](std::int64_t connection) {
+        rig.backend.queue.push_back(rig.pack_record("example_api", "create_record", connection));
+    };
+    queue(8);  // the same group: waits
+    queue(9);  // another group: sends
+    queue(10); // no group: sends
+    queue(7);  // the throttled connection itself: waits
+    CHECK(rig.tick() == 4);
+    CHECK(rig.transport.sends == 3);
+    REQUIRE(rig.backend.releases.size() == 2);
+    for (const auto& release : rig.backend.releases) {
+        CHECK(release.reason == "paced");
+        CHECK(release.delay == 120s);
+        CHECK_FALSE(release.audit_owed);
+    }
+    CHECK(rig.counter(kDeferred, "reason", "group_held") == 2.0);
+    CHECK(rig.counter("yuzu_server_outbound_paced_total") == 0.0);
+    // No audit row for a deferral: each of the three sends wrote its two rows.
+    CHECK(rig.rows.size() == 6);
+    // The hold ends after the wait the throttled request got (120 s).
+    rig.clock += 121s;
+    queue(8);
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 4);
+}
+
+TEST_CASE("sender: a throttle on a connection with no group holds that connection only",
+          "[outbound_sender][quota]") {
+    Rig rig;
+    rig.add_connection(8, "");
+    rig.backend.queue = {rig.record()};
+    rig.transport.result = definite(429, "{}");
+    rig.transport.result.core.response_headers = {{"Retry-After", "60"}};
+    CHECK(rig.tick() == 1);
+    // The other connection (no group of its own, no shared one) is not held.
+    rig.transport.result = definite(201);
+    rig.backend.queue.push_back(rig.pack_record("example_api", "create_record", 8));
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 2);
+    // The throttled connection is.
+    rig.backend.queue.push_back(rig.record());
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 2);
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].delay == 60s);
+}
+
+TEST_CASE("sender: a connection whose quota group is held is not claimed, and is claimed again "
+          "when the hold ends",
+          "[outbound_sender][quota]") {
+    Rig rig;
+    rig.backend.honour_exclusion = true;
+    rig.backend.conn->spec.quota_group = "g";
+    rig.add_connection(8, "g");
+    rig.add_connection(9, "h");
+    const auto queue = [&](std::int64_t connection) {
+        return rig.pack_record("example_api", "create_record", connection);
+    };
+    // Each connection is attempted once, so the sender knows which group it is in.
+    rig.backend.queue = {queue(8), queue(9)};
+    CHECK(rig.tick() == 2);
+    CHECK(rig.backend.excluded_seen.empty());
+    // A throttle on connection 7 holds the group of 7 and 8 for 120 s.
+    rig.transport.result = definite(429, "{}");
+    rig.transport.result.core.response_headers = {{"Retry-After", "120"}};
+    rig.backend.queue = {rig.record()};
+    CHECK(rig.tick() == 1);
+    // Queued behind the hold: both connections of the group, and one of another group.
+    rig.transport.result = definite(201);
+    rig.backend.queue = {queue(8), rig.record(), queue(9)};
+    rig.backend.claimed.clear();
+    CHECK(rig.tick() == 1);
+    CHECK(rig.backend.claimed == std::vector<std::int64_t>{9});
+    CHECK(rig.backend.excluded_seen == std::vector<std::int64_t>{7, 8});
+    // The held ones were neither claimed nor given back: their rows are untouched.
+    REQUIRE(rig.backend.queue.size() == 2);
+    for (const auto& waiting : rig.backend.queue)
+        CHECK(waiting.attempt_no == 1);
+    CHECK(rig.backend.releases.empty());
+    CHECK(rig.counter(kDeferred, "reason", "group_held") == 0.0);
+    // When the hold ends the set is empty again and both are sent.
+    rig.clock += 121s;
+    CHECK(rig.tick() == 2);
+    CHECK(rig.backend.queue.empty());
+    CHECK(rig.backend.excluded_seen.empty());
+    CHECK(rig.backend.releases.empty());
+}
+
+TEST_CASE("sender: the table of connection groups is bounded", "[outbound_sender][quota]") {
+    ConnectionGroups groups;
+    for (std::int64_t id = 1;
+         id <= static_cast<std::int64_t>(ConnectionGroups::kMaxConnections) + 10; ++id)
+        groups.note(id, "g");
+    CHECK(groups.tracked() == ConnectionGroups::kMaxConnections);
+    groups.note(1, "h"); // a tracked connection can still change group
+    OutboundQuotaGroups quota;
+    const auto t0 = std::chrono::steady_clock::now();
+    quota.hold_group("h", 60s, t0);
+    CHECK(groups.held(quota, t0) == std::vector<std::int64_t>{1});
+    CHECK(groups.held(quota, t0 + 61s).empty());
+}
+
+TEST_CASE("sender: a refused credential holds its connection and does not hold the group",
+          "[outbound_sender][quota]") {
+    Rig rig;
+    rig.backend.conn->spec.quota_group = "g";
+    rig.add_connection(8, "g");
+    rig.backend.queue = {rig.record()};
+    rig.transport.result = definite(401, "{}");
+    CHECK(rig.tick() == 1);
+    rig.transport.result = definite(201);
+    rig.backend.queue.push_back(rig.pack_record("example_api", "create_record", 8));
+    rig.backend.queue.push_back(rig.record());
+    CHECK(rig.tick() == 2);
+    CHECK(rig.transport.sends == 2); // connection 8 sent, connection 7 waited
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].delay == kAuthHold);
+    CHECK(rig.counter("yuzu_server_outbound_paced_total") == 1.0);
+    CHECK(rig.counter(kDeferred, "reason", "group_held") == 0.0);
+    CHECK(rig.counter(kGroupHolds) == 0.0);
+}
+
+TEST_CASE("sender: a shorter throttle answer never shortens a group hold",
+          "[outbound_sender][quota]") {
+    Rig rig;
+    rig.backend.conn->spec.quota_group = "g";
+    rig.add_connection(8, "g");
+    rig.backend.queue = {rig.record()};
+    int calls = 0;
+    rig.transport.script = [&](const PreparedRequest&) -> SendResult {
+        SendResult r = definite(429, "{}");
+        if (++calls == 1) {
+            // Inside this send, the other connection of the group is answered first and asks for
+            // 600 s; this one then answers with 60 s.
+            rig.backend.queue.push_back(rig.pack_record("example_api", "create_record", 8));
+            (void)rig.sender->work();
+            r.core.response_headers = {{"Retry-After", "60"}};
+        } else {
+            r.core.response_headers = {{"Retry-After", "600"}};
+        }
+        return r;
+    };
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 2);
+    REQUIRE(rig.backend.settles.size() == 2);
+    CHECK(rig.counter(kGroupHolds) == 2.0);
+    rig.backend.queue.push_back(rig.record());
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 2);
+    CHECK(last_release_delay(rig) == 600s);
+}
+
+TEST_CASE("sender: a reset header with no Retry-After delays a throttle by the time it gives",
+          "[outbound_sender][quota]") {
+    // Pack A declares its headers: a 429 with the count left at 0 and a reset time, no Retry-After.
+    Rig a;
+    a.backend.queue = {a.pack_record("budget_api", "create_record")};
+    a.transport.result = budget_answer(201, "2", 300s);
+    CHECK(a.tick() == 1);
+    a.transport.result = budget_answer(429, "0", 300s);
+    a.backend.queue.push_back(a.pack_record("budget_api", "create_record"));
+    CHECK(a.tick() == 1);
+    REQUIRE(a.backend.settles.size() == 2);
+    CHECK(a.backend.settles[1].to == S::RetryWait);
+    CHECK(a.backend.settles[1].reason == "throttled");
+    const auto delay_a = a.backend.settles[1].delay;
+    CHECK(delay_a >= 298s);
+    CHECK(delay_a <= 301s);
+    a.backend.queue.push_back(a.pack_record("budget_api", "create_record"));
+    CHECK(a.tick() == 1);
+    CHECK(a.transport.sends == 2); // the group is held
+    CHECK(last_release_delay(a) >= 298s);
+    CHECK(last_release_delay(a) <= 301s);
+
+    // Pack B declares nothing: a 429 with Retry-After as an HTTP date.
+    Rig b;
+    b.transport.result = definite(429, "{}");
+    b.transport.result.core.response_headers = {{"Retry-After", http_date_in(300s)}};
+    CHECK(b.tick() == 1);
+    REQUIRE(b.backend.settles.size() == 1);
+    CHECK(b.backend.settles[0].reason == "throttled");
+    const auto delay_b = b.backend.settles[0].delay;
+    CHECK(delay_b >= 298s);
+    CHECK(delay_b <= 301s);
+    b.backend.queue.push_back(b.record());
+    CHECK(b.tick() == 1);
+    CHECK(b.transport.sends == 1);
+    CHECK(last_release_delay(b) >= 298s);
+    CHECK(last_release_delay(b) <= 301s);
+    // The same code ran for both: the same wait, to within the clock's second.
+    CHECK(delay_a - delay_b <= 3s);
+    CHECK(delay_b - delay_a <= 3s);
+    // Neither answer gave a pack that declares nothing a budget to learn.
+    CHECK(b.counter(kObservations, "result", "budget") == 0.0);
+    CHECK(b.counter(kObservations, "result", "none") == 0.0);
+    CHECK(b.counter(kObservations, "result", "unreadable") == 0.0);
+}
+
+TEST_CASE("sender: a Retry-After on the answer wins over the reset header",
+          "[outbound_sender][quota]") {
+    Rig rig;
+    rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+    rig.transport.result = budget_answer(429, "0", 900s);
+    rig.transport.result.core.response_headers.emplace_back("Retry-After", "100");
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.backend.settles.size() == 1);
+    CHECK(rig.backend.settles[0].delay == 100s);
+}
+
+TEST_CASE("sender: a reset header further away than 72 hours ends the request as Retry-After does",
+          "[outbound_sender][quota]") {
+    // The request lives to the year 2100, so only the stated wait can end it.
+    SECTION("a reset 80 hours away ends dead; the group still waits 72 hours") {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+        rig.transport.result = budget_answer(429, "0", std::chrono::hours{80});
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.backend.settles.size() == 1);
+        CHECK(rig.backend.settles[0].to == S::Dead);
+        CHECK(rig.backend.settles[0].reason == "throttle_beyond_horizon");
+        CHECK(rig.counter("yuzu_server_outbound_throttle_beyond_horizon_total") == 1.0);
+        rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record"));
+        CHECK(rig.tick() == 1);
+        CHECK(rig.transport.sends == 1); // the group is held
+        CHECK(last_release_delay(rig) == kRetryAfterHorizonCap);
+    }
+    SECTION("a Retry-After of the same time ends dead the same way") {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+        rig.transport.result = budget_answer(429, "0", std::chrono::hours{80});
+        rig.transport.result.core.response_headers.emplace_back("Retry-After", "288000");
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.backend.settles.size() == 1);
+        CHECK(rig.backend.settles[0].to == S::Dead);
+        CHECK(rig.backend.settles[0].reason == "throttle_beyond_horizon");
+    }
+    SECTION("a reset 70 hours away waits for it and is never retried earlier") {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+        rig.transport.result = budget_answer(429, "0", std::chrono::hours{70});
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.backend.settles.size() == 1);
+        CHECK(rig.backend.settles[0].to == S::RetryWait);
+        CHECK(rig.backend.settles[0].reason == "throttled");
+        CHECK(rig.backend.settles[0].delay >= std::chrono::hours{70} - 3s);
+        CHECK(rig.backend.settles[0].delay <= std::chrono::hours{70} + 3s);
+    }
+}
+
+TEST_CASE("sender: a budget kept per definition does not stop the pack's other definitions",
+          "[outbound_sender][quota]") {
+    const auto other_definition_sends = [](const char* pack) {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record(pack, "create_record")};
+        rig.transport.result = budget_answer(201, "0", 600s);
+        rig.tick();
+        rig.backend.queue.push_back(rig.pack_record(pack, "create_other"));
+        rig.transport.result = definite(201);
+        rig.tick();
+        return rig.transport.sends == 2;
+    };
+    CHECK_FALSE(other_definition_sends("budget_api")); // one budget for the group
+    CHECK(other_definition_sends("budget_def_api"));   // one budget per definition
+}
+
+TEST_CASE("sender: the budget headers are counted, and their text reaches no log, audit row or "
+          "metric",
+          "[outbound_sender][quota][security]") {
+    std::ostringstream log;
+    auto logger = std::make_shared<spdlog::logger>(
+        "outbound_sender_quota_test", std::make_shared<spdlog::sinks::ostream_sink_mt>(log));
+    logger->set_level(spdlog::level::trace);
+    const auto previous = spdlog::default_logger();
+    spdlog::set_default_logger(logger);
+    Rig rig;
+    rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+    // A duplicated count and a garbled reset: unreadable, ignored, never repeated anywhere.
+    rig.transport.result = definite(201);
+    rig.transport.result.core.response_headers = {{"X-RateLimit-Remaining", kVendorText},
+                                                  {"x-ratelimit-remaining", "3"},
+                                                  {"X-RateLimit-Reset", kVendorText}};
+    rig.tick();
+    // No declared header at all.
+    rig.transport.result = definite(201);
+    rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record"));
+    rig.tick();
+    // A readable budget.
+    rig.transport.result = budget_answer(201, "7", 600s);
+    rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record"));
+    rig.tick();
+    spdlog::set_default_logger(previous);
+    logger->flush();
+    CHECK(rig.counter(kObservations, "result", "unreadable") == 1.0);
+    CHECK(rig.counter(kObservations, "result", "none") == 1.0);
+    CHECK(rig.counter(kObservations, "result", "budget") == 1.0);
+    std::string text = log.str() + rig.metrics.serialize();
+    for (const auto& row : rig.rows)
+        text += row.action + row.result + row.target_id + row.detail;
+    CHECK_FALSE(text.empty());
+    CHECK(text.find(kVendorText) == std::string::npos);
+    CHECK(text.find("X-RateLimit") == std::string::npos);
+    CHECK(text.find("x-ratelimit") == std::string::npos);
+}
+
+TEST_CASE("sender: a pack that declares nothing is never observed", "[outbound_sender][quota]") {
+    Rig rig;
+    rig.transport.result = definite(201);
+    rig.transport.result.core.response_headers = {{"X-RateLimit-Remaining", "0"},
+                                                  {"X-RateLimit-Reset", epoch_in(600s)}};
+    rig.backend.queue.push_back(rig.record());
+    CHECK(rig.tick() == 2);
+    CHECK(rig.transport.sends == 2); // nothing was learned from the headers
+    for (const char* result : {"budget", "none", "unreadable"})
+        CHECK(rig.counter(kObservations, "result", result) == 0.0);
+}
+
+TEST_CASE("sender: each answer of a declared pack is counted as budget, none or unreadable",
+          "[outbound_sender][quota]") {
+    const auto counts = [](Rig& rig) {
+        return std::vector<double>{rig.counter(kObservations, "result", "budget"),
+                                   rig.counter(kObservations, "result", "none"),
+                                   rig.counter(kObservations, "result", "unreadable")};
+    };
+    SECTION("a readable budget") {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+        rig.transport.result = budget_answer(201, "7", 600s);
+        rig.tick();
+        CHECK(counts(rig) == std::vector<double>{1.0, 0.0, 0.0});
+    }
+    SECTION("no declared header on the answer") {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+        rig.transport.result = definite(201);
+        rig.tick();
+        CHECK(counts(rig) == std::vector<double>{0.0, 1.0, 0.0});
+    }
+    SECTION("a declared header that cannot be read, whatever its letter case") {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+        rig.transport.result = definite(201);
+        rig.transport.result.core.response_headers = {{"x-ratelimit-remaining", "not a number"}};
+        rig.tick();
+        CHECK(counts(rig) == std::vector<double>{0.0, 0.0, 1.0});
+    }
+    SECTION("a send that was not made reads no answer") {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+        rig.transport.result = {};
+        rig.transport.result.core.outcome = SendOutcome::NotSent;
+        rig.transport.result.core.reason = OutcomeReason::DestinationRefused;
+        rig.tick();
+        CHECK(counts(rig) == std::vector<double>{0.0, 0.0, 0.0});
+    }
+}
+
+TEST_CASE("sender: a quota unit reserved before the send is given back on every refusal that "
+          "follows",
+          "[outbound_sender][quota]") {
+    struct Row {
+        const char* name;
+        std::function<void(Rig&)> arrange;
+        std::function<void(Rig&)> disarm;
+    };
+    const std::vector<Row> rows{
+        {"the credential cannot be opened",
+         [](Rig& r) { r.backend.credential_error = ConnectionError::CredentialUnavailable; },
+         [](Rig& r) {
+             r.backend.credential_error.reset();
+         }},
+        {"the request cannot be rendered",
+         [](Rig& r) { r.backend.queue[0].variables = std::string{}; },
+         [](Rig&) {
+         }},
+        {"the credential does not fit its header", [](Rig& r) { r.backend.secret = "bad\tsecret"; },
+         [](Rig& r) {
+             r.backend.secret = kSecret;
+         }},
+        {"the claim has no room left for a send",
+         [](Rig& r) {
+             r.backend.on_claim = [&r] {
+                 r.clock += 85s;
+             };
+         },
+         [](Rig& r) {
+             r.backend.on_claim = nullptr;
+         }},
+        {"the intent audit row cannot be stored",
+         [](Rig& r) { r.fail_action = "outbound.request.send_intent"; },
+         [](Rig& r) {
+             r.fail_action.clear();
+         }},
+        {"the intent insert is refused", [](Rig& r) { r.backend.intent = false; },
+         [](Rig& r) {
+             r.backend.intent = true;
+         }},
+        {"the intent insert throws",
+         [](Rig& r) {
+             r.backend.on_intent = [] {
+                 throw std::runtime_error("store blew up");
+             };
+         },
+         [](Rig& r) {
+             r.backend.on_intent = nullptr;
+         }},
+        {"leadership is lost after the intent",
+         [](Rig& r) {
+             r.backend.on_intent = [&r] {
+                 r.leader = false;
+             };
+         },
+         [](Rig& r) {
+             r.backend.on_intent = nullptr;
+             r.leader = true;
+         }},
+    };
+    for (const auto& row : rows) {
+        INFO(row.name);
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+        row.arrange(rig);
+        rig.tick();
+        CHECK(rig.transport.sends == 0);
+        // A reserved unit that was left behind would make the next claim wait to learn.
+        row.disarm(rig);
+        rig.backend.queue.clear();
+        rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record"));
+        rig.tick();
+        CHECK(rig.transport.sends == 1);
+        CHECK(rig.counter(kDeferred, "reason", "learning") == 0.0);
+    }
+}
+
+TEST_CASE("sender: the quota series are seeded at zero", "[outbound_sender][metrics][quota]") {
+    Rig rig;
+    const std::string text = rig.metrics.serialize();
+    for (const char* reason : {"group_held", "budget_exhausted", "learning"})
+        CHECK(text.find(std::string{kDeferred} + "{reason=\"" + reason + "\"} 0") !=
+              std::string::npos);
+    for (const char* result : {"budget", "none", "unreadable"})
+        CHECK(text.find(std::string{kObservations} + "{result=\"" + result + "\"} 0") !=
+              std::string::npos);
+    CHECK(text.find(std::string{kGroupHolds} + " 0") != std::string::npos);
+    // No connection, group, pack or definition label on any of them.
+    for (const char* name : {kDeferred, kObservations, kGroupHolds})
+        for (const char* label : {"connection", "group", "pack", "definition"})
+            CHECK(text.find(std::string{name} + "{" + label) == std::string::npos);
+}
+
+// --- the 30 s send deadline (sender level; the transport's own deadline has its own cases) -----
+
+TEST_CASE("sender: a send that outlives the 30 s deadline is ambiguous and is never repeated",
+          "[outbound_sender][outbound_deadline]") {
+    Rig rig;
+    const auto start = rig.clock;
+    rig.transport.script = [&](const PreparedRequest&) -> SendResult {
+        rig.clock += kSendDeadline + 400ms;
+        return deadline_exceeded();
+    };
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.deadline.has_value());
+    CHECK(rig.transport.deadline->at == start + kSendDeadline);
+    REQUIRE(rig.backend.settles.size() == 1);
+    CHECK(rig.backend.settles[0].to == S::NeedsResolution);
+    CHECK(rig.backend.settles[0].reason == "ambiguous_send");
+    CHECK(rig.transport.sends == 1);
+    CHECK(std::ranges::count(rig.log, "intent") == 1);
+    CHECK(rig.index("intent") < rig.index("send"));
+    CHECK(rig.backend.releases.empty());
+    for (const char* why : {"not_sent", "no_effect", "read_failed", "auth_failed", "throttled"})
+        CHECK(rig.counter("yuzu_server_outbound_retries_total", "reason", why) == 0.0);
+    CHECK(rig.counter("yuzu_server_outbound_throttled_total") == 0.0);
+    CHECK(rig.counter("yuzu_server_outbound_send_status_class_total", "class", "none") == 1.0);
+}
+
+TEST_CASE("sender: the spacing after a 30 s send runs from the end of the send, not its start",
+          "[outbound_sender][outbound_deadline][outbound_pacer]") {
+    Rig rig{250ms};
+    int calls = 0;
+    rig.transport.script = [&](const PreparedRequest&) -> SendResult {
+        if (++calls == 1) {
+            rig.clock += kSendDeadline + 400ms;
+            return deadline_exceeded();
+        }
+        return definite(201);
+    };
+    CHECK(rig.tick() == 1);
+    // 100 ms after the send ended: still inside the 250 ms interval, though the send began 30 s
+    // ago.
+    rig.clock += 100ms;
+    rig.backend.queue.push_back(rig.record());
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 1);
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].reason == "paced");
+    CHECK(rig.backend.releases[0].delay == 1s);
+    // 300 ms after it ended: free.
+    rig.clock += 200ms;
+    rig.backend.queue.push_back(rig.record());
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 2);
+}
+
+TEST_CASE("sender: a send that hangs holds neither its connection nor its group",
+          "[outbound_sender][outbound_deadline]") {
+    // No hold follows a send that never answered. A hanging vendor is
+    // met again at once on the same connection and in the same group.
+    const auto hanging = map_result(input(C::Ambiguous, T::Ambiguous), kCeiling);
+    CHECK(hanging.pacer_hold == 0s);
+    CHECK(hanging.group_hold == 0s);
+    CHECK_FALSE(hanging.throttled);
+
+    Rig rig;
+    rig.backend.conn->spec.quota_group = "g";
+    rig.add_connection(8, "g");
+    rig.backend.queue = {rig.record()};
+    int calls = 0;
+    rig.transport.script = [&](const PreparedRequest&) -> SendResult {
+        if (++calls == 1) {
+            rig.clock += kSendDeadline + 400ms;
+            return deadline_exceeded();
+        }
+        return definite(201);
+    };
+    CHECK(rig.tick() == 1);
+    rig.backend.queue.push_back(rig.pack_record("example_api", "create_record", 7));
+    rig.backend.queue.push_back(rig.pack_record("example_api", "create_record", 8));
+    CHECK(rig.tick() == 2);
+    CHECK(rig.transport.sends == 3);
+    CHECK(rig.backend.releases.empty());
+    CHECK(rig.counter(kGroupHolds) == 0.0);
+    for (const char* reason : {"group_held", "budget_exhausted", "learning"})
+        CHECK(rig.counter(kDeferred, "reason", reason) == 0.0);
+}
+
+TEST_CASE("sender: a send cut before a byte was written is not sent, and gives its unit back",
+          "[outbound_sender][outbound_deadline][quota]") {
+    SECTION("the request waits and is retried") {
+        Rig rig;
+        rig.transport.script = [&](const PreparedRequest&) -> SendResult {
+            rig.clock += kSendDeadline + 400ms;
+            return deadline_during_connect();
+        };
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.backend.settles.size() == 1);
+        CHECK(rig.backend.settles[0].to == S::RetryWait);
+        CHECK(rig.backend.settles[0].reason == "not_sent");
+        CHECK(rig.backend.settles[0].delay == kBackoffBase);
+        // The intent was written before the send; the settle, not a reclaim, ends the attempt.
+        CHECK(std::ranges::count(rig.log, "intent") == 1);
+        CHECK(rig.backend.releases.empty());
+        CHECK(rig.counter("yuzu_server_outbound_retries_total", "reason", "not_sent") == 1.0);
+    }
+    SECTION("the unit of a declared pack is not spent") {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+        rig.transport.result = budget_answer(201, "1", 600s); // one unit left
+        CHECK(rig.tick() == 1);
+        rig.transport.script = [&](const PreparedRequest&) -> SendResult {
+            rig.clock += kSendDeadline + 400ms;
+            return deadline_during_connect();
+        };
+        rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record"));
+        CHECK(rig.tick() == 1);
+        rig.transport.script = nullptr;
+        rig.transport.result = definite(201);
+        rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record"));
+        CHECK(rig.tick() == 1);
+        CHECK(rig.transport.sends == 3);
+        CHECK(rig.counter(kDeferred, "reason", "budget_exhausted") == 0.0);
+    }
+}
+
+TEST_CASE("sender: a send that may have reached the vendor spends the unit of a declared pack",
+          "[outbound_sender][outbound_deadline][quota]") {
+    Rig rig;
+    rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+    rig.transport.result = budget_answer(201, "1", 600s); // one unit left
+    CHECK(rig.tick() == 1);
+    rig.transport.script = [&](const PreparedRequest&) -> SendResult {
+        rig.clock += kSendDeadline + 400ms;
+        return deadline_exceeded();
+    };
+    rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record"));
+    CHECK(rig.tick() == 1);
+    rig.transport.script = nullptr;
+    rig.transport.result = definite(201);
+    rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record"));
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 2); // the third claim waits for the window
+    CHECK(rig.counter(kDeferred, "reason", "budget_exhausted") == 1.0);
+}
+
+TEST_CASE("sender: the claim keeps room for a 30 s send, and a claim that has none is held first",
+          "[outbound_sender][outbound_deadline][quota]") {
+    SECTION("30.4 s spent after the intent still leaves room: the send goes") {
+        Rig rig;
+        rig.backend.on_intent = [&] {
+            rig.clock += 30s + 400ms;
+        };
+        rig.tick();
+        CHECK(rig.transport.sends == 1);
+        CHECK(rig.backend.releases.empty());
+    }
+    SECTION("a claim 84.6 s old is held before the intent, and its quota unit is given back") {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("budget_api", "create_record")};
+        rig.backend.on_claim = [&] {
+            rig.clock += 84s + 600ms;
+        };
+        rig.tick();
+        CHECK(rig.transport.sends == 0);
+        CHECK_FALSE(rig.logged("intent"));
+        REQUIRE(rig.backend.releases.size() == 1);
+        CHECK(rig.backend.releases[0].reason == "claim_too_short");
+        CHECK(rig.counter(kRefused, "reason", "claim_too_short") == 1.0);
+        // The unit reserved for it was not left behind.
+        rig.backend.on_claim = nullptr;
+        rig.backend.queue.push_back(rig.pack_record("budget_api", "create_record"));
+        rig.tick();
+        CHECK(rig.transport.sends == 1);
+        CHECK(rig.counter(kDeferred, "reason", "learning") == 0.0);
+    }
 }
 
 TEST_CASE("sender: with no injected random source the delay is jittered within its bounds",
@@ -1403,8 +2344,11 @@ TEST_CASE("sender[security]: no secret, title, wire key or vendor text reaches a
     rig.backend.queue.push_back(rig.record());
     rig.tick();
     rig.transport.throws = true; // the transport throws after the intent
-    rig.backend.queue.push_back(rig.record());
+    auto other_connection = rig.record();
+    other_connection.connection_id = 8; // connection 7's circuit is open by now: use another
+    rig.backend.queue.push_back(other_connection);
     rig.tick();
+    CHECK(rig.transport.sends == 6);
     spdlog::set_default_logger(previous);
     logger->flush();
     const auto wire_key = derive_wire_key(kId, 1);
@@ -1470,6 +2414,46 @@ TEST_CASE("sender: housekeeping and claim errors are survived and never send",
         CHECK(rig.transport.sends == 0);
         CHECK(rig.backend.releases.empty());
         CHECK(rig.backend.settles.empty());
+    }
+}
+
+TEST_CASE("sender: requests that expired undelivered are logged as a count and nothing else",
+          "[outbound_sender]") {
+    const auto run = [](const std::function<void(Rig&)>& arrange) {
+        std::ostringstream log;
+        auto logger = std::make_shared<spdlog::logger>(
+            "outbound_sender_expired_test", std::make_shared<spdlog::sinks::ostream_sink_mt>(log));
+        logger->set_level(spdlog::level::trace);
+        const auto previous = spdlog::default_logger();
+        spdlog::set_default_logger(logger);
+        {
+            Rig rig;
+            arrange(rig);
+            rig.tick();
+        }
+        spdlog::set_default_logger(previous);
+        logger->flush();
+        return log.str();
+    };
+    const std::string first = "11111111-1111-4111-8111-111111111111";
+    SECTION("three expired: one warning that says 3, and no id") {
+        const std::string text = run([&](Rig& rig) {
+            rig.backend.expired_ids = {first, "22222222-2222-4222-8222-222222222222",
+                                       "33333333-3333-4333-8333-333333333333"};
+        });
+        CHECK(text.find("3 request(s) expired before they were delivered") != std::string::npos);
+        CHECK(text.find("[warning]") != std::string::npos);
+        CHECK(text.find(first) == std::string::npos);
+        CHECK(text.find("alice") == std::string::npos);
+    }
+    SECTION("none expired: nothing is logged about it") {
+        const std::string text = run([](Rig&) {});
+        CHECK(text.find("expired before they were delivered") == std::string::npos);
+    }
+    SECTION("the read fails: today's warning, and no count") {
+        const std::string text = run([](Rig& rig) { rig.backend.expire_error = Err::DbError; });
+        CHECK(text.find("expiring requests failed") != std::string::npos);
+        CHECK(text.find("expired before they were delivered") == std::string::npos);
     }
 }
 
@@ -1576,4 +2560,572 @@ TEST_CASE("sender: the metrics are seeded at zero before any tick, and the audit
     rig.backend.owed = 1;
     rig.tick();
     CHECK(rig.metrics.serialize().find("yuzu_server_outbound_audit_owed 1") != std::string::npos);
+}
+
+TEST_CASE("sender: the retry delay follows the claim's attempt number, grows and stops at the cap",
+          "[outbound_sender]") {
+    // One fresh Rig per attempt number, so each row has its own sender and no other attempt's
+    // history can shape the answer. The Rig's jitter answers the ceiling, so the delay is exact.
+    // The map_result cases above pass explicit numbers; this one proves the sender hands the
+    // claimed record's own attempt number to the backoff.
+    const int attempts[] = {1, 2, 3, 5, 8, 9, 10, 12, 2'000'000'000};
+    std::chrono::seconds previous{0};
+    for (const int k : attempts) {
+        INFO("claimed attempt_no " << k);
+        Rig rig;
+        rig.backend.queue.front().attempt_no = k;
+        rig.transport.result = {};
+        rig.transport.result.core.outcome = SendOutcome::NotSent;
+        rig.transport.result.core.reason = OutcomeReason::PreWriteError;
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.backend.settles.size() == 1);
+        const auto& spec = rig.backend.settles.front();
+        CHECK(spec.to == S::RetryWait);
+        CHECK(spec.delay == backoff_ceiling(k));
+        CHECK(spec.delay <= kBackoffCap);
+        CHECK(spec.delay >= previous); // never shrinks as the attempt number rises
+        if (k >= 9)
+            CHECK(spec.delay == kBackoffCap);
+        previous = spec.delay;
+    }
+}
+
+// ---- the circuit breaker in the sender ------------------------------------------------------
+
+namespace {
+
+/// The Rig's fake store behind a claim that records the connections it was asked to leave out. The
+/// claim leaves them out as the real store does, unless `honour` is false: that is a claim that
+/// reaches the sender although the circuit opened after the list was read.
+class ExclusionBackend final : public SenderBackend {
+public:
+    explicit ExclusionBackend(FakeBackend& inner) : inner_(inner) {}
+    bool honour = true;
+    std::vector<std::vector<std::int64_t>> excluded_seen;
+
+    bool open() const override { return inner_.open(); }
+    RequestResult<std::vector<std::string>> expire_due(std::size_t limit) override {
+        return inner_.expire_due(limit);
+    }
+    RequestResult<ReclaimCounts> reclaim_expired(std::size_t limit, const LeaderFence& f) override {
+        return inner_.reclaim_expired(limit, f);
+    }
+    RequestResult<std::optional<RequestRecord>>
+    claim_next(const LeaderFence& f, std::chrono::seconds,
+               std::span<const std::int64_t> excluded) override {
+        excluded_seen.emplace_back(excluded.begin(), excluded.end());
+        inner_.note("claim");
+        inner_.last_fence = f;
+        if (inner_.claim_error)
+            return std::unexpected(*inner_.claim_error);
+        const auto it = std::ranges::find_if(inner_.queue, [&](const RequestRecord& r) {
+            return !honour || std::ranges::find(excluded, r.connection_id) == excluded.end();
+        });
+        if (it == inner_.queue.end())
+            return std::optional<RequestRecord>{};
+        auto record = *it;
+        inner_.queue.erase(it);
+        if (inner_.on_claim)
+            inner_.on_claim();
+        return std::optional<RequestRecord>{std::move(record)};
+    }
+    RequestResult<bool> record_send_intent(std::string_view id, std::string_view token,
+                                           const LeaderFence& f) override {
+        return inner_.record_send_intent(id, token, f);
+    }
+    RequestResult<bool> settle(std::string_view id, std::string_view token, const SettleSpec& spec,
+                               const LeaderFence& f) override {
+        return inner_.settle(id, token, spec, f);
+    }
+    RequestResult<bool> release_unsent(std::string_view id, std::string_view token,
+                                       const ReleaseSpec& spec, const LeaderFence& f) override {
+        return inner_.release_unsent(id, token, spec, f);
+    }
+    RequestResult<bool> record_late_result(std::string_view id, std::string_view token,
+                                           std::string_view result) override {
+        return inner_.record_late_result(id, token, result);
+    }
+    RequestResult<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no) override {
+        return inner_.mark_audit_written(id, attempt_no);
+    }
+    RequestResult<std::int64_t> count_audit_owed() const override {
+        return inner_.count_audit_owed();
+    }
+    std::expected<Connection, ConnectionError> connection(std::int64_t id) const override {
+        return inner_.connection(id);
+    }
+    std::expected<OpenedCredential, ConnectionError>
+    open_credential(const Connection& snapshot) const override {
+        return inner_.open_credential(snapshot);
+    }
+
+private:
+    FakeBackend& inner_;
+};
+
+/// A Rig whose sender holds a breaker the test can read, and whose claim records the list it
+/// was given. The clock is the Rig's `clock`; a test moves it by hand.
+struct BreakerRig : Rig {
+    ExclusionBackend wrapped;
+    std::shared_ptr<OutboundCircuitBreaker> circuit;
+    std::function<bool()> stop_fn; ///< empty: the Rig's stop flag
+
+    explicit BreakerRig(CircuitBreakerConfig config = {})
+        : Rig{}, wrapped(backend), circuit(std::make_shared<OutboundCircuitBreaker>(config)) {
+        SenderDeps deps{wrapped,
+                        catalogue,
+                        transport,
+                        authority,
+                        [this](const SubmitAuditRow& row) {
+                            log.push_back("audit:" + row.action);
+                            rows.push_back(row);
+                            return audit_ok;
+                        },
+                        [this] { return fence; },
+                        [this] { return leader; },
+                        [this] { return stop_fn ? stop_fn() : stop.load(); },
+                        [this] { return clock; },
+                        {},
+                        &metrics,
+                        JitterFn{[](std::int64_t ceiling) {
+                            return ceiling;
+                        }},
+                        0ms,
+                        1,
+                        circuit};
+        sender = std::make_unique<OutboundSender>(std::move(deps));
+        sender->seed_metrics();
+        backend.queue.clear();
+    }
+    ~BreakerRig() { sender.reset(); }
+    BreakerRig(const BreakerRig&) = delete;
+    BreakerRig& operator=(const BreakerRig&) = delete;
+};
+
+/// Replaces the queue with `n` claimed-looking requests of connection 7.
+void queue_requests(Rig& rig, std::size_t n) {
+    rig.backend.queue.clear();
+    for (std::size_t i = 0; i < n; ++i)
+        rig.backend.queue.push_back(rig.record());
+}
+
+/// Sends `n` requests that the vendor answers with a 503 (a Failure for the breaker), one tick.
+void send_failures(BreakerRig& rig, std::size_t n) {
+    rig.transport.result = definite(503, "{}");
+    queue_requests(rig, n);
+    rig.tick();
+}
+
+std::size_t rows_with(const Rig& rig, std::string_view action) {
+    return static_cast<std::size_t>(std::ranges::count_if(
+        rig.rows, [&](const SubmitAuditRow& row) { return row.action == action; }));
+}
+
+const SubmitAuditRow* first_row(const Rig& rig, std::string_view action) {
+    const auto it = std::ranges::find_if(
+        rig.rows, [&](const SubmitAuditRow& row) { return row.action == action; });
+    return it == rig.rows.end() ? nullptr : &*it;
+}
+
+constexpr const char* kCircuitTransitions = "yuzu_server_outbound_circuit_transitions_total";
+constexpr const char* kCircuitSignals = "yuzu_server_outbound_circuit_signals_total";
+constexpr const char* kCircuitDeferred = "yuzu_server_outbound_circuit_deferred_total";
+constexpr const char* kCircuitOpened = "outbound.request.circuit_opened";
+constexpr const char* kCircuitClosed = "outbound.request.circuit_closed";
+
+} // namespace
+
+TEST_CASE("sender: five failures in a row open the circuit, and the rest of the queue is left "
+          "unclaimed",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    queue_requests(rig, 7);
+    rig.transport.result = definite(503, "{}");
+    CHECK(rig.tick() == 5);
+    CHECK(rig.transport.sends == 5);
+    CHECK(rig.backend.settles.size() == 5);
+    CHECK(rig.circuit->counts().open == 1);
+    // The two requests behind the open circuit were neither claimed nor given back.
+    CHECK(rig.backend.queue.size() == 2);
+    CHECK(rig.backend.releases.empty());
+    // The claim loop gave the claim no connection to leave out until the circuit opened.
+    REQUIRE(rig.wrapped.excluded_seen.size() == 6);
+    for (std::size_t i = 0; i < 5; ++i)
+        CHECK(rig.wrapped.excluded_seen[i].empty());
+    CHECK(rig.wrapped.excluded_seen[5] == std::vector<std::int64_t>{7});
+    // Nothing more is claimed while the window runs.
+    rig.clock += 29s;
+    CHECK(rig.tick() == 0);
+    CHECK(rig.transport.sends == 5);
+    // The counters and the one audit row of the opening.
+    CHECK(rig.counter(kCircuitTransitions, "to", "open") == 1.0);
+    CHECK(rig.counter(kCircuitSignals, "signal", "failure") == 5.0);
+    CHECK(rig.counter(kCircuitDeferred) == 0.0);
+    CHECK(rig.metrics.serialize().find(
+              "yuzu_server_outbound_circuit_connections{state=\"open\"} 1") != std::string::npos);
+    REQUIRE(rows_with(rig, kCircuitOpened) == 1);
+    const auto* row = first_row(rig, kCircuitOpened);
+    CHECK(row->result == "recorded");
+    CHECK(row->principal == "system:outbound-sender");
+    CHECK(row->target_id == kId);
+    CHECK(row->detail.find("connection=7 ") != std::string::npos);
+    CHECK(row->detail.find("from=closed to=open failures=5 open_seconds=30") != std::string::npos);
+}
+
+TEST_CASE("sender: four failures do not open the circuit", "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 4);
+    CHECK(rig.transport.sends == 4);
+    CHECK(rig.circuit->counts().open == 0);
+    CHECK(rig.counter(kCircuitTransitions, "to", "open") == 0.0);
+    CHECK(rows_with(rig, kCircuitOpened) == 0);
+}
+
+TEST_CASE("sender: a claim that reaches an open circuit is given back unsent, with no attempt",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 5);
+    REQUIRE(rig.circuit->counts().open == 1);
+    const auto intents = std::ranges::count(rig.log, "intent");
+    const auto intent_rows = rows_with(rig, "outbound.request.send_intent");
+    const auto reads = rig.backend.connection_reads;
+    const auto opens = rig.backend.credential_opens;
+    const auto settles = rig.backend.settles.size();
+
+    // The circuit opened after the claim loop read its list: the claim reaches the check.
+    rig.wrapped.honour = false;
+    rig.clock += 10s;
+    queue_requests(rig, 1);
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 5);
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].to == S::RetryWait);
+    CHECK(rig.backend.releases[0].reason == "paced");
+    CHECK(rig.backend.releases[0].delay == 20s); // the 20 s of the window left
+    CHECK_FALSE(rig.backend.releases[0].audit_owed);
+    // Nothing was read, opened, written or sent for it.
+    CHECK(rig.backend.connection_reads == reads);
+    CHECK(rig.backend.credential_opens == opens);
+    CHECK(std::ranges::count(rig.log, "intent") == intents);
+    CHECK(rows_with(rig, "outbound.request.send_intent") == intent_rows);
+    CHECK(rig.backend.settles.size() == settles);
+    CHECK(rig.counter(kCircuitDeferred) == 1.0);
+}
+
+TEST_CASE("sender: a throttled answer is neither a failure nor a success",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    SECTION("it does not reset a run of failures") {
+        send_failures(rig, 4);
+        rig.transport.result = definite(429, "{}");
+        queue_requests(rig, 1);
+        rig.tick();
+        rig.clock += 10s; // the throttle holds the connection for 5 s
+        CHECK(rig.circuit->counts().open == 0);
+        CHECK(rig.counter(kCircuitSignals, "signal", "neutral") == 1.0);
+        send_failures(rig, 1);
+        CHECK(rig.circuit->counts().open == 1);
+        CHECK(rig.counter(kCircuitSignals, "signal", "failure") == 5.0);
+    }
+    SECTION("it is not counted as a failure") {
+        rig.transport.result = definite(429, "{}");
+        for (int i = 0; i < 10; ++i) {
+            queue_requests(rig, 1);
+            CHECK(rig.tick() == 1);
+            rig.clock += 10s;
+        }
+        CHECK(rig.transport.sends == 10);
+        CHECK(rig.circuit->counts().open == 0);
+        CHECK(rig.circuit->tracked() == 0);
+        CHECK(rig.counter(kCircuitSignals, "signal", "neutral") == 10.0);
+        CHECK(rig.counter(kCircuitSignals, "signal", "failure") == 0.0);
+    }
+}
+
+TEST_CASE(
+    "sender: an answer other than a throttle or a 5xx is a success and ends a run of failures",
+    "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 4);
+    CHECK(rig.circuit->tracked() == 1);
+    rig.transport.result = definite(404, "{}"); // the vendor answered: the path works
+    queue_requests(rig, 1);
+    rig.tick();
+    CHECK(rig.circuit->tracked() == 0);
+    CHECK(rig.counter(kCircuitSignals, "signal", "success") == 1.0);
+    send_failures(rig, 4);
+    CHECK(rig.circuit->counts().open == 0);
+    send_failures(rig, 1);
+    CHECK(rig.circuit->counts().open == 1);
+}
+
+TEST_CASE("sender: a transport that throws counts as a failure",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    rig.transport.throws = true;
+    queue_requests(rig, 5);
+    CHECK(rig.tick() == 5);
+    CHECK(rig.transport.sends == 5);
+    CHECK(rig.circuit->counts().open == 1);
+    CHECK(rig.counter(kCircuitSignals, "signal", "failure") == 5.0);
+    REQUIRE(rig.backend.settles.size() == 5);
+    CHECK(rig.backend.settles[0].to == S::NeedsResolution);
+}
+
+TEST_CASE("sender: after the window one trial goes out, and a success closes the circuit",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 5);
+    REQUIRE(rig.circuit->counts().open == 1);
+    rig.clock += 29s;
+    queue_requests(rig, 3);
+    CHECK(rig.tick() == 0);
+    CHECK(rig.transport.sends == 5);
+    rig.clock += 1s; // 30 s since it opened
+    rig.transport.result = definite(201);
+    CHECK(rig.tick() == 3); // the trial, then the two behind it: the circuit is closed again
+    CHECK(rig.transport.sends == 8);
+    CHECK(rig.circuit->counts().open == 0);
+    CHECK(rig.circuit->counts().half_open == 0);
+    CHECK(rig.circuit->tracked() == 0);
+    CHECK(rig.counter(kCircuitTransitions, "to", "half_open") == 1.0);
+    CHECK(rig.counter(kCircuitTransitions, "to", "closed") == 1.0);
+    REQUIRE(rows_with(rig, kCircuitClosed) == 1);
+    CHECK(first_row(rig, kCircuitClosed)->detail.find("from=half_open to=closed") !=
+          std::string::npos);
+    CHECK(rig.metrics.serialize().find(
+              "yuzu_server_outbound_circuit_connections{state=\"open\"} 0") != std::string::npos);
+}
+
+TEST_CASE("sender: a failed trial opens the circuit again for twice as long, one trial per window",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 5);
+    REQUIRE(rig.transport.sends == 5);
+    rig.clock += 30s;
+    queue_requests(rig, 4);
+    CHECK(rig.tick() == 1); // exactly one trial
+    CHECK(rig.transport.sends == 6);
+    CHECK(rig.circuit->counts().open == 1);
+    CHECK(rig.counter(kCircuitTransitions, "to", "open") == 2.0);
+    // The second opening is inside the audit window of the first: a counter, no second row.
+    CHECK(rows_with(rig, kCircuitOpened) == 1);
+    rig.clock += 59s;
+    CHECK(rig.tick() == 0);
+    CHECK(rig.transport.sends == 6);
+    rig.clock += 1s; // 60 s
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 7);
+    rig.clock += 119s;
+    CHECK(rig.tick() == 0); // the third window is 120 s
+    CHECK(rig.transport.sends == 7);
+    rig.clock += 1s;
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 8);
+    CHECK(rig.counter(kCircuitTransitions, "to", "open") == 4.0);
+    CHECK(rig.counter(kCircuitTransitions, "to", "half_open") == 3.0);
+    // Every request that was claimed was one of the trials: none was burned in between.
+    CHECK(rig.backend.queue.size() == 1);
+    CHECK(rig.backend.releases.empty());
+}
+
+TEST_CASE("sender: a second claim during a trial is told to wait",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 5);
+    rig.clock += 30s;
+    queue_requests(rig, 1);
+    rig.transport.result = definite(201);
+    CircuitAdmission::Kind other = CircuitAdmission::Kind::Untracked;
+    std::chrono::milliseconds wait{0};
+    rig.backend.on_intent = [&] {
+        // Runs inside the trial's intent insert: the trial is in flight.
+        const auto second = rig.circuit->admit(CircuitKey{7, 77}, rig.clock);
+        other = second.kind;
+        wait = second.wait;
+    };
+    CHECK(rig.tick() == 1);
+    CHECK(other == CircuitAdmission::Kind::Deferred);
+    CHECK(wait == 5000ms);
+}
+
+TEST_CASE("sender: a trial that is held before the send gives its slot back",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 5);
+    rig.clock += 30s;
+    rig.backend.conn->paused = true;
+    queue_requests(rig, 1);
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 5);
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].reason == "connection_paused");
+    // Held, not failed: the circuit is half open and the slot is free.
+    CHECK(rig.circuit->counts().half_open == 1);
+    CHECK(rig.counter(kCircuitTransitions, "to", "open") == 1.0);
+    rig.backend.conn->paused = false;
+    rig.transport.result = definite(201);
+    queue_requests(rig, 1);
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 6); // the next claim is the next trial, not a wait of 5 s
+    CHECK(rig.circuit->counts().half_open == 0);
+    CHECK(rig.circuit->tracked() == 0);
+}
+
+TEST_CASE("sender: a trial that is not sent after its intent gives its slot back, not a failure",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 5);
+    rig.clock += 30s;
+    // The pre-send recheck fails after the intent: nothing is sent, the claim is left to expire.
+    rig.backend.on_intent = [&] {
+        rig.leader = false;
+    };
+    queue_requests(rig, 1);
+    rig.tick();
+    CHECK(rig.transport.sends == 5);
+    CHECK(rig.counter(kCircuitTransitions, "to", "open") == 1.0); // no new opening
+    rig.backend.on_intent = nullptr;
+    rig.leader = true;
+    rig.transport.result = definite(201);
+    queue_requests(rig, 1);
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 6);
+    CHECK(rig.circuit->tracked() == 0);
+}
+
+TEST_CASE("sender: a request that is claimed under a newer leader term finds the circuit empty",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 5);
+    REQUIRE(rig.circuit->counts().open == 1);
+    // The store leaves the open connection out of the claim, as it does in production
+    // (`honour` stays true). Under the same term the request waits.
+    rig.transport.result = definite(201);
+    queue_requests(rig, 1);
+    CHECK(rig.tick() == 0);
+    CHECK(rig.wrapped.excluded_seen.back() == std::vector<std::int64_t>{7});
+    // The leader term changes and no worker pass saw the loss: the claim loop itself empties the
+    // breaker, so the list is empty and the request is claimed and sent.
+    rig.fence = LeaderFence{"server_background_leader", 78};
+    CHECK(rig.tick() == 1);
+    CHECK(rig.wrapped.excluded_seen.back().empty());
+    CHECK(rig.transport.sends == 6); // sent although 30 s have not passed
+    CHECK(rig.circuit->counts().open == 0);
+    CHECK(rig.metrics.serialize().find(
+              "yuzu_server_outbound_circuit_connections{state=\"open\"} 0") != std::string::npos);
+}
+
+TEST_CASE("sender: losing leadership empties the breaker and reads 0 on its gauge",
+          "[outbound_sender][outbound_breaker]") {
+    BreakerRig rig;
+    send_failures(rig, 5);
+    REQUIRE(rig.circuit->counts().open == 1);
+    REQUIRE(rig.metrics.serialize().find(
+                "yuzu_server_outbound_circuit_connections{state=\"open\"} 1") != std::string::npos);
+    // run() on a replica that is not the leader: the worker clears the table, then the stop
+    // function (asked three times: the loop, the idle wait, the idle wait again) ends it.
+    rig.leader = false;
+    std::atomic<int> asked{0};
+    rig.stop_fn = [&] {
+        return asked.fetch_add(1) >= 2;
+    };
+    rig.sender->run();
+    CHECK(rig.circuit->tracked() == 0);
+    CHECK(rig.circuit->counts().open == 0);
+    CHECK(rig.metrics.serialize().find(
+              "yuzu_server_outbound_circuit_connections{state=\"open\"} 0") != std::string::npos);
+    CHECK(rig.transport.sends == 5);
+}
+
+TEST_CASE("sender[security]: no secret, title, wire key or vendor text reaches a circuit log line, "
+          "audit row or metric",
+          "[outbound_sender][outbound_breaker][security]") {
+    std::ostringstream log;
+    auto logger = std::make_shared<spdlog::logger>(
+        "outbound_circuit_test", std::make_shared<spdlog::sinks::ostream_sink_mt>(log));
+    logger->set_level(spdlog::level::trace);
+    const auto previous = spdlog::default_logger();
+    spdlog::set_default_logger(logger);
+    BreakerRig rig;
+    rig.transport.result =
+        definite(503, std::string{R"({"id":"abc","msg":")"} + kVendorText + "\"}");
+    queue_requests(rig, 5);
+    rig.tick(); // opens
+    rig.clock += 30s;
+    queue_requests(rig, 1);
+    rig.tick(); // a failed trial: opens again
+    rig.clock += 60s;
+    rig.transport.result = definite(201, R"({"id":"abc"})");
+    queue_requests(rig, 1);
+    rig.tick(); // closes
+    spdlog::set_default_logger(previous);
+    logger->flush();
+    REQUIRE(rows_with(rig, kCircuitOpened) == 1);
+    REQUIRE(rows_with(rig, kCircuitClosed) == 1);
+    const auto wire_key = derive_wire_key(kId, 1);
+    REQUIRE(wire_key.has_value());
+    std::string text = log.str() + rig.metrics.serialize();
+    for (const auto& row : rig.rows)
+        text += row.principal + "|" + row.action + "|" + row.result + "|" + row.target_id + "|" +
+                row.detail + "\n";
+    CHECK(text.find("circuit open after 5 consecutive failures") != std::string::npos);
+    CHECK(text.find("circuit open again after a failed trial") != std::string::npos);
+    CHECK(text.find("circuit closed after a successful trial") != std::string::npos);
+    CHECK(text.find(kSecret) == std::string::npos);
+    CHECK(text.find(kTitle) == std::string::npos);
+    CHECK(text.find(kVendorText) == std::string::npos);
+    CHECK(text.find(*wire_key) == std::string::npos);
+    CHECK(text.find("alice") == std::string::npos);
+}
+
+TEST_CASE("sender: the circuit metrics are seeded at zero before any tick",
+          "[outbound_sender][outbound_breaker][metrics]") {
+    Rig rig;
+    // Read from the serialised registry, never through counter()/gauge(): a lookup creates a
+    // missing series at 0, so it would pass with the seed call deleted.
+    const std::string text = rig.metrics.serialize();
+    for (const char* to : {"open", "half_open", "closed"})
+        CHECK(text.find(std::string{kCircuitTransitions} + "{to=\"" + to + "\"} 0") !=
+              std::string::npos);
+    for (const char* signal : {"failure", "success", "neutral"})
+        CHECK(text.find(std::string{kCircuitSignals} + "{signal=\"" + signal + "\"} 0") !=
+              std::string::npos);
+    CHECK(text.find(std::string{kCircuitDeferred} + " 0") != std::string::npos);
+    for (const char* state : {"open", "half_open"})
+        CHECK(text.find(std::string{"yuzu_server_outbound_circuit_connections{state=\""} + state +
+                        "\"} 0") != std::string::npos);
+}
+
+TEST_CASE("sender: with no breaker every send goes out and nothing is counted",
+          "[outbound_sender][outbound_breaker]") {
+    Rig rig;
+    SenderDeps deps{rig.backend,
+                    rig.catalogue,
+                    rig.transport,
+                    rig.authority,
+                    [&rig](const SubmitAuditRow& row) {
+                        rig.rows.push_back(row);
+                        return true;
+                    },
+                    [&rig] { return rig.fence; },
+                    [&rig] { return rig.leader; },
+                    [&rig] { return rig.stop.load(); },
+                    [&rig] { return rig.clock; },
+                    {},
+                    &rig.metrics,
+                    JitterFn{[](std::int64_t ceiling) {
+                        return ceiling;
+                    }},
+                    0ms,
+                    1,
+                    nullptr};
+    OutboundSender sender{std::move(deps)};
+    rig.transport.result = definite(503, "{}");
+    rig.backend.queue.clear();
+    for (int i = 0; i < 8; ++i)
+        rig.backend.queue.push_back(rig.record());
+    CHECK(sender.tick() == 8);
+    CHECK(rig.transport.sends == 8);
+    CHECK(rig.counter(kCircuitSignals, "signal", "failure") == 0.0);
 }

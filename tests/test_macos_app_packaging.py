@@ -24,6 +24,8 @@ HELPER = ROOT / "deploy/packaging/macos/build-app.py"
 PLIST_HELPER = ROOT / "deploy/packaging/macos/generate-launchd-plist.py"
 MERGE_PLIST_HELPER = ROOT / "deploy/packaging/macos/merge-launchd-plist.js"
 BUILD_PKG = ROOT / "deploy/packaging/macos/build-pkg.sh"
+# An otool stand-in: every Mach-O answers one LC_BUILD_VERSION load command with this minos.
+OTOOL_MINOS = ("#!/bin/sh\nprintf 'Load command 4\\n      cmd LC_BUILD_VERSION\\n    minos {minos}\\n      sdk 26.5\\n'\n")
 # Run the package builder under the shell a stock Mac actually has. /bin/bash is
 # GNU bash 3.2 on macOS; a newer bash first on PATH (Homebrew) hides 3.2-only
 # defects such as an empty "${array[@]}" tripping `set -u` (PR #4482 review).
@@ -78,9 +80,22 @@ def launchctl_stub(root: Path) -> str:
     is logged. `bootout` unloads (print then answers 113) until the next
     `bootstrap`, as launchd does once the job has gone; a test that needs a
     slow unload drives `print` itself. `sleep` is a no-op so the real
-    require_started and stop_service run instantly."""
+    require_started and stop_service run instantly.
+
+    A `gui/<uid>/<label>` target is a signed-in user's job, not the daemon: `print` answers from
+    helper-job.<uid> (absent: not loaded), `bootout` removes that file and `bootstrap` creates it. The
+    daemon's state files are never touched by one."""
     return f'''launchctl() {{
     echo "$*" >> "{root}/launchctl.log"
+    case "$2" in
+        gui/*) local uid="${{2#gui/}}"; uid="${{uid%%/*}}"
+               case "$1" in
+                   print) [[ -f "{root}/helper-job.$uid" ]] || return 113; cat "{root}/helper-job.$uid" ;;
+                   bootout) rm -f "{root}/helper-job.$uid" ;;
+                   bootstrap) : > "{root}/helper-job.$uid" ;;
+               esac
+               return 0 ;;
+    esac
     case "$1" in
         print) [[ ! -e "{root}/launchctl.unloaded" && -f "{root}/launchctl.state" ]] || return 113
                cat "{root}/launchctl.state" ;;
@@ -203,6 +218,7 @@ shasum() { echo 'testdigest fixture'; }
                 for name, body in {
                     **shim,
                     "lipo": "#!/bin/sh\necho arm64\n",
+                    "otool": OTOOL_MINOS.format(minos="13.3"),
                     "pkgbuild": "#!/bin/sh\nset -eu\nroot=; last=\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in --root) root=\"$2\"; shift 2 ;; *) last=\"$1\"; shift ;; esac; done\ncp \"$root/usr/local/lib/yuzu/.package-files.incoming\" \"$CAPTURED_MANIFEST\"\n: > \"$last\"\n",
                     "productbuild": "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\n",
                 }.items():
@@ -261,6 +277,8 @@ shasum() { echo 'testdigest fixture'; }
         for name, body in {
             **shim,
             "lipo": "#!/bin/sh\necho arm64\n",
+            # The loose lane checks every staged Mach-O's deployment target through otool.
+            "otool": OTOOL_MINOS.format(minos="13.3"),
             "pkgbuild": pkgbuild,
             "productbuild": "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\n",
             **(extra_tools or {}),
@@ -272,6 +290,17 @@ shasum() { echo 'testdigest fixture'; }
             env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "CAPTURED_HASHES": str(root / "hashes"),
                  "CAPTURED_SCRIPTS": str(root / "scripts"), "CAPTURED_PAYLOAD": str(root / "payload.txt")},
             text=True, capture_output=True)
+
+    @posix_shell
+    def test_loose_builder_refuses_a_binary_with_the_wrong_deployment_target(self) -> None:
+        # An Objective-C++ binary linked without apple_objcpp_link_args carries the SDK's minos.
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_pkg_minos_") as temporary:
+            root = Path(temporary)
+            result = self._build_loose(root, "echo.dylib",
+                                       extra_tools={"otool": OTOOL_MINOS.format(minos="26.0")})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("FAIL: echo.dylib targets macOS 26.0, expected 13.3", result.stderr)
+            self.assertFalse((root / "payload.txt").exists())
 
     @posix_shell
     def test_builder_accepts_release_candidate_versions(self) -> None:
@@ -609,12 +638,12 @@ class PackagingStructureTests(unittest.TestCase):
                        "acl_grants_write", "code_directory_chain_trusted", "require_started", "stop_service",
                        "restart_restored_service", "recover_interrupted_promotion", "copy_back",
                        "restore_missing_live_files", "require_trusted_restore_targets", "code_directory_trusted",
-                       "root_file_trusted", "operational_tree_trusted", "operational_directory_trusted",
+                       "boot_out_session_helpers", "root_file_trusted", "operational_tree_trusted", "operational_directory_trusted",
                        "reject_untrusted_operational_entries"),
         "postinstall": ("recovery_path", "plugin_hash_matches", "remove_managed_plugins", "quarantine_legacy_app",
                         "acl_grants_write", "code_directory_chain_trusted", "require_started", "stop_service",
                         "restart_restored_service", "finish_recovery", "restore_previous",
-                        "require_trusted_restore_targets", "code_directory_trusted", "root_file_trusted",
+                        "boot_out_session_helpers", "require_trusted_restore_targets", "code_directory_trusted", "root_file_trusted",
                         "carries_acl", "operational_tree_trusted", "operational_directory_trusted",
                         "reject_untrusted_operational_entries"),
     }
@@ -656,7 +685,7 @@ APP_ROOT="{root}/app"; APP="$APP_ROOT/YuzuAgent.app"; INCOMING_APP="$APP_ROOT/.Y
 PLIST="{root}/LaunchDaemons/com.yuzu.agent.plist"; INCOMING_PLIST="{root}/LaunchDaemons/.com.yuzu.agent.incoming.plist"
 LAUNCH_AGENT_DIR="{root}/LaunchAgents"; HELPER_PLIST="$LAUNCH_AGENT_DIR/com.yuzu.session-helper.plist"
 INCOMING_HELPER_PLIST="$LAUNCH_AGENT_DIR/.com.yuzu.session-helper.incoming.plist"
-DEFAULT_CA="{root}/etc/default-ca.pem"
+DEFAULT_CA="{root}/etc/default-ca.pem"; HELPER_LABEL="com.yuzu.session-helper"
 """
         # The installer only runs on macOS. Off macOS, GNU ls has no -e, so the real
         # acl_grants_write would read every path as an ACL write grant; report none
@@ -665,6 +694,8 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
                           if sys.platform != "darwin" and name in names)
         harness = (PREAMBLE + stat_stub(owners, modes, real_modes) + launchctl_stub(root)
                    + "chown() { :; }\n"
+                   # No signed-in session by default; a test that needs one defines its own `ps` in stubs.
+                   + "ps() { :; }\n"
                    + 'ditto() { if [[ -d "$1" ]]; then mkdir -p "$2"; cp -R "$1/." "$2/"; '
                      'else mkdir -p "$(dirname "$2")"; cp "$1" "$2"; fi; }\n'
                    + f"plist_buddy() {{ {plist_buddy}; }}\n" + variables + stubs + program + "\n"
@@ -860,20 +891,81 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
 
     @posix_shell
     def test_recovery_refuses_an_untrusted_launch_agent_directory_before_writing(self) -> None:
-        # The helper's plist is restored into /Library/LaunchAgents, so a loose-lane
-        # snapshot over a group-writable one is refused like a group-writable bin.
+        # The helper's plist is restored into /Library/LaunchAgents whatever the snapshot's lane, so a
+        # snapshot over a group-writable or a symlinked one is refused before any write: the live plist,
+        # the pointer and the snapshot stay as they were, and launchctl is never called.
         for script in ("preinstall", "postinstall"):
-            with self.subTest(script=script), tempfile.TemporaryDirectory(prefix="yuzu_test_agents_recover_") as temporary:
-                root = Path(temporary)
-                recovery = self._recovery_layout(root, loose=True)
-                (root / "LaunchAgents").mkdir()
-                (root / "LaunchAgents/com.yuzu.session-helper.plist").write_text("new plist")
-                result = self._restore(root, script, recovery,
-                                       modes=self._recovery_modes(root, LaunchAgents=775))
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("RESTORED", result.stdout)
-                self.assertIn(f"{root / 'LaunchAgents'} is not a real, root-owned directory", result.stderr)
-                self.assertEqual((root / "LaunchAgents/com.yuzu.session-helper.plist").read_text(), "new plist")
+            for loose in (True, False):
+                for fault in ("group-writable", "symlink"):
+                    with self.subTest(script=script, loose=loose, fault=fault), \
+                            tempfile.TemporaryDirectory(prefix="yuzu_test_agents_recover_") as temporary:
+                        root = Path(temporary)
+                        recovery = self._recovery_layout(root, loose=loose)
+                        (recovery / "LaunchAgents").mkdir()
+                        (recovery / "LaunchAgents/com.yuzu.session-helper.plist").write_text("snapshot plist")
+                        if fault == "group-writable":
+                            (root / "LaunchAgents").mkdir()
+                            (root / "LaunchAgents/com.yuzu.session-helper.plist").write_text("new plist")
+                            live = root / "LaunchAgents/com.yuzu.session-helper.plist"
+                            modes = self._recovery_modes(root, LaunchAgents=775)
+                        else:
+                            (root / "elsewhere").mkdir()
+                            (root / "elsewhere/com.yuzu.session-helper.plist").write_text("new plist")
+                            (root / "LaunchAgents").symlink_to(root / "elsewhere")
+                            live = root / "elsewhere/com.yuzu.session-helper.plist"
+                            modes = self._recovery_modes(root)
+                        (root / "launchctl.state").write_text(RUNNING)
+                        result = self._restore(root, script, recovery, modes=modes)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotIn("RESTORED", result.stdout)
+                        self.assertIn(f"{root / 'LaunchAgents'} is not a real, root-owned directory", result.stderr)
+                        self.assertEqual(live.read_text(), "new plist")
+                        self.assertTrue((root / "state/current-recovery").exists())
+                        self.assertEqual((recovery / "LaunchAgents/com.yuzu.session-helper.plist").read_text(),
+                                         "snapshot plist")
+                        self.assertEqual(self._launchctl_log(root), "")
+
+    @posix_shell
+    def test_bundle_snapshot_restores_the_helper_plist_through_a_trusted_directory(self) -> None:
+        # A bundle snapshot that holds the helper's plist gets it back, and one that holds none removes
+        # the plist the failed install laid down.
+        for script in ("preinstall", "postinstall"):
+            for had_plist in (True, False):
+                with self.subTest(script=script, had_plist=had_plist), \
+                        tempfile.TemporaryDirectory(prefix="yuzu_test_bundle_plist_restore_") as temporary:
+                    root = Path(temporary)
+                    recovery = self._recovery_layout(root)
+                    (root / "LaunchAgents").mkdir()
+                    plist = root / "LaunchAgents/com.yuzu.session-helper.plist"
+                    plist.write_text("new plist")
+                    if had_plist:
+                        (recovery / "LaunchAgents").mkdir()
+                        (recovery / "LaunchAgents/com.yuzu.session-helper.plist").write_text("snapshot plist")
+                    result = self._restore(root, script, recovery)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("RESTORED", result.stdout)
+                    self.assertEqual(plist.read_text() if had_plist else plist.exists(),
+                                     "snapshot plist" if had_plist else False)
+
+    @posix_shell
+    def test_preinstall_prepared_branch_refuses_an_untrusted_launch_agent_directory(self) -> None:
+        # The prepared branch checks first too: it copies nothing back from a bundle snapshot over a
+        # group-writable LaunchAgents directory, then succeeds once the directory is fixed.
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_prepared_agents_") as temporary:
+            root = Path(temporary)
+            recovery = self._recovery_layout(root, phase="prepared")
+            (root / "LaunchAgents").mkdir()
+            result = self._run_recovery_block(root, stub_recovery=False,
+                                              modes=self._recovery_modes(root, LaunchAgents=775))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("PROCEEDED", result.stdout)
+            self.assertIn(f"{root / 'LaunchAgents'} is not a real, root-owned directory", result.stderr)
+            self.assertFalse((root / "LaunchDaemons/com.yuzu.agent.plist").exists())
+            self.assertTrue(recovery.exists())
+            fixed = self._run_recovery_block(root, stub_recovery=False)
+            self.assertEqual(fixed.returncode, 0, fixed.stderr)
+            self.assertIn("PROCEEDED", fixed.stdout)
+            self.assertEqual((root / "LaunchDaemons/com.yuzu.agent.plist").read_text(), "previous definition")
 
     @posix_shell
     def test_recovery_refuses_an_untrusted_package_directory_and_leaves_it_untouched(self) -> None:
@@ -1641,6 +1733,48 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
                     self.assertEqual(f"{ul}/bin must be" in result.stderr, chain_refused and lane == "loose")
                     self.assertIn(str(ul / "lib/yuzu/plugins/..evil.dylib"), result.stderr)
 
+    @macos_userland
+    def test_launch_agents_directory_is_in_the_trusted_chain_on_both_lanes(self) -> None:
+        # The helper's LaunchAgent plist is installed into /Library/LaunchAgents whatever the package's lane,
+        # so an untrusted directory there refuses a bundle install as it refuses a loose one.
+        for script in ("preinstall", "postinstall"):
+            for lane in ("bundle", "loose"):
+                for fault in ("group-writable", "symlink"):
+                    with self.subTest(script=script, lane=lane, fault=fault), \
+                            tempfile.TemporaryDirectory(prefix="yuzu_test_launchagents_") as temporary:
+                        root = Path(temporary)
+                        ul = root / "ul"
+                        for level in (ul, ul / "lib", ul / "lib/yuzu", ul / "lib/yuzu/plugins", ul / "bin"):
+                            level.mkdir(parents=True, exist_ok=True)
+                            level.chmod(0o755)
+                        agents = root / "LaunchAgents"
+                        if fault == "group-writable":
+                            agents.mkdir()
+                            agents.chmod(0o775)
+                        else:
+                            (root / "elsewhere").mkdir()
+                            agents.symlink_to(root / "elsewhere")
+                        names = ("acl_grants_write", "code_directory_chain_trusted",
+                                 "reject_untrusted_code_entries", "require_trusted_code_tree")
+                        result = self._installer_harness(root, script, names,
+                                                         f"require_trusted_code_tree {lane}\necho ACCEPTED\n",
+                                                         real_modes=True)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotIn("ACCEPTED", result.stdout)
+                        self.assertIn(str(agents), result.stderr)
+                        self.assertIn("must be root-owned and not group/world writable", result.stderr)
+                        # The same tree with a trusted LaunchAgents directory is accepted, so the refusal
+                        # above is the directory's and nothing else's.
+                        if agents.is_symlink():
+                            agents.unlink()
+                            agents.mkdir()
+                        agents.chmod(0o755)
+                        clean = self._installer_harness(root, script, names,
+                                                        f"require_trusted_code_tree {lane}\necho ACCEPTED\n",
+                                                        real_modes=True)
+                        self.assertEqual(clean.returncode, 0, clean.stderr)
+                        self.assertIn("ACCEPTED", clean.stdout)
+
     @unittest.skipUnless(sys.platform == "darwin", "native macOS archive/plist integration")
     def test_two_stage_final_output_cms_policy_is_verified_before_publication(self) -> None:
         # Orchestration fixture, not a cryptographic claim: the verifier double
@@ -1653,6 +1787,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
             verifier = app / "yuzu-agent"
             verifier.write_text('#!/bin/sh\nset -eu\n[ "$1" = --verify-plugin-signature ]\n[ "$3" = --plugin-trust-bundle ]\ncmp "$2" "$2.sig"\n')
             verifier.chmod(0o755)
+            self._add_session_helper(app)
             (app.parent / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "1.0"}))
             plugins = root / "bundle/plugins"
             plugins.mkdir()
@@ -1910,6 +2045,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
             executable = app / "yuzu-agent"
             executable.write_text("#!/bin/sh\nexit 42\n")
             executable.chmod(0o755)
+            self._add_session_helper(app)
             with (app.parent / "Info.plist").open("wb") as output:
                 plistlib.dump({"CFBundleShortVersionString": "1.0"}, output)
             plugins = root / "bundle/plugins"
@@ -1965,6 +2101,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
             executable = app / "yuzu-agent"
             executable.write_text("#!/bin/sh\nexit 0\n")
             executable.chmod(0o755)
+            self._add_session_helper(app)
             with (app.parent / "Info.plist").open("wb") as output:
                 plistlib.dump({"CFBundleShortVersionString": "1.0"}, output)
             plugins = root / "bundle/plugins"
@@ -1996,11 +2133,18 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
             self.assertEqual((app.parent / "Info.plist").read_bytes(), b"mutated source plist")
             self.assertEqual(captured.read_bytes(), b"original staged bytes")
 
+    @staticmethod
+    def _add_session_helper(macos: Path) -> None:
+        """The bundle the package builder reads carries the per-user helper beside the daemon."""
+        (macos / "yuzu-session-helper").write_text("#!/bin/sh\nexit 0\n")
+        (macos / "yuzu-session-helper").chmod(0o755)
+
     def _bundle_fixture(self, root: Path, productbuild: str) -> tuple[Path, dict[str, str]]:
         app = root / "bundle/YuzuAgent.app/Contents/MacOS"
         app.mkdir(parents=True)
         (app / "yuzu-agent").write_text("#!/bin/sh\nexit 0\n")
         (app / "yuzu-agent").chmod(0o755)
+        self._add_session_helper(app)
         with (app.parent / "Info.plist").open("wb") as output:
             plistlib.dump({"CFBundleShortVersionString": "1.0"}, output)
         (root / "bundle/plugins").mkdir()
@@ -2031,26 +2175,64 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
             self.assertTrue((output / "YuzuAgent-1.0-macos-arm64.pkg").is_file())
 
     @macos_userland
-    def test_bundle_lane_payload_carries_no_session_helper_and_no_launch_agent(self) -> None:
-        # ADR-3003, macOS Update: only the loose lane delivers the helper and its LaunchAgent. The bundle
-        # lane's package holds neither, so a bundle install answers the interaction actions not_reachable.
-        with tempfile.TemporaryDirectory(prefix="yuzu_test_macos_bundle_nohelper_") as temporary:
+    def test_bundle_lane_payload_carries_the_session_helper_launch_agent(self) -> None:
+        # ADR-3003, macOS Update: the bundle lane delivers the helper inside the app and its LaunchAgent
+        # beside the daemon's definition, and the plist names the bundle's helper, not the loose path.
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_macos_bundle_helper_pkg_") as temporary:
             root = Path(temporary)
             output, env = self._bundle_fixture(root, "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\n")
             pkgbuild = root / "tools/pkgbuild"
             pkgbuild.write_text('#!/bin/sh\nset -eu\nroot=; last=\nwhile [ "$#" -gt 0 ]; do case "$1" in '
                                 '--root) root="$2"; shift 2 ;; *) last="$1"; shift ;; esac; done\n'
-                                '(cd "$root" && find . -print) > "$CAPTURED_PAYLOAD"\n: > "$last"\n')
+                                '(cd "$root" && find . -print) > "$CAPTURED_PAYLOAD"\n'
+                                'cp "$root/Library/LaunchAgents/.com.yuzu.session-helper.incoming.plist" "$CAPTURED_PLIST"\n'
+                                ': > "$last"\n')
             result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
                                      "--version", "1.0", "--output", str(output)],
                                     capture_output=True, text=True,
-                                    env={**env, "CAPTURED_PAYLOAD": str(root / "payload.txt")})
+                                    env={**env, "CAPTURED_PAYLOAD": str(root / "payload.txt"),
+                                         "CAPTURED_PLIST": str(root / "helper.plist")})
             self.assertEqual(result.returncode, 0, result.stderr)
             payload = (root / "payload.txt").read_text()
-            # The capture saw the bundle lane's payload, and it names neither the helper nor its plist.
             self.assertIn("./usr/local/lib/yuzu/.plugins.incoming/echo.dylib", payload)
-            self.assertNotIn("session-helper", payload)
-            self.assertNotIn("LaunchAgents", payload)
+            self.assertIn("./Library/LaunchAgents/.com.yuzu.session-helper.incoming.plist", payload)
+            # The helper itself travels inside the sealed archive, not as a loose payload entry.
+            self.assertNotIn("./usr/local/bin", payload)
+            definition = plistlib.loads((root / "helper.plist").read_bytes())
+            self.assertEqual(definition["Label"], "com.yuzu.session-helper")
+            self.assertEqual(definition["ProgramArguments"], [
+                "/Library/Application Support/YuzuAgent/YuzuAgent.app/Contents/MacOS/yuzu-session-helper"])
+
+    @macos_userland
+    def test_bundle_lane_refuses_a_bundle_without_the_session_helper(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_macos_bundle_nohelper_") as temporary:
+            root = Path(temporary)
+            output, env = self._bundle_fixture(root, "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\n")
+            (root / "bundle/YuzuAgent.app/Contents/MacOS/yuzu-session-helper").unlink()
+            result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
+                                     "--version", "1.0", "--output", str(output)],
+                                    capture_output=True, text=True, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("no executable yuzu-session-helper", result.stderr)
+
+    @macos_userland
+    def test_bundle_lane_verifies_the_helper_under_its_signing_identifier(self) -> None:
+        # codesign is asked to check the helper against its own identifier; a bundle whose helper carries
+        # another identifier fails the package build.
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_macos_bundle_helper_id_") as temporary:
+            root = Path(temporary)
+            output, env = self._bundle_fixture(root, "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\n")
+            (root / "tools/codesign").write_text(
+                '#!/bin/sh\ncase "$*" in *-R=*) echo "$*" >> "$CODESIGN_LOG"; '
+                'case "$*" in *\'identifier "com.yuzu.session-helper"\'*) exit "${HELPER_VERDICT:-0}" ;; esac; exit 9 ;; esac\nexit 0\n')
+            for verdict, accepted in (("0", True), ("3", False)):
+                log = root / f"codesign-{verdict}.log"
+                result = subprocess.run([PKG_SHELL, str(BUILD_PKG), "--bundle-dir", str(root / "bundle"),
+                                         "--version", "1.0", "--output", str(root / f"dist{verdict}")],
+                                        capture_output=True, text=True,
+                                        env={**env, "CODESIGN_LOG": str(log), "HELPER_VERDICT": verdict})
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
+                self.assertIn("yuzu-session-helper", log.read_text())
 
     @macos_userland
     def test_builder_fails_when_no_package_was_written(self) -> None:
@@ -2084,6 +2266,102 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
             with self.assertRaisesRegex(bundle.BundleError, "already exists and is populated"):
                 bundle.build(args)
             self.assertEqual(sentinel.read_text(), "unchanged")
+
+    def test_bundle_build_stages_and_signs_the_session_helper_before_the_app(self) -> None:
+        # The helper ships in Contents/MacOS under its own identifier (the daemon's peer requirement names
+        # it), signed before the app seals it as nested code.
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_macos_bundle_helper_") as temporary:
+            root = Path(temporary)
+            bin_dir = root / "bin"
+            (bin_dir / "agents/core").mkdir(parents=True)
+            (bin_dir / "agents/plugins/echo").mkdir(parents=True)
+            for name in ("agents/core/yuzu-agent", "agents/core/libyuzu_agent_core.dylib",
+                         "agents/core/yuzu-session-helper", "agents/plugins/echo/echo.dylib"):
+                (bin_dir / name).write_bytes(name.encode())
+            # The linker's executables under a restrictive umask: owner-only.
+            for name in ("agents/core/yuzu-agent", "agents/core/yuzu-session-helper"):
+                (bin_dir / name).chmod(0o700)
+            profile = root / "profile.provisionprofile"
+            profile.write_bytes(b"profile")
+            signed: list[tuple[str, str | None]] = []
+            checked: list[list[str]] = []
+
+            def record_sign(path: Path, identity: str, *, entitlements=None, identifier=None) -> None:
+                signed.append((path.name, identifier))
+
+            def record_target(paths) -> None:
+                checked.append([Path(path).name for path in paths])
+
+            args = type("Args", (), {
+                "bin_dir": str(bin_dir), "profile": str(profile), "output_dir": str(root / "out"),
+                "bundle_id": "com.example.yuzu", "sign_identity": "unused", "version": "1.0",
+                "final_plugin_sig_dir": None, "plugin_trust_bundle": None,
+                "runtime_plugin_trust_bundle": None,
+            })()
+            with mock.patch.multiple(
+                    bundle, parse_profile=mock.DEFAULT, validate_profile=mock.DEFAULT,
+                    local_device_id=mock.DEFAULT, require_es_sdk=mock.DEFAULT,
+                    require_matching_architectures=mock.DEFAULT, verify_code=mock.DEFAULT,
+                    ensure_no_build_paths=mock.DEFAULT, relocate=mock.DEFAULT) as patched, \
+                    mock.patch.object(bundle, "select_identity", return_value=("fp", "ID")), \
+                    mock.patch.object(bundle, "profile_app_identity", return_value=("PFX", "id", "TEAM")), \
+                    mock.patch.object(bundle, "copy_dependency_closure", return_value={}), \
+                    mock.patch.object(bundle, "require_macos_deployment_target", side_effect=record_target), \
+                    mock.patch.object(bundle, "sign", side_effect=record_sign):
+                previous_umask = os.umask(0o077)  # a restrictive build host
+                try:
+                    result = bundle.build(args)
+                finally:
+                    os.umask(previous_umask)
+            helper = result / "YuzuAgent.app/Contents/MacOS/yuzu-session-helper"
+            self.assertEqual(helper.read_bytes(), b"agents/core/yuzu-session-helper")
+            # Modes are explicit, not the build's umask: every directory 755, executables 755, the rest 644.
+            # Windows has no POSIX mode bits, so the build host's modes can only be read back on a POSIX host.
+            if os.name != "nt":
+                for directory in (result, result / "YuzuAgent.app", result / "YuzuAgent.app/Contents",
+                                  result / "YuzuAgent.app/Contents/MacOS", result / "plugins"):
+                    self.assertEqual(directory.stat().st_mode & 0o777, 0o755, directory)
+                self.assertEqual(helper.stat().st_mode & 0o777, 0o755)
+                self.assertEqual((result / "YuzuAgent.app/Contents/MacOS/yuzu-agent").stat().st_mode & 0o777, 0o755)
+                self.assertEqual((result / "YuzuAgent.app/Contents/Info.plist").stat().st_mode & 0o777, 0o644)
+            self.assertLess(signed.index(("yuzu-session-helper", "com.yuzu.session-helper")),
+                            signed.index(("YuzuAgent.app", None)))
+            # The deployment target and the build-path scan both cover the helper.
+            self.assertTrue(all("yuzu-session-helper" in names for names in checked))
+            scanned = [path.name for path in patched["ensure_no_build_paths"].call_args.args[0]]
+            self.assertIn("yuzu-session-helper", scanned)
+
+    def test_check_deployment_target_with_no_file_exits_2(self) -> None:
+        # meson's should_fail accepts any non-zero exit, so only this case tells "nothing named" (2) from
+        # "a file failed" (1).
+        result = subprocess.run([sys.executable, str(HELPER), "--check-deployment-target"],
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("no binary named", result.stderr)
+        missing = subprocess.run([sys.executable, str(HELPER), "--check-deployment-target", "/nonexistent/yuzu"],
+                                 text=True, capture_output=True)
+        self.assertEqual(missing.returncode, 1, missing.stderr)
+
+    def test_bundle_build_names_the_missing_helper(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_macos_bundle_no_helper_") as temporary:
+            root = Path(temporary)
+            bin_dir = root / "bin"
+            (bin_dir / "agents/core").mkdir(parents=True)
+            for name in ("yuzu-agent", "libyuzu_agent_core.dylib"):
+                (bin_dir / "agents/core" / name).write_bytes(b"x")
+            profile = root / "profile.provisionprofile"
+            profile.write_bytes(b"profile")
+            args = type("Args", (), {
+                "bin_dir": str(bin_dir), "profile": str(profile), "output_dir": str(root / "out"),
+                "bundle_id": "com.example.yuzu", "sign_identity": "unused", "version": "1.0",
+                "final_plugin_sig_dir": None, "plugin_trust_bundle": None,
+                "runtime_plugin_trust_bundle": None,
+            })()
+            with mock.patch.multiple(bundle, parse_profile=mock.DEFAULT, validate_profile=mock.DEFAULT,
+                                     local_device_id=mock.DEFAULT, require_es_sdk=mock.DEFAULT), \
+                    mock.patch.object(bundle, "select_identity", return_value=("fp", "ID")):
+                with self.assertRaisesRegex(bundle.BundleError, "required yuzu-session-helper was not found"):
+                    bundle.build(args)
 
     def test_otool_dependency_parser_excludes_an_id_by_load_command_type(self) -> None:
         output = (
@@ -2240,6 +2518,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
             executable.parent.mkdir(parents=True)
             executable.write_text("#!/bin/sh\nexit 42\n")
             executable.chmod(0o755)
+            self._add_session_helper(executable.parent)
             with (app / "Contents/Info.plist").open("wb") as output:
                 plistlib.dump({"CFBundleShortVersionString": "1.0"}, output)
             plugins = root / "bundle/plugins"
@@ -3816,7 +4095,7 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
     def test_bundle_definition_without_no_auto_update_is_refused(self) -> None:
         post = (BUILD_PKG.parent / "postinstall").read_text()
         start = post.index('if [[ "$MODE" == "bundle" ]]; then\n    chown -R root:wheel "$APP"')
-        block = post[start:post.index("fi\nsync\n", start) + 3].replace("/usr/libexec/PlistBuddy", "plist_buddy")
+        block = post[start:post.index("\nsync\n", start) + 6].replace("/usr/libexec/PlistBuddy", "plist_buddy")
         for arguments, accepted in (("--plugin-dir x --no-auto-update", True), ("--plugin-dir x", False)):
             with self.subTest(arguments=arguments), tempfile.TemporaryDirectory(prefix="yuzu_test_bundle_tail_") as temporary:
                 root = Path(temporary)
@@ -3828,6 +4107,269 @@ DEFAULT_CA="{root}/etc/default-ca.pem"
                 self.assertEqual("PAST" in result.stdout, accepted)
                 if not accepted:
                     self.assertIn("lacks --no-auto-update", result.stderr)
+
+    # ── The session helper's LaunchAgent, both lanes (#10072) ─────────────────
+    @macos_userland
+    def test_helper_launch_agent_must_start_the_lanes_own_helper(self) -> None:
+        # One function checks the incoming plist for both lanes: it must be a regular file and its first
+        # program argument must be the helper this package verified for that lane.
+        bundle = "/Library/Application Support/YuzuAgent/YuzuAgent.app/Contents/MacOS/yuzu-session-helper"
+        loose = "/usr/local/bin/yuzu-session-helper"
+        cases = (("bundle plist, bundle lane", bundle, bundle, None),
+                 ("loose plist, loose lane", loose, loose, None),
+                 ("loose plist, bundle lane", loose, bundle, "starts /usr/local/bin/yuzu-session-helper"),
+                 ("bundle plist, loose lane", bundle, loose, "starts /Library/Application Support"),
+                 ("missing", None, bundle, "is missing or not a regular file"),
+                 ("symlinked", "symlink", bundle, "is missing or not a regular file"),
+                 ("unreadable", "garbage", bundle, "cannot read the incoming session helper LaunchAgent plist"))
+        for name, written, expected, refusal in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory(prefix="yuzu_test_helper_plist_") as temporary:
+                root = Path(temporary)
+                (root / "LaunchAgents").mkdir()
+                incoming = root / "LaunchAgents/.com.yuzu.session-helper.incoming.plist"
+                if written == "symlink":
+                    (root / "real.plist").write_bytes(plistlib.dumps({"ProgramArguments": [bundle]}))
+                    incoming.symlink_to(root / "real.plist")
+                elif written == "garbage":
+                    incoming.write_text("not a plist")
+                elif written is not None:
+                    incoming.write_bytes(plistlib.dumps({"ProgramArguments": [written]}))
+                # The harness rewrites /usr/local to the fixture, so the expectation is passed the same way.
+                result = self._installer_harness(root, "postinstall", ("require_helper_launch_agent",),
+                                                 f'require_helper_launch_agent "{expected}"\necho ACCEPTED\n',
+                                                 plist="real")
+                self.assertEqual(result.returncode == 0, refusal is None, result.stderr)
+                self.assertEqual("ACCEPTED" in result.stdout, refusal is None)
+                if refusal:
+                    self.assertIn(refusal, result.stderr)
+
+    @posix_shell
+    def test_postinstall_requires_the_helper_before_stopping_the_agent(self) -> None:
+        post = (BUILD_PKG.parent / "postinstall").read_text()
+        stop = post.index("\nrequire_stopped\n")
+        for line in ('[[ -x "$INCOMING_APP/Contents/MacOS/yuzu-session-helper" ]]',
+                     'require_helper_launch_agent "$APP/Contents/MacOS/yuzu-session-helper" || exit 1',
+                     'require_helper_launch_agent "$LOOSE_BIN/yuzu-session-helper" || exit 1'):
+            self.assertIn(line, post)
+            self.assertLess(post.index(line), stop, line)
+
+    @posix_shell
+    def test_promotion_moves_the_helper_plist_on_both_lanes(self) -> None:
+        post = (BUILD_PKG.parent / "postinstall").read_text()
+        start = post.index('rm -f "$LOOSE_BIN/yuzu-session-helper"\nif [[ "$MODE" == "bundle" ]]; then')
+        end = post.index('mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"\n', start) + len('mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"\n')
+        block = post[start:end]
+        for mode in ("bundle", "loose"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="yuzu_test_promote_helper_") as temporary:
+                root = Path(temporary)
+                for folder in ("ul/bin", "LaunchAgents", "app/.YuzuAgent.incoming.app", "ul/lib/yuzu"):
+                    (root / folder).mkdir(parents=True)
+                (root / "ul/bin/yuzu-session-helper").write_text("snapshot loose helper")
+                (root / "LaunchAgents/com.yuzu.session-helper.plist").write_text("snapshot plist")
+                (root / "LaunchAgents/.com.yuzu.session-helper.incoming.plist").write_text("incoming plist")
+                (root / "ul/bin/.yuzu-agent.incoming").write_text("agent")
+                (root / "ul/bin/.yuzu-session-helper.incoming").write_text("incoming helper")
+                (root / "ul/lib/yuzu/.bundle-contents.incoming.zip").write_text("archive")
+                result = self._installer_harness(root, "postinstall", (), block + "echo PROMOTED\n",
+                                                 stubs=f"MODE={mode}\n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                plist = root / "LaunchAgents/com.yuzu.session-helper.plist"
+                self.assertEqual(plist.read_text(), "incoming plist")
+                self.assertFalse((root / "LaunchAgents/.com.yuzu.session-helper.incoming.plist").exists())
+                helper = root / "ul/bin/yuzu-session-helper"
+                # The loose helper binary exists only after a loose promotion.
+                self.assertEqual(helper.read_text() if helper.exists() else None,
+                                 "incoming helper" if mode == "loose" else None)
+
+    @posix_shell
+    def test_helper_launch_agent_is_root_owned_on_both_lanes(self) -> None:
+        post = (BUILD_PKG.parent / "postinstall").read_text()
+        start = post.index('if [[ "$MODE" == "bundle" ]]; then\n    chown -R root:wheel "$APP"')
+        block = post[start:post.index("\nsync\n", start) + 6].replace("/usr/libexec/PlistBuddy", "plist_buddy")
+        for mode in ("bundle", "loose"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="yuzu_test_helper_owner_") as temporary:
+                root = Path(temporary)
+                (root / "app/YuzuAgent.app").mkdir(parents=True)
+                stubs = ('chmod() { echo "chmod $*" >> "$CALLS"; }\nchown() { echo "chown $*" >> "$CALLS"; }\n'
+                         'harden_managed_plugins() { :; }\n'
+                         'plist_buddy() { printf "Array {\\n    --no-auto-update\\n}\\n"; }\n'
+                         f'CALLS="{root}/calls"; MODE={mode}\n')
+                result = self._installer_harness(root, "postinstall", (), block + "echo PAST\n", stubs=stubs)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = (root / "calls").read_text().splitlines()
+                plist = str(root / "LaunchAgents/com.yuzu.session-helper.plist")
+                self.assertEqual([call for call in calls if call.endswith(plist) or call.endswith(plist + " ")],
+                                 [f"chown root:wheel {plist}", f"chmod -N {plist}", f"chmod go-w {plist}"])
+
+    @posix_shell
+    def test_uninstall_removes_the_helper_plist_after_a_bundle_install(self) -> None:
+        # A bundle install leaves no loose helper: the plist and a stale incoming one are still removed.
+        uninstall = (BUILD_PKG.parent / "uninstall.sh").read_text()
+        start = uninstall.index('rm -f "$LOOSE_BIN/yuzu-agent"')
+        block = uninstall[start:uninstall.index('\n[[ "$RECEIPT_PRESENT"', start)]
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_uninstall_bundle_plist_") as temporary:
+            root = Path(temporary)
+            for folder in ("ul/bin", "ul/lib/yuzu", "LaunchAgents", "LaunchDaemons"):
+                (root / folder).mkdir(parents=True)
+            kept = root / "LaunchAgents/com.example.other.plist"
+            kept.write_text("another vendor's agent")
+            plists = [root / "LaunchAgents/com.yuzu.session-helper.plist",
+                      root / "LaunchAgents/.com.yuzu.session-helper.incoming.plist"]
+            for path in plists:
+                path.write_text("x")
+            result = self._installer_harness(
+                root, "uninstall.sh", (), block.replace("/Library/LaunchDaemons", str(root / "LaunchDaemons"))
+                + "\necho DONE\n", stubs='HELPER_LABEL=com.yuzu.session-helper\n')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([path.exists() for path in plists], [False, False])
+            self.assertTrue(kept.exists())
+
+    # ── The install, restore and uninstall reach the signed-in users' helper jobs (#10081) ────
+    LOGINWINDOW = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
+
+    def _two_sessions(self) -> str:
+        # uid 0 and another program are in the table: neither is a GUI session.
+        return ("ps() { printf '%s\\n' "
+                f"'  501 {self.LOGINWINDOW}' '    0 {self.LOGINWINDOW}' ' 1234 {self.LOGINWINDOW}' "
+                "'  502 /usr/bin/not-a-loginwindow-process'; }\n")
+
+    @posix_shell
+    def test_postinstall_boots_the_helper_job_out_of_every_gui_session_it_finds(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_post_boot_") as temporary:
+            root = Path(temporary)
+            (root / "launchctl.state").write_text(RUNNING)
+            result = self._installer_harness(root, "postinstall", ("boot_out_session_helpers",),
+                                             "boot_out_session_helpers\necho DONE\n",
+                                             stubs=self._two_sessions() + "HELPER_LABEL=com.yuzu.session-helper\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([line for line in self._launchctl_log(root).splitlines() if line.startswith("bootout")],
+                             ["bootout gui/501/com.yuzu.session-helper", "bootout gui/1234/com.yuzu.session-helper"])
+            # A user's job is not the daemon: its bootout leaves the daemon's state as it was.
+            self.assertEqual((root / "launchctl.state").read_text(), RUNNING)
+            self.assertFalse((root / "launchctl.unloaded").exists())
+        post = (BUILD_PKG.parent / "postinstall").read_text()
+        self.assertIn(f'HELPER_LABEL="{self._rules_constant("kMacHelperLabel")}"', post)
+        # The call follows the plist's promotion, as the restore's follows its files: a sign-in before it
+        # would load the plist that was just replaced.
+        self.assertRegex(post, r'mv "\$INCOMING_HELPER_PLIST" "\$HELPER_PLIST"\n(#[^\n]*\n)*boot_out_session_helpers\n')
+        self.assertNotIn("\nrequire_stopped\nboot_out_session_helpers\n", post)
+
+    @posix_shell
+    def test_an_install_leaves_one_plist_and_boots_the_helper_job_out(self) -> None:
+        post = (BUILD_PKG.parent / "postinstall").read_text()
+        start = post.index('rm -f "$LOOSE_BIN/yuzu-session-helper"\nif [[ "$MODE" == "bundle" ]]; then')
+        mv_plist = post.index('mv "$INCOMING_HELPER_PLIST" "$HELPER_PLIST"\n', start)
+        end = post.index("\nboot_out_session_helpers\n", mv_plist) + len("\nboot_out_session_helpers\n")
+        block = post[start:end]
+        bundle = "/Library/Application Support/YuzuAgent/YuzuAgent.app/Contents/MacOS/yuzu-session-helper"
+        loose = "/usr/local/bin/yuzu-session-helper"
+        for live_lane, incoming in (("loose", "bundle"), ("bundle", "loose"), ("bundle", "bundle"), ("loose", "loose")):
+            with self.subTest(live=live_lane, incoming=incoming), \
+                    tempfile.TemporaryDirectory(prefix="yuzu_test_install_boot_") as temporary:
+                root = Path(temporary)
+                for folder in ("ul/bin", "LaunchAgents", "app/.YuzuAgent.incoming.app", "ul/lib/yuzu", "ul/lib/yuzu/plugins"):
+                    (root / folder).mkdir(parents=True)
+                paths = {"bundle": bundle, "loose": loose.replace("/usr/local", str(root / "ul"))}
+                live = root / "LaunchAgents/com.yuzu.session-helper.plist"
+                live.write_bytes(plistlib.dumps({"Label": "com.yuzu.session-helper",
+                                                 "ProgramArguments": [paths[live_lane]]}))
+                (root / "LaunchAgents/.com.yuzu.session-helper.incoming.plist").write_bytes(
+                    plistlib.dumps({"Label": "com.yuzu.session-helper", "ProgramArguments": [paths[incoming]]}))
+                if live_lane == "loose":
+                    (root / "ul/bin/yuzu-session-helper").write_text("live helper")
+                (root / "ul/bin/.yuzu-agent.incoming").write_text("agent")
+                (root / "ul/bin/.yuzu-session-helper.incoming").write_text("incoming helper")
+                (root / "ul/lib/yuzu/.bundle-contents.incoming.zip").write_text("archive")
+                # The job is loaded for uid 501 from the live plist; uid 0 has none.
+                (root / "helper-job.501").write_text(paths[live_lane])
+                stubs = self._two_sessions() + f"MODE={incoming}\nHELPER_LABEL=com.yuzu.session-helper\n"
+                result = self._installer_harness(root, "postinstall", ("boot_out_session_helpers",),
+                                                 block + "echo PROMOTED\n", stubs=stubs)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                log = [line for line in self._launchctl_log(root).splitlines() if line.startswith("bootout")]
+                self.assertEqual(log, ["bootout gui/501/com.yuzu.session-helper",
+                                       "bootout gui/1234/com.yuzu.session-helper"])
+                self.assertFalse((root / "helper-job.501").exists())
+                self.assertEqual([path.name for path in (root / "LaunchAgents").iterdir()],
+                                 ["com.yuzu.session-helper.plist"])
+                self.assertEqual(plistlib.loads(live.read_bytes())["ProgramArguments"], [paths[incoming]])
+
+    @posix_shell
+    def test_a_helper_job_that_stays_loaded_after_bootout_is_reported(self) -> None:
+        # launchctl bootout returns before the job is gone, and a job that never goes keeps its previous
+        # definition until the user signs out. The wait is bounded; the function then fails and says which
+        # uid, so the install refuses and a restore carries on with a warning.
+        stays = 'launchctl() { echo "$*" >> "$LAUNCHCTL_LOG"; case "$1" in print) return 0 ;; esac; }\n'
+        for script in ("preinstall", "postinstall"):
+            with self.subTest(script=script), \
+                    tempfile.TemporaryDirectory(prefix="yuzu_test_helper_stays_") as temporary:
+                root = Path(temporary)
+                result = self._installer_harness(
+                    root, script, ("boot_out_session_helpers",),
+                    "rc=0; boot_out_session_helpers || rc=$?; echo \"RC=$rc\"\n",
+                    stubs=self._two_sessions() + "HELPER_LABEL=com.yuzu.session-helper\n"
+                    + f'LAUNCHCTL_LOG="{root}/launchctl.log"\n' + stays)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("RC=1", result.stdout)
+                self.assertIn("session helper job of uid 501 is still loaded", result.stderr)
+                self.assertIn("session helper job of uid 1234 is still loaded", result.stderr)
+                prints = [line for line in self._launchctl_log(root).splitlines() if line.startswith("print gui/501")]
+                self.assertEqual(len(prints), 41)  # one before the first wait step, then every 0.5 s up to 20 s
+
+    @posix_shell
+    def test_a_restore_unloads_the_helper_job_loaded_from_the_incoming_plist(self) -> None:
+        # The incoming daemon may have loaded the incoming helper definition before the install failed, and
+        # launchd keeps a loaded definition. After the snapshot's files are back and before the daemon is
+        # started again, each signed-in user's job is booted out, so the agent's next call loads the
+        # restored plist.
+        daemon_down = "bootout system/com.yuzu.agent"
+        for script in ("preinstall", "postinstall"):
+            for snapshot_lane, incoming_lane in (("loose", "bundle"), ("bundle", "loose"), ("bundle", "bundle"),
+                                                 ("loose", "loose")):
+                with self.subTest(script=script, snapshot=snapshot_lane, incoming=incoming_lane), \
+                        tempfile.TemporaryDirectory(prefix="yuzu_test_restore_boot_") as temporary:
+                    root = Path(temporary)
+                    recovery = self._recovery_layout(root, loose=snapshot_lane == "loose")
+                    (root / "LaunchAgents").mkdir()
+                    (recovery / "LaunchAgents").mkdir()
+                    (recovery / "LaunchAgents/com.yuzu.session-helper.plist").write_text("snapshot plist")
+                    (root / "LaunchAgents/com.yuzu.session-helper.plist").write_text(f"{incoming_lane} plist")
+                    (root / "launchctl.state").write_text(RUNNING)
+                    (root / "helper-job.501").write_text(f"loaded from the {incoming_lane} plist")
+                    result = self._restore(root, script, recovery, stubs=self._two_sessions())
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("RESTORED", result.stdout)
+                    self.assertFalse((root / "helper-job.501").exists())
+                    self.assertEqual((root / "LaunchAgents/com.yuzu.session-helper.plist").read_text(), "snapshot plist")
+                    log = [line for line in self._launchctl_log(root).splitlines()
+                           if not line.startswith(("print", "print-disabled"))]
+                    helper_boots = [line for line in log if "gui/" in line]
+                    self.assertEqual(helper_boots, ["bootout gui/501/com.yuzu.session-helper",
+                                                    "bootout gui/1234/com.yuzu.session-helper"])
+                    self.assertLess(log.index(daemon_down), log.index(helper_boots[0]))
+                    self.assertLess(log.index(helper_boots[-1]), log.index(f"bootstrap system {root}/LaunchDaemons/com.yuzu.agent.plist"))
+
+    @posix_shell
+    def test_a_refused_recovery_boots_no_helper_job_out(self) -> None:
+        for script in ("preinstall", "postinstall"):
+            with self.subTest(script=script), tempfile.TemporaryDirectory(prefix="yuzu_test_refused_boot_") as temporary:
+                root = Path(temporary)
+                recovery = self._recovery_layout(root)
+                (root / "LaunchAgents").mkdir()
+                (root / "helper-job.501").write_text("loaded")
+                result = self._restore(root, script, recovery, stubs=self._two_sessions(),
+                                       modes=self._recovery_modes(root, LaunchAgents=775))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue((root / "helper-job.501").exists())
+                self.assertNotIn("bootout", self._launchctl_log(root))
+
+    @posix_shell
+    def test_recovery_boots_the_helper_job_out_just_before_the_restart(self) -> None:
+        for script in ("preinstall", "postinstall"):
+            source = (BUILD_PKG.parent / script).read_text()
+            self.assertIn(f'HELPER_LABEL="{self._rules_constant("kMacHelperLabel")}"', source)
+            self.assertIn('    boot_out_session_helpers || echo "WARNING: a session helper job is still loaded; '
+                          'restoring anyway" >&2\n    restart_restored_service "$recovery"\n', source)
 
     # ── Governance con8-1: the signature setting read as CLI11 2.6 reads it ────
     CLI11_ON = ("1", "9", "t", "y", "+", "true", "TRUE", "True", "on", "yes", "enable", "42", "+3",

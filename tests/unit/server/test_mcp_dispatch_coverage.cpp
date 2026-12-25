@@ -399,6 +399,80 @@ TEST_CASE("MCP dispatch coverage: every dispatch branch names a served tool (no 
     CHECK(orphans.empty());
 }
 
+namespace {
+
+/// The end (one past the closing brace) of the block whose opening brace is at `open` in `flat`,
+/// string literals skipped so a brace inside a format string does not count; npos if unbalanced.
+std::size_t block_end(std::string_view flat, std::size_t open) {
+    int depth = 0;
+    bool in_string = false;
+    for (std::size_t i = open; i < flat.size(); ++i) {
+        const char c = flat[i];
+        if (in_string) {
+            if (c == '\\')
+                ++i;
+            else if (c == '"')
+                in_string = false;
+        } else if (c == '"') {
+            in_string = true;
+        } else if (c == '{') {
+            ++depth;
+        } else if (c == '}' && --depth == 0) {
+            return i + 1;
+        }
+    }
+    return std::string_view::npos;
+}
+
+/// How many `if (!fleet_read_fn_ ...) { ... }` blocks in `flat` (squashed code) spell
+/// `a4_error(kInternalError` themselves instead of answering through answer_gate_unwired. A
+/// compound guard (`!fleet_read_fn_ || !other`) counts as well.
+std::size_t inline_unwired_guards(std::string_view flat) {
+    constexpr std::string_view kGuard = "if(!fleet_read_fn_";
+    constexpr std::string_view kInline = "a4_error(kInternalError";
+    std::size_t count = 0;
+    for (auto pos = flat.find(kGuard); pos != std::string_view::npos;
+         pos = flat.find(kGuard, pos + 1)) {
+        const auto open = flat.find('{', pos);
+        if (open == std::string_view::npos)
+            break;
+        const auto end = block_end(flat, open);
+        if (end != std::string_view::npos &&
+            flat.substr(open, end - open).find(kInline) != std::string_view::npos)
+            ++count;
+    }
+    return count;
+}
+
+} // namespace
+
+TEST_CASE("MCP unwired guard: no fleet_read_fn_ guard answers inline, and one helper defines "
+          "the answer",
+          "[mcp][dispatch_coverage][10829]") {
+    const std::string flat = squash(server_code());
+    INFO("a fleet_read_fn_ guard that spells a4_error(kInternalError itself answers outside "
+         "answer_gate_unwired: its message, hint and audit_persisted would drift from the others");
+    CHECK(inline_unwired_guards(flat) == 0);
+
+    const std::string helper = squash("auto answer_gate_unwired = [&](");
+    std::size_t defined = 0;
+    for (auto pos = flat.find(helper); pos != std::string::npos; pos = flat.find(helper, pos + 1))
+        ++defined;
+    CHECK(defined == 1);
+
+    // The scan can fail: a planted inline guard (plain and compound, with a brace in a string)
+    // is counted, and a guard that calls the helper is not.
+    CHECK(inline_unwired_guards(
+              squash("if (!fleet_read_fn_) { spdlog::error(\"{}\", t); "
+                     "res.set_content(a4_error(kInternalError, \"m\"), \"j\"); return; }")) == 1);
+    CHECK(inline_unwired_guards(
+              squash("if (!fleet_read_fn_ || !all_devices_fn_) { "
+                     "res.set_content(a4_error(kInternalError, \"m\"), \"j\"); return; }")) == 1);
+    CHECK(inline_unwired_guards(
+              squash("if (!fleet_read_fn_) { answer_gate_unwired(); return; } "
+                     "if (x) { a4_error(kInternalError, \"m\"); }")) == 0);
+}
+
 TEST_CASE("MCP dispatch coverage: every mcp_tools_*.cpp record is registered and has a handler",
           "[mcp][dispatch_coverage]") {
     std::vector<std::string> problems;

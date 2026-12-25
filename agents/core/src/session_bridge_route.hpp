@@ -286,7 +286,8 @@ struct SessionListing {
 }
 
 /// The uid a key names: `uid:` and then decimal digits only (no sign, no leading zero, no trailing
-/// byte) that fit in 32 bits. Anything else, a stored or hostile text included, names no uid.
+/// byte) that fit in 32 bits. Anything else, a stored or hostile text included, names no uid. Root
+/// (`uid:0`) is spelled by user_key_of_uid but names no session, so it is refused here too.
 [[nodiscard]] inline std::optional<std::uint32_t> uid_of_user_key(std::string_view key) {
     constexpr std::string_view prefix = "uid:";
     if (!key.starts_with(prefix))
@@ -297,7 +298,7 @@ struct SessionListing {
         return std::nullopt;
     std::uint32_t uid = 0;
     const auto [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), uid);
-    if (ec != std::errc{} || end != digits.data() + digits.size())
+    if (ec != std::errc{} || end != digits.data() + digits.size() || uid == 0)
         return std::nullopt;
     return uid;
 }

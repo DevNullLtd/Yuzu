@@ -273,13 +273,18 @@ TEST_CASE("select_targets: session_user matches the macOS short name by ASCII fo
     SessionListing mac;
     mac.state = ListingState::usable;
     mac.targets = {{100015, "kim", "uid:501"}, {100031, "sam", "uid:502"}};
-    const auto named = select_targets(mac, "KIM");
-    REQUIRE(named);
-    REQUIRE(named->size() == 1);
-    CHECK(named->front().session_id == 100015);
-    CHECK(named->front().user_key == "uid:501");
-    CHECK(select_targets(mac, "al")->empty());       // a prefix is not the account
+    for (const char* spelling : {"KIM", "kIm", "kim"}) { // case fold: the rule the code states
+        const auto named = select_targets(mac, spelling);
+        REQUIRE(named);
+        REQUIRE(named->size() == 1);
+        CHECK(named->front().session_id == 100015);
+        CHECK(named->front().user_key == "uid:501");
+    }
+    CHECK(select_targets(mac, "ki")->empty());       // a real prefix of `kim` is not the account
+    CHECK(select_targets(mac, "kimm")->empty());     // nor is a longer name that starts with it
+    CHECK(select_targets(mac, "im")->empty());       // nor a suffix
     CHECK(select_targets(mac, "uid:501")->empty());  // the key is not a name
+    CHECK(select_targets(mac, "501")->empty());
     CHECK(select_targets(mac, "")->size() == 2);
 }
 

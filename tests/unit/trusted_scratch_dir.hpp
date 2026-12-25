@@ -55,7 +55,7 @@ choose_trusted_dir(const std::vector<std::filesystem::path>& candidates,
 /// The directories a fixture may use, in order: temp, /var/tmp, $HOME, the current directory.
 [[nodiscard]] inline std::vector<std::filesystem::path> scratch_candidates() {
     std::vector<std::filesystem::path> out{std::filesystem::temp_directory_path(), "/var/tmp"};
-    if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0')
+    if (const char* home = yuzu::test::get_env("HOME"); home != nullptr && home[0] != '\0')
         out.emplace_back(home);
     std::error_code ec;
     if (auto cwd = std::filesystem::current_path(ec); !ec)

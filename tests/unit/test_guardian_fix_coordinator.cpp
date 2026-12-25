@@ -43,6 +43,14 @@ struct Actions : IFixActions {
     std::vector<std::string> wrote; ///< value_name of every apply
     std::thread::id wrote_on;       ///< thread of the latest apply
     int on_that_thread{0};          ///< applies that thread has made, its latest included
+    /// Set: the gate is asked a second time before the write, as the Windows registry
+    /// action does before a second mutating call; `between` runs before that ask.
+    std::function<void()> between;
+    std::atomic<int> repeat_yes{0};
+    std::atomic<int> repeat_no{0};
+    std::atomic<bool> ask_after_refusal{false}; ///< ask once more though refused
+    /// A refused repeat that had already changed something, as a created key has.
+    std::atomic<bool> changed_before_refusal{false};
 
     FixOutcome apply(const SparkSpec&, const RuleAssertion& a,
                      const FixGate& may_write) noexcept override {
@@ -62,8 +70,20 @@ struct Actions : IFixActions {
             ++skipped;
             return FixOutcome{};
         }
-        if (may_write && !may_write({ComplianceVerdict::Drifted, "seen"}))
+        if (may_write && !may_write({ComplianceVerdict::Drifted, "seen"})) {
+            if (ask_after_refusal.load())
+                ++(may_write({ComplianceVerdict::Drifted, "seen"}) ? repeat_yes : repeat_no);
             return FixOutcome{};
+        }
+        if (may_write && between) {
+            between();
+            const bool again = may_write({ComplianceVerdict::Drifted, "seen"});
+            ++(again ? repeat_yes : repeat_no);
+            if (!again)
+                return changed_before_refusal.load()
+                           ? FixOutcome{.attempted = true, .action = "registry-create"}
+                           : FixOutcome{};
+        }
         std::unique_lock<std::mutex> lk{mu};
         wrote.push_back(a.value_name);
         wrote_on = std::this_thread::get_id();
@@ -2605,4 +2625,370 @@ TEST_CASE("fix coordinator: the end of a hold asks for a held rule to be read ag
     rig.actions->set_hold(false);
     rig.rest();
     REQUIRE(yuzu::test::spin_until([&] { return rechecks_of_b() == before + 1; }));
+}
+
+namespace {
+
+/// One write of rule "a" through the observer (submit path) or the dispatcher (event path),
+/// with `between` run between the gate's two asks.
+void fix_asking_twice(Rig& rig, bool event_path, std::function<void()> between) {
+    rig.actions->between = std::move(between);
+    if (event_path)
+        REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+    else
+        rig.feed({bounded(rig, "a", 2, 600'000)});
+    rig.rest();
+    rig.actions->between = {};
+}
+
+std::size_t results_reported(Rig& rig) {
+    std::lock_guard<std::mutex> lk{rig.port->mu};
+    return static_cast<std::size_t>(
+        std::count_if(rig.port->records.begin(), rig.port->records.end(),
+                      [](const GuardDrift& d) { return d.remediation_attempted; }));
+}
+
+} // namespace
+
+TEST_CASE("fix coordinator: a second ask of one write is answered yes for a current rule",
+          "[guardian][fix]") {
+    const bool event_path = GENERATE(false, true);
+    CAPTURE(event_path);
+    Rig rig;
+    rig.send(bounded(rig, "a", 2, 600'000));
+    rig.expect(1, 1);
+    rig.advance(10s);
+    fix_asking_twice(rig, event_path, [] {});
+    CHECK(rig.actions->repeat_yes.load() == 1);
+    CHECK(rig.actions->repeat_no.load() == 0);
+    rig.expect(2, 2);
+    rig.advance(10s); // the repeat marked nothing dirty, so no third write is owed
+    rig.rest();
+    CHECK(rig.actions->count() == 2);
+}
+
+TEST_CASE("fix coordinator: a second ask is refused once the rule is no longer wanted",
+          "[guardian][fix]") {
+    const bool event_path = GENERATE(false, true);
+    const bool disabled = GENERATE(false, true);
+    CAPTURE(event_path, disabled);
+    Rig rig;
+    rig.send(bounded(rig, "a", 2, 600'000));
+    rig.expect(1, 1);
+    rig.advance(10s);
+    auto port = rig.port;
+    auto* co = rig.co.get();
+    fix_asking_twice(rig, event_path, [port, co, disabled] {
+        if (disabled) {
+            co->set_enabled(false);
+            return;
+        }
+        std::lock_guard<std::mutex> lk{port->mu};
+        port->current.erase("a");
+    });
+    CHECK(rig.actions->repeat_no.load() == 1);
+    CHECK(rig.actions->count() == 1);
+    CHECK(results_reported(rig) == 1); // no result for the write that was not made
+    // Nothing was written, so no attempt and no spacing: the last attempt is still there.
+    co->set_enabled(true);
+    {
+        std::lock_guard<std::mutex> lk{port->mu};
+        port->current["a"] = 1;
+    }
+    rig.send(bounded(rig, "a", 2, 600'000));
+    CHECK(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
+    rig.rest();
+}
+
+TEST_CASE("fix coordinator: a second ask that cannot tell is answered no", "[guardian][fix]") {
+    Rig rig;
+    rig.send(bounded(rig, "a", 2, 600'000));
+    rig.expect(1, 1);
+    rig.advance(10s);
+    auto port = rig.port;
+    fix_asking_twice(rig, /*event_path=*/true, [port] {
+        std::lock_guard<std::mutex> lk{port->mu};
+        port->throw_once = true;
+    });
+    CHECK(rig.actions->repeat_no.load() == 1);
+    CHECK(rig.actions->count() == 1);
+}
+
+TEST_CASE("fix coordinator: a repeat of a refused ask admits nothing", "[guardian][fix]") {
+    Rig rig;
+    rig.send(bounded(rig, "a", 2, 600'000));
+    rig.expect(1, 1);
+    rig.advance(1s); // inside the write spacing: the first ask is refused
+    rig.actions->ask_after_refusal.store(true);
+    // The rule is current and enabled, so only the refused first ask makes this a no.
+    REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+    rig.rest();
+    CHECK(rig.actions->repeat_yes.load() == 0);
+    CHECK(rig.actions->repeat_no.load() == 1);
+    CHECK(rig.actions->count() == 1);
+}
+
+TEST_CASE("fix coordinator: a stuck write's drift record that cannot be queued is tried again",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.co->fail_next_record_for_test();
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.port->record_count() == 1 && rig.port->stall_count() == 1; }));
+    CHECK_FALSE(rig.port->record(0).remediation_attempted);
+    { // the drift goes first, so "errored" replaces it
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        REQUIRE(rig.port->events.size() == 2);
+        CHECK(rig.port->events[0].first == 'd');
+        CHECK(rig.port->events[1].first == 's');
+    }
+    rig.actions->set_hold(false);
+    rig.rest();
+}
+
+TEST_CASE("fix coordinator: a returned write's result that cannot be queued does not wait for "
+          "its pass",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    rig.send(drift(rig, "b"));
+    rig.expect(2, 2);
+    rig.advance(10s);
+    {
+        std::lock_guard<std::mutex> lk{rig.actions->mu};
+        rig.actions->hold = true;
+        rig.actions->hold_only = "b"; // a returns; b, later in the same pass, hangs
+    }
+    REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 4; }));
+    rig.co->fail_next_record_for_test();
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    // a's result and b's plain drift.
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->record_count() == 4; }));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        CHECK(std::count_if(rig.port->records.begin() + 2, rig.port->records.end(),
+                            [](const GuardDrift& d) {
+                                return d.rule_id == "a" && d.remediation_attempted;
+                            }) == 1);
+    }
+    rig.actions->set_hold(false);
+    rig.rest();
+}
+
+TEST_CASE("fix coordinator: a refused repeat after a change is recorded and charged",
+          "[guardian][fix]") {
+    const bool event_path = GENERATE(false, true);
+    CAPTURE(event_path);
+    Rig rig;
+    rig.send(bounded(rig, "a", 2, 600'000));
+    rig.expect(1, 1);
+    rig.advance(10s);
+    rig.actions->changed_before_refusal.store(true);
+    auto port = rig.port;
+    fix_asking_twice(rig, event_path, [port] {
+        std::lock_guard<std::mutex> lk{port->mu};
+        port->current.erase("a");
+    });
+    CHECK(rig.actions->count() == 1);
+    REQUIRE(results_reported(rig) == 2); // withdrawn, and the change is still reported
+    {
+        std::lock_guard<std::mutex> lk{port->mu};
+        CHECK(port->records.back().remediation_action == "registry-create");
+        CHECK_FALSE(port->records.back().remediation_success);
+        port->current["a"] = 1;
+    }
+    // Both attempts are used, so nothing more is written.
+    rig.advance(10s);
+    rig.send(bounded(rig, "a", 2, 600'000));
+    rig.rest();
+    CHECK(rig.actions->count() == 1);
+}
+
+TEST_CASE("fix coordinator: an edit between the two asks refuses the write", "[guardian][fix]") {
+    const bool event_path = GENERATE(false, true);
+    CAPTURE(event_path);
+    Rig rig;
+    rig.send(bounded(rig, "a", 2, 600'000));
+    rig.expect(1, 1);
+    rig.advance(10s);
+    auto port = rig.port;
+    fix_asking_twice(rig, event_path, [port] {
+        std::lock_guard<std::mutex> lk{port->mu};
+        port->current["a"] = 2;
+    });
+    CHECK(rig.actions->repeat_no.load() == 1);
+    CHECK(rig.actions->count() == 1);
+    // The new generation inherits no spacing from the write that was not made.
+    FixSignal edited = bounded(rig, "a", 2, 600'000);
+    edited.generation = 2;
+    rig.send(edited);
+    CHECK(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
+    rig.rest();
+}
+
+TEST_CASE("fix coordinator: a stop between the two asks refuses the write", "[guardian][fix]") {
+    const bool event_path = GENERATE(false, true);
+    CAPTURE(event_path);
+    Rig rig;
+    rig.send(bounded(rig, "a", 2, 600'000));
+    rig.expect(1, 1);
+    rig.advance(10s);
+    auto* co = rig.co.get();
+    rig.actions->between = [co] {
+        co->request_stop();
+    };
+    // A stopped coordinator never reads idle, so wait for the answer itself.
+    if (event_path)
+        REQUIRE(rig.co->dispatcher()("key", [](const FixPreRead&) {}));
+    else
+        rig.feed({bounded(rig, "a", 2, 600'000)});
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->repeat_no.load() == 1; }));
+    // stop() leaves a running fixer thread detached: wait for it to let go of the fake.
+    rig.co.reset();
+    rig.feed = {};
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.actions.use_count() == 2; })); // the rig and Release
+    CHECK(rig.actions->repeat_yes.load() == 0);
+    CHECK(rig.actions->count() == 1);
+}
+
+TEST_CASE("fix coordinator: a refused repeat does not hold back the next rule of the pass",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.send(drift(rig, "a"));
+    rig.expect(1, 1);
+    rig.send(drift(rig, "b"));
+    rig.expect(2, 2);
+    rig.advance(10s);
+    auto port = rig.port;
+    fix_asking_twice(rig, /*event_path=*/true, [port] {
+        std::lock_guard<std::mutex> lk{port->mu};
+        port->current.erase("a");
+    });
+    CHECK(rig.actions->repeat_no.load() == 1);
+    CHECK(rig.actions->repeat_yes.load() == 1);
+    CHECK(rig.actions->count() == 3);
+    CHECK(rig.actions->last() == "b");
+}
+
+TEST_CASE("fix coordinator: a newer drift is not replaced by the retry of an older one",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.co->fail_next_record_for_test();
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.co->stalled_writes() == 1; }));
+    FixSignal newer = drift(rig, "a");
+    newer.drift.detected_value = "newer";
+    rig.send(newer);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.port->stall_count() == 1; }));
+    rig.actions->set_hold(false);
+    rig.rest();
+    std::lock_guard<std::mutex> lk{rig.port->mu};
+    std::string last;
+    std::size_t drifts = 0; ///< records and those folded into them
+    for (const GuardDrift& d : rig.port->records)
+        if (!d.remediation_attempted) {
+            last = d.detected_value;
+            drifts += 1 + d.collapsed_count;
+        }
+    CHECK(last == "newer");
+    CHECK(drifts == 2); // the older one is counted, not lost
+}
+
+TEST_CASE("fix coordinator: a drift sent after the rule read compliant is followed by a restate",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    FixSignal ok = drift(rig, "a");
+    ok.verdict = ComplianceVerdict::Compliant;
+    ok.would_report = false;
+    rig.send(ok); // read compliant before the deadline passes
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    // The restate follows the record, under a later lock: wait for it, not the record.
+    REQUIRE(yuzu::test::spin_until([&] {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        return !rig.port->restated.empty();
+    }));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        const auto& ev = rig.port->events;
+        const auto at =
+            std::find_if(ev.begin(), ev.end(), [](const auto& e) { return e.first == 'd'; });
+        REQUIRE(at != ev.end());
+        CHECK(std::any_of(at, ev.end(), [](const auto& e) { return e.first == 'r'; }));
+    }
+    rig.actions->set_hold(false);
+    rig.rest();
+}
+
+TEST_CASE("fix coordinator: an owed drift that folds into a waiting record still restates",
+          "[guardian][fix]") {
+    Rig rig;
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = true; // records wait in the coordinator
+    }
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    rig.rest();
+    rig.send(drift(rig, "a")); // inside the write spacing: a plain record waits
+    rig.advance(10s);
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
+    FixSignal ok = drift(rig, "a");
+    ok.verdict = ComplianceVerdict::Compliant;
+    ok.would_report = false;
+    rig.send(ok);
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until([&] { return rig.co->stalled_writes() == 1; }));
+    {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        rig.port->refuse = false;
+    }
+    rig.ms->fetch_add(600'000); // past the wait after a refusal
+    rig.co->wake_for_test();
+    // The write is still out, so only the folded record can ask for the restate.
+    CHECK(yuzu::test::spin_until([&] {
+        std::lock_guard<std::mutex> lk{rig.port->mu};
+        return !rig.port->restated.empty();
+    }));
+    rig.actions->set_hold(false);
+    rig.rest();
+}
+
+TEST_CASE("fix coordinator: one job's failed queue does not put off the next job's report",
+          "[guardian][fix]") {
+    Rig rig;
+    rig.actions->set_hold(true);
+    rig.send(drift(rig, "a"));
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 1; }));
+    FixSignal other = drift(rig, "b");
+    other.key = "key2";
+    other.spec = SparkSpec{SparkType::Registry, RegistrySparkParams{"HKLM", "k2"}};
+    rig.send(other);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.actions->count() == 2; }));
+    rig.co->fail_next_record_for_test(); // a's, the older job
+    rig.ms->fetch_add(10'000);
+    rig.co->wake_for_test();
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.port->record_count() == 2 && rig.port->stall_count() == 2; }));
+    CHECK(rig.port->record(0).rule_id == "b"); // not held back to the next tick with a's
+    rig.actions->set_hold(false);
+    rig.rest();
 }

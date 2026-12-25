@@ -58,6 +58,7 @@
 
 #include <file_search_position.hpp>
 #include <ntfs_usn_parsers.hpp> // valid_volume_name
+#include <win_drive_letter.hpp> // yuzu::win::is_drive_letter
 #include <wire_utf8.hpp>
 
 #include <yuzu/agent/confined_fs_rules.hpp> // Reason, ReparseDirs and the cloud tag family: one definition
@@ -126,8 +127,6 @@ namespace detail {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
 
-using yuzu::shared::fs_walk::win_rules::detail::is_ascii_letter;
-
 /// One path component as the OS would see it relative to an open directory: not empty, not "." or "..",
 /// no trailing '.' or ' ' (the rule of win_no_reparse_open.hpp), none of `< > : " | ? *` (':' is the
 /// alternate-stream syntax and must never reach an NT open) and no byte below 0x20.
@@ -171,7 +170,7 @@ using yuzu::shared::fs_walk::win_rules::detail::is_ascii_letter;
 /// with `rest` the text after it; false when `raw` begins with neither, or the label is glued to more text.
 [[nodiscard]] inline bool slash_label(std::string_view raw, std::string& label, std::string_view& rest) {
     constexpr std::string_view kVolume = "/Volume{";
-    if (raw.size() >= 3 && raw[0] == '/' && is_ascii_letter(raw[1]) && raw[2] == ':') {
+    if (raw.size() >= 3 && raw[0] == '/' && yuzu::win::is_drive_letter(raw[1]) && raw[2] == ':') {
         label = {'/', static_cast<char>(raw[1] >= 'a' ? raw[1] - 'a' + 'A' : raw[1]), ':'};
         rest = raw.substr(3);
     } else if (starts_icase(raw, kVolume) && raw.size() >= kVolume.size() + 37 && raw[kVolume.size() + 36] == '}' &&
@@ -262,7 +261,7 @@ using yuzu::shared::fs_walk::win_rules::detail::is_ascii_letter;
         return std::unexpected(RequestError::root_device_path);
     } else if (raw.size() >= 2 && is_sep(raw[0]) && is_sep(raw[1])) {
         return std::unexpected(RequestError::root_unc); // \\server\share, //server/share
-    } else if (raw.size() >= 3 && detail::is_ascii_letter(raw[0]) && raw[1] == ':' && is_sep(raw[2])) {
+    } else if (raw.size() >= 3 && yuzu::win::is_drive_letter(raw[0]) && raw[1] == ':' && is_sep(raw[2])) {
         label = "/";
         label += static_cast<char>(raw[0] >= 'a' ? raw[0] - 'a' + 'A' : raw[0]);
         label += ':';
@@ -649,7 +648,7 @@ struct VolumeFacts {
         return std::nullopt;
     char lowest = 0;
     for (const std::string& mp : mount_points)
-        if (mp.size() == 3 && detail::is_ascii_letter(mp[0]) && mp[1] == ':' && mp[2] == '\\') {
+        if (mp.size() == 3 && yuzu::win::is_drive_letter(mp[0]) && mp[1] == ':' && mp[2] == '\\') {
             const char letter = static_cast<char>(ascii_lower(mp[0]) - 'a' + 'A');
             if (lowest == 0 || letter < lowest)
                 lowest = letter;

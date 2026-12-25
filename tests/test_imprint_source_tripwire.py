@@ -136,6 +136,7 @@ PLUGIN_HOME = "imprint_plugin.cpp"
 FLAG_MADE = re.compile(r"\bCancelFlag\s+(\w+)\s*=\s*flags\s*\.\s*begin\s*\(")
 MAKE_BOUNDARY = re.compile(r"\bmake_boundary\s*\(")
 UPDATE_SETTINGS = re.compile(r"\bupdate_settings\s*\(")
+STOP_LOAD_CALL = re.compile(r"\bstop_load\s*\(\s*\)")
 STEP_INTERRUPT = re.compile(r"\bsteps\s*->\s*interrupt\s*\(")
 # The ABI entries and the containment each must call inside its body.
 ENTRIES = (
@@ -268,12 +269,23 @@ def problems(srcs):
         elif not containment.search(body_after(plugin, m.end())):
             found.append(f"{PLUGIN_HOME}: {entry} runs outside the shared containment: an exception "
                          f"would cross the plugin ABI")
-    # A shutdown interrupts the store before it joins the worker (ADR-3019 D6).
-    m = re.search(r"\bvoid\s+shutdown\s*\(", plugin)
+    # A load ends through one function: it interrupts the store before it joins the worker (ADR-3019 D6), and both
+    # shutdown and the handler of a failed init call it.
+    m = re.search(r"\bvoid\s+stop_load\s*\(", plugin)
     teardown = body_after(plugin, m.end()) if m else ""
     stop, join = teardown.find("request_stop("), teardown.find("worker.reset(")
     if stop < 0 or join < 0 or stop > join:
-        found.append(f"{PLUGIN_HOME}: shutdown does not call request_stop( on the store before it joins the worker")
+        found.append(f"{PLUGIN_HOME}: stop_load does not call request_stop( on the store before it joins the worker")
+    # It drops the lookup queue's owner first, which closes the queue and ends a lookup waiting on its ticket.
+    queue = teardown.find("lookups_.reset(")
+    if queue < 0 or queue > join:
+        found.append(f"{PLUGIN_HOME}: stop_load does not call lookups_.reset( before it joins the worker: a lookup "
+                     "waiting on its ticket would be ended by nothing")
+    for caller, signature in (("shutdown", r"\bvoid\s+shutdown\s*\("), ("init", r"\bResult<void>\s+init\s*\(")):
+        entry = re.search(signature, plugin)
+        if not entry or not STOP_LOAD_CALL.search(body_after(plugin, entry.end())):
+            found.append(f"{PLUGIN_HOME}: {caller} does not call stop_load(: a load that ends there would leave its "
+                         "worker or its queue running")
     # The step's flag reaches the boundary, and a committed configure sets it (ADR-3019 D14).
     made = FLAG_MADE.search(plugin)
     boundary = MAKE_BOUNDARY.search(plugin)
@@ -466,6 +478,22 @@ class ImprintSourceTripwire(unittest.TestCase):
     def test_selftest_a_shutdown_that_does_not_stop_the_store_is_caught(self):
         edit = {PLUGIN_HOME: self.srcs[PLUGIN_HOME].replace("db->request_stop();", "")}
         self.assertTrue(any("request_stop(" in h for h in self.run_gate(edits=edit)))
+
+    def test_selftest_a_shutdown_that_does_not_close_the_lookup_queue_is_caught(self):
+        plugin = self.srcs[PLUGIN_HOME]
+        self.assertEqual(plugin.count("lookups_.reset();"), 1)
+        hits = self.run_gate(edits={PLUGIN_HOME: plugin.replace("lookups_.reset();", "")})
+        self.assertTrue(any("lookups_.reset(" in h for h in hits), hits)
+
+    def test_selftest_a_failed_init_or_a_shutdown_that_does_not_end_the_load_is_caught(self):
+        plugin = self.srcs[PLUGIN_HOME]
+        for label, old, new in (
+                ("init", "stop_load(); // first", "// first"),
+                ("shutdown", "{ stop_load(); }", "{ }")):
+            with self.subTest(plant=label):
+                self.assertEqual(plugin.count(old), 1, old)
+                hits = self.run_gate(edits={PLUGIN_HOME: plugin.replace(old, new)})
+                self.assertTrue(any(f"{label} does not call stop_load(" in h for h in hits), hits)
 
     def test_selftest_a_step_flag_that_does_not_reach_the_boundary_is_caught(self):
         plugin = self.srcs[PLUGIN_HOME]

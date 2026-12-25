@@ -31,19 +31,20 @@ namespace fsw = yuzu::shared::fs_walk;
 using namespace std::chrono_literals;
 
 TEST_CASE("imprint baseline: every walk gap maps to a coverage row with its own token", "[imprint][baseline]") {
-    constexpr std::array<fsr::GapCause, 13> all{
+    constexpr std::array<fsr::GapCause, 18> all{
         fsr::GapCause::depth,          fsr::GapCause::dir_unreadable,   fsr::GapCause::dir_truncated,
         fsr::GapCause::other_device,   fsr::GapCause::network_mount,    fsr::GapCause::memory_cap,
         fsr::GapCause::permission_denied, fsr::GapCause::dataless,      fsr::GapCause::private_namespace,
         fsr::GapCause::name_too_long,  fsr::GapCause::match_cap,        fsr::GapCause::reparse_unknown,
-        fsr::GapCause::version_unreadable};
+        fsr::GapCause::version_unreadable, fsr::GapCause::hash_unreadable, fsr::GapCause::hash_too_large,
+        fsr::GapCause::hash_timed_out, fsr::GapCause::hash_busy,      fsr::GapCause::reserved};
     for (const auto cause : all) {
         const GapCoverage c = coverage_of(cause);
         INFO(fsr::to_token(cause));
         CHECK(std::string{c.reason} != "unknown");
         CHECK_FALSE(std::string{c.reason}.empty());
         const bool excluded = cause == fsr::GapCause::network_mount || cause == fsr::GapCause::private_namespace ||
-                              cause == fsr::GapCause::dataless;
+                              cause == fsr::GapCause::dataless || cause == fsr::GapCause::reserved;
         CHECK((c.kind == CoverageKind::excluded) == excluded);
         if (!excluded)
             CHECK(c.kind == CoverageKind::failed);
@@ -1259,6 +1260,28 @@ TEST_CASE("imprint baseline: a cursor that does not decode restarts the volume a
     CHECK(*r.db->entry_count() == 2);
 }
 
+TEST_CASE("imprint baseline: one slice that lost its position and dropped gaps stores both gap rows",
+          "[imprint][baseline]") {
+    Rig r;
+    r.add_file("/r/a", 1);
+    r.stop = [&r] { return r.stamp_calls >= 1; };
+    REQUIRE(r.slice() == SliceOutcome::more);
+    BaselineProgress damaged = r.progress();
+    damaged.walk_cursor = "fs1.not-a-cursor";
+    REQUIRE(r.db->apply_enumeration(r.fence, r.volume_id, {}, {}, damaged, r.now).value() == EnumerationStore::stored);
+    for (std::size_t i = 0; i <= fsw::kMaxOrderedGaps; ++i) { // one gap past what the walk keeps
+        const std::string name = "g" + std::to_string(i);
+        r.tree.add_dir("/r/" + name);
+        for (auto& e : r.tree.dirs["/r"])
+            if (e.name == name)
+                e.gap = fsr::GapCause::other_device;
+    }
+    r.stop = [] { return false; };
+    CHECK(r.slice() != SliceOutcome::store_error);
+    CHECK(has(r.coverage_of_volume(), "gap position_lost /r"));
+    CHECK(has(r.coverage_of_volume(), "gap gaps_dropped /r"));
+}
+
 TEST_CASE("imprint baseline: a cloud placeholder is stored skipped and a dataless directory is an excluded row",
           "[imprint][baseline]") {
     Rig r;
@@ -1409,6 +1432,16 @@ TEST_CASE("imprint baseline: only an unchanged file that is the row's own file i
     CHECK(classify(row, answer_of(HashKind::ok, other, other), 1).reason == "identity_mismatch");
     const fsd::FileStamp reborn = stamp_of(42, 100, 1'700'000'000, 1'650'000'000);
     CHECK(classify(row, answer_of(HashKind::ok, reborn, reborn), 1).reason == "identity_mismatch");
+}
+
+TEST_CASE("imprint baseline: a file is judged against the listing's device with distinct 64-bit and 32-bit serials",
+          "[imprint][baseline][classify]") {
+    fsd::FileStamp st = stamp_of(42, 100, 1'700'000'000, 1'600'000'000);
+    st.dev = 0x1122334455667788ULL; // a 64-bit device serial
+    const PendingFile row = row_of(st);
+    CHECK(judge_row(row, st, 0x1122334455667788ULL) == Unchanged::same);
+    // the listing's device is the half of the serial a 32-bit field keeps: another volume, not the same one
+    CHECK(judge_row(row, st, 0x55667788ULL) == Unchanged::other_volume);
 }
 
 TEST_CASE("imprint baseline: a tag write's own change-time move is recorded, any other change is refreshed",
@@ -3337,6 +3370,161 @@ TEST_CASE("imprint baseline: a rehash of a row under a directory excluded after 
     REQUIRE(answer.results.size() == 1);
     CHECK(answer.results[0].outcome == "mismatch"); // the row is gone with its directory: nothing confirms the digest
     CHECK(names_in(r) == "a");
+}
+
+namespace {
+
+/// A hasher that answers `kind` for every file and, when `stop_step` is set, ends the step the way a committed
+/// configure's flag does.
+std::function<HashAnswer(const std::string&, std::chrono::milliseconds)> answering(Rig& r, HashKind kind, bool stop_step) {
+    return [&r, kind, stop_step](const std::string&, std::chrono::milliseconds) {
+        if (stop_step)
+            r.stop = [] { return true; };
+        HashAnswer a;
+        a.kind = kind;
+        return a;
+    };
+}
+
+/// A hashed file whose rehash was cut in the middle: it waits for a hash, is listed, and no ticket waits any more.
+Rig& cut_rehash(Rig& r, LookupQueue& queue) {
+    one_hashed_file(r);
+    r.hasher = answering(r, HashKind::interrupted, true);
+    r.step_state.lookups = &queue;
+    const auto ticket = *queue.post({}, {sought(row_of(r, "a"), 0x11)});
+    REQUIRE(r.step() == TickOutcome::more);
+    REQUIRE(file_state(r, "a") == "pending//1");
+    REQUIRE(r.step_state.rehash_left == std::vector<int64_t>{row_of(r, "a")});
+    r.stop = [] { return false; };
+    queue.release_through(ticket);
+    r.hashed_paths.clear();
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: a rehash cut mid-file is hashed at the next step with no ticket waiting",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    LookupQueue queue;
+    cut_rehash(r, queue);
+    const DigestCursor before = *r.db->digest_cursor();
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds) {
+        HashAnswer a;
+        a.kind = HashKind::ok;
+        a.sha256.fill(0x11);
+        a.before = a.after = r.stamps.at(path);
+        return a;
+    };
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(r.hashed_paths == std::vector<std::string>{"/r/a"});
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(*r.db->digest_cursor() == before); // a left file never moves the pass
+    CHECK(r.step_state.rehash_left.empty());
+}
+
+TEST_CASE("imprint baseline: a left file whose next hash is interrupted stays listed and is hashed by the step after",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    LookupQueue queue;
+    cut_rehash(r, queue);
+    r.hasher = answering(r, HashKind::interrupted, true);
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(file_state(r, "a") == "pending//1");
+    CHECK(r.step_state.rehash_left.size() == 1);
+    r.stop = [] { return false; };
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds) {
+        HashAnswer a;
+        a.kind = HashKind::ok;
+        a.sha256.fill(0x11);
+        a.before = a.after = r.stamps.at(path);
+        return a;
+    };
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(r.step_state.rehash_left.empty());
+}
+
+TEST_CASE("imprint baseline: a left file whose next hash answers busy stays listed and the step ends idle",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    LookupQueue queue;
+    cut_rehash(r, queue);
+    r.hasher = answering(r, HashKind::busy, false);
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(file_state(r, "a") == "pending//1"); // no row was rewritten
+    CHECK(r.step_state.rehash_left.size() == 1);
+}
+
+TEST_CASE("imprint baseline: a left file whose hash answers busy holds back no volume that has a walk to run",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    LookupQueue queue;
+    cut_rehash(r, queue);
+    // the volume has a pass to walk, begun as a step begins one: from the identity the store holds
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, r.progress().volume_identity, r.now).value() == FencedWrite::stored);
+    const BaselineProgress before = r.progress();
+    r.hasher = answering(r, HashKind::busy, false);
+    CHECK(r.step() == TickOutcome::more); // the walk took the step
+    CHECK_FALSE(r.progress() == before);
+    CHECK(r.step_state.rehash_left.size() == 1); // the row waits for the next step
+}
+
+TEST_CASE("imprint baseline: a left file whose fenced write is stale stays listed",
+          "[imprint][baseline][lookup][rehash][fence]") {
+    Rig r;
+    LookupQueue queue;
+    cut_rehash(r, queue);
+    r.hasher = [&r](const std::string& path, std::chrono::milliseconds) {
+        SettingsChange list;
+        list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
+        REQUIRE(r.db->update_settings(list).has_value());
+        HashAnswer a;
+        a.kind = HashKind::ok;
+        a.sha256.fill(0x11);
+        a.before = a.after = r.stamps.at(path);
+        return a;
+    };
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(file_state(r, "a") == "pending//1"); // the digest was read under settings that are gone
+    CHECK(r.step_state.rehash_left.size() == 1);
+}
+
+TEST_CASE("imprint baseline: a left file that does not wait for a hash is dropped without a read",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    one_hashed_file(r);
+    r.step_state.rehash_left = {row_of(r, "a"), 99999}; // one holds its digest, one is no file at all
+    (void)r.step();
+    CHECK(r.hashed_paths.empty());
+    CHECK(r.step_state.rehash_left.empty());
+    CHECK(file_state(r, "a") == "hashed//0");
+}
+
+TEST_CASE("imprint baseline: the left list never holds a file twice or more than its cap",
+          "[imprint][baseline][lookup][rehash]") {
+    Rig r;
+    LookupQueue queue;
+    cut_rehash(r, queue);
+    // the same file cut again while still waiting is listed once
+    r.hasher = answering(r, HashKind::interrupted, true);
+    const auto again = *queue.post({}, {sought(row_of(r, "a"), 0x11)});
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(r.step_state.rehash_left.size() == 1);
+    r.stop = [] { return false; };
+    queue.release_through(again);
+    // a list that is full takes no more: the file waits for the pass, as every such file does
+    r.step_state.rehash_left.clear();
+    for (std::size_t i = 0; i < kRehashLeftMax; ++i)
+        r.step_state.rehash_left.push_back(static_cast<int64_t>(900'000 + i));
+    r.hasher = answering(r, HashKind::interrupted, true);
+    const auto last = *queue.post({}, {sought(row_of(r, "a"), 0x11)});
+    CHECK(r.step() == TickOutcome::more);
+    CHECK(r.step_state.rehash_left.size() == kRehashLeftMax);
+    CHECK(std::ranges::find(r.step_state.rehash_left, row_of(r, "a")) == r.step_state.rehash_left.end());
+    CHECK(file_state(r, "a") == "pending//1");
+    r.stop = [] { return false; };
+    queue.release_through(last);
 }
 
 TEST_CASE("imprint baseline: a stop during a rehash ticket leaves the files it did not reach holding their digests",

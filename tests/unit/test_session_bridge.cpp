@@ -1286,9 +1286,9 @@ TEST_CASE("session bridge: a survey is stored, started in every session and answ
     CHECK(has_line(done, "user|CORP\\adoe"));
     CHECK(std::ranges::count(done.lines, "status|answered") == 2);
     CHECK(std::ranges::count(done.lines, "answer|yes") == 2);
-    // The delivery trail: written before each form was shown, and the way each one ended.
-    const std::string shown = "trail|shown " + stream::utc_text(created);
-    CHECK(std::ranges::count(done.lines, shown) == 2);
+    // The delivery trail: written before each form was sent to a helper, and the way each one ended.
+    const std::string requested = "trail|requested " + stream::utc_text(created);
+    CHECK(std::ranges::count(done.lines, requested) == 2);
     CHECK(std::ranges::count(done.lines, "trail|closed answered " + stream::utc_text(created)) == 2);
 
     SECTION("the same survey is found by its command id") {
@@ -1574,7 +1574,7 @@ TEST_CASE("session bridge: a collector, one greeting per helper, and the reads i
         for (const auto& start : second->sent_of<wire::StreamStart>())
             CHECK(start.second.kv == std::vector<wire::KeyValue>{{"pref", "two"}});
         const auto lines = h.result_of(a).lines;
-        CHECK(std::ranges::count_if(lines, [](const auto& l) { return l.starts_with("trail|re_shown"); }) == 1);
+        CHECK(std::ranges::count_if(lines, [](const auto& l) { return l.starts_with("trail|re_requested"); }) == 1);
         CHECK(std::ranges::any_of(lines, [](const auto& l) { return l.find(" disconnect") != std::string::npos; }));
     }
 }
@@ -1650,7 +1650,7 @@ TEST_CASE("session bridge: a store that cannot be written keeps nothing and show
         advance(5s);
         h.bridge->poke();
         REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
-        CHECK(has_line(h.result_of(id), "trail|shown " + stream::utc_text(test_wall())));
+        CHECK(has_line(h.result_of(id), "trail|requested " + stream::utc_text(test_wall())));
     }
     SECTION("an outcome the store will not take is held, and the collector is not restarted") {
         const std::string id = stream_id_in(h.defer());
@@ -1794,6 +1794,35 @@ TEST_CASE("session bridge: a member waiting for a sign-in is looked for every fi
     signed_in = true;
     advance(301s);
     CHECK(h.cancel_of(other).lines[1] == "state|cancelled");
+    REQUIRE(yuzu::test::spin_until([&] { return h.backend->starts() == 1; }, kHang));
+    REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
+    CHECK(h.backend->started.at(0).account == "CORP\\late");
+    CHECK(h.backend->started.at(0).session_id == 2);
+}
+
+TEST_CASE("session bridge: a poke with no session change starts no survey member, and one after it starts the waiting member at once",
+          "[session_bridge][stream][reconcile]") {
+    // The macOS console-user watch calls poke() on every change of the console user; the 300 s relist is
+    // only its backstop. Nothing here advances the clock.
+    Harness h{SessionListing{ListingState::usable, {{1, "CORP\\jsmith", kSidA}}}};
+    std::atomic<int> lists{0};
+    std::atomic<bool> signed_in{false};
+    h.backend->on_list = [&] {
+        ++lists;
+        h.backend->listing.targets = {{1, "CORP\\jsmith", kSidA}};
+        if (signed_in)
+            h.backend->listing.targets.push_back({2, "CORP\\late", kSidB});
+    };
+    REQUIRE_FALSE(stream_id_in(h.defer({{"session_user", "CORP\\late"}}, "cmd-late")).empty());
+    REQUIRE(yuzu::test::spin_until([&] { return lists >= 2; }, kHang)); // the creation's look and the bridge's own
+
+    const int before = lists;
+    h.bridge->poke(); // nobody signed in or out
+    REQUIRE(yuzu::test::spin_until([&] { return lists > before; }, kHang)); // the poke made it look again
+    CHECK(h.backend->starts() == 0);
+
+    signed_in = true;
+    h.bridge->poke();
     REQUIRE(yuzu::test::spin_until([&] { return h.backend->starts() == 1; }, kHang));
     REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
     CHECK(h.backend->started.at(0).account == "CORP\\late");

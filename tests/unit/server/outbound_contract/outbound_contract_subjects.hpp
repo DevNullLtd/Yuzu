@@ -334,7 +334,7 @@ inline Subject servicenow_subject() {
     Subject s;
     s.label = "servicenow_table";
     s.pack_name = "servicenow_table";
-    s.pack_version = 2;
+    s.pack_version = 3;
     s.load = &load_servicenow;
     s.guarantee.receiver_dedup = false;
     s.auth.scheme = ob::AuthScheme::Basic;
@@ -400,6 +400,9 @@ inline Subject servicenow_subject() {
         {"short_description", repeat('a', 161), RF::BadValue},
         {"description", repeat('d', 4001), RF::BadValue},
         {"risk", "0", RF::BadValue},
+        // The change risk values are 2 to 4. A 1 sent to a ServiceNow developer instance was
+        // stored empty with a 201, so the pack refuses it at submit.
+        {"risk", "1", RF::BadValue},
         {"risk", "5", RF::BadValue},
         {"risk", "high", RF::BadValue},
         // A group name pasted where the id belongs is refused before send when it is too long.
@@ -408,7 +411,7 @@ inline Subject servicenow_subject() {
     change.edges = {
         {"short_description", repeat('a', 160)},
         {"description", repeat('d', 4000)},
-        {"risk", "1"},
+        {"risk", "2"},
         {"risk", "4"},
         {"assignment_group", repeat('g', 32)},
     };

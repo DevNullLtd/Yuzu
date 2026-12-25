@@ -1525,9 +1525,9 @@ TEST_CASE("carried jwk: a public JWKS yields jwk objects whose id is the thumbpr
     CHECK(any_row_has(rows, "|jwk.kid|text|ec-1|"));
 }
 
-TEST_CASE("carried jwk: a kid over the property bound is a `-` row with its length, and the source is partial prop_over_bound",
+TEST_CASE("carried jwk: a kid over the long-property ceiling is a `-` row with its length, and the source is partial prop_over_bound",
           "[certificates_carried][jwk]") {
-    const std::size_t n = yuzu::shared::cert::kMaxPropBytes + 1;
+    const std::size_t n = yuzu::shared::cert::kMaxPiecedPropBytes + 1;
     const std::string marker = "OVERBOUNDKIDMARKER";
     Tree tree;
     tree.files["/r/keys.jwks"] = jwks_of({ec_jwk("," + member("kid", marker + std::string(n, 'k')))});
@@ -1536,6 +1536,19 @@ TEST_CASE("carried jwk: a kid over the property bound is a `-` row with its leng
     CHECK(any_row_has(rows, "prop_over_bound:jwk.kid"));
     CHECK(coverage_row_has(rows, "|partial|prop_over_bound|"));
     CHECK_FALSE(any_row_has(rows, marker)); // no byte of the value is in any row
+}
+
+TEST_CASE("carried jwk: a kid over 64 KiB is a `-` row and propbytes rows that carry it whole, and the source stays complete",
+          "[certificates_carried][jwk][props]") {
+    const std::size_t n = yuzu::shared::cert::kMaxPropBytes + 1;
+    Tree tree;
+    tree.files["/r/keys.jwks"] = jwks_of({ec_jwk("," + member("kid", std::string(n, 'k')))});
+    const std::vector<std::string> rows = scan_rows(tree);
+    CHECK(any_row_has(rows, "|jwk.kid|text|-|" + std::to_string(n)));
+    CHECK(any_row_has(rows, "propbytes|"));
+    CHECK(any_row_has(rows, "|jwk.kid|0|" + std::to_string(n) + "|")); // the first piece: offset 0 of the whole length
+    CHECK_FALSE(any_row_has(rows, "prop_over_bound"));
+    CHECK_FALSE(coverage_row_has(rows, "|partial|prop_over_bound|"));
 }
 
 TEST_CASE("carried jwk: two keys with one thumbprint are two occurrences, each with its own kid and certificate",
@@ -2083,7 +2096,7 @@ TEST_CASE("carried layers: the plan's source ids do not depend on what a store h
     CHECK(chunk.gaps.empty());
     CHECK(chunk.items.size() == 1);
     CHECK_FALSE(chunk.finished);
-    CHECK(chunk.end_position.starts_with(hex64(1) + "|")); // inside the first layer: its key, then its own position
+    CHECK(chunk.end_position == hex64(2)); // the first layer was read whole: the next layer's key
 }
 
 TEST_CASE("carried layers: a layer added or removed between two slices does not end the run",
@@ -2093,7 +2106,7 @@ TEST_CASE("carried layers: a layer added or removed between two slices does not 
         for (const std::uint64_t n : {2, 3, 4})
             docker_image(t, n, {{"etc/ssl/c.pem", layer_pem()}});
     };
-    // the positions of the source: inside a layer its key and its own position, and the key alone once the layer is done
+    // the positions of the source: the key of the layer to read next, and inside a layer its key and its own position
     Tree tree;
     tree_of_three(tree);
     const cd::Source first = scan::container_layer_source(scan::kLayerStores[0], tree.leg());
@@ -2102,19 +2115,14 @@ TEST_CASE("carried layers: a layer added or removed between two slices does not 
     REQUIRE(a.items.size() == 1);
     CHECK(a.items[0].occ.store_or_path == docker_root(2) + "/etc/ssl/c.pem");
     CHECK_FALSE(a.finished);
-    CHECK(a.end_position.starts_with(hex64(2) + "|"));
-    const cd::Chunk b = first.read(a.end_position, 256, 1u << 24);
-    REQUIRE(b.ok);
-    CHECK(b.items.empty());
-    CHECK_FALSE(b.finished);
-    CHECK(b.end_position == hex64(3));
+    CHECK(a.end_position == hex64(3)); // the layer was read whole
     // between two slices the layer at the position is removed, one appears below it and one above
     docker_remove(tree, 3);
     docker_image(tree, 1, {{"etc/ssl/c.pem", layer_pem()}});
     docker_image(tree, 5, {{"etc/ssl/c.pem", layer_pem()}});
     const cd::Source later = scan::container_layer_source(scan::kLayerStores[0], tree.leg());
     // the position names the removed layer with a position inside it: the successor starts from its own beginning
-    const Walked rest = walk_from(later.read, b.end_position + "|not-a-position-of-the-successor");
+    const Walked rest = walk_from(later.read, a.end_position + "|not-a-position-of-the-successor");
     CHECK(rest.gaps.empty());
     CHECK(paths_of(rest) == std::set<std::string>{docker_root(4) + "/etc/ssl/c.pem", docker_root(5) + "/etc/ssl/c.pem"});
 
@@ -2743,7 +2751,7 @@ TEST_CASE("carried layers: the composed position of the deepest layer path fits 
     std::size_t objects = 0;
     std::string position;
     for (int guard = 0; guard < 100; ++guard) {
-        const cd::Chunk chunk = source.read(position, 256, 1u << 24);
+        const cd::Chunk chunk = source.read(position, 1, 1u << 24); // one file a read: the position holds all seven names
         REQUIRE(chunk.ok);
         longest = std::max(longest, chunk.end_position.size());
         for (const cd::Item& item : chunk.items)

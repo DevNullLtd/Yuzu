@@ -1,5 +1,12 @@
 /**
- * imprint_db.cpp -- the open path, schema and settings of Imprint's store. See imprint_db.hpp.
+ * imprint_db.cpp -- Imprint's store: the open path, schema and settings, the baseline's writes, the lookups' reads and
+ * the budget's eviction. See imprint_db.hpp.
+ *
+ * The file is one translation unit because every method family shares the anonymous-namespace statement helpers and
+ * the StoreCall guard (the one lock, the deadline and the stop refusal each call takes). The families a pure move
+ * would separate are: open and quarantine; settings and the write fence; baseline writes (volumes, enumeration,
+ * digests, exclusion changes); lookup reads (pending files, the answer snapshot, coverage and facts); and the byte
+ * budget with eviction and trim.
  *
  * The open sequence is EchoDatabase::open's (agents/plugins/echo/src/echo_db.cpp), in the order
  * that matters: refuse a link, secure the files (Windows), open by the resolved directory, read

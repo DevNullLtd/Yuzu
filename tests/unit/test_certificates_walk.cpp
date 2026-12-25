@@ -1962,7 +1962,8 @@ TEST_CASE("walk governor: a device that stays busy ends the slice with a cursor 
     CHECK(rows_of_kind({yielded.answer}, "cert") < 40); // it stopped inside the unit
     // the control: a calm device is not stopped by the governor, so the slice runs on to its own deadline
     FakeDevice calm;
-    const Governed to_deadline = governed_slice(rig, calm, std::chrono::seconds(12), "");
+    // a slice that costs 250 ms a file read and lists the directory once is out of time after 24 of the 40 files
+    const Governed to_deadline = governed_slice(rig, calm, std::chrono::seconds(6), "");
     REQUIRE_FALSE(to_deadline.answer.cursor().empty());
     CHECK(to_deadline.ended >= to_deadline.deadline);
     CHECK(to_deadline.paced > yielded.paced);
@@ -2334,7 +2335,11 @@ TEST_CASE("walk cursor: the deepest position seals under the walk's label within
         stamp.dev = stamp.id = stamp.size = UINT64_MAX;
         stamp.mtime_s = stamp.mtime_ns = stamp.ctime_s = stamp.ctime_ns = INT64_MAX;
         cd::CursorState c;
-        c.position = cd::detail::encode_file_pos({p, SIZE_MAX, stamp, SIZE_MAX, 2});
+        // every field at the bound its decode holds: the longest text a position can have
+        c.position = cd::detail::encode_file_pos({p, cd::kMaxFilePosCount, stamp, cd::kMaxFilePosCount, cd::kMaxReadTries - 1,
+                                                  cd::kBatchCandidates, std::string(cd::kPosGuardHex, 'f'),
+                                                  cd::kMaxPassSlices - 1});
+        REQUIRE(cd::detail::decode_file_pos(c.position).has_value());
         c.sequence = UINT64_MAX;
         c.generation = UINT32_MAX;
         c.prior_gaps = UINT32_MAX;
@@ -2394,8 +2399,7 @@ TEST_CASE("walk cursor: a directory replaced between two slices with the same fi
     rig.add("/r/d/z.pem", pem_of(synthetic("last")));
     std::uint64_t birth = 1'000'000; // the creation stamp the fake leg reports for /r/d
     bool park = false;
-    bool cut = false;
-    const auto slice = [&](const std::string& cursor) {
+    const auto slice = [&](const std::string& cursor, std::size_t chunk_items = 256) {
         std::map<std::string, std::string> p;
         if (!cursor.empty())
             p["cursor"] = cursor;
@@ -2418,22 +2422,22 @@ TEST_CASE("walk cursor: a directory replaced between two slices with the same fi
                                                   r.birth = birth;
                                               return r;
                                           };
-                                          const auto read = l.read_chunk;
-                                          l.read_chunk = [&, read](const std::string& path, std::uint64_t o, std::size_t n) {
-                                              if (path == "/r/d/z.pem" && !cut) {
-                                                  cut = true;
-                                                  park = true; // the first slice ends as the second file is read
-                                              }
-                                              return read(path, o, n);
-                                          };
                                           l.stop = stop;
                                           return l;
                                       });
-        const Answer a = run(walk_env(req, std::move(stages), [&] { return park; }), req);
+        cd::SliceEnv env = walk_env(req, std::move(stages), [&] { return park; });
+        env.chunk_items = chunk_items;
+        env.request = &req;
+        Answer a;
+        a.result = cd::run_slice(env, [&](std::string_view row) {
+            a.rows.emplace_back(row);
+            if (chunk_items == 1 && row.starts_with("cert|"))
+                park = true; // the first slice ends after its first file: a read of one file ends at the walker's own position
+        });
         park = false;
         return a;
     };
-    const Answer one = slice({});
+    const Answer one = slice({}, 1);
     REQUIRE_FALSE(one.cursor().empty());
     CHECK(rows_of_kind({one}, "cert") == 1); // m.pem; the slice ended before z.pem was delivered
 

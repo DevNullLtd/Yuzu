@@ -145,6 +145,12 @@ build_tests    = get_option('build_tests')
 if get_option('build_contract_tests') and not build_tests
   error('build_contract_tests requires build_tests=true')
 endif
+# The development peer identity makes the agent daemon accept any helper signed with the helper's
+# identifier (docs/user-session-bridge.md). A build that ships is never one: allow it for debug builds only.
+if host_machine.system() == 'darwin' and get_option('macos_session_peer_identity') == 'adhoc' and \
+   not (get_option('buildtype') in ['debug', 'debugoptimized'])
+  error('-Dmacos_session_peer_identity=adhoc is a development value and is accepted only with --buildtype=debug or debugoptimized (this build is ' + get_option('buildtype') + '). A release build passes the Team ID.')
+endif
 
 # ── Dependencies ──────────────────────────────────────────────────────────────
 # All third-party includes are marked `include_type: 'system'` so the compiler

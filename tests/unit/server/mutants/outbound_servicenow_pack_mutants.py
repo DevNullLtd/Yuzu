@@ -27,7 +27,7 @@ mutation without a class); mutant 15 leaves a parsing pack with one data class c
 judged by the same run, so the contract suite's pack case must read the declared class and data
 class. Mutant 06 changes the 403-404 rule from `ambiguous` to `rejected`, the answer the engine's
 table gives for an unmatched 403 or 404, so it is not an equivalent mutant: the rule is the only
-thing that makes those two statuses wait for an operator. Mutants 16 to 33 cover the request id
+thing that makes those two statuses wait for an operator. Mutants 16 to 34 cover the request id
 trace, the change request definition and the pack version. No mutant needs a definition the pack
 does not ship (only `create_incident` and `create_normal_change` ship).
 
@@ -119,7 +119,7 @@ MUTANTS = [
     ("22-change-assignment-group-bound-widened", [
         (CHG, '"max_len": 32', '"max_len": 4000')]),
     ("23-change-risk-upper-bound-widened", [
-        (CHG, '"min": 1, "max": 4', '"min": 1, "max": 40')]),
+        (CHG, '"min": 2, "max": 4', '"min": 2, "max": 40')]),
     ("24-change-403-404-rule-outcome-rejected", [
         (CHG, RULE_403_404, RULE_403_404.replace("ambiguous", "rejected"))]),
     ("25-change-403-404-rule-removed", [
@@ -141,7 +141,9 @@ MUTANTS = [
     ("32-change-guarantee-removed", [
         (CHG, ',\n      "guarantee": {"class": "none"}', "")]),
     ("33-pack-version-lowered", [
-        (None, '"version": 2,', '"version": 1,')]),
+        (None, '"version": 3,', '"version": 2,')]),
+    ("34-change-risk-lower-bound-lowered", [
+        (CHG, '"min": 2, "max": 4', '"min": 1, "max": 4')]),
 ]
 
 STUB = """#include "bundled_content.hpp"

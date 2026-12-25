@@ -260,7 +260,7 @@ class LiveTree(unittest.TestCase):
 
 GOOD = """{
   "pack_format": 1,
-  "registry_version": 4,
+  "registry_version": 5,
   "name": "demo_pack",
   "version": 1,
   "definitions": [

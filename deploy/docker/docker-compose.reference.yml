@@ -138,6 +138,10 @@ services:
         soft: 65536
         hard: 65536
     environment:
+      # Addresses that keep login capacity during a flood (server-admin docs). A published
+      # port does not arrive as loopback: add the address your management network arrives
+      # from, keeping loopback.
+      YUZU_AUTH_RESERVED_SOURCE_CIDRS: ${YUZU_AUTH_RESERVED_SOURCE_CIDRS:-127.0.0.0/8,::1/128}
       # Postgres substrate DSN (ADR-0006/0007, #1318/#1320). The server now
       # REQUIRES Postgres and FAILS CLOSED (refuses to boot, exits non-zero)
       # if this DSN is unset or unreachable — there is no SQLite fallback for

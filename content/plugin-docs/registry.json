@@ -2196,6 +2196,7 @@
     "changelog": [
       "changelog.d/10013-registry-sweeper-spin.fixed.md",
       "changelog.d/10845-registry-verify-no-arm.fixed.md",
+      "changelog.d/10911-registry-held-verify.fixed.md",
       "changelog.d/2146-registry-get-value-default.fixed.md",
       "changelog.d/7658-spark-registry-verify-counters.added.md",
       "changelog.d/7877-registry-ancestor-chain.security.md",

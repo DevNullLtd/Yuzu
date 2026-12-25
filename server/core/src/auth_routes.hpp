@@ -1,5 +1,6 @@
 #pragma once
 
+#include "client_key.hpp"
 #include "pbkdf2_budget.hpp"
 #include <thread>
 #include <algorithm>
@@ -342,6 +343,10 @@ public:
     /// least 4 (the budget's own minimum).
     void set_pbkdf2_cap(int cap) { pbkdf2_budget_.set_cap(cap); }
     Pbkdf2Budget& pbkdf2_budget() { return pbkdf2_budget_; }
+    /// #8307: the boot-time trusted-proxy posture `acquire_pbkdf2` keys its per-source and
+    /// break-glass slots on (the same value the pre-routing login limiter uses; server.cpp sets
+    /// both from one validated config). Default: none trusted, the key is the TCP peer.
+    void set_client_key_config(client_key::TrustedProxyConfig c) { client_key_cfg_ = std::move(c); }
     /// Test seam: forget the cached break-glass arm state (a test that arms or disarms through
     /// the database wants the next gate call to read it).
     void reset_break_glass_arm_cache_for_test() {
@@ -1720,6 +1725,7 @@ private:
     std::atomic<std::int64_t> arm_clock_test_ms_{-1};
     std::atomic<std::int64_t> arm_wall_clock_test_ms_{-1}; ///< -1: the real wall clock
     void count_budget_refusal(const std::string& route, const char* cls, const char* reason);
+    client_key::TrustedProxyConfig client_key_cfg_;
     Pbkdf2Budget pbkdf2_budget_{static_cast<int>(
         std::max(2u, std::thread::hardware_concurrency() / 4))};
     /// Uniform 429 + Retry-After for a full PBKDF2 budget (A4 envelope; same shape for any name).

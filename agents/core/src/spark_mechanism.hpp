@@ -39,10 +39,10 @@
  * an ancestor is an event, answered by one event verification per watch per 5 s at most. The
  * interval is the one enable switch, not a rate governor: 0 means no chain and no extra open.
  * The "O(mechanism)" bound above holds for the Registry mechanism only with the chain off: with
- * it on, each watch also holds one pool wait, one event and up to K-1 ancestor key handles (K =
- * the components of its path), so the pool waits are two per watch and the handles grow with the
- * watches times (K-1) (the ADR-0021 amendment is owed, #9658).
- * See the ANCESTOR EVENT CHAIN paragraph in spark_registry.cpp.
+ * it on, each watch also holds one pool wait, up to K events (one per ancestor node and one shared)
+ * and up to K-1 ancestor key handles (K = the components of its path), so the pool waits are two
+ * per watch and the handles grow with the watches times (K-1) (the ADR-0021 amendment is owed,
+ * #9658). See the ANCESTOR EVENT CHAIN paragraph in spark_registry.cpp.
  *
  * The seam is what keeps this PR testable off Windows: the real IOCP / TP_WAIT
  * impls are Windows-only (spark_file.cpp / spark_registry.cpp), but a test
@@ -556,31 +556,36 @@ make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
 /// The Registry mechanism's periodic path verification (#5719 item 5, #7836) is OFF
 /// by default: each verification opens the watched key by path. It registers no
 /// change notification on that handle (#9604). On a key carrying an auditing
-/// SACL the cost was measured on this code on one box (Windows 11 build 26100.2605,
-/// 2026-12-20, debug build, measured by the author, a Notify-only audit rule on a
+/// SACL the cost was measured on the code of PR #10845 (dev 7f125aabfa carries it; the audit-run
+/// record measured 7.6 again on dev itself), where every verification opens the key by path and a
+/// periodic check also duplicates the held handle, on one box (Windows 11 build
+/// 26100.2605, 2026-12-20, debug build, measured by the author, a Notify-only audit rule on a
 /// scratch hive root, 10 watches at depth 8, 60 checks): a periodic check that succeeds
 /// and leaves the watch where it is wrote 0 Security-log records with Registry auditing
-/// alone (1 before #9604 for a healthy watch, 7 for an Ancestor-mode watch) and 7.6 with
-/// Handle Manipulation also on (per check about 1 open (4656), 3.8 closes (4658) and 2.8
-/// duplicate-handle records (4690), and no 4663; 8.6 on the code before #9604 for a healthy watch,
-/// 38.6 for an Ancestor-mode watch). A check of a watch whose chain is partial that repaired it
-/// wrote 6 (38.6 with Handle Manipulation) and an event verification of the chain 7 (41.3), because
-/// both reinstall the chain. A periodic check repairs a partial chain
-/// at every check for a transient, stale or install-failed cause, and for a permanent cause only
-/// while the watch's warning is unclaimed, so once, and for a chain whose armed nodes have no wait
-/// at every check whatever its cause; measured on the same box in one run of 46 s: 6
-/// records at that check (repair count inferred) and 0 at every later one with Registry auditing
-/// alone, 38.6 then 7.6 with Handle Manipulation also on (the every-check cases are by construction
-/// from the code, not measured). After that one repair a periodic check does not retry a permanent
-/// partial chain: loosening the ancestor's ACL is noticed only by an event verification, a fire of
-/// the watched key, the retry after a fault, a move of the shelter, a fresh watch (the rule pushed
-/// again) or an agent restart (docs/user-manual/guaranteed-state.md). A moved shelter or an
-/// appeared target re-establishes the watch, and a check that faults the watch is followed by a
-/// retry that re-establishes it; these write events (by construction from the code, not measured).
-/// Real fleet SACLs, many keys and boot-time bursts are not covered. Those events can evict older
-/// ones (irreversible). The operator opts in at boot with --spark-registry-path-verify-interval
-/// SECONDS; the value reaches the factory below through this pure helper. Zero is off. A non-zero
-/// value below the floor is raised to it (a 1 s setting would be five times the audit volume of the
+/// alone (1 on dev 553604cdec, the merge of PR #10632, for a healthy watch, 7 for an Ancestor-mode
+/// watch) and 7.6 with Handle Manipulation also on (per check about 1 open (4656), 3.8 closes
+/// (4658) and 2.8 duplicate-handle records (4690), and no 4663; 8.6 on dev 553604cdec for a healthy
+/// watch, 38.6 for an Ancestor-mode watch). No code of this build duplicates the held handle: a
+/// healthy periodic check measured 0 and 4.0, of which about one record per check is a
+/// duplicate-handle record (4690) not attributed to a cause (same rig, 3 runs). A check of a watch
+/// whose chain is partial that repaired it wrote 6 (38.6 with Handle Manipulation) and an event
+/// verification of the chain 7.2 (41.3) (both on the code of PR #10845, not repeated on this
+/// build), because both reinstall the chain. A periodic check repairs a partial chain at every
+/// check for a transient, stale or install-failed cause, and for a permanent cause only while the
+/// watch's warning is unclaimed, so once, and for a chain whose armed nodes have no wait at every
+/// check whatever its cause; measured on the same box in one run of 46 s: 6 records at that check
+/// (repair count inferred) and 0 at every later one with Registry auditing alone, 38.6 then 7.6
+/// with Handle Manipulation also on (the every-check cases are by construction from the code, not
+/// measured). After that one repair a periodic check does not retry a permanent partial chain:
+/// loosening the ancestor's ACL is noticed only by an event verification, a fire of the watched
+/// key, the retry after a fault, a move of the shelter, a fresh watch (the rule pushed again) or an
+/// agent restart (docs/user-manual/guaranteed-state.md). A moved shelter or an appeared target
+/// re-establishes the watch, and a check that faults the watch is followed by a retry that
+/// re-establishes it; these write events (by construction from the code, not measured). Real fleet
+/// SACLs, many keys and boot-time bursts are not covered. Those events can evict older ones
+/// (irreversible). The operator opts in at boot with --spark-registry-path-verify-interval SECONDS;
+/// the value reaches the factory below through this pure helper. Zero is off. A non-zero value
+/// below the floor is raised to it (a 1 s setting would be five times the audit volume of the
 /// documented minimum), a value above the ceiling is lowered to it, and a negative value is treated
 /// as off (the CLI validator already refuses one). The flag governs only these periodic
 /// verification opens: the failure-driven retry opens (30 s doubling to 300 s) are unchanged by it
@@ -1208,7 +1213,6 @@ enum class RegistryChainStage : std::uint8_t {
 enum class StagedWarnKind : std::uint8_t {
     NameMissing,
     Undecided,
-    DupFailed,
     CommitUnconfirmed,
     ShelterConstrained,
     ChainPartial,
@@ -1280,11 +1284,12 @@ struct RegistryMechanismTestControls {
     /// at the next wake (the control call nudges the sweeper), so a test can hold it long, change
     /// the world, then shorten it.
     std::chrono::milliseconds path_verify_interval{0};
-    /// Name-capture seam (#7877 item 31, R1). Runs on the detached probe worker
-    /// IMMEDIATELY BEFORE each NtQueryKey name query, after the open (and after the notify
-    /// arm, for a job that arms; a verification registers none, #9604):
-    /// `held == false` is the fresh key the probe just opened, `held == true` is the
-    /// duplicate of the watch's held handle (verification probes only). Parking here lets
+    /// Name-capture seam (#7877 item 31, R1). Runs on a detached worker
+    /// IMMEDIATELY BEFORE each NtQueryKey name query, after the open (and after the notify arm,
+    /// for a job that arms; a verification registers none, #9604):
+    /// `held == false` is the fresh key a probe just opened, `held == true` is the watch's
+    /// HELD handle (a by-path verification, after its fresh read; a held check, after it has
+    /// registered the fired chain nodes again, #9604). Parking here lets
     /// a test land a rename between the fresh open and the fresh-name query, or between the
     /// two queries. Return `nullopt` to run the real query; return a value to SKIP the query
     /// and use that raw NTSTATUS (and, when the status is 0, that name). A throw is a
@@ -1301,18 +1306,13 @@ struct RegistryMechanismTestControls {
     /// read, no second open. The interval is fixed when each probe is launched. A value
     /// returned for the confirming read is its name and skips the open (it confirms when its
     /// status is 0 and the name equals the first read); `nullopt` runs the real open and
-    /// query. A verification (duplicate present, or one whose duplicate failed) makes the
-    /// fresh read, then the held read (`held == true`) when it has a duplicate, and no
-    /// confirming read. Because the first read follows the probe's own open, parking the
-    /// FIRST `held == false` call is how a test lands a rename between the open and the read
+    /// query. A by-path verification makes the fresh read, then the held read
+    /// (`held == true`) when the watch has a held name to read, and no confirming read; a held
+    /// check makes the held read only. Because the first read follows the probe's own open, parking
+    /// the FIRST `held == false` call is how a test lands a rename between the open and the read
     /// that a confirmed commit must survive.
     std::function<std::optional<std::pair<long, std::wstring>>(std::string_view subkey, bool held)>
         name_hook;
-    /// The sweeper treats DuplicateHandle of the held key as failed for every verification
-    /// it stages: the path check still runs and the name check is undecided, which is a strike
-    /// (#7877 item 32: the third consecutive undecided result faults the watch). Assigned
-    /// (not "leave unchanged") on every control call, so a later call clears it.
-    bool verify_fail_duplicate{false};
     /// Every launch on the VERIFICATION lane answers LaunchFailed (a deterministic refusal of a
     /// path check (periodic or chain event), counted in `verify_admission_rejected`;
     /// establishments, re-arms and retries use the probe lane and are unaffected). Assigned (not
@@ -1339,7 +1339,8 @@ struct RegistryMechanismTestControls {
     /// Independent of the shelter walk's own budget.
     std::chrono::milliseconds chain_traversal_budget{0};
     /// The chain stage hook (see RegistryChainStage). Like `name_hook`, a call that leaves it
-    /// null clears any installed hook.
+    /// null clears any installed hook. A held check also asks it, at the `notify` stage, before
+    /// it registers a fired node again (#9604).
     RegistryChainHook chain_hook;
     /// Runs on the sweeper thread, under the mechanism's lock, INSIDE the contained diagnostic of a
     /// failed probe result (a present result whose fresh open failed: the "probe ... failed at"
@@ -1420,7 +1421,7 @@ struct RegistryMechanismDebugCounters {
     /// hive root while the held shelter is still readable (the path no longer reaches the held
     /// key at all: the table's Held::Readable x FAr cell, FaultRepointed). It never counts an
     /// Ancestor re-arm staged for a moved shelter (`verify_ancestor_recommitted` does).
-    /// `verify_name_undecided` counts a verification where a name query (or the duplicate it needs)
+    /// `verify_name_undecided` counts a by-path verification where a name query
     /// was attempted and could not yield a comparable pair; equal names, a root-key (empty subkey)
     /// watch, and a held name that reads fine against an EMPTY committed name (the
     /// held-versus-commit-time compare is disabled for that watch, and `commit_name_missing` is its
@@ -1433,8 +1434,6 @@ struct RegistryMechanismDebugCounters {
     /// watch until a later commit records a name).
     std::uint64_t commit_name_recorded{0};
     std::uint64_t commit_name_missing{0}; ///< also surfaced (#7658)
-    /// DuplicateHandle of the held key failed (or `verify_fail_duplicate`) for a verification.
-    std::uint64_t verify_dup_failed{0};
     /// Commits not accepted and retried (#7877 item 31, R1). It counts BOTH of two different
     /// causes: an UNCONFIRMED deferral (a probe result whose confirming second by-path name
     /// read did not agree with the first, or could not be made; retried on the admission
@@ -1455,11 +1454,10 @@ struct RegistryMechanismDebugCounters {
     /// call returned without throwing (the counter cannot see whether a sink wrote the line):
     /// a watch with no recorded canonical name (at a commit, or at a verification; only while
     /// verification is on), a verification that could not decide (once per blind episode of a
-    /// watch), a DuplicateHandle failure, and a commit that could not be confirmed (once per
+    /// watch), and a commit that could not be confirmed (once per
     /// deferral episode; never from watch(), which logs nothing).
     std::uint64_t warns_claimed_name_missing{0};
     std::uint64_t warns_claimed_undecided{0};
-    std::uint64_t warns_claimed_dup_failed{0};
     std::uint64_t warns_claimed_commit_unconfirmed{0};
     /// Registry R2 (#7877 items 32 and 33); `verify_strike_faults` is also surfaced (#7658), the
     /// rest are test-only like the other counters here. None of these is a
@@ -1559,6 +1557,19 @@ struct RegistryMechanismDebugCounters {
     /// at the sweeper's Idle visits only. Observation only: it faults nothing (its warn line has
     /// its own counter, `warns_claimed_chain_debt_starved`).
     std::uint64_t chain_debt_starved{0};
+    /// The held check (#9604): an event verification answered on the handles the watch already
+    /// holds. `chain_held_launched` are those launched (also counted in
+    /// `chain_verify_launched`), `chain_held_same` those that settled (also counted in
+    /// `chain_verify_same`), `chain_held_fallthrough` every other answer of an armed watch (each
+    /// is followed by a by-path event verification), and `chain_held_no_fired_node` the
+    /// fall-throughs where no node's own event was signalled. `chain_event_path_launched` are
+    /// the event verifications launched by path (each opens the watched key by path): under
+    /// changes beside the watched path, a watch eligible for the held check adds none.
+    std::uint64_t chain_held_launched{0};
+    std::uint64_t chain_held_same{0};
+    std::uint64_t chain_held_fallthrough{0};
+    std::uint64_t chain_held_no_fired_node{0};
+    std::uint64_t chain_event_path_launched{0};
     /// The effective verification interval in ms (0 = off). Production default 0.
     std::int64_t path_verify_ms{0};
     std::size_t probe_workers_active{0};

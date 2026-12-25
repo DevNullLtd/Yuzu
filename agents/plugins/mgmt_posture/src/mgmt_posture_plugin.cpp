@@ -6,7 +6,8 @@
  *                  Linux   SSSD active domains (sssd.conf + conf.d), IPA default.conf
  *                          and /etc/krb5.keytab presence (bounded file reads);
  *                  macOS   MDM enrolment via `profiles status -type enrollment`;
- *                  Windows PLANNED (not read yet; follow-up after a real-host probe).
+ *                  Windows the join status (bounded NetGetJoinInformation), the Entra
+ *                          tenant and the MDM enrolment records (bounded HKLM reads).
  *
  * FACTS ONLY and read-only. The AD domain / OU / joined rows belong to
  * device_identity and are never re-emitted here. A refused read (a 0600 sssd.conf run
@@ -39,10 +40,15 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 2, "subprocess_runner:/usr/bin/profiles status -type enrollment",
          "MDM enrolment only; AD binding is device_identity.domain; Jamf not read"},
         /* .windows_leg = */
-        {YUZU_SUPPORT_PLANNED, 1,
-         "NetGetJoinInformation + HKLM\\SOFTWARE\\Microsoft\\Enrollments and "
-         "CloudDomainJoin\\JoinInfo registry reads",
-         "not read yet: one unsupported status row, windows:planned"},
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "NetGetJoinInformation (bounded, agent-core) + bounded registry reads of "
+         "HKLM\\SOFTWARE\\Microsoft\\Enrollments and "
+         "SYSTEM\\CurrentControlSet\\Control\\CloudDomainJoin\\JoinInfo",
+         "enrolment and tenant as recorded in the registry, not the live service state; an "
+         "enrolment is a record with a discovery URL, a record without one is not counted; "
+         "the enrolled-device rows are unit-tested from the documented key layout and have not "
+         "been captured on an enrolled host; SCCM is the sccm plugin; the domain is "
+         "device_identity.domain"},
     },
 };
 

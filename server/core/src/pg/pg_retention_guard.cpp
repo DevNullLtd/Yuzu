@@ -55,6 +55,9 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
     bool declined = false;
     int deleted = 0;
     int every_pass_changed = 0;
+    // Update mode (spec.update_set_sql non-empty): the one capped statement is an UPDATE, not a
+    // DELETE.
+    const bool update_mode = !spec.update_set_sql.empty();
     audit_retention::Anomaly anomaly = audit_retention::Anomaly::None;
     // A pass that fails on a held lock (SQLSTATE 55P03) is rolled back whole, anchor stamp included. These
     // are threaded out so the pass can tell the operator what blocked it and, when the reading it took is
@@ -311,16 +314,24 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
             return true; // nothing to delete — commit the anchor/settle above
 
         // Part 5 — cap unconditionally (Postgres has no DELETE ... LIMIT; the
-        // ctid-subselect is the standard capped-delete idiom).
+        // ctid-subselect is the standard capped-delete idiom). In update mode the same shape
+        // carries an UPDATE ... SET in place of the DELETE; the cap, the cutoff and the statement's
+        // place in the pass are the delete's, except that the update-mode subselect also takes
+        // FOR UPDATE SKIP LOCKED: a row another transaction holds is skipped this pass and taken
+        // on a later one, so a held row cannot stall the pass for the whole lock wait. The delete
+        // statement carries no row-lock clause.
+        const std::string verb =
+            update_mode ? "UPDATE " + q(spec.target_table) + " SET " + q(spec.update_set_sql)
+                        : "DELETE FROM " + q(spec.target_table);
+        const char* const row_lock = update_mode ? " FOR UPDATE SKIP LOCKED" : "";
         pg::PgResult del = pg::exec_params(
             conn,
-            ("DELETE FROM " + q(spec.target_table) + " WHERE ctid IN (SELECT ctid FROM " +
-             q(spec.target_table) + " WHERE " + q(spec.ts_column) +
-             " < $1::bigint LIMIT $2::integer) RETURNING 1")
+            (verb + " WHERE ctid IN (SELECT ctid FROM " + q(spec.target_table) + " WHERE " +
+             q(spec.ts_column) + " < $1::bigint LIMIT $2::integer" + row_lock + ") RETURNING 1")
                 .c_str(),
             std::vector<std::string>{std::to_string(cutoff), std::to_string(spec.cap_per_pass)});
         if (del.status() != PGRES_TUPLES_OK)
-            return fail("capped delete", del, spec.target_table);
+            return fail(update_mode ? "capped update" : "capped delete", del, spec.target_table);
         deleted = PQntuples(del.get());
         // Optional in-transaction hook (spec.after_delete_sql): same txn, same cutoff the
         // delete used. A failure returns false, which rolls the delete back with it.
@@ -394,10 +405,12 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
                       spec.store_label);
     else if (out.declined)
         spdlog::warn("clock_guarded_prune[{}]: DECLINED (anomaly={}) — retention paused this pass, "
-                     "deleted 0 (possible clock anomaly)",
-                     spec.store_label, static_cast<int>(out.anomaly));
+                     "{} 0 (possible clock anomaly)",
+                     spec.store_label, static_cast<int>(out.anomaly),
+                     update_mode ? "changed" : "deleted");
     else if (out.deleted > 0)
-        spdlog::info("clock_guarded_prune[{}]: deleted {} row(s)", spec.store_label, out.deleted);
+        spdlog::info("clock_guarded_prune[{}]: {} {} row(s)", spec.store_label,
+                     update_mode ? "changed" : "deleted", out.deleted);
     return out;
 }
 

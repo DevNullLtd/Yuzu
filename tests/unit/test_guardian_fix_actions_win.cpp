@@ -112,6 +112,104 @@ TEST_CASE("fix actions: the gate is asked only for a drifted value, and can refu
     CHECK(actions->apply(key.spec(), rule).already_compliant); // nothing was written
 }
 
+TEST_CASE("fix actions: the gate is asked again before each further mutating call",
+          "[guardian][fix]") {
+    const auto actions = make_platform_fix_actions();
+    ScratchKey key; // absent: the create and then the write each ask again
+    int asked = 0;
+    int allow = 0; ///< asks answered yes before the refusal
+    const FixGate gate = [&asked, &allow](const FixObservation&) {
+        return ++asked <= allow;
+    };
+    const auto rule = reg_rule("REG_SZ", "good");
+
+    allow = 1; // withdrawn before the create
+    const FixOutcome uncreated = actions->apply(key.spec(), rule, gate);
+    CHECK(asked == 2);
+    CHECK_FALSE(uncreated.attempted);
+    CHECK(uncreated.action.empty());
+    CHECK_FALSE(key.exists());
+
+    asked = 0;
+    allow = 2; // withdrawn after the create: the key stays, no value is written
+    const FixOutcome unwritten = actions->apply(key.spec(), rule, gate);
+    CHECK(asked == 3);
+    CHECK(unwritten.attempted); // the created key is a change, so it is reported
+    CHECK_FALSE(unwritten.success);
+    CHECK(unwritten.action == "registry-create");
+    CHECK(key.exists());
+    CHECK(key.value() == L"<unread>");
+
+    asked = 0;
+    allow = 100; // the key is there now: one write on the first handle, one ask
+    const FixOutcome written = actions->apply(key.spec(), rule, gate);
+    CHECK(asked == 1);
+    CHECK(written.success);
+    CHECK(key.value() == L"good");
+
+    ScratchKey fresh;
+    asked = 0;
+    const FixOutcome created = actions->apply(fresh.spec(), rule, gate);
+    CHECK(asked == 3);
+    CHECK(created.success);
+    CHECK(created.action == "registry-create");
+    CHECK(fresh.value() == L"good");
+}
+
+TEST_CASE("fix actions: a failed first write stays an attempt when the retry is refused",
+          "[guardian][fix]") {
+    const auto actions = make_platform_fix_actions();
+    ScratchKey key;
+    const auto rule = reg_rule("REG_SZ", "good");
+    REQUIRE(actions->apply(key.spec(), rule).success);
+    int asked = 0;
+    // The key goes away under the held handle, so the first write fails.
+    const FixGate gate = [&asked, &key](const FixObservation&) {
+        if (++asked == 1) {
+            REQUIRE(RegDeleteKeyW(HKEY_CURRENT_USER, key.wide().c_str()) == ERROR_SUCCESS);
+            return true;
+        }
+        return false;
+    };
+    const FixOutcome out = actions->apply(key.spec(), reg_rule("REG_SZ", "other"), gate);
+    CHECK(asked == 2);
+    CHECK(out.attempted);
+    CHECK_FALSE(out.success);
+    CHECK(out.action == "registry-write");
+    CHECK_FALSE(key.exists());
+}
+
+TEST_CASE("fix actions: a retry on a key that is still there asks before writing",
+          "[guardian][fix]") {
+    const auto actions = make_platform_fix_actions();
+    ScratchKey key;
+    REQUIRE(actions->apply(key.spec(), reg_rule("REG_SZ", "good")).success);
+    int asked = 0;
+    // The key is replaced under the held handle: the first write fails, the reopen works.
+    const FixGate gate = [&asked, &key](const FixObservation&) {
+        if (++asked > 1)
+            return false;
+        REQUIRE(RegDeleteKeyW(HKEY_CURRENT_USER, key.wide().c_str()) == ERROR_SUCCESS);
+        struct Closer {
+            HKEY h{};
+            ~Closer() {
+                if (h)
+                    RegCloseKey(h);
+            }
+        } made;
+        REQUIRE(RegCreateKeyExW(HKEY_CURRENT_USER, key.wide().c_str(), 0, nullptr,
+                                REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &made.h,
+                                nullptr) == ERROR_SUCCESS);
+        return true;
+    };
+    const FixOutcome out = actions->apply(key.spec(), reg_rule("REG_SZ", "other"), gate);
+    CHECK(asked == 2);
+    CHECK(out.attempted);
+    CHECK_FALSE(out.success);
+    CHECK(out.action == "registry-write");
+    CHECK(key.value() == L"<unread>");
+}
+
 TEST_CASE("fix actions: a value longer than the first read buffer compares whole",
           "[guardian][fix]") {
     ScratchKey key;

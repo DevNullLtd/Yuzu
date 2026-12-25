@@ -159,6 +159,7 @@ struct OpenStore {
     void read_props(CertStoreItem& item) const {
         DWORD id = 0;
         std::size_t seen = 0;
+        std::size_t long_kept = 0; // bytes of the properties over kMaxCertPropBytes copied so far
         while ((id = CertEnumCertificateContextProperties(current, id)) != 0) {
             if (id == CERT_KEY_PROV_INFO_PROP_ID) {
                 item.key_prov_info_present = true;
@@ -177,7 +178,7 @@ struct OpenStore {
             CertStoreProp prop;
             prop.id = id;
             prop.real_len = cb;
-            if (cb > kMaxCertPropBytes) {
+            if (!cert_prop_copied(cb, long_kept)) {
                 prop.over_bound = true;
             } else if (cb != 0) {
                 prop.bytes.resize(cb);
@@ -185,6 +186,8 @@ struct OpenStore {
                     continue;
                 prop.bytes.resize(cb);
                 prop.real_len = cb;
+                if (cb > kMaxCertPropBytes)
+                    long_kept += cb;
             }
             item.props.push_back(std::move(prop));
         }
@@ -192,7 +195,8 @@ struct OpenStore {
 };
 
 CertStorePage read_page_raw(CertStoreLocation location, const std::string& store_name, const std::string& floor_id,
-                            std::size_t max_items, std::size_t max_bytes) {
+                            std::size_t max_items, std::size_t max_bytes, const std::string& piece_id,
+                            std::size_t piece_offset) {
     OpenStore store;
     CertStoreOps ops;
     store.handle = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
@@ -203,7 +207,7 @@ CertStorePage read_page_raw(CertStoreLocation location, const std::string& store
     ops.next = [&store] { return store.next(); };
     ops.rewind = [&store] { store.rewind(); };
     ops.read_props = [&store](CertStoreItem& item) { store.read_props(item); };
-    CertStorePage page = detail::page_cert_store(ops, floor_id, max_items, max_bytes);
+    CertStorePage page = detail::page_cert_store(ops, floor_id, max_items, max_bytes, piece_id, piece_offset);
     if (store.enum_error != 0) { // a failed enumeration is an error, never a short page
         page = CertStorePage{};
         page.status = BoundedStatus::Completed;
@@ -260,7 +264,8 @@ CertStoreNames read_names_raw(CertStoreLocation) {
     return out;
 }
 
-CertStorePage read_page_raw(CertStoreLocation, const std::string&, const std::string&, std::size_t, std::size_t) {
+CertStorePage read_page_raw(CertStoreLocation, const std::string&, const std::string&, std::size_t, std::size_t,
+                            const std::string&, std::size_t) {
     CertStorePage out;
     out.status = BoundedStatus::Completed;
     out.win_error = 120;
@@ -280,12 +285,13 @@ CertStoreNames read_cert_store_names(CertStoreLocation location, std::chrono::mi
 
 CertStorePage read_cert_store_page(CertStoreLocation location, const std::string& store_name,
                                    const std::string& floor_id, std::size_t max_items, std::size_t max_bytes,
+                                   const std::string& piece_id, std::size_t piece_offset,
                                    std::chrono::milliseconds deadline) {
     // The worker owns copies of the request: it can outlive this call.
     return bounded_run::run_bounded_read<CertStorePage>(
         g_cert_page_slot, deadline, "cert_store_page",
-        [location, store = store_name, floor = floor_id, max_items, max_bytes] {
-            return read_page_raw(location, store, floor, max_items, max_bytes);
+        [location, store = store_name, floor = floor_id, max_items, max_bytes, id = piece_id, piece_offset] {
+            return read_page_raw(location, store, floor, max_items, max_bytes, id, piece_offset);
         });
 }
 

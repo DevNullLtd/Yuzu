@@ -2,8 +2,9 @@
 /// The pack format v1 parser and loader (PR 1.2). See outbound_pack.hpp for what it promises. The
 /// parse order is fixed, so the first fault is deterministic: the strict JSON parse, the root
 /// (pack_format and registry_version before the unknown-key check, so a later format reports its
-/// version), the definitions in array order, validate_definitions over all of them, then the
-/// evidence note. Within one object: type, unknown keys, required keys, values.
+/// version), the throttle declaration, the definitions in array order, validate_definitions over
+/// all of them, then the evidence note. Within one object: type, unknown keys, required keys,
+/// values.
 
 #include "outbound_pack.hpp"
 
@@ -500,6 +501,92 @@ Check read_definitions(std::vector<RequestDefinition>& out, const Json& v) {
                      bad->code};
 }
 
+// --- throttle --------------------------------------------------------------------------------
+
+/// True when `text` holds `word`, in any letter case.
+bool holds_word(std::string_view text, std::string_view word) noexcept {
+    if (word.size() > text.size())
+        return false;
+    for (std::size_t i = 0; i + word.size() <= text.size(); ++i) {
+        if (detail::ascii_iequals(text.substr(i, word.size()), word))
+            return true;
+    }
+    return false;
+}
+
+/// A response header name a throttle declaration may name: 1 to kMaxThrottleHeaderNameBytes
+/// letters, digits and "-", not a reserved request header and not named like a credential.
+bool throttle_header_ok(std::string_view h) noexcept {
+    if (h.empty() || h.size() > kMaxThrottleHeaderNameBytes || header_reserved(h))
+        return false;
+    for (const char c : h) {
+        const bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        if (!letter && !(c >= '0' && c <= '9') && c != '-')
+            return false;
+    }
+    for (const std::string_view word : {"authorization", "password", "secret", "token", "bearer"}) {
+        if (holds_word(h, word))
+            return false;
+    }
+    return true;
+}
+
+/// `obj[key]` as a header name of a throttle declaration.
+Check read_throttle_header(std::string& out, const Json& obj, const char* key,
+                           const std::string& where) {
+    if (auto f = read_into(out, obj, key, where, read_string))
+        return f;
+    if (!throttle_header_ok(out))
+        return make_fault(Code::Throttle, at_key(where, key));
+    return std::nullopt;
+}
+
+/// The optional root `throttle` object: at least one of `limit` and `remaining`, each a header
+/// name; `reset`, required with them, an object `{header, form}`; `scope`, optional. The names
+/// that are given must differ from each other, in any letter case.
+Check read_throttle_decl(std::optional<BudgetHeaders>& out, const Json& root) {
+    if (!root.contains("throttle"))
+        return std::nullopt;
+    const std::string where = "throttle";
+    const Json& t = root.at("throttle");
+    if (auto f = check_keys(t, where, {"limit", "remaining", "reset", "scope"}))
+        return f;
+    if (!t.contains("limit") && !t.contains("remaining"))
+        return make_fault(Code::Throttle, where); // a reset or a scope alone declares no count
+    if (auto f = require_keys(t, where, {"reset"}))
+        return f;
+    BudgetHeaders b;
+    if (t.contains("limit")) {
+        if (auto f = read_throttle_header(b.limit, t, "limit", where))
+            return f;
+    }
+    if (t.contains("remaining")) {
+        if (auto f = read_throttle_header(b.remaining, t, "remaining", where))
+            return f;
+    }
+    const std::string reset_at = at_key(where, "reset");
+    const Json& r = t.at("reset");
+    if (auto f = check_keys(r, reset_at, {"header", "form"}))
+        return f;
+    if (auto f = require_keys(r, reset_at, {"header", "form"}))
+        return f;
+    if (auto f = read_throttle_header(b.reset, r, "header", reset_at))
+        return f;
+    if (auto f = read_into(b.form, r, "form", reset_at, read_enum<ResetForm>))
+        return f;
+    if (t.contains("scope")) {
+        if (auto f = read_into(b.scope, t, "scope", where, read_enum<ThrottleScope>))
+            return f;
+    }
+    const auto same = [](const std::string& a, const std::string& c) {
+        return !a.empty() && detail::ascii_iequals(a, c);
+    };
+    if (same(b.limit, b.remaining) || same(b.limit, b.reset) || same(b.remaining, b.reset))
+        return make_fault(Code::Throttle, where);
+    out = std::move(b);
+    return std::nullopt;
+}
+
 // --- evidence --------------------------------------------------------------------------------
 
 /// A note's text: 1 to `max` bytes of well-formed UTF-8 without control bytes.
@@ -584,9 +671,9 @@ std::expected<Pack, PackFault> parse_pack(std::string_view bytes) {
         const Json& root = *doc;
         if (auto f = check_versions(root))
             return std::unexpected(std::move(*f));
-        if (auto f = check_keys(
-                root, std::string{},
-                {"pack_format", "registry_version", "name", "version", "evidence", "definitions"}))
+        if (auto f = check_keys(root, std::string{},
+                                {"pack_format", "registry_version", "name", "version", "throttle",
+                                 "evidence", "definitions"}))
             return std::unexpected(std::move(*f));
         if (auto f = require_keys(root, std::string{}, {"name", "version", "definitions"}))
             return std::unexpected(std::move(*f));
@@ -604,6 +691,8 @@ std::expected<Pack, PackFault> parse_pack(std::string_view bytes) {
             return std::unexpected(make_fault(Code::BadNumber, "version"));
         pack.version_ = static_cast<std::uint32_t>(*version);
 
+        if (auto f = read_throttle_decl(pack.throttle_, root))
+            return std::unexpected(std::move(*f));
         if (auto f = read_definitions(pack.definitions_, root.at("definitions")))
             return std::unexpected(std::move(*f));
         if (auto f = read_evidence(pack.receiver_dedup_evidence_, root, pack.definitions_))

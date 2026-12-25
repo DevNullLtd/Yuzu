@@ -1,38 +1,62 @@
 #!/usr/bin/env python3
-"""PR 1.10 lexical gate: the outbound request retention (row prune, dedup tombstone, clock guard).
+"""Lexical gate for the outbound request retention: the payload drop,
+the row prune, the dedup tombstone prune and the clock guard under all three.
 
-What it reads: server/core/src/outbound_request_retention.{hpp,cpp} (the two guarded passes),
-outbound_request_store.{hpp,cpp} (the prune expression, the migration, the key lookup) and
+What it reads: server/core/src/outbound_request_retention.{hpp,cpp} (the three guarded passes),
+outbound_request_store.{hpp,cpp} (the two timestamp expressions, the migrations, the key lookup) and
 server.cpp (the background job). Comments are dropped and string literals are kept: every check
 below runs on tokens, so a comment satisfies nothing and trips nothing. A source scan: it says
 nothing about what runs; the behavioural proof is test_outbound_request_retention.cpp and the
 store tests.
 
-  1. No hand-written delete. No string literal in a server/core/src/outbound_* file holds
-     `DELETE FROM` or `TRUNCATE` of the `request`, `attempt` or `dedup_tombstone` table: every row
-     leaves through the two statements the shared helper (pg::run_clock_guarded_prune) builds, plus
-     the foreign key's cascade and the row trigger.
-  2. The two call sites. outbound_request_retention.cpp builds exactly two ClockGuardedPruneSpec
-     initialisers (the request pass and the tombstone pass), by designated initialisers, and:
-     the window and the cap are the named constants (kRowRetentionMs / kRowPruneCapPerPass and
-     kTombstoneRetentionMs / kTombstonePruneCapPerPass) with their decided values; the missing
-     anchor policy is Decline on both; the two passes have six distinct retention_meta keys and two
-     distinct advisory-lock keys, neither the enqueue nor the claim lock; the step floor and the
-     implausibility bound are one day, never the window; the minimum plausible reading is
-     2000-01-01; the reading is Postgres `now()` in SQL; neither pass sets an optional hook, a
-     cutoff alignment or a lock wait (the trigger replaces the hook); the file calls the helper;
-     kPruneDrainPasses is 12; and no file of the retention or the store names a process clock.
-  3. The one expression. kPrunableAtSql (outbound_request_store.hpp) lists exactly the five
-     terminal states and both audit flags, equals the pinned text below, and is the text of both
-     halves of the `CREATE INDEX request_prune_idx` statement of migration 3 (which names the
-     constant, not a second copy). Changing it (the ordered-delivery PR must, to keep a blocking
-     `dead` head) means changing this gate on purpose.
+  1. No hand-written delete or payload write. No string literal in a server/core/src/outbound_*
+     file holds `DELETE FROM` or `TRUNCATE` of the `request`, `attempt` or `dedup_tombstone` table,
+     and none assigns `variables` or `payload_dropped_at` (an UPDATE of either) except the one SET
+     text the payload pass hands to the helper: every row leaves through the statements the shared
+     helper (pg::run_clock_guarded_prune) builds, plus the foreign key's cascade and the row
+     trigger, and a payload is emptied only by the payload pass.
+  2. The three call sites. outbound_request_retention.cpp builds exactly three ClockGuardedPruneSpec
+     initialisers (the payload pass, the request pass and the tombstone pass), by designated
+     initialisers, told apart by `.store_label`, and: the window and the cap are the named constants
+     (kPayloadRetentionMs / kPayloadDropCapPerPass, kRowRetentionMs / kRowPruneCapPerPass and
+     kTombstoneRetentionMs / kTombstonePruneCapPerPass) with their decided values (30, 180 and 30
+     days; 1000, 1000 and 5000 rows); the payload and the request pass name the request table and
+     the tombstone pass the tombstone table; the payload pass sets `.update_set_sql` to the pinned
+     SET text and neither of the other two sets it (a set `update_set_sql` turns the capped
+     statement into an UPDATE); the missing anchor policy is Decline on all three; the three passes
+     have nine distinct retention_meta keys and three distinct advisory-lock keys, none the enqueue
+     or the claim lock; the step floor and the implausibility bound are one day, never the window;
+     the minimum plausible reading is 2000-01-01; the reading is Postgres `now()` in SQL; no pass
+     sets an optional hook, a cutoff alignment or a lock wait (the trigger replaces the hook); the
+     file calls the helper; kPruneDrainPasses is 240, kPruneDrainBudget five minutes and
+     kPayloadOverdueAfter 31 days; and no file of the retention or the store names a process
+     clock.
+  3. The two expressions. kPrunableAtSql and kPayloadDroppableAtSql (outbound_request_store.hpp)
+     each list exactly the five terminal states and equal the pinned texts below (the first also
+     excludes both owed audit flags, the second only a payload already dropped). Each migration
+     builds its partial index from a frozen literal copy of its expression, never from the
+     constant, and the copy equals the constant today. Changing a constant (the ordered-delivery PR
+     must change kPrunableAtSql, to keep a blocking `dead` head) means a new migration and a change
+     to this gate on purpose. Migration 4 also adds the `payload_dropped_at` column and the
+     `request_payload_drop_needs_end` CHECK that only an ended state may carry it.
   4. `static_assert(kTombstoneRetention... >= kMaxDedupWindow)` is present, so a later raise of the
-     pack format's receiver dedup limit forces a change here.
-  5. server.cpp calls the two passes only inside the preflight thread's lambda, under
+     pack format's receiver dedup limit forces a change here; so is
+     `static_assert(kRowRetention >= kPayloadRetention)`.
+  5. server.cpp calls the three passes, once each, only inside the preflight thread's lambda, under
      `YUZU_ASSERT_BACKGROUND_JOB("outbound_request_store.run_retention_prune")`, behind a
-     `stop_requested_` check; no other file under server/core/src calls them; and the instance is
-     reset after the preflight thread is joined and before the request store.
+     `stop_requested_` check, in the order payload, request, tombstone; no other file under
+     server/core/src calls them; and the instance is reset after the preflight thread is joined and
+     before the request store. Each of the three drains is one `for` loop whose condition holds, in
+     this order, `drain < kPruneDrainPasses`, `!stop_requested_.load(...)` and
+     `!outbound::drain_budget_spent(std::chrono::steady_clock::now() - <start>)`, with <start> the
+     `const auto` of `std::chrono::steady_clock::now()` set just before that loop; its body breaks
+     exactly on `<result> != <its own cap>` (kPayloadDropCapPerPass, kRowPruneCapPerPass,
+     kTombstonePruneCapPerPass), where <result> is what the pass call returned and the loop has
+     no other `break`. The request loop is followed directly by one
+     `outbound_request_retention_->finish_request_drain();`, and the retention file reads the
+     store's depth gauges in that function only, so they are read once per drain. drain_budget_spent
+     compares the elapsed time with kPruneDrainBudget. The clock is read in server.cpp only: no
+     retention or store file names one.
   6. The key lookup that answers from the tombstone is ONE statement: no string literal reads
      dedup_tombstone without also reading `request` and holding `UNION ALL`, and one does. Two
      statements would let a prune that commits between them hide the key.
@@ -56,21 +80,40 @@ SERVER_CPP = SRC + "server.cpp"
 RETENTION_FILES = (RETENTION_HPP, RETENTION_CPP)
 
 JOB_NAME = "outbound_request_store.run_retention_prune"
-PASS_NAMES = ("run_request_pass", "run_tombstone_pass")
+PASS_NAMES = ("run_payload_pass", "run_request_pass", "run_tombstone_pass")  # the drain order
 OUTBOUND_TABLES = ("request", "attempt", "dedup_tombstone")
-MIGRATION_FN = "migration_v3_sql"
+V3_FN, V4_FN = "migration_v3_sql", "migration_v4_sql"
 PRUNABLE = "kPrunableAtSql"
+DROPPABLE = "kPayloadDroppableAtSql"
+FROZEN_V3 = "kFrozenPrunableAtSqlV3"
+FROZEN_V4 = "kFrozenPayloadDroppableAtSqlV4"
 
 DAY_MS = 86_400_000
-WINDOW_MS = 30 * DAY_MS
+PAYLOAD_WINDOW_MS = 30 * DAY_MS
+ROW_WINDOW_MS = 180 * DAY_MS
+TOMBSTONE_WINDOW_MS = 30 * DAY_MS
 MIN_PLAUSIBLE_MS = 946_684_800_000  # 2000-01-01T00:00:00Z
-DRAIN_PASSES = 12
+DRAIN_PASSES = 240
+DRAIN_BUDGET_MS = 5 * 60_000
+PAYLOAD_OVERDUE_MS = 31 * DAY_MS
+# The cap each pass's drain loop compares its result with, by the pass it calls.
+DRAIN_CAPS = {"run_payload_pass": "kPayloadDropCapPerPass",
+              "run_request_pass": "kRowPruneCapPerPass",
+              "run_tombstone_pass": "kTombstonePruneCapPerPass"}
 TERMINAL_STATES = {"delivered", "dead", "cancelled", "expired", "abandoned"}
-# The pinned text of kPrunableAtSql (whitespace is ignored in the comparison).
+# The pinned texts of kPrunableAtSql and kPayloadDroppableAtSql (whitespace is ignored in the
+# comparison).
 CANON_EXPR = (
     "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
     "AND NOT audit_owed AND NOT submit_audit_owed "
     "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END")
+CANON_PAYLOAD_EXPR = (
+    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "AND payload_dropped_at IS NULL "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END")
+# The one SET list of the payload pass. It leaves updated_at alone (the evidence window keeps
+# counting from the end of the request) and stamps the drop (which nulls CANON_PAYLOAD_EXPR).
+CANON_SET = "variables = ''::bytea, payload_dropped_at = now()"
 PROCESS_CLOCKS = {
     "system_clock", "steady_clock", "high_resolution_clock", "file_clock", "utc_clock",
     "clock_gettime", "gettimeofday", "localtime", "gmtime", "time_t", "ftime", "time",
@@ -78,18 +121,29 @@ PROCESS_CLOCKS = {
 CHRONO_MS = {"milliseconds": 1, "seconds": 1000, "minutes": 60_000, "hours": 3_600_000,
              "days": 86_400_000}
 
-# What each pass must hold: the target, the timestamp, the named constants and the meta keys.
+REQUEST_TABLE = "outbound_request_store.request"
+TOMBSTONE_TABLE = "outbound_request_store.dedup_tombstone"
+# What each pass must hold, by its `.store_label`: the target, the timestamp, the named constants
+# and the meta keys. `update` is true for the one pass that changes rows instead of deleting them.
 SPECS = {
+    "outbound_request_store.payload": dict(
+        label="the payload pass", table=REQUEST_TABLE, ts=CANON_PAYLOAD_EXPR, ts_name=DROPPABLE,
+        window="kPayloadRetentionMs", window_ms=PAYLOAD_WINDOW_MS, cap="kPayloadDropCapPerPass",
+        cap_value=1000, anchor="payload_prune_anchor", settled="payload_prune_settled",
+        facts="payload_prune_facts", lock="outbound_request_store:retention_payload",
+        update=True),
     "outbound_request_store.request": dict(
-        label="the request pass", ts=None, window="kRowRetentionMs",
-        cap="kRowPruneCapPerPass", cap_value=1000, anchor="request_prune_anchor",
-        settled="request_prune_settled", facts="request_prune_facts",
-        lock="outbound_request_store:retention_request"),
+        label="the request pass", table=REQUEST_TABLE, ts=CANON_EXPR, ts_name=PRUNABLE,
+        window="kRowRetentionMs", window_ms=ROW_WINDOW_MS, cap="kRowPruneCapPerPass",
+        cap_value=1000, anchor="request_prune_anchor", settled="request_prune_settled",
+        facts="request_prune_facts", lock="outbound_request_store:retention_request",
+        update=False),
     "outbound_request_store.dedup_tombstone": dict(
-        label="the tombstone pass", ts="pruned_at_ms", window="kTombstoneRetentionMs",
+        label="the tombstone pass", table=TOMBSTONE_TABLE, ts="pruned_at_ms",
+        ts_name="pruned_at_ms", window="kTombstoneRetentionMs", window_ms=TOMBSTONE_WINDOW_MS,
         cap="kTombstonePruneCapPerPass", cap_value=5000, anchor="tombstone_prune_anchor",
         settled="tombstone_prune_settled", facts="tombstone_prune_facts",
-        lock="outbound_request_store:retention_tombstone"),
+        lock="outbound_request_store:retention_tombstone", update=False),
 }
 META_TABLE = "outbound_request_store.retention_meta"
 OTHER_LOCKS = ("outbound_request_store:enqueue", "outbound_request_store:claim")
@@ -408,19 +462,19 @@ def spec_problems(retention_cpp, values):
     found = []
     rel = RETENTION_CPP
     blocks = spec_blocks(retention_cpp)
-    if len(blocks) != 2:
-        return [f"{rel}: expected exactly two ClockGuardedPruneSpec initialisers (the request pass "
-                f"and the tombstone pass), found {len(blocks)}"]
-    by_target = {}
+    if len(blocks) != len(SPECS):
+        return [f"{rel}: expected exactly {len(SPECS)} ClockGuardedPruneSpec initialisers (the "
+                f"payload pass, the request pass and the tombstone pass), found {len(blocks)}"]
+    by_label = {}
     for b in blocks:
-        b["target"] = values.string_of(b["fields"].get("target_table", [])) or ""
-        by_target.setdefault(b["target"], []).append(b)
+        b["store_label"] = values.string_of(b["fields"].get("store_label", [])) or ""
+        by_label.setdefault(b["store_label"], []).append(b)
         for part in b["bad"]:
             found.append(f"{rel}: a spec initialiser is not designated ({part}); name every field")
-    for target in SPECS:
-        if len(by_target.get(target, [])) != 1:
-            found.append(f"{rel}: expected one spec with .target_table = \"{target}\", found "
-                         f"{len(by_target.get(target, []))}")
+    for store_label in SPECS:
+        if len(by_label.get(store_label, [])) != 1:
+            found.append(f"{rel}: expected one spec with .store_label = \"{store_label}\", found "
+                         f"{len(by_label.get(store_label, []))}")
     if found:
         return found
 
@@ -446,14 +500,15 @@ def spec_problems(retention_cpp, values):
         return None if not v else values.string_of(v)
 
     texts = {}
-    for target, want in SPECS.items():
-        b = by_target[target][0]
+    for store_label, want in SPECS.items():
+        b = by_label[store_label][0]
         label = want["label"]
+        table = str_field(label, b, "target_table")
+        if table != want["table"]:
+            found.append(f"{rel}: {label} .target_table is not {want['table']}")
         ts = str_field(label, b, "ts_column")
-        wanted_ts = CANON_EXPR if want["ts"] is None else want["ts"]
-        if ts is None or nospace(ts) != nospace(wanted_ts):
-            found.append(f"{rel}: {label} .ts_column is not "
-                         + (PRUNABLE if want["ts"] is None else want["ts"]))
+        if ts is None or nospace(ts) != nospace(want["ts"]):
+            found.append(f"{rel}: {label} .ts_column is not {want['ts_name']}")
         if str_field(label, b, "meta_table") != META_TABLE:
             found.append(f"{rel}: {label} .meta_table is not {META_TABLE}")
         for field in ("anchor", "settled", "facts"):
@@ -464,18 +519,18 @@ def spec_problems(retention_cpp, values):
             found.append(f"{rel}: {label} .advisory_lock_key does not name '{want['lock']}'")
         elif any(f"'{o}'" in lock for o in OTHER_LOCKS):
             found.append(f"{rel}: {label} shares the enqueue or the claim advisory lock")
-        texts[target] = (lock, [str_field(label, b, k + "_key") for k in
-                                ("anchor", "settled", "facts")],
-                         str_field(label, b, "now_expr"))
-        now = texts[target][2]
+        texts[store_label] = (lock, [str_field(label, b, k + "_key") for k in
+                                     ("anchor", "settled", "facts")],
+                              str_field(label, b, "now_expr"))
+        now = texts[store_label][2]
         if now is None or "now()" not in nospace(now).lower() or "1000" not in nospace(now):
             found.append(f"{rel}: {label} .now_expr is not the database clock in milliseconds")
         win = need(label, b, "retention_window")
         if win and _single_id(win) != want["window"]:
             found.append(f"{rel}: {label} .retention_window is not {want['window']}")
         window = int_field(label, b, "retention_window")
-        if window is not None and window != WINDOW_MS:
-            found.append(f"{rel}: {label} window is {window} ms, not 30 days")
+        if window is not None and window != want["window_ms"]:
+            found.append(f"{rel}: {label} window is {window} ms, not {want['window_ms']}")
         cap = need(label, b, "cap_per_pass")
         if cap and _single_id(cap) != want["cap"]:
             found.append(f"{rel}: {label} .cap_per_pass is not {want['cap']}")
@@ -495,7 +550,8 @@ def spec_problems(retention_cpp, values):
             found.append(f"{rel}: {label} .missing_anchor is not MissingAnchorPolicy::Decline")
         for field in ("after_delete_sql", "every_pass_sql"):
             if field in b["fields"] and (values.string_of(b["fields"][field]) or "").strip():
-                found.append(f"{rel}: {label} sets .{field}; the row trigger replaces the hook")
+                found.append(f"{rel}: {label} sets .{field}; no pass uses an optional statement "
+                             "slot (the trigger replaces the hook)")
         for field in ("cutoff_align", "lock_timeout_ms"):
             if field in b["fields"]:
                 try:
@@ -503,15 +559,27 @@ def spec_problems(retention_cpp, values):
                         found.append(f"{rel}: {label} sets .{field} to a non-zero value")
                 except ValueError:
                     found.append(f"{rel}: {label} .{field} is not a plain integer")
-    if len(texts) == 2:
-        (la, ka, na), (lb, kb, nb) = texts.values()
-        if la is not None and la == lb:
-            found.append(f"{rel}: the two passes share one advisory lock key")
-        keys = ka + kb
-        if len(set(keys)) != len(keys):
-            found.append(f"{rel}: the two passes share a retention_meta key")
-        if na != nb:
-            found.append(f"{rel}: the two passes read different clocks (.now_expr differs)")
+        # a set update_set_sql turns the capped DELETE into an UPDATE: only the payload pass, and
+        # only with the one pinned SET list
+        if want["update"]:
+            sql = str_field(label, b, "update_set_sql")
+            if sql is None or nospace(sql) != nospace(CANON_SET):
+                found.append(f"{rel}: {label} .update_set_sql is not the pinned SET text "
+                             f"({CANON_SET})")
+        elif "update_set_sql" in b["fields"]:
+            sql = values.string_of(b["fields"]["update_set_sql"])
+            if sql is None or sql.strip():
+                found.append(f"{rel}: {label} sets .update_set_sql; only the payload pass changes "
+                             "rows instead of deleting them")
+    # the three passes are told apart by their own lock, keys and clock
+    lock_texts = [t[0] for t in texts.values()]
+    if None not in lock_texts and len(set(lock_texts)) != len(lock_texts):
+        found.append(f"{rel}: two passes share one advisory lock key")
+    keys = [k for t in texts.values() for k in t[1]]
+    if len(set(keys)) != len(keys):
+        found.append(f"{rel}: two passes share a retention_meta key")
+    if len({t[2] for t in texts.values()}) != 1:
+        found.append(f"{rel}: the passes read different clocks (.now_expr differs)")
     return found
 
 
@@ -530,21 +598,21 @@ def function_body(toks, name):
     return None
 
 
-def index_statement(toks, expr):
-    """The SQL of the `CREATE INDEX request_prune_idx` statement of migration 3 with kPrunableAtSql
-    (and a local alias of it) put in as `expr`, or None when the statement is not in the body of
-    migration_v3_sql."""
-    body = function_body(toks, MIGRATION_FN)
+def index_statement(toks, fn, frozen, index, expr):
+    """The SQL of the `CREATE INDEX <index>` statement in the body of `fn` with the frozen constant
+    `frozen` (and a local alias of it) put in as `expr`, or None when the statement is not in the
+    body of `fn`."""
+    body = function_body(toks, fn)
     if body is None:
         return None
     lo, hi = body
-    names = {PRUNABLE}
+    names = {frozen}
     for i in range(lo + 2, hi):
-        if base(toks[i].text) == PRUNABLE and toks[i].kind == "id" and toks[i - 1].text in (
+        if base(toks[i].text) == frozen and toks[i].kind == "id" and toks[i - 1].text in (
                 "{", "=", "(") and toks[i - 2].kind == "id":
             names.add(toks[i - 2].text)
     start = next((i for i in range(lo, hi) if toks[i].kind == "str"
-                  and re.search(r"CREATE\s+INDEX\s+request_prune_idx", toks[i].text)), None)
+                  and re.search(r"CREATE\s+INDEX\s+" + index + r"\b", toks[i].text)), None)
     if start is None:
         return None
     parts, i = [], start
@@ -557,49 +625,128 @@ def index_statement(toks, expr):
     return "".join(parts)
 
 
-def expression_problems(values, store_cpp_toks):
-    found = []
-    expr = values.string_of(values.defs.get(PRUNABLE, []))
-    if expr is None:
-        return [f"{STORE_HPP}: no {PRUNABLE} string constant"]
+def _states_of(expr):
     m = re.search(r"\bstate\s+IN\s*\(([^)]*)\)", expr, re.I)
-    if not m or set(re.findall(r"'([^']*)'", m.group(1))) != TERMINAL_STATES:
-        found.append(f"{STORE_HPP}: {PRUNABLE} must list exactly the five terminal states "
+    return set(re.findall(r"'([^']*)'", m.group(1))) if m else None
+
+
+def one_expression_problems(values, name, canon, flags, forbidden):
+    """The findings on the string constant `name`: five terminal states, `flags` (regex lines the
+    expression must hold), nothing in `forbidden`, dated by updated_at, equal to `canon`. Returns
+    (findings, the expression text or None)."""
+    found = []
+    expr = values.string_of(values.defs.get(name, []))
+    if expr is None:
+        return [f"{STORE_HPP}: no {name} string constant"], None
+    if _states_of(expr) != TERMINAL_STATES:
+        found.append(f"{STORE_HPP}: {name} must list exactly the five terminal states "
                      f"{sorted(TERMINAL_STATES)}")
-    for flag in ("audit_owed", "submit_audit_owed"):
-        if not re.search(r"\bAND\s+NOT\s+" + flag + r"\b", expr, re.I):
-            found.append(f"{STORE_HPP}: {PRUNABLE} does not exclude a row with {flag} set")
+    for pattern, what in flags:
+        if not re.search(pattern, expr, re.I):
+            found.append(f"{STORE_HPP}: {name} {what}")
+    for flag in forbidden:
+        if re.search(r"\b" + flag + r"\b", expr):
+            found.append(f"{STORE_HPP}: {name} must not name {flag}")
     if not re.search(r"\bupdated_at\b", expr):
-        found.append(f"{STORE_HPP}: {PRUNABLE} is not dated by updated_at")
-    if nospace(expr) != nospace(CANON_EXPR):
-        found.append(f"{STORE_HPP}: {PRUNABLE} differs from the pinned text; changing it "
-                     "(ordered delivery must, for a blocking dead head) means changing this gate")
-    sql = index_statement(store_cpp_toks, expr)
-    ns = re.escape(nospace(expr))
+        found.append(f"{STORE_HPP}: {name} is not dated by updated_at")
+    if nospace(expr) != nospace(canon):
+        found.append(f"{STORE_HPP}: {name} differs from the pinned text; changing it "
+                     "(ordered delivery must change kPrunableAtSql, for a blocking dead head) "
+                     "means a new migration and changing this gate on purpose")
+    return found, expr
+
+
+def migration_index_problems(toks, store_values, fn, frozen, live, index, live_text):
+    """The migration `fn` builds `index` from the frozen literal `frozen`, which equals the live
+    constant's text today, and never names the live constant `live`."""
+    found = []
+    body = function_body(toks, fn)
+    if body is None:
+        return [f"{STORE_CPP}: no {fn}() function"]
+    if any(t.kind == "id" and base(t.text) == live for t in toks[body[0]:body[1]]):
+        found.append(f"{STORE_CPP}: {fn}() names {live}; a migration reads its own frozen copy "
+                     f"({frozen}), so a later change to the constant cannot change its hash")
+    frozen_text = store_values.string_of(store_values.defs.get(frozen, []))
+    if frozen_text is None:
+        return found + [f"{STORE_CPP}: no {frozen} string constant"]
+    if live_text is not None and nospace(frozen_text) != nospace(live_text):
+        found.append(f"{STORE_CPP}: {frozen} differs from {live}; they are equal until a new "
+                     "migration recreates the index")
+    sql = index_statement(toks, fn, frozen, index, frozen_text)
+    ns = re.escape(nospace(frozen_text))
     if sql is None or not re.fullmatch(
-            r"CREATEINDEXrequest_prune_idxONrequest\(+" + ns + r"\)+WHERE\(*" + ns
+            r"CREATEINDEX" + index + r"ONrequest\(+" + ns + r"\)+WHERE\(*" + ns
             + r"\)*ISNOTNULL;?", nospace(sql)):
-        found.append(f"{STORE_CPP}: {MIGRATION_FN}() has no `CREATE INDEX request_prune_idx ON "
-                     f"request ((expr)) WHERE (expr) IS NOT NULL` whose two expressions are "
-                     f"{PRUNABLE}")
+        found.append(f"{STORE_CPP}: {fn}() has no `CREATE INDEX {index} ON request ((expr)) WHERE "
+                     f"(expr) IS NOT NULL` whose two expressions are {frozen}")
     return found
 
 
-def static_assert_problems(toks_by_file):
+def migration_v4_problems(toks):
+    """Migration 4 adds the column and the CHECK that only an ended state may carry it."""
+    body = function_body(toks, V4_FN)
+    if body is None:
+        return [f"{STORE_CPP}: no {V4_FN}() function"]
+    sql = nospace("".join(t.text for t in toks[body[0]:body[1]] if t.kind == "str"))
+    found = []
+    if "ALTERTABLErequestADDCOLUMNpayload_dropped_atTIMESTAMPTZ;" not in sql:
+        found.append(f"{STORE_CPP}: {V4_FN}() does not add request.payload_dropped_at "
+                     "TIMESTAMPTZ")
+    m = re.search(r"ADDCONSTRAINTrequest_payload_drop_needs_endCHECK\(payload_dropped_atISNULLOR"
+                  r"stateIN\(([^)]*)\)\)", sql)
+    if not m or set(re.findall(r"'([^']*)'", m.group(1))) != TERMINAL_STATES:
+        found.append(f"{STORE_CPP}: {V4_FN}() has no CHECK request_payload_drop_needs_end "
+                     "(payload_dropped_at IS NULL OR state IN the five terminal states)")
+    return found
+
+
+def expression_problems(values, store_values, store_cpp_toks):
+    found, prunable = one_expression_problems(
+        values, PRUNABLE, CANON_EXPR,
+        [(r"\bAND\s+NOT\s+audit_owed\b", "does not exclude a row with audit_owed set"),
+         (r"\bAND\s+NOT\s+submit_audit_owed\b",
+          "does not exclude a row with submit_audit_owed set")], [])
+    more, droppable = one_expression_problems(
+        values, DROPPABLE, CANON_PAYLOAD_EXPR,
+        [(r"\bAND\s+payload_dropped_at\s+IS\s+NULL\b",
+          "does not exclude a request whose payload is already dropped")],
+        ["audit_owed", "submit_audit_owed"])
+    found += more
+    found += migration_index_problems(store_cpp_toks, store_values, V3_FN, FROZEN_V3, PRUNABLE,
+                                      "request_prune_idx", prunable)
+    found += migration_index_problems(store_cpp_toks, store_values, V4_FN, FROZEN_V4, DROPPABLE,
+                                      "request_payload_drop_idx", droppable)
+    found += migration_v4_problems(store_cpp_toks)
+    return found
+
+
+def _assert_holds(toks_by_file, greater, lesser):
+    """True when some static_assert states `greater... >= lesser` (or `lesser <= greater...`), the
+    names compared by prefix for `greater` and exactly for `lesser`."""
     for toks in toks_by_file:
         for i, t in enumerate(toks):
             if t.kind == "id" and base(t.text) == "static_assert" and i + 1 < len(toks) \
                     and toks[i + 1].text == "(":
                 inner = toks[i + 2:match_close(toks, i + 1)]
                 names = [(k, base(x.text)) for k, x in enumerate(inner) if x.kind == "id"]
-                tomb = [k for k, n in names if n.startswith("kTombstoneRetention")]
-                mx = [k for k, n in names if n == "kMaxDedupWindow"]
+                big = [k for k, n in names if n.startswith(greater)]
+                small = [k for k, n in names if n == lesser]
                 ops = [(k, x.text) for k, x in enumerate(inner) if x.text in (">=", "<=")]
-                if tomb and mx and ops:
+                if big and small and ops:
                     k, op = ops[0]
-                    if (op == ">=" and tomb[0] < mx[0]) or (op == "<=" and mx[0] < tomb[0]):
-                        return []
-    return [f"{RETENTION_HPP}: no static_assert(kTombstoneRetention... >= kMaxDedupWindow)"]
+                    if (op == ">=" and big[0] < small[0]) or (op == "<=" and small[0] < big[0]):
+                        return True
+    return False
+
+
+def static_assert_problems(toks_by_file):
+    found = []
+    if not _assert_holds(toks_by_file, "kTombstoneRetention", "kMaxDedupWindow"):
+        found.append(f"{RETENTION_HPP}: no static_assert(kTombstoneRetention... >= "
+                     "kMaxDedupWindow)")
+    if not _assert_holds(toks_by_file, "kRowRetention", "kPayloadRetention"):
+        found.append(f"{RETENTION_HPP}: no static_assert(kRowRetention >= kPayloadRetention)")
+    return found
 
 
 # --- server.cpp --------------------------------------------------------------------------------
@@ -654,16 +801,216 @@ def server_block(toks):
     return dict(assert_idx=a, scope=(scope_open, scope_close), header=s, lam=lam)
 
 
+def _drain_loop_problems(toks, call):
+    """Findings for the `for` loop that holds the pass call at toks[call]."""
+    name = base(toks[call].text)
+    who = f"server.cpp: the drain of {name}()"
+    body = enclosing_open(toks, call)
+    if not body or toks[body - 1].text != ")":
+        return [f"{who} is not the body of a for loop"]
+    depth, k = 0, body - 1
+    while k >= 0:
+        if toks[k].text == ")":
+            depth += 1
+        elif toks[k].text == "(":
+            depth -= 1
+            if depth == 0:
+                break
+        k -= 1
+    if k < 1 or toks[k - 1].text != "for":
+        return [f"{who} is not the body of a for loop"]
+    f = k - 1
+    header = toks[k + 1:body - 1]
+    ids = [base(t.text) for t in header if t.kind == "id"]
+    found = []
+    if "kPruneDrainPasses" not in ids:
+        found.append(f"{who} is not bounded by kPruneDrainPasses")
+    if "stop_requested_" not in ids or ("kPruneDrainPasses" in ids
+                                         and ids.index("stop_requested_")
+                                         < ids.index("kPruneDrainPasses")):
+        found.append(f"{who} has no stop_requested_ check after the statement count")
+    spent = [i for i, t in enumerate(header)
+             if t.kind == "id" and base(t.text) == "drain_budget_spent"
+             and i + 1 < len(header) and header[i + 1].text == "(" and i and header[i - 1].text == "!"]
+    # The start is a `const auto <name> = std::chrono::steady_clock::now();` just before the loop.
+    start = None
+    if (f >= 6 and toks[f - 1].text == ";" and toks[f - 2].text == ")" and toks[f - 3].text == "("
+            and toks[f - 4].kind == "id" and toks[f - 4].text.split("::")[-2:] == ["steady_clock", "now"]
+            and toks[f - 5].text == "=" and toks[f - 6].kind == "id"):
+        start = toks[f - 6].text
+    if len(spent) != 1:
+        found.append(f"{who} has no `!drain_budget_spent(...)` condition")
+    else:
+        close = match_close(header, spent[0] + 1)
+        args = header[spent[0] + 2:close]
+        clock = any(t.kind == "id" and t.text.split("::")[-2:] == ["steady_clock", "now"]
+                    for t in args)
+        if not clock or start is None or not any(t.kind == "id" and t.text == start for t in args):
+            found.append(f"{who} does not pass drain_budget_spent the time since the "
+                         "steady_clock reading taken just before the loop")
+        if "stop_requested_" in ids and ids.index("drain_budget_spent") < ids.index(
+                "stop_requested_"):
+            found.append(f"{who} checks the budget before the stop request")
+    found += _drain_header_problems(header, who)
+    found += _drain_break_problems(toks, call, body, who, name)
+    return found
+
+
+def _split_top_level(part, sep):
+    """`part` cut at every top-level token `sep` (brackets are not entered)."""
+    pieces, cur, depth = [], [], 0
+    for t in part:
+        if t.kind == "op" and t.text in _OPEN:
+            depth += 1
+        elif t.kind == "op" and t.text in _CLOSE:
+            depth -= 1
+        if depth == 0 and t.kind == "op" and t.text == sep:
+            pieces.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    pieces.append(cur)
+    return pieces
+
+
+def _drain_header_problems(header, who):
+    """The loop header is `int <v> = 0; <v> < kPruneDrainPasses && !stop_requested_.load(...) &&
+    !drain_budget_spent(...); ++<v>`: the operators, the joins and the increment are pinned, not
+    only the names."""
+    shape = f"{who} does not have the header `int <i> = 0; <i> < kPruneDrainPasses && "
+    shape += "!stop_requested_.load(...) && !drain_budget_spent(...); ++<i>`"
+    parts = _split_top_level(header, ";")
+    if len(parts) != 3:
+        return [shape]
+    init, cond, inc = ([t.text for t in p] for p in parts)
+    if len(init) != 4 or init[0] != "int" or init[2:] != ["=", "0"] \
+            or not re.fullmatch(r"[A-Za-z_]\w*", init[1]):
+        return [f"{who} does not start its counter at 0 (`int <i> = 0`)"]
+    var = init[1]
+    if inc != ["+", "+", var]:
+        return [f"{who} does not end its header with `++{var}`"]
+    terms = _split_top_level(parts[1], "&&")
+    if len(terms) != 3 or any(t.kind == "op" and t.text == "||" for t in parts[1]):
+        return [f"{who} does not join its three conditions with `&&`"]
+    count, stop, spent = ([t.text for t in term] for term in terms)
+    if len(count) != 3 or count[0] != var or count[1] != "<" or base(count[2]) != "kPruneDrainPasses":
+        return [f"{who} does not test `{var} < kPruneDrainPasses`"]
+    if len(stop) < 2 or stop[0] != "!" or base(stop[1]) != "stop_requested_":
+        return [f"{who} does not test `!stop_requested_`"]
+    if len(spent) < 2 or spent[0] != "!" or base(spent[1]) != "drain_budget_spent":
+        return [f"{who} does not test `!drain_budget_spent(...)`"]
+    return []
+
+
+def _drain_break_problems(toks, call, body, who, name):
+    """The loop's one `break` is `if (<result> != <its own cap>) break;`, where <result> is what
+    the pass call returned: the variable it was assigned to, or the call itself."""
+    cap = DRAIN_CAPS[name]
+    want = f"{who} does not break exactly on `<result> != {cap}`"
+    close_body = match_close(toks, body)
+    inner = toks[body + 1:close_body]
+    breaks = [i for i, t in enumerate(inner) if t.kind == "id" and t.text == "break"]
+    if len(breaks) != 1:
+        return [want]
+    # What the call returned: `<var> = <object> -> <pass> (` names a variable; a call used in the
+    # condition names itself.
+    eq = call - 1
+    while eq > body and (toks[eq].kind == "id" or toks[eq].text in ("->", ".")):
+        eq -= 1
+    if toks[eq].text == "=" and eq - 1 > body and toks[eq - 1].kind == "id":
+        result = [toks[eq - 1].text]
+    else:
+        start = call
+        while start - 1 > body and (toks[start - 1].kind == "id" or toks[start - 1].text in ("->", ".")):
+            start -= 1
+        result = [t.text for t in toks[start:call + 1]] + ["(", ")"]
+    b = breaks[0]
+    # `if ( <cond> ) break ;`
+    if b < 1 or inner[b - 1].text != ")" or b + 1 >= len(inner) or inner[b + 1].text != ";":
+        return [want]
+    depth, k = 0, b - 1
+    while k >= 0:
+        if inner[k].text == ")":
+            depth += 1
+        elif inner[k].text == "(":
+            depth -= 1
+            if depth == 0:
+                break
+        k -= 1
+    if k < 1 or inner[k - 1].text != "if":
+        return [want]
+    cond = inner[k + 1:b - 1]
+    texts = [t.text for t in cond]
+    if (len(cond) != len(result) + 2 or texts[:len(result)] != result
+            or texts[len(result)] != "!=" or cond[-1].kind != "id" or base(cond[-1].text) != cap):
+        return [want]
+    return []
+
+
+def _gauge_refresh_problems(toks):
+    """The store's depth gauges are read in finish_request_drain() and nowhere else in the
+    retention file: a pass that read them would read them after every statement of a drain."""
+    body = function_body(toks, "finish_request_drain")
+    if body is None:
+        return [f"{RETENTION_CPP}: no finish_request_drain() function"]
+    reads = [i for i, t in enumerate(toks) if t.kind == "id" and base(t.text) == "refresh_depth_gauges"
+             and i + 1 < len(toks) and toks[i + 1].text == "("]
+    found = []
+    if not any(body[0] < i < body[1] for i in reads):
+        found.append(f"{RETENTION_CPP}: finish_request_drain() does not read the depth gauges")
+    if any(not body[0] < i < body[1] for i in reads):
+        found.append(f"{RETENTION_CPP}: the depth gauges are read outside finish_request_drain(); "
+                     "a pass would read them after each statement of a drain")
+    return found
+
+
+def _drain_budget_problems(toks):
+    body = function_body(toks, "drain_budget_spent")
+    if body is None:
+        return [f"{RETENTION_HPP}: no drain_budget_spent() function"]
+    inner = toks[body[0]:body[1]]
+    if not (any(t.kind == "id" and base(t.text) == "kPruneDrainBudget" for t in inner)
+            and any(t.text == ">=" for t in inner)):
+        return [f"{RETENTION_HPP}: drain_budget_spent() does not compare the elapsed time "
+                ">= kPruneDrainBudget"]
+    return []
+
+
+def _finish_drain_problems(toks, calls):
+    """The request drain ends with ONE `outbound_request_retention_->finish_request_drain();`, the
+    statement right after the closing brace of the request loop: the store's depth gauges are read
+    once per drain, not after each statement."""
+    who = "server.cpp: the request drain"
+    req = [c for c in calls if base(toks[c].text) == "run_request_pass"]
+    fin = member_call(toks, "outbound_request_retention_", "finish_request_drain")
+    if len(req) != 1:
+        return []  # reported by the call-count check
+    if len(fin) != 1:
+        return [f"{who} is not followed by exactly one finish_request_drain() call "
+                f"(found {len(fin)})"]
+    body = enclosing_open(toks, req[0])
+    if body is None or fin[0] != match_close(toks, body) + 1:
+        return [f"{who} is not followed directly by the finish_request_drain() call"]
+    return []
+
+
 def server_problems(server_toks, other_srcs):
     found = []
     block = server_block(server_toks)
     if isinstance(block, str):
         found.append(block)
     calls = call_indices(server_toks, PASS_NAMES)
-    seen = {base(server_toks[c].text) for c in calls}
+    called = [base(server_toks[c].text) for c in calls]
     for name in PASS_NAMES:
-        if name not in seen:
+        if name not in called:
             found.append(f"server.cpp: {name}() is never called")
+        elif called.count(name) > 1:
+            found.append(f"server.cpp: {name}() is called {called.count(name)} times; the drain "
+                         "of each pass is one loop")
+    first = [called.index(n) for n in PASS_NAMES if n in called]
+    if len(first) == len(PASS_NAMES) and first != sorted(first):
+        found.append("server.cpp: the drains are not in the order payload, request, tombstone "
+                     f"(found {', '.join(dict.fromkeys(called))})")
     if not isinstance(block, str):
         lo, hi = block["scope"]
         for c in calls:
@@ -674,6 +1021,10 @@ def server_problems(server_toks, other_srcs):
             elif not any(server_toks[k].text == "stop_requested_"
                          for k in range(block["header"], c)):
                 found.append(f"server.cpp: {n}() is not behind a stop_requested_ check")
+    for c in calls:
+        if base(server_toks[c].text) in DRAIN_CAPS:
+            found += _drain_loop_problems(server_toks, c)
+    found += _finish_drain_problems(server_toks, calls)
     joins = member_call(server_toks, "preflight_runner_thread_", "join")
     resets = member_call(server_toks, "outbound_request_retention_", "reset")
     stores = member_call(server_toks, "outbound_request_store_", "reset")
@@ -686,10 +1037,32 @@ def server_problems(server_toks, other_srcs):
     return found
 
 
+def _overdue_problems(store_toks):
+    """The overdue gauge's count is built from the live payload expression (the index's own text)
+    and bound with kPayloadOverdueAfterMs."""
+    body = function_body(store_toks, "payload_overdue_count_sql")
+    if body is None:
+        return [f"{STORE_CPP}: no payload_overdue_count_sql() function"]
+    inner = store_toks[body[0]:body[1]]
+    text = nospace("".join(t.text for t in inner if t.kind == "str"))
+    found = []
+    if not any(t.kind == "id" and base(t.text) == DROPPABLE for t in inner):
+        found.append(f"{STORE_CPP}: payload_overdue_count_sql() does not use {DROPPABLE}")
+    for need in ("ISNOTNULL", "<(EXTRACT(EPOCHFROMnow())*1000)::bigint-$1::bigint",
+                 "octet_length(variables)>0"):
+        if need not in text:
+            found.append(f"{STORE_CPP}: payload_overdue_count_sql() lacks `{need}`")
+    if sum(1 for t in store_toks if t.kind == "id" and base(t.text) == "kPayloadOverdueAfterMs") != 1:
+        found.append(f"{STORE_CPP}: the overdue count is not bound with kPayloadOverdueAfterMs "
+                     "exactly once")
+    return found
+
+
 # --- the whole gate ----------------------------------------------------------------------------
 _DELETE_RE = re.compile(
     r'\b(?:DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?)\s+(?:ONLY\s+)?(?:"?\w+"?\s*\.\s*)?"?('
     + "|".join(OUTBOUND_TABLES) + r')"?\b', re.I)
+_PAYLOAD_WRITE_RE = re.compile(r"(?<![\w.])(variables|payload_dropped_at)\s*=(?!=)", re.I)
 _FROM_TOMB_RE = re.compile(r"\bFROM\s+(?:\w+\s*\.\s*)?dedup_tombstone\b", re.I)
 _FROM_REQ_RE = re.compile(r"\bFROM\s+(?:\w+\s*\.\s*)?request\b", re.I)
 
@@ -709,15 +1082,19 @@ def problems(srcs):
             cache[rel] = tokenize(srcs[rel])
         return cache[rel]
 
-    # 1. no hand-written delete of the three tables
+    # 1. no hand-written delete of the three tables, no write of a payload but the pinned SET
     for rel in sorted(srcs):
         if is_outbound_src(rel):
             for _, text in str_groups(toks(rel)):
                 m = _DELETE_RE.search(text)
                 if m:
                     found.append(f"{rel}: a hand-written DELETE or TRUNCATE of {m.group(1)}; rows "
-                                 "leave only through the two guarded passes, the cascade and "
+                                 "leave only through the guarded passes, the cascade and "
                                  "the trigger")
+                m = _PAYLOAD_WRITE_RE.search(text)
+                if m and not (rel == RETENTION_CPP and nospace(text) == nospace(CANON_SET)):
+                    found.append(f"{rel}: a string literal assigns {m.group(1)}; a payload is "
+                                 "emptied only by the payload pass's one update_set_sql text")
     need = (RETENTION_HPP, RETENTION_CPP, STORE_HPP, STORE_CPP, SERVER_CPP)
     missing = [rel for rel in need if rel not in srcs]
     found += [f"{rel}: missing" for rel in missing]
@@ -730,22 +1107,28 @@ def problems(srcs):
             if k not in defs:
                 defs[k], types[k] = v, t[k]
     values = Values(defs, types)
-    # 2. the two call sites
+    # 2. the three call sites
     found += spec_problems(toks(RETENTION_CPP), values)
     if not call_indices(toks(RETENTION_CPP), {"run_clock_guarded_prune"}):
         found.append(f"{RETENTION_CPP}: does not call pg::run_clock_guarded_prune")
-    try:
-        if values.named_int("kPruneDrainPasses") != DRAIN_PASSES:
-            found.append(f"{RETENTION_HPP}: kPruneDrainPasses is not {DRAIN_PASSES}")
-    except ValueError:
-        found.append(f"{RETENTION_HPP}: no kPruneDrainPasses constant")
+    for name, want in (("kPruneDrainPasses", DRAIN_PASSES), ("kPruneDrainBudget", DRAIN_BUDGET_MS),
+                       ("kPayloadOverdueAfter", PAYLOAD_OVERDUE_MS)):
+        try:
+            if values.named_int(name) != want:
+                found.append(f"{RETENTION_HPP}: {name} is not {want}")
+        except ValueError:
+            found.append(f"{RETENTION_HPP}: no {name} constant")
+    found += _drain_budget_problems(toks(RETENTION_HPP))
+    found += _gauge_refresh_problems(toks(RETENTION_CPP))
+    found += _overdue_problems(toks(STORE_CPP))
     for rel in RETENTION_FILES + (STORE_HPP, STORE_CPP):
         for t in toks(rel):
             if t.kind == "id" and PROCESS_CLOCKS & set(t.text.split("::")):
                 found.append(f"{rel}: names a process clock ({t.text}); every time here is "
                              "Postgres now() in SQL")
-    # 3. the expression and the migration index
-    found += expression_problems(values, toks(STORE_CPP))
+    # 3. the two expressions and the migrations
+    store_defs, store_types = const_defs(toks(STORE_CPP))
+    found += expression_problems(values, Values(store_defs, store_types), toks(STORE_CPP))
     # 4. the dedup limit tie
     found += static_assert_problems([toks(RETENTION_HPP), toks(RETENTION_CPP)])
     # 5. server.cpp
@@ -780,30 +1163,65 @@ def sources(root=ROOT):
 
 
 # --- synthetic inputs for the self-test ---------------------------------------------------------
-GOOD_STORE_HPP = '''#pragma once
+GOOD_STORE_HPP = """#pragma once
 namespace yuzu::server::outbound {
-/// The one prune expression.
+/// The prune expression.
 inline constexpr const char* kPrunableAtSql =
     "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
     "AND NOT audit_owed AND NOT submit_audit_owed "
     "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+/// The payload-drop expression.
+inline constexpr const char* kPayloadDroppableAtSql =
+    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "AND payload_dropped_at IS NULL "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
 }
-'''
+"""
 
-GOOD_STORE_CPP = '''#include "outbound_request_store.hpp"
+GOOD_STORE_CPP = """#include "outbound_request_store.hpp"
 namespace yuzu::server::outbound {
 namespace {
 constexpr const char* kEnqueueLockSql =
     "SELECT pg_advisory_xact_lock(hashtextextended('outbound_request_store:enqueue', 0))";
 // DELETE FROM request is only a comment here
+constexpr std::string_view kFrozenPrunableAtSqlV3 =
+    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "AND NOT audit_owed AND NOT submit_audit_owed "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+constexpr std::string_view kFrozenPayloadDroppableAtSqlV4 =
+    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "AND payload_dropped_at IS NULL "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
 std::string migration_v3_sql() {
-    const std::string prunable{kPrunableAtSql};
+    const std::string prunable{kFrozenPrunableAtSqlV3};
     std::string sql;
     sql += "ALTER TABLE attempt ADD CONSTRAINT attempt_request_id_fkey "
            "FOREIGN KEY (request_id) REFERENCES request(id) ON DELETE CASCADE;";
     sql += "CREATE INDEX request_prune_idx ON request ((" + prunable + ")) WHERE (" + prunable +
            ") IS NOT NULL;";
     return sql;
+}
+std::string migration_v4_sql() {
+    const std::string droppable{kFrozenPayloadDroppableAtSqlV4};
+    std::string sql;
+    sql += "ALTER TABLE request ADD COLUMN payload_dropped_at TIMESTAMPTZ;"
+           "ALTER TABLE request ADD CONSTRAINT request_payload_drop_needs_end CHECK "
+           "(payload_dropped_at IS NULL OR state IN "
+           "('delivered','dead','cancelled','expired','abandoned'));";
+    sql += "CREATE INDEX request_payload_drop_idx ON request ((" + droppable + ")) WHERE (" +
+           droppable + ") IS NOT NULL;";
+    return sql;
+}
+std::string payload_overdue_count_sql() {
+    const std::string expr{kPayloadDroppableAtSql};
+    return "SELECT count(*) FROM outbound_request_store.request"
+           " WHERE (" + expr +
+           ") IS NOT NULL AND (" + expr +
+           ") < (EXTRACT(EPOCH FROM now()) * 1000)::bigint - $1::bigint AND "
+           "octet_length(variables) > 0";
+}
+void refresh() {
+    run(payload_overdue_count_sql(), std::to_string(kPayloadOverdueAfterMs));
 }
 constexpr const char* kKeyLookupSql =
     "SELECT id, state, payload_digest FROM ("
@@ -817,36 +1235,67 @@ constexpr const char* kKeyLookupSql =
     ") first_request ORDER BY source LIMIT 1";
 }
 }
-'''
+"""
 
-GOOD_RET_HPP = '''#pragma once
+GOOD_RET_HPP = """#pragma once
 namespace yuzu::server::outbound {
-inline constexpr std::chrono::milliseconds kRowRetention{std::chrono::hours{24 * 30}};
+inline constexpr std::chrono::milliseconds kPayloadRetention{std::chrono::hours{24 * 30}};
+inline constexpr std::chrono::milliseconds kRowRetention{std::chrono::hours{24 * 180}};
 inline constexpr std::chrono::milliseconds kTombstoneRetention{std::chrono::hours{24 * 30}};
+inline constexpr std::chrono::milliseconds kPayloadOverdueAfter{std::chrono::hours{24 * 31}};
+inline constexpr std::int64_t kPayloadRetentionMs = kPayloadRetention.count();
 inline constexpr std::int64_t kRowRetentionMs = kRowRetention.count();
 inline constexpr std::int64_t kTombstoneRetentionMs = kTombstoneRetention.count();
 static_assert(kTombstoneRetention >= kMaxDedupWindow);
+static_assert(kRowRetention >= kPayloadRetention);
+inline constexpr std::int64_t kPayloadDropCapPerPass = 1000;
 inline constexpr std::int64_t kRowPruneCapPerPass = 1000;
 inline constexpr std::int64_t kTombstonePruneCapPerPass = 5000;
-inline constexpr int kPruneDrainPasses = 12;
+inline constexpr int kPruneDrainPasses = 240;
+inline constexpr std::chrono::milliseconds kPruneDrainBudget{std::chrono::minutes{5}};
+[[nodiscard]] constexpr bool drain_budget_spent(std::chrono::nanoseconds elapsed) noexcept {
+    return elapsed >= kPruneDrainBudget;
+}
 class OutboundRequestRetention {
 public:
+    int run_payload_pass();
     int run_request_pass();
     int run_tombstone_pass();
 };
 }
-'''
+"""
 
-GOOD_RET_CPP = '''#include "outbound_request_retention.hpp"
+GOOD_RET_CPP = """#include "outbound_request_retention.hpp"
 namespace yuzu::server::outbound {
 namespace {
 constexpr const char* kRequestTable = "outbound_request_store.request";
 constexpr const char* kTombstoneTable = "outbound_request_store.dedup_tombstone";
 constexpr const char* kMetaTable = "outbound_request_store.retention_meta";
 constexpr const char* kNowMsExpr = "(EXTRACT(EPOCH FROM now())*1000)::bigint";
+constexpr const char* kPayloadDropSetSql = "variables = ''::bytea, payload_dropped_at = now()";
 constexpr std::int64_t kBigStepFloorMs = 86'400'000;
 constexpr std::int64_t kImplausibilityBoundMs = 86'400'000;
 constexpr std::int64_t kMinPlausibleReadingMs = 946'684'800'000;
+pg::ClockGuardedPruneSpec payload_spec() {
+    return pg::ClockGuardedPruneSpec{
+        .store_label = "outbound_request_store.payload",
+        .target_table = kRequestTable,
+        .ts_column = kPayloadDroppableAtSql,
+        .now_expr = kNowMsExpr,
+        .meta_table = kMetaTable,
+        .anchor_key = "payload_prune_anchor",
+        .settled_key = "payload_prune_settled",
+        .facts_key = "payload_prune_facts",
+        .advisory_lock_key = "hashtextextended('outbound_request_store:retention_payload', 0)",
+        .retention_window = kPayloadRetentionMs,
+        .big_step_floor = kBigStepFloorMs,
+        .implausibility_bound = kImplausibilityBoundMs,
+        .min_plausible_reading = kMinPlausibleReadingMs,
+        .cap_per_pass = kPayloadDropCapPerPass,
+        .missing_anchor = pg::MissingAnchorPolicy::Decline,
+        .update_set_sql = kPayloadDropSetSql,
+    };
+}
 pg::ClockGuardedPruneSpec request_spec() {
     return pg::ClockGuardedPruneSpec{
         .store_label = "outbound_request_store.request",
@@ -886,16 +1335,23 @@ pg::ClockGuardedPruneSpec tombstone_spec() {
     };
 }
 }
+int OutboundRequestRetention::run_payload_pass() {
+    return pg::run_clock_guarded_prune(pool_, payload_spec(), kPassTimeout).deleted;
+}
 int OutboundRequestRetention::run_request_pass() {
     return pg::run_clock_guarded_prune(pool_, request_spec(), kPassTimeout).deleted;
 }
 int OutboundRequestRetention::run_tombstone_pass() {
     return pg::run_clock_guarded_prune(pool_, tombstone_spec(), kPassTimeout).deleted;
 }
+void OutboundRequestRetention::finish_request_drain() {
+    if (request_rows_deleted_.exchange(false, std::memory_order_acq_rel))
+        store_.refresh_depth_gauges();
 }
-'''
+}
+"""
 
-GOOD_SERVER_CPP = '''
+GOOD_SERVER_CPP = """
 namespace yuzu::server {
 class ServerImpl {
     preflight_runner_thread_ = std::thread([this]() {
@@ -905,14 +1361,41 @@ class ServerImpl {
                 tick % kEveryNTicks == 1) {
                 try {
                     YUZU_ASSERT_BACKGROUND_JOB("outbound_request_store.run_retention_prune");
+                    const auto payload_drain_start = std::chrono::steady_clock::now();
                     for (int d = 0; d < outbound::kPruneDrainPasses &&
-                                    !stop_requested_.load(std::memory_order_acquire); ++d) {
-                        if (outbound_request_retention_->run_request_pass() <= 0)
+                                    !stop_requested_.load(std::memory_order_acquire) &&
+                                    !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
+                                                                  payload_drain_start);
+                         ++d) {
+                        const int dropped = outbound_request_retention_->run_payload_pass();
+                        if (dropped < 0)
+                            spdlog::warn("outbound payload pass did not run");
+                        if (dropped != outbound::kPayloadDropCapPerPass)
                             break;
                     }
+                    const auto request_drain_start = std::chrono::steady_clock::now();
                     for (int d = 0; d < outbound::kPruneDrainPasses &&
-                                    !stop_requested_.load(std::memory_order_acquire); ++d) {
-                        if (outbound_request_retention_->run_tombstone_pass() <= 0)
+                                    !stop_requested_.load(std::memory_order_acquire) &&
+                                    !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
+                                                                  request_drain_start);
+                         ++d) {
+                        const int pruned = outbound_request_retention_->run_request_pass();
+                        if (pruned < 0)
+                            spdlog::warn("outbound request pass did not run");
+                        if (pruned != outbound::kRowPruneCapPerPass)
+                            break;
+                    }
+                    outbound_request_retention_->finish_request_drain();
+                    const auto tombstone_drain_start = std::chrono::steady_clock::now();
+                    for (int d = 0; d < outbound::kPruneDrainPasses &&
+                                    !stop_requested_.load(std::memory_order_acquire) &&
+                                    !outbound::drain_budget_spent(std::chrono::steady_clock::now() -
+                                                                  tombstone_drain_start);
+                         ++d) {
+                        const int pruned = outbound_request_retention_->run_tombstone_pass();
+                        if (pruned < 0)
+                            spdlog::warn("outbound tombstone pass did not run");
+                        if (pruned != outbound::kTombstonePruneCapPerPass)
                             break;
                     }
                 } catch (const std::exception& e) {
@@ -931,7 +1414,7 @@ class ServerImpl {
     }
 };
 }
-'''
+"""
 
 GOOD_OTHER = "int unrelated() { return 0; }\n"
 OTHER = SRC + "outbound_other.cpp"
@@ -944,6 +1427,17 @@ def good_srcs():
     }
 
 
+def in_spec(text, fn, old, new):
+    """`text` with `old` replaced by `new` inside the spec function `fn` only (once)."""
+    head = f"pg::ClockGuardedPruneSpec {fn}()"
+    i = text.index(head)
+    j = text.find("pg::ClockGuardedPruneSpec ", i + len(head))
+    j = len(text) if j < 0 else j
+    seg = text[i:j]
+    assert seg.count(old) == 1, (fn, old)
+    return text[:i] + seg.replace(old, new) + text[j:]
+
+
 class RealTree(unittest.TestCase):
     def test_tree_has_no_problems(self):
         self.assertEqual(problems(sources()), [])
@@ -954,7 +1448,7 @@ class RealTree(unittest.TestCase):
             self.assertIn(rel, srcs)
 
     def test_the_gate_reads_real_values(self):
-        # not vacuous: the constants and both specs resolve on the real tree
+        # not vacuous: the constants, the three specs and the frozen copies resolve on the real tree
         srcs = sources()
         defs, types = {}, {}
         for rel in (STORE_HPP, RETENTION_HPP, RETENTION_CPP):
@@ -962,10 +1456,23 @@ class RealTree(unittest.TestCase):
             defs.update(d)
             types.update(t)
         values = Values(defs, types)
-        self.assertEqual(values.named_int("kRowRetentionMs"), WINDOW_MS)
+        self.assertEqual(values.named_int("kPayloadRetentionMs"), PAYLOAD_WINDOW_MS)
+        self.assertEqual(values.named_int("kRowRetentionMs"), ROW_WINDOW_MS)
+        self.assertEqual(values.named_int("kTombstoneRetentionMs"), TOMBSTONE_WINDOW_MS)
+        self.assertEqual(values.named_int("kPayloadDropCapPerPass"), 1000)
         self.assertEqual(values.named_int("kTombstonePruneCapPerPass"), 5000)
-        self.assertEqual(len(spec_blocks(tokenize(srcs[RETENTION_CPP]))), 2)
-        self.assertIn("CASE WHEN", values.string_of(defs[PRUNABLE]))
+        blocks = spec_blocks(tokenize(srcs[RETENTION_CPP]))
+        self.assertEqual(len(blocks), 3)
+        self.assertEqual(sorted(values.string_of(b["fields"]["store_label"]) for b in blocks),
+                         sorted(SPECS))
+        self.assertEqual(nospace(values.string_of(defs[PRUNABLE])), nospace(CANON_EXPR))
+        self.assertEqual(nospace(values.string_of(defs[DROPPABLE])), nospace(CANON_PAYLOAD_EXPR))
+        self.assertEqual(nospace(values.string_of(defs["kPayloadDropSetSql"])), nospace(CANON_SET))
+        store_defs, _ = const_defs(tokenize(srcs[STORE_CPP]))
+        for frozen, live in ((FROZEN_V3, PRUNABLE), (FROZEN_V4, DROPPABLE)):
+            self.assertEqual(nospace(Values(store_defs).string_of(store_defs[frozen])),
+                             nospace(values.string_of(defs[live])))
+        self.assertIsNotNone(function_body(tokenize(srcs[STORE_CPP]), V4_FN))
 
 
 class SelfTest(unittest.TestCase):
@@ -988,6 +1495,11 @@ class SelfTest(unittest.TestCase):
     def quiet(self, rel, old, new, count=1):
         self.assertEqual(self.mutated(rel, old, new, count), [], (rel, old, new))
 
+    def spec_check(self, fn, old, new):
+        m = dict(self.good)
+        m[RETENTION_CPP] = in_spec(GOOD_RET_CPP, fn, old, new)
+        self.assertTrue(problems(m), (fn, old, new))
+
     # 1
     def test_a_handwritten_delete_is_caught(self):
         for stmt in ("DELETE FROM outbound_request_store.request WHERE id = $1",
@@ -1009,83 +1521,164 @@ class SelfTest(unittest.TestCase):
         m[SRC + "other_store.cpp"] = 'const char* k = "DELETE FROM request";\n'
         self.assertEqual(problems(m), [])  # outside the outbound_* scope
 
+    def test_a_handwritten_payload_write_is_caught(self):
+        for stmt in ("UPDATE outbound_request_store.request SET variables = ''::bytea WHERE id = $1",
+                     "UPDATE request SET variables=$1", "UPDATE request SET payload_dropped_at = now()",
+                     "UPDATE request SET state = $2, variables = ''",
+                     "UPDATE request SET updated_at = now(), Variables = ''::bytea"):
+            for rel in (OTHER, STORE_CPP, RETENTION_CPP):
+                m = dict(self.good)
+                m[rel] = self.good.get(rel, "") + f'\nconst char* kMore = "{stmt}";\n'
+                self.assertTrue(problems(m), (rel, stmt))
+        # the pinned SET text is the one literal allowed, and only in the retention file
+        m = dict(self.good)
+        m[OTHER] = f'const char* k = "{CANON_SET}";\n'
+        self.assertTrue(problems(m))
+
+    def test_reads_and_checks_of_the_payload_are_not_writes(self):
+        m = dict(self.good)
+        m[OTHER] = ('const char* k = "SELECT variables FROM request WHERE payload_dropped_at IS '
+                    'NULL";\nconst char* c = "payload_dropped_at IS NULL OR state IN (1)";\n'
+                    'const char* i = "INSERT INTO request (id, variables) VALUES ($1, $2)";\n'
+                    '// UPDATE request SET variables = 1\n')
+        self.assertEqual(problems(m), [])
+
     # 2
     def test_missing_anchor_policy(self):
         old = ".missing_anchor = pg::MissingAnchorPolicy::Decline,"
         proceed = old.replace("Decline", "Proceed")
         parts = GOOD_RET_CPP.split(old)
-        self.assertEqual(len(parts), 3)
-        for text in (parts[0] + proceed + parts[1] + old + parts[2],
-                     parts[0] + old + parts[1] + proceed + parts[2]):
+        self.assertEqual(len(parts), 4)
+        for k in range(3):  # each pass alone
+            text = "".join(parts[i] + (proceed if i == k else old) for i in range(3)) + parts[3]
             m = dict(self.good)
             m[RETENTION_CPP] = text
-            self.assertTrue(problems(m))
+            self.assertTrue(problems(m), k)
 
     def test_windows_caps_and_thresholds(self):
         rc, rh = RETENTION_CPP, RETENTION_HPP
         self.check(rc, ".retention_window = kRowRetentionMs,", ".retention_window = kTombstoneRetentionMs,")
         self.check(rc, ".retention_window = kTombstoneRetentionMs,", ".retention_window = kRowRetentionMs,")
-        self.check(rc, ".retention_window = kRowRetentionMs,", ".retention_window = 2'592'000'000,")
-        self.check(rh, "kRowRetention{std::chrono::hours{24 * 30}}", "kRowRetention{std::chrono::hours{24}}")
+        self.check(rc, ".retention_window = kPayloadRetentionMs,", ".retention_window = kRowRetentionMs,")
+        self.check(rc, ".retention_window = kRowRetentionMs,", ".retention_window = kPayloadRetentionMs,")
+        self.check(rc, ".retention_window = kRowRetentionMs,", ".retention_window = 15'552'000'000,")
+        self.check(rc, ".retention_window = kPayloadRetentionMs,", ".retention_window = 2'592'000'000,")
+        self.check(rh, "kPayloadRetention{std::chrono::hours{24 * 30}}",
+                   "kPayloadRetention{std::chrono::hours{24}}")
+        self.check(rh, "kRowRetention{std::chrono::hours{24 * 180}}",
+                   "kRowRetention{std::chrono::hours{24 * 30}}")
+        self.check(rh, "kRowRetention{std::chrono::hours{24 * 180}}",
+                   "kRowRetention{std::chrono::hours{24 * 179}}")
         self.check(rh, "kTombstoneRetention{std::chrono::hours{24 * 30}}",
                    "kTombstoneRetention{std::chrono::hours{24 * 29}}")
         self.check(rh, "kRowRetentionMs = kRowRetention.count()", "kRowRetentionMs = 86'400'000")
         self.check(rc, ".cap_per_pass = kRowPruneCapPerPass,", ".cap_per_pass = 1000,")
+        self.check(rc, ".cap_per_pass = kPayloadDropCapPerPass,", ".cap_per_pass = kRowPruneCapPerPass,")
         self.check(rc, ".cap_per_pass = kTombstonePruneCapPerPass,", ".cap_per_pass = kRowPruneCapPerPass,")
         self.check(rh, "kRowPruneCapPerPass = 1000", "kRowPruneCapPerPass = 100000")
+        self.check(rh, "kPayloadDropCapPerPass = 1000", "kPayloadDropCapPerPass = 5000")
         self.check(rc, "kImplausibilityBoundMs = 86'400'000", "kImplausibilityBoundMs = 7 * 86'400'000")
         self.check(rc, "kBigStepFloorMs = 86'400'000", "kBigStepFloorMs = 2'592'000'000")
         self.check(rc, "kMinPlausibleReadingMs = 946'684'800'000", "kMinPlausibleReadingMs = 0")
-        self.check(rh, "kPruneDrainPasses = 12", "kPruneDrainPasses = 120")
+        self.check(rh, "kPruneDrainPasses = 240", "kPruneDrainPasses = 12")
+        self.check(rh, "kPruneDrainPasses = 240", "kPruneDrainPasses = 2400")
+        self.check(rh, "kPruneDrainBudget{std::chrono::minutes{5}}",
+                   "kPruneDrainBudget{std::chrono::hours{5}}")
+        self.check(rh, "kPayloadOverdueAfter{std::chrono::hours{24 * 31}}",
+                   "kPayloadOverdueAfter{std::chrono::hours{24 * 30}}")
 
     def test_each_pass_alone_is_pinned(self):
-        rc = RETENTION_CPP
-        text = GOOD_RET_CPP
-        i = text.index("pg::ClockGuardedPruneSpec tombstone_spec()")
-        for old, new in ((".big_step_floor = kBigStepFloorMs,", ".big_step_floor = kRowRetentionMs,"),
-                         (".implausibility_bound = kImplausibilityBoundMs,",
-                          ".implausibility_bound = kRowRetentionMs,"),
-                         (".retention_window = kTombstoneRetentionMs,", ".retention_window = kRowRetentionMs,")):
-            m = dict(self.good)
-            m[rc] = text[:i] + text[i:].replace(old, new)
-            self.assertTrue(problems(m), old)
-            if old.startswith(".retention_window"):
-                continue
-            m[rc] = text[:i].replace(old, new) + text[i:]
-            self.assertTrue(problems(m), old)
+        for fn in ("payload_spec", "request_spec", "tombstone_spec"):
+            for old, new in ((".big_step_floor = kBigStepFloorMs,", ".big_step_floor = kRowRetentionMs,"),
+                             (".implausibility_bound = kImplausibilityBoundMs,",
+                              ".implausibility_bound = kRowRetentionMs,"),
+                             (".min_plausible_reading = kMinPlausibleReadingMs,",
+                              ".min_plausible_reading = 0,"),
+                             (".now_expr = kNowMsExpr,", '.now_expr = "now()",')):
+                self.spec_check(fn, old, new)
 
     def test_keys_and_locks(self):
         rc = RETENTION_CPP
         self.check(rc, '.anchor_key = "tombstone_prune_anchor"', '.anchor_key = "request_prune_anchor"')
+        self.check(rc, '.anchor_key = "payload_prune_anchor"', '.anchor_key = "request_prune_anchor"')
         self.check(rc, '.facts_key = "request_prune_facts"', '.facts_key = "request_prune_settled"')
+        self.check(rc, '.facts_key = "payload_prune_facts"', '.facts_key = "payload_prune_settled"')
         self.check(rc, '.settled_key = "tombstone_prune_settled"', '.settled_key = "tombstone_prune_other"')
         self.check(rc, "retention_tombstone", "retention_request")
+        self.check(rc, "retention_payload", "retention_request")
+        self.check(rc, "retention_payload", "retention_tombstone")
         self.check(rc, "outbound_request_store:retention_request", "outbound_request_store:enqueue")
+        self.check(rc, "outbound_request_store:retention_payload", "outbound_request_store:claim")
         self.check(rc, "outbound_request_store:retention_tombstone", "outbound_request_store:claim")
         self.check(rc, 'kMetaTable = "outbound_request_store.retention_meta"',
                    'kMetaTable = "outbound_request_store.other_meta"')
+
+    def test_targets_and_labels(self):
+        rc = RETENTION_CPP
+        self.check(rc, ".target_table = kTombstoneTable,", ".target_table = kRequestTable,")
+        self.spec_check("payload_spec", ".target_table = kRequestTable,", ".target_table = kTombstoneTable,")
+        self.spec_check("request_spec", ".target_table = kRequestTable,", ".target_table = kTombstoneTable,")
+        self.spec_check("payload_spec", '.store_label = "outbound_request_store.payload",',
+                        '.store_label = "outbound_request_store.request",')
 
     def test_clock_and_hooks(self):
         rc = RETENTION_CPP
         self.check(rc, '"(EXTRACT(EPOCH FROM now())*1000)::bigint"', '"(EXTRACT(EPOCH FROM now()))::bigint"')
         self.check(rc, '"(EXTRACT(EPOCH FROM now())*1000)::bigint"', '"1000000"')
-        tail = ".missing_anchor = pg::MissingAnchorPolicy::Decline,\n    };\n}\n}\nint "
-        self.assertEqual(GOOD_RET_CPP.count(tail), 1)
-        for extra in (".after_delete_sql = \"DELETE FROM x WHERE a < $1\",",
-                      ".every_pass_sql = \"UPDATE x SET y = $1\",", ".cutoff_align = 5,",
-                      ".lock_timeout_ms = 100,"):
-            self.check(rc, tail, extra + "\n        " + tail)
-        for extra in (".cutoff_align = 0,", ".lock_timeout_ms = 0,", '.after_delete_sql = "",'):
-            self.quiet(rc, tail, extra + "\n        " + tail)
+        for fn in ("payload_spec", "request_spec", "tombstone_spec"):
+            tail = ".missing_anchor = pg::MissingAnchorPolicy::Decline,"
+            for extra in (".after_delete_sql = \"DELETE FROM x WHERE a < $1\",",
+                          ".every_pass_sql = \"UPDATE x SET y = $1\",", ".cutoff_align = 5,",
+                          ".lock_timeout_ms = 100,"):
+                self.spec_check(fn, tail, tail + "\n        " + extra)
+            for extra in (".cutoff_align = 0,", ".lock_timeout_ms = 0,", '.after_delete_sql = "",'):
+                m = dict(self.good)
+                m[rc] = in_spec(GOOD_RET_CPP, fn, tail, tail + "\n        " + extra)
+                self.assertEqual(problems(m), [], (fn, extra))
         self.check(rc, '.ts_column = "pruned_at_ms",', '.ts_column = "created_at_ms",')
         self.check(rc, ".ts_column = kPrunableAtSql,", '.ts_column = "updated_at",')
-        self.check(rc, ".target_table = kTombstoneTable,", ".target_table = kRequestTable,")
+        self.check(rc, ".ts_column = kPrunableAtSql,", ".ts_column = kPayloadDroppableAtSql,")
+        self.check(rc, ".ts_column = kPayloadDroppableAtSql,", ".ts_column = kPrunableAtSql,")
+        self.check(rc, ".ts_column = kPayloadDroppableAtSql,", '.ts_column = "updated_at",')
+
+    def test_update_mode_is_the_payload_pass_alone(self):
+        rc = RETENTION_CPP
+        # the payload pass without its SET, with another SET, with the SET touching updated_at
+        self.check(rc, "        .update_set_sql = kPayloadDropSetSql,\n", "")
+        self.check(rc, "        .update_set_sql = kPayloadDropSetSql,\n", "        .update_set_sql = {},\n")
+        self.check(rc, "variables = ''::bytea, payload_dropped_at = now()",
+                   "variables = ''::bytea, payload_dropped_at = now(), updated_at = now()")
+        self.check(rc, "variables = ''::bytea, payload_dropped_at = now()",
+                   "payload_dropped_at = now()")
+        self.check(rc, "variables = ''::bytea, payload_dropped_at = now()",
+                   "variables = ''::bytea, payload_dropped_at = now(), caller_key = NULL")
+        self.check(rc, "variables = ''::bytea, payload_dropped_at = now()",
+                   "variables = ''::bytea")
+        self.check(rc, "variables = ''::bytea, payload_dropped_at = now()",
+                   "variables = NULL, payload_dropped_at = now()")
+        # the other two passes with any update_set_sql: their DELETE would become an UPDATE
+        for fn in ("request_spec", "tombstone_spec"):
+            tail = ".missing_anchor = pg::MissingAnchorPolicy::Decline,"
+            for extra in (".update_set_sql = kPayloadDropSetSql,",
+                          '.update_set_sql = "payload_dropped_at = now()",',
+                          ".update_set_sql = kSomethingElse,"):
+                self.spec_check(fn, tail, tail + "\n        " + extra)
+            m = dict(self.good)
+            m[rc] = in_spec(GOOD_RET_CPP, fn, tail, tail + '\n        .update_set_sql = "",')
+            self.assertEqual(problems(m), [], fn)
 
     def test_spec_shape(self):
         rc = RETENTION_CPP
         self.check(rc, '.store_label = "outbound_request_store.request",', '"outbound_request_store.request",')
-        m = dict(self.good)
-        m[rc] = GOOD_RET_CPP + 'pg::ClockGuardedPruneSpec third{ .target_table = "x" };\n'
+        for extra in ('pg::ClockGuardedPruneSpec third{ .target_table = "x" };\n',
+                      "pg::ClockGuardedPruneSpec fourth{ .store_label = \"outbound_request_store.fourth\" };\n"):
+            m = dict(self.good)
+            m[rc] = GOOD_RET_CPP + extra
+            self.assertTrue(problems(m), extra)
+        m = dict(self.good)  # a pass removed
+        i = GOOD_RET_CPP.index("pg::ClockGuardedPruneSpec payload_spec()")
+        j = GOOD_RET_CPP.index("pg::ClockGuardedPruneSpec request_spec()")
+        m[rc] = GOOD_RET_CPP[:i] + GOOD_RET_CPP[j:]
         self.assertTrue(problems(m))
         m[rc] = GOOD_RET_CPP.replace("pg::run_clock_guarded_prune(", "other::run(")
         self.assertTrue(problems(m))
@@ -1102,41 +1695,125 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(problems(m), [])
 
     # 3
-    def test_the_expression(self):
+    def test_the_prune_expression(self):
         sh = STORE_HPP
         self.check(sh, "state IN ('delivered','dead','cancelled','expired','abandoned') \"\n    \"AND NOT audit_owed",
                    "true \"\n    \"AND NOT audit_owed")
-        self.check(sh, "'dead',", "")
-        self.check(sh, "'abandoned')", "'abandoned','pending')")
+        self.check(sh, "'dead',", "", 2)
+        self.check(sh, "'abandoned')", "'abandoned','pending')", 2)
         self.check(sh, "AND NOT audit_owed ", "")
         self.check(sh, "AND NOT submit_audit_owed ", "")
-        self.check(sh, "updated_at AT TIME ZONE", "created_at AT TIME ZONE")
-        self.check(sh, "* 1000)::bigint END", "* 1)::bigint END")
+        self.check(sh, "updated_at AT TIME ZONE", "created_at AT TIME ZONE", 2)
+        self.check(sh, "* 1000)::bigint END", "* 1)::bigint END", 2)
 
-    def test_the_index_is_built_from_the_expression(self):
+    def test_the_payload_expression(self):
+        sh = STORE_HPP
+        m = dict(self.good)
+        text = GOOD_STORE_HPP
+        i = text.index("kPayloadDroppableAtSql")
+
+        def edit(old, new):
+            seg = text[i:]
+            self.assertEqual(seg.count(old), 1, old)
+            m[sh] = text[:i] + seg.replace(old, new)
+            self.assertTrue(problems(m), (old, new))
+        edit("state IN ('delivered','dead','cancelled','expired','abandoned') \"\n    \"AND payload",
+             "true \"\n    \"AND payload")
+        edit("'dead',", "")
+        edit("'abandoned')", "'abandoned','pending')")
+        edit("AND payload_dropped_at IS NULL ", "")  # a dropped request would be selected again
+        edit("AND payload_dropped_at IS NULL ", "AND NOT audit_owed ")
+        edit("AND payload_dropped_at IS NULL ", "AND payload_dropped_at IS NULL AND NOT audit_owed ")
+        edit("AND payload_dropped_at IS NULL ", "AND payload_dropped_at IS NULL AND NOT submit_audit_owed ")
+        edit("updated_at AT TIME ZONE", "created_at AT TIME ZONE")
+        edit("* 1000)::bigint END", "* 1)::bigint END")
+        edit("payload_dropped_at IS NULL", "payload_dropped_at IS NOT NULL")
+
+    def test_the_index_is_built_from_the_frozen_copy(self):
         sc = STORE_CPP
-        self.check(sc, '")) WHERE (" + prunable +\n           ") IS NOT NULL;"', '"))" +\n           ";"')
-        self.check(sc, '")) WHERE ("', '")) WHERE (state = \'delivered\' OR "')
-        self.check(sc, "request_prune_idx", "request_old_idx")
-        self.check(sc, "const std::string prunable{kPrunableAtSql};", "const std::string prunable{\"true\"};")
-        self.check(sc, "std::string migration_v3_sql()", "std::string migration_v4_sql()")
+
+        def in_fn(fn, old, new, text=GOOD_STORE_CPP):
+            i = text.index(f"std::string {fn}()")
+            j = text.find("\nstd::string ", i + 1)
+            j = j if j >= 0 else text.index("\nconstexpr const char* kKeyLookupSql")
+            seg = text[i:j]
+            self.assertEqual(seg.count(old), 1, (fn, old))
+            return text[:i] + seg.replace(old, new) + text[j:]
+
+        for fn, frozen, live, idx, alias in (
+                ("migration_v3_sql", FROZEN_V3, PRUNABLE, "request_prune_idx", "prunable"),
+                ("migration_v4_sql", FROZEN_V4, DROPPABLE, "request_payload_drop_idx", "droppable")):
+            edits = (
+                # the index loses its partial predicate, or half of it
+                (") IS NOT NULL;", ");"),
+                ('")) WHERE ("', '")) WHERE (state = \'delivered\' OR "'),
+                # its name moves
+                (idx + " ON", idx.replace("_idx", "_old_idx") + " ON"),
+                # it is built from the live constant, from nothing, or beside it
+                (f"const std::string {alias}{{{frozen}}};", f"const std::string {alias}{{{live}}};"),
+                (f"const std::string {alias}{{{frozen}}};", f'const std::string {alias}{{"true"}};'),
+                (f"const std::string {alias}{{{frozen}}};",
+                 f"const std::string {alias}{{{frozen}}}; auto live = {live};"),
+            )
+            for old, new in edits:
+                m = dict(self.good)
+                m[sc] = in_fn(fn, old, new)
+                self.assertTrue(problems(m), (fn, old, new))
+            m = dict(self.good)  # the migration function itself gone
+            m[sc] = GOOD_STORE_CPP.replace(f"std::string {fn}()", f"std::string {fn}_gone()")
+            self.assertTrue(problems(m), fn)
+        # the frozen copy drifting from the constant (until a new migration recreates the index)
+        for frozen, old, new in (
+                (FROZEN_V3, "AND NOT audit_owed AND NOT submit_audit_owed ", "AND NOT audit_owed "),
+                (FROZEN_V4, "AND payload_dropped_at IS NULL \"", "AND payload_dropped_at IS NULL AND true \"")):
+            text = GOOD_STORE_CPP
+            i = text.index(f"std::string_view {frozen} =")
+            seg = text[i:]
+            self.assertEqual(seg.count(old) >= 1, True)
+            m = dict(self.good)
+            m[sc] = text[:i] + seg.replace(old, new, 1)
+            self.assertTrue(problems(m), frozen)
         # the constant named directly instead of through a local copy is read too
         m = dict(self.good)
-        m[sc] = self.good[sc].replace("const std::string prunable{kPrunableAtSql};\n", "") \
-            .replace("prunable", "kPrunableAtSql")
+        m[sc] = GOOD_STORE_CPP.replace("const std::string prunable{kFrozenPrunableAtSqlV3};\n", "") \
+            .replace("prunable", "kFrozenPrunableAtSqlV3")
         self.assertEqual(problems(m), [])
-        # the expression written out in the migration instead of named: not the constant
-        m[sc] = self.good[sc].replace("const std::string prunable{kPrunableAtSql};",
-                                      'const std::string prunable{"' + CANON_EXPR + '"};')
+        # the expression written out in the migration instead of named: not the frozen constant
+        m[sc] = GOOD_STORE_CPP.replace("const std::string prunable{kFrozenPrunableAtSqlV3};",
+                                       'const std::string prunable{"' + CANON_EXPR + '"};')
         self.assertTrue(problems(m))
+
+    def test_migration_four_adds_the_column_and_the_check(self):
+        sc = STORE_CPP
+        add_col = "ALTER TABLE request ADD COLUMN payload_dropped_at TIMESTAMPTZ;"
+        self.check(sc, add_col, "")
+        self.check(sc, "ADD COLUMN payload_dropped_at TIMESTAMPTZ", "ADD COLUMN payload_dropped_at TEXT")
+        self.check(sc, "request_payload_drop_needs_end", "request_payload_drop_ok")
+        self.check(sc, '"ALTER TABLE request ADD CONSTRAINT request_payload_drop_needs_end CHECK "\n'
+                       '           "(payload_dropped_at IS NULL OR state IN "\n'
+                       '           "(\'delivered\',\'dead\',\'cancelled\',\'expired\',\'abandoned\'));";',
+                   '"";')
+        self.check(sc, "(payload_dropped_at IS NULL OR state IN ", "(state IN ")
+        self.check(sc, "(payload_dropped_at IS NULL OR state IN \"\n           \"('delivered','dead',",
+                   "(payload_dropped_at IS NULL OR state IN \"\n           \"('delivered',")
+        self.check(sc, "('delivered','dead','cancelled','expired','abandoned'));\";",
+                   "('delivered','dead','cancelled','expired','abandoned','pending'));\";")
 
     # 4
     def test_the_dedup_limit_tie(self):
         rh = RETENTION_HPP
         self.check(rh, "static_assert(kTombstoneRetention >= kMaxDedupWindow);", "static_assert(true);")
         self.check(rh, "kTombstoneRetention >= kMaxDedupWindow", "kTombstoneRetention <= kMaxDedupWindow")
-        self.check(rh, "static_assert(", "// static_assert(")
+        self.check(rh, "static_assert(kTombstoneRetention >= kMaxDedupWindow);",
+                   "// static_assert(kTombstoneRetention >= kMaxDedupWindow);")
         self.quiet(rh, "kTombstoneRetention >= kMaxDedupWindow", "kMaxDedupWindow <= kTombstoneRetention")
+
+    def test_the_payload_is_dropped_no_later_than_the_row_is_deleted(self):
+        rh = RETENTION_HPP
+        self.check(rh, "static_assert(kRowRetention >= kPayloadRetention);", "static_assert(true);")
+        self.check(rh, "kRowRetention >= kPayloadRetention", "kRowRetention <= kPayloadRetention")
+        self.check(rh, "static_assert(kRowRetention >= kPayloadRetention);", "")
+        self.quiet(rh, "kRowRetention >= kPayloadRetention", "kPayloadRetention <= kRowRetention")
 
     # 5
     def test_the_job_block(self):
@@ -1148,14 +1825,191 @@ class SelfTest(unittest.TestCase):
         m = dict(self.good)  # every stop check gone
         m[ss] = GOOD_SERVER_CPP.replace("!stop_requested_.load(std::memory_order_acquire)", "true")
         self.assertTrue(problems(m))
-        m[ss] = GOOD_SERVER_CPP.replace(  # only the loop checks gone: the gate still stands
-            "&&\n                                    !stop_requested_.load(std::memory_order_acquire); ++d)",
-            "; ++d)")
-        self.assertEqual(problems(m), [])
+        m[ss] = GOOD_SERVER_CPP.replace(  # the loops' own stop checks gone: the loop shape is pinned
+            "!stop_requested_.load(std::memory_order_acquire) &&\n"
+            "                                    !outbound::drain_budget_spent",
+            "!outbound::drain_budget_spent")
+        self.assertTrue(problems(m))
         self.check(ss, "} catch (const std::exception& e) {",
                    "} catch (const std::exception& e) {\n outbound_request_retention_->run_request_pass();")
-        self.check(ss, "outbound_request_retention_->run_tombstone_pass() <= 0", "true")
+        self.check(ss, "} catch (const std::exception& e) {",
+                   "} catch (const std::exception& e) {\n outbound_request_retention_->run_payload_pass();")
+        self.check(ss, "if (pruned != outbound::kTombstonePruneCapPerPass)", "if (true)")
+        self.check(ss, "if (dropped != outbound::kPayloadDropCapPerPass)", "if (true)")
         self.check(ss, "preflight_runner_thread_ = std::thread(", "other_thread_ = std::thread(")
+
+    # 5 (the drain loops)
+    def test_each_drain_loop_is_pinned(self):
+        ss = SERVER_CPP
+        for name, cap in (("payload", "kPayloadDropCapPerPass"), ("request", "kRowPruneCapPerPass"),
+                          ("tombstone", "kTombstonePruneCapPerPass")):
+            start = f"{name}_drain_start"
+            budget = (f"&&\n                                    !outbound::drain_budget_spent("
+                      f"std::chrono::steady_clock::now() -\n"
+                      f"                                                                  {start})")
+            self.assertEqual(GOOD_SERVER_CPP.count(budget), 1, name)
+            self.check(ss, budget, "")  # the budget check removed
+            self.check(ss, budget, "&& true")
+            self.check(ss, "std::chrono::steady_clock::now() -\n"
+                       f"                                                                  {start}",
+                       f"std::chrono::nanoseconds{{0}} - {start}")  # no clock read in the test
+            self.check(ss, f"const auto {start} = std::chrono::steady_clock::now();",
+                       f"const auto {start} = 0;")  # a start that is not a clock reading
+            self.check(ss, f"const auto {start} = std::chrono::steady_clock::now();", "")
+            var = {"payload": "dropped", "request": "pruned", "tombstone": "pruned"}[name]
+            cond = f"if ({var} != outbound::{cap})"
+            self.check(ss, cond, f"if ({var} <= 0)")
+            self.check(ss, cond, f"if ({var} != 1000)")
+            # the break pinned to its own result and cap (the loop's one `break`)
+            self.check(ss, cond, f"if ({var} == outbound::{cap})")  # != turned into ==
+            self.check(ss, cond, f"if ({var} >= outbound::{cap})")
+            self.check(ss, cond, f"if ({var} != outbound::kPruneDrainPasses)")  # another constant
+            self.check(ss, cond, f"if (!{var})")
+            self.check(ss, cond, f"if (outbound::{cap} != {var})")  # reversed operands
+            self.check(ss, cond, f"if (dropped_other != outbound::{cap})")  # not its own result
+            self.check(ss, f"{cond}\n                            break;", "")  # no break at all
+            self.check(ss, f"{cond}\n                            break;", "break;")  # unconditional
+            self.check(ss, f"{cond}\n                            break;",
+                       f"{cond}\n                            break;\n                        if (true)\n"
+                       "                            break;")  # a second break
+            self.check(ss, f"{cond}\n                            break;",
+                       f"{cond} {{ }}\n                        break;")  # the condition guards nothing
+            # every other loop's cap is wrong for this loop
+            for other_name, other_cap in (("payload", "kPayloadDropCapPerPass"),
+                                          ("request", "kRowPruneCapPerPass"),
+                                          ("tombstone", "kTombstonePruneCapPerPass")):
+                if other_cap != cap:
+                    self.check(ss, cond, f"if ({var} != outbound::{other_cap})")
+        # the budget before the stop request
+        m = dict(self.good)
+        m[ss] = GOOD_SERVER_CPP.replace(
+            "!stop_requested_.load(std::memory_order_acquire) &&\n"
+            "                                    !outbound::drain_budget_spent(std::chrono::steady_clock::now() -\n"
+            "                                                                  payload_drain_start)",
+            "!outbound::drain_budget_spent(std::chrono::steady_clock::now() -\n"
+            "                                                                  payload_drain_start) &&\n"
+            "                                    !stop_requested_.load(std::memory_order_acquire)")
+        self.assertNotEqual(m[ss], GOOD_SERVER_CPP)
+        self.assertTrue(problems(m))
+        m[ss] = GOOD_SERVER_CPP.replace("d < outbound::kPruneDrainPasses &&", "d < 1000 &&", 1)
+        self.assertTrue(problems(m))
+
+    def test_each_drain_loop_header_pins_its_operators_and_its_increment(self):
+        ss = SERVER_CPP
+        text = GOOD_SERVER_CPP
+        stop = "!stop_requested_.load(std::memory_order_acquire)"
+        heads = [m.start() for m in re.finditer(r"for \(int d = 0; ", text)]
+        self.assertEqual(len(heads), 3)
+        edits = (
+            ("d < outbound::kPruneDrainPasses", "d > outbound::kPruneDrainPasses"),
+            ("d < outbound::kPruneDrainPasses", "d <= outbound::kPruneDrainPasses"),
+            ("d < outbound::kPruneDrainPasses &&\n                                    " + stop,
+             "d < outbound::kPruneDrainPasses ||\n                                    " + stop),
+            (stop + " &&", stop[1:] + " &&"),  # the `!` of the stop check gone
+            ("++d) {", ") {"),  # no increment
+            ("++d) {", "d++) {"),
+            ("for (int d = 0; ", "for (int d = 100000; "),
+            ("for (int d = 0; ", "for (int d = 1; "),
+            ("for (int d = 0; ", "for (long d = 0; "),
+        )
+        for old, new in edits:
+            for n, head in enumerate(heads):
+                end = text.index("{", head)
+                segment = text[head:end + 1]
+                self.assertEqual(segment.count(old.split("\n")[0]), 1, (n, old))
+                if old not in segment:
+                    self.fail(f"{old!r} not in loop {n}")
+                m = dict(self.good)
+                m[ss] = text[:head] + segment.replace(old, new) + text[end + 1:]
+                self.assertNotEqual(m[ss], text)
+                self.assertTrue(problems(m), (n, old, new))
+        # the one without `!` on the budget check
+        m = dict(self.good)
+        m[ss] = text.replace("&&\n                                    !outbound::drain_budget_spent",
+                             "&&\n                                    outbound::drain_budget_spent", 1)
+        self.assertNotEqual(m[ss], text)
+        self.assertTrue(problems(m))
+        # the unchanged text, and a loop counter with another name, stay clean
+        self.assertEqual(problems(self.good), [])
+        m = dict(self.good)
+        loop = text[heads[0]:text.index("{", heads[0]) + 1]
+        m[ss] = text.replace(loop, loop.replace("int d = 0", "int drain = 0")
+                             .replace("d < outbound", "drain < outbound").replace("++d", "++drain"))
+        self.assertNotEqual(m[ss], text)
+        self.assertEqual(problems(m), [])
+
+    def test_the_break_may_test_the_call_itself(self):
+        # a loop whose break tests the pass call in the condition is the same loop
+        ss = SERVER_CPP
+        text = GOOD_SERVER_CPP.replace(
+            "const int dropped = outbound_request_retention_->run_payload_pass();\n"
+            "                        if (dropped < 0)\n"
+            '                            spdlog::warn("outbound payload pass did not run");\n'
+            "                        if (dropped != outbound::kPayloadDropCapPerPass)",
+            "if (outbound_request_retention_->run_payload_pass() != outbound::kPayloadDropCapPerPass)")
+        self.assertNotEqual(text, GOOD_SERVER_CPP)
+        m = dict(self.good)
+        m[ss] = text
+        self.assertEqual(problems(m), [])
+        m[ss] = text.replace("run_payload_pass() != outbound::kPayloadDropCapPerPass",
+                             "run_payload_pass() == outbound::kPayloadDropCapPerPass")
+        self.assertTrue(problems(m))
+
+    def test_the_request_drain_ends_with_one_gauge_read(self):
+        ss = SERVER_CPP
+        call = "                    outbound_request_retention_->finish_request_drain();\n"
+        self.assertEqual(GOOD_SERVER_CPP.count(call), 1)
+        self.check(ss, call, "")  # never called
+        self.check(ss, call, call + call)  # called twice
+        # called inside the loop (after each statement), before the loop's closing brace
+        m = dict(self.good)
+        text = GOOD_SERVER_CPP.replace(call, "")
+        brk = "if (pruned != outbound::kRowPruneCapPerPass)\n                            break;\n"
+        self.assertEqual(text.count(brk), 1)
+        m[ss] = text.replace(brk, brk + "outbound_request_retention_->finish_request_drain();\n")
+        self.assertTrue(problems(m))
+        # called after the tombstone drain instead
+        m[ss] = text.replace(
+            "                } catch (const std::exception& e) {",
+            call + "                } catch (const std::exception& e) {")
+        self.assertTrue(problems(m))
+
+    def test_the_gauges_are_read_in_finish_request_drain_only(self):
+        rc = RETENTION_CPP
+        read = "store_.refresh_depth_gauges();"
+        self.check(rc, read, "")  # finish_request_drain reads nothing
+        # a pass that reads the gauges itself (after each statement of a drain)
+        self.check(rc, "return pg::run_clock_guarded_prune(pool_, request_spec(), kPassTimeout).deleted;",
+                   "store_.refresh_depth_gauges();\n    return pg::run_clock_guarded_prune(pool_, "
+                   "request_spec(), kPassTimeout).deleted;")
+        self.check(rc, "void OutboundRequestRetention::finish_request_drain() {",
+                   "void OutboundRequestRetention::other() {")  # the function is gone
+
+    def test_the_budget_test_and_the_overdue_count(self):
+        rh = RETENTION_HPP
+        self.check(rh, "return elapsed >= kPruneDrainBudget;", "return false;")
+        self.check(rh, "return elapsed >= kPruneDrainBudget;", "return elapsed >= std::chrono::hours{5};")
+        sc = STORE_CPP
+        self.check(sc, "octet_length(variables) > 0", "true")
+        self.check(sc, "octet_length(variables) > 0", "octet_length(variables) >= 0")
+        self.check(sc, ") IS NOT NULL AND (", ") AND (")
+        self.check(sc, "const std::string expr{kPayloadDroppableAtSql};", 'const std::string expr{"state = 1"};')
+        self.check(sc, "std::to_string(kPayloadOverdueAfterMs)", "std::to_string(0)")
+        self.check(sc, "- $1::bigint", "- 0::bigint")
+
+    def test_the_drain_order(self):
+        ss = SERVER_CPP
+        names = ("payload", "request", "tombstone")
+        for order in ((1, 0, 2), (0, 2, 1), (2, 1, 0), (1, 2, 0), (2, 0, 1)):
+            text = GOOD_SERVER_CPP
+            for slot, k in enumerate(order):  # rename the three calls through placeholders
+                text = text.replace(f"run_{names[slot]}_pass()", f"run_@{names[k]}@_pass()", 1)
+            m = dict(self.good)
+            m[ss] = text.replace("@", "")
+            self.assertTrue(problems(m), order)
+        m = dict(self.good)  # the payload drain missing
+        m[ss] = GOOD_SERVER_CPP.replace("run_payload_pass()", "run_request_pass()")
+        self.assertTrue(problems(m))
 
     def test_the_reset_order(self):
         ss = SERVER_CPP
@@ -1167,11 +2021,12 @@ class SelfTest(unittest.TestCase):
                    "        outbound_request_retention_.reset();\n        if (preflight_runner_thread_.joinable()) {\n            preflight_runner_thread_.join();\n        }\n        outbound_enqueue_service_.reset();")
 
     def test_no_other_caller(self):
-        m = dict(self.good)
-        m[SRC + "other_service.cpp"] = "void f(Retention& r) { r.run_request_pass(); }\n"
-        self.assertTrue(problems(m))
-        m[SRC + "other_service.cpp"] = "// r.run_request_pass();\n"
-        self.assertEqual(problems(m), [])
+        for call in ("run_request_pass", "run_payload_pass", "run_tombstone_pass"):
+            m = dict(self.good)
+            m[SRC + "other_service.cpp"] = f"void f(Retention& r) {{ r.{call}(); }}\n"
+            self.assertTrue(problems(m), call)
+            m[SRC + "other_service.cpp"] = f"// r.{call}();\n"
+            self.assertEqual(problems(m), [])
 
     # 6
     def test_the_lookup_is_one_statement(self):
