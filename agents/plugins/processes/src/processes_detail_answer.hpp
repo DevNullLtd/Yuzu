@@ -43,6 +43,22 @@ struct NameFact {
     bool no_image{false};
 };
 
+/// `image` kept only when the pid still names the process that was listed: `now` is a read of that pid after
+/// the image was resolved, and its start token must equal the one the row was read with. A read that did not
+/// answer, a row with no token, or another token is no answer (an empty fact), never a verdict on the listed
+/// process.
+[[nodiscard]] inline ImageFact image_of_listed_process(ImageFact image,
+                                                       std::optional<std::uint64_t> listed_token,
+                                                       const yuzu::shared::ProcessDetailList& now,
+                                                       std::uint32_t pid) {
+    if (!listed_token)
+        return {};
+    for (const yuzu::shared::ProcessDetail& row : now.rows)
+        if (row.pid == pid)
+            return row.start_token && *row.start_token == *listed_token ? std::move(image) : ImageFact{};
+    return {};
+}
+
 namespace detail {
 
 /// No name, no parent and no start time or token: a listed pid whose identity was not read.

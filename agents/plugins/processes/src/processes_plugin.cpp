@@ -629,8 +629,8 @@ void resolve_user_filter(yuzu::processes::Filters& filters) {
 
 // The image behind one row of the detail listing, asked for only to name a process whose name is
 // cut. `start_token` is the start time the row was read with: on Linux it is the stat start time,
-// and an image read for another start time is no answer. macOS has no start time to compare, and a
-// recycled pid is told by its image name not starting with the kept name.
+// and an image read for another start time is no answer. On macOS the start stamp is read again after the
+// image, through agent core's bounded detail read, and a pid that no longer has the row's token is no answer.
 yuzu::processes::ImageFact detail_row_image(std::uint32_t pid,
                                             [[maybe_unused]] std::optional<std::uint64_t> start_token) {
     yuzu::shared::ProcAccessTally tally; // the refusal is the row's filter being unevaluated
@@ -644,6 +644,12 @@ yuzu::processes::ImageFact detail_row_image(std::uint32_t pid,
     if (read_start_ticks(pid) != start_token)
         return {};
     return {std::move(path), false};
+#elif defined(__APPLE__)
+    yuzu::processes::ImageFact image{resolve_exe_path(pid, tally), false};
+    const auto now = yuzu::agent::read_process_details(pid, yuzu::agent::kProcessDetailDeadline);
+    if (now.status != yuzu::agent::BoundedStatus::Completed)
+        return {};
+    return yuzu::processes::image_of_listed_process(std::move(image), start_token, now.list, pid);
 #else
     return {resolve_exe_path(pid, tally), false};
 #endif

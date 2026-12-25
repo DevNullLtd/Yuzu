@@ -57,6 +57,26 @@ AccountName unnamed(AccountNameCause cause) {
     return out;
 }
 
+TEST_CASE("detail: an image is kept only for the process that was listed", "[processes][agent]") {
+    const auto row = [](std::uint32_t pid, yuzu::shared::Field<std::uint64_t> token) {
+        yuzu::shared::ProcessDetail r;
+        r.pid = pid;
+        r.start_token = token;
+        return r;
+    };
+    ProcessDetailList now;
+    now.rows.push_back(row(7, std::uint64_t{500}));
+    const pd::ImageFact image{"/usr/bin/tool", false};
+    CHECK(pd::image_of_listed_process(image, 500, now, 7).path == "/usr/bin/tool");
+    CHECK(pd::image_of_listed_process(image, 501, now, 7).path.empty()); // the pid was recycled
+    CHECK(pd::image_of_listed_process(image, std::nullopt, now, 7).path.empty());
+    CHECK(pd::image_of_listed_process(image, 500, now, 8).path.empty()); // no such row now
+    now.rows[0].start_token = std::unexpected(yuzu::shared::FieldCause::exited);
+    CHECK(pd::image_of_listed_process(image, 500, now, 7).path.empty());
+    // A kernel-thread style fact is dropped the same way.
+    CHECK_FALSE(pd::image_of_listed_process({"", true}, 501, now, 7).no_image);
+}
+
 /// A lookup that finds no image: what a row's name is cannot be read beyond its kept form.
 pd::ImageFact no_image_read(std::uint32_t, std::optional<std::uint64_t>) { return {}; }
 
