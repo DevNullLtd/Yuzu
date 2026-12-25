@@ -52,7 +52,7 @@
 -define(WAIT_ATTEMPTS, 400).
 -define(CALL_TIMEOUT_MS, 5000).
 -define(CASE_TIMEOUT_S, 120).
--define(WARM_TIMEOUT_MS, 60000).
+-define(WARM_TIMEOUT_MS, 30000).
 -define(LOG_HANDLER, yuzu_grpc_client_tls_tests_log).
 -define(LOG_TAB, yuzu_grpc_client_tls_tests_log_tab).
 
@@ -164,15 +164,29 @@ setup() ->
 %% One throwaway TLS call before any case runs (#10979). It takes the one-off
 %% cost of the first connection and the first call, so that cost does not land in
 %% the first case. The result is deliberately not asserted: the cases own every
-%% assertion, and a warm-up that fails leaves them to report the real fault.
+%% assertion. The warm-up runs in a process of its own under one deadline, for
+%% the connection wait and the call together, and is killed if it overruns.
+%% Its channel is linked to that process, not to setup's, so a warm-up that
+%% fails, hangs or crashes cannot take the fixture down with it, and the
+%% cases report the real fault.
 warm_up(#{certs := Certs, oneway_port := Port} = State) ->
-    _ = (catch with_channel(State, https, Port, ssl_opts(Certs, undefined), #{}, #{},
-                            fun(Name) ->
-                                _ = wait_for(fun() -> length(up_slots(Name)) =:= 2 end,
-                                             ?WARM_TIMEOUT_MS div 25),
-                                call(Name, <<"ok">>, ?WARM_TIMEOUT_MS)
-                            end)),
-    ok.
+    Deadline = erlang:monotonic_time(millisecond) + ?WARM_TIMEOUT_MS,
+    Left = fun() -> max(1, Deadline - erlang:monotonic_time(millisecond)) end,
+    {Pid, Ref} = spawn_monitor(
+                   fun() ->
+                       with_channel(State, https, Port, ssl_opts(Certs, undefined), #{}, #{},
+                                    fun(Name) ->
+                                        _ = wait_for(fun() -> length(up_slots(Name)) =:= 2 end,
+                                                     Left() div 25),
+                                        call(Name, <<"ok">>, Left())
+                                    end)
+                   end),
+    receive
+        {'DOWN', Ref, process, Pid, _} -> ok
+    after ?WARM_TIMEOUT_MS + 5000 ->
+        exit(Pid, kill),
+        receive {'DOWN', Ref, process, Pid, _} -> ok end
+    end.
 
 %% Every case is built here, so no case can be left on EUnit's 5 s default.
 tc(Title, Fun) ->
@@ -661,9 +675,11 @@ heartbeat(Name, Command) ->
 
 %% A call that times out prints what the channel was doing when it gave up: the
 %% time spent, its slot rows and its last connection error. That tells a host too
-%% loaded to answer in time from a connection that never answered (#10979). The
-%% rows and the error carry no key or certificate path (failure_leaks_nothing
-%% pins the error); gun's connection options, which do, are not printed.
+%% loaded to answer in time from a connection that never answered (#10979). A
+%% slot row holds only a slot id, a pid and a state; the error is the compacted
+%% reason that failure_leaks_nothing pins as path-free. The match leaves out the
+%% table's config_error row, which can name files, and gun's connection options,
+%% which carry key paths, are never printed.
 call(Name, Command, Timeout) ->
     T0 = erlang:monotonic_time(millisecond),
     Result = yuzu_grpc_client:unary(#{<<"x-test">> => <<"t">>}, ?HEARTBEAT,

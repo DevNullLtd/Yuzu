@@ -343,22 +343,23 @@ evaluate_upstream_posture_allows_verified_and_plaintext_test() ->
 %%%   verify_none, no client cert needed) and optional (a certificate is asked
 %%%   for and not required, the step towards mutual TLS on the agent edge).
 %%%
-%%%   Time bounds (#10979). Every case is built by handshake_tc/2, so every
-%%%   case has the same EUnit budget, ?HANDSHAKE_CASE_TIMEOUT_S. That budget is
-%%%   a backstop, set above the sum of a case's own bounds: a connect gives up
-%%%   after ?CONNECT_TIMEOUT_MS, and a refusal read after ?CONNECT_TIMEOUT_MS
-%%%   more. No case makes more than two connects or one connect and one read,
-%%%   so the most a case can take is 10 s. A slow case therefore fails on its
-%%%   own bound instead of being cancelled by EUnit, and a cancellation also
-%%%   cancels every later case in the fixture. handshake_setup/0 makes one
-%%%   throwaway handshake before any case runs, so the first case does not pay
-%%%   the one-off cost of the first TLS handshake. On a loaded host that cost
-%%%   alone took the first case past EUnit's 5 s default.
+%%%   Time bounds (#10979). Every case is built by handshake_tc/2, so every case
+%%%   has the same EUnit budget, ?HANDSHAKE_CASE_TIMEOUT_S. That budget is a
+%%%   backstop, set well above the sum of a case's own bounds: a connect gives
+%%%   up after ?CONNECT_TIMEOUT_MS, and a refusal read after ?CONNECT_TIMEOUT_MS
+%%%   more. No case makes more than two connects or one connect and one read, so
+%%%   those bounds total 10 s; closing a socket and asking it for its protocol
+%%%   add little to that. A slow case therefore fails on its own bound instead
+%%%   of being cancelled by EUnit, and a cancellation also cancels every later
+%%%   case in the fixture. handshake_setup/0 makes one throwaway handshake
+%%%   before any case runs, so the first case does not pay the one-off cost of
+%%%   the first TLS handshake. On a loaded host that cost alone took the first
+%%%   case past EUnit's 5 s default.
 %%%===================================================================
 
 -define(CONNECT_TIMEOUT_MS, 5000).
 -define(HANDSHAKE_CASE_TIMEOUT_S, 60).
--define(WARM_TIMEOUT_MS, 60000).
+-define(WARM_TIMEOUT_MS, 30000).
 
 handshake_test_() ->
     {setup, fun handshake_setup/0, fun handshake_cleanup/1,
