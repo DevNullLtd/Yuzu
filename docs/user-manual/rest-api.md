@@ -14695,6 +14695,7 @@ audit are in [Outbound connections](outbound-connections.md). Requests are submi
 | Method and path | MCP twin | Permission |
 |---|---|---|
 | `GET /api/v1/outbound/connections` | `list_outbound_connections` | `OutboundConnection:Read` |
+| `GET /api/v1/outbound/connections/health` | `list_outbound_connection_health` | `OutboundConnection:Read` and `OutboundRequest:Read` |
 | `GET /api/v1/outbound/connections/{id}` | `get_outbound_connection` | `OutboundConnection:Read` |
 | `POST /api/v1/outbound/connections` | none | `OutboundConnection:Write` |
 | `PUT /api/v1/outbound/connections/{id}` | none | `OutboundConnection:Write` |
@@ -14706,6 +14707,22 @@ audit are in [Outbound connections](outbound-connections.md). Requests are submi
 
 List every connection (at most 1000, not paged). **Permission:** `OutboundConnection:Read`.
 `data` is `{connections, total}`; each entry has the fields of the response below. Not audited.
+
+#### `GET /api/v1/outbound/connections/health`
+
+The health of every connection: its queue depth, circuit state and one health word. **Permission:**
+`OutboundConnection:Read` and `OutboundRequest:Read`, because the counts cover every submitter's
+requests. Not audited; `Cache-Control: no-store, private`. `data` is `{connections, total,
+circuit_known}`; each connection has `id`, `slug`, `origin` (scheme, host and port, no path),
+`auth_scheme` (the scheme's name only), `paused`, `quota_group`, `queue` (`pending`, `sending`,
+`retry_wait`, `needs_resolution`, `total`), `circuit` (`state` `closed`, `open` or `half_open`, with
+`failures` and `retry_in_seconds`; or `state: "unavailable"`) and `health` (`ok`, `paused`,
+`circuit_open`, `circuit_half_open`, `needs_resolution` or `unknown`). The circuit is held in the
+leader replica's memory: on any other replica `circuit_known` is `false`, every `circuit` is
+`unavailable` and `health` is `unknown` unless the connection is paused or holds a request.
+A snapshot when read. `503` (`retry_after_ms` 5000) when a figure cannot be read. No credential, path
+prefix or vendor text is returned. How the figures are built:
+[Outbound connections](outbound-connections.md#rest).
 
 #### `GET /api/v1/outbound/connections/{id}`
 
@@ -14874,8 +14891,8 @@ so the operator can decide. A stored row the server cannot read answers `422` wi
 
 #### `POST /api/v1/outbound/requests/{id}/cancel`
 
-End a `pending` or `retry_wait` request as `cancelled`, or release a `dead` request that has an ordering
-key (the request moves from `dead` to `cancelled`, keeps its `outcome`, and the later requests of its key
+End a `pending` or `retry_wait` request that is not being sent as `cancelled`, or release a `dead` request that has an ordering
+key (the vendor may already have received it; the request moves from `dead` to `cancelled`, keeps its `outcome`, and the later requests of its key
 can then be sent). A `dead` request without an ordering key is `409` `wrong_state`. **Permission:** `OutboundRequest:Write`
 (Administrator by default), MFA step-up on a browser session. The body is empty or one JSON object `{note?}` (`note`: at most 256 bytes, audit row only). `data` is
 `{request_id, state, generation, repeat}`, with `audit_persisted: false` (and the header
@@ -17705,7 +17722,7 @@ The server refuses to start (exit status `1`) if a mutating route is registered 
 - `POST /api/v1/guaranteed-state/policy-generation/raise` (raise the Guardian policy generation)
 - `POST /api/v1/inventory/removals/epoch-bump` (bump the removals feed epoch)
 - `POST /api/v1/outbound/requests` (queue an outbound request)
-- `POST /api/v1/outbound/requests/{id}/cancel` (cancel a queued outbound request)
+- `POST /api/v1/outbound/requests/{id}/cancel` (cancel a queued outbound request, or release a keyed `dead` one)
 - `POST /api/v1/outbound/requests/{id}/resolve` (settle an outbound request whose send outcome is unknown)
 - `POST /api/v1/outbound/requests/{id}/replay` (send a `dead` outbound request again)
 - `PUT /api/v1/config/{key}` (write a runtime-configuration override; its legacy twin `PUT /api/config/{key}` is not step-up gated)

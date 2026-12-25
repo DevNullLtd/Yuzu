@@ -91,6 +91,8 @@ T_HOLDS = "request store[pg]: a keyed request waits while an earlier request of 
 T_SCOPE = "request store[pg]: a key is held by the earlier request of its own connection, " \
           "submitter and key only"
 T_DEAD_HOLDS = "request store[pg]: a dead keyed request holds its key and no one else's request"
+T_RELEASE_HEAD = "request store[pg]: cancelling a keyed dead head ends it, keeps its outcome " \
+                 "and unblocks the next request"
 T_RELEASE = "request store[pg]: a cancel releases a keyed dead request and nothing else that " \
             "holds a key"
 T_PROPERTY = "ordering property[pg]: no keyed request is claimed before the earlier requests of " \
@@ -183,8 +185,11 @@ MUTANTS = [
                               "OR state = 'dead') "))]),
     # 8 the operator's cancel also takes a dead request that holds no key
     ("08-cancel-takes-an-unkeyed-dead-request", T_RELEASE, [
-        (STORE_CPP, in_region(CANCEL, FN_END, "OR (state = 'dead' AND ordering_key IS NOT NULL))",
-                              "OR state = 'dead')"))]),
+        (STORE_CPP, in_region(CANCEL, FN_END, "(state = 'dead' AND ordering_key IS NOT NULL))",
+                              "state = 'dead')"))]),
+    # 8b the operator's cancel also takes a request that still owes the sender's outcome row
+    ("08b-cancel-takes-a-request-that-owes-its-row", T_RELEASE_HEAD, [
+        (STORE_CPP, in_region(CANCEL, FN_END, "AND NOT audit_owed AND ", "AND "))]),
     # 9 the payload digest ignores the ordering key
     ("09-digest-ignores-the-ordering-key", T_DIGEST, [
         (REQ_CPP, replace_once('    if (ordering_key) {\n        fields.emplace_back("ordering_key");',

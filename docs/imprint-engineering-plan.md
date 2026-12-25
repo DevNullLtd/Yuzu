@@ -25,6 +25,7 @@ This build keeps no change notification, so nothing else can say a file is uncha
 | Size and modification time | `fstat` on the held descriptor | the same | the file information of the held handle |
 | Change time | `st_ctime` | `st_ctime` | the `ChangeTime` of the basic information, whatever the volume reports |
 | Strength of `same` | `incarnation` where a creation time is stored, else `times_only` | `incarnation` | `incarnation`; `times_only` for a file with a zero creation time |
+| Volume in a tag's binding | none: Linux writes no tag | the volume's UUID folded to 64 bits (the device number is not a volume identity: [darwin-compat](darwin-compat.md)); the stamp keeps the device number | the volume serial number |
 
 - **What `times_only` rests on.** The id, the size and the three times. A file replaced by another that took
   the same id, size and times is not told apart, and neither are two files that took the same id inside the
@@ -163,7 +164,6 @@ catalogue or the user guide ([imprint.md](imprint.md)) relies on any of them.
 
 | Marker | What is not built | Where it is to be built |
 |---|---|---|
-| Proposed (ADR-3019 D10, not built) | The macOS tag: writing a tag on a macOS file and reading it on a rebuild. This build writes and reads a tag on Windows (NTFS) only, and Linux keeps none. | The macOS tag pull request (PR11) |
 | Proposed (ADR-3019 D10, not built) | Skipping the confirming hash of a file whose tag was set by reading the volume's change-journal record. This build hashes such a file a second time on the same handle. | The change-journal pull request (PR12) |
 | Proposed (ADR-3019 D14, not built) | The tag-removal action: removing the tags Imprint wrote, with its own permission, targeting, confirmation and audit. This build's switch only stops reading and writing tags and removes none. | The controls pull request (PR14) |
 | Proposed (ADR-3019 D14, not built) | The purge action: its own permission, targeting, confirmation and audit. This build has no operator action that deletes retained entries; they leave the store only through the settings, exclusions and the byte budget. | The controls pull request (PR14) |
@@ -180,3 +180,5 @@ system. This table names a condition that is recorded here and not closed.
 | Condition | Measured (NTFS, a local Windows host, real-time scanning on) | Open |
 |---|---|---|
 | Confirmation 6: the effect of tag writes on backup, sync, file-integrity and signature-verification tools is recorded | A tag set moves the file's extended attributes and change time, and not its data, size or modification time. The change time's tick is coarse, so a set inside the tick of the stored change time leaves it as it was. Real-time scanning of a path outside its exclusions took the same time, within noise, as an excluded path. | Backup, sync, file-integrity and signature-verification tools were not run. The cloud sync client was signed out, so no placeholder window was reached. Each is a run on a host that has the tool. |
+
+**Confirmation 6 on macOS** (one Mac, macOS 27.3.1, arm64, a local APFS volume, an ordinary user; run once on 2026-12-23). A tag set moves the file's change time and not its data, size or modification time (`xattr -w` and `fsetxattr` both). Copy and archive tools on a file that carried the attribute: `cp` (no flag, `-p`, `-c`), `ditto`, `tar` and `rsync -aE` kept it, a move on the same volume kept it and a hard link is the same file; `rsync -a`, `zip` with `unzip` and `tar` with `COPYFILE_DISABLE=1` dropped it. An ad-hoc signed application bundle passed `codesign --verify --deep --strict` with the attribute set on its executable, a resource and its `Info.plist`. Tag cases on a second APFS volume (a disk image, its own UUID) ran and passed; on a FAT volume they skip naming the file system. Not measured: backup, sync, file-integrity and real-time scanning tools, a move to another volume, root, a network volume, HFS+ and a cold cache; each is a run on a host that has the tool or the setup.

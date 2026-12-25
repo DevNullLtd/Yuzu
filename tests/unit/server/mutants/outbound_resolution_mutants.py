@@ -66,8 +66,8 @@ MCP = "mcp_tools_outbound.cpp"
 # name, file, [(old, new)]
 MUTANTS = [
     ("01-cancel-allowed-on-sending", STORE, [
-        ("\"updated_at = now() WHERE id = $1::uuid AND ((state IN ('pending','retry_wait') AND \"\n        \"attempt_token IS NULL) OR",
-         "\"updated_at = now() WHERE id = $1::uuid AND ((state IN ('pending','retry_wait','sending') AND \"\n        \"true) OR")]),
+        ("\"((state IN ('pending','retry_wait') AND attempt_token IS NULL) OR \"",
+         "\"((state IN ('pending','retry_wait','sending') AND true) OR \"")]),
     ("02-delivered-state-guard-removed", STORE, [
         ("updated_at = now() WHERE id = $1::uuid AND state = 'needs_resolution' AND \"\n        \"attempt_no = $2::integer RETURNING state, generation\"",
          "updated_at = now() WHERE id = $1::uuid AND true AND \"\n        \"attempt_no = $2::integer RETURNING state, generation\"")]),
@@ -146,6 +146,12 @@ MUTANTS = [
     ("27-cancel-tool-destructive-hint-dropped", MCP, [
         ('ServiceScopeClass::denied, ToolEffect::Destructive, true, "Cancel outbound request",',
          'ServiceScopeClass::denied, ToolEffect::Additive, true, "Cancel outbound request",')]),
+    ("28-cancel-takes-a-request-that-owes-its-row", STORE, [
+        ("\"updated_at = now() WHERE id = $1::uuid AND NOT audit_owed AND \"",
+         "\"updated_at = now() WHERE id = $1::uuid AND \"")]),
+    ("29-cancel-not-tried-again-after-the-owed-row", SERVICE, [
+        ("const bool again = plan.kind == Kind::Cancel && !retried &&",
+         "const bool again = false && plan.kind == Kind::Cancel && !retried &&")]),
 ]
 
 

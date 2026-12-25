@@ -330,6 +330,55 @@ TEST_CASE("request store[pg]: cancel ends a request only in the state and attemp
     CHECK(f.store->cancel(waiting, S::RetryWait, 0)->applied);
 }
 
+TEST_CASE("request store[pg]: cancel does not match a request that still owes the sender's "
+          "outcome row",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    const auto pending = f.enqueue("k-owed-pending");
+    const auto waiting = f.enqueue("k-owed-waiting");
+    const auto dead = f.enqueue("k-owed-dead");
+    f.sql("UPDATE outbound_request_store.request SET state = 'retry_wait', "
+          "outcome_reason = 'upstream_unavailable' WHERE id = '" +
+          waiting + "'");
+    // A dead request that carries an ordering key, as the sender leaves it before its own outcome
+    // row is stored.
+    f.sql("UPDATE outbound_request_store.request SET state = 'dead', outcome = 'rejected', "
+          "outcome_reason = 'rejected_by_vendor', ordering_key = 'order-owed', ordering_seq = "
+          "COALESCE((SELECT max(ordering_seq) FROM outbound_request_store.request), 0) + 1 "
+          "WHERE id = '" +
+          dead + "'");
+    for (const auto& id : {pending, waiting, dead})
+        f.sql("UPDATE outbound_request_store.request SET audit_owed = true WHERE id = '" + id +
+              "'");
+
+    for (const auto& id : {pending, waiting, dead}) {
+        const auto before = f.column(id, "state");
+        // The state and attempt number are the ones the row has: only the owed flag refuses it.
+        const auto refused = cancel_now(*f.store, id);
+        REQUIRE(refused.has_value());
+        CHECK_FALSE(refused->applied);
+        // Nothing changed: the state, the reason and the flag are as they were.
+        CHECK(f.column(id, "state") == before);
+        CHECK(f.column(id, "outcome_reason") != "operator_cancelled");
+        CHECK(f.column(id, "audit_owed") == "true");
+    }
+    CHECK(f.metrics.counter("yuzu_server_outbound_requests_total", {{"state", "cancelled"}})
+              .value() == 0);
+
+    // Once the row is stored and the flag cleared, the same cancel applies.
+    for (const auto& id : {pending, waiting, dead}) {
+        const auto cleared = f.store->mark_audit_written(id, std::stoi(f.column(id, "attempt_no")));
+        REQUIRE(cleared.has_value());
+        CHECK(*cleared);
+        const auto applied = cancel_now(*f.store, id);
+        REQUIRE(applied.has_value());
+        CHECK(applied->applied);
+        CHECK(f.column(id, "state") == "cancelled");
+        CHECK(f.column(id, "outcome_reason") == "operator_cancelled");
+    }
+    CHECK(f.column(dead, "outcome") == "rejected");
+}
+
 TEST_CASE("request store[pg]: cancel and claim racing on many threads never both win",
           "[pg][outbound_request][outbound_resolution]") {
     Fixture f(24);

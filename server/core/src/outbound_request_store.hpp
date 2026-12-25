@@ -193,6 +193,13 @@ public:
     [[nodiscard]] Result<std::vector<RequestRecord>> list_by_state(RequestState state,
                                                                    std::size_t limit) const;
     [[nodiscard]] Result<QueueCounts> count_queue() const;
+    /// Read-only: the queued requests (pending, sending, retry_wait, needs_resolution) counted per
+    /// connection and state, in one statement, ordered by connection id. A connection with no
+    /// queued request has no row. Takes no lock and writes nothing; the answer is a snapshot that
+    /// can be out of date by the time the caller reads it. Unavailable when the store is closed or
+    /// the pool waited past its bound; DbError when the statement failed or an answer is not a
+    /// state and a whole count (a count is never guessed).
+    [[nodiscard]] Result<std::vector<ConnectionQueueCounts>> count_by_connection() const;
 
     /// Up to `limit` (clamped to 1..kMaxListPage) requests, newest first on (created_at_ms, id),
     /// that match `filter`, after `after` when given. Never variables. The rows and the cursor
@@ -321,11 +328,13 @@ public:
     /// operator_cancelled. A `dead` request that carries an ordering key also moves to `cancelled`
     /// (the release of a blocking head; its `outcome` is kept). A `dead` request without a key
     /// blocks nothing and never matches, and neither does a `sending` row, so a cancel cannot race
-    /// the sender into a half-sent state. A request that is no longer in `from` with that attempt
-    /// (a `dead` head an operator replayed since, a retry that moved on) matches nothing, so the
-    /// cancel never ends a request in a state the caller did not read. A `from` the statement does
-    /// not start from (`sending`, a settled state) matches nothing: `applied = false`. A negative
-    /// `attempt_no` or a `from` that is not a state is DbError.
+    /// the sender into a half-sent state. A request that still owes the sender's outcome row
+    /// (`audit_owed`) never matches in any of these states: that row is stored first and the flag
+    /// cleared (mark_audit_written), and the cancel is made after. A request that is no longer in
+    /// `from` with that attempt (a `dead` head an operator replayed since, a retry that moved on)
+    /// matches nothing, so the cancel never ends a request in a state the caller did not read. A
+    /// `from` the statement does not start from (`sending`, a settled state) matches nothing:
+    /// `applied = false`. A negative `attempt_no` or a `from` that is not a state is DbError.
     [[nodiscard]] Result<TransitionOutcome> cancel(std::string_view id, RequestState from,
                                                    std::int32_t attempt_no);
     /// `needs_resolution` with `attempt_no` -> `delivered`, reason operator_delivered; a non-empty

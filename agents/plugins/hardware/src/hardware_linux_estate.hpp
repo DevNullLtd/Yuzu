@@ -1,6 +1,7 @@
 /**
  * hardware_linux_estate.hpp -- the pure half of the Linux legs of the hardware-estate actions
- * (chassis, baseboard, swap, machine_id) and of the Linux `memory` / `processors` identity columns.
+ * (chassis, baseboard, swap, machine_id, model_name) and of the Linux `memory` / `processors`
+ * identity columns.
  *
  * Everything here is data in, an estate::Report (hardware_estate_parsers.hpp: the one outcome
  * contract every OS leg shares) out. No OS call, no file read: the reads happen in
@@ -19,6 +20,8 @@
  *                       3. the sysfs fields that WERE readable, serial "-", `constrained`,
  *                          linux:dmi:serial_denied.
  *                       No /sys/class/dmi/id at all: `unavailable`, linux:dmi:absent.
+ *   model_name          /sys/class/dmi/id/{sys_vendor,product_name,product_version}, all world-readable;
+ *                       source "/sys/class/dmi/id". No directory: `unavailable`, linux:dmi:absent.
  *   memory              type 17 structures of the table (dimm_rows_from_table: ALL OR NOTHING), else
  *                       the existing dmidecode rung, else the /proc/meminfo total row.
  *   machine_id          /etc/machine-id, hashed with the fixed-label HMAC; the raw id goes no further.
@@ -66,6 +69,7 @@ inline constexpr std::string_view kSourceMachineId = "/etc/machine-id";
 inline constexpr std::string_view kTokDmiAbsent = "linux:dmi:absent";
 inline constexpr std::string_view kTokDmiSerialDenied = "linux:dmi:serial_denied";
 inline constexpr std::string_view kTokDmiReadFailed = "linux:dmi:read_failed";
+inline constexpr std::string_view kTokDmiModelNameAbsent = "linux:dmi:model_name_absent";
 inline constexpr std::string_view kTokMachineIdAbsent = "linux:machine_id:absent";
 inline constexpr std::string_view kTokMachineIdDenied = "linux:machine_id:denied";
 inline constexpr std::string_view kTokMachineIdEmpty = "linux:machine_id:empty";
@@ -115,11 +119,12 @@ read_dmi_table(const std::function<TableBytes()>& live,
 
 // -- chassis and baseboard -------------------------------------------------------------------
 
-/// The six /sys/class/dmi/id attributes. `present` is false when the directory itself is absent.
+/// The nine /sys/class/dmi/id attributes. `present` is false when the directory itself is absent.
 struct SysfsDmi {
     bool present = false;
     SysRead chassis_type, chassis_serial, chassis_asset_tag;
     SysRead board_vendor, board_name, board_serial;
+    SysRead sys_vendor, product_name, product_version;
 };
 
 namespace detail {
@@ -180,6 +185,28 @@ namespace detail {
     return detail::sysfs_row("baseboard|" + detail::field(d.board_vendor) + "|" + detail::field(d.board_name) +
                                  "|" + detail::field(d.board_serial) + "|" + std::string{kSourceSysfsDmi},
                              d.board_serial, {&d.board_vendor, &d.board_name});
+}
+
+/// model_name|<name>|/sys/class/dmi/id from the three system attributes (all world-readable). A directory that is
+/// absent is the dmi:absent report; a name that cleans to `-` is unavailable, or constrained when an
+/// attribute could not be read (the missing read, not the firmware, may be why).
+[[nodiscard]] inline est::Report model_name_report_linux(const SysfsDmi& d) {
+    if (!d.present)
+        return est::Report::failure(est::Outcome::unavailable, std::string{kTokDmiAbsent});
+    const auto bad = [](const SysRead& s) {
+        return s.status == SysRead::Status::denied || s.status == SysRead::Status::failed;
+    };
+    const auto raw = [](const SysRead& s) {
+        return s.status == SysRead::Status::ok ? std::string_view{s.data} : std::string_view{};
+    };
+    est::Report r = est::model_name_report(
+        est::model_name_from_system(raw(d.sys_vendor), raw(d.product_name), raw(d.product_version)),
+        kSourceSysfsDmi, kTokDmiModelNameAbsent);
+    if (bad(d.sys_vendor) || bad(d.product_name) || bad(d.product_version)) {
+        r.outcome = est::Outcome::constrained;
+        r.token = std::string{kTokDmiReadFailed};
+    }
+    return r;
 }
 
 // -- memory (type 17) and processors (type 4) -------------------------------------------------

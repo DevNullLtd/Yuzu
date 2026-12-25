@@ -28,8 +28,8 @@ the first complete index of the device's local volumes, built by the device itse
 under its own load, and the reconcile pass that walks each volume again once a day and keeps the index
 accurate (section 4). It answers a lookup by digest, `imprint.find` (section 7.1), and states the index's own
 state, `imprint.status` (section 7.2); both read the store and start no walk. On Windows it also writes a
-tag on each NTFS file it hashes and uses a tag as a lead when it rebuilds (section 4, "The tag"); on every other OS
-it writes none.
+tag on each NTFS file it hashes, and on macOS on each regular file on APFS, and uses a tag as a lead when it
+rebuilds (section 4, "The tag"); on Linux it writes none.
 
 **Proposed (ADR-3019 D1 and D6, not built):** the index is kept current from the operating system's change
 notifications.
@@ -298,8 +298,10 @@ created after the pass listed its directory. A volume whose root answers with an
 stored (another filesystem mounted at the same place) has its old entries marked for removal and removed in
 batches, a `volume_replaced` gap row recorded and its walk begun again as the baseline.
 
-**The tag (Windows).** With `tags_enabled` on, Windows writes a tag on each NTFS file the baseline or a pass
-has hashed: one extended attribute, `YUZU.IMPRINT`, of at most 128 bytes, set on the handle the hash read. It
+**The tag (Windows and macOS).** With `tags_enabled` on, Windows writes a tag on each NTFS file the baseline or a
+pass has hashed: one extended attribute, `YUZU.IMPRINT`, of at most 128 bytes, set on the handle the hash read. On
+macOS the same tag is one extended attribute, `com.yuzu.imprint`, of at most 128 bytes, on each regular file on
+APFS, set on the descriptor the hash read; the rules below hold for both, and "macOS" below states what differs. It
 holds the file's digest in the clear, authenticated with a MAC under the device tag key that binds it to the
 volume's serial, the file's id, its creation time, its size and its modification time. Anyone who can read a
 file's extended attributes can read its digest, and a copy or backup that keeps extended attributes carries the
@@ -341,6 +343,38 @@ tag, which does not verify for the copy. The tag is a lead, never a proof (ADR-3
   file-integrity and signature-verification tools was not measured (the cloud sync client on that host was
   signed out, so no placeholder window was reached). The condition stays open in the
   [engineering plan](imprint-engineering-plan.md), section 8.
+
+On macOS the same rules hold, with these differences:
+
+- **What it tags.** A regular file on APFS only. A volume on another file system (macOS keeps the attributes of
+  a file system without native ones in separate `._` files), a volume that reports no UUID and a file that is not
+  regular get no tag and no attribute call, and a read-only volume takes no write. Those, a file the agent's
+  account may not write (a file with the user-immutable flag, for one) and a volume with no space
+  left (`ea_limit`) are counted on the volume (`refused=`); the file is hashed and indexed as usual.
+- **The binding.** The tag binds the volume's UUID, not the device number: the sealed system volume and the Data
+  volume of one measured Mac report the same device number, so the number names no volume
+  ([darwin-compat](darwin-compat.md)). A tag on a file moved to another volume, or copied there by a tool that
+  keeps it, does not verify.
+- **The change time.** Setting the tag moves the file's change time and nothing else of its stamp. A file whose
+  tag was set is hashed once more on the same descriptor, and the row keeps the digest and the stamp of that
+  second hash, as on Windows; a second read that finds the file changed, or that has no time left inside the
+  call's own wait, keeps no digest. A set that lands after its caller was told it timed out moves the change time
+  the same way: the next hash finds the stored bytes equal and sets nothing.
+- **The key.** The device tag key is the file `tag.key` in the agent's data directory, owned by the agent's
+  account at mode `0600` on one link and nothing more: any process running as that account, or as root, reads it.
+  `tags|key|unsupported` is Linux only.
+- **Who can change the tag.** macOS has no attribute that only a privileged process can write, so the file's
+  owner, or any process that may write the file, can remove the attribute, replace it or copy it to another file.
+  That costs the lead and never makes a false one.
+- **What is recorded of other tools (ADR-3019 Confirmation 6).** One run on one Mac (macOS 27.3.1, local APFS
+  volume, an ordinary user) set the attribute on a file and then copied, archived and moved that file: `cp`
+  (with no flag, with `-p` and with `-c`), `ditto`, `tar` and `rsync -aE` kept it, as did a move on the same
+  volume and a hard link (one file, one attribute); `rsync -a`, `zip`/`unzip` and `tar` with
+  `COPYFILE_DISABLE=1` dropped it. A copy that keeps the attribute carries a tag that does not verify for the
+  copy, and a copy that drops it is hashed as a file with no tag. An ad-hoc signed application bundle still
+  passed `codesign --verify --deep --strict` with the attribute set on its executable, a resource and its
+  `Info.plist`. Not measured: real-time scanning, backup, sync and file-integrity tools, a move to another volume,
+  root, a network volume, HFS+ and a cold cache.
 
 **Limits.**
 
@@ -499,8 +533,11 @@ gate, and it is separate from the server's plugin kill switch (section 7).
 - `tags_enabled` is the separate switch for the tag Imprint may write on a file and read back as a lead (ADR-3019
   D10, D14). With it off the device tag key is never opened, no tag is read or written, and a file is hashed as
   it would be without tags; the one tag write that can finish after the switch is turned off is a set the
-  operating system had already been handed. The switch changes nothing on a device that is not Windows, where
-  no tag is written. Turning it off removes no tag already on a file (section 4, "The tag").
+  operating system had already been handed. The switch changes nothing on Linux, where
+  no tag is written. Turning it off removes no tag already on a file (section 4, "The tag"), and Imprint has no
+  action that removes one. On macOS the system's `xattr -d com.yuzu.imprint <file>` removes the tag and moves the
+  file's change time (measured once on one Mac, macOS 27.3.1, APFS, an ordinary user: it removed that attribute
+  only, left a foreign attribute beside it, and changed neither the size nor the modification time).
 
 ## 7. Configuration
 
@@ -658,21 +695,24 @@ of any digests, and a scheduled `imprint.find` is refused, since its digests wou
 
 ### 7.2 Reading the index's state
 
-`imprint.status` reports the index from the store, in place. It needs `FileRetrieval:Read`, no approval, and
-its rows are read at `Forensics:Read`. It starts no walk and hashes nothing. It reads the store and asks once,
-through agent core's bounded call, for the free space of the store's volume, which the `indexing|state` row
-needs. Its rows are `indexing|state`, the store's `data_bytes`, `physical_bytes` and `entries` (`unknown` when a
-figure could not be read), `baseline|<note>` (why the baseline is not indexing; the note is one of `starting`,
-`running`, `off`, `store_dir_unnamed`, `fs_scope_unavailable`, `plan_unreadable`, `plan_partial` and
-`store_error`), one `exclusion` row for each excluded directory no walk has reached (32 at most, then
-`exclusions_dropped`), the `volume`, `gap`, `not_indexed` and
-`coverage` rows of section 7.1 with the same caps, and the trailer `status|<ok or failed>|<reason>|volumes=|gaps=|exclusions=|rows=`.
+`imprint.status` reports the index from the store, in place. It needs `FileRetrieval:Read`, no approval, and its
+rows are read at `Forensics:Read`. It starts no walk and hashes nothing. It reads the store and asks once, through
+agent core's bounded call, for the free space of the store's volume, which the `indexing|state` row needs. Its rows
+are `indexing|state`, the store's `data_bytes`, `physical_bytes` and `entries` (`unknown` when a figure could not
+be read), `baseline|<note>` (why the baseline is not indexing, as the maintenance worker's latest baseline step
+found it; the note is one of `starting`, `running`, `off`, `store_dir_unnamed`, `fs_scope_unavailable`,
+`plan_unreadable`, `plan_partial` and `store_error`, and it can trail a `configure` until the next baseline step
+runs, which is later when a tick first spends itself on budget eviction or fails), one `exclusion` row for each
+excluded directory no walk has reached (32 at most, then `exclusions_dropped`), the `volume`, `gap`, `not_indexed`
+and `coverage` rows of section 7.1 with the same caps, and the trailer
+`status|<ok or failed>|<reason>|volumes=|gaps=|exclusions=|rows=`.
 An answer has at most 100 rows. Two more row kinds state the tag work: `tags|key|<state>`, the device tag key's
 state (`off` while `tags_enabled` is false, `pending` until the worker has tried to open it, then `ready`,
-`unsupported`, `timeout`, `busy` or `unavailable:<reason>`), and one `tags|<mount>|capable=<yes|unproven>|written=|hits=|misses=|refused=`
+`unsupported` (Linux), `timeout`, `busy` or `unavailable:<reason>`), and one `tags|<mount>|capable=<yes|unproven>|written=|hits=|misses=|refused=`
 row for each volume shown: `capable=yes` once a tag write has succeeded there, then the count of tags written, of
 tags a hash confirmed (a lead it matched, or a tag already right), of leads a hash refuted and of tag writes that
-set no tag (refused by the file or volume, failed, timed out or busy; section 4, "The tag"). While the switch
+set no tag (refused by the file or volume, failed, timed out or busy; section 4, "The tag"). No line is logged
+for a tag read or write, on either system: these counts are the record. While the switch
 is off the `coverage` row reads `partial` with `off=1`.
 
 # Part B. How it is built
@@ -734,7 +774,7 @@ flowchart LR
 
 ## 9. Capability by OS
 
-All three actions are supported on every OS the plugin supports; the answers of `find` and `status` come from the store; on Windows with tags on, a `find` may first hash the pending files a tag led to. The `configure` leg per OS:
+All three actions are supported on every OS the plugin supports; the answers of `find` and `status` come from the store; on Windows and macOS with tags on, a `find` may first hash the pending files a tag led to. The `configure` leg per OS:
 
 | OS | `configure` |
 |---|---|

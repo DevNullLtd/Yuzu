@@ -257,13 +257,20 @@ constexpr const char* kEnded[] = {"delivered", "cancelled", "expired", "abandone
 /// throws: a std::thread destroyed while joinable calls std::terminate, which would abort the whole
 /// test binary and hide every other result. Declare it after every local the threads use, so the
 /// joins run before those locals are destroyed. (std::jthread is not used: it is not available in
-/// every supported libc++.)
+/// every supported libc++.) When a case's workers wait on a start flag, the guard is given that
+/// flag and sets it before the joins, so that an exit before the case sets it itself (a throw
+/// while the threads are being started) ends the workers that did start instead of hanging the
+/// join.
 struct ThreadJoinGuard {
     std::vector<std::thread>& threads;
+    std::atomic<bool>* release;
     ThreadJoinGuard(const ThreadJoinGuard&) = delete;
     ThreadJoinGuard& operator=(const ThreadJoinGuard&) = delete;
-    explicit ThreadJoinGuard(std::vector<std::thread>& t) : threads(t) {}
+    explicit ThreadJoinGuard(std::vector<std::thread>& t, std::atomic<bool>* start_flag = nullptr)
+        : threads(t), release(start_flag) {}
     ~ThreadJoinGuard() {
+        if (release != nullptr)
+            release->store(true);
         for (auto& t : threads)
             if (t.joinable())
                 t.join();
@@ -424,6 +431,11 @@ TEST_CASE("request store[pg]: starting the store moves a sequence that is behind
     f.store = std::make_unique<OutboundRequestStore>(*f.pool);
     REQUIRE(f.store->is_open());
     f.store->set_metrics(&f.metrics);
+    // Starting moved the sequence itself: before any submit, its next number is already greater
+    // than every stored position (a keyed submit's own guard would hide a start that did not).
+    CHECK(std::stoll(f.value("SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END "
+                             "FROM " +
+                             seq)) > std::stoll(stored_highest));
 
     // The next position is greater than every stored one, so the new request is ordered last and
     // is claimed only after the earlier requests of its key have ended, in the order submitted.
@@ -467,6 +479,41 @@ TEST_CASE("request store[pg]: starting the store leaves a sequence that is ahead
     f.store = std::make_unique<OutboundRequestStore>(*f.pool);
     REQUIRE(f.store->is_open());
     CHECK(f.value(state) == at_highest);
+}
+
+TEST_CASE("request store[pg]: starting the store refuses a sequence or a stored position at the "
+          "largest number, and opens once it is moved off it",
+          "[pg][outbound_request][outbound_ordering]") {
+    const std::string seq = kOrderingSeq;
+    const std::string largest = "9223372036854775807";
+    Fixture f;
+    const auto id = f.enqueue("k1", "order-a");
+
+    // The sequence has handed out the largest number it holds: it has no next number.
+    f.sql("SELECT setval('" + seq + "', " + largest + ")");
+    {
+        OutboundRequestStore refused{*f.pool};
+        CHECK_FALSE(refused.is_open());
+    }
+    f.sql("SELECT setval('" + seq + "', 500)");
+    {
+        OutboundRequestStore reopened{*f.pool};
+        CHECK(reopened.is_open());
+    }
+
+    // A stored request holds the largest position: the sequence cannot be moved past it.
+    f.sql("SELECT setval('" + seq + "', 1, false)");
+    f.sql("UPDATE outbound_request_store.request SET ordering_seq = " + largest + " WHERE id = '" +
+          id + "'");
+    {
+        OutboundRequestStore refused{*f.pool};
+        CHECK_FALSE(refused.is_open());
+    }
+    f.sql("UPDATE outbound_request_store.request SET ordering_seq = 2 WHERE id = '" + id + "'");
+    {
+        OutboundRequestStore reopened{*f.pool};
+        CHECK(reopened.is_open());
+    }
 }
 
 TEST_CASE("request store[pg]: a keyed enqueue while serving takes a position above every stored "
@@ -669,7 +716,7 @@ TEST_CASE("request store[pg]: concurrent enqueues get positions in the order the
     std::atomic<bool> go{false};
     std::atomic<int> failures{0};
     std::vector<std::thread> threads;
-    ThreadJoinGuard join_guard{threads};
+    ThreadJoinGuard join_guard{threads, &go};
     for (int t = 0; t < kThreads; ++t) {
         threads.emplace_back([&, t] {
             while (!go.load())
@@ -859,6 +906,17 @@ TEST_CASE("request store[pg]: cancelling a keyed dead head ends it, keeps its ou
                                   head + "'");
     const auto before = f.column(head, "updated_at");
 
+    // The sender's own outcome row of the attempt is still owed: nothing is released until it is
+    // stored and its flag cleared.
+    REQUIRE(f.column(head, "audit_owed") == "true");
+    const auto owed = f.store->cancel(head, S::Dead, 1);
+    REQUIRE(owed.has_value());
+    CHECK_FALSE(owed->applied);
+    CHECK(f.column(head, "state") == "dead");
+    CHECK(f.column(head, "outcome_reason") == "rejected_by_vendor");
+    CHECK(f.column(head, "updated_at") == before);
+    REQUIRE(f.store->mark_audit_written(head, 1).value());
+
     const auto out = cancel_now(*f.store, head);
     REQUIRE(out.has_value());
     CHECK(out->applied);
@@ -882,9 +940,12 @@ TEST_CASE("request store[pg]: a cancel releases a keyed dead request and nothing
           "key",
           "[pg][outbound_request][outbound_ordering]") {
     Fixture f;
+    // The sender's own outcome row of each attempt below is stored and its flag cleared first, so
+    // that a refusal comes from the state or the missing key, not from the flag.
     // An unkeyed dead request blocks nothing and stays as it is.
     const auto unkeyed = f.enqueue("unkeyed", std::nullopt, 8);
     f.bring_to(unkeyed, "dead");
+    REQUIRE(f.store->mark_audit_written(unkeyed, 1).value());
     const auto refused = cancel_now(*f.store, unkeyed);
     REQUIRE(refused.has_value());
     CHECK_FALSE(refused->applied);
@@ -894,11 +955,13 @@ TEST_CASE("request store[pg]: a cancel releases a keyed dead request and nothing
     // verbs, not by cancel.
     const auto resolve = f.enqueue("resolve", "order-r", 9);
     f.bring_to(resolve, "needs_resolution");
+    REQUIRE(f.store->mark_audit_written(resolve, 1).value());
     CHECK_FALSE(cancel_now(*f.store, resolve).value().applied);
     CHECK(f.column(resolve, "state") == "needs_resolution");
     // A keyed request that was delivered has nothing to release.
     const auto delivered = f.enqueue("delivered", "order-d", 10);
     f.bring_to(delivered, "delivered");
+    REQUIRE(f.store->mark_audit_written(delivered, 1).value());
     CHECK_FALSE(cancel_now(*f.store, delivered).value().applied);
     CHECK(f.column(delivered, "state") == "delivered");
 }
@@ -961,7 +1024,9 @@ TEST_CASE("request store[pg]: get names the earliest request that holds the key 
     for (const auto& rec : page.rows)
         CHECK_FALSE(rec.blocked_by.has_value());
 
-    // Released, the next one waits on nothing, and the one behind it names the next.
+    // Released (once the sender's own outcome row is stored and its flag cleared, which the cancel
+    // requires), the next one waits on nothing, and the one behind it names the next.
+    REQUIRE(f.store->mark_audit_written(head, 1).value());
     REQUIRE(cancel_now(*f.store, head).value().applied);
     CHECK_FALSE(f.store->get(middle).value().blocked_by.has_value());
     CHECK(f.store->get(last).value().blocked_by == middle);

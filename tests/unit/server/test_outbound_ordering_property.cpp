@@ -614,6 +614,15 @@ private:
         note("expire " + brief(row->id));
     }
 
+    /// The sender's outcome row of the request's last attempt is stored and its flag cleared, which
+    /// the store's cancel requires: it does not match a request that still owes that row. In
+    /// production the sender's own write or the reconciler clears the flag, and the resolution
+    /// service writes the owed row first; this model calls the store directly, so it clears the
+    /// flag the same way (false from the store means nothing was owed).
+    void clear_owed_flag(const Row& row) {
+        (void)need(env_.store->mark_audit_written(row.id, row.attempt_no), "mark_audit_written");
+    }
+
     void step_cancel() {
         Row* row = rnd(100) < 70 ? pick_row([](const Row& r) {
             return r.state == S::Pending || r.state == S::RetryWait || r.state == S::Dead;
@@ -626,6 +635,7 @@ private:
         // A waiting request is cancelled; a keyed dead one is released; nothing else matches.
         const bool expected = row->state == S::Pending || row->state == S::RetryWait ||
                               (row->state == S::Dead && row->key.has_value());
+        clear_owed_flag(*row);
         const auto out = need(cancel_now(*env_.store, row->id), "cancel");
         expect(out.applied == expected, "cancel of " + brief(row->id) + " in state " +
                                             std::string{state_name(row->state)} +
@@ -806,6 +816,7 @@ private:
                     row.state = delivered ? S::Delivered : S::Abandoned;
                     progress = true;
                 } else if (row.state == S::Dead && row.key) {
+                    clear_owed_flag(row);
                     expect(need(cancel_now(*env_.store, row.id), "cancel").applied,
                            "the release of the keyed dead " + brief(row.id) + " was refused");
                     row.state = S::Cancelled;

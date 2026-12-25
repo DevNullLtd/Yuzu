@@ -119,6 +119,7 @@ T_STORE_CANCEL_READ = ("request store[pg]: cancel ends a request only in the sta
                        "the caller read")
 T_SVC_CANCEL_REPLAYED = ("resolution service: a cancel does not end a dead request replayed since "
                          "the read")
+T_SVC_IN_FLIGHT = "resolution service: cancel of a request that is being sent is in_flight"
 T_PV_PAUSED = "preview: a paused connection is shown, not refused"
 T_PV_MASK = "preview: personal values are masked by their type"
 T_PV_CREDENTIAL = "preview: the credential header is listed by name and never has a value"
@@ -284,10 +285,14 @@ MUTANTS = [
     ("21-cancel-ignores-the-attempt-read", T_STORE_CANCEL_READ, [
         (STORE_CPP, in_region(CANCEL, FN_END, "attempt_no = $4::integer RETURNING",
                               "$4::integer = $4::integer RETURNING"))]),
-    # 22 a cancel whose first read was `dead` is made once more from a fresh queued head: the
-    # replay of another operator is cancelled
-    ("22-cancel-retried-from-a-dead-first-read", T_SVC_CANCEL_REPLAYED, [
-        (SERVICE_CPP, replace_once("queued(head->state) &&", ""))]),
+    # 22 the generation of the fresh read is not compared: a request that another operator
+    # replayed (pending again, or sent, dead and replayed) is cancelled by the retry
+    ("22-cancel-retry-ignores-the-generation", T_SVC_CANCEL_REPLAYED, [
+        (SERVICE_CPP, replace_once("now->generation == head->generation && ", ""))]),
+    # 23 the fresh state is not tested against the cancellable ones: a request that moved to a state
+    # a cancel does not take is made a second change
+    ("23-cancel-retried-into-a-state-it-does-not-take", T_SVC_IN_FLIGHT, [
+        (SERVICE_CPP, replace_once("&&\n                           cancellable;", ";"))]),
 ]
 
 STORE_MUTANTS = 8  # the first eight, and 20 and 21, need Postgres

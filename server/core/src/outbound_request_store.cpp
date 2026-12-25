@@ -8,6 +8,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -752,20 +753,26 @@ bool statement_failed(const pg::PgResult& res, const char* step, Error& fault) {
 }
 
 /// The queue count under the caps: the queued requests, their rendered bytes and the requests of
-/// one submitter ($1) that count toward its own cap. One statement, so the three figures agree.
-/// The rows read are those of kCountsTowardCapSql: the four queued states and a `dead` request that
-/// carries an ordering key, which holds its key (and its payload) until an operator releases it.
-/// The global count and the byte sum are over the four queued states only (`state <> 'dead'` here,
-/// since the rows read hold no other state): an unreleased keyed `dead` request is not work the
-/// sender still has to do, so it counts toward its own submitter's cap and nothing else. An unkeyed
-/// `dead` request is not read at all. The per-submitter count takes every row read for that
-/// submitter.
+/// one submitter ($1) that count toward its own cap. One statement of three scalar subqueries, so
+/// the three figures come from one snapshot, as the enqueue transaction's cap check needs. The
+/// global count and the byte sum read the four queued states only: an unreleased keyed `dead`
+/// request is not work the sender still has to do, so it counts toward its own submitter's cap and
+/// nothing else, and an unkeyed `dead` request is not read at all. The per-submitter count reads
+/// the rows of kCountsTowardCapSql (the four queued states and a `dead` request that carries an
+/// ordering key, which holds its key and its payload until an operator releases it) of that
+/// submitter only; it restricts `submitter` in the WHERE and puts the whole cap predicate in
+/// parentheses, so it can be served by the per-submitter partial index, whose predicate is that
+/// text. Columns: the global count, the queued bytes, the submitter's count.
 const std::string& cap_sql() {
     static const std::string sql =
-        "SELECT count(*) FILTER (WHERE state <> 'dead'), "
-        "COALESCE(sum(body_bytes) FILTER (WHERE state <> 'dead'), 0), "
-        "count(*) FILTER (WHERE submitter = $1) FROM outbound_request_store.request WHERE " +
-        std::string{kCountsTowardCapSql};
+        std::string{"SELECT "
+                    "(SELECT count(*) FROM outbound_request_store.request WHERE state IN "
+                    "('pending','sending','retry_wait','needs_resolution')), "
+                    "(SELECT COALESCE(sum(body_bytes), 0) FROM outbound_request_store.request "
+                    "WHERE state IN ('pending','sending','retry_wait','needs_resolution')), "
+                    "(SELECT count(*) FROM outbound_request_store.request WHERE submitter = $1 "
+                    "AND ("} +
+        std::string{kCountsTowardCapSql} + "))";
     return sql;
 }
 
@@ -824,7 +831,9 @@ constexpr const char* kOrderingSequenceMoveSql =
 /// insert in enqueue, which takes a position above every committed one. `moved`, with the next
 /// number before and after, is meaningful only when the function returns true. False means the
 /// transaction could not be run or committed (no connection, or BEGIN, a statement or the commit
-/// failed), or the state read was not what the schema promises: the store must not open.
+/// failed), the state read was not what the schema promises, or the sequence or a stored request
+/// is at the largest number an ordering position can hold, so no next number exists to move to or
+/// stay ahead with: the store must not open.
 bool bring_ordering_sequence_forward(pg::PgPool& pool, bool& moved, std::int64_t& next_before,
                                      std::int64_t& next_after) {
     moved = false;
@@ -872,10 +881,22 @@ bool bring_ordering_sequence_forward(pg::PgPool& pool, bool& moved, std::int64_t
             return false;
         }
         // The next number the sequence hands out: `last` once it has not been taken, else the one
-        // after it. It must be greater than the highest stored number.
+        // after it. It must be greater than the highest stored number. At the largest number the
+        // sequence and the column hold there is no next number, and the sum would overflow: the
+        // store stays closed and says why.
+        if (*called != 0 && *last == std::numeric_limits<std::int64_t>::max()) {
+            spdlog::error("OutboundRequestStore: the ordering sequence has handed out the largest "
+                          "number it holds and has no next number");
+            return false;
+        }
         const std::int64_t next = *called != 0 ? *last + 1 : *last;
         if (next > *highest)
             return true;
+        if (*highest == std::numeric_limits<std::int64_t>::max()) {
+            spdlog::error("OutboundRequestStore: a stored request holds the largest ordering "
+                          "number, so the sequence cannot be moved past it");
+            return false;
+        }
         const pg::PgResult move = pg::exec_params(
             conn, kOrderingSequenceMoveSql, std::vector<std::string>{std::to_string(*highest)});
         if (move.status() != PGRES_TUPLES_OK || PQntuples(move.get()) != 1) {
@@ -1186,9 +1207,12 @@ OutboundRequestStore::Result<EnqueueOutcome> OutboundRequestStore::enqueue(const
                                     std::vector<std::string>{std::to_string(*position)});
                 if (move.status() != PGRES_TUPLES_OK || PQntuples(move.get()) != 1)
                     return statement_failed(move, "ordering sequence move failed", fault);
+                // Both figures are printed as they are: adding one to either is not safe at the
+                // largest number the column holds.
                 spdlog::warn("outbound_request_store: the ordering sequence was behind the stored "
-                             "requests while serving and was moved forward (next number {} -> {})",
-                             *handed_out + 1, *position + 1);
+                             "requests while serving and was moved forward (the sequence handed "
+                             "out {}, the request took position {}, the next number follows it)",
+                             *handed_out, *position);
             }
         }
         outcome = EnqueueOutcome{std::string{text_at(row, 0, 0)}, RequestState::Pending, false};
@@ -1336,6 +1360,68 @@ OutboundRequestStore::read_counts(bool queued_only) const {
             counts.queued_bytes += *bytes;
     }
     return counts;
+}
+
+OutboundRequestStore::Result<std::vector<ConnectionQueueCounts>>
+OutboundRequestStore::count_by_connection() const {
+    if (!open_) {
+        count_degrade(metrics_, kReasonStoreNotOpen);
+        return std::unexpected(Error::Unavailable);
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics_, kReasonPoolTimeout);
+        return std::unexpected(Error::Unavailable);
+    }
+    const pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT connection_id, state, count(*) FROM outbound_request_store.request WHERE state "
+        "IN ('pending','sending','retry_wait','needs_resolution') GROUP BY connection_id, state",
+        std::vector<std::string>{});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_request_store: {}", failure(res, "per-connection count failed"));
+        count_degrade(metrics_, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    std::vector<ConnectionQueueCounts> out;
+    for (int row = 0; row < PQntuples(res.get()); ++row) {
+        const auto connection = int_at(res, row, 0);
+        const auto state = state_from_name(text_at(res, row, 1));
+        const auto n = int_at(res, row, 2);
+        if (!connection || !state || !n || *n < 0) {
+            spdlog::error("outbound_request_store: the per-connection count answered an "
+                          "unexpected row");
+            count_degrade(metrics_, kReasonQueryError);
+            return std::unexpected(Error::DbError);
+        }
+        auto at = std::ranges::find(out, *connection, &ConnectionQueueCounts::connection_id);
+        if (at == out.end()) {
+            out.push_back(ConnectionQueueCounts{*connection, {}});
+            at = out.end() - 1;
+        }
+        QueueDepth& depth = at->depth;
+        switch (*state) {
+        case RequestState::Pending:
+            depth.pending = *n;
+            break;
+        case RequestState::Sending:
+            depth.sending = *n;
+            break;
+        case RequestState::RetryWait:
+            depth.retry_wait = *n;
+            break;
+        case RequestState::NeedsResolution:
+            depth.needs_resolution = *n;
+            break;
+        default:
+            spdlog::error("outbound_request_store: the per-connection count answered a state it "
+                          "did not ask for");
+            count_degrade(metrics_, kReasonQueryError);
+            return std::unexpected(Error::DbError);
+        }
+    }
+    std::ranges::sort(out, {}, &ConnectionQueueCounts::connection_id);
+    return out;
 }
 
 OutboundRequestStore::Result<std::vector<std::string>>
@@ -2124,14 +2210,19 @@ OutboundRequestStore::cancel(std::string_view id, RequestState from, std::int32_
     // statement, the statement matches nothing. A `dead` request matches only when it carries an
     // ordering key: it is the release of a head that holds its key. Its `outcome` stays as it was;
     // only the reason, the state and the time change. A `dead` request without a key blocks
-    // nothing and matches nothing. The state and attempt number are the ones the caller read: a
-    // request that moved since (a replay of a `dead` head, the sender's move between two queued
-    // states) matches nothing, so a cancel never ends a request the caller did not see.
+    // nothing and matches nothing. No branch matches a request that still owes the sender's outcome
+    // row (`audit_owed`): the row is built from the state and reason this statement would replace,
+    // so it has to be stored first (the resolution service does that and then tries again), or a
+    // sender that settled the request after the caller's read would have its attempt recorded as
+    // an operator cancel. The state and attempt number are the ones the caller read: a request
+    // that moved since (a replay of a `dead` head, the sender's move between two queued states)
+    // matches nothing, so a cancel never ends a request the caller did not see.
     const auto out = run_transition(
         pool_,
         "UPDATE outbound_request_store.request SET state = 'cancelled', outcome_reason = $2, "
-        "updated_at = now() WHERE id = $1::uuid AND ((state IN ('pending','retry_wait') AND "
-        "attempt_token IS NULL) OR (state = 'dead' AND ordering_key IS NOT NULL)) "
+        "updated_at = now() WHERE id = $1::uuid AND NOT audit_owed AND "
+        "((state IN ('pending','retry_wait') AND attempt_token IS NULL) OR "
+        "(state = 'dead' AND ordering_key IS NOT NULL)) "
         "AND state = $3 AND attempt_no = $4::integer RETURNING state, generation",
         {std::string{id}, std::string{reason::kOperatorCancelled}, std::string{state_name(from)},
          std::to_string(attempt_no)},
