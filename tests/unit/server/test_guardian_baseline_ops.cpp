@@ -12,6 +12,7 @@
  * test_guardian_routes.cpp; this file tests the operations directly.
  */
 
+#include "baseline_commit_fault.hpp"
 #include "baseline_store.hpp"
 #include "guardian_baseline_ops.hpp"
 #include "guaranteed_state_store.hpp"
@@ -1146,20 +1147,21 @@ TEST_CASE("update_baseline: a row deleted after the read is NotFound with or wit
     CHECK(f->kind == BaselineFailureKind::NotFound);
 }
 
-TEST_CASE("update_baseline: a transaction that cannot report completion is outcome unconfirmed",
-          "[pg][guardian_baseline_ops][update][baseline_write]") {
+TEST_CASE("update_baseline: a refused commit is outcome unconfirmed",
+          "[pg][guardian_baseline_ops][update][baseline_write][fault]") {
     OpsHarness h;
-    const auto id = h.seed_baseline("Old");
+    const auto id = h.seed_baseline("Old", {"r1"});
+    h.seed_guard("r2");
     auto d = h.deps();
-    // The store goes away after the operation's read and before its write: the write's
-    // transaction cannot begin or cannot confirm its commit, and says nothing more.
-    d.attempt_fn = [&]() {
-        h.bl_db->drop_now();
-        return true;
-    };
-    const auto r = update_baseline(d, id, named("New"));
+    // Every statement of the write succeeds and the commit itself is refused: the write reached
+    // its commit point and cannot say whether it took effect.
+    yuzu::test::install_baseline_commit_fault(h.bl_db->dsn());
+    auto in = named("New");
+    in.member_rule_ids = std::vector<std::string>{"r2"};
+    const auto r = update_baseline(d, id, in);
     CHECK(r.status == Status::OutcomeUnconfirmed);
     CHECK(r.error.starts_with(kBaselineOutcomeUnconfirmedPrefix));
+    CHECK(h.mutations == 0);
     for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
         const auto f = baseline_failure(surface, BaselineWriteMode::Update, id, r);
         REQUIRE(f.has_value());
@@ -1172,6 +1174,77 @@ TEST_CASE("update_baseline: a transaction that cannot report completion is outco
         CHECK(f->remediation.find(surface == BaselineSurface::Rest ? "GET " : "get_guardian_baseline") !=
               std::string::npos);
     }
+}
+
+TEST_CASE("update_baseline: a failure before the transaction begins is a retryable store fault",
+          "[pg][guardian_baseline_ops][update][baseline_write][fault]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Old");
+    auto d = h.deps();
+    // The store goes away after the operation's read and before its write: no connection can be
+    // leased or BEGIN fails, nothing ran, and the caller may simply retry.
+    d.attempt_fn = [&]() {
+        h.bl_db->drop_now();
+        return true;
+    };
+    const auto r = update_baseline(d, id, named("New"));
+    CHECK(r.status == Status::StoreFailure);
+    CHECK_FALSE(r.error.starts_with(kBaselineOutcomeUnconfirmedPrefix));
+    for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
+        const auto f = baseline_failure(surface, BaselineWriteMode::Update, id, r);
+        REQUIRE(f.has_value());
+        CHECK(f->kind == BaselineFailureKind::StoreFault);
+        CHECK(f->retryable);
+        CHECK(f->audit_result == "failure");
+        CHECK(f->audit_detail == "store unavailable");
+    }
+}
+
+TEST_CASE("update_baseline: a lock timeout and a failed statement are retryable store faults",
+          "[pg][guardian_baseline_ops][update][baseline_write][fault]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Old", {"r1"});
+    h.seed_guard("r2");
+    // A second store on the same database whose connections give up on a lock quickly.
+    yuzu::server::pg::PgPool quick{
+        {.conninfo = h.bl_db->dsn(), .size = 2, .lock_timeout_ms = 300}};
+    REQUIRE(quick.valid());
+    BaselineStore quick_store{quick};
+    REQUIRE(quick_store.is_open());
+    auto d = h.deps();
+    d.baselines = &quick_store;
+
+    const auto expect_store_fault = [&](const BaselineOpResult& r) {
+        CHECK(r.status == Status::StoreFailure);
+        for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
+            const auto f = baseline_failure(surface, BaselineWriteMode::Update, id, r);
+            REQUIRE(f.has_value());
+            CHECK(f->kind == BaselineFailureKind::StoreFault);
+            CHECK(f->retryable);
+            CHECK(f->audit_detail == "store unavailable");
+        }
+    };
+    {
+        // Another session holds the row lock: the update's first statement hits the timeout.
+        yuzu::server::pg::PgConn holder{PQconnectdb(h.bl_db->dsn().c_str())};
+        REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult begin{PQexec(holder.get(), "BEGIN")};
+        REQUIRE(begin.ok());
+        yuzu::server::pg::PgResult lock{PQexec(
+            holder.get(), ("SELECT 1 FROM baseline_store.baselines WHERE baseline_id = '" + id +
+                           "' FOR UPDATE")
+                              .c_str())};
+        REQUIRE(lock.status() == PGRES_TUPLES_OK);
+        const auto r = update_baseline(d, id, named("New"));
+        expect_store_fault(r);
+        CHECK(r.error.find("lock timeout") != std::string::npos);
+    }
+    // A statement the database refuses (the member table is gone).
+    h.bl_exec("ALTER TABLE baseline_store.baseline_rules RENAME TO yuzu_test_gone");
+    auto in = named("Newer");
+    in.member_rule_ids = std::vector<std::string>{"r2"};
+    expect_store_fault(update_baseline(d, id, in));
+    CHECK(h.mutations == 0);
 }
 
 TEST_CASE("update_baseline: the causes known to roll back keep their own answers",
@@ -1223,6 +1296,15 @@ TEST_CASE("baseline_failure: each status maps to one kind, row result and retry 
         {Status::Conflict, std::string(kConflictPrefix) + " baseline name 'x' already exists",
          K::Conflict, "failure", false},
         {Status::StoreFailure, "update failed: boom", K::StoreFault, "failure", true},
+        // Store texts that changed nothing and may be retried: a transaction that never began, a
+        // lock timeout (55P03) and a deadlock victim (40P01).
+        {Status::StoreFailure, "transaction did not start: no connection", K::StoreFault,
+         "failure", true},
+        {Status::StoreFailure,
+         "update failed: ERROR:  canceling statement due to lock timeout", K::StoreFault,
+         "failure", true},
+        {Status::StoreFailure, "update failed: ERROR:  deadlock detected", K::StoreFault,
+         "failure", true},
         {Status::StoreUnavailable, "database not open", K::StoreFault, "failure", true},
         {Status::ReadDegraded, "baseline read degraded", K::StoreFault, "failure", true},
         {Status::MemberReadDegraded, "query failed", K::StoreFault, "failure", true},

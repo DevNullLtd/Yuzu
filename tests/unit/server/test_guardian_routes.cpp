@@ -28,6 +28,7 @@
  *     Push fix.
  */
 
+#include "baseline_commit_fault.hpp"
 #include "baseline_store.hpp"
 #include "guardian_api_local.hpp" // make_local_guardian_api (#7553)
 #include "guardian_model.hpp"
@@ -45,6 +46,7 @@
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
 
+#include <atomic>
 #include <catch2/catch_test_macros.hpp>
 
 #include <httplib.h>
@@ -3533,6 +3535,30 @@ TEST_CASE("baseline update (fragment): a refused row write shows the store error
     CHECK(h.baseline_mutations == 0);
 }
 
+TEST_CASE("baseline update (fragment): a refused commit says the outcome is not confirmed and writes no audit row",
+          "[pg][guardian_routes][baseline][update][fault]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    // Every statement of the save succeeds and its commit is refused: the form must not say the
+    // save failed outright, because the change may or may not be stored.
+    yuzu::test::install_baseline_commit_fault(h.bl_db_pg->dsn());
+
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1?name=Renamed&guards=GuardOne");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body ==
+          form_banner("Save failed: the outcome is not confirmed. Reload the Baseline to see "
+                      "whether the change was stored before saving again.") +
+              edit_form_body(h, "bl1"));
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    CHECK(h.audit_log.empty());
+    CHECK(h.baseline_mutations == 0);
+    // The refused commit kept nothing.
+    CHECK(h.baselines->get_baseline("bl1")->name == "BL1");
+    CHECK(h.baselines->get_members("bl1") == std::vector<std::string>{"g1"});
+}
+
 TEST_CASE("baseline update (fragment): members failing to save roll the whole edit back, no audit row",
           "[pg][guardian_routes][baseline][update][partial][characterization]") {
     // The name and the members are written in one transaction: when the member replace fails
@@ -3693,17 +3719,23 @@ TEST_CASE("baseline update (fragment): a token that goes stale between the read 
     h.seed_guard("g1", "GuardOne");
     h.seed_baseline("bl1", "BL1", {"g1"});
     const auto token = h.baselines->get_baseline("bl1")->updated_at;
-    bool moved = false;
+    // The hook runs on the server's request thread: it records what happened and the assertions
+    // run on this thread.
+    std::atomic<bool> moved{false};
+    std::atomic<bool> renamed{false};
     h.on_auth_call = [&](int n) {
         if (n == 2 && !moved) { // the update's own actor look-up: after its read, before its write
             moved = true;
-            REQUIRE(h.baselines->rename_baseline("bl1", "Interleaved", std::nullopt, "other-writer"));
+            renamed = h.baselines->rename_baseline("bl1", "Interleaved", std::nullopt,
+                                                   "other-writer")
+                          .has_value();
         }
     };
     auto res = post_form(h, "/fragments/guardian/baseline/bl1?name=FormName&guards=GuardOne"
                             "&expected_updated_at=" + std::to_string(token));
     REQUIRE(res != nullptr);
     CHECK(moved);
+    CHECK(renamed);
     CHECK(res->body == form_banner(kBaselineChangedText) + edit_form_body(h, "bl1"));
     CHECK(h.baselines->get_baseline("bl1")->name == "Interleaved");
     CHECK(h.audit_log.empty());

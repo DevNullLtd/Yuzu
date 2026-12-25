@@ -13,6 +13,7 @@
  * refusals that change nothing.
  */
 
+#include "baseline_commit_fault.hpp"
 #include "baseline_store.hpp"
 #include "guaranteed_state_store.hpp"
 #include "guardian_baseline_ops_types.hpp"
@@ -1222,13 +1223,13 @@ TEST_CASE("baseline REST writes: a change that cannot be read back is a 503 that
 }
 
 TEST_CASE("baseline REST update: an update whose outcome is not confirmed says to read first",
-          "[guardian][baseline_write][rest][pg]") {
+          "[guardian][baseline_write][rest][pg][fault]") {
     Harness h;
     const auto id = h.seed_baseline("B");
     h.audit_fail_results.clear();
-    // The Baseline store goes away after the attempted row: the write's transaction cannot report
-    // completion, so the answer must not claim that nothing was changed.
-    h.after_attempt = [&h] { h.bl_db->drop_now(); };
+    // Every statement of the write succeeds and its commit is refused: the answer must not claim
+    // that nothing was changed.
+    yuzu::test::install_baseline_commit_fault(h.bl_db->dsn());
     auto r = h.update(id, json{{"name", "C"}});
     CHECK(r.status == 503);
     CHECK(message_of(r.body) == "the outcome is not confirmed; read the Baseline before repeating");
@@ -1240,6 +1241,25 @@ TEST_CASE("baseline REST update: an update whose outcome is not confirmed says t
     CHECK(h.audit[0].result == "attempted");
     CHECK(h.audit[1].result == "failure");
     CHECK(h.audit[1].detail == "outcome unconfirmed");
+}
+
+TEST_CASE("baseline REST update: a write that never began is a retryable store fault",
+          "[guardian][baseline_write][rest][pg][fault]") {
+    Harness h;
+    const auto id = h.seed_baseline("B");
+    h.audit_fail_results.clear();
+    // The store goes away after the attempted row: no connection can be leased or BEGIN fails.
+    // Nothing ran, so the caller is told to retry.
+    h.after_attempt = [&h] { h.bl_db->drop_now(); };
+    auto r = h.update(id, json{{"name", "C"}});
+    CHECK(r.status == 503);
+    CHECK(message_of(r.body).find("not confirmed") == std::string::npos);
+    CHECK(message_of(r.body).find("nothing was changed") != std::string::npos);
+    CHECK(r.body["error"]["retry_after_ms"] == 5000);
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].result == "attempted");
+    CHECK(h.audit[1].result == "failure");
+    CHECK(h.audit[1].detail == "store unavailable");
 }
 
 // ── update bounds and body shapes ────────────────────────────────────────────────────────────────

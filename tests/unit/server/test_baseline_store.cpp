@@ -40,6 +40,7 @@
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "store_errors.hpp"
+#include "baseline_commit_fault.hpp"
 #include "../test_helpers.hpp"
 #include "../test_log_capture.hpp"
 
@@ -1469,6 +1470,111 @@ TEST_CASE("update_baseline_atomic: a stale token, a gone row and a taken name ro
     REQUIRE_FALSE(broken.has_value());
     CHECK(store.get_baseline(*a)->name == "A");
     CHECK(fired == 0);
+}
+
+// ── update_baseline_atomic: how each failure is told apart ──────────────────────────────────────
+// Only a transaction that reached its COMMIT and did not confirm it may be reported as an
+// unconfirmed outcome. Every failure before that point changed nothing and is a plain refusal.
+
+TEST_CASE("update_baseline_atomic: a refused COMMIT is an unconfirmed outcome and keeps nothing",
+          "[pg][baseline_store][baseline_write][fault]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    const auto a = store.create_baseline(make_baseline("A"));
+    REQUIRE(a.has_value());
+    REQUIRE(store.set_members(*a, {"r1"}).has_value());
+    int fired = 0;
+    store.set_on_baseline_mutation([&] { ++fired; });
+    // Every statement of the update succeeds; the commit itself is refused by a deferred trigger.
+    yuzu::test::install_baseline_commit_fault(db.dsn());
+
+    auto r = store.update_baseline_atomic(*a, std::string{"A2"}, std::nullopt, "u",
+                                          std::vector<std::string>{"r9"});
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().starts_with(kBaselineOutcomeUnconfirmedPrefix));
+    CHECK(fired == 0);
+    // The refused commit rolled the transaction back: name and members are as they were.
+    CHECK(store.get_baseline(*a)->name == "A");
+    CHECK(store.get_members(*a) == std::vector<std::string>{"r1"});
+}
+
+TEST_CASE("update_baseline_atomic: a transaction that never began is a plain refusal",
+          "[pg][baseline_store][baseline_write][fault]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    const auto a = store.create_baseline(make_baseline("A"));
+    REQUIRE(a.has_value());
+    // The database goes away: no connection can be leased or BEGIN fails. Nothing ran.
+    db.drop_now();
+    auto r = store.update_baseline_atomic(*a, std::string{"A2"}, std::nullopt, "u", std::nullopt);
+    REQUIRE_FALSE(r.has_value());
+    CHECK_FALSE(r.error().starts_with(kBaselineOutcomeUnconfirmedPrefix));
+    CHECK(r.error().starts_with("transaction did not start"));
+    CHECK_FALSE(is_conflict_error(r.error()));
+}
+
+TEST_CASE("update_baseline_atomic: a lock timeout and a failed statement are plain refusals",
+          "[pg][baseline_store][baseline_write][fault]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .lock_timeout_ms = 300}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    const auto a = store.create_baseline(make_baseline("A"));
+    REQUIRE(a.has_value());
+    {
+        // Another session holds the row lock: the update's first statement waits and the lock
+        // timeout (SQLSTATE 55P03) ends it.
+        pg::PgConn holder{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+        pg::PgResult begin{PQexec(holder.get(), "BEGIN")};
+        REQUIRE(begin.ok());
+        pg::PgResult lock{PQexec(
+            holder.get(),
+            ("SELECT 1 FROM baseline_store.baselines WHERE baseline_id = '" + *a +
+             "' FOR UPDATE")
+                .c_str())};
+        REQUIRE(lock.status() == PGRES_TUPLES_OK);
+        auto r = store.update_baseline_atomic(*a, std::string{"A2"}, std::nullopt, "u",
+                                              std::nullopt);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with("update failed:"));
+        CHECK_FALSE(r.error().starts_with(kBaselineOutcomeUnconfirmedPrefix));
+        CHECK_FALSE(r.error().starts_with(kBaselineRowGonePrefix));
+    }
+    CHECK(store.get_baseline(*a)->name == "A");
+
+    // A member insert that fails (the table is gone) is a plain refusal too.
+    exec_sql(db.dsn(), "ALTER TABLE baseline_store.baseline_rules RENAME TO yuzu_test_gone");
+    auto broken = store.update_baseline_atomic(*a, std::nullopt, std::nullopt, "u",
+                                               std::vector<std::string>{"r9"});
+    REQUIRE_FALSE(broken.has_value());
+    CHECK_FALSE(broken.error().starts_with(kBaselineOutcomeUnconfirmedPrefix));
+}
+
+TEST_CASE("update_baseline_atomic and set_members store an embedded NUL as U+FFFD",
+          "[pg][baseline_store][baseline_write]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    const auto a = store.create_baseline(make_baseline("A"));
+    REQUIRE(a.has_value());
+    const std::string nul_id{"r\0x", 3};
+    const std::string nul_name{"na\0me", 5};
+    const std::string fffd = "\xEF\xBF\xBD";
+    // update_baseline_atomic: the name and the member id each lose the NUL, not their tail.
+    REQUIRE(store.update_baseline_atomic(*a, nul_name, std::nullopt, "u",
+                                         std::vector<std::string>{nul_id})
+                .has_value());
+    CHECK(store.get_baseline(*a)->name == "na" + fffd + "me");
+    CHECK(store.get_members(*a) == std::vector<std::string>{"r" + fffd + "x"});
+    // set_members maps the same way.
+    REQUIRE(store.set_members(*a, {std::string{"q\0z", 3}}).has_value());
+    CHECK(store.get_members(*a) == std::vector<std::string>{"q" + fffd + "z"});
 }
 
 TEST_CASE("get_baseline_with_members reads the row and its sorted members in one call",

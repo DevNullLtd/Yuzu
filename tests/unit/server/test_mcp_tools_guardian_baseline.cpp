@@ -16,6 +16,7 @@
 /// the attempted-row refusal, a lost closing row, store faults, a members failure after the
 /// row was written, a failed read-back and every unwired closure.
 
+#include "baseline_commit_fault.hpp"
 #include "baseline_store.hpp"
 #include "guaranteed_state_store.hpp"
 #include "guardian_baseline_ops.hpp"
@@ -965,9 +966,9 @@ TEST_CASE("guardian baseline mcp: an update whose outcome is not confirmed says 
     Twin t;
     const std::string id = t.seed_baseline("Base");
     t.clear_audit();
-    // The Baseline store goes away after the attempted row: the write's transaction cannot report
-    // completion, so the answer must not claim that nothing was changed.
-    t.after_attempt = [&t] { t.bl_db->drop_now(); };
+    // Every statement of the write succeeds and its commit is refused: the answer must not claim
+    // that nothing was changed.
+    yuzu::test::install_baseline_commit_fault(t.bl_db->dsn());
     const json r = t.call("update_guardian_baseline", {{"baseline_id", id}, {"name", "Renamed"}});
     check_internal_no_retry(r, "the outcome is not confirmed; read the Baseline before repeating",
                             "get_guardian_baseline");
@@ -978,6 +979,22 @@ TEST_CASE("guardian baseline mcp: an update whose outcome is not confirmed says 
     CHECK(t.domain[1].line() == std::string(kUpdateAction) + "|failure|GuaranteedState|" + id);
     CHECK(t.domain[1].detail == "outcome unconfirmed");
     CHECK(count_rows(t.generic_rows, "mcp.update_guardian_baseline|failure") == 1);
+}
+
+TEST_CASE("guardian baseline mcp: an update that never began is a retryable store fault",
+          "[mcp][guardian_baseline_mcp][fault]") {
+    Twin t;
+    const std::string id = t.seed_baseline("Base");
+    t.clear_audit();
+    // The store goes away after the attempted row: nothing ran, so the caller may retry.
+    t.after_attempt = [&t] { t.bl_db->drop_now(); };
+    const json r = t.call("update_guardian_baseline", {{"baseline_id", id}, {"name", "Renamed"}});
+    check_retryable(r, "store unavailable");
+    CHECK(r["error"]["message"].get<std::string>().find("not confirmed") == std::string::npos);
+    REQUIRE(t.domain.size() == 2);
+    CHECK(t.domain[0].result == "attempted");
+    CHECK(t.domain[1].line() == std::string(kUpdateAction) + "|failure|GuaranteedState|" + id);
+    CHECK(t.domain[1].detail == "store unavailable");
 }
 
 // ───────────────────────── unwired closures ───────────────────────────────────────
