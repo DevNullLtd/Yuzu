@@ -3587,8 +3587,10 @@ test('macOS Endpoint Security app packaging',
   _python3_test,
   args: [files('test_macos_app_packaging.py')],
   suite: 'agent',
-  # ~25 s on the macOS CI runner with 81 cases; more since (governance bci-2).
-  timeout: 90,
+  # A longer version of this suite (157 to 159 cases; 143 here) took 45 s on a Mac at load average 6 and
+  # 86 s at load average 22. About 15 s is harness self-tests that wait out deliberate timeouts. The
+  # bound leaves room for a loaded CI runner.
+  timeout: 240,
 )
 test('macOS development foundation checks',
   _python3_test,
