@@ -372,6 +372,27 @@ TEST_CASE("open_files answer: one cause in two processes is named once", "[proce
     CHECK(out.provenance == "processes:open_files:process_refused");
 }
 
+TEST_CASE("open_files answer: a descriptor whose kind could not be read never makes a filtered answer complete",
+          "[processes][agent]") {
+    // An I/O error on one descriptor: the row is kept as kind other with a name error, and the reader marks
+    // the process partial_enumeration_error.
+    OpenDescriptor unread = other_kind(4, DescriptorKind::other, "");
+    unread.name = std::unexpected(yuzu::shared::FieldCause::unreadable);
+    const auto list = listing({process(10, {file(3, "/a"), unread}, ProcessOutcome::partial_enumeration_error)});
+    for (const auto& filter : {filters_of({{"kind", "file"}}), filters_of({{"sha256", kDigest}})}) {
+        Hashes hashes;
+        const auto out = answer(list, filter, hashes);
+        const auto summary = summary_of(out);
+        CHECK(summary[14] == "partial");
+        CHECK(summary[15] == "process_enumeration_error");
+        CHECK(out.provenance == "processes:open_files:process_enumeration_error");
+    }
+    // The same process read whole is a definite answer.
+    Hashes hashes;
+    const auto whole = listing({process(10, {file(3, "/a"), other_kind(4, DescriptorKind::pipe, "")})});
+    CHECK(summary_of(answer(whole, filters_of({{"kind", "file"}}), hashes))[14] == "complete");
+}
+
 TEST_CASE("open_files answer: the sha256 filter regards regular files only", "[processes][agent]") {
     Hashes hashes;
     const auto list = listing({process(10, {file(3, "/a"), other_kind(4, DescriptorKind::socket, "socket:[1]"),
