@@ -11,8 +11,10 @@
 %% and the TLS handshake exchanged its bytes. The timeouts sit above the
 %% prelude's own deadline (tests/test_gateway_eunit_shards.py), so warm_up/0,
 %% which stops itself at that deadline, is never cancelled by EUnit. run/1 has
-%% no overall deadline (only its handshake steps are bounded); here it runs
-%% after the code is already loaded, so it is quick.
+%% no overall deadline (only its handshake steps are bounded). In a shard it
+%% usually runs after the prelude has loaded the code and is quick; in the
+%% whole-suite run, or after a prelude cut short, it may be the first to load
+%% it, which the 180 s timeout covers.
 run_loads_every_app_and_completes_the_handshake_test_() ->
     {timeout, 180,
      fun() ->

@@ -32,7 +32,7 @@
 %%% if it overruns, and prints one line saying how long it took and how far it
 %%% got. Each application's modules are loaded in a separate call, the most
 %%% costly first, so a warm-up cut short keeps the applications it finished
-%%% (the one it was loading when killed is loaded again later, on first use).
+%%% (the modules of the one it was loading when killed load later, on first use).
 %%%
 %%% It loads yuzu_gw's modules but does not start yuzu_gw: several modules stop
 %%% and start that application with their own environment. It starts only what
@@ -54,9 +54,11 @@
 %% CPU beside 12 busy loops. Inside a real rebar3 shard (about 580 modules loaded
 %% and 440 processes) the same loading runs 8-10 times slower, so on a heavily
 %% contended runner the warm-up can stop at this deadline part-way and leave the
-%% rest of the cost to the first user. It is deliberately not raised further: a
-%% shard loaded enough to need more than this would overrun the wrapper's 540 s
-%% deadline in its own tests anyway. The config script's EUnit timeout, and
+%% rest of the cost to the first user. It is deliberately not raised further:
+%% a longer deadline spends more of the wrapper's 540 s shard budget on a warm-up
+%% that may still not finish, while a warm-up cut short only moves the remaining
+%% loading to its first use, which the TLS fixtures' own warm-ups and bounded
+%% cases absorb. The config script's EUnit timeout, and
 %% every timeout in yuzu_gw_eunit_prelude_tests, sit above this
 %% (tests/test_gateway_eunit_shards.py).
 -define(DEADLINE_MS, 150000).
