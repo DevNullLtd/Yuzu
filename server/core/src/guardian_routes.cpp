@@ -1595,18 +1595,21 @@ namespace {
 constexpr const char* kBaselineChangedBanner =
     "This Baseline changed since you opened it. Reload it and try again.";
 
-// The edit form's hidden `expected_updated_at` field. Absent: no precondition (the save applies
-// whatever the Baseline holds now). Present: it must be a plain non-negative decimal integer that
-// fits an int64, otherwise the save is refused (`malformed`). The value is never echoed.
+// The edit form's hidden `expected_updated_at` field. The edit save requires it: absent, or not a
+// plain non-negative decimal integer that fits an int64, the save is refused (`absent` /
+// `malformed`) and the form is rendered again with a fresh token. The value is never echoed.
 struct FormVersionToken {
     std::optional<std::int64_t> value;
+    bool absent{false};
     bool malformed{false};
 };
 
 FormVersionToken parse_form_version_token(const httplib::Request& req) {
     FormVersionToken t;
-    if (!req.has_param("expected_updated_at"))
+    if (!req.has_param("expected_updated_at")) {
+        t.absent = true;
         return t;
+    }
     const std::string v = req.get_param_value("expected_updated_at");
     std::int64_t n = 0;
     const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
@@ -1878,11 +1881,12 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
     auto get = [&](const std::string& k) -> std::string {
         return req.has_param(k) ? req.get_param_value(k) : std::string{};
     };
-    // A form that carries the version token it was built from saves only if the Baseline still
-    // carries it; a form without the field saves as it always did. A malformed token writes
-    // nothing.
+    // The save replaces the member list, so it needs the version token the form was built from and
+    // applies only if the Baseline still carries it. A form without the field, or with a malformed
+    // one, writes nothing and gets the form again with a fresh token. The shared operation checks
+    // the token again before the write and inside it.
     const auto token = parse_form_version_token(req);
-    if (token.malformed)
+    if (token.absent || token.malformed)
         return fail(kBaselineChangedBanner);
 
     // The shared operation reads the Baseline first, then checks the name, resolves the posted

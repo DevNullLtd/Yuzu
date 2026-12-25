@@ -6,7 +6,8 @@ A call that replaces a Baseline's member list must carry the version token (REST
 `BaselineOpsDeps::members_need_precondition`; a twin that forgets the line would silently accept
 a members-only update with no token. The gate requires an executable assignment of `true` in the
 REST write handler's file and in the MCP write closure's file, and none in the dashboard route
-file (the dashboard form carries its own optional token field).
+file (the dashboard edit handler refuses a save without its own token before the shared
+operation is called, so it never relies on the flag).
 
 LIMITS. Lexical: it proves the line exists in the file, not that it is on the path of the right
 handler. The behaviour is pinned by the REST and MCP unit tests (428 and -32602 with members and
