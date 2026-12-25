@@ -872,7 +872,9 @@ TEST_CASE("resolution service: a request that is being sent is in_flight for a c
           "owed row and no 503",
           "[outbound_resolution]") {
     // The first read shows a request that is being sent and still carries an earlier attempt's
-    // flag: no owed row is built (the builder refuses a request that is being sent).
+    // flag. No owed row is built: the change matches nothing, and the service's own check of the
+    // fresh read's state refuses before it reads the whole request or reaches the row builder
+    // (the events show no record read).
     {
         Harness h;
         h.backend.head.state = S::Sending;

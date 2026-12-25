@@ -115,6 +115,13 @@ was given, never its value.
   changed and the call answers `503`, so retry it. The same happens while the audit store cannot take
   rows: cancel and resolve answer `503` and change nothing until it is back (see the
   [operator runbook](../outbound-runbook.md#the-audit-trail-is-behind)).
+- A request in `retry_wait` that still owes its audit row (`audit_pending`) is not tried again until
+  that row is stored: at least until the server's audit reconciler runs after the request has been
+  unchanged for 10 seconds (it runs every 30 seconds), and for as long as the audit store cannot take
+  the row. A request with an ordering key held this way holds its key, so the later requests of the
+  key wait as well, and show it as their `blocked_by`. Nothing is sent twice. The alert
+  `YuzuOutboundAuditOwedStale` fires when the wait passes 5 minutes (see the [operator
+  runbook](../outbound-runbook.md#an-owed-audit-row-is-holding-retries)).
 - A request in `needs_resolution` holds a queue slot until you act. Nothing resolves it automatically.
   A request in `needs_resolution` or `dead` with an ordering key also holds the later requests of its key.
 - A cancelled, abandoned, dead or expired request keeps its caller key; use a new key to send the

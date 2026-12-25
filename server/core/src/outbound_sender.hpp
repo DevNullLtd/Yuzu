@@ -235,6 +235,9 @@ public:
                                                                  std::int32_t attempt_no) = 0;
     /// Requests whose outcome audit row is still owed (the gauge's source).
     [[nodiscard]] virtual RequestResult<std::int64_t> count_audit_owed() const = 0;
+    /// The age in seconds of the oldest owed outcome audit row of a request that is not
+    /// `sending`; 0 when none (the oldest-owed gauge's source).
+    [[nodiscard]] virtual RequestResult<std::int64_t> oldest_audit_owed_age_seconds() const = 0;
     [[nodiscard]] virtual std::expected<Connection, ConnectionError>
     connection(std::int64_t id) const = 0;
     [[nodiscard]] virtual std::expected<OpenedCredential, ConnectionError>
@@ -266,6 +269,7 @@ public:
     [[nodiscard]] RequestResult<bool> mark_audit_written(std::string_view id,
                                                          std::int32_t attempt_no) override;
     [[nodiscard]] RequestResult<std::int64_t> count_audit_owed() const override;
+    [[nodiscard]] RequestResult<std::int64_t> oldest_audit_owed_age_seconds() const override;
     [[nodiscard]] std::expected<Connection, ConnectionError>
     connection(std::int64_t id) const override;
     [[nodiscard]] std::expected<OpenedCredential, ConnectionError>

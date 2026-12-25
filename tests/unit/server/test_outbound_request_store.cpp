@@ -523,6 +523,8 @@ TEST_CASE("request store[pg]: a read that fails on a database error is counted",
     CHECK(degrades("query_error") == 2);
     CHECK(error_of(f.store->count_queue()) == Err::DbError);
     CHECK(degrades("query_error") == 3);
+    CHECK(error_of(f.store->oldest_audit_owed_age_seconds()) == Err::DbError);
+    CHECK(degrades("query_error") == 4);
     CHECK(degrades("store_not_open") == 0);
     CHECK(degrades("pool_acquire_timeout") == 0);
 }
@@ -538,6 +540,17 @@ TEST_CASE("request store: a closed store answers the per-connection count as una
     CHECK(metrics.counter(kDegrade, {{"reason", "store_not_open"}}).value() == 1);
     CHECK(error_of(store.count_by_connection()) == Err::Unavailable);
     CHECK(metrics.counter(kDegrade, {{"reason", "store_not_open"}}).value() == 2);
+}
+
+TEST_CASE("request store: a closed store answers the oldest-owed read as unavailable and counts it",
+          "[outbound_request]") {
+    PgPool pool{{.conninfo = "this is not a conninfo string"}};
+    OutboundRequestStore store{pool};
+    REQUIRE_FALSE(store.is_open());
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    CHECK(error_of(store.oldest_audit_owed_age_seconds()) == Err::Unavailable);
+    CHECK(metrics.counter(kDegrade, {{"reason", "store_not_open"}}).value() == 1);
 }
 
 TEST_CASE("request store[pg]: the per-connection count of an empty table is empty",
