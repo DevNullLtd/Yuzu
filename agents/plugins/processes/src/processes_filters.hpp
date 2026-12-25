@@ -106,7 +106,8 @@ parse_filters(const Get& get, std::span<const std::string_view> taken) {
     if (const std::string_view text{get("path")}; !text.empty())
         out.path = ascii_lower(text);
     if (const std::string_view text{get("kind")}; !text.empty()) {
-        std::string kind = ascii_lower(text);
+        // Lowercase only, as the definition's enum is: another spelling is refused.
+        std::string kind{text};
         if (std::find(kKindValues.begin(), kKindValues.end(), kind) == kKindValues.end())
             return invalid("kind");
         out.kind = std::move(kind);

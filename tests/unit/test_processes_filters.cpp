@@ -111,13 +111,13 @@ TEST_CASE("processes filters: a value that does not parse names its key", "[proc
     CHECK(error("user", std::string(pf::kMaxUserFilterBytes + 1, 'u')) ==
           "error|filter_invalid|user");
     CHECK(error("user", std::string(pf::kMaxUserFilterBytes, 'u')).empty());
-    for (const char* kind : {"files", "", "FILE ", "map", "mapped", "sock"}) {
+    for (const char* kind : {"files", "", "FILE ", "map", "mapped", "sock", "Socket", "PIPE", "Directory"}) {
         INFO(kind);
         CHECK(error("kind", kind) == (std::string_view{kind}.empty() ? "" : "error|filter_invalid|kind"));
     }
-    for (const char* kind : {"file", "Directory", "PIPE", "socket", "device", "other"})
+    for (const char* kind : {"file", "directory", "pipe", "socket", "device", "other"})
         CHECK(error("kind", kind).empty());
-    CHECK(filters({{"kind", "Socket"}}).kind == "socket"); // held lower-case
+    CHECK(filters({{"kind", "socket"}}).kind == "socket");
     CHECK(error("pid", "4294967295").empty());
     CHECK(error("sha256", std::string(64, 'F')).empty());
     CHECK(error("min_age", "0").empty());
