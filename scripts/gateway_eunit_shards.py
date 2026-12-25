@@ -25,12 +25,17 @@ WHAT A SHARD RUNS, AND WHY IT IS THE SAME AS `--dir`
     * the module set: `eunit_units` applies the same rules --
       - top-level `apps/yuzu_gw/test/*.erl` only (eunit does not recurse,
         so `test/ct/*_SUITE.erl` was never in the `--dir` run either);
-      - `M_tests` is dropped when `M` is present (no such pair exists
-        today; the rule is here so one added later is not run twice);
+      - `M_tests` is dropped when `M` is present (one such pair exists
+        today, yuzu_gw_eunit_prelude with yuzu_gw_eunit_prelude_tests;
+        eunit runs the second as part of the first, so it is not run twice);
       - helper modules (`yuzu_gw_scale_*`, `yuzu_gw_test_listener`, the
-        stub services, ...) ARE included, as `--dir` included them: they
-        define no test functions today, so they contribute zero tests,
-        but a helper that gains one still runs it in exactly one shard;
+        stub services, ...) ARE included, as `--dir` included them: most
+        define no test functions and contribute zero tests, and one that
+        has tests (yuzu_gw_eunit_prelude, through its `_tests` module) runs
+        them in exactly one shard;
+    * one addition: the config script puts a titled
+      yuzu_gw_eunit_prelude:warm_up/0 test ahead of every shard's modules
+      (#10979, SHARD_HARNESS_TESTS below), which `--dir` does not run;
     * the process per module: the shard's modules reach eunit as
       `{spawn, {module, M}}` through gateway/eunit_shard.config.script
       (REBAR_CONFIG + YUZU_GW_EUNIT_SHARD_MODULES, set by the wrapper). The
@@ -40,8 +45,9 @@ WHAT A SHARD RUNS, AND WHY IT IS THE SAME AS `--dir`
       by a link an earlier module left on that process.
   The shards together therefore run the same tests as `--dir` when their
   union is the same module set, which tests/test_gateway_eunit_shards.py
-  pins. Only the ORDER differs: `--dir` runs the directory in the order of
-  an Erlang dict (effectively arbitrary), a shard runs its modules sorted.
+  pins. Two things differ: the ORDER (`--dir` runs the directory in the
+  order of an Erlang dict, effectively arbitrary; a shard runs its modules
+  sorted), and the prelude test every shard runs first (#10979, above).
   Compilation is unaffected: rebar3 eunit compiles the whole `test/` dir
   under the test profile whatever the test selection is, so every helper a
   shard's modules call is built. If rebar3 ever ignored REBAR_CONFIG, it
@@ -70,7 +76,9 @@ WEIGHT_HINTS: per-module wall time in seconds, as a shard runs it (cover
   shards drift apart: run the shards, or every unit in one run with
   `python3 scripts/test_gateway.py gateway eunit --shard 1/1` (cover off,
   one report per module; a plain `rebar3 eunit` runs WITH cover and would
-  give skewed weights), read `_build/test/eunit/TEST-*.xml`, and list the
+  give skewed weights), read `_build/test/eunit/TEST-*.xml` (skip each
+  shard's `TEST-gateway_eunit_prelude_before_*.xml`: that is the prelude,
+  not a module), and list the
   modules over 2s (the wrapper prints each shard's module list and weight
   total). The earlier table came from the Windows MSVC leg WITH cover; on
   Linux it no longer balanced the shards (about 250s against 200s on CI),
@@ -139,13 +147,20 @@ WEIGHT_HINTS = {
     "yuzu_gw_health_concurrency_tests": 2.0,
 }
 DEFAULT_TEST_WEIGHT = 1.0    # an unlisted `*_tests` module
-DEFAULT_HELPER_WEIGHT = 0.0  # anything else: no test functions today
+DEFAULT_HELPER_WEIGHT = 0.0  # anything else: helpers, almost all without tests
 
 TEST_SUFFIX = "_tests"
 
 # The rebar3 config script (relative to the gateway dir) that turns
 # YUZU_GW_EUNIT_SHARD_MODULES into the shard's `eunit_tests`.
 SHARD_CONFIG_SCRIPT = "eunit_shard.config.script"
+
+# Tests the shard config script adds ahead of the shard's modules: the one
+# titled yuzu_gw_eunit_prelude:warm_up/0 entry (#10979). The wrapper leaves
+# them out of the zero-executed check, so a shard whose modules ran nothing
+# still fails. Keep this equal to the number of entries the script prepends
+# (tests/test_gateway_eunit_shards.py pins both).
+SHARD_HARNESS_TESTS = 1
 
 _MODULE_HEADING_RE = re.compile(r"^\s*module '([^']+)'\s*$", re.M)
 

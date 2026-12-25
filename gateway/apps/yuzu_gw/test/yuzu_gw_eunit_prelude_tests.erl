@@ -7,18 +7,24 @@
 -module(yuzu_gw_eunit_prelude_tests).
 -include_lib("eunit/include/eunit.hrl").
 
-%% Every application's modules load, and the TLS handshake completes.
+%% Every application's modules load, a module of each is loaded afterwards,
+%% and the TLS handshake exchanged its bytes. The timeouts sit above the
+%% prelude's own deadline (tests/test_gateway_eunit_shards.py), so a slow
+%% warm-up fails on its own bound rather than being cancelled by EUnit.
 run_loads_every_app_and_completes_the_handshake_test_() ->
-    {timeout, 120,
+    {timeout, 180,
      fun() ->
          #{loaded := Loaded, handshake := Handshake} = yuzu_gw_eunit_prelude:run(none),
          ?assertEqual([gun, cowboy, cowlib, ranch, ssl, public_key, crypto, yuzu_gw],
                       [App || {App, _} <- Loaded]),
          [?assertEqual({App, ok}, {App, Result}) || {App, Result} <- Loaded],
-         ?assertEqual(ok, Handshake)
+         [?assertNotEqual({M, false}, {M, code:is_loaded(M)})
+          || M <- [gun_http2, cowboy_http2, cow_http2, ranch_acceptor, ssl_handshake,
+                   pubkey_cert, crypto, yuzu_grpc_client]],
+         ?assertEqual({exchanged, <<"q">>}, Handshake)
      end}.
 
 %% warm_up/0 returns ok whatever happens inside it: it is the first test of
 %% every shard and must not fail one.
 warm_up_returns_ok_test_() ->
-    {timeout, 120, fun() -> ?assertEqual(ok, yuzu_gw_eunit_prelude:warm_up()) end}.
+    {timeout, 180, fun() -> ?assertEqual(ok, yuzu_gw_eunit_prelude:warm_up()) end}.

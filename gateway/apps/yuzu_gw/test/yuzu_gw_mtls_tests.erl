@@ -406,11 +406,31 @@ handshake_setup() ->
 %% One throwaway handshake before any case runs (#10979). It takes the one-off
 %% cost of the first TLS handshake, so that cost does not land in the first
 %% case. The result is deliberately not asserted: the cases own every
-%% assertion, and a warm-up that fails leaves them to report the real fault.
+%% assertion, and a warm-up that fails leaves them to report the real fault. It
+%% runs in a process of its own and is killed if it overruns, so nothing it
+%% waits on can hold up setup, and one that does not complete says so.
 warm_up(Certs, Port) ->
-    case catch ssl:connect("localhost", Port, client_ssl_opts(Certs, none), ?WARM_TIMEOUT_MS) of
-        {ok, Sock} -> _ = ssl:close(Sock), ok;
-        _ -> ok
+    {Pid, Ref} =
+        spawn_monitor(fun() ->
+                          exit({warm_up,
+                                case ssl:connect("localhost", Port, client_ssl_opts(Certs, none),
+                                                 ?WARM_TIMEOUT_MS) of
+                                    {ok, Sock} -> _ = ssl:close(Sock), ok;
+                                    {error, _} = Error -> Error
+                                end})
+                      end),
+    Outcome = receive
+                  {'DOWN', Ref, process, Pid, {warm_up, Result}} -> Result;
+                  {'DOWN', Ref, process, Pid, _} -> crashed
+              after ?WARM_TIMEOUT_MS + 5000 ->
+                  exit(Pid, kill),
+                  receive {'DOWN', Ref, process, Pid, _} -> ok end,
+                  killed
+              end,
+    case Outcome of
+        ok -> ok;
+        _ -> io:format(user, "~n~p: TLS warm-up handshake did not complete (~P); the first "
+                             "case may pay the first-use cost~n", [?MODULE, Outcome, 6])
     end.
 
 %% Every handshake case is built here, so no case can be left on EUnit's 5 s

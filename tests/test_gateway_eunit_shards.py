@@ -227,16 +227,32 @@ class ShardConfigScript(unittest.TestCase):
         path = os.path.join(ROOT, 'gateway', ges.SHARD_CONFIG_SCRIPT)
         src = _read(path)
         self.assertIn('Prelude = {"gateway eunit prelude before " ++ atom_to_list(hd(Mods)),', src)
-        m = re.search(r'\{timeout, (\d+), \{yuzu_gw_eunit_prelude, warm_up\}\}\}', src)
+        # In a process of its own, so a cancelled prelude cannot cancel the
+        # shard's modules after it.
+        m = re.search(r'\{spawn, \{timeout, (\d+), \{yuzu_gw_eunit_prelude, warm_up\}\}\}\}',
+                      src)
         self.assertIsNotNone(m)
         prelude = os.path.join(ROOT, 'gateway', 'apps', 'yuzu_gw', 'test',
                                'yuzu_gw_eunit_prelude.erl')
         d = re.search(r'-define\(DEADLINE_MS, (\d+)\)\.', _read(prelude))
         self.assertIsNotNone(d)
+        # The wrapper leaves the prelude out of its zero-executed check
+        # (#4800), and the constant it uses must match what the script adds.
+        self.assertEqual(ges.SHARD_HARNESS_TESTS, 1)
+        self.assertEqual(src.count('[Prelude | '), ges.SHARD_HARNESS_TESTS)
+        self.assertIn('harness_tests=SHARD_HARNESS_TESTS if shard else 0', _read(WRAPPER))
         # The EUnit timeout must sit above the prelude's own deadline, so the
         # prelude stops itself and reports where it was rather than being
         # cancelled by EUnit.
         self.assertGreater(int(m.group(1)) * 1000, int(d.group(1)))
+        # ... and so must every timeout in the prelude's own tests.
+        tests_src = _read(prelude.replace('.erl', '_tests.erl'))
+        timeouts = [int(t) for t in re.findall(r'\{timeout, (\d+),', tests_src)]
+        self.assertTrue(timeouts)
+        for t in timeouts:
+            self.assertGreater(t * 1000, int(d.group(1)))
+        # The deadline stays above the 67-82 s measured on one loaded CPU.
+        self.assertGreaterEqual(int(d.group(1)), 120000)
 
     def test_foreign_modules(self):
         out = ("module 'a_tests'\n  module 'base_tests'\n"

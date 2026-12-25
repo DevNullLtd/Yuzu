@@ -59,8 +59,12 @@ NoCover = fun(Cfg) ->
 %% unique to the shard (shards are disjoint, so their first modules differ):
 %% eunit_surefire names its report after the title, and an untitled entry makes
 %% surefire crash at the end of the run and write no reports at all. The
-%% timeout sits above the prelude's own 150 s deadline.
+%% timeout sits above the prelude's own ?DEADLINE_MS (pinned by
+%% tests/test_gateway_eunit_shards.py), and the entry runs in a process of its
+%% own (`spawn'): if EUnit ever did cancel it, only the prelude would be
+%% cancelled, not the shard's modules after it. scripts/test_gateway.py leaves
+%% this one test out of the shard's zero-executed check (#4800).
 Prelude = {"gateway eunit prelude before " ++ atom_to_list(hd(Mods)),
-           {timeout, 180, {yuzu_gw_eunit_prelude, warm_up}}},
+           {spawn, {timeout, 180, {yuzu_gw_eunit_prelude, warm_up}}}},
 lists:keystore(eunit_tests, 1, NoCover(Base),
                {eunit_tests, [Prelude | [{spawn, {module, M}} || M <- Mods]]}).

@@ -174,19 +174,35 @@ warm_up(#{certs := Certs, oneway_port := Port} = State) ->
     Left = fun() -> max(1, Deadline - erlang:monotonic_time(millisecond)) end,
     {Pid, Ref} = spawn_monitor(
                    fun() ->
-                       with_channel(State, https, Port, ssl_opts(Certs, undefined), #{}, #{},
-                                    fun(Name) ->
-                                        _ = wait_for(fun() -> length(up_slots(Name)) =:= 2 end,
-                                                     Left() div 25),
-                                        call(Name, <<"ok">>, Left())
-                                    end)
+                       exit({warm_up,
+                             with_channel(State, https, Port, ssl_opts(Certs, undefined), #{}, #{},
+                                          fun(Name) ->
+                                              _ = wait_for(fun() -> length(up_slots(Name)) =:= 2 end,
+                                                           Left() div 25),
+                                              call(Name, <<"ok">>, Left())
+                                          end)})
                    end),
-    receive
-        {'DOWN', Ref, process, Pid, _} -> ok
-    after ?WARM_TIMEOUT_MS + 5000 ->
-        exit(Pid, kill),
-        receive {'DOWN', Ref, process, Pid, _} -> ok end
-    end.
+    Outcome = receive
+                  {'DOWN', Ref, process, Pid, {warm_up, {ok, _, _}}} -> ok;
+                  {'DOWN', Ref, process, Pid, {warm_up, {error, _} = Error}} -> Error;
+                  {'DOWN', Ref, process, Pid, _} -> crashed
+              after ?WARM_TIMEOUT_MS + 5000 ->
+                  exit(Pid, kill),
+                  receive {'DOWN', Ref, process, Pid, _} -> ok end,
+                  killed
+              end,
+    warm_up_note(Outcome).
+
+%% A warm-up that did not complete says so, so it cannot quietly stop working:
+%% the cases would still pass, until a loaded runner cancelled the first one
+%% again. Only the call's error term is printed (failure_leaks_nothing pins it
+%% path-free), never a crash reason, which could carry configuration.
+warm_up_note(ok) ->
+    ok;
+warm_up_note(Outcome) ->
+    io:format(user, "~n~p: TLS warm-up did not complete (~P); the first case may "
+                    "pay the first-use cost~n", [?MODULE, Outcome, 6]).
+
 
 %% Every case is built here, so no case can be left on EUnit's 5 s default.
 tc(Title, Fun) ->
