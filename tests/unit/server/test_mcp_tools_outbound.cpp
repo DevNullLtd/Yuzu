@@ -1,8 +1,9 @@
 /**
  * test_mcp_tools_outbound.cpp -- PR 1.4: the registry tools `list_outbound_connections` and
- * `get_outbound_connection`, the only MCP surface of an outbound connection. Dispatches JSON-RPC
- * through McpServer::build_handler() with fake ToolDeps closures; the leak case reads a real
- * Postgres store.
+ * `get_outbound_connection`, the only MCP surface of an outbound connection, and the health read
+ * `list_outbound_connection_health` (read-only, twin of GET /api/v1/outbound/connections/health).
+ * Dispatches JSON-RPC through McpServer::build_handler() with fake ToolDeps closures; the leak
+ * case reads a real Postgres store.
  *
  * It also holds the PR 1.8 cases for the registry tools `submit_outbound_request`,
  * `list_outbound_requests` and `get_outbound_request` and the approval ticket of the submit (in
@@ -18,6 +19,7 @@
 #include "mcp_server_testonly.hpp"
 #include "mcp_tool_deps.hpp"
 #include "outbound_connection_admin.hpp"
+#include "outbound_connection_health.hpp"
 
 #include "outbound_connection_pg_support.hpp"
 #include "approval_manager.hpp"
@@ -55,6 +57,7 @@ namespace {
 
 constexpr const char* kList = "list_outbound_connections";
 constexpr const char* kGet = "get_outbound_connection";
+constexpr const char* kHealth = "list_outbound_connection_health";
 
 ob::Connection make_connection(std::int64_t id, const std::string& slug) {
     ob::Connection c;
@@ -93,6 +96,7 @@ struct Harness {
     std::vector<std::string> audit_log; // "action|result"
     bool audit_succeeds{true};
     bool perm_result{true};
+    std::optional<std::string> deny_securable; // perm_fn refuses only this securable
     std::vector<std::string> perm_calls;
 
     std::vector<ob::Connection> connections{make_connection(1, "first"),
@@ -101,6 +105,10 @@ struct Harness {
     ob::OutboundConnectionStore* store{nullptr}; // when set, the closures read it
     bool wire_list{true};
     bool wire_get{true};
+    bool wire_health{true};
+    ob::HealthReport health_report;
+    std::optional<ob::ConnectionError> health_error;
+    int health_calls{0};
 
     void start() {
         auto auth_fn = [this](const httplib::Request&,
@@ -114,12 +122,13 @@ struct Harness {
         auto perm_fn = [this](const httplib::Request&, httplib::Response& res,
                               const std::string& type, const std::string& op) -> bool {
             perm_calls.push_back(type + ":" + op);
-            if (!perm_result) {
+            const bool allowed = perm_result && !(deny_securable && *deny_securable == type);
+            if (!allowed) {
                 res.status = 403;
                 res.set_content(R"({"error":{"code":403,"message":"gate says no"}})",
                                 "application/json");
             }
-            return perm_result;
+            return allowed;
         };
         auto audit_fn = [this](const httplib::Request&, const std::string& action,
                                const std::string& result, const std::string&, const std::string&,
@@ -132,6 +141,14 @@ struct Harness {
         };
 
         ToolDeps deps;
+        if (wire_health)
+            deps.outbound_health_fn =
+                [this]() -> std::expected<ob::HealthReport, ob::ConnectionError> {
+                ++health_calls;
+                if (health_error)
+                    return std::unexpected(*health_error);
+                return health_report;
+            };
         if (wire_list)
             deps.outbound_list_fn =
                 [this]() -> std::expected<std::vector<ob::Connection>, ob::ConnectionError> {
@@ -223,11 +240,11 @@ json error_of(const httplib::Response& res) {
 
 } // namespace
 
-TEST_CASE("outbound tools: two reads and no tool that changes a connection",
+TEST_CASE("outbound tools: three reads and no tool that changes a connection",
           "[mcp][outbound_connection]") {
     const auto rows = tool_security_rows_for_test();
     const auto writes = write_tool_names_for_test();
-    for (const char* tool : {kList, kGet}) {
+    for (const char* tool : {kList, kGet, kHealth}) {
         const auto it = std::find_if(rows.begin(), rows.end(),
                                      [&](const ToolSecurityRow& r) { return r.name == tool; });
         REQUIRE(it != rows.end());
@@ -241,7 +258,7 @@ TEST_CASE("outbound tools: two reads and no tool that changes a connection",
         if (n.find("outbound_connection") == std::string::npos)
             continue;
         INFO(n);
-        CHECK((n == kList || n == kGet));
+        CHECK((n == kList || n == kGet || n == kHealth));
     }
 }
 
@@ -378,6 +395,163 @@ TEST_CASE("outbound tools: unwired closures answer an internal error, never an e
         CHECK(e["code"] == kInternalError);
         CHECK(h.audit_rows_of(tool) == std::vector<std::string>{"failure"});
     }
+}
+
+namespace {
+
+/// Two connections: one held on a known circuit, one with an open circuit.
+ob::HealthReport sample_health() {
+    ob::HealthReport report;
+    report.circuit_known = true;
+    ob::ConnectionHealth held;
+    held.id = 1;
+    held.slug = "first";
+    held.origin = "https://records.example.com:443";
+    held.auth_scheme = "bearer_static";
+    held.queue.pending = 4;
+    held.queue.needs_resolution = 2;
+    held.circuit.known = true;
+    held.health = ob::Health::NeedsResolution;
+    ob::ConnectionHealth open;
+    open.id = 2;
+    open.slug = "second";
+    open.origin = "https://other.example.com:8443";
+    open.auth_scheme = "none";
+    open.quota_group = "vendor_a";
+    open.circuit.known = true;
+    open.circuit.state = ob::CircuitState::Open;
+    open.circuit.failures = 5;
+    open.circuit.retry_in = std::chrono::seconds{12};
+    open.health = ob::Health::CircuitOpen;
+    report.connections = {held, open};
+    return report;
+}
+
+} // namespace
+
+TEST_CASE("outbound health tool: every tier reads the shared view, matching the served schema",
+          "[mcp][outbound_connection][outbound_connection_health]") {
+    for (const std::string tier : {"readonly", "operator", "supervised"}) {
+        INFO("tier: " << tier);
+        Harness h;
+        h.tier = tier;
+        h.health_report = sample_health();
+        const auto body = structured_of(*h.call("list_outbound_connection_health", json::object()));
+        CHECK(h.health_calls == 1);
+        // The same body the REST route answers inside `data`.
+        CHECK(body["connections"] == ob::health_json(h.health_report)["connections"]);
+        CHECK(body["total"] == 2);
+        CHECK(body["connections"][0]["auth_scheme"] == "bearer_static");
+        CHECK(body["connections"][1]["auth_scheme"] == "none");
+        CHECK(body["circuit_known"] == true);
+        CHECK(yuzu::test::schema_violation(
+                  h.served_tool("list_outbound_connection_health")["outputSchema"], body) == "");
+        CHECK_FALSE(body.contains("audit_persisted"));
+        CHECK(h.audit_rows_of("list_outbound_connection_health") ==
+              std::vector<std::string>{"success"});
+    }
+}
+
+TEST_CASE("outbound health tool: a replica that is not the leader answers unavailable, valid "
+          "against the schema",
+          "[mcp][outbound_connection][outbound_connection_health]") {
+    Harness h;
+    h.health_report = sample_health();
+    h.health_report.circuit_known = false;
+    for (auto& c : h.health_report.connections) {
+        c.circuit = {};
+        c.health = ob::Health::Unknown;
+    }
+    const auto body = structured_of(*h.call(kHealth, json::object()));
+    CHECK(body["circuit_known"] == false);
+    CHECK(body["connections"][0]["circuit"] == json{{"state", "unavailable"}});
+    CHECK(body["connections"][0]["health"] == "unknown");
+    CHECK(yuzu::test::schema_violation(h.served_tool(kHealth)["outputSchema"], body) == "");
+}
+
+TEST_CASE("outbound health tool: read-only, no arguments, both permissions",
+          "[mcp][outbound_connection][outbound_connection_health]") {
+    const auto rows = tool_security_rows_for_test();
+    const auto writes = write_tool_names_for_test();
+    const auto it = std::find_if(rows.begin(), rows.end(),
+                                 [&](const ToolSecurityRow& r) { return r.name == kHealth; });
+    REQUIRE(it != rows.end());
+    CHECK(it->securable == "OutboundConnection");
+    CHECK(it->operation == "Read");
+    CHECK(std::find(writes.begin(), writes.end(), kHealth) == writes.end());
+
+    Harness h;
+    const auto tool = h.served_tool(kHealth);
+    CHECK(tool["inputSchema"]["additionalProperties"] == false);
+    CHECK(tool["inputSchema"]["properties"].empty());
+    CHECK(tool["annotations"]["readOnlyHint"] == true);
+    CHECK(tool["description"].get<std::string>().find("OutboundRequest:Read") != std::string::npos);
+
+    // A call that names an argument is a caller fault and reads nothing.
+    CHECK(error_of(*h.call(kHealth, {{"limit", 1}}))["code"] == kInvalidParams);
+    CHECK(h.health_calls == 0);
+    CHECK(h.audit_rows_of(kHealth) == std::vector<std::string>{"denied"});
+}
+
+TEST_CASE("outbound health tool: the connection read and the request read are both needed",
+          "[mcp][outbound_connection][outbound_connection_health]") {
+    SECTION("both pass: both are asked, in order") {
+        Harness h;
+        h.health_report = sample_health();
+        REQUIRE(h.call(kHealth, json::object())->status == 200);
+        CHECK(h.perm_calls ==
+              std::vector<std::string>{"OutboundConnection:Read", "OutboundRequest:Read"});
+    }
+    SECTION("no OutboundConnection:Read") {
+        Harness h;
+        h.deny_securable = "OutboundConnection";
+        const auto res = h.call(kHealth, json::object());
+        CHECK(res->status == 403);
+        CHECK(h.health_calls == 0);
+        CHECK(res->body.find("first") == std::string::npos);
+    }
+    SECTION("no OutboundRequest:Read: the counts cover every submitter") {
+        Harness h;
+        h.health_report = sample_health();
+        h.deny_securable = "OutboundRequest";
+        const auto res = h.call(kHealth, json::object());
+        CHECK(res->status == 403);
+        CHECK(h.health_calls == 0);
+        CHECK(res->body.find("first") == std::string::npos);
+    }
+}
+
+TEST_CASE(
+    "outbound health tool: a store fault carries a retry hint, an unwired closure fails closed",
+    "[mcp][outbound_connection][outbound_connection_health]") {
+    SECTION("store fault") {
+        Harness h;
+        for (const auto error :
+             {ob::ConnectionError::StoreUnavailable, ob::ConnectionError::DbError}) {
+            h.health_error = error;
+            const auto e = error_of(*h.call(kHealth, json::object()));
+            CHECK(e["code"] == kInternalError);
+            CHECK(e["data"]["retry_after_ms"] == 5000);
+        }
+    }
+    SECTION("unwired") {
+        Harness h;
+        h.wire_health = false;
+        const auto e = error_of(*h.call(kHealth, json::object()));
+        CHECK(e["code"] == kInternalError);
+        CHECK(h.audit_rows_of(kHealth) == std::vector<std::string>{"failure"});
+        CHECK(h.perm_calls.empty()); // refused before any permission is spent
+    }
+}
+
+TEST_CASE("outbound health tool: a lost audit row is reported",
+          "[mcp][outbound_connection][outbound_connection_health]") {
+    Harness h;
+    h.health_report = sample_health();
+    h.audit_succeeds = false;
+    const auto body = structured_of(*h.call(kHealth, json::object()));
+    CHECK(body["audit_persisted"] == false);
+    CHECK(yuzu::test::schema_violation(h.served_tool(kHealth)["outputSchema"], body) == "");
 }
 
 TEST_CASE("outbound tools[pg]: T-LEAK the projection holds no credential, path or header name",
@@ -726,9 +900,9 @@ TEST_CASE(
     CHECK(description.find("Nothing sends") == std::string::npos);
     // The retention rule: a repeat of the key after the request was deleted still answers the
     // original request, and a read by that id does not.
-    CHECK(description.find("after the request was deleted (30 days after it ended) still returns "
-                           "the original request id and final state for another 30 days; a read "
-                           "by that id answers not found") != std::string::npos);
+    CHECK(description.find("after the request was deleted (180 days after it ended) still returns "
+                           "the original request id and final state for another 30 days (210 days "
+                           "in all); a read by that id answers not found") != std::string::npos);
     const std::string read_description = h.served_tool(kGet)["description"].get<std::string>();
     CHECK(read_description.find("a read by that id answers not found") != std::string::npos);
 }

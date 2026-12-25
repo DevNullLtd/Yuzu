@@ -75,15 +75,45 @@ yuzu::agent::SubprocessResult run_of(yuzu::agent::TerminationReason why, int exi
 } // namespace
 
 TEST_CASE("macos cpu: one package is the single sampled row with no status", "[hardware][macos_estate]") {
-    const auto r = cpu_report_macos("Apple M5", 1, 10, 10, 0.0);
+    const auto r = cpu_report_macos("Apple M5", 1, 10, 10, std::nullopt);
     CHECK(r.outcome == Outcome::ok);
     CHECK(r.token.empty());
     REQUIRE(r.rows.size() == 1);
-    CHECK(r.rows[0] == format_cpu_row_sampled(0, "Apple M5", 10, 10, 0.0));
+    CHECK(r.rows[0] == format_cpu_row_sampled(0, "Apple M5", 10, 10, 0));
+}
+
+TEST_CASE("macos cpu: an absent clock writes '-' and stays ok", "[hardware][macos_estate]") {
+    const auto r = cpu_report_macos("Apple M5", 1, 10, 10, std::nullopt);
+    CHECK(r.outcome == Outcome::ok);
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == "cpu|0|Apple M5|10|10|-|-|-");
+}
+
+TEST_CASE("macos cpu: two reads with the same inputs give identical rows", "[hardware][macos_estate]") {
+    const auto a = cpu_report_macos("Xeon", 2, 16, 32, 2400u);
+    const auto b = cpu_report_macos("Xeon", 2, 16, 32, 2400u);
+    CHECK(a.rows == b.rows);
+    CHECK(a.outcome == b.outcome);
+}
+
+TEST_CASE("macos cpu_mhz_from_hz: absent, whole MHz and the sanity bound", "[hardware][macos_estate]") {
+    CHECK_FALSE(cpu_mhz_from_hz(std::nullopt).has_value());
+    CHECK(cpu_mhz_from_hz(2'600'000'000ULL) == 2600u);
+    CHECK_FALSE(cpu_mhz_from_hz(0).has_value());
+    CHECK_FALSE(cpu_mhz_from_hz(999'999).has_value()); // under 1 MHz is not a clock
+    // rounds to the nearest MHz: half and above goes up, below half stays
+    CHECK(cpu_mhz_from_hz(2'999'999'999ULL) == 3000u);
+    CHECK(cpu_mhz_from_hz(2'999'500'000ULL) == 3000u);
+    CHECK(cpu_mhz_from_hz(2'999'499'999ULL) == 2999u);
+    CHECK(cpu_mhz_from_hz(1'000'000ULL) == 1u);
+    CHECK(cpu_mhz_from_hz(100'000'499'999ULL) == 100'000u);
+    CHECK_FALSE(cpu_mhz_from_hz(100'000'500'000ULL).has_value()); // rounds past the bound
+    CHECK(cpu_mhz_from_hz(100'000ULL * 1'000'000) == 100'000u);
+    CHECK_FALSE(cpu_mhz_from_hz(100'001ULL * 1'000'000).has_value());
 }
 
 TEST_CASE("macos cpu: two packages split the totals", "[hardware][macos_estate]") {
-    const auto r = cpu_report_macos("Xeon", 2, 16, 32, 2400.0);
+    const auto r = cpu_report_macos("Xeon", 2, 16, 32, 2400u);
     CHECK(r.outcome == Outcome::ok);
     REQUIRE(r.rows.size() == 2);
     CHECK(r.rows[0] == "cpu|0|Xeon|8|16|2400|-|-");
@@ -93,11 +123,11 @@ TEST_CASE("macos cpu: two packages split the totals", "[hardware][macos_estate]"
 TEST_CASE("macos cpu: an unread package count is one constrained row", "[hardware][macos_estate]") {
     for (const std::optional<std::int32_t> packages :
          {std::optional<std::int32_t>{}, std::optional<std::int32_t>{0}}) {
-        const auto r = cpu_report_macos("Xeon", packages, 16, 32, 0.0);
+        const auto r = cpu_report_macos("Xeon", packages, 16, 32, std::nullopt);
         CHECK(r.outcome == Outcome::constrained);
         CHECK(r.token == "macos:sysctl_hw_packages:unread");
         REQUIRE(r.rows.size() == 1);
-        CHECK(r.rows[0] == "cpu|0|Xeon|16|32|0|-|-");
+        CHECK(r.rows[0] == "cpu|0|Xeon|16|32|-|-|-");
     }
 }
 
@@ -153,15 +183,15 @@ TEST_CASE("macos cpu: the first missing input is the one token, in a fixed order
 
 TEST_CASE("macos cpu: packages that do not divide the counts are one constrained row",
           "[hardware][macos_estate]") {
-    const auto r = cpu_report_macos("Xeon", 2, 15, 30, 0.0);
+    const auto r = cpu_report_macos("Xeon", 2, 15, 30, std::nullopt);
     CHECK(r.outcome == Outcome::constrained);
     CHECK(r.token == "macos:sysctl_hw_packages:uneven");
     REQUIRE(r.rows.size() == 1);
-    CHECK(r.rows[0] == "cpu|0|Xeon|15|30|0|-|-");
+    CHECK(r.rows[0] == "cpu|0|Xeon|15|30|-|-|-");
 }
 
 TEST_CASE("macos cpu: the brand is escaped exactly once", "[hardware][macos_estate]") {
-    const auto r = cpu_report_macos("a|b\\c\nd", 1, 4, 4, 0.0);
+    const auto r = cpu_report_macos("a|b\\c\nd", 1, 4, 4, std::nullopt);
     REQUIRE(r.rows.size() == 1);
     const auto f = split_unescaped(r.rows[0]);
     REQUIRE(f.size() == 8);
@@ -388,4 +418,24 @@ TEST_CASE("macos absent sources: one unsupported status row naming the source",
         CHECK(status_row_for(kind_name(c.kind), r) == c.row);
         CHECK(result_code_for(r.outcome).status == YUZU_RESULT_STATUS_UNAVAILABLE);
     }
+}
+
+TEST_CASE("macos model_name: the identifier with source sysctl; an empty read is constrained",
+          "[hardware][macos_estate]") {
+    const auto r = model_name_report_macos("MacBookPro18,3");
+    CHECK(r.outcome == Outcome::ok);
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == "model_name|MacBookPro18,3|sysctl");
+    CHECK(status_row_for("model_name", r) == "status|model_name|supported|-");
+
+    const auto empty = model_name_report_macos("");
+    CHECK(empty.outcome == Outcome::constrained);
+    CHECK(empty.token == "macos:sysctl_hw_model:unread");
+    CHECK(empty.rows.empty());
+
+    // a read that returned only filler succeeded: unavailable, and not the unread token
+    const auto filler = model_name_report_macos("Default string");
+    CHECK(filler.outcome == Outcome::unavailable);
+    CHECK(filler.token == "macos:sysctl_hw_model:placeholder");
+    CHECK(filler.rows.empty());
 }
