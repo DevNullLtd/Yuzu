@@ -29,10 +29,14 @@ namespace wcs = ::yuzu::agent::win;
 namespace cd = ::yuzu::certificates_discover;
 
 // The agent-core reader and the row layer each state the same bounds; a change to one that is not made to the
-// other must fail the build, not drift (a property over 64 KiB is a prop row with no value; an object over
-// 4 MiB is reported skipped).
+// other must fail the build, not drift (a property over 64 KiB is kept whole while the certificate's long properties
+// total at most 4 MiB; an object over 4 MiB is delivered in pieces up to 16 MiB).
 static_assert(wcs::kMaxCertPropBytes == sc::kMaxPropBytes, "the store reader and the row layer bound a property alike");
+static_assert(wcs::kMaxCertPiecedPropBytes == sc::kMaxPiecedPropBytes,
+              "the store reader and the row layer bound the long properties of one certificate alike");
 static_assert(wcs::kMaxCertObjectBytes == sc::kMaxObjectBytes, "the store reader and the row layer bound an object alike");
+static_assert(wcs::kMaxCertPiecedBytes == sc::kMaxPiecedObjectBytes && wcs::kCertPieceBytes == sc::kPieceBytes,
+              "the store reader and the row layer deliver an object in pieces of one size under one ceiling");
 
 // ---- the property mapping ----
 
@@ -73,14 +77,17 @@ namespace detail {
 } // namespace detail
 
 /// One readable property as the prop row(s) it becomes: the listed ids by name, an unlisted id as
-/// `win.prop.<id>` with its raw value as hex; an over-bound property with its real length and no value.
+/// `win.prop.<id>` with its raw value as hex up to 64 KiB (sc::fitted_prop: a longer one is kept whole, as raw octets,
+/// while `kept`, the bytes of long values the certificate already holds, leaves room); a property the reader refused
+/// (`over_bound`) or that does not fit within the ceiling keeps its real length and no value. A text property is ruled on its UTF-8 text.
 [[nodiscard]] inline std::vector<sc::Prop> map_property(std::uint32_t id, std::span<const unsigned char> bytes,
-                                                        std::uint32_t real_len, bool over_bound) {
+                                                        std::uint32_t real_len, bool over_bound, std::uint64_t& kept) {
     std::vector<sc::Prop> out;
     const auto raw = [&](std::string key) {
         if (over_bound)
             return sc::Prop{std::move(key), sc::FieldType::bytes, {}, real_len, true};
-        return sc::Prop{std::move(key), sc::FieldType::bytes, sc::der::hex(bytes), bytes.size(), false};
+        return sc::fitted_prop(std::move(key), sc::FieldType::bytes,
+                               {reinterpret_cast<const char*>(bytes.data()), bytes.size()}, kept);
     };
     switch (id) {
     case 11: // CERT_FRIENDLY_NAME_PROP_ID
@@ -88,8 +95,8 @@ namespace detail {
         if (over_bound)
             out.push_back({id == 11 ? "win.friendly_name" : "win.description", sc::FieldType::text, {}, real_len, true});
         else
-            out.push_back(detail::make_prop(id == 11 ? "win.friendly_name" : "win.description", sc::FieldType::text,
-                                            detail::utf16le_text(bytes)));
+            out.push_back(sc::fitted_prop(id == 11 ? "win.friendly_name" : "win.description", sc::FieldType::text,
+                                          detail::utf16le_text(bytes), kept));
         break;
     case 19: // CERT_ARCHIVED_PROP_ID: present means archived
         out.push_back(detail::make_prop("win.archived", sc::FieldType::boolean, "true"));
@@ -114,8 +121,9 @@ namespace detail {
 /// (`win.key_prov.*`, only when the context carries the key provider information), and one key answer,
 /// `present` with its provider name or `none`.
 inline void live_props(const wcs::CertStoreItem& item, sc::Occurrence& occ) {
+    std::uint64_t kept = 0; // bytes of the long values of this certificate kept so far
     for (const wcs::CertStoreProp& p : item.props)
-        for (auto& prop : map_property(p.id, p.bytes, p.real_len, p.over_bound))
+        for (auto& prop : map_property(p.id, p.bytes, p.real_len, p.over_bound, kept))
             occ.props.push_back(std::move(prop));
     const auto text = [&](const char* key, std::string value) {
         const std::size_t n = value.size();

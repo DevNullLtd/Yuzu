@@ -185,11 +185,13 @@ See [outbound sender](../outbound-sender.md).
 
 ## Behaviour change: outbound request retention
 
-This build deletes ended outbound requests. Nothing is deleted from a request that has not
-ended. There is nothing to configure and no switch to turn the prune off. What this build does:
+This build removes the variable values of ended outbound requests and then deletes the requests
+(the windows are in "Behaviour change: outbound request retention windows" below). Nothing is
+changed or deleted on a request that has not ended. There is nothing to configure and no switch to
+turn the prune off. What this build does:
 
-- **Schema:** the `outbound_request_store` schema is created at version 3 at the first start (migration 3),
-  in one transaction. It adds the table `dedup_tombstone` (the short-lived dedup record, below), the table
+- **Schema:** the `outbound_request_store` schema is created at the first start, and migration 3 (in one
+  transaction; migration 4 follows, see below) adds the table `dedup_tombstone` (the short-lived dedup record, below), the table
   `retention_meta` (the stored clock reading the prune keeps), two indexes (the retention index on
   `request` and one on the dedup records' age), a trigger on `request` that writes the dedup record
   when a request is deleted, and `ON DELETE CASCADE` on the foreign key from `attempt` to `request`.
@@ -200,16 +202,23 @@ ended. There is nothing to configure and no switch to turn the prune off. What t
   trigger. The server checks at start that the trigger, the cascade, the record table and the
   indexes exist and refuses to start without them.
 - **Behaviour:** a request that has ended (`delivered`, `dead`, `cancelled`, `expired` or
-  `abandoned`) is deleted 30 days after it ended, with its variable values and its attempt records.
-  A request in `pending`, `sending`, `retry_wait` or `needs_resolution` is never deleted, however
-  old, and neither is an ended request whose audit row is still owed.
+  `abandoned`) has its variable values removed 30 days after it ended and is deleted, with its
+  attempt records, 180 days after it ended. A request in `pending`, `sending`, `retry_wait` or
+  `needs_resolution` is never deleted, however old, and neither is an ended request whose audit row
+  is still owed.
 - **Caller keys:** for a request submitted with a caller key, a record of the key, the payload
   digest, the final state and reason, the vendor reference and the request id is kept for another 30
-  days. A repeat of the same key and payload within 60 days of the request ending still returns the
-  original request id and final state (`200`, `existing: true`); the same key with another payload is
-  still `key_conflict`. No sooner than 60 days after the request ended the key is free again; the
-  hourly pass, a declined pass or a backlog can make it later. A read of a deleted request by its id
-  answers not found (`404` over REST).
+  days after the request is deleted. A repeat of the same key and payload within 210 days of the
+  request ending returns the original request id and final state (`200`, `existing: true`); the
+  same key with another payload is `key_conflict`. No sooner than 210 days after the request
+  ended the key is free again; the hourly pass, a declined pass or a backlog can make it later. A
+  read of a deleted request by its id answers not found (`404` over REST).
+- **Payload digest:** the digest kept on the request row and the dedup record is a SHA-256 with no
+  secret key, over the pack, its version and digest, the definition, the connection, the registry
+  version and the values. A reader of the database or of a backup who already holds a candidate set
+  of values can check whether it matches, so for a short or guessable value the digest is not a
+  pseudonym. This is a design limit: keep database and backup access to the people who may see the
+  values themselves. Keying the digest is tracked in #10961.
 - **The first passes can decline.** The prune keeps a stored clock reading and declines a pass,
   with a warning in the log, when it has none and requests are already old enough to delete. So
   the first pass that finds requests due deletes nothing; the next hourly pass
@@ -220,19 +229,90 @@ ended. There is nothing to configure and no switch to turn the prune off. What t
   This is expected and needs no action. A declined pass raises the information-level alert
   `YuzuOutboundRetentionDeclined` when the sample rule file is loaded (see
   [Alerts and what to do](../outbound-runbook.md#alerts-and-what-to-do)).
-- **Metrics:** new series, per replica and created at 0:
+- **Metrics:** the series, per replica and created at 0, are
   `yuzu_server_outbound_retention_passes_total{target,result}`,
   `yuzu_server_outbound_retention_deleted_total{target}` and the gauge
   `yuzu_server_outbound_tombstones` (see [metrics](metrics.md)). The
-  `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall after a pass. The sample rule file
-  `docs/prometheus/yuzu-alerts.yml` has two rules that read the passes counter
-  (`YuzuOutboundRetentionPassFailed` and `YuzuOutboundRetentionDeclined`); the deleted counter and
-  the tombstones gauge have no alert rule.
-- **Background job:** a new hourly job, `outbound_request_store.run_retention_prune`, runs on every
+  `yuzu_server_outbound_queue_depth{state}` gauges for the ended states fall once the hourly run of request statements has ended after it deleted requests. The sample rule file
+  `docs/prometheus/yuzu-alerts.yml` has three rules that read the passes counter
+  (`YuzuOutboundRetentionPassFailed`, `YuzuOutboundRetentionDeclined` and
+  `YuzuOutboundRetentionLockHeld`); the deleted counter and the tombstones gauge have no alert rule.
+- **Background job:** an hourly job, `outbound_request_store.run_retention_prune`, runs on every
   replica beside the other hourly prunes, under a database advisory lock, so one replica runs a pass
   at a time.
-- **Backups:** deleted rows remain in database backups and write-ahead log until those expire. Apply
-  your backup retention policy accordingly.
+- **Backups:** removed values and deleted rows remain in database backups and write-ahead log until
+  those expire. Apply your backup retention policy accordingly.
+
+See [outbound requests](../outbound-requests.md#retention).
+
+## Behaviour change: outbound request retention windows
+
+The retention above has three passes: one removes variable values, one deletes requests and one deletes dedup records. All windows are counted from the moment the request ended.
+There is nothing to configure and no switch. What this build does:
+
+- **Windows:** the variable values of an ended request are removed 30 days after it ended. The
+  request, with its attempt records, is deleted 180 days after it ended. The dedup record of a keyed
+  request is kept 30 days after that. A request that has not ended is never changed or deleted.
+- **What a request keeps after its values are removed:** its state, outcome, reason, vendor
+  reference, submitter, token id, caller key, connection, definition, payload digest and attempt
+  records, until the request is deleted at 180 days. A request whose values were removed cannot be
+  sent again; the store refuses to move it back to a queued state. Personal identifiers on the row
+  (the submitter, the token id and the caller key) are therefore kept until the request is deleted,
+  150 days after its values are removed.
+- **Caller keys:** a keyed request answers a repeat of its key and payload for 210 days after it ended:
+  180 days from the request itself, whether or not its values were removed, and 30 more from its
+  dedup record. No sooner than 210 days after the request ended the same key queues a new request.
+- **Reads:** a request id stays readable by id and in the list until the request is deleted at 180
+  days, and then answers not found. REST and MCP do not return the variable values.
+- **Schema:** the `outbound_request_store` schema is created at version 4 at the first start
+  (migration 4, in one transaction, after migration 3). It adds the column `payload_dropped_at` to
+  `request`, the check `request_payload_drop_needs_end` (a request whose values were removed can only
+  be in an ended state) and the partial index `request_payload_drop_idx`. The check and the index are
+  plain (not concurrent) builds, so writes to `request` wait until the migration commits; this
+  release supports fresh databases only (see "Deployment contract (hard cutover)" in the Forensics
+  section of this page), where the table is small. The server checks at start that the column, the
+  validated check and the index exist and refuses to start without them.
+- **Removed values and backups:** migration 4 has no down-migration. Values removed by the
+  `payload` pass cannot be restored except from a database backup taken before they were removed,
+  and such a backup keeps them until it expires.
+- **Table size:** ended requests are kept 180 days, so size the `request` table for six months of
+  ended requests. This is a design figure from the windows, not a measurement; each row is smaller
+  after its values are removed.
+- **The payload pass can decline.** The pass that removes values keeps its own stored clock
+  reading, which it stores at its first pass that reaches a verdict. On a fresh database the first
+  passes find nothing due (a request is first due 30 days after it ended), store the reading and are
+  not declined. A pass declines, with a warning in the log, only when the clock guard sees an
+  anomaly: no stored reading while requests are due, a stored reading ahead of the database clock
+  or unusable, a step of the database clock of a day or more since the previous pass, or every dated
+  request due at once. A declined pass changes nothing; the next identical pass removes the values.
+  This is expected and needs no action. A declined pass raises the information-level alert
+  `YuzuOutboundRetentionDeclined` when the sample rule file is loaded.
+- **Metrics:** the `target` of the passes counter `yuzu_server_outbound_retention_passes_total{target,result}`
+  is `payload`, `request` or `tombstone`. Two more series, per replica and created at 0:
+  `yuzu_server_outbound_retention_payloads_dropped_total` and
+  `yuzu_server_outbound_retention_declines_total{target,reason}`, which counts each declined pass by
+  `no_anchor`, `wipe`, `step` or `bad_state` (see [metrics](metrics.md)). A third series is the
+  gauge `yuzu_server_outbound_retention_payloads_overdue`, per replica, created at 0: the number of
+  ended requests that still hold variable values more than 31 days after they ended (30 days plus
+  one day of slack), read about every 30 seconds. The sample rules `YuzuOutboundRetentionPassFailed`
+  and `YuzuOutboundRetentionDeclined` read the passes counter over every `target`. Two more sample
+  rules are in `docs/prometheus/yuzu-alerts.yml`: `YuzuOutboundRetentionPayloadsOverdue` (the gauge
+  above is non-zero for 6 hours) and `YuzuOutboundRetentionLockHeld` (passes ended `lock_held`); see
+  [Alerts and what to do](../outbound-runbook.md#alerts-and-what-to-do).
+- **Depth gauges:** the `yuzu_server_outbound_queue_depth{state}` gauges for the four queued states
+  and `yuzu_server_outbound_queue_bytes` are read from the database after each change to a request.
+  The gauges for the five ended states (`delivered`, `dead`, `cancelled`, `expired`, `abandoned`)
+  are read from the database about every 30 seconds on each replica and once when an hourly run of
+  request statements ends after it deleted requests, not after each event, so a dashboard that reads
+  them can lag a settled request by up to 30 seconds.
+- **Background job:** the hourly job `outbound_request_store.run_retention_prune` runs
+  three passes in a row (values, requests, dedup records). Each pass runs statements of at most 1,000
+  requests (5,000 dedup records) until one changes fewer than its cap, the server is stopping, 240
+  statements have run or 5 minutes have passed since the pass's first statement, so a backlog that
+  those bounds do not cover takes more than one hourly run to clear.
+- **Backups:** removed values and deleted rows remain in database backups and write-ahead log until
+  those expire, and PostgreSQL keeps the earlier version of an updated row (here, with its values)
+  until vacuum reclaims it. Apply your backup retention policy accordingly.
 
 See [outbound requests](../outbound-requests.md#retention).
 
@@ -260,6 +340,16 @@ attempted and gets no `attempt` row. There is nothing to configure and no manual
   throttle answer (429) does not count as a failure. The breaker starts closed on every restart and
   every change of leader, so up to five more sends can go to a vendor that was already failing.
 - **Schema, flags and configuration:** none.
+
+## Additive: the Integrations page shows outbound connections, and a health read answers the same figures
+
+The Integrations page gains an **Outbound connections** section, and `GET /api/v1/outbound/connections/health`
+and the MCP tool `list_outbound_connection_health` answer the same figures. The route, the tool and
+the section need both `OutboundConnection:Read` and `OutboundRequest:Read`; a custom role that holds
+one of them does not gain the new surface. There is no schema change, flag or configuration. See
+[outbound connections](outbound-connections.md#panel).
+
+- **One new OpenAPI operation.** The document gains `getOutboundConnectionsHealth`, typed. No existing `operationId` changed, so a generated client only gains one method.
 
 ## ⚠️ Breaking: the files on the local disks are one plugin, `files`, and what it stores is read with `Response:Read` alone
 
@@ -3787,7 +3877,7 @@ the session store it uses to end the account's sessions the same way.
 
 ## ⚠️ Breaking: the OpenAPI document is larger and typed, every operation has an `operationId`, and there is a `/swagger` page
 
-**What changed.** `GET /api/v1/openapi.json` now gives 331 of its 333 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
+**What changed.** `GET /api/v1/openapi.json` now gives 332 of its 334 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
 
 **Who is affected.** Anyone who generates a client from the document (typed return types, renamed methods and a changed security-scheme model can break generated code), anyone who compares or hash-pins the document byte for byte, and any agentic worker that reads `yuzu://openapi` into its context.
 

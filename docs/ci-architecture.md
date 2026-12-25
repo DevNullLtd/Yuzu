@@ -5392,9 +5392,9 @@ one file is one PG-instance event, not a test bug.
 ## Agent unit-test shards (#5073)
 
 The agent suite's single `agent unit tests` entry (one serial Catch2 process,
-240 s budget) is eight entries over the same `yuzu_agent_tests` binary:
-`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, `shard E`, `shard F`, `shard G`, `shard H`, each `suite: ['agent',
-'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B, D, E, F, G and H 240 s;
+240 s budget) is ten entries over the same `yuzu_agent_tests` binary:
+`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, `shard E`, `shard F`, `shard G`, `shard H`, `shard I`, `shard J`, each `suite: ['agent',
+'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B, D, E, F, G, H, I and J 240 s;
 C 480 s, raised from the old single entry's 240 s by #7135 as a deliberate,
 temporary exception to the 50% budget rule in `docs/testing/unit-test-conventions.md`,
 to come back down with the split tracked as #7177). #7135 measured shard C at
@@ -5409,7 +5409,7 @@ also take
 failing when `meson test --suite agent --test-args '[tag]'` appends a second
 positional spec. It does not make that a targeted run: Catch2 binds the extra
 spec to the LAST comma-separated OR term only, so it is exact only for the
-comma-free shards C, D, F, G and H, it widens shards A, B and E, and a mistyped tag is not loud. Run the binary
+comma-free shards C, D, F, G, H, I and J, it widens shards A, B and E, and a mistyped tag is not loud. Run the binary
 directly for a targeted run (`build-*/tests/yuzu_agent_tests '[tag]'`, see
 `docs/build-guide.md` "Direct binary invocation"). Repro (2026-10-01, Linux
 `build-linux/tests/yuzu_agent_tests`, `<shard spec> '[nonexistent_zzz]'
@@ -5587,12 +5587,35 @@ and the split stays tracked as #7177. Measured, with scope: the Windows MSVC deb
 another change on 2026-12-16; C timed out at 480.12 s with 7,688 of its 8,113 cases logged, and the other agent shards ran
 beside it) timed 13 of the 15 cases at 144.4 s together. At the carve's head the same leg (Windows MSVC debug, a lab run, 2026-12-19) timed C at 347.85 s of 480 s and H at 187.49 s of 240 s (78%); H alone, one process, a quiet box, took 183.07 s (76%). The five longest cases alone were 41.4, 25.0, 21.9, 13.8 and 13.3 s, and about 4 s of every plugin start is a fixed wait. That is above the 120 s standalone budget (50% of 240 s) the dedicated shards keep, so H is over budget on Windows and is never given a longer timeout. On a Mac (macOS debug, a build of `f32cfd8ca0`, not a CI runner) the 15 cases ran in 2.4 s.
 
+Shard I is the dedicated `[pieces]` shard for the certificates plugin's cases over objects of 4 MiB and more, carved after H
+and J and ahead of G, E, F and D. A new case that reads an object in pieces MUST carry `[pieces]` (one that does not runs in
+the shard its other tags name, or in shard C). Its 53 cases read a certificate or a revocation list in pieces through the
+store legs, the scan and the row and page rules, or build the objects over 4 MiB that the four `[cert_der][head]` cases ask
+about, and every object in it is the smallest that crosses its bound. I is non-empty on every platform: the cases compile on
+all three. The budget is at most 120 s standalone on the slowest leg (50% of 240 s); past that I is split, never given a
+longer timeout. Measured, with scope: on a Mac (macOS debug, a build of `97d36d8910`, not a CI runner, load average 9 to 11
+from other work) the 53 cases ran in 93.8 s of wall time in one process. The Windows MSVC debug and Linux figures for I are
+not recorded here: the first CI run of I replaces this paragraph's figure, and a figure over 120 s there splits the shard.
+
+Shard J is the dedicated `[pieces_heavy]` shard for the heaviest of those cases, carved after H and ahead of I, G, E, F and D.
+A new case that reads an object of exactly 16 MiB, or that reads a file in pieces through the file leg, MUST carry
+`[pieces_heavy]` beside `[pieces]` (one that does not runs in shard I). Its 24 cases are the 14 `[pieces]` cases of
+`tests/unit/test_certificates_discover_legs.cpp`, the five `[file]` cases of
+`tests/unit/test_certificates_discover.cpp`, and the five other cases that each read an object of exactly 16 MiB, the ceiling
+of an object in pieces (the scan, the keyed store, the PEM list, the Windows store page and the row rule); the sixth case at
+that ceiling, the file leg's, is one of the 14. J is non-empty on every platform. The budget is the same as I's. Measured, with
+scope: on the same Mac and build as I (load average 9 to 11), the 24 cases ran in 78.2 s of wall time in one process. The
+Windows MSVC debug and Linux figures for J are not recorded here: the first CI run of J replaces this paragraph's figure, and
+a figure over 120 s there splits the shard.
+
 Partition rule and measured balance live in the comment above the entries in
 `tests/meson.build`: a case runs in the lowest-numbered shard holding any of its
-tags (except the dedicated shards H, G, D, E and F, which are carved first, in the order H, G, E, F, D: H holds the
-`[echo]` cases and every other shard carries `~[echo]`, so an `[echo]` case runs in H whatever other tags it has; G holds the
-`[imprint]` cases and every shard but H and G carries `~[imprint]`, so an `[imprint]` case without `[echo]` runs in G whatever other tags it has;
-every shard but H, G and E carries `~[f2sentinel]`, so an `[f2sentinel]` case without `[echo]` or `[imprint]` runs in E whatever other
+tags (except the dedicated shards H, J, I, G, D, E and F, which are carved first, in the order H, J, I, G, E, F, D: H holds the
+`[echo]` cases and every other shard carries `~[echo]`, so an `[echo]` case runs in H whatever other tags it has; J holds the
+`[pieces_heavy]` cases and every shard but H and J carries `~[pieces_heavy]`, so a `[pieces_heavy]` case without `[echo]` runs in J whatever other tags it has; I holds the
+`[pieces]` cases and every shard but H, J and I carries `~[pieces]`, so a `[pieces]` case without `[echo]` or `[pieces_heavy]` runs in I whatever other tags it has;
+G holds the `[imprint]` cases and every shard but H, J, I and G carries `~[imprint]`, so an `[imprint]` case without `[echo]`, `[pieces_heavy]` or `[pieces]` runs in G whatever other tags it has;
+every shard but H, J, I, G and E carries `~[f2sentinel]`, so an `[f2sentinel]` case without `[echo]`, `[pieces_heavy]`, `[pieces]` or `[imprint]` runs in E whatever other
 tags it has, F comes next with `~[r3chain]` on A, B, C and D, so an `[r3chain]` case without
 `[f2sentinel]` runs in F whatever other tags it has, and shards A, B and C carry `~[7877]`, so a
 `[7877]` case without `[f2sentinel]` or `[r3chain]` runs in D whatever other tags it has), shard C is the AND-NOT

@@ -39,7 +39,8 @@
 // `CERTIFICATE REQUEST`, `NEW CERTIFICATE REQUEST` or `ATTRIBUTE CERTIFICATE` (one object per block, beside the
 // certificate blocks, every other label counted and never decoded); a DER file is the first of the six decoders that
 // accepts its bytes structurally. A file with one of those extensions that no decoder accepts is `partial` with
-// `unreadable_file` (`over_object_bound` when it is over the object bound), never a clean answer.
+// `unreadable_file` (`over_object_bound` when it is over the object bound, a revocation list whose opening reads as one
+// excepted: it is delivered in pieces up to sc::kMaxPiecedObjectBytes), never a clean answer.
 //
 // KEY-DERIVATION WORK is bounded in total, not only per call (the read budget, cert_budget.hpp): the driver checks its
 // deadline between two reads and then runs the parser synchronously, so a planted file holding many derivations, each
@@ -343,6 +344,18 @@ inline constexpr std::array<shc::Kind, 6> kRelativeKinds = {shc::Kind::crl,     
     return std::nullopt;
 }
 
+/// The object of a DER file over kMaxObjectBytes that is a revocation list: the object is delivered in pieces when the
+/// ruling on its opening admits it (sc::oversize_ruling), and any other file over the bound is no object. No decoder reads
+/// a file this large, so its kind is never taken from its name: only a list is offered, and its opening must agree. A
+/// request over the bound is never pieced.
+[[nodiscard]] inline bool add_oversize_list(std::string_view bytes, std::span<const shc::Kind> kinds, cd::ParsedFile& out) {
+    if (std::ranges::find(kinds, shc::Kind::crl) == kinds.end() ||
+        shc::oversize_ruling(shc::Kind::crl, as_bytes(bytes.substr(0, shc::kPieceBytes)), bytes.size()) != shc::Oversize::pieces)
+        return false;
+    out.objects.push_back(ssh::detail::object_of(bytes, shc::Kind::crl, 0, std::nullopt, "der", false));
+    return true;
+}
+
 /// The objects of the PEM blocks that hold a CRL, a request or an attribute certificate, one per block, in file order,
 /// after the certificate blocks of `out`. A block whose body is not base64, or that its decoder does not accept, is a gap
 /// and no object. Every other label is counted by the framing and never decoded. The decoded bodies are wiped on every
@@ -354,6 +367,15 @@ inline void add_pem_relatives(std::string_view text, cd::ParsedFile& out, shc::B
     const shc::PemScan scan = shc::scan_pem_relatives(text, budget); // each decoded body is a SecretBytes: wiped when the scan ends
     for (const shc::PemBlock& block : scan.blocks) {
         const shc::Kind kind = *shc::relative_pem_kind(block.label); // scan_pem_relatives frames no other label
+        if (block.oversize && kind == shc::Kind::crl) { // never held whole: delivered in pieces when its decoded opening reads as a list
+            cd::FileObject o;
+            o.kind = kind;
+            o.offset = block.offset;
+            o.over_bound = block.oversize;
+            o.props.push_back(keystore::text_prop(std::string(kContainerFormatKey), "pem"));
+            out.objects.push_back(std::move(o));
+            continue;
+        }
         if (!block.der ||
             !ssh::decode_object(kind, as_bytes(block.der->view()), std::nullopt, budget).walked_as_object) {
             cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
@@ -532,11 +554,12 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
         o.kind = shc::Kind::jwk;
         o.offset.reset();
         o.index = index++;
-        const auto add = [&o](std::string_view name, std::string_view value, std::size_t over) {
-            if (over != 0) // over the bound: the row says so and carries no byte (ADR-3010 D7)
+        std::uint64_t kept = 0; // bytes of the long values of this key kept so far
+        const auto add = [&o, &kept](std::string_view name, std::string_view value, std::size_t over) {
+            if (over != 0) // over the ceiling: the row says so and carries no byte (ADR-3010 D7)
                 o.props.push_back({std::string(name), shc::FieldType::text, {}, over, true});
             else if (!value.empty())
-                o.props.push_back(keystore::text_prop(std::string(name), value));
+                o.props.push_back(shc::fitted_prop(std::string(name), shc::FieldType::text, value, kept));
         };
         add(kJwkKidKey, key.kid, key.kid_over);
         add(kJwkUseKey, key.use, key.use_over);
@@ -678,6 +701,8 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     // the DER of a relative that no decoder before it claimed: the object of the first of `kinds` whose decoder accepts
     // the bytes, or of `sniffed`, a kind the caller's own sniff established
     const auto relative_der = [&](std::span<const shc::Kind> kinds, std::optional<shc::Kind> sniffed = std::nullopt) {
+        if (bytes.size() > shc::kMaxObjectBytes) // no decoder reads it
+            return detail::add_oversize_list(bytes, kinds, out);
         auto kind = detail::first_accepting(bytes, kinds, budget);
         if (!kind)
             kind = sniffed;
