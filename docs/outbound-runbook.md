@@ -119,12 +119,18 @@ Two things to know:
   `yuzu_server_outbound_needs_resolution` (how many) and
   `yuzu_server_outbound_needs_resolution_oldest_age_seconds` (how long the oldest has waited) show it.
   Nothing resolves or expires these automatically.
-- The audit row for the sender's own outcome may still be owed (`audit_pending` in the view). When
-  you resolve such a request, the server first writes that owed row for the earlier attempt (marked
-  `reconciled=true`, with the state and reason the request had before your action) and then makes
-  your change. The trail then reads: your `attempted` row, the sender's owed row for the earlier
-  attempt, then your outcome row. If the owed row cannot be stored, nothing is changed and the call
-  answers `503`: retry it.
+- The audit row for the sender's own outcome may still be owed (`audit_pending` in the view). The
+  store refuses every operator change (cancel, delivered, send again and abandon) of a request that
+  still owes that row. So when you cancel or resolve such a request, the server first writes that owed
+  row for the earlier attempt (marked `reconciled=true`, with the state and reason the request had
+  before your action), clears the flag and then makes your change. If the change finds nothing to
+  change, the server reads the request again, and tries the change once more when the request owed its
+  row after all (it writes that row first) or still met the conditions of your action (the sender set
+  and cleared the flag in between); it never tries more than twice. The trail then reads: your
+  `attempted` row, the sender's owed row for the earlier attempt, then your outcome row. If the owed
+  row cannot be stored, nothing is changed and the call answers `503`: retry it, and if it repeats see
+  [The audit trail is behind](#the-audit-trail-is-behind). A request that is `sending` is never
+  cancelled: the answer is `in_flight`, not `503`.
 
 ## How to decide: delivered or not delivered
 
@@ -205,7 +211,7 @@ only after every earlier request of the same connection, submitter and key has e
 
    | State of the request that blocks | What it means | What releases the key |
    |---|---|---|
-   | `pending`, `retry_wait` | it has not been sent yet, or is waiting out a backoff, a hold or an open breaker | nothing to do: it is sent first (see the other sections for what holds a connection), or `cancel` it if it should not be sent |
+   | `pending`, `retry_wait` | it is not being sent now: it is waiting its turn, or out a backoff, a hold or an open breaker (a `retry_wait` request has been tried before) | nothing to do: it is sent first (see the other sections for what holds a connection), or `cancel` it if it should not be sent |
    | `sending` | being sent now | nothing: wait for the attempt to finish |
    | `needs_resolution` | the outcome is unknown | decide and `resolve` it (`delivered` or `abandon` releases the key; `send_again` keeps its place and is sent before the requests behind it) |
    | `dead` | it was refused or ended by a check, and the order cannot skip it | `cancel` it (below); there is no replay of a `dead` request |
@@ -223,6 +229,13 @@ audit rows of the original failure stay. A `dead` request without an ordering ke
 (`wrong_state`): it blocks nothing. The same permission and step-up apply as for any cancel:
 `OutboundRequest:Write`, MFA step-up on a browser session, and over MCP an approval ticket from a second
 administrator. The call is audited as `outbound.request.cancel`.
+
+**A cancel needs the audit store.** It writes its `attempted` audit row before it changes anything, and
+when the dead head still owes the sender's outcome row it writes that row too (see [Why a request waits
+in needs_resolution](#why-a-request-waits-in-needs_resolution)). While the audit store cannot take
+rows, the cancel answers `503` and changes nothing, so a keyed `dead` head cannot be released and its
+key stays blocked until the audit store is back. Restore the audit store first, then cancel the head
+(see [The audit trail is behind](#the-audit-trail-is-behind)); the alert is `YuzuOutboundAuditOwed`.
 
 **What happens next.** The sender sends the next waiting request of the key at its next pass, in the order
 the requests were queued; each of them is sent only after the one before it has ended. A cancelled
@@ -266,6 +279,14 @@ that is `sending` (`in_flight`: the attempt finishes first; if it hangs, the cla
 request goes to `needs_resolution`, where you can abandon it) and for any other state (`wrong_state`,
 with the current state), including a `dead` request that has no ordering key. Cancelling does not call
 the vendor.
+
+A cancel writes its `attempted` audit row first, and the sender's owed outcome row too when the request
+still owes it, so while the audit store cannot take rows the cancel answers `503` and changes nothing.
+The `503` then comes from the audit store, not from the vendor or the request store. During such an
+outage a cancel cannot be relied on to stop a delivery, because the request may be sent before the
+audit store is back (the sender needs its own `send_intent` audit row to send, so a full outage stops
+sending as well; a partial or intermittent one may not). Restore the audit store, then cancel: see
+[The audit trail is behind](#the-audit-trail-is-behind) and the alert `YuzuOutboundAuditOwed`.
 
 ## Repeating a call
 
@@ -499,6 +520,18 @@ when it began.
   written by the leader's sender and holds its last value on a replica that is no longer leader),
   and `yuzu_server_outbound_audit_reconciled_total{result}`.
 - **Do.** Repair the audit store. The reconciler writes the owed rows on its next pass.
+  If `yuzu_server_outbound_audit_reconciled_total{result="skipped"}` rises while the audit store is
+  healthy, the reconciler cannot build the row of a request, and the request stays owed. When the
+  stored columns give no outcome to record, the reconciler's warning `request <id> has no outcome to
+  record; skipped` names the request id; when the row is one the server cannot read, the store logs
+  that an owed request row is not what the schema promises, without an id. Ask the server
+  administrator.
+- **Operator actions wait for the audit store.** While the audit store cannot take rows, `cancel` and
+  `resolve` answer `503` and change nothing, because each writes its `attempted` row first (and the
+  sender's owed row, for a request that owes it). The sender is not stopped by that refusal: where
+  it can still store its own rows it keeps sending, so a cancel cannot be relied on to stop a delivery
+  in that window, and a keyed `dead` head cannot be released, so its key stays blocked. Restore the
+  audit store first, then act on the requests (see [A key is blocked](#a-key-is-blocked)).
 
 ### A credential was refused
 
@@ -579,7 +612,8 @@ when it began.
   it can neither collide with a stored position nor take a place before a stored request. When the second
   number was the larger, the submit moves the sequence forward in the same transaction and logs one
   warning, `the ordering sequence was behind the stored requests while serving and was moved forward`,
-  with the next number before and after. That warning is the sign that it happened. The guard reads the
+  with the number the sequence handed out and the position the request took (the next number follows
+  that position). That warning is the sign that it happened. The guard reads the
   requests that are committed when a submit runs; it does not see rows a restore has not yet committed,
   and it does not renumber requests that were stored earlier. It does not replace stopping the replicas.
   At start the repair waits up to about 15 seconds for the enqueue lock. If the lock is still held, or the
@@ -587,6 +621,20 @@ when it began.
   lock failed` for the lock); fix the cause, which for the lock is usually a long-running session that
   holds the enqueue lock, and start again. A service manager that stops restarting a unit after repeated
   failures needs its failed state cleared before the next start (for example `systemctl reset-failed`).
+- **The server does not start with an ordering number at the largest value.** When at least one keyed
+  request is stored, the store refuses to open, and so the server does not start, if the sequence has
+  handed out the largest number a position can hold (the log says `the ordering sequence has handed out
+  the largest number it holds and has no next number`) or if a stored request holds that number (`a
+  stored request holds the largest ordering number, so the sequence cannot be moved past it`). Neither
+  happens in normal use: it takes a manual change of the sequence or a restored row at the largest
+  number. Nothing is repaired for you. Stop every server replica first. For the sequence, set it back
+  with `SELECT setval('outbound_request_store.request_ordering_seq', 1, false);` run by the database
+  role that owns it (or one that holds `UPDATE` on it): at the next start the server moves it forward
+  past the highest stored position, as described above. For a stored position at the largest number,
+  resetting the sequence is not enough: a database administrator must renumber that request's position
+  (`ordering_seq`) to a free smaller number, which changes its order within its key, so decide first
+  where in its key the request should go (and set the sequence back as well if it is at the largest
+  number too). Then start the replicas again.
 - **The server's role must be able to move the ordering sequence.** The migration creates the sequence in
   the schema `outbound_request_store`, so the role that ran it owns it. A server that connects as a
   different role needs `USAGE`, `SELECT` and `UPDATE` on it, for example `GRANT USAGE, SELECT, UPDATE ON SEQUENCE
@@ -648,11 +696,12 @@ when it began.
 ## What the audit trail records
 
 Each operator action writes an `attempted` audit row first; if that row cannot be stored, nothing
-changes and the call answers `503`. After the change it writes the outcome row. The rows name the
-action, the request id, the generation, the state before and after, the attempt number and the
-operator. The free-text `note` you may add goes to the audit row only. The vendor reference is never
-written to the audit row (only whether one was given and its length). See the
-[audit log](user-manual/audit-log.md).
+changes and the call answers `503`. If the request still owes the sender's outcome row, that row is
+written next (and the call answers `503` with nothing changed if it cannot be). After the change it
+writes the outcome row. The rows name the action, the request id, the generation, the state before and
+after, the attempt number and the operator. The free-text `note` you may add goes to the audit row only.
+The vendor reference is never written to the audit row (only whether one was given and its length). See
+the [audit log](user-manual/audit-log.md).
 
 Ending a request as `expired` writes no audit row of its own; the count is logged. What stays for an
 expired request is its record in the store, whose variable values are removed 30 days after it ended
@@ -673,9 +722,18 @@ and the rows of any attempt that was made).
 
 - Yuzu cannot verify an operator's "delivered" or "not delivered".
 - Sending again accepts a possible duplicate (class D).
-- A request that still owes the sender's outcome row when you act gets that row written first, so
-  the owed row is written after your `attempted` row and before your outcome row. The background job can write the same row at the same
-  moment, which leaves two rows for one attempt (both marked `reconciled=true`).
+- A request that still owes the sender's outcome row when you cancel or resolve it gets that row
+  written first, so the owed row is written after your `attempted` row and before your outcome row.
+  The sender itself (which may only just have settled the request and not yet stored its own row) or
+  the background reconciler can write the same row at the same moment, which leaves two rows for one
+  attempt. Your cancel or resolve does not wait for the reconciler's minimum age, so when the sender
+  was only a moment behind, two rows are the usual result. The row your action writes is marked
+  `reconciled=true`; the duplicate is over-recording, not a lost row and not a second send.
+- While the audit store cannot take rows, `cancel` and `resolve` answer `503` and change nothing. The
+  sender is not stopped by that refusal and can keep sending while it can store its own rows, so a
+  cancel cannot be relied on to stop a delivery in that window, and a keyed `dead` head cannot be
+  released. Restore the audit store first (alert `YuzuOutboundAuditOwed`; see [The audit trail is
+  behind](#the-audit-trail-is-behind)).
 - Cancel and abandon read only the row's classifying columns, so they work on a row the normal read
   cannot parse (`422` `unreadable_row`). The exception is a row that still owes its sender audit row:
   the server must read the whole record to write that row, so the call answers `503` with a retry

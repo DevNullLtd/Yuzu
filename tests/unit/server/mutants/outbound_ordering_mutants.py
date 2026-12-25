@@ -2,8 +2,9 @@
 """Mutation suite for the ordering key of the outbound request store (PR 2.3): the claim predicate
 and its scope, the list of states that hold a key, the retention expressions that keep a keyed
 `dead` request, the operator's cancel of a keyed `dead` request, the key in the payload digest, the
-key's syntax, the sequence's cache size, the sequence's owner, its move forward at start, and the guard that keeps a keyed position above
-every stored one while the server serves.
+key's syntax, the sequence's cache size, the sequence's owner, its move forward at start, the
+refusal to start at the largest ordering number, the cap statement's per-submitter figure, and the
+guard that keeps a keyed position above every stored one while the server serves.
 
 Each mutant is one patch (or a few, in one file) applied to a COPY of the server sources in a fresh
 temporary directory. The sources under test (the request types, the request store, the enqueue
@@ -111,6 +112,10 @@ T_GUARD = "request store[pg]: a keyed enqueue while serving takes a position abo
           "one, however the sequence was left behind, and moves the sequence forward"
 T_BOOT_WAIT = "request store[pg]: starting the store waits for the enqueue lock longer than an " \
               "enqueue does"
+T_LARGEST = "request store[pg]: starting the store refuses a sequence or a stored position at the " \
+            "largest number, and opens once it is moved off it"
+T_SUBMITTER_FIGURE = "request store[pg]: the per-submitter figure counts that submitter's own held " \
+                     "rows only, and the global figure counts queued rows only"
 
 
 # --- patch helpers: each returns a function text -> text that raises ValueError on a bad anchor ---
@@ -145,6 +150,7 @@ CLAIM = "OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono:
 CANCEL = "OutboundRequestStore::Result<TransitionOutcome> OutboundRequestStore::cancel("
 ENQUEUE = "OutboundRequestStore::Result<EnqueueOutcome> OutboundRequestStore::enqueue("
 FN_END = "\n}\n"
+SEQ_FN = "bool bring_ordering_sequence_forward("
 BLOCKING = "'pending','sending','retry_wait','needs_resolution','dead'"
 
 # name, test case expected to kill it, [(file under server/core/src, patch)]
@@ -221,6 +227,26 @@ MUTANTS = [
     # 13 a keyed enqueue while serving takes the sequence's next number alone, with no guard
     # against the highest stored position (13b: the guard raises the position but the sequence is
     # not moved forward)
+    # 12d, 12e the two largest-number guards at start are dropped (the sum each guards is written
+    # as an unsigned add, so the mutant wraps instead of overflowing: no undefined behaviour)
+    ("12d-sequence-at-the-largest-number-not-refused", T_LARGEST, [
+        (STORE_CPP, in_region(SEQ_FN, FN_END,
+                              "if (*called != 0 && *last == std::numeric_limits<std::int64_t>::max()) {",
+                              "if (false) {")),
+        (STORE_CPP, in_region(SEQ_FN, FN_END, "const std::int64_t next = *called != 0 ? *last + 1 : *last;",
+                              "const std::int64_t next = *called != 0 ? static_cast<std::int64_t>("
+                              "static_cast<std::uint64_t>(*last) + 1) : *last;"))]),
+    ("12e-stored-position-at-the-largest-number-not-refused", T_LARGEST, [
+        (STORE_CPP, in_region(SEQ_FN, FN_END,
+                              "if (*highest == std::numeric_limits<std::int64_t>::max()) {",
+                              "if (false) {")),
+        (STORE_CPP, in_region(SEQ_FN, FN_END, "next_after = *highest + 1;",
+                              "next_after = static_cast<std::int64_t>("
+                              "static_cast<std::uint64_t>(*highest) + 1);"))]),
+    # 12f the per-submitter figure of the cap statement counts every submitter's held rows
+    ("12f-cap-figure-not-restricted-to-the-submitter", T_SUBMITTER_FIGURE, [
+        (STORE_CPP, in_region("const std::string& cap_sql() {", FN_END, "WHERE submitter = $1 ",
+                              "WHERE $1::text = $1::text "))]),
     ("13-keyed-position-not-guarded-by-the-highest-stored-one", T_GUARD, [
         (STORE_CPP, in_region(ENQUEUE, FN_END,
                               '"(SELECT COALESCE(max(ordering_seq), 0) + 1 FROM '

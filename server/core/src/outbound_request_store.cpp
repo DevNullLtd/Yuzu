@@ -2244,12 +2244,16 @@ OutboundRequestStore::resolve_delivered(std::string_view id, std::int32_t attemp
     if (!transition_allowed(RequestState::NeedsResolution, RequestState::Delivered) ||
         attempt_no < 0 || ref.size() > kMaxExternalRefBytes)
         return std::unexpected(Error::DbError);
+    // As for cancel, no resolve statement matches a request that still owes the sender's outcome
+    // row (`audit_owed`): that row is built from the state and reason the statement would replace
+    // (after a send again the request is `pending`, from which the builder makes no row), so the
+    // resolution service stores it first and then tries again.
     const auto out = run_transition(
         pool_,
         "UPDATE outbound_request_store.request SET state = 'delivered', outcome_reason = $3, "
         "external_ref = $4::text, attempt_token = NULL, claim_expires_at = NULL, "
-        "updated_at = now() WHERE id = $1::uuid AND state = 'needs_resolution' AND "
-        "attempt_no = $2::integer RETURNING state, generation",
+        "updated_at = now() WHERE id = $1::uuid AND NOT audit_owed AND "
+        "state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation",
         {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorDelivered},
          ref.empty() ? std::optional<std::string>{} : std::optional<std::string>{std::string{ref}}},
         "resolve delivered failed");
@@ -2280,7 +2284,7 @@ OutboundRequestStore::resolve_send_again(std::string_view id, std::int32_t attem
         "UPDATE outbound_request_store.request SET state = 'pending', outcome_reason = $3, "
         "generation = generation + 1, attempt_token = NULL, claim_expires_at = NULL, "
         "next_attempt_at = now(), expires_at = now() + make_interval(secs => "
-        "$4::double precision), updated_at = now() WHERE id = $1::uuid AND "
+        "$4::double precision), updated_at = now() WHERE id = $1::uuid AND NOT audit_owed AND "
         "state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation",
         {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorResend},
          std::to_string(ttl.count())},
@@ -2306,7 +2310,8 @@ OutboundRequestStore::resolve_abandon(std::string_view id, std::int32_t attempt_
         pool_,
         "UPDATE outbound_request_store.request SET state = 'abandoned', outcome_reason = $3, "
         "attempt_token = NULL, claim_expires_at = NULL, updated_at = now() WHERE id = $1::uuid "
-        "AND state = 'needs_resolution' AND attempt_no = $2::integer RETURNING state, generation",
+        "AND NOT audit_owed AND state = 'needs_resolution' AND attempt_no = $2::integer "
+        "RETURNING state, generation",
         {std::string{id}, std::to_string(attempt_no), std::string{reason::kOperatorAbandoned}},
         "resolve abandon failed");
     if (out && out->applied) {

@@ -294,11 +294,18 @@ by a SHA-256 digest, so a call that changes either does not use the approval.
 
 A repeat of an action that already took effect on the request (same end state) answers `200` and changes
 nothing; a different action on a finished request is `409` `wrong_state`. Both routes write the audit
-row `attempted` before the change (no row, no change: `503`) and the outcome row after. When the request
-still owes the sender's outcome row for its earlier attempt, that row is written between the two (from the
-state and reason before the change) and its flag is cleared first; if it cannot be stored, nothing changes
-(`503`). Neither route
-opens a credential, resolves a name or sends.
+row `attempted` before the change (no row, no change: `503`) and the outcome row after. The store
+refuses every one of the four changes (cancel, `delivered`, `send_again`, `abandon`) while the request
+still owes the sender's outcome row for its earlier attempt. So when it owes that row, the row is
+written between the two (from the state and reason before the change) and its flag is cleared first;
+if it cannot be stored, nothing changes (`503`). If the change then applies nothing, the request is
+read again: when it owes its row after all (the sender settled it in between), that row is written and
+the change is tried once more, and when it is not owed but still meets the conditions of the action (the
+sender set and cleared the flag in between), the change is tried once more; the change is never tried
+more than twice, and any other answer is given from that fresh read. A cancel of a request that is
+`sending` is `409` `in_flight`, whether or not it owes a row. While the audit store cannot take rows,
+both routes answer `503` and change nothing. Neither route opens a credential, resolves a name or
+sends.
 
 The get view lists the actions a request accepts (`accepted_actions`) and marks a request an operator
 ended or moved (`resolved_by_operator`). For a request in `needs_resolution` it also lists the attempts
@@ -511,9 +518,10 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
 ## Audit
 
 Cancel and resolve write `outbound.request.cancel` and `outbound.request.resolve` rows: `attempted`
-first, then the outcome. The detail names the request id, generation, the states before and after, the
-attempt number, the surface and the note; it holds whether a reference was given and its length,
-never the reference. A failure to store the outcome row after the change is counted in
+first, then the outcome. A request that still owes the sender's outcome row also gets that row (a system
+row marked `reconciled=true`) between the two. The detail names the request id, generation, the states
+before and after, the attempt number, the surface and the note; it holds whether a reference was given
+and its length, never the reference. A failure to store the outcome row after the change is counted in
 `yuzu_server_outbound_audit_failures_total` and does not undo the change.
 
 The REST and MCP surfaces, not the service, refuse a federated principal (an id containing a
