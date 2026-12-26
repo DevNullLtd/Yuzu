@@ -89,9 +89,10 @@ struct Expected {
 
 /// The kept table of a mount-table read, worked out the plain way and independently of keep_mounts (no index map): the
 /// entries in order, each `keep` accepts replacing an earlier one at its mount point in place or joining at the end, one
-/// `keep` refuses removing the earlier one it covers, and options kept for an overlay only. A covered overlay, or a
-/// covered network mount that is no autofs trigger, leaves its point once, unless a network mount covers it. nullopt
-/// when the entries and the covered points together would pass `max_kept`.
+/// `keep` refuses removing the earlier one it covers, and options kept for an overlay only. A kept network mount (no
+/// autofs trigger) or overlay leaves its point once when a refused entry covers it, whatever that entry's type, or when
+/// a kept entry covers it that is not a network type or is an autofs trigger; a covered autofs trigger leaves none.
+/// nullopt when the entries and the covered points together would pass `max_kept`.
 std::optional<Expected> expected_kept(const std::vector<sh::MountEntry>& entries, const sh::fs_walk::MountKeep& keep,
                                       std::size_t max_kept) {
     Expected out;

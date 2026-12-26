@@ -287,9 +287,11 @@ struct MountTable {
     /// The firmlinks of macOS that were read AND verified (verified_firmlinks), set only by a reader that made that
     /// bounded read; absent otherwise. Absent is never "no firmlinks": the plan reads it as "not known".
     std::optional<std::vector<Firmlink>> firmlinks;
-    /// The mount points a mount-table read treats as network for a layer, each once: where a mount that is not a network
-    /// one covers a network or strict-network mount (an autofs trigger excepted) or an overlay. `entries` holds the
-    /// covering mount only when the reader's keep rule takes it (overlay_backing reads these beside the entries).
+    /// The mount points a mount-table read treats as network for a layer, each once: where a kept network or
+    /// strict-network mount (an autofs trigger excepted) or overlay is covered by an entry the reader's keep rule
+    /// refuses, whatever that entry's type, or by a kept entry that is not a network type or is an autofs trigger; a
+    /// covered autofs trigger leaves none. `entries` holds the covering mount only when the keep rule takes it
+    /// (overlay_backing reads these beside the entries).
     std::set<std::string> covered_network;
 };
 
@@ -525,7 +527,7 @@ enum class OverlayBacking {
 /// layer is judged by its spelling in the options, unescaped, on a component boundary against every network-type
 /// mount point (is_network_mount_fstype) and every strict-network one (is_strict_network_fstype: a bare `fuse`, an
 /// unlisted `fuse.<suffix>`) of `table`, wherever the mount is listed, and against every point of
-/// table.covered_network (a network mount or an overlay that a mount of another type covers). A layer that is
+/// table.covered_network (a covered network mount or overlay: see MountTable::covered_network). A layer that is
 /// relative, holds an empty, `.` or `..` component, a control byte, or is the data-only separator of a layer list (an
 /// empty entry) cannot be placed on a mount by its text, and an overlay with no lowerdir has no layer to judge: both
 /// are `unjudged`, and an unjudged overlay is never read as local. A layer on a network mount makes the overlay

@@ -127,9 +127,10 @@ struct KeptMounts {
 
 /// THE keep-and-bound rule of a mount-table read, applied to one parsed batch: an entry `keep` accepts (an empty
 /// `keep` accepts all) is kept, the last entry of a mount point replacing an earlier one (an overmount shadows what it
-/// covers, and one `keep` refuses removes the entry it covers), and the malformed-line count is added up. A network or
-/// strict-network entry, or an overlay, that is covered by a mount that is not a network one leaves its mount point in
-/// table.covered_network, once; an autofs trigger leaves none (the mount over it decides by its own type). false
+/// covers, and one `keep` refuses removes the entry it covers), and the malformed-line count is added up. A kept
+/// network or strict-network mount (an autofs trigger excepted) or overlay leaves its mount point in
+/// table.covered_network, once, when an entry `keep` refuses covers it, whatever that entry's type, or when a kept
+/// entry covers it that is not a network type or is an autofs trigger; a covered autofs trigger leaves none. false
 /// when the entries and the covered points together would pass `max_kept`, so a batch of more than `max_kept` DISTINCT
 /// mount points does: the read has then failed, and what `kept` holds is never to be used. Pure: no read, no OS call.
 [[nodiscard]] inline bool keep_mounts(KeptMounts& kept, shared::MountTable batch, const MountKeep& keep,
