@@ -1449,6 +1449,7 @@ def budget_construction_findings(name: str, src: str) -> list[str]:
 BUDGET_SITES = {
     "certificates_discover.hpp": 3,        # the image's regions, each file, the decode of one delivered row
     "certificates_discover_macos.cpp": 1,  # the login keychain export
+    "certificates_delete.hpp": 2,          # a file's parse, and the framing check that reads the same bytes once more
     "certificates_firmware.hpp": 1,        # one firmware variable
     "protocols_action.hpp": 1,             # the protocols file
 }

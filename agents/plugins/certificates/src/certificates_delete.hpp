@@ -18,10 +18,14 @@
 
 #include "certificates_discover.hpp"
 
+#include <cert_budget.hpp>
+#include <cert_object.hpp>
 #include <cert_rows.hpp>
+#include <fs_read.hpp>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -156,6 +160,106 @@ struct Lookup {
         }
     }
     return out;
+}
+
+// ---- a file that holds one certificate and nothing else ----
+
+namespace rd = ::yuzu::shared::fs_read;
+
+/// What a file holds beside the certificate `parse_cert_file` found in it.
+enum class Beside {
+    nothing, ///< nothing but white space around the one block, or a file with no PEM marker (one DER certificate)
+    blocks,  ///< another PEM block, whatever its label (a key, a CRL, a request, another certificate)
+    bytes,   ///< a byte outside the one block that is not space, tab, CR or LF
+    cut,     ///< the budget cut the framing: the file is not known to hold one certificate and nothing else
+};
+
+/// Frames `bytes` once more with the PEM framing `discover` uses (sc::scan_pem). The label of a block decides before a byte of
+/// its body is read, so no body of another label is decoded or copied, and the view is never copied into a string. A file
+/// with no PEM marker is `nothing`: `parse_cert_file` took it as one DER certificate of the file's whole length.
+[[nodiscard]] inline Beside beside_one_certificate(std::string_view bytes, sc::Budget& budget) {
+    if (bytes.find("-----BEGIN ") == std::string_view::npos)
+        return Beside::nothing;
+    const sc::PemScan scan = sc::scan_pem(bytes, budget);
+    if (scan.cut)
+        return Beside::cut;
+    if (scan.blocks.size() + scan.other_blocks > 1)
+        return Beside::blocks;
+    if (scan.blocks.empty()) // the one marker is not a certificate block: the bytes are not one certificate and nothing else
+        return Beside::bytes;
+    const sc::PemBlock& block = scan.blocks.front();
+    const auto blank = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    const std::size_t end = block.offset + block.length;
+    const bool clean = std::ranges::all_of(bytes.substr(0, block.offset), blank) &&
+                       (end >= bytes.size() || std::ranges::all_of(bytes.substr(end), blank));
+    return clean ? Beside::nothing : Beside::bytes;
+}
+
+/// A bounded read of one file at `path`: one chunk of `max_bytes` from `offset`. The same shape the POSIX file leg reads with.
+using PathReadFn = std::function<rd::Chunk(const std::string& path, std::uint64_t offset, std::size_t max_bytes)>;
+
+struct FileOps {
+    PathReadFn read_chunk;
+    /// Removes `name` of the directory `dir` when it is still the file whose stamp is `expect`.
+    std::function<Answer(const std::string& dir, const std::string& name, const rd::FileStamp& expect)> unlink_unchanged;
+    std::function<std::chrono::steady_clock::time_point()> now;
+    std::function<bool()> stop;
+};
+
+inline constexpr Answer kMultipleObjects{"refused", "multiple_objects"};
+inline constexpr Answer kOtherContent{"refused", "other_content"};
+inline constexpr Answer kPlaceUnreadable{"refused", "place_unreadable"};
+inline constexpr Answer kPlaceChanged{"refused", "place_changed"};
+inline constexpr Answer kDeadlineExceeded{"refused", "deadline_exceeded"};
+
+/// Removes the file `item` sits in, when the file holds that one certificate and nothing else. The file is read whole in
+/// this call and its identity re-derived from the bytes read now: more than one object (counted as `discover` counts them)
+/// is `multiple_objects`; a cut, failed or gapped read is `place_unreadable`; no object or another one is `place_changed`;
+/// anything but white space beside the one block is `multiple_objects` (another block) or `other_content` (other bytes).
+/// Every refusal leaves the file untouched; only then does the unlink run, against the stamp the read returned.
+[[nodiscard]] inline Answer delete_file_object(const cd::Item& item, const FileOps& ops) {
+    const std::string& path = item.occ.store_or_path;
+    const std::size_t slash = path.rfind('/');
+    if (slash == std::string::npos || slash + 1 == path.size())
+        return kPlaceUnreadable;
+    const std::string dir = slash == 0 ? "/" : path.substr(0, slash);
+    const std::string name = path.substr(slash + 1);
+
+    rd::ReadBudget budget;
+    budget.max_bytes = cd::kFileWindowBytes;
+    budget.chunk_bytes = cd::kFileChunkBytes;
+    budget.deadline = ops.now() + cd::kFileReadDeadline;
+    const rd::ReadResult read = rd::read_bounded(
+        [&](std::uint64_t offset, std::size_t n) { return ops.read_chunk(path, offset, n); }, 0, budget, ops.now, ops.stop);
+    if (read.stop != rd::ReadStop::complete) {
+        if (ops.stop && ops.stop())
+            return kDeadlineExceeded;
+        return read.stop == rd::ReadStop::failed && read.status == rd::ReadStatus::not_found ? kPlaceChanged : kPlaceUnreadable;
+    }
+    if (!read.stamp)
+        return kPlaceUnreadable;
+
+    sc::Budget parse_budget = sc::production_budget(ops.stop); // the parse of the file
+    const cd::ParsedFile parsed = cd::parse_cert_file(name, read.bytes.view(), parse_budget, false);
+    if (parsed.objects.size() > 1)
+        return kMultipleObjects;
+    if (!parsed.gaps.empty())
+        return kPlaceUnreadable;
+    if (parsed.objects.empty())
+        return kPlaceChanged;
+    const cd::FileObject& object = parsed.objects.front();
+    const std::string id = object.over_bound ? object.over_bound->id : sc::object_id(object.der.view());
+    if (id != item.id)
+        return kPlaceChanged;
+
+    sc::Budget frame_budget = sc::production_budget(ops.stop); // the framing check reads the bytes once more
+    switch (beside_one_certificate(read.bytes.view(), frame_budget)) {
+    case Beside::nothing: break;
+    case Beside::blocks: return kMultipleObjects;
+    case Beside::bytes: return kOtherContent;
+    case Beside::cut: return kPlaceUnreadable;
+    }
+    return ops.unlink_unchanged(dir, name, *read.stamp);
 }
 
 } // namespace yuzu::certificates_delete

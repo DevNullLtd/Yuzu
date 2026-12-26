@@ -11,15 +11,26 @@
  *    on repeats of one position fails the two cap cases (the test would not end, or counts more reads than the cap); a
  *    source whose read did not answer, was cut, named a gap or failed with a state other than `complete` read as whole fails
  *    the incomplete case, and an absent store read as incomplete fails the absent case.
+ *  - file act: reading a file without the whole-file check (framing it once more) fails the key-block, CRL, request,
+ *    text-before and text-after cases; counting the blocks by the object count alone fails the three-certificate case; an
+ *    id compared to the item's by prefix, or not at all, fails the other-certificate case; an unlink that runs before a
+ *    refusal fails every "no unlink" assertion.
  */
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <certificates_delete.hpp>
 
+#include "certificates_pem_fixtures.hpp"
+
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,6 +38,7 @@
 namespace cd = yuzu::certificates_discover;
 namespace cx = yuzu::certificates_delete;
 namespace sc = yuzu::shared::cert;
+namespace rd = yuzu::shared::fs_read;
 
 namespace {
 
@@ -245,4 +257,266 @@ TEST_CASE("find_occurrence reads a place that is not there as whole", "[certific
     CHECK_FALSE(found.item.has_value());
     CHECK(found.whole);
     CHECK(found.incomplete_sources == 0);
+}
+
+// ---- a file that holds one certificate and nothing else ----
+
+namespace {
+
+const std::string kReal = kRealSystemDefaultCertPem;
+const std::string kExpired = kExpiredCertPem;
+
+/// A PEM block of `label` around filler base64: the framing is what the checks read, never a body of another label.
+std::string pem_block(const std::string& label, const std::string& body = std::string(64, 'A')) {
+    return "-----BEGIN " + label + "-----\n" + body + "\n-----END " + label + "-----\n";
+}
+
+/// The id `discover` gives the one certificate in `pem`.
+std::string id_of(const std::string& pem) {
+    sc::Budget budget = sc::production_budget({});
+    const cd::ParsedFile parsed = cd::parse_cert_file("x.pem", pem, budget, false);
+    REQUIRE(parsed.objects.size() == 1);
+    return sc::object_id(parsed.objects.front().der.view());
+}
+
+const rd::FileStamp kStamp = [] {
+    rd::FileStamp s;
+    s.dev = 1;
+    s.id = 2;
+    s.mtime_s = 3;
+    return s;
+}();
+
+/// One in-memory file at `path` (or none), the unlinks asked of it, and the answer the unlink gives.
+struct World {
+    std::optional<std::string> file;
+    rd::ReadStatus read_status = rd::ReadStatus::ok;
+    bool stop = false;
+    std::vector<std::string> unlinks; // "dir|name"
+    std::vector<rd::FileStamp> stamps;
+    cx::Answer unlink_answer = cx::kDeleted;
+    std::string path = "/etc/ssl/certs/a.pem";
+
+    cx::FileOps ops() {
+        cx::FileOps o;
+        o.read_chunk = [this](const std::string& at_path, std::uint64_t offset, std::size_t max) {
+            rd::Chunk c;
+            if (at_path != path || !file) {
+                c.status = rd::ReadStatus::not_found;
+                return c;
+            }
+            if (read_status != rd::ReadStatus::ok) {
+                c.status = read_status;
+                return c;
+            }
+            const std::size_t at = std::min<std::size_t>(offset, file->size());
+            const std::size_t n = std::min(max, file->size() - at);
+            c.status = rd::ReadStatus::ok;
+            c.bytes = yuzu::shared::SecretBytes(std::string_view(*file).substr(at, n));
+            c.stamp = kStamp;
+            c.stamp.size = file->size();
+            c.eof = at + n >= file->size();
+            return c;
+        };
+        o.unlink_unchanged = [this](const std::string& dir, const std::string& name, const rd::FileStamp& expect) {
+            unlinks.push_back(dir + "|" + name);
+            stamps.push_back(expect);
+            return unlink_answer;
+        };
+        o.now = [] { return std::chrono::steady_clock::time_point{}; };
+        o.stop = [this] { return stop; };
+        return o;
+    }
+};
+
+cd::Item file_item(const std::string& id, const std::string& path) {
+    cd::Item it = item_of(id, path, 0);
+    it.occ.store_or_path = path;
+    return it;
+}
+
+cx::Answer act_on(World& w, const std::string& id) {
+    return cx::delete_file_object(file_item(id, w.path), w.ops());
+}
+
+/// The DER of the one certificate in `pem`, as a file of its own.
+std::string der_of(const std::string& pem) {
+    sc::Budget budget = sc::production_budget({});
+    const cd::ParsedFile parsed = cd::parse_cert_file("x.pem", pem, budget, false);
+    REQUIRE(parsed.objects.size() == 1);
+    const auto der = parsed.objects.front().der.view();
+    return std::string(reinterpret_cast<const char*>(der.data()), der.size());
+}
+
+} // namespace
+
+TEST_CASE("beside_one_certificate tells one certificate from a file that holds more", "[certificates_delete]") {
+    const auto beside = [](const std::string& bytes, std::function<bool()> stop = {}) {
+        sc::Budget budget = sc::production_budget(std::move(stop));
+        return cx::beside_one_certificate(bytes, budget);
+    };
+    CHECK(beside(kReal) == cx::Beside::nothing);
+    CHECK(beside("\r\n\n \t\r\n" + kReal + "\r\n \n") == cx::Beside::nothing);
+    CHECK(beside(" " + kReal) == cx::Beside::bytes); // a marker that does not start its line frames no block
+    CHECK(beside(std::string("\x30\x82\x01\x02", 4)) == cx::Beside::nothing); // no marker: one DER certificate
+    CHECK(beside(kReal + kExpired) == cx::Beside::blocks);
+    CHECK(beside(kReal + pem_block("X509 CRL")) == cx::Beside::blocks);
+    CHECK(beside(kReal + pem_block("CERTIFICATE REQUEST")) == cx::Beside::blocks);
+    CHECK(beside("# a note\n" + kReal) == cx::Beside::bytes);
+    CHECK(beside(kReal + "trailing words\n") == cx::Beside::bytes);
+    CHECK(beside(pem_block("PRIVATE KEY")) == cx::Beside::bytes); // a marker, but not a certificate block
+    CHECK(beside(kReal, [] { return true; }) == cx::Beside::cut);
+}
+
+TEST_CASE("delete_file_object removes a file that holds that one certificate and nothing else", "[certificates_delete]") {
+    for (const std::string& body : {kReal, "\r\n" + kReal + "\r\n\r\n", kReal.substr(0, kReal.size() - 1) /* no final newline */}) {
+        World w;
+        w.file = body;
+        const auto answer = act_on(w, id_of(kReal));
+        INFO("body of " << body.size() << " bytes");
+        CHECK(answer.status == "ok");
+        REQUIRE(w.unlinks.size() == 1);
+        CHECK(w.unlinks.front() == "/etc/ssl/certs|a.pem");
+        CHECK(w.stamps.front().size == body.size());
+        CHECK(w.stamps.front().dev == kStamp.dev);
+    }
+}
+
+TEST_CASE("delete_file_object removes a file that holds one DER certificate", "[certificates_delete]") {
+    World w;
+    w.file = der_of(kReal);
+    CHECK(act_on(w, id_of(kReal)).status == "ok");
+    CHECK(w.unlinks.size() == 1);
+}
+
+TEST_CASE("delete_file_object refuses a p11-kit file: its attributes are content beside the certificate", "[certificates_delete]") {
+    const std::string stanza = "[p11-kit-object-v1]\nlabel: \"A\"\ntrusted: true\n";
+    {
+        INFO("one object");
+        World w;
+        w.path = "/usr/share/ca-certificates/trust-source/a.p11-kit";
+        w.file = stanza + kReal;
+        const auto answer = act_on(w, id_of(kReal));
+        CHECK(answer.status == "refused");
+        CHECK(answer.reason == "other_content");
+        CHECK(w.unlinks.empty());
+    }
+    {
+        INFO("two objects");
+        World w;
+        w.path = "/usr/share/ca-certificates/trust-source/a.p11-kit";
+        w.file = stanza + kReal + stanza + kExpired;
+        const auto answer = act_on(w, id_of(kReal));
+        CHECK(answer.reason == "multiple_objects");
+        CHECK(w.unlinks.empty());
+    }
+}
+
+TEST_CASE("delete_file_object refuses a file that holds more than the one certificate and leaves it", "[certificates_delete]") {
+    struct Case {
+        const char* what;
+        std::string file;
+        std::string_view reason;
+    };
+    const std::vector<Case> cases = {
+        {"two certificates", kReal + kExpired, "multiple_objects"},
+        {"two certificates, the one named second", kExpired + kReal, "multiple_objects"},
+        {"a certificate block that does not decode", kReal + pem_block("CERTIFICATE", "not base64 !!"), "place_unreadable"},
+        {"three certificates", kReal + kExpired + kReal, "multiple_objects"},
+        {"a key-labelled block", kReal + pem_block("PRIVATE KEY"), "multiple_objects"},
+        {"a CRL", kReal + pem_block("X509 CRL"), "multiple_objects"},
+        {"a request", kReal + pem_block("CERTIFICATE REQUEST"), "multiple_objects"},
+        {"text before", "# trust anchors\n" + kReal, "other_content"},
+        {"text after", kReal + "# end\n", "other_content"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        World w;
+        w.file = c.file;
+        const std::string before = *w.file;
+        const auto answer = act_on(w, id_of(kReal));
+        CHECK(answer.status == "refused");
+        CHECK(answer.reason == c.reason);
+        CHECK(w.unlinks.empty());
+        CHECK(*w.file == before);
+    }
+}
+
+TEST_CASE("delete_file_object refuses a file that is not the occurrence read now", "[certificates_delete]") {
+    {
+        INFO("another certificate in the place");
+        World w;
+        w.file = kExpired;
+        const auto answer = act_on(w, id_of(kReal));
+        CHECK(answer.status == "refused");
+        CHECK(answer.reason == "place_changed");
+        CHECK(w.unlinks.empty());
+    }
+    {
+        INFO("an empty file");
+        World w;
+        w.file = std::string();
+        CHECK(act_on(w, id_of(kReal)).reason == "place_changed");
+        CHECK(w.unlinks.empty());
+    }
+    {
+        INFO("no file");
+        World w;
+        CHECK(act_on(w, id_of(kReal)).reason == "place_changed");
+        CHECK(w.unlinks.empty());
+    }
+    {
+        INFO("a block that does not decode");
+        World w;
+        w.file = pem_block("CERTIFICATE", "not base64 !!");
+        CHECK(act_on(w, id_of(kReal)).status == "refused");
+        CHECK(w.unlinks.empty());
+    }
+}
+
+TEST_CASE("delete_file_object refuses a read that did not finish", "[certificates_delete]") {
+    for (const auto status : {rd::ReadStatus::io, rd::ReadStatus::changed, rd::ReadStatus::permission_denied,
+                              rd::ReadStatus::unanswered, rd::ReadStatus::link}) {
+        INFO("read status " << rd::to_token(status));
+        World w;
+        w.file = kReal;
+        w.read_status = status;
+        const auto answer = act_on(w, id_of(kReal));
+        CHECK(answer.status == "refused");
+        CHECK(answer.reason == "place_unreadable");
+        CHECK(w.unlinks.empty());
+    }
+    {
+        INFO("a file larger than the window");
+        World w;
+        w.file = std::string(cd::kFileWindowBytes + 1, ' ');
+        CHECK(act_on(w, id_of(kReal)).reason == "place_unreadable");
+        CHECK(w.unlinks.empty());
+    }
+    {
+        INFO("the action's stop fired");
+        World w;
+        w.file = kReal;
+        w.stop = true;
+        CHECK(act_on(w, id_of(kReal)).reason == "deadline_exceeded");
+        CHECK(w.unlinks.empty());
+    }
+    {
+        INFO("a path with no directory");
+        World w;
+        w.file = kReal;
+        const auto answer = cx::delete_file_object(file_item(id_of(kReal), "a.pem"), w.ops());
+        CHECK(answer.reason == "place_unreadable");
+        CHECK(w.unlinks.empty());
+    }
+}
+
+TEST_CASE("delete_file_object carries the answer of the unlink", "[certificates_delete]") {
+    World w;
+    w.file = kReal;
+    w.unlink_answer = {"refused", "place_changed"};
+    const auto answer = act_on(w, id_of(kReal));
+    CHECK(answer.status == "refused");
+    CHECK(answer.reason == "place_changed");
+    CHECK(w.unlinks.size() == 1);
 }
