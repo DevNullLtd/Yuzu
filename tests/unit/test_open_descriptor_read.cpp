@@ -229,12 +229,6 @@ std::uint64_t value_of(const Handle& handle) {
     return reinterpret_cast<std::uintptr_t>(handle.get());
 }
 
-DWORD handle_count() {
-    DWORD count = 0;
-    REQUIRE(::GetProcessHandleCount(::GetCurrentProcess(), &count));
-    return count;
-}
-
 /// Winsock for the life of one case.
 struct Winsock {
     WSADATA data{};
@@ -292,9 +286,8 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
     REQUIRE(::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
     const std::uint16_t port = ntohs(address.sin_port);
 
-    // A first listing, so what its calls open once per process is open before the count. The
-    // probe threads left once its own have ended are the host's (objects that never answer): the
-    // case is judged against them and assumes none.
+    // A first listing. The probe threads left once its own have ended are the host's (objects that
+    // never answer): the case is judged against them and assumes none.
     // The first listing has no stalled handle in it: its time is the healthy one, judged against the
     // 7,500 ms mark the reader's budget keeps clear of (ADR-3008).
     const auto healthy_start = std::chrono::steady_clock::now();
@@ -304,7 +297,7 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
 
     // A synchronous pipe end with a read pending on another thread: a query on it waits.
     const std::wstring pipe_name = L"\\\\.\\pipe\\" + path.filename().wstring();
-    const Handle server{::CreateNamedPipeW(pipe_name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1,
+    Handle server{::CreateNamedPipeW(pipe_name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1,
                                            512, 512, 0, nullptr)};
     REQUIRE(server);
     const Handle client{::CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
@@ -335,7 +328,6 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
                pending;
     }));
 
-    const DWORD before = handle_count();
     // A query on the busy end waits for the read. A listing that ran before the reader was inside
     // ReadFile is answered for it, so list again, a fixed number of times.
     auto read = list_self();
@@ -398,11 +390,17 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
     DWORD available = 0;
     CHECK(::PeekNamedPipe(unread.get(), nullptr, 0, nullptr, &available, nullptr));
     CHECK(available == 1);
-    // The pipe's probe has ended, so its duplicate is closed; no handle was closed twice.
+    // The pipe's probe has ended, so its duplicate is closed: with this handle closed too, the
+    // server end has no holder and the client's write has nobody to reach.
     const std::size_t remaining = yuzu::agent::parked_descriptor_probes_for_test(10s, baseline);
     CHECK(remaining <= baseline);
-    if (remaining == baseline)
-        CHECK(handle_count() == before);
+    if (remaining == baseline) {
+        server.reset();
+        DWORD put = 0;
+        const BOOL sent = ::WriteFile(client.get(), "x", 1, &put, nullptr);
+        const DWORD error = sent ? ERROR_SUCCESS : ::GetLastError();
+        CHECK(error == ERROR_NO_DATA);
+    }
 }
 
 TEST_CASE("a pid no process has is exited, and the System process never reads complete and empty",
