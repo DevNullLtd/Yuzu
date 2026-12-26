@@ -586,6 +586,19 @@ TEST_CASE("command_end reads every way a command can end", "[certificates_delete
         CHECK(cx::command_end(r, -1).how == H::uncertain);
 }
 
+TEST_CASE("presence_in proves absence only from whole reads", "[certificates_delete][keychain]") {
+    cx::Lookup found;
+    found.item = item_of(kId, "store", 0);
+    found.whole = false; // an item that was found is there, whatever else was read
+    CHECK(cx::presence_in(found) == std::optional<bool>(true));
+    cx::Lookup gone;
+    CHECK(cx::presence_in(gone) == std::optional<bool>(false));
+    cx::Lookup unknown;
+    unknown.whole = false;
+    unknown.incomplete_sources = 1;
+    CHECK_FALSE(cx::presence_in(unknown).has_value());
+}
+
 TEST_CASE("delete_keychain_item asks for the SHA-1 of the item in its own keychain", "[certificates_delete][keychain]") {
     Keychain k;
     const auto answer = cx::delete_keychain_item(keychain_item_of(kReal), k.ops());

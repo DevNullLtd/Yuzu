@@ -356,6 +356,14 @@ struct KeychainOps {
     std::function<std::optional<bool>()> still_present;
 };
 
+/// What a second lookup of the occurrence says about it: present when it was found, absent only when every source read was
+/// whole and it was not found, and nothing (the place could not be read) otherwise. Never absent from a read that fell short.
+[[nodiscard]] inline std::optional<bool> presence_in(const Lookup& again) {
+    if (again.item)
+        return true;
+    return again.whole ? std::optional<bool>(false) : std::nullopt;
+}
+
 /// Removes the keychain item `item` names by the SHA-1 of its bytes. The item must be whole (a piece of a larger object, or
 /// one over the object bound, has no digest to ask for). A command that ended in an unknown state answers `delete_unverified`
 /// without a verify read; one that exited 0 is believed only when a read of the keychain does not find the certificate.
