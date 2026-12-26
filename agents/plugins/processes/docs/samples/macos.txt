@@ -1,4 +1,4 @@
-captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-24, euid 501, with a home-directory path replaced by a placeholder · leg-hash 6f1636416a45
+captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-24, euid 501, with a home-directory path replaced by a placeholder · leg-hash f9f75e676050
 == action=list
 proc|1|/sbin/launchd
 proc|399|/usr/libexec/logd

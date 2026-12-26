@@ -57,6 +57,8 @@ class ProcessDetailDefinition(unittest.TestCase):
             (DETAIL_ID, "kProcessDetailSchema"),
             (HASHED_ID, "kListHashedSchema"),
             (TREE_ID, "kListTreeSchema"),
+            ("crossplatform.process.list", "kListSchema"),
+            ("crossplatform.process.query", "kQuerySchema"),
         ):
             with self.subTest(definition_id):
                 schema = re.search(constant + r" =(.*?);\n", source, re.S)
@@ -97,8 +99,8 @@ class ProcessDetailDefinition(unittest.TestCase):
         listed = _definition("crossplatform.process.list")["metadata"]["description"]
         self.assertIn("error|not_listed|", listed)
         query = _definition("crossplatform.process.query")["spec"]["result"]["columns"]
-        found = next(c for c in query if c["name"] == "found")
-        self.assertIn("error|not_listed|", found["description"])
+        row_kind = next(c for c in query if c["name"] == "row_kind")
+        self.assertIn("error|not_listed|", row_kind["description"])
         readme = (ROOT / "agents" / "plugins" / "processes" / "README.md").read_text(encoding="utf-8")
         status = readme[readme.index("### Result status"):readme.index("### Where the data goes")]
         self.assertIn("processes:not_listed:", status)
@@ -127,6 +129,20 @@ class ProcessDetailDefinition(unittest.TestCase):
                 # Without the discriminator a `processes` row is key + remainder to the matcher.
                 self.assertEqual([c["name"] for c in declared if c.get("discriminator")], ["row_kind"])
                 self.assertEqual(declared[0]["values"], ["proc"])
+
+    def test_list_and_query_are_declared_with_the_columns_their_rows_have(self):
+        for definition_id, action, values in (
+            ("crossplatform.process.list", "list", ["proc"]),
+            ("crossplatform.process.query", "query", ["found", "proc"]),
+        ):
+            with self.subTest(definition_id):
+                spec = _definition(definition_id)["spec"]
+                self.assertEqual(
+                    (spec["execution"]["plugin"], spec["execution"]["action"]), ("processes", action))
+                declared = spec["result"]["columns"]
+                self.assertEqual([c["name"] for c in declared], ["row_kind", "pid", "name"])
+                self.assertEqual([c["name"] for c in declared if c.get("discriminator")], ["row_kind"])
+                self.assertEqual(declared[0]["values"], values)
 
     def test_open_files_columns_are_the_wire_columns_in_order(self):
         header = OPEN_FILES_ROWS_HEADER.read_text(encoding="utf-8")

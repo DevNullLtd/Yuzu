@@ -523,7 +523,7 @@
     "gathered": true,
     "mutating": false
   },
-  "leg_hash": "6f1636416a45",
+  "leg_hash": "f9f75e676050",
   "manifest_version": 1,
   "name": "processes",
   "outputs": [
@@ -950,6 +950,20 @@
     },
     {
       "columns": [
+        {
+          "description": "Row shape discriminator (the wire row's leading tag). Values: proc (one per process that passed the filters).",
+          "example": "proc",
+          "name": "row_kind",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": [
+            "proc"
+          ]
+        },
         {
           "description": "The process's numeric identifier, as assigned by the OS kernel at process creation. Values: integer.",
           "example": "1936",
@@ -1398,19 +1412,22 @@
     {
       "columns": [
         {
-          "description": "One leading row: true if at least one process name contains the filter (case-insensitive substring), false if none does and every process could be judged. When none does and a process could not be judged, there is no found row: the answer is the one row error|filter_unevaluated|name and the command fails. When the OS gave no listing there is no found row either: the answer is the one row error|not_listed|<cause> and the command fails. Values: true, false.",
-          "example": "true",
-          "name": "found",
+          "description": "Row shape discriminator (the wire row's leading tag). Values: found (one leading row of two fields, found|true when at least one process name contains the filter (case-insensitive substring), found|false when none does and every process could be judged; true or false sits under pid, and a result-set column matcher reads no found row), proc (one per matching process). When none matches and a process could not be judged, there is no found row: the answer is the one row error|filter_unevaluated|name and the command fails. When the OS gave no listing there is no found row either: the answer is the one row error|not_listed|<cause> and the command fails.",
+          "example": "proc",
+          "name": "row_kind",
           "platforms": [
             "windows",
             "linux",
             "darwin"
           ],
-          "type": "bool",
-          "values": null
+          "type": "string",
+          "values": [
+            "found",
+            "proc"
+          ]
         },
         {
-          "description": "The matching process's numeric identifier. Absent (no row) when found=false. Values: integer.",
+          "description": "The matching process's numeric identifier on a proc row; true or false on the found row. Values: integer (proc), true or false (found).",
           "example": "1936",
           "name": "pid",
           "platforms": [
@@ -1422,7 +1439,7 @@
           "values": null
         },
         {
-          "description": "The matching process's short name, same format and truncation rules as processes.list's name column. Absent (no row) when found=false. Values: free text.",
+          "description": "The matching process's short name, same format and truncation rules as processes.list's name column. Proc rows only. Values: free text.",
           "example": "svchost.exe",
           "name": "name",
           "platforms": [
@@ -1625,7 +1642,7 @@
       "stamp": {
         "date": "2026-09-06",
         "host_class": "container",
-        "leg_hash": "6f1636416a45",
+        "leg_hash": "f9f75e676050",
         "os": "linux",
         "os_version": "Debian GNU/Linux 13 (trixie) aarch64",
         "privilege": "euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-24, euid 0, with the lane's log and working paths replaced by placeholders"
@@ -1751,7 +1768,7 @@
       "stamp": {
         "date": "2026-09-07",
         "host_class": "bare-metal",
-        "leg_hash": "6f1636416a45",
+        "leg_hash": "f9f75e676050",
         "os": "macos",
         "os_version": "macOS 26.6.2 arm64",
         "privilege": "euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-24, euid 501, with a home-directory path replaced by a placeholder"
@@ -1880,7 +1897,7 @@
       "stamp": {
         "date": "2026-09-07",
         "host_class": "bare-metal",
-        "leg_hash": "6f1636416a45",
+        "leg_hash": "f9f75e676050",
         "os": "windows",
         "os_version": "Microsoft Windows NT 10.0.26200.0 x64",
         "privilege": "SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-24, interactive user (elevated), one process of a system service, so it holds no personal name or id"

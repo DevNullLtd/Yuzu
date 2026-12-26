@@ -189,10 +189,11 @@ Pipe-delimited rows via `write_output()`, one line per process (or, for `query`,
 | `names_unread` | int64 | - | Windows, Linux, macOS | `0` | summary row: processes whose owner name could not be read and that no filter ruled out. Values: integer; empty on process rows. |
 | `filter_unevaluated` | int64 | - | Windows, Linux, macOS | `0` | summary row: processes a set filter could not be checked against; they have no row. Values: integer; empty on process rows. |
 
-**`crossplatform.process.list` — `pid|name`**
+**`crossplatform.process.list` — `row_kind|pid|name`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
+| `row_kind` | string | `proc` | Windows, Linux, macOS | `proc` | Row shape discriminator (the wire row's leading tag). Values: proc (one per process that passed the filters). |
 | `pid` | int64 | - | Windows, Linux, macOS | `1936` | The process's numeric identifier, as assigned by the OS kernel at process creation. Values: integer. |
 | `name` | string | - | Windows, Linux, macOS | `svchost.exe` | The process's short name (Windows: PROCESSENTRY32W.szExeFile, the image filename only, no path; Linux: /proc/<pid>/status Name:, kernel-truncated to 15 bytes; macOS: the resolved on-disk executable path when it starts with '/', else the 16-byte-truncated p_comm). '\|', CR and LF are replaced with a space and a trailing backslash with '/' before the row is emitted. Values: free text. |
 
@@ -244,13 +245,13 @@ Pipe-delimited rows via `write_output()`, one line per process (or, for `query`,
 | `hash_unavailable` | int64 | - | Windows, Linux, macOS | `0` | summary row: file rows whose digest could not be obtained. Values: integer; empty on descriptor rows. |
 | `filter_unevaluated` | int64 | - | Windows, Linux, macOS | `0` | summary row: rows a set filter could not be checked against; they have no row. Values: integer; empty on descriptor rows. |
 
-**`crossplatform.process.query` — `found|pid|name`**
+**`crossplatform.process.query` — `row_kind|pid|name`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `found` | bool | - | Windows, Linux, macOS | `true` | One leading row: true if at least one process name contains the filter (case-insensitive substring), false if none does and every process could be judged. When none does and a process could not be judged, there is no found row: the answer is the one row error\|filter_unevaluated\|name and the command fails. When the OS gave no listing there is no found row either: the answer is the one row error\|not_listed\|<cause> and the command fails. Values: true, false. |
-| `pid` | int64 | - | Windows, Linux, macOS | `1936` | The matching process's numeric identifier. Absent (no row) when found=false. Values: integer. |
-| `name` | string | - | Windows, Linux, macOS | `svchost.exe` | The matching process's short name, same format and truncation rules as processes.list's name column. Absent (no row) when found=false. Values: free text. |
+| `row_kind` | string | `found` `proc` | Windows, Linux, macOS | `proc` | Row shape discriminator (the wire row's leading tag). Values: found (one leading row of two fields, found\|true when at least one process name contains the filter (case-insensitive substring), found\|false when none does and every process could be judged; true or false sits under pid, and a result-set column matcher reads no found row), proc (one per matching process). When none matches and a process could not be judged, there is no found row: the answer is the one row error\|filter_unevaluated\|name and the command fails. When the OS gave no listing there is no found row either: the answer is the one row error\|not_listed\|<cause> and the command fails. |
+| `pid` | int64 | - | Windows, Linux, macOS | `1936` | The matching process's numeric identifier on a proc row; true or false on the found row. Values: integer (proc), true or false (found). |
+| `name` | string | - | Windows, Linux, macOS | `svchost.exe` | The matching process's short name, same format and truncation rules as processes.list's name column. Proc rows only. Values: free text. |
 <!-- END GENERATED -->
 
 **Empty-field convention.** `sha256`/`path` on `list_hashed`/`list_tree` are an empty string, never `-`, when the path can't be resolved (kernel/pseudo-process, access denied) or the hash is refused (Windows and macOS: the judged path is refused or does not open as a disk file; Linux: the descriptor hash of `/proc/<pid>/exe`). An image over the 512 MiB cap is refused outright rather than hashed as a truncated prefix, and reads `hash_unavailable:too_large` on Linux, macOS and Windows. On Linux an unprivileged agent also gets an empty hash for another user's process (the `/proc/<pid>/exe` open is denied). A hash that timed out or was not started reads `hash_unavailable:timeout` or `hash_unavailable:skipped` instead of an empty string, on Linux, macOS and Windows alike (every leg hashes on a bounded helper); a refused or unreadable image on Windows and macOS stays an empty hash. An image the leg opened and would not vouch for reads `hash_unavailable:changed` (Linux, macOS and Windows) or `hash_unavailable:unverifiable_filesystem` (Linux and macOS). A `query` answer of `found|false` has no `proc|` lines: no listed name contains the value, and every listed process could be judged against it. When none matched and a process could not be judged, there is no `found|` line; the answer is `error|filter_unevaluated|name`.
@@ -388,7 +389,7 @@ The plugin declares a typed status in five cases: on every OS, `list`, `list_has
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-24, interactive user (elevated), one process of a system service, so it holds no personal name or id · leg-hash 6f1636416a45
+**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-24, interactive user (elevated), one process of a system service, so it holds no personal name or id · leg-hash f9f75e676050
 
 ```
 == action=list
@@ -470,7 +471,7 @@ summary||||||||||||||complete||1|0|5|0|0|0
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-24, euid 501, with a home-directory path replaced by a placeholder · leg-hash 6f1636416a45
+**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-24, euid 501, with a home-directory path replaced by a placeholder · leg-hash f9f75e676050
 
 ```
 == action=list
@@ -540,7 +541,7 @@ summary||||||||||||||complete||1|0|4|0|0|0
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-24, euid 0, with the lane's log and working paths replaced by placeholders · leg-hash 6f1636416a45
+**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-24, euid 0, with the lane's log and working paths replaced by placeholders · leg-hash f9f75e676050
 
 ```
 == action=list

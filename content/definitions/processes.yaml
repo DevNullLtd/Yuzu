@@ -66,6 +66,14 @@ spec:
     # agents_failed. It could not rule the process out.
     partialWhenConstrained: true
     columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        description: >-
+          Row shape discriminator (the wire row's leading tag). Values: proc (one per process that passed the filters).
+        values: [proc]
+        example: "proc"
+        platforms: [windows, linux, darwin]
       - name: pid
         type: int64
         description: >-
@@ -160,27 +168,29 @@ spec:
     # agents_failed. It could not rule a process out.
     partialWhenConstrained: true
     columns:
-      - name: found
-        type: bool
+      - name: row_kind
+        type: string
+        discriminator: true
         description: >-
-          One leading row: true if at least one process name contains the filter (case-insensitive substring), false if none does and every process could be judged. When none does and a process could not be judged, there is no found row: the answer is the one row error|filter_unevaluated|name and the command fails. When the OS gave no listing there is no found row either: the answer is the one row error|not_listed|<cause> and the command fails. Values: true, false.
-        example: "true"
+          Row shape discriminator (the wire row's leading tag). Values: found (one leading row of two fields, found|true when at least one process name contains the filter (case-insensitive substring), found|false when none does and every process could be judged; true or false sits under pid, and a result-set column matcher reads no found row), proc (one per matching process). When none matches and a process could not be judged, there is no found row: the answer is the one row error|filter_unevaluated|name and the command fails. When the OS gave no listing there is no found row either: the answer is the one row error|not_listed|<cause> and the command fails.
+        values: [found, proc]
+        example: "proc"
         platforms: [windows, linux, darwin]
       - name: pid
         type: int64
         description: >-
-          The matching process's numeric identifier. Absent (no row) when found=false. Values: integer.
+          The matching process's numeric identifier on a proc row; true or false on the found row. Values: integer (proc), true or false (found).
         example: "1936"
         platforms: [windows, linux, darwin]
       - name: name
         type: string
         description: >-
-          The matching process's short name, same format and truncation rules as processes.list's name column. Absent (no row) when found=false. Values: free text.
+          The matching process's short name, same format and truncation rules as processes.list's name column. Proc rows only. Values: free text.
         example: "svchost.exe"
         platforms: [windows, linux, darwin]
     aggregation:
       groupBy:
-        - found
+        - name
       operations:
         - count
 
