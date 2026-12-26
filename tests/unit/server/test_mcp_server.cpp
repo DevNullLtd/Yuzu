@@ -10,6 +10,7 @@
  * CRITICAL C6: "No integration test through HTTP dispatch."
  */
 
+#include "inventory_eval.hpp"
 #include "access_review_model.hpp" // kScopeGroupIdMaxLen (record_attestation schema pin)
 #include "access_review_store.hpp" // kHistoryJustificationPreviewChars (description drift pin)
 #include "mcp_execution_targets.hpp" // execution_targets_failure_detail (#10828)
@@ -44572,6 +44573,32 @@ TEST_CASE("MCP 2405: an inventory condition the handler refuses cannot mint an a
     CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
     CHECK(body["error"]["data"]["remediation"].get<std::string>().find(
               "no approval ticket was created or consumed") != std::string::npos);
+    // The parser's own message, so a schema refusal cannot satisfy this case.
+    CHECK(body["error"]["message"].get<std::string>().find("input schema") == std::string::npos);
+    CHECK(h.appr->pending_count() == 0);
+
+    // A condition the parser accepts still reaches the ticket mint.
+    auto ok = h.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":302,"params":{"name":"create_result_set_from_inventory_query","arguments":{"conditions":[{"plugin":"os_info","field":"x","op":"==","value":"y"}]}}})");
+    REQUIRE(ok.contains("error"));
+    CHECK(ok["error"]["code"] == yuzu::server::mcp::kApprovalRequired);
+    CHECK(h.appr->pending_count() == 1);
+}
+
+TEST_CASE("MCP 2405: too many inventory conditions cannot mint an approval ticket",
+          "[pg][mcp][integration][approval][schema]") {
+    SchemaGateHarness h("supervised");
+    const nlohmann::json one = {{"plugin", "os_info"}, {"field", "x"}, {"op", "=="}, {"value", "y"}};
+    const nlohmann::json conditions(yuzu::server::kMaxInventoryConditions + 1, one);
+    auto body = h.call(nlohmann::json{
+        {"jsonrpc", "2.0"},
+        {"method", "tools/call"},
+        {"id", 303},
+        {"params",
+         {{"name", "create_result_set_from_inventory_query"},
+          {"arguments", {{"conditions", conditions}}}}}}.dump());
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
     CHECK(h.appr->pending_count() == 0);
 }
 
@@ -44594,9 +44621,19 @@ TEST_CASE("MCP 2405: an empty parent_id cannot mint a result-set approval ticket
                                .dump());
         REQUIRE(body.contains("error"));
         CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
-        CHECK(body["error"]["message"].get<std::string>().find("RESULT_SET_BAD_PARENT") !=
-              std::string::npos);
+        const auto message = body["error"]["message"].get<std::string>();
+        CHECK(message.find("RESULT_SET_BAD_PARENT") != std::string::npos);
+        // Omitting parent_id widens the call, so the message says how far.
+        const std::string_view reach =
+            tool == "create_result_set"                         ? "leave the set parentless"
+            : tool == "create_result_set_from_inventory_query" ? "search all devices"
+                                                                : "dispatch to all agents";
+        CHECK(message.find(reach) != std::string::npos);
         CHECK(h.appr->pending_count() == 0);
+        // The handler's own audit row is still written, ahead of the ticket.
+        REQUIRE_FALSE(h.ts.audit_log.empty());
+        CHECK(h.ts.audit_log.back() == "result_set.create|denied");
+        CHECK(h.ts.audit_details.back().starts_with("reason=parent_id_empty"));
     }
 }
 

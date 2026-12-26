@@ -11728,19 +11728,45 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
 
                     // Every result-set creator refuses an empty parent_id in its handler, so
-                    // refuse it here too, before a ticket is minted or consumed.
+                    // refuse it here too, before a ticket is minted or consumed. The message,
+                    // audit row and counter are the handler's: omitting parent_id widens the
+                    // call, so the refusal has to say how far.
                     if (tool_name.starts_with("create_result_set") && args.contains("parent_id") &&
                         args["parent_id"].is_string() &&
                         args["parent_id"].get_ref<const std::string&>().empty()) {
+                        std::string_view omitting = "dispatch to all agents";
+                        std::string_view source_kind_detail;
+                        if (tool_name.ends_with("_result_set")) { // the direct create
+                            omitting = "leave the set parentless";
+                        } else if (tool_name.ends_with("_from_inventory_query")) {
+                            omitting = "search all devices";
+                            source_kind_detail = source_kind::kInventoryQuery;
+                        } else if (tool_name.ends_with("_from_echo_query")) {
+                            source_kind_detail = source_kind::kEchoQuery;
+                        } else {
+                            source_kind_detail = source_kind::kInstructionResult;
+                        }
                         const std::string cid = yuzu::server::detail::make_correlation_id();
+                        std::string detail = "reason=" + std::string(kReasonParentIdEmpty);
+                        if (!source_kind_detail.empty()) { // the dispatch and search producers
+                            detail += " source_kind=" + std::string(source_kind_detail);
+                            if (metrics)
+                                metrics
+                                    ->counter("yuzu_server_dispatch_target_rejected_total",
+                                              {{"route", "result_set_parent"},
+                                               {"reason", std::string(kReasonParentIdEmpty)}})
+                                    .increment();
+                        }
                         count_denial("yuzu_mcp_tool_args_invalid_total", nullptr);
                         mcp_audit("denied", "empty parent_id correlation_id=" + cid);
+                        (void)audit_fn(req, "result_set.create", "denied", "ResultSet", "", detail);
                         res.set_content(
                             a4_error(kInvalidParams,
                                      "RESULT_SET_BAD_PARENT: parent_id was supplied but names no "
-                                     "parent set",
-                                     "omit parent_id and re-call; no approval ticket was created "
-                                     "or consumed",
+                                     "parent set; omit it entirely to " +
+                                         std::string(omitting),
+                                     "supply the intended parent set id; no approval ticket was "
+                                     "created or consumed",
                                      -1, cid),
                             "application/json");
                         return;

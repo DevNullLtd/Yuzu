@@ -1312,8 +1312,9 @@ public:
                           "(docs/ops-runbooks/mcp-tool-registration-recovery.md)",
                           "counter");
         metrics_.describe("yuzu_mcp_tool_args_invalid_total",
-                          "MCP tools/call denials where the arguments failed the tool's "
-                          "input schema before approval-ticket mint/consume (#2405); a "
+                          "MCP tools/call denials for refused arguments before "
+                          "approval-ticket mint/consume: input schema (#2405), an inventory "
+                          "condition or an empty result-set parent_id; a "
                           "spike on one tool means a supervised worker is submitting "
                           "malformed arguments or probing",
                           "counter");
