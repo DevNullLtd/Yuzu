@@ -426,6 +426,33 @@ TEST_CASE("file_search volumes: verified firmlinks make the data volume a tree w
     }
 }
 
+TEST_CASE("file_search volumes: no firmlink probe when the mount at '/' or at the Data volume is not a local one",
+          "[file_search][file_search_volumes][firmlinks]") {
+    const std::string data = "/System/Volumes/Data";
+    for (const std::string root : {std::string{"/"}, std::string{"*"}, data + "/Users"}) {
+        CAPTURE(root);
+        CHECK(fsr::firmlink_probe_for(root, boot_container().table()) ==
+              fsr::firmlink_probe_mounts(boot_container().table()));
+    }
+    CHECK_FALSE(fsr::firmlink_probe_for("/Users", boot_container().table())); // the plan of this root reads no list
+
+    for (const std::string& point : {data, std::string{"/system/volumes/DATA/"}}) {
+        CAPTURE(point);
+        Mounts shared_data = boot_container();
+        shared_data.add(point, "nfs4", "9:9", "/", "server:/share");
+        const auto table = shared_data.table();
+        // the pair filter alone keeps pairs: it places a side by the mount point, whatever the type there
+        CHECK_FALSE(yuzu::shared::probeable_firmlinks(kLinks, fsr::firmlink_probe_mounts(table)).empty());
+        CHECK_FALSE(fsr::firmlink_probe_for("/", table));
+    }
+    Mounts root_share;
+    root_share.add("/", "nfs4", "9:9", "/", "server:/root").add(data, "apfs", "1:5", "/", "/dev/disk3s5");
+    CHECK_FALSE(fsr::firmlink_probe_for("/", root_share.table()));
+    Mounts no_data;
+    no_data.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1");
+    CHECK_FALSE(fsr::firmlink_probe_for("/", no_data.table()));
+}
+
 TEST_CASE("file_search volumes: a network mount on a firmlinked directory is pruned from the data tree under its data spelling",
           "[file_search][file_search_volumes][firmlinks]") {
     Mounts m = boot_container();

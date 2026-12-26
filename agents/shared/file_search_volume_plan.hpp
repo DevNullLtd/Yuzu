@@ -551,6 +551,29 @@ struct NetworkSpelling {
     return out;
 }
 
+/// The mount paths of the macOS firmlink read for a search of `root`; nullopt when no read is to be made: the plan does
+/// not read the list (plan_reads_firmlinks), the table lists no Data volume, or an entry at `/` or at the Data volume's
+/// mount point is not of a searchable local type. The pair filter judges a side by which mount point holds it, not by
+/// that mount's type, so a share at either point would be looked up.
+[[nodiscard]] inline std::optional<std::vector<std::string>>
+firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table) {
+    if (!plan_reads_firmlinks(root))
+        return std::nullopt;
+    const std::string data = detail::plan_spelling(Os::macos, detail::kMacosDataVolume);
+    bool listed = false;
+    for (const auto& e : table.entries) {
+        const std::string at = detail::plan_spelling(Os::macos, e.mount_point);
+        if (at != "/" && at != data)
+            continue;
+        if (!yuzu::shared::is_searchable_local_fstype(e.fstype))
+            return std::nullopt;
+        listed = listed || at == data;
+    }
+    if (!listed)
+        return std::nullopt;
+    return firmlink_probe_mounts(table);
+}
+
 /// Plans the search of `requested` over `table`. `requested` is absolute and normalised (request parser), or
 /// kAllVolumesRoot.
 [[nodiscard]] inline VolumePlan build_plan(const yuzu::shared::MountTable& table, const std::string& requested, Os os) {
