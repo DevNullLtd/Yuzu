@@ -945,6 +945,7 @@ PAGED_ACTION_ROWS = (
     ("scan", "certificates_scan", "discover", "run_scan"),
     ("walk", "certificates_walk", "discover", "run_walk"),
     ("protocols", "certificates_protocols", "protocols", "run_protocols"),
+    ("delete", "certificates_discover", "delete", "run_delete"),
 )
 PAGED_ACTIONS_TABLE = re.compile(r"\bkPagedActions\s*\[\s*\]\s*=\s*\{")
 RUN_ACTION_PINS = (
@@ -2064,6 +2065,7 @@ def self_check() -> list[str]:
         "    {\"scan\", yuzu::agent::ActionSlotId::certificates_scan, \"discover\", &run_scan},\n"
         "    {\"walk\", yuzu::agent::ActionSlotId::certificates_walk, \"discover\", &run_walk},\n"
         "    {\"protocols\", yuzu::agent::ActionSlotId::certificates_protocols, \"protocols\", &run_protocols},\n"
+        "    {\"delete\", yuzu::agent::ActionSlotId::certificates_discover, \"delete\", &run_delete},\n"
         "};\n"
         "int execute() {\n"
         "    for (const ActionDescriptor& paged : kPagedActions)\n"

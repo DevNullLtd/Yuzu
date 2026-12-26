@@ -133,6 +133,7 @@ using namespace yuzu::certificates_linux;
 // The `discover` action (ADR-3010): its driver and the one device load reading that answers `busy`. Every OS
 // builds it (the Windows leg links libcrypto for the same extractor).
 #include "certificates_contained.hpp"
+#include "certificates_delete.hpp" // the `delete` action: the request, the lookup, the one act and its trailer
 #include "certificates_discover.hpp"
 #include "certificates_governor.hpp" // the one admission rule: the action family's slot, then the device load
 #include "certificates_file_leg.hpp" // the walker leg the `walk` action keeps between slices
@@ -1090,6 +1091,9 @@ struct CheckedCommandResult {
     // caller fold the runner's own diagnosis into its `not_available|<...>`
     // row instead of a bare "read failed" that drops the "why".
     std::string failure_detail;
+    // How the runner ended the child (exited, never started, signalled, cut at the
+    // deadline): `delete` tells a command that ran from one that may have run.
+    yuzu::agent::TerminationReason termination = yuzu::agent::TerminationReason::spawn_error;
 };
 
 /// TerminationReason -> the stable text name capture_failure_detail and the
@@ -1121,6 +1125,7 @@ CheckedCommandResult run_bounded_checked(const std::vector<std::string>& argv,
     auto result = yuzu::agent::run_bounded_subprocess(argv, opts);
     CheckedCommandResult out;
     out.output = std::move(result.output);
+    out.termination = result.termination_reason;
     if (result.tool_ran)
         out.exit_code = result.exit_code;
     out.ok = is_usable_capture(result.tool_ran, result.timed_out, result.output_truncated,
@@ -2577,6 +2582,39 @@ yuzu::certificates_discover::SliceResult run_protocols(const ActionCall& call) {
     return result;
 }
 
+/// `delete` (ADR-3010 D2): the one occurrence of `discover` named by its `occurrence` parameter, found again in this call by
+/// reading the places of this OS from their first position, and removed by that place's one act. The family slot is the
+/// action's own admission (a call that finds it held is answered `busy` before anything is built); the device-load check
+/// follows it. The answer is one trailer row (certificates_delete.hpp).
+yuzu::certificates_discover::SliceResult run_delete(const ActionCall& call) {
+    namespace cdel = yuzu::certificates_delete;
+    const auto deadline = std::chrono::steady_clock::now() + kDiscoverActionBudget;
+    const auto stop = slice_platform(deadline).stop;
+    cdel::DeleteEnv env;
+    env.busy_reason = [&hold = call.hold] {
+        return yuzu::certificates_governor::admit(static_cast<bool>(hold), [] { return device_refuses_call("delete"); });
+    };
+    env.stop = stop;
+    env.make_targets = [stop, deadline] {
+        cdel::DeleteCtx ctx;
+        ctx.stop = stop;
+#ifdef __APPLE__
+        ctx.run_keychain_delete = [deadline](const std::string& sha1_hex, const std::string& keychain_path) {
+            const auto limit = clamp_to_action_budget(deadline, kKeychainReadDeadline);
+            if (limit <= std::chrono::milliseconds::zero())
+                return cdel::CommandEnd{cdel::CommandEnd::How::not_started, -1};
+            // sink: certificates/delete_keychain_item#1 -- rung-2 runner argv, MUTATING: the SHA-1 of the occurrence this call
+            // found and the System keychain path, see manifest
+            const auto ran = run_bounded_checked({"/usr/bin/security", "delete-certificate", "-Z", sha1_hex, keychain_path},
+                                                 yuzu::agent::SubprocessOptions{.deadline = limit}, "delete-certificate");
+            return cdel::command_end(ran.termination, ran.exit_code);
+        };
+#endif
+        return cdel::build_delete_targets(ctx);
+    };
+    return cdel::run_delete(cdel::parse_delete_request(call.param()), env, call.write);
+}
+
 /// One paged action: its name, the family slot it holds, the kind its trailer carries and the body that parses its request,
 /// builds its env and runs the driver.
 struct ActionDescriptor {
@@ -2591,9 +2629,10 @@ constexpr ActionDescriptor kPagedActions[] = {
     {"scan", yuzu::agent::ActionSlotId::certificates_scan, "discover", &run_scan},
     {"walk", yuzu::agent::ActionSlotId::certificates_walk, "discover", &run_walk},
     {"protocols", yuzu::agent::ActionSlotId::certificates_protocols, "protocols", &run_protocols},
+    {"delete", yuzu::agent::ActionSlotId::certificates_discover, "delete", &run_delete},
 };
 
-/// The one route of `discover`, `scan`, `walk` and `protocols`: the family's slot is taken first, held for the whole call and
+/// The one route of `discover`, `scan`, `walk`, `protocols` and `delete`: the family's slot is taken first, held for the whole call and
 /// ahead of any request parse (a second call is answered `busy` before anything is built), the body runs the driver, and the
 /// answer is governed (its log line and its counter). The call is contained at the plugin ABI seam under the one template all
 /// the paged actions share (certificates_contained.hpp): a request parse before the slice's own catch, and the coverage,
@@ -2828,16 +2867,24 @@ const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "delete",
         /* .linux_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 1,
-         "libcrypto X509 match + held-dirfd openat/fstatat/unlinkat with pre-unlink identity "
-         "recheck",
-         nullptr},
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "discover's trust-root file sources read again in this call, libcrypto, the whole-file check, then one "
+         "held-dirfd unlink by confined_fs behind a stamp recheck",
+         "only a file under a system trust root that holds one certificate and nothing else is removed: a file with "
+         "another object or other bytes, a symlink, the p11-kit, SSH and keyring places, the firmware variables and the "
+         "TPM are refused"},
         /* .macos_leg   = */
-        {YUZU_SUPPORT_CONSTRAINED, 2, "security delete-certificate via subprocess runner",
-         "SystemRootCertificates.keychain is sealed under SIP and rejected outright; only "
-         "System/MY store deletes are supported"},
-        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "CryptoAPI (CertDeleteCertificateFromStore)",
-                              nullptr},
+        {YUZU_SUPPORT_CONSTRAINED, 2,
+         "discover's System keychain source (SecItem, in process) read again in this call, then security "
+         "delete-certificate by the SHA-1 of the certificate via subprocess runner, proved by a second read",
+         "only the System keychain is acted on: the login keychain, the root keychain (sealed under SIP) and the "
+         "trust settings are refused"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "discover's LocalMachine system stores (CertEnumCertificatesInStore) read again in this call, then one "
+         "bounded CertDeleteCertificateFromStore by object id in agent core",
+         "only a certificate of a LocalMachine system store is removed: another location (user, service, policy, "
+         "enterprise) is refused, and the key container a certificate names is left in place"},
     },
 };
 
@@ -2944,48 +2991,6 @@ public:
             // don't take a store filter, so the param is only read on this
             // branch to avoid an unused-variable warning on those platforms.
             details_cert_macos(ctx, thumbprint, params.get("store", "all"));
-#endif
-            return 0;
-        }
-
-        if (action == "delete") {
-            auto thumbprint = params.get("thumbprint");
-            auto store = params.get("store", "MY");
-            if (thumbprint.empty()) {
-                ctx.write_output("error|thumbprint parameter required");
-                return 1;
-            }
-            if (!is_valid_thumbprint(thumbprint)) {
-                ctx.write_output("error|invalid thumbprint format (expected 40 hex characters)");
-                return 1;
-            }
-
-#ifdef _WIN32
-            // delete_cert_win() returns false only when nothing was
-            // actually removed (the store couldn't be opened, or the
-            // delete call itself failed) -- propagate that as a non-zero rc
-            // so orchestration can't mistake "nothing was deleted" for a
-            // successful no-op, same rc/typed-status coherence as macOS.
-            if (!delete_cert_win(ctx, thumbprint, store))
-                return 1;
-#elif defined(__linux__)
-            // delete_cert_linux() returns false only when nothing was
-            // actually removed (the store couldn't be opened, an
-            // incomplete scan couldn't prove absence, or the pre-unlink
-            // identity recheck refused the delete) -- propagate that as a
-            // non-zero rc so orchestration can't mistake "nothing was
-            // deleted" for a successful no-op, same rc/typed-status
-            // coherence as Windows/macOS.
-            if (!delete_cert_linux(ctx, thumbprint, store))
-                return 1;
-#elif defined(__APPLE__)
-            // delete_cert_macos() returns false only for a request REJECTED
-            // outright (sealed root / unsupported store) or a delete that
-            // was never verified as actually taking effect -- propagate
-            // that as a non-zero rc so orchestration can't mistake "nothing
-            // was deleted" for a successful no-op.
-            if (!delete_cert_macos(ctx, thumbprint, store))
-                return 1;
 #endif
             return 0;
         }

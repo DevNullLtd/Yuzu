@@ -546,6 +546,59 @@ TEST_CASE("certificates plugin: discover, scan and walk answer busy|action_in_pr
     plugin->descriptor->shutdown(ctx.get());
 }
 
+TEST_CASE("certificates plugin: delete is declared constrained on all three legs and says what it does not act on",
+          "[certificates_delete][plugin][descriptors]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto* d = plugin->descriptor;
+    const YuzuActionDescriptor* found = nullptr;
+    for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
+        if (std::string_view{d->action_descriptors[i].action} == "delete")
+            found = &d->action_descriptors[i];
+    REQUIRE(found != nullptr);
+    CHECK(found->linux_leg.rung == 1);
+    CHECK(found->macos_leg.rung == 2); // the one delete argv through the bounded runner
+    CHECK(found->windows_leg.rung == 1);
+    for (const auto* leg : {&found->linux_leg, &found->macos_leg, &found->windows_leg}) {
+        CHECK(leg->support == YUZU_SUPPORT_CONSTRAINED);
+        REQUIRE(leg->mechanism != nullptr);
+        REQUIRE(leg->fallback != nullptr);
+        CHECK(std::string_view(leg->mechanism).find("read again in this call") != std::string_view::npos);
+    }
+}
+
+TEST_CASE("certificates plugin: delete answers busy|action_in_progress while the discover family slot is held, reading nothing",
+          "[certificates_delete][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const yuzu::test::TempDir dir{"yuzu_test_cert_delete_slot_"};
+    std::error_code ec;
+    fs::create_directories(dir.path, ec);
+    auto kv = yuzu::agent::KvStore::open(dir.path / "kv_store.db");
+    REQUIRE(kv.has_value());
+    yuzu::agent::StandalonePluginContext ctx("certificates", {}, &*kv);
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const std::string occurrence = "0123456789abcdef0123456789abcdef";
+    {
+        const yuzu::agent::ActionSlotHold held = yuzu::agent::try_hold_action_slot(yuzu::agent::ActionSlotId::certificates_discover);
+        REQUIRE(held);
+        // the slot answers first, ahead of the load check and of any place read: the one trailer, naming the occurrence asked
+        const auto r = run(*plugin, "delete", {{"occurrence", occurrence}});
+        CHECK(r.rc == 1);
+        const auto rows = captured_rows(r.captured);
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0] == "delete|busy|action_in_progress|seq=0|q=01234567|as_of=-|coverage=partial|gaps=0|not_attempted=0");
+        CHECK(kv->get("certificates", "heartbeat.busy_slot") == std::optional<std::string>{"1"});
+    }
+    plugin->descriptor->shutdown(ctx.get());
+}
+
 TEST_CASE("certificates plugin: scan reads the secret its parameter names, once, by that key, for this plugin only",
           "[certificates_scan][plugin][secret_ref]") {
     auto plugin = load_plugin();
