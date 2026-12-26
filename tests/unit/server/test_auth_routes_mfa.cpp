@@ -116,6 +116,22 @@ struct TmpDirGuard {
 /// `mfa_init_enrollment`, `mfa_verify_login_code`, etc.) work. AuthDB
 /// is constructed with `cleanup_interval_secs=0` to skip the background
 /// reaper jthread (per PR #1199's macOS-arm64 SIGSEGV fix).
+// The source a request with no peer address resolves to, so a strike placed here is one the
+// route sees from the test sink.
+inline const std::string kTestSource{yuzu::server::client_key::kUnattributed};
+
+inline auto pw_reserve(yuzu::server::AuthDB& db, const std::string& user, int threshold, int window) {
+    return db.reserve_password_attempt(user, kTestSource, {threshold, 100, window});
+}
+// Either tier holds a password lock.
+inline bool pw_locked(yuzu::server::AuthDB& db, const std::string& user) {
+    auto st = db.lockout_status(user);
+    return st && (st->locked || !st->locked_sources.empty());
+}
+inline auto pw_refund(yuzu::server::AuthDB& db, const std::string& user, int count, int threshold) {
+    return db.refund_password_attempt(user, kTestSource, count, {threshold, 100, 900});
+}
+
 struct AuthRoutesHarness {
     TmpDirGuard tmp;
     Config cfg{};
@@ -1038,6 +1054,8 @@ TEST_CASE("POST /login/mfa/enroll completes enforced enrollment: 200 + cookie + 
           "[pg][mfa][enroll][routes][auth_routes]") {
     AuthRoutesHarness h;
     h.cfg.mfa_enforcement = "required";
+    h.cfg.auth_lockout_threshold = 5;
+    h.sink.peer_addr = "198.51.100.8";
     auto step1 =
         h.sink.Post("/login", form({{"username", "alice"}, {"password", "alicepassword1"}}),
                     "application/x-www-form-urlencoded");
@@ -1053,6 +1071,16 @@ TEST_CASE("POST /login/mfa/enroll completes enforced enrollment: 200 + cookie + 
     REQUIRE(step2);
     CHECK(step2->status == 200);
     CHECK(step2->get_header_value("Set-Cookie").find("yuzu_session=") != std::string::npos);
+    {
+        // The enrolment's session mint recognises the source.
+        yuzu::server::pg::PgConn c{PQconnectdb(h.auth_db.dsn().c_str())};
+        yuzu::server::pg::PgResult r{
+            PQexec(c.get(), "SELECT source FROM auth.login_source_attempts "
+                            "WHERE known_at IS NOT NULL")};
+        REQUIRE(r.ok());
+        REQUIRE(PQntuples(r.get()) == 1);
+        CHECK(std::string(PQgetvalue(r.get(), 0, 0)) == "198.51.100.8");
+    }
     auto rbody = nlohmann::json::parse(step2->body);
     CHECK(rbody.at("status") == "ok");
     REQUIRE(rbody.contains("recovery_codes"));
@@ -1748,7 +1776,7 @@ TEST_CASE("POST /login: concurrent burst for one user cannot exceed the threshol
     // refused locked: the account is locked with the count EXACTLY at the threshold.
     auto st = h.auth_db->lockout_status("alice");
     REQUIRE(st.has_value());
-    CHECK(st->locked);
+    CHECK(pw_locked(*h.auth_db, "alice"));
     CHECK(st->failed_count == threshold);
 
     // The correct password is now rejected — the account is locked.
@@ -1786,7 +1814,7 @@ TEST_CASE("POST /login: an auth-store read failure is 503 + Retry-After, no stri
     h.cfg.auth_lockout_window_secs = 3600;
     // One PRIOR strike: each transient reserves (count 2) and must give back exactly 1, so the
     // account ends at 1, not at 0 (a refund of the whole count or a reset would end at 0).
-    REQUIRE(h.auth_db->reserve_password_attempt("alice", 3, 3600).has_value());
+    REQUIRE(pw_reserve(*h.auth_db, "alice", 3, 3600).has_value());
     break_get_user_only(h.auth_db.dsn());
 
     for (const char* pw : {"alicepassword1", "not-the-password"}) {
@@ -1812,7 +1840,7 @@ TEST_CASE("POST /login: a credential change racing the login is 503, not a count
     AuthRoutesHarness h;
     h.cfg.auth_lockout_threshold = 3;
     h.cfg.auth_lockout_window_secs = 3600;
-    REQUIRE(h.auth_db->reserve_password_attempt("alice", 3, 3600).has_value()); // a prior strike
+    REQUIRE(pw_reserve(*h.auth_db, "alice", 3, 3600).has_value()); // a prior strike
     auto salt = auth::AuthManager::random_bytes(16);
     const auto racer =
         auth::AuthManager::pbkdf2_sha256("changed-concurrently-1", salt, 100'000);
@@ -3297,7 +3325,7 @@ TEST_CASE("PBKDF2 budget exhaustion is a uniform 429 for locked and unlocked acc
                     "application/x-www-form-urlencoded");
     }
     REQUIRE(h.auth_db->mfa_lockout_status("admin")->locked);
-    REQUIRE(h.auth_db->lockout_status("alice")->locked);
+    REQUIRE(pw_locked(*h.auth_db, "alice"));
     const auto p_locked = login_pending(h, "admin", "adminpassword1"); // taken before saturating
     auto& budget = h.auth_routes->pbkdf2_budget();
     budget.set_cap(8);
@@ -3383,11 +3411,11 @@ TEST_CASE("reserve_password_attempt: exactly `threshold` reservations succeed, t
             // Half the attempts go through the harness's AuthDB, half through a raw statement
             // on the second pool: the same SQL, the same row.
             if (i % 2 == 0) {
-                auto r = h.auth_db->reserve_password_attempt("alice", kThreshold, 900);
+                auto r = pw_reserve(*h.auth_db, "alice", kThreshold, 900);
                 if (!r)
                     return;
                 (r->reserved ? reserved : locked_out)++;
-                if (r->just_locked)
+                if (r->source_armed)
                     ++just_locked;
                 int cur = highest.load();
                 while (r->failed_count > cur && !highest.compare_exchange_weak(cur, r->failed_count)) {}
@@ -3395,14 +3423,29 @@ TEST_CASE("reserve_password_attempt: exactly `threshold` reservations succeed, t
                 auto lease = pool2.try_acquire_for(std::chrono::seconds(5));
                 if (!lease)
                     return;
-                const std::vector<std::string> params{std::to_string(kThreshold), "900", "alice"};
+                auto begin = yuzu::server::pg::exec_params(lease.get(), "BEGIN",
+                                                           std::vector<std::string>{});
+                auto row = yuzu::server::pg::exec_params(
+                    lease.get(), yuzu::server::auth_sql::kLockUserRowSql,
+                    std::vector<std::string>{"alice"});
+                if (row.status() != PGRES_TUPLES_OK || PQntuples(row.get()) != 1)
+                    return;
+                const std::vector<std::string> params{PQgetvalue(row.get(), 0, 0),
+                                                      kTestSource,
+                                                      std::to_string(kThreshold),
+                                                      "100",
+                                                      "900",
+                                                      "30"};
                 auto res = yuzu::server::pg::exec_params(
                     lease.get(), yuzu::server::auth_sql::kReservePasswordAttemptSql, params);
                 if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1)
                     return;
-                const bool was_reserved = std::string(PQgetvalue(res.get(), 0, 1)) == "t";
+                const bool was_reserved = std::string(PQgetvalue(res.get(), 0, 2)) == "t";
+                const bool armed = std::string(PQgetvalue(res.get(), 0, 4)) == "t";
+                auto commit = yuzu::server::pg::exec_params(lease.get(), "COMMIT",
+                                                            std::vector<std::string>{});
                 (was_reserved ? reserved : locked_out)++;
-                if (was_reserved && std::string(PQgetvalue(res.get(), 0, 0)) == std::to_string(kThreshold))
+                if (armed)
                     ++just_locked;
             }
         });
@@ -3412,7 +3455,7 @@ TEST_CASE("reserve_password_attempt: exactly `threshold` reservations succeed, t
     CHECK(just_locked.load() == 1);                      // the arm is reported to ONE attempt
     auto st = h.auth_db->lockout_status("alice");
     REQUIRE(st.has_value());
-    CHECK(st->locked);
+    CHECK(pw_locked(*h.auth_db, "alice"));
     CHECK(st->failed_count == kThreshold); // refused attempts spend nothing
 }
 
@@ -3421,31 +3464,33 @@ TEST_CASE("reserve_password_attempt: an expired lock restarts the count at 1; a 
           "[pg][mfa][routes][auth_routes][lockout]") {
     AuthRoutesHarness h;
     for (int i = 0; i < 3; ++i)
-        REQUIRE(h.auth_db->reserve_password_attempt("alice", 3, 900).has_value());
-    auto live = h.auth_db->reserve_password_attempt("alice", 3, 900);
+        REQUIRE(pw_reserve(*h.auth_db, "alice", 3, 900).has_value());
+    auto live = pw_reserve(*h.auth_db, "alice", 3, 900);
     REQUIRE(live.has_value());
     CHECK_FALSE(live->reserved);
-    CHECK(live->locked);
+    CHECK(live->refused == yuzu::server::AuthDB::LockScope::kSource);
     CHECK(live->failed_count == 3); // a live lock spends nothing
     // The lock expires (the database clock, not ours).
     exec_sql(h.auth_db.dsn(),
              "UPDATE auth.users SET locked_until = now() - interval '1 second' WHERE username = 'alice'");
-    auto restart = h.auth_db->reserve_password_attempt("alice", 3, 900);
+    exec_sql(h.auth_db.dsn(),
+             "UPDATE auth.login_source_attempts SET locked_until = now() - interval '1 second'");
+    auto restart = pw_reserve(*h.auth_db, "alice", 3, 900);
     REQUIRE(restart.has_value());
     CHECK(restart->reserved);
     CHECK(restart->failed_count == 1); // restarted, not 4
-    CHECK_FALSE(restart->locked);
-    CHECK_FALSE(restart->just_locked);
+    CHECK(restart->refused == yuzu::server::AuthDB::LockScope::kNone);
+    CHECK_FALSE(restart->source_armed);
     // Unknown and inactive names: zero rows, reserved, count 0, no row created.
-    auto ghost = h.auth_db->reserve_password_attempt("no-such-user-xyz", 3, 900);
+    auto ghost = pw_reserve(*h.auth_db, "no-such-user-xyz", 3, 900);
     REQUIRE(ghost.has_value());
     CHECK(ghost->reserved);
     CHECK(ghost->failed_count == 0);
-    CHECK_FALSE(ghost->locked);
+    CHECK(ghost->refused == yuzu::server::AuthDB::LockScope::kNone);
     CHECK_FALSE(h.auth_db->get_user("no-such-user-xyz").has_value());
     // Lockout off / a non-positive window is refused, never fail-open.
-    CHECK_FALSE(h.auth_db->reserve_password_attempt("alice", 0, 900).has_value());
-    CHECK_FALSE(h.auth_db->reserve_password_attempt("alice", 3, 0).has_value());
+    CHECK_FALSE(pw_reserve(*h.auth_db, "alice", 0, 900).has_value());
+    CHECK_FALSE(pw_reserve(*h.auth_db, "alice", 3, 0).has_value());
 }
 
 TEST_CASE("refund_password_attempt: subtracts what the reserve returned, never resets, clamps at 0 "
@@ -3453,47 +3498,49 @@ TEST_CASE("refund_password_attempt: subtracts what the reserve returned, never r
           "[pg][mfa][routes][auth_routes][lockout]") {
     AuthRoutesHarness h;
     auto count = [&] { return h.auth_db->lockout_status("alice")->failed_count; };
-    auto locked = [&] { return h.auth_db->lockout_status("alice")->locked; };
+    auto locked = [&] { return pw_locked(*h.auth_db, "alice"); };
 
     SECTION("a refund does not un-count a failure reserved after this attempt") {
-        auto earlier = h.auth_db->reserve_password_attempt("alice", 5, 900); // A: count 1
-        auto mine = h.auth_db->reserve_password_attempt("alice", 5, 900);    // me: count 2
-        auto later = h.auth_db->reserve_password_attempt("alice", 5, 900);   // B: count 3
+        auto earlier = pw_reserve(*h.auth_db, "alice", 5, 900); // A: count 1
+        auto mine = pw_reserve(*h.auth_db, "alice", 5, 900);    // me: count 2
+        auto later = pw_reserve(*h.auth_db, "alice", 5, 900);   // B: count 3
         REQUIRE((earlier && mine && later));
         REQUIRE(mine->failed_count == 2);
-        REQUIRE(h.auth_db->refund_password_attempt("alice", mine->failed_count, 5).has_value());
+        REQUIRE(pw_refund(*h.auth_db, "alice", mine->failed_count, 5).has_value());
         CHECK(count() == 1); // B's concurrent failure stays counted
     }
     SECTION("an admin clear between reserve and refund leaves 0, never a negative") {
-        (void)h.auth_db->reserve_password_attempt("alice", 5, 900);
-        auto mine = h.auth_db->reserve_password_attempt("alice", 5, 900);
+        (void)pw_reserve(*h.auth_db, "alice", 5, 900);
+        auto mine = pw_reserve(*h.auth_db, "alice", 5, 900);
         REQUIRE(mine.has_value());
         REQUIRE(h.auth_db->clear_account_lockouts("alice").has_value());
-        REQUIRE(h.auth_db->refund_password_attempt("alice", mine->failed_count, 5).has_value());
+        REQUIRE(pw_refund(*h.auth_db, "alice", mine->failed_count, 5).has_value());
         CHECK(count() == 0);
         CHECK_FALSE(locked());
     }
     SECTION("the lock lifts only when the result is back under the threshold") {
         for (int i = 0; i < 3; ++i)
-            (void)h.auth_db->reserve_password_attempt("alice", 3, 900);
+            (void)pw_reserve(*h.auth_db, "alice", 3, 900);
         REQUIRE(locked());
-        REQUIRE(h.auth_db->refund_password_attempt("alice", 1, 3).has_value()); // 3 -> 2: under
+        REQUIRE(pw_refund(*h.auth_db, "alice", 1, 3).has_value()); // 3 -> 2: under
         CHECK(count() == 2);
         CHECK_FALSE(locked());
         for (int i = 0; i < 1; ++i)
-            (void)h.auth_db->reserve_password_attempt("alice", 3, 900); // back to 3: locked again
+            (void)pw_reserve(*h.auth_db, "alice", 3, 900); // back to 3: locked again
         REQUIRE(locked());
     }
     SECTION("a refund after the lock-expiry restart takes the restarted count to 0") {
         for (int i = 0; i < 3; ++i)
-            (void)h.auth_db->reserve_password_attempt("alice", 3, 900);
+            (void)pw_reserve(*h.auth_db, "alice", 3, 900);
         exec_sql(h.auth_db.dsn(),
                  "UPDATE auth.users SET locked_until = now() - interval '1 second' "
                  "WHERE username = 'alice'");
-        auto mine = h.auth_db->reserve_password_attempt("alice", 3, 900);
+        exec_sql(h.auth_db.dsn(),
+                 "UPDATE auth.login_source_attempts SET locked_until = now() - interval '1 second'");
+        auto mine = pw_reserve(*h.auth_db, "alice", 3, 900);
         REQUIRE(mine.has_value());
         REQUIRE(mine->failed_count == 1);
-        REQUIRE(h.auth_db->refund_password_attempt("alice", mine->failed_count, 3).has_value());
+        REQUIRE(pw_refund(*h.auth_db, "alice", mine->failed_count, 3).has_value());
         CHECK(count() == 0);
     }
     SECTION("a success concurrent with the arming failure: the lock lifts, the failure stays counted") {
@@ -3501,26 +3548,26 @@ TEST_CASE("refund_password_attempt: subtracts what the reserve returned, never r
         // (count 2) and ARMS the lock; the correct one then refunds its 1. The documented
         // residual: the lock the failure armed is lifted at once (count 1 < 2), the failure
         // itself stays counted.
-        auto ok = h.auth_db->reserve_password_attempt("alice", 2, 900);
-        auto wrong = h.auth_db->reserve_password_attempt("alice", 2, 900);
+        auto ok = pw_reserve(*h.auth_db, "alice", 2, 900);
+        auto wrong = pw_reserve(*h.auth_db, "alice", 2, 900);
         REQUIRE((ok && wrong));
-        CHECK(wrong->just_locked);
-        REQUIRE(h.auth_db->refund_password_attempt("alice", ok->failed_count, 2).has_value());
+        CHECK(wrong->source_armed);
+        REQUIRE(pw_refund(*h.auth_db, "alice", ok->failed_count, 2).has_value());
         CHECK(count() == 1);
         CHECK_FALSE(locked());
     }
     SECTION("a result still AT the threshold keeps the lock (an unconditional lift dies here)") {
         for (int i = 0; i < 3; ++i)
-            (void)h.auth_db->reserve_password_attempt("alice", 2, 900); // count 2, locked
+            (void)pw_reserve(*h.auth_db, "alice", 2, 900); // count 2, locked
         REQUIRE(locked());
         REQUIRE(count() == 2);
-        REQUIRE(h.auth_db->refund_password_attempt("alice", 1, 1).has_value()); // 1 >= threshold 1
+        REQUIRE(pw_refund(*h.auth_db, "alice", 1, 1).has_value()); // 1 >= threshold 1
         CHECK(count() == 1);
         CHECK(locked());
     }
     SECTION("an unknown name / nothing reserved refunds nothing") {
-        CHECK(h.auth_db->refund_password_attempt("no-such-user-xyz", 0, 5).has_value());
-        CHECK(h.auth_db->refund_password_attempt("no-such-user-xyz", 3, 5).has_value());
+        CHECK(pw_refund(*h.auth_db, "no-such-user-xyz", 0, 5).has_value());
+        CHECK(pw_refund(*h.auth_db, "no-such-user-xyz", 3, 5).has_value());
     }
 }
 
@@ -3633,7 +3680,7 @@ PasswordCheckOptions default_login_opts() {
 PasswordCheckResult check_password(AuthRoutesHarness& h, const char* user, const char* pw,
                                    const PasswordCheckOptions& opts = default_login_opts()) {
     httplib::Request req;
-    req.remote_addr = "203.0.113.20";
+    // No peer address: the same source as the pw_* helpers and the test sink.
     return h.auth_routes->verify_password_with_lockout(user, pw, req, opts);
 }
 } // namespace
@@ -3670,7 +3717,7 @@ TEST_CASE("a stalled account row fails the reservation closed within the short b
     CHECK(h.auth_db->lockout_status("alice")->failed_count == 0); // nothing was counted
     // AuthDB level: the stall is RowLockTimeout, distinct from an empty lease (StoreBusy).
     UserRowLock lock2(h.auth_db.dsn(), "alice");
-    auto rsv = h.auth_db->reserve_password_attempt("alice", 3, 900);
+    auto rsv = pw_reserve(*h.auth_db, "alice", 3, 900);
     lock2.release();
     REQUIRE_FALSE(rsv.has_value());
     CHECK(rsv.error() == AuthDBError::RowLockTimeout);
@@ -3696,7 +3743,7 @@ TEST_CASE("a reservation write that fails (not a lock timeout) refuses even the 
     CHECK(h.metrics.counter("yuzu_auth_secret_unavailable_total", {{"route", "login"}}).value() == 1.0);
     CHECK(h.metrics.counter("yuzu_auth_read_degrade_total",
                             {{"route", "login"}, {"reason", "query_error"}}).value() == 1.0);
-    auto rsv = h.auth_db->reserve_password_attempt("alice", 3, 900);
+    auto rsv = pw_reserve(*h.auth_db, "alice", 3, 900);
     REQUIRE_FALSE(rsv.has_value());
     CHECK(rsv.error() == AuthDBError::WriteFailed); // the non-55P03 mapping
     // And through the real route: 503 with no cookie.
@@ -3713,7 +3760,7 @@ TEST_CASE("a failed refund after a verified password: the login still succeeds, 
     AuthRoutesHarness h;
     h.cfg.auth_lockout_threshold = 5;
     h.cfg.auth_lockout_window_secs = 900;
-    REQUIRE(h.auth_db->reserve_password_attempt("alice", 5, 900).has_value()); // one prior strike
+    REQUIRE(pw_reserve(*h.auth_db, "alice", 5, 900).has_value()); // one prior strike
     // Only a DECREMENT is refused: the reservation works, the refund fails.
     install_users_update_fault(h.auth_db.dsn(),
                                "NEW.failed_login_count < OLD.failed_login_count");
@@ -3745,14 +3792,14 @@ TEST_CASE("the reservation guard: an exception between the reservation and the v
     h.cfg.auth_lockout_threshold = 2;
     h.cfg.auth_lockout_window_secs = 900;
     auto count = [&] { return h.auth_db->lockout_status("alice")->failed_count; };
-    auto locked = [&] { return h.auth_db->lockout_status("alice")->locked; };
+    auto locked = [&] { return pw_locked(*h.auth_db, "alice"); };
     SECTION("a throw after an ordinary reservation") {
         h.auth_routes->set_after_reserve_hook_for_test([] { throw std::runtime_error("injected"); });
         CHECK_THROWS_AS(check_password(h, "alice", "alicepassword1"), std::runtime_error);
         CHECK(count() == 0);
     }
     SECTION("a throw after the ARMING reservation leaves neither a lock nor an applied row") {
-        REQUIRE(h.auth_db->reserve_password_attempt("alice", 2, 900).has_value()); // strike 1 of 2
+        REQUIRE(pw_reserve(*h.auth_db, "alice", 2, 900).has_value()); // strike 1 of 2
         h.auth_routes->set_after_reserve_hook_for_test([] { throw std::runtime_error("injected"); });
         CHECK_THROWS_AS(check_password(h, "alice", "wrong-password-1"), std::runtime_error);
         CHECK(count() == 1);
@@ -3774,12 +3821,12 @@ TEST_CASE("an ARMING attempt with the correct password whose refund fails still 
     AuthRoutesHarness h;
     h.cfg.auth_lockout_threshold = 2;
     h.cfg.auth_lockout_window_secs = 900;
-    REQUIRE(h.auth_db->reserve_password_attempt("alice", 2, 900).has_value()); // strike 1 of 2
+    REQUIRE(pw_reserve(*h.auth_db, "alice", 2, 900).has_value()); // strike 1 of 2
     install_users_update_fault(h.auth_db.dsn(),
                                "NEW.failed_login_count < OLD.failed_login_count");
     auto r = check_password(h, "alice", "alicepassword1"); // reserve arms (count 2), refund fails
     CHECK(r.outcome == PasswordCheckOutcome::kVerified);
-    CHECK(h.auth_db->lockout_status("alice")->locked);
+    CHECK(pw_locked(*h.auth_db, "alice"));
     CHECK(h.count_audits("auth.lockout.applied", "alice") == 1);
     AuditQuery q;
     q.action = "auth.lockout.applied";
@@ -3787,7 +3834,7 @@ TEST_CASE("an ARMING attempt with the correct password whose refund fails still 
     REQUIRE(rows.has_value());
     REQUIRE(rows->size() == 1);
     CHECK((*rows)[0].detail.find("refund failed, lock stands") != std::string::npos);
-    CHECK(h.metrics.counter("yuzu_auth_lockout_applied_total").value() == 1.0);
+    CHECK(h.metrics.counter("yuzu_auth_lockout_applied_total", {{"scope", "source"}}).value() == 1.0);
     CHECK(h.metrics.counter("yuzu_auth_read_degrade_total",
                             {{"route", "login"}, {"reason", "lockout_refund_failed"}}).value() == 1.0);
     CHECK(h.count_audits("auth.lockout.cleared", "alice") == 0); // nothing was cleared
@@ -3798,12 +3845,12 @@ TEST_CASE("a NON-arming attempt whose refund fails writes no applied row",
     AuthRoutesHarness h;
     h.cfg.auth_lockout_threshold = 5;
     h.cfg.auth_lockout_window_secs = 900;
-    REQUIRE(h.auth_db->reserve_password_attempt("alice", 5, 900).has_value());
+    REQUIRE(pw_reserve(*h.auth_db, "alice", 5, 900).has_value());
     install_users_update_fault(h.auth_db.dsn(),
                                "NEW.failed_login_count < OLD.failed_login_count");
     auto r = check_password(h, "alice", "alicepassword1");
     CHECK(r.outcome == PasswordCheckOutcome::kVerified);
-    CHECK_FALSE(h.auth_db->lockout_status("alice")->locked);
+    CHECK_FALSE(pw_locked(*h.auth_db, "alice"));
     CHECK(h.count_audits("auth.lockout.applied", "alice") == 0);
     // Not vacuous: the trigger really refused the refund (counted once) and the attempt stayed
     // counted (prior strike + this one). If the fault went inert these would fail.
@@ -3830,10 +3877,10 @@ TEST_CASE("an ARMING attempt that hits a TRANSIENT verify failure and cannot ref
         [](int) -> std::optional<AuthDBError> { return AuthDBError::WriteFailed; });
     SECTION("arming") {
         h.cfg.auth_lockout_threshold = 2;
-        REQUIRE(h.auth_db->reserve_password_attempt("alice", 2, 900).has_value()); // strike 1 of 2
+        REQUIRE(pw_reserve(*h.auth_db, "alice", 2, 900).has_value()); // strike 1 of 2
         auto r = check_password(h, "alice", "alicepassword1"); // reserve arms (count 2)
         CHECK(r.outcome == PasswordCheckOutcome::kTransient);
-        CHECK(h.auth_db->lockout_status("alice")->locked);
+        CHECK(pw_locked(*h.auth_db, "alice"));
         CHECK(h.count_audits("auth.lockout.applied", "alice") == 1);
         AuditQuery q;
         q.action = "auth.lockout.applied";
@@ -3845,10 +3892,10 @@ TEST_CASE("an ARMING attempt that hits a TRANSIENT verify failure and cannot ref
     }
     SECTION("non-arming") {
         h.cfg.auth_lockout_threshold = 5;
-        REQUIRE(h.auth_db->reserve_password_attempt("alice", 5, 900).has_value());
+        REQUIRE(pw_reserve(*h.auth_db, "alice", 5, 900).has_value());
         auto r = check_password(h, "alice", "alicepassword1"); // reserve count 2 of 5
         CHECK(r.outcome == PasswordCheckOutcome::kTransient);
-        CHECK_FALSE(h.auth_db->lockout_status("alice")->locked);
+        CHECK_FALSE(pw_locked(*h.auth_db, "alice"));
         CHECK(h.count_audits("auth.lockout.applied", "alice") == 0);
         CHECK(failed_refunds() == 1.0);
         CHECK(h.auth_db->lockout_status("alice")->failed_count == 2);
@@ -3866,7 +3913,7 @@ TEST_CASE("refund ordering and the one bounded retry: the guard is resolved befo
     auto count = [&] { return h.auth_db->lockout_status("alice")->failed_count; };
     auto seed = [&](int n) {
         for (int i = 0; i < n; ++i)
-            REQUIRE(h.auth_db->reserve_password_attempt("alice", 5, 900).has_value());
+            REQUIRE(pw_reserve(*h.auth_db, "alice", 5, 900).has_value());
     };
     auto failed_refunds = [&] {
         return h.metrics.counter("yuzu_auth_read_degrade_total",
@@ -3876,7 +3923,7 @@ TEST_CASE("refund ordering and the one bounded retry: the guard is resolved befo
         seed(2); // the attempt reserves count 3
         h.auth_routes->set_refund_hook_for_test([&](int) -> std::optional<AuthDBError> {
             // The refund's SQL commits (gives back ONE of the three) and then the call throws.
-            REQUIRE(h.auth_db->refund_password_attempt("alice", 1, 5).has_value());
+            REQUIRE(pw_refund(*h.auth_db, "alice", 1, 5).has_value());
             throw std::runtime_error("injected after commit");
         });
         CHECK_THROWS_AS(check_password(h, "alice", "alicepassword1"), std::runtime_error);
@@ -3957,7 +4004,7 @@ TEST_CASE("a lowered threshold arms with a count above it: exactly one applied r
     h.cfg.auth_lockout_threshold = 2; // an operator lowers it below the standing count (3)
     h.sink.Post("/login", form({{"username", "alice"}, {"password", "wrong"}}),
                 "application/x-www-form-urlencoded"); // count 4 >= 2: THIS attempt arms the lock
-    CHECK(h.auth_db->lockout_status("alice")->locked);
+    CHECK(pw_locked(*h.auth_db, "alice"));
     CHECK(h.count_audits("auth.lockout.applied", "alice") == 1);
     h.sink.Post("/login", form({{"username", "alice"}, {"password", "wrong"}}),
                 "application/x-www-form-urlencoded"); // blocked: no second row
@@ -3993,27 +4040,29 @@ TEST_CASE("a blocked attempt on a locked account writes nothing (the row is not 
           "[pg][mfa][routes][auth_routes][lockout]") {
     AuthRoutesHarness h;
     for (int i = 0; i < 3; ++i)
-        REQUIRE(h.auth_db->reserve_password_attempt("alice", 3, 900).has_value());
+        REQUIRE(pw_reserve(*h.auth_db, "alice", 3, 900).has_value());
     auto snapshot = [&] {
         yuzu::server::pg::PgConn c{PQconnectdb(h.auth_db.dsn().c_str())};
         REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
         yuzu::server::pg::PgResult r{PQexec(
-            c.get(), "SELECT xmin::text, failed_login_count, last_failed_login_at::text, "
-                     "locked_until::text FROM auth.users WHERE username = 'alice'")};
+            c.get(), "SELECT u.xmin::text, u.failed_login_count, u.last_failed_login_at::text, "
+                     "u.locked_until::text, s.xmin::text, s.failed_count, s.locked_until::text "
+                     "FROM auth.users u JOIN auth.login_source_attempts s ON s.user_id = u.id "
+                     "WHERE u.username = 'alice'")};
         REQUIRE(PQntuples(r.get()) == 1);
         std::string s;
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < 7; ++i)
             s += std::string(PQgetvalue(r.get(), 0, i)) + "|";
         return s;
     };
     const auto before = snapshot();
     for (int i = 0; i < 3; ++i) {
-        auto blocked = h.auth_db->reserve_password_attempt("alice", 3, 900);
+        auto blocked = pw_reserve(*h.auth_db, "alice", 3, 900);
         REQUIRE(blocked.has_value());
         CHECK_FALSE(blocked->reserved);
-        CHECK(blocked->locked);
+        CHECK(blocked->refused == yuzu::server::AuthDB::LockScope::kSource);
         CHECK(blocked->failed_count == 3);
-        CHECK_FALSE(blocked->just_locked);
+        CHECK_FALSE(blocked->source_armed);
     }
     CHECK(snapshot() == before); // same xmin: no new tuple version was written
 }
@@ -4267,3 +4316,75 @@ TEST_CASE("live pool of 10: unique unknown names with over-length passwords cann
 }
 
 #endif // !_WIN32
+
+// ── Per-(user, source) lockout through the routes (#10879) ──────────────────
+
+TEST_CASE("POST /login: one source locks itself out, another still signs in and is recognised",
+          "[pg][mfa][routes][auth_routes][lockout][source]") {
+    AuthRoutesHarness h;
+    h.cfg.auth_lockout_threshold = 2;
+    h.cfg.auth_lockout_account_threshold = 4;
+    h.cfg.auth_lockout_window_secs = 900;
+    auto login = [&](const char* peer, const char* password) {
+        h.sink.peer_addr = peer;
+        auto res = h.sink.Post("/login", form({{"username", "alice"}, {"password", password}}),
+                               "application/x-www-form-urlencoded");
+        REQUIRE(res);
+        return res->status;
+    };
+    auto known = [&](const char* source) {
+        yuzu::server::pg::PgConn c{PQconnectdb(h.auth_db.dsn().c_str())};
+        const std::string sql = std::string("SELECT 1 FROM auth.login_source_attempts WHERE "
+                                            "known_at IS NOT NULL AND source = '") +
+                                source + "'";
+        yuzu::server::pg::PgResult r{PQexec(c.get(), sql.c_str())};
+        REQUIRE(r.ok());
+        return PQntuples(r.get()) == 1;
+    };
+
+    CHECK(login("198.51.100.1", "wrong-password-1") == 401);
+    CHECK(login("198.51.100.1", "wrong-password-2") == 401);
+    CHECK(login("198.51.100.1", "alicepassword1") == 401); // this source is locked
+    CHECK(audit_detail_contains(h, "auth.lockout.applied", "scope=source source=198.51.100.1"));
+    CHECK(h.metrics.counter("yuzu_auth_lockout_applied_total", {{"scope", "source"}}).value() ==
+          1.0);
+    CHECK(h.metrics.counter("yuzu_auth_lockout_blocked_total", {{"scope", "source"}}).value() ==
+          1.0);
+    CHECK_FALSE(known("198.51.100.1"));
+
+    CHECK(login("198.51.100.2", "alicepassword1") == 200);
+    CHECK(known("198.51.100.2"));
+
+    // Two more strangers fill the account threshold; only the recognised source gets in.
+    CHECK(login("198.51.100.3", "wrong-password-1") == 401);
+    CHECK(login("198.51.100.4", "wrong-password-1") == 401);
+    CHECK(audit_detail_contains(h, "auth.lockout.applied", "scope=account source=198.51.100.4"));
+    CHECK(login("198.51.100.5", "alicepassword1") == 401);
+    CHECK(h.metrics.counter("yuzu_auth_lockout_blocked_total", {{"scope", "account"}}).value() ==
+          1.0);
+    CHECK(login("198.51.100.2", "alicepassword1") == 200);
+}
+
+TEST_CASE("POST /login: a password step alone recognises no source; the session mint does",
+          "[pg][mfa][routes][auth_routes][lockout][source]") {
+    AuthRoutesHarness h;
+    h.cfg.auth_lockout_threshold = 5;
+    const auto secret = h.enroll_mfa("alice");
+    auto known = [&] {
+        yuzu::server::pg::PgConn c{PQconnectdb(h.auth_db.dsn().c_str())};
+        yuzu::server::pg::PgResult r{PQexec(
+            c.get(), "SELECT count(*) FROM auth.login_source_attempts WHERE known_at IS NOT NULL")};
+        REQUIRE(r.ok());
+        return std::string(PQgetvalue(r.get(), 0, 0));
+    };
+    h.sink.peer_addr = "198.51.100.7";
+    const auto pending = login_pending(h, "alice", "alicepassword1");
+    CHECK(known() == "0");
+    auto step2 = h.sink.Post("/login/mfa",
+                             form({{"mfa_pending_token", pending},
+                                   {"code", h.totp_at(secret)}}),
+                             "application/x-www-form-urlencoded");
+    REQUIRE(step2);
+    CHECK(step2->status == 200);
+    CHECK(known() == "1");
+}

@@ -22,6 +22,7 @@
 #include "virtualization_runtime_parsers.hpp"
 
 #include <constraint_accumulator.hpp>
+#include <network_fstype.hpp>
 #include <yuzu/plugin.hpp>
 #include <yuzu/string_utils.hpp>
 
@@ -299,12 +300,7 @@ inline Posture runtime_posture_linux(const RuntimeFs& fs, const Transport& trans
         // The data root: stat'd only when the mount table was read whole and the root is not on, under or containing
         // a network mount (a stat on a dead network mount has no deadline). A skipped or unguarded root reads absent.
         const std::string root{spec.data_root};
-        bool on_network = false;
-        for (const auto& m : fs.network_mounts)
-            if (path_touches_mount(root, m)) {
-                on_network = true;
-                break;
-            }
+        const bool on_network = yuzu::shared::touches_network_mount(root, fs.network_mounts);
         if (fs.mountinfo_unreadable) {
             // no guard to judge the root by: it is not stat'd, and the token above says why
         } else if (on_network) {

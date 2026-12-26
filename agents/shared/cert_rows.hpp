@@ -14,6 +14,7 @@
  *   field|id|key|type|value|off|len
  *   occ|id|occ_id|source_kind|source_id|store_id|store_or_path|user|container|alias|ordinal|offset
  *   prop|id|occ_id|key|type|value|len
+ *   propbytes|id|occ_id|key|offset|total|base64
  *   bytes|id|offset|total|base64
  *   coverage|source_id|source_kind|state|reasons|objects=n
  *   gap|source_id|reason|at
@@ -29,8 +30,11 @@
  * request, see ROW GENERATION) has no range for a span to name: such a value is written `-` and the cert row
  * carries `value_unlocated`, for a name or a san value as for a field. (2) External metadata that is not in the
  * object (every `prop`: store properties, labels, trust settings, file times) is ALWAYS inline: text as text,
- * bytes as lowercase hex, `len` the raw length. The reader bounds one property at kMaxPropBytes (64 KiB
- * raw); a larger one is a prop row with value `-` and its real `len`, followed by the prop row
+ * bytes as lowercase hex, `len` the raw length. A property is inline up to kMaxPropBytes (64 KiB raw). A longer one
+ * is read whole while the long properties of its occurrence total at most kMaxPiecedPropBytes (4 MiB): its prop row
+ * has the value `-` and its real `len`, and `propbytes` rows follow, each the raw value's next 48 KiB as base64 with
+ * its `offset` and the value's `total` (the key names the property: text and bytes alike are written as the raw
+ * octets). Past that ceiling it is a prop row with value `-` and its real `len`, followed by the prop row
  * `note` = `prop_over_bound:<key>`.
  *
  * ROW GENERATION. `for_each_row` produces one object occurrence's row group ONE ROW AT A TIME, in a fixed
@@ -78,10 +82,19 @@ namespace yuzu::shared::cert {
 inline constexpr std::size_t kInlineValueBytes = 4096;
 /// The most one property is read at: 64 KiB raw.
 inline constexpr std::size_t kMaxPropBytes = 64u * 1024;
+/// The most the properties of one occurrence that are over kMaxPropBytes hold in all: 4 MiB, the worst case of 64
+/// properties of 64 KiB the readers keep. Past it a long property is `prop_over_bound`.
+inline constexpr std::size_t kMaxPiecedPropBytes = 4u * 1024 * 1024;
 /// The most one object is held in memory to hash and decode.
 inline constexpr std::size_t kMaxObjectBytes = 4u * 1024 * 1024;
 /// The raw bytes of one `bytes` row: 48 KiB, 64 KiB as base64.
 inline constexpr std::size_t kBytesChunkRaw = 48u * 1024;
+/// The bytes of one piece of an object over kMaxObjectBytes: 85 rows of kBytesChunkRaw (4,080 KiB), so every `bytes` row of
+/// a piece is full and a piece is never over the object bound.
+inline constexpr std::size_t kPieceBytes = 85 * kBytesChunkRaw;
+/// The most one object delivered in pieces is: 16 MiB, the window the file source reads a file through. Over it a store
+/// object is `over_object_bound` and a file is `walk_budget`.
+inline constexpr std::size_t kMaxPiecedObjectBytes = 16u * 1024 * 1024;
 /// The whole answer of one slice.
 inline constexpr std::size_t kSliceBytes = 8u * 1024 * 1024;
 /// Reserved for the cursor row and the trailer.
@@ -111,13 +124,18 @@ inline constexpr std::size_t kFieldRowMax = kIdBytes + kEscape * kMaxKeyBytes + 
 inline constexpr std::size_t kNameRowMax = kIdBytes + kEscape * kInlineValueBytes + 2 * kEscape * kToken + 4 * kNumberBytes + 2 * kToken;
 inline constexpr std::size_t kExtRowMax = kIdBytes + der::kMaxOidChars + kInlineValueBytes + 3 * kNumberBytes + 2 * kToken;
 inline constexpr std::size_t kBytesRowMax = kIdBytes + 2 * kNumberBytes + (kBytesChunkRaw / 3 + 1) * 4 + 16;
+inline constexpr std::size_t kPropBytesRowMax = kIdBytes + kOccIdBytes + kEscape * kMaxKeyBytes + 2 * kNumberBytes + (kBytesChunkRaw / 3 + 1) * 4 + 16;
 inline constexpr std::size_t kLargestRow = (std::max)({kOccRowMax, kPropRowMax, kCertRowMax, kFieldRowMax,
-                                                       kNameRowMax, kExtRowMax, kBytesRowMax});
+                                                       kNameRowMax, kExtRowMax, kBytesRowMax, kPropBytesRowMax});
 static_assert(kLargestRow <= kMaxRowBytes, "every row a group can produce must fit kMaxRowBytes");
 static_assert(kMaxRowBytes + kTailReserve <= kSliceBytes,
               "a fresh slice must always have room for one row after the tail reserve");
 static_assert(2 * kInlineValueBytes + 4096 <= kMaxRowBytes, "an inline value escaped fits a row");
 static_assert(kBytesChunkRaw % 3 == 0, "a chunk of 48 KiB encodes with no padding but the last");
+static_assert(kPieceBytes % kBytesChunkRaw == 0 && kPieceBytes <= kMaxObjectBytes,
+              "a piece is whole `bytes` rows and holds no more than an object within the bound");
+static_assert(kMaxPiecedObjectBytes > kMaxObjectBytes && kMaxPiecedObjectBytes / kPieceBytes + 1 <= 5,
+              "an object in pieces is at most five pieces");
 
 // ---- the key table ----
 
@@ -412,8 +430,8 @@ inline constexpr std::string_view kDynamicKeyPrefixes[] = {
     return false;
 }
 
-inline constexpr std::array<std::string_view, 12> kRowKinds = {
-    "cert", "ext", "name", "san", "field", "occ", "prop", "bytes", "coverage", "gap", "cursor", "discover"};
+inline constexpr std::array<std::string_view, 13> kRowKinds = {
+    "cert", "ext", "name", "san", "field", "occ", "prop", "propbytes", "bytes", "coverage", "gap", "cursor", "discover"};
 
 // ---- row text ----
 
@@ -553,6 +571,75 @@ struct TrailerCounts {
     return row;
 }
 
+// ---- a property over kMaxPropBytes ----
+
+/// What a reader does with a property of a given length.
+enum class PropFit : std::uint8_t {
+    inline_value, ///< at most kMaxPropBytes: the value is in its prop row
+    pieces,       ///< over it and within the occurrence's ceiling: read whole, written as `propbytes` rows
+    over_bound,   ///< past the ceiling: not read, `prop_over_bound`
+};
+
+/// The one rule on a property of `len` bytes, when the properties of the occurrence that are over kMaxPropBytes and were
+/// kept hold `kept` bytes already. Every reader asks it before it copies the value and adds `len` to `kept` when the answer
+/// is `pieces`.
+[[nodiscard]] constexpr PropFit prop_fit(std::uint64_t len, std::uint64_t kept) noexcept {
+    if (len <= kMaxPropBytes)
+        return PropFit::inline_value;
+    return kept <= kMaxPiecedPropBytes && len <= kMaxPiecedPropBytes - kept ? PropFit::pieces : PropFit::over_bound;
+}
+
+/// The prop a reader keeps for a property whose whole value is `raw` (a text property's UTF-8 text, a bytes property's
+/// octets), under prop_fit and the `kept` bytes of long values the occurrence holds so far: inline (bytes as lowercase hex)
+/// up to kMaxPropBytes; over it `pieced` with the raw octets in `value` and `kept` raised by their length; past the
+/// occurrence's ceiling `over_bound` with the real length and no value. Every reader that holds a whole value builds its
+/// prop here, so the one rule is stated once.
+[[nodiscard]] inline Prop fitted_prop(std::string key, FieldType type, std::string_view raw, std::uint64_t& kept) {
+    switch (prop_fit(raw.size(), kept)) {
+    case PropFit::inline_value: {
+        const std::span<const unsigned char> octets(reinterpret_cast<const unsigned char*>(raw.data()), raw.size());
+        return {std::move(key), type, type == FieldType::bytes ? der::hex(octets) : std::string(raw), raw.size(), false, false};
+    }
+    case PropFit::pieces:
+        kept += raw.size();
+        return {std::move(key), type, std::string(raw), raw.size(), true, true};
+    case PropFit::over_bound: break;
+    }
+    return {std::move(key), type, {}, raw.size(), true, false};
+}
+
+// ---- an object over kMaxObjectBytes ----
+
+/// What a source may do with an object over kMaxObjectBytes, ruled before a byte of it leaves the device.
+enum class Oversize : std::uint8_t {
+    pieces,     ///< delivered in pieces of kPieceBytes
+    over_bound, ///< not delivered: the object bound stands for it (`over_object_bound`, `walk_budget` for a file)
+    refused,    ///< it is not what it was offered as (a key, a foreign DER): no row, no byte, `unreadable_file`
+};
+
+/// The one ruling on an object over kMaxObjectBytes. `head` is the object's first bytes (its first piece) and `total` its
+/// whole length. An object over kMaxPiecedObjectBytes, one within kMaxObjectBytes (it is not pieced) and every kind but a
+/// certificate and a revocation list is `over_bound`: a request never has bytes written, at any size. A certificate or
+/// a list is `pieces` when its opening reads as one (x509_head_admits, crl_head_admits) and `refused` when it does not.
+/// A kind is never taken from a name or a label alone: the caller offers the kind it expects and the opening must agree.
+[[nodiscard]] inline Oversize oversize_ruling(Kind kind, std::span<const unsigned char> head, std::uint64_t total) {
+    if (total <= kMaxObjectBytes || total > kMaxPiecedObjectBytes)
+        return Oversize::over_bound;
+    const auto size = static_cast<std::size_t>(total);
+    switch (kind) {
+    case Kind::x509: return x509_head_admits(head, size) ? Oversize::pieces : Oversize::refused;
+    case Kind::crl: return crl_head_admits(head, size) ? Oversize::pieces : Oversize::refused;
+    default: return Oversize::over_bound;
+    }
+}
+
+/// The part of an object one group delivers when the object is over kMaxObjectBytes: `bytes` are `size` bytes that start at
+/// `offset` of an object of `total` bytes (a piece, `offset` a multiple of kPieceBytes).
+struct Window {
+    std::uint64_t offset = 0;
+    std::uint64_t total = 0;
+};
+
 /// Writes one occurrence's row group, one row at a time, in the fixed order (see the banner). `fn` is called
 /// as `fn(index, row)` with the row text (no newline) and returns false to stop; for_each_row returns false
 /// when it was stopped, true when the whole group was written. A row whose index is below `first_row` is not
@@ -560,9 +647,15 @@ struct TrailerCounts {
 /// certificate request (kind csr): a request holds its challenge password in clear text and its signature covers
 /// it, so it gets no `bytes` row, and a field, name or san value of it over kInlineValueBytes is written `-` with
 /// the cert row's note `value_unlocated` (no range of bytes is delivered for a span to name).
+/// `window`: `bytes` are one piece of an object over kMaxObjectBytes. The piece at offset 0 writes the group as for any
+/// object, its `bytes` rows written although the object is not decoded (decode `skipped`); a later piece writes `bytes` rows
+/// only (none without `with_identity_rows`, as the first piece's), their offsets absolute and their total the object's, and
+/// the row index counts from its first row. Without `with_identity_rows`, the case of another place of an object whose
+/// pieces were all written in the slice, the piece at offset 0 writes the `occ` and `prop` rows only and a later piece none.
+/// A request (kind csr) gets no `bytes` row in any window.
 template <class Fn>
 bool for_each_row(const ObjectRecord& rec, std::span<const unsigned char> bytes, const Occurrence& occ,
-                  bool with_identity_rows, std::size_t first_row, Fn&& fn) {
+                  bool with_identity_rows, std::size_t first_row, Fn&& fn, const std::optional<Window>& window = std::nullopt) {
     std::size_t index = 0;
     const std::string occ_hash = occ_id(rec.id, occ);
     const auto emit = [&](auto&& build) -> bool {
@@ -572,6 +665,31 @@ bool for_each_row(const ObjectRecord& rec, std::span<const unsigned char> bytes,
         const std::string row = build();
         return static_cast<bool>(fn(i, std::string_view(row)));
     };
+
+    const bool withhold_bytes = rec.kind == Kind::csr; // see the banner: ROW GENERATION
+    // The `bytes` rows of the group: none for an object that was skipped (unless `bytes` are a piece of it) or a request.
+    const auto write_bytes = [&]() -> bool {
+        if ((rec.decode == DecodeStatus::skipped && !window) || withhold_bytes)
+            return true;
+        const std::uint64_t base = window ? window->offset : 0;
+        const std::uint64_t total = window ? window->total : bytes.size();
+        for (std::size_t off = 0; off < bytes.size(); off += kBytesChunkRaw) {
+            if (!emit([&] {
+                    const std::size_t n = (std::min)(kBytesChunkRaw, bytes.size() - off);
+                    std::string row = "bytes";
+                    detail::put_raw(row, rec.id);
+                    detail::put_num(row, base + off);
+                    detail::put_num(row, total);
+                    detail::put_raw(row,
+                                    base64_encode(std::string_view(reinterpret_cast<const char*>(bytes.data()) + off, n)));
+                    return row;
+                }))
+                return false;
+        }
+        return true;
+    };
+    if (window && window->offset != 0) // a later piece: its `bytes` rows and nothing else, none for a lean occurrence
+        return with_identity_rows ? write_bytes() : true;
 
     if (!emit([&] {
             std::string row = "occ";
@@ -608,7 +726,20 @@ bool for_each_row(const ObjectRecord& rec, std::span<const unsigned char> bytes,
                 return row;
             }))
             return false;
-        if (p.over_bound &&
+        if (p.pieced) // the raw value, next to its prop row
+            for (std::size_t off = 0; off < p.value.size(); off += kBytesChunkRaw)
+                if (!emit([&] {
+                        std::string row = "propbytes";
+                        detail::put_raw(row, rec.id);
+                        detail::put_raw(row, occ_hash);
+                        detail::put(row, p.key, kMaxKeyBytes);
+                        detail::put_num(row, off);
+                        detail::put_num(row, p.value.size());
+                        detail::put_raw(row, base64_encode(std::string_view(p.value).substr(off, kBytesChunkRaw)));
+                        return row;
+                    }))
+                    return false;
+        if (p.over_bound && !p.pieced &&
             !emit([&] {
                 std::string row = "prop";
                 detail::put_raw(row, rec.id);
@@ -625,7 +756,6 @@ bool for_each_row(const ObjectRecord& rec, std::span<const unsigned char> bytes,
     if (!with_identity_rows)
         return true;
 
-    const bool withhold_bytes = rec.kind == Kind::csr; // see the banner: ROW GENERATION
     const auto over_bound = [](const std::string& v) { return v.size() > kInlineValueBytes; };
     bool unlocated = false;
     for (const Field& f : rec.fields)
@@ -713,22 +843,7 @@ bool for_each_row(const ObjectRecord& rec, std::span<const unsigned char> bytes,
             }))
             return false;
     }
-    if (rec.decode != DecodeStatus::skipped && !withhold_bytes) {
-        for (std::size_t off = 0; off < bytes.size(); off += kBytesChunkRaw) {
-            if (!emit([&] {
-                    const std::size_t n = (std::min)(kBytesChunkRaw, bytes.size() - off);
-                    std::string row = "bytes";
-                    detail::put_raw(row, rec.id);
-                    detail::put_num(row, off);
-                    detail::put_num(row, bytes.size());
-                    detail::put_raw(row,
-                                    base64_encode(std::string_view(reinterpret_cast<const char*>(bytes.data()) + off, n)));
-                    return row;
-                }))
-                return false;
-        }
-    }
-    return true;
+    return write_bytes();
 }
 
 } // namespace yuzu::shared::cert

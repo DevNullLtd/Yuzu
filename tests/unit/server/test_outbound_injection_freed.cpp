@@ -242,6 +242,8 @@ TEST_CASE("T-FREED no freed block holds the credential", "[outbound_injection_fr
         {"Bearer", AuthScheme::BearerStatic, "", kSecret, "", "Bearer "},
         {"Basic", AuthScheme::Basic, kUser, kSecret, "", "Basic "},
         {"ApiKeyHeader", AuthScheme::ApiKeyHeader, "", kSecret, "X-Service-Key", ""},
+        {"OAuth2ClientCredentials", AuthScheme::OAuth2ClientCredentials, "", kSecret, "",
+         "Bearer "},
     };
     for (const auto& c : cases) {
         INFO(c.name);

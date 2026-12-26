@@ -1284,6 +1284,8 @@ struct McpTestServer {
     /// wire a real DeploymentRunStore, same idiom as above. Default nullptr keeps every
     /// pre-existing test on the "store unavailable" path.
     yuzu::server::DeploymentRunStore* deployment_run_store_for_test{nullptr};
+    /// Four-eyes P2: the seam get_deployment's read-time hold asks. Empty = never held.
+    yuzu::server::FourEyesRefusalFn four_eyes_refusal_for_test{};
     /// Network discovery read twin (list_discovered_devices) — optionally
     /// inject the read seam so the tool runs against fixtures, no Postgres.
     /// Empty keeps every other test on the "discovery store unavailable" path.
@@ -2042,6 +2044,8 @@ private:
         if (preflight_run_store_for_test)
             mcp.set_preflight_run_store(preflight_run_store_for_test);
         mcp.set_deployment_run_store(deployment_run_store_for_test);
+        if (four_eyes_refusal_for_test)
+            mcp.set_four_eyes_refusal_fn(four_eyes_refusal_for_test);
         if (discovered_devices_reader_for_test)
             mcp.set_discovered_devices_reader(discovered_devices_reader_for_test);
         if (software_sync_runner_for_test)
@@ -34035,6 +34039,62 @@ TEST_CASE("MCP execute_bundle threads the caller's principal_is_admin into Dispa
         R"({"jsonrpc":"2.0","method":"tools/call","id":1398,"params":{"name":"execute_bundle","arguments":{"agent_id":"agent-A","steps":[{"plugin":"os_info","action":"uptime"}]}}})");
     REQUIRE(res);
     CHECK(captured_admin);
+}
+
+TEST_CASE(
+    "MCP execute_bundle: while four-eyes is enforcing, a three-step bundle whose third step "
+    "changes a device is refused whole and sends nothing for steps one and two (four-eyes P2)",
+    "[pg][mcp][bundle][four_eyes]") {
+    using yuzu::server::FourEyesMode;
+    for (const auto mode : {FourEyesMode::Enforcing, FourEyesMode::NotEnforcing}) {
+        INFO("enforcing=" << (mode == FourEyesMode::Enforcing));
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        yuzu::server::ResponseStore store(pool);
+        REQUIRE(store.is_open());
+        int sent = 0;
+        McpTestServer ts;
+        ts.response_store_for_test = &store;
+        ts.caller_fn_for_test = [](const auth::Session& s) -> yuzu::server::DispatchCaller {
+            std::unordered_set<std::string> v{"agent-A"};
+            return yuzu::server::DispatchCaller{.principal = s.username,
+                                                .exec_visible = yuzu::server::authz::VisibleSet{v},
+                                                .principal_is_admin = true};
+        };
+        ts.authorize_dispatch_fn_for_test =
+            [mode](const yuzu::server::DispatchCaller& caller, std::string_view plugin,
+                   std::string_view action) -> std::expected<yuzu::server::CommandCapability,
+                                                             yuzu::server::detail::DispatchDenial> {
+            static const yuzu::server::CommandCapabilityRegistry registry{
+                YUZU_ALL_CAPABILITY_FRAGMENTS};
+            return yuzu::server::detail::classify_and_authorize_dispatch(
+                registry, caller, plugin, action,
+                [](std::string_view, std::string_view, yuzu::server::authz::Operation) {
+                    return true;
+                },
+                nullptr, mode);
+        };
+        ts.start_with_dispatch(
+            [&sent](const std::string&, const std::string&, const std::vector<std::string>&,
+                    const std::string&, const std::unordered_map<std::string, std::string>&,
+                    const std::string&,
+                    const yuzu::server::DispatchCaller&) -> yuzu::server::ConfinedDispatchOutcome {
+                ++sent;
+                return {.sent = 1, .command_id = "cmd-" + std::to_string(sent)};
+            });
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":61,"params":{"name":"execute_bundle","arguments":{"agent_id":"agent-A","steps":[)"
+            R"({"plugin":"os_info","action":"uptime"},{"plugin":"network_diag","action":"connections"},{"plugin":"content_dist","action":"stage"}]}}})");
+        REQUIRE(res);
+        if (mode == FourEyesMode::Enforcing) {
+            CHECK(res->body.find("second_person_required") != std::string::npos);
+            CHECK(res->body.find("bundle_id") == std::string::npos);
+            CHECK(sent == 0);
+        } else {
+            CHECK(res->body.find("bundle_id") != std::string::npos);
+            CHECK(sent == 3);
+        }
+    }
 }
 
 // ── #9162: execute_bundle holds a service-scoped token to its ITServiceOwner ceiling ────────────
@@ -76016,4 +76076,52 @@ TEST_CASE("MCP streams: a streamed POST recheck runs pinned to the attach creden
     const auto run = yuzu::server::test::drive_chunked_provider_once(*res);
     CHECK(run.body.find("credential_revoked") != std::string::npos);
     CHECK(pinned == std::vector<std::string>{"tok-attach"});
+}
+
+TEST_CASE("MCP get_deployment: four-eyes P2: a running deployment names its hold by reason, and "
+          "the schema declares it with the closed reason set",
+          "[pg][mcp][integration][operator_surface][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_deprun_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    yuzu::server::DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    REQUIRE(store.create_deployment(mcp_dep("00000000000000c1", "run-4e", "test-user", 2000),
+                                    {{"ag1", "host-1", "windows"}}));
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    std::optional<Reason> answer = Reason::SecondPersonRequired;
+    McpTestServer ts;
+    ts.deployment_run_store_for_test = &store;
+    ts.four_eyes_refusal_for_test = [&](const std::string&, const std::string&) { return answer; };
+    ts.start();
+
+    const std::string call =
+        R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"get_deployment",)"
+        R"("arguments":{"deployment_id":"00000000000000c1"}}})";
+    auto held = ts.call(call);
+    REQUIRE(held);
+    auto hp = operator_surface_payload(held);
+    REQUIRE(hp["data"]["four_eyes_hold"].is_object());
+    CHECK(hp["data"]["four_eyes_hold"]["reason"] == "second_person_required");
+
+    answer = Reason::FourEyesStateUnknown;
+    auto unknown = operator_surface_payload(ts.call(call));
+    CHECK(unknown["data"]["four_eyes_hold"]["reason"] == "four_eyes_state_unknown");
+
+    answer.reset();
+    auto free = operator_surface_payload(ts.call(call));
+    REQUIRE(free["data"].contains("four_eyes_hold"));
+    CHECK(free["data"]["four_eyes_hold"].is_null());
+
+    auto tl = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":9})");
+    REQUIRE(tl);
+    bool found = false;
+    for (const auto& t : nlohmann::json::parse(tl->body)["result"]["tools"]) {
+        if (t["name"] != "get_deployment")
+            continue;
+        found = true;
+        const auto& hold = t["outputSchema"]["properties"]["data"]["properties"]["four_eyes_hold"];
+        CHECK(hold["properties"]["reason"]["enum"] ==
+              nlohmann::json::array({"second_person_required", "four_eyes_state_unknown"}));
+    }
+    REQUIRE(found);
 }
