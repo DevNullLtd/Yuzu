@@ -315,7 +315,10 @@ SyncSource make_protection_source(ProtectionPlugins plugins,
                     outcome = "not_loaded";
                     break;
                 case CollectorCall::Outcome::completed:
-                    if (carries_bounded_cause(call.result.result_provenance))
+                    // A plugin's own subprocess that hit its deadline reads as "bounded" too:
+                    // forward_runner_failure writes exactly this token.
+                    if (carries_bounded_cause(call.result.result_provenance) ||
+                        call.result.result_provenance == "subprocess_runner:deadline")
                         outcome = "bounded";
                     break;
                 }

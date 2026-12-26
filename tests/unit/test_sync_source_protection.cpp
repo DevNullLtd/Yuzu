@@ -836,6 +836,22 @@ TEST_CASE("protection collect: a plugin read that did not complete skips the cyc
     CHECK(src.skip_reason() == "bitlocker.state:bounded");
 }
 
+TEST_CASE("protection collect: a plugin subprocess that hit its deadline skips the cycle",
+          "[sync][protection][skip]") {
+    for (const int plugin : {0, 1}) {
+        reset_protection_fakes();
+        const char* action = plugin == 0 ? "products" : "state";
+        g_pa[plugin][action].provenance = "subprocess_runner:deadline";
+        g_pa[plugin][action].status = YUZU_RESULT_STATUS_CONSTRAINED;
+        g_pa[plugin][action].completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        Rig rig;
+        auto src = rig.source();
+        CHECK_FALSE(src.collect().has_value());
+        CHECK(src.skip_reason() ==
+              std::string(plugin == 0 ? "antivirus.products" : "bitlocker.state") + ":bounded");
+    }
+}
+
 TEST_CASE("protection collect: the teardown barrier waits for a parked protection worker",
           "[sync][protection][skip]") {
     reset_protection_fakes();
