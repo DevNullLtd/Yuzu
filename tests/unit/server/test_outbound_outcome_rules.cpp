@@ -1446,7 +1446,8 @@ TEST_CASE("T-PROBE a rule that turns a 200 into rejected is passed through", "[o
     for (const auto outcome :
          {RuleOutcome::AuthFailed, RuleOutcome::Throttled, RuleOutcome::Ambiguous}) {
         INFO(name(outcome));
-        const auto refused = probe_read({ptr_rule(200, 299, "/error", outcome)});
+        auto refused = probe_read(); // the fixture itself requires a valid definition
+        refused.rules = {ptr_rule(200, 299, "/error", outcome)};
         check_no_finding(probe(refused, 200, body));
         check_no_finding(probe(refused, 200, "{" + rows + "}"));
     }
