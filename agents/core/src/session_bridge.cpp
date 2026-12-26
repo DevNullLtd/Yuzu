@@ -197,6 +197,7 @@ struct LiveSlice {
     std::weak_ptr<Channel> channel;
     std::uint32_t run_id{0};
     bool deliberate{false};              ///< told to stop because it is switched off or its session left
+    bool distrusted{false};              ///< its end is a gap whatever it answers (switch-off, stop)
     std::optional<SteadyTime> stop_by;   ///< when a slice told to stop must have ended
 };
 
@@ -499,6 +500,7 @@ struct SessionBridge::Impl {
     void retry_standing_folds_locked(std::int64_t now_w);
     void flush_standing_folds_locked();
     void fail_standing_start_locked(const standing::RunKey& key, std::int64_t now_w);
+    void distrust_standing_locked(std::string_view collector);
     void unmark_locked(const std::string& record_key, std::uint32_t session_id);
     std::optional<StandingCollector> find_standing_collector(std::string_view name) const;
     bool start_member(const std::string& stream_id, const stream::Action& action, bool helper_down);
@@ -1974,6 +1976,18 @@ void SessionBridge::Impl::fail_standing_start_locked(const standing::RunKey& key
     run.next_attempt_at = standing::next_attempt_at(run.attempts, now_w);
 }
 
+/// Every live slice of `collector` (every collector when it is empty) is not to be trusted from this
+/// moment: its end settles as a gap, whatever it answers, and its time away is no gap. Done under smu
+/// BEFORE the switch-off is answered, not left to the next timer pass: a slice that ends in between
+/// must not fold. The timer pass still sends the Cancel.
+void SessionBridge::Impl::distrust_standing_locked(std::string_view collector) {
+    for (auto& [id, slice] : standing_live)
+        if (collector.empty() || slice.key.collector == collector) {
+            slice.distrusted = true;
+            slice.deliberate = true;
+        }
+}
+
 /// A marked slice that never started: its marker goes and nothing else changes. A write that does not
 /// land leaves the marker, which reads as slice_lost.
 void SessionBridge::Impl::unmark_locked(const std::string& record_key, std::uint32_t session_id) {
@@ -2018,7 +2032,7 @@ void SessionBridge::Impl::end_standing_slice_locked(LiveSlice slice, std::int32_
                                                     std::int64_t ended_w) {
     auto& run = standing_runs[slice.key];
     // A slice the bridge told to stop is not trusted for its rows, whatever it answers: it is a gap.
-    const bool told_to_stop = run.cancel_sent;
+    const bool told_to_stop = run.cancel_sent || slice.distrusted;
     run.live = false;
     run.cancel_sent = false;
     const bool whole = !disconnect && !told_to_stop &&
@@ -2512,6 +2526,7 @@ RouteReply SessionBridge::Impl::standing_switch(const RouteRequest& request,
                 standing_wanted.erase(name);
             }
             std::erase_if(standing_covered, [&](const auto& e) { return e.first.collector == name; });
+            distrust_standing_locked(name);
             reply = ok_reply({"state|off|0", was_on ? "status|changed" : "status|unchanged"});
         }
     }
@@ -2694,6 +2709,8 @@ void SessionBridge::stop() noexcept {
     impl_->halted = true;
     {
         const std::lock_guard lock(impl_->smu); // a stream action waiting for the store
+        // A slice that ends from here on is a gap: the stop is not trusted for rows.
+        impl_->distrust_standing_locked({}); // the goodbye below ends them
         // The answers the store has not taken are tried first, before anything waits on the timer
         // thread: a pass parked in a listing or a helper start would otherwise hold them past
         // the shutdown deadline, and a hard exit skips every later try.

@@ -3743,6 +3743,33 @@ TEST_CASE("standing: off mid-slice cancels it; its time becomes gap slice_lost a
     CHECK_FALSE(stored_day(h, key)->gaps.contains("not_collected"));
 }
 
+TEST_CASE("standing: a slice that ends after the switch-off was answered is a gap, whatever the timer is doing",
+          "[session_bridge][standing]") {
+    ListGate listing;
+    Harness h;
+    listing.attach(h);
+    const std::string key = tick_day_key(kSidA);
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto run = run_of(pipe, 0);
+    advance(100s);
+    // The timer thread is held inside a listing: the next pass, which would mark the slice told to
+    // stop, has not begun when the switch-off is answered.
+    listing.hold_at = listing.lists + 1;
+    h.bridge->poke();
+    REQUIRE(yuzu::test::spin_until([&] { return listing.lists == listing.hold_at; }, kHang));
+    REQUIRE(h.tick_off().rc == 0);
+    send_slice(pipe, run, {"foreground|notepad.exe|90000"});
+    REQUIRE(h.watch.until([&] {
+        const auto rec = stored_day(h, key);
+        return rec && rec->open.empty();
+    }));
+    const auto rec = stored_day(h, key);
+    CHECK(rec->ms.empty());
+    CHECK(rec->gaps.at("slice_lost") == 100'000);
+    listing.release();
+}
+
 TEST_CASE("standing: the switch is deleted before the collector's run is cancelled", "[session_bridge][standing]") {
     Harness h;
     std::atomic<int> keyed{-1}; // 0: the key was gone when the cancel went out
