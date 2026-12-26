@@ -39,10 +39,16 @@ inline constexpr std::size_t kMaxPersonIdBytes = 128;
 enum class MappingWriteError : std::uint8_t {
     kInvalidPrincipal,
     kInvalidPerson,
-    /// A closed store, no connection, a statement that failed or timed out, or a COMMIT that
-    /// was not acknowledged. The outcome of a write is UNKNOWN: a COMMIT whose answer was lost
-    /// may have taken effect, and the store cannot tell that from a failure before it.
+    /// Every statement of the write succeeded but the pool did not report a commit: a COMMIT
+    /// whose answer was lost, or one the pool declined to send because the transaction was no
+    /// longer healthy. The outcome is UNKNOWN: a COMMIT whose answer was lost may have taken
+    /// effect, and the store cannot tell that from a failure of the COMMIT itself (the declined
+    /// case is certain, but is not told apart, so it reads as unknown too).
     kStoreUnavailable,
+    /// A closed store, no connection, a BEGIN that failed, or a statement that failed or timed
+    /// out BEFORE any COMMIT was sent: the transaction was rolled back and the outcome is
+    /// CERTAIN, nothing was changed. (Same wire token as `kStoreUnavailable`.)
+    kStoreUnavailableNoChange,
     kAuditFailed,      ///< the audit row could not be written: nothing changed
 };
 
@@ -53,6 +59,7 @@ enum class MappingWriteError : std::uint8_t {
     case MappingWriteError::kInvalidPerson:
         return "invalid_person";
     case MappingWriteError::kStoreUnavailable:
+    case MappingWriteError::kStoreUnavailableNoChange:
         return "store_unavailable";
     case MappingWriteError::kAuditFailed:
         return "audit_failed";
@@ -61,14 +68,17 @@ enum class MappingWriteError : std::uint8_t {
 }
 
 /// The detail of the `denied` or `failure` audit row of a refused write, the same on REST and MCP:
-/// `refused: <token>`, and ` outcome_unknown=true` after `store_unavailable` (the change may have
-/// landed, see `MappingWriteError::kStoreUnavailable`), so a reader of the row never takes the
-/// failure for "nothing changed".
+/// `refused: <token>`, and after `store_unavailable` an explicit `outcome_unknown=true` (the
+/// change may have landed, see `MappingWriteError::kStoreUnavailable`) or `outcome_unknown=false`
+/// (nothing was changed, see `kStoreUnavailableNoChange`), so a reader of the row never takes a
+/// failure whose COMMIT was lost for "nothing changed", nor the reverse.
 [[nodiscard]] inline std::string mapping_write_refusal_detail(MappingWriteError e) {
     std::string out = "refused: ";
     out += mapping_write_error_name(e);
     if (e == MappingWriteError::kStoreUnavailable)
         out += " outcome_unknown=true";
+    else if (e == MappingWriteError::kStoreUnavailableNoChange)
+        out += " outcome_unknown=false";
     return out;
 }
 

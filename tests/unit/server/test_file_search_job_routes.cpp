@@ -1138,6 +1138,7 @@ TEST_CASE("file search job routes: a request naming an approval checks, then spe
     SECTION("every other refusal of the spend still reaches create, whose answer is returned") {
         for (const auto kind : {ConsumeFailure::kNotConsumable, ConsumeFailure::kPrecondition,
                                 ConsumeFailure::kForeignOrigin, ConsumeFailure::kForeignSubmitter,
+                                ConsumeFailure::kMappingUndecidable,
                                 ConsumeFailure::kExpired}) {
             Rig rig;
             rig.spend_answer = std::unexpected(ConsumeError{.kind = kind});

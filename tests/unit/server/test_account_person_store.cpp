@@ -28,6 +28,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -519,7 +521,8 @@ TEST_CASE("account_person: a degraded read is unresolved, never unmapped",
     CHECK_FALSE(fx.store->list(10).has_value());
     auto w = fx.store->set_person("bob", "p2", admin_template());
     REQUIRE_FALSE(w.has_value());
-    CHECK(w.error() == MappingWriteError::kStoreUnavailable);
+    // The statement failed before any COMMIT was asked for: certain, nothing was changed.
+    CHECK(w.error() == MappingWriteError::kStoreUnavailableNoChange);
 }
 
 TEST_CASE("account_person: a missing or disabled link trigger refuses construction",
@@ -725,9 +728,10 @@ TEST_CASE("account_person: a TRUNCATE writes one history row per affected princi
     exec(fx.pool, "TRUNCATE scim_store.identity_links");
     CHECK(scalar(fx.pool, "SELECT count(*) FROM account_person_store.link_change_history "
                           "WHERE op = 'truncate'") == "3");
-    // One shared version for the statement, and the principals are the oidc ones only.
+    // Each principal draws its own version (under its row lock), and the principals are the
+    // oidc ones only.
     CHECK(scalar(fx.pool, "SELECT count(DISTINCT version) FROM "
-                          "account_person_store.link_change_history WHERE op = 'truncate'") == "1");
+                          "account_person_store.link_change_history WHERE op = 'truncate'") == "3");
     CHECK(scalar(fx.pool, "SELECT count(*) FROM account_person_store.link_change_history "
                           "WHERE op = 'truncate' AND principal NOT LIKE 'oidc:%'") == "0");
     CHECK(history_of(fx.pool, "oidc:https://idp#s2") == "insert:-" + std::string(">") + a + ";truncate:->-");
@@ -1005,6 +1009,160 @@ TEST_CASE("account_person: a refused audit row rolls the mapping change back (se
     CHECK(fx.root("alice").person_id == "p-new");
 }
 
+// ── The version is drawn under the row lock (never before the lock wait) ─────────────────────────
+
+namespace {
+
+/// The pre-fix trigger bodies, kept ONLY so the tests below can prove they detect the defect: the
+/// version was drawn BEFORE the write waited for the row lock, then written from EXCLUDED.
+constexpr const char* kOldRowTrigger = R"SQL(
+CREATE OR REPLACE FUNCTION account_person_store.bump_link_version() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
+DECLARE p text; v bigint;
+BEGIN
+  p := 'oidc:' || NEW.iss || '#' || NEW.sub;
+  v := nextval('account_person_store.mapping_version_seq');
+  INSERT INTO account_person_store.principal_version (principal, link_version, link_changed_at)
+    VALUES (p, v, now())
+    ON CONFLICT (principal) DO UPDATE
+      SET link_version = EXCLUDED.link_version, link_changed_at = EXCLUDED.link_changed_at;
+  INSERT INTO account_person_store.link_change_history (principal, op, old_scim_id, new_scim_id, version)
+    VALUES (p, lower(TG_OP), NULL, NEW.scim_id, v);
+  RETURN NULL;
+END $fn$;)SQL";
+
+constexpr const char* kOldTruncateTrigger = R"SQL(
+CREATE OR REPLACE FUNCTION account_person_store.bump_truncated_links() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
+DECLARE v bigint;
+BEGIN
+  v := nextval('account_person_store.mapping_version_seq');
+  WITH bumped AS (
+    UPDATE account_person_store.principal_version SET link_version = v, link_changed_at = now()
+     WHERE link_version > 0 AND principal LIKE
+       (CASE WHEN TG_TABLE_NAME = 'identity_links' THEN 'oidc:%' ELSE 'saml:%' END)
+    RETURNING principal)
+  INSERT INTO account_person_store.link_change_history (principal, op, version)
+    SELECT principal, 'truncate', v FROM bumped ORDER BY principal;
+  RETURN NULL;
+END $fn$;)SQL";
+
+struct RaceResult {
+    std::int64_t other_writer_version{0}; ///< the version the lock holder committed
+    std::int64_t effective_after{0};      ///< the principal's effective version once both finished
+    std::string history_version;          ///< the version the link change's history row carries
+    bool link_write_ok{false};
+};
+
+/// Writer X holds the principal's row lock and has not yet changed anything. The link writer B
+/// starts and blocks on that lock (the test waits until Postgres reports it waiting). X then
+/// commits a hand-set style change, drawing its version AFTER B started. B resumes last. If B drew
+/// its version before it waited, it holds a number LOWER than X's committed one and writes it
+/// over the row: an effective change that does not raise the effective version.
+RaceResult race_with_lock_holder(Fx& fx, const std::string& principal,
+                                 const std::function<bool()>& blocked_writer) {
+    RaceResult out;
+    auto holder = fx.pool.acquire();
+    REQUIRE(holder);
+    const auto sql = [&](const std::string& s) {
+        auto r = pg::exec_params(holder.get(), s.c_str(), std::vector<std::string>{});
+        INFO(s << " -> " << PQerrorMessage(holder.get()));
+        REQUIRE(r.ok());
+        return r;
+    };
+    sql("BEGIN");
+    sql("SELECT 1 FROM account_person_store.principal_version WHERE principal = '" + principal +
+        "' FOR UPDATE");
+    std::thread writer([&] { out.link_write_ok = blocked_writer(); });
+    bool waiting = false;
+    for (int i = 0; i < 100 && !waiting; ++i) {
+        waiting = std::stoi(scalar(fx.pool,
+                                   "SELECT count(*) FROM pg_stat_activity WHERE datname = "
+                                   "current_database() AND wait_event_type = 'Lock'")) >= 1;
+        if (!waiting)
+            std::this_thread::sleep_for(50ms);
+    }
+    REQUIRE(waiting);
+    auto drawn = sql("UPDATE account_person_store.principal_version SET manual_version = "
+                     "nextval('account_person_store.mapping_version_seq'), manual_changed_at = now() "
+                     "WHERE principal = '" + principal + "' RETURNING manual_version");
+    out.other_writer_version = std::stoll(PQgetvalue(drawn.get(), 0, 0));
+    sql("COMMIT");
+    holder = {};
+    writer.join();
+    out.effective_after = fx.root(principal).version;
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("account_person: a link write that waits for the row lock draws its version after it, so "
+          "the version never moves backwards",
+          "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx(db.dsn());
+    const std::string a = fx.scim_id("race-a");
+    const std::string b = fx.scim_id("race-b");
+    const std::string principal = "oidc:i#j";
+    REQUIRE(fx.scim.upsert_link("i", "j", a));
+    const auto before = fx.root(principal).version;
+
+    const auto run = [&] {
+        return race_with_lock_holder(fx, principal, [&] {
+            return static_cast<bool>(fx.scim.upsert_link("i", "j", b));
+        });
+    };
+    const auto r = run();
+    REQUIRE(r.link_write_ok);
+    CHECK(r.other_writer_version > before);
+    // The relink committed AFTER the other writer, so the effective version is above its version.
+    CHECK(r.effective_after > r.other_writer_version);
+    CHECK(fx.root(principal).person_id == scim_person_id(b));
+    // The history row carries the version the link row was given, which is that one.
+    CHECK(std::stoll(history_version_of(fx.pool, principal, "1")) == r.effective_after);
+
+    // Control: with the pre-fix trigger text the same race ends BELOW the other writer's version,
+    // so the effective version does not move: the test above fails on the old trigger.
+    exec(fx.pool, kOldRowTrigger);
+    const std::string c = fx.scim_id("race-c");
+    const auto old = race_with_lock_holder(fx, principal, [&] {
+        return static_cast<bool>(fx.scim.upsert_link("i", "j", c));
+    });
+    REQUIRE(old.link_write_ok);
+    CHECK(old.effective_after == old.other_writer_version);
+}
+
+TEST_CASE("account_person: a TRUNCATE of the link table draws each version under that row's lock",
+          "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx(db.dsn());
+    const std::string a = fx.scim_id("trunc-a");
+    const std::string principal = "oidc:i#j";
+    REQUIRE(fx.scim.upsert_link("i", "j", a));
+
+    const auto truncate = [&] {
+        auto lease = fx.pool.acquire();
+        if (!lease)
+            return false;
+        return pg::exec_params(lease.get(), "TRUNCATE scim_store.identity_links",
+                               std::vector<std::string>{})
+            .ok();
+    };
+    const auto r = race_with_lock_holder(fx, principal, truncate);
+    REQUIRE(r.link_write_ok);
+    CHECK(r.effective_after > r.other_writer_version);
+    CHECK(history_of(fx.pool, principal) == "insert:->" + a + ";truncate:->-");
+    CHECK(std::stoll(history_version_of(fx.pool, principal, "1")) == r.effective_after);
+
+    // Control: the pre-fix statement trigger drew one number before the UPDATE waited.
+    exec(fx.pool, kOldTruncateTrigger);
+    const std::string b = fx.scim_id("trunc-b");
+    REQUIRE(fx.scim.upsert_link("i", "j", b));
+    const auto old = race_with_lock_holder(fx, principal, truncate);
+    REQUIRE(old.link_write_ok);
+    CHECK(old.effective_after == old.other_writer_version);
+}
+
 TEST_CASE("account_person: a repeat of a write that already landed changes nothing",
           "[account_person][pg]") {
     // The recovery a caller is told to follow after an unknown outcome (a lost COMMIT answer):
@@ -1025,15 +1183,35 @@ TEST_CASE("account_person: a repeat of a write that already landed changes nothi
     REQUIRE(clear_repeat.has_value());
     CHECK_FALSE(clear_repeat->changed);
     CHECK(audit_rows(fx.pool, "account_person.cleared") == 1);
-    // A failure that cannot tell whether COMMIT happened is a store fault, never an audit fault.
+    // A statement that failed before any COMMIT was asked for is certain: nothing was changed. It
+    // is a store fault, never an audit fault.
     exec(fx.pool, "ALTER TABLE account_person_store.principal_version RENAME TO pv_gone");
     auto down = fx.store->set_person("bob", "p2", admin_template());
     REQUIRE_FALSE(down.has_value());
-    CHECK(down.error() == MappingWriteError::kStoreUnavailable);
+    CHECK(down.error() == MappingWriteError::kStoreUnavailableNoChange);
     CHECK(mapping_write_refusal_detail(down.error()) ==
-          "refused: store_unavailable outcome_unknown=true");
+          "refused: store_unavailable outcome_unknown=false");
     CHECK(mapping_write_refusal_detail(MappingWriteError::kAuditFailed) ==
           "refused: audit_failed");
+    exec(fx.pool, "ALTER TABLE account_person_store.pv_gone RENAME TO principal_version");
+
+    // A COMMIT that fails after every statement succeeded cannot say whether it took effect, so
+    // the outcome is unknown. A deferred constraint trigger that raises makes COMMIT itself fail.
+    exec(fx.pool,
+         "CREATE FUNCTION account_person_store.fail_at_commit() RETURNS trigger LANGUAGE plpgsql "
+         "AS $f$ BEGIN RAISE EXCEPTION 'injected: the COMMIT is refused'; END $f$");
+    exec(fx.pool,
+         "CREATE CONSTRAINT TRIGGER fail_at_commit AFTER INSERT OR UPDATE ON "
+         "account_person_store.principal_version DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+         "EXECUTE FUNCTION account_person_store.fail_at_commit()");
+    auto lost = fx.store->set_person("bob", "p2", admin_template());
+    REQUIRE_FALSE(lost.has_value());
+    CHECK(lost.error() == MappingWriteError::kStoreUnavailable);
+    CHECK(mapping_write_refusal_detail(lost.error()) ==
+          "refused: store_unavailable outcome_unknown=true");
+    exec(fx.pool, "DROP TRIGGER fail_at_commit ON account_person_store.principal_version");
+    // (Here the COMMIT really did not land; the unknown outcome is about what the store can tell.)
+    CHECK(fx.root("bob").kind == HumanRootKind::kUnmapped);
 }
 
 TEST_CASE("account_person: the audit detail of a set and a clear row has one grammar",
@@ -1097,10 +1275,20 @@ TEST_CASE("account_person: refusal and degrade counters", "[account_person][pg]"
                                {{"op", op}, {"result", result}})
             .value();
     };
-    // Every pre-seeded series reads 0 before anything happened.
-    CHECK(unresolved("read_failed") == 0.0);
-    CHECK(unresolved("ambiguous_link") == 0.0);
-    CHECK(writes("set", "changed") == 0.0);
+    // Every pre-seeded series is PRESENT in the rendered exposition at 0 before anything happened.
+    // The exposition is read (not metrics.counter(), which would create a missing series on demand
+    // and read 0 whether or not set_metrics seeded it), so removing the pre-seed fails this.
+    const std::string exposition = metrics.serialize();
+    const auto series = [&](const std::string& name, const std::string& labels) {
+        return exposition.find(name + "{" + labels + "} 0\n") != std::string::npos;
+    };
+    for (const char* reason : {"read_failed", "ambiguous_link", "too_many_splits", "name_invalid"})
+        CHECK(series(AccountPersonStore::kUnresolvedMetric, std::string("reason=\"") + reason + "\""));
+    for (const char* op : {"set", "clear"})
+        for (const char* result : {"changed", "unchanged", "invalid_principal", "invalid_person",
+                                   "store_unavailable", "audit_failed"})
+            CHECK(series(AccountPersonStore::kWriteMetric,
+                         std::string("op=\"") + op + "\",result=\"" + result + "\""));
 
     CHECK(fx.store->set_person("alice", "p1", admin_template()).has_value());
     CHECK(fx.store->set_person("alice", "p1", admin_template()).has_value());
@@ -1133,7 +1321,8 @@ TEST_CASE("account_person: refusal and degrade counters", "[account_person][pg]"
     REQUIRE(lease);
     const auto roots = fx.store->resolve_on(lease.get(), names);
     CHECK(roots.size() == 2);
-    CHECK(unresolved("read_failed") >= 3.0);
+    // One for the root("kim") read above and one for each of the two names read here.
+    CHECK(unresolved("read_failed") == 3.0);
 }
 
 TEST_CASE("account_person: SAML links version, record history and survive a re-login",
@@ -1189,7 +1378,7 @@ TEST_CASE("account_person: a SAML TRUNCATE writes one history row per SAML princ
     CHECK(scalar(fx.pool, "SELECT count(*) FROM account_person_store.link_change_history "
                           "WHERE op = 'truncate' AND principal NOT LIKE 'saml:%'") == "0");
     CHECK(scalar(fx.pool, "SELECT count(DISTINCT version) FROM "
-                          "account_person_store.link_change_history WHERE op = 'truncate'") == "1");
+                          "account_person_store.link_change_history WHERE op = 'truncate'") == "2");
     CHECK(history_of(fx.pool, "saml:urn:idp:x#one@example.com") ==
           "insert:-" + std::string(">") + a + ";truncate:->-");
     CHECK(history_of(fx.pool, "oidc:https://idp#o1") == "insert:-" + std::string(">") + a);

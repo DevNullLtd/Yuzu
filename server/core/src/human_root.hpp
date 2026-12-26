@@ -55,16 +55,22 @@
 /// can: they are PERMANENT (kUndecidable). Approving through a permanently undecidable comparison
 /// is refused with a non-retryable error, so the request can be rejected instead of waiting for
 /// its 7-day expiry; rejecting is the safe direction and is allowed through it (a transient
-/// kUnknown still refuses a reject, retryably). When one question mixes the two, the permanent
+/// kUnknown of the SUBMITTER comparison still refuses a reject, retryably, because whether the
+/// reviewer is the submitter is then unknown; an excluded root's unreadable mapping bears only on
+/// an approve, so a reject goes through it). When one question mixes the two, the permanent
 /// answer wins: a retry cannot make that comparison decidable, so it is never reported as
-/// retryable. A permanent cause is only ever concluded from the name or from rows that were read;
-/// a failed read is never reported as permanent.
+/// retryable. A permanent cause is concluded only from the name itself (too long, a NUL byte,
+/// too many splits) or from link rows that were actually read; a failed read is never itself the
+/// reason a cause is permanent (a name that is permanent on its own stays permanent whether or
+/// not the read worked).
 ///
 /// THE VERSION. `version` is the effective mapping version: the greatest high-water value among
 /// the sources the resolver consulted for this principal (account_person_store.hpp). Every
 /// effective change takes a fresh value from one sequence, so any change raises it. 0 means no
-/// source has ever recorded anything for this principal. `changed_at_ms` is the database clock
-/// of that greatest value (0 when `version` is 0).
+/// source has ever recorded anything for this principal. A version is drawn only while the
+/// principal's mapping row is locked (account_person_store.hpp), so per principal the version
+/// order is the commit order and a version never moves backwards. `changed_at_ms` is the
+/// database clock of that greatest value (0 when `version` is 0).
 ///
 /// Pure decision code: no I/O here. The resolver that reads the database is
 /// `AccountPersonStore` (account_person_store.hpp).

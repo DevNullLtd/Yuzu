@@ -514,7 +514,135 @@ void rename_mapping_table(Fx& fx, const char* from, const char* to) {
     REQUIRE(r.ok());
 }
 
+/// Makes every COMMIT that touched a mapping row fail (a deferred constraint trigger), so the
+/// statements succeed and only the COMMIT does not: the outcome the store cannot tell.
+void inject_commit_failure(Fx& fx, bool on) {
+    auto lease = fx.h.auth_db.pool().acquire();
+    REQUIRE(lease);
+    const auto run = [&](const char* sql) {
+        auto r = pg::exec_params(lease.get(), sql, std::vector<std::string>{});
+        INFO(sql << " -> " << PQerrorMessage(lease.get()));
+        REQUIRE(r.ok());
+    };
+    if (!on) {
+        run("DROP TRIGGER fail_at_commit ON account_person_store.principal_version");
+        return;
+    }
+    run("CREATE OR REPLACE FUNCTION account_person_store.fail_at_commit() RETURNS trigger "
+        "LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'injected: the COMMIT is refused'; END $f$");
+    run("CREATE CONSTRAINT TRIGGER fail_at_commit AFTER INSERT OR UPDATE ON "
+        "account_person_store.principal_version DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+        "EXECUTE FUNCTION account_person_store.fail_at_commit()");
+}
+
 } // namespace
+
+TEST_CASE("account person routes: a store fault says whether anything can have changed",
+          "[server][routes][account_person][pg]") {
+    Fx fx;
+    fx.h.make_caller_admin(false);
+
+    SECTION("a statement failed before any COMMIT: certain, nothing was changed") {
+        rename_mapping_table(fx, "principal_version", "pv_gone");
+        auto r = fx.set("alice", "p-alice");
+        rename_mapping_table(fx, "pv_gone", "principal_version");
+        REQUIRE(r);
+        INFO(r->body);
+        CHECK(r->status == 503);
+        CHECK(r->body.find("the person mapping store was unavailable; nothing was changed") !=
+              std::string::npos);
+        CHECK(r->body.find("may or may not") == std::string::npos);
+        REQUIRE_FALSE(fx.h.audit_log.empty());
+        CHECK(fx.h.audit_log.back().detail == "refused: store_unavailable outcome_unknown=false");
+    }
+    SECTION("the COMMIT failed: the outcome is unknown and the text says so") {
+        inject_commit_failure(fx, true);
+        auto r = fx.set("alice", "p-alice");
+        inject_commit_failure(fx, false);
+        REQUIRE(r);
+        INFO(r->body);
+        CHECK(r->status == 503);
+        CHECK(r->body.find("may or may not have been applied") != std::string::npos);
+        CHECK(r->body.find("nothing was changed") == std::string::npos);
+        REQUIRE_FALSE(fx.h.audit_log.empty());
+        CHECK(fx.h.audit_log.back().detail == "refused: store_unavailable outcome_unknown=true");
+    }
+}
+
+TEST_CASE("account person MCP twins: redeeming an approval whose person mapping cannot be decided "
+          "or read is refused without consuming the ticket",
+          "[server][mcp][account_person][pg]") {
+    Fx fx;
+    wire_mcp(fx);
+    fx.h.make_caller_admin(false);
+    json args{{"principal", "alice"}, {"person_id", "p-alice"}};
+    const auto minted = mcp_body(fx.h.mcp_call_tool("set_account_person", args));
+    REQUIRE(error_code_of(minted) == mcp::kApprovalRequired);
+    const auto ticket = minted["error"]["data"]["approval_id"].get<std::string>();
+    // The reviewer's name is one two link rows will spell differently. Approved while the
+    // manager still compares raw names, then the real mapping is wired in for the redemption.
+    REQUIRE(fx.h.appr->approve(ticket, "oidc:a#b#c", "").has_value());
+    fx.h.appr->set_human_root_resolver(&*fx.people);
+    json recall = args;
+    recall["approval_id"] = ticket;
+    const auto untouched = [&] {
+        const auto row = fx.h.appr->get(ticket);
+        REQUIRE(row.has_value());
+        CHECK(row->status == "approved");
+        CHECK(row->consumed_at == 0);
+        CHECK(fx.root("alice").kind == HumanRootKind::kUnmapped);
+    };
+
+    // Unreadable mapping (transient): the retryable store error, not the permanent refusal.
+    rename_mapping_table(fx, "principal_version", "pv_gone");
+    const auto transient = mcp_body(fx.h.mcp_call_tool("set_account_person", recall));
+    rename_mapping_table(fx, "pv_gone", "principal_version");
+    INFO(transient.dump());
+    CHECK(error_code_of(transient) == mcp::kInternalError);
+    CHECK(transient["error"]["message"] == "approval store temporarily unavailable");
+    CHECK(transient["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
+    untouched();
+
+    const auto one = fx.scim->create_resource("amb-one");
+    const auto two = fx.scim->create_resource("amb-two");
+    REQUIRE(one.has_value());
+    REQUIRE(two.has_value());
+    REQUIRE(fx.scim->upsert_link("a", "b#c", one->scim_id));
+    REQUIRE(fx.scim->upsert_link("a#b", "c", two->scim_id));
+
+    const auto refused = mcp_body(fx.h.mcp_call_tool("set_account_person", recall));
+    INFO(refused.dump());
+    CHECK(error_code_of(refused) == mcp::kPermissionDenied);
+    CHECK(mcp::kPermissionDenied == -32003);
+    CHECK(refused["error"]["message"] ==
+          "approval cannot be redeemed: the person mapping behind it can never be decided");
+    REQUIRE(refused["error"]["data"].contains("retry_after_ms"));
+    CHECK(refused["error"]["data"]["retry_after_ms"].is_null());
+    const auto remediation = refused["error"]["data"]["remediation"].get<std::string>();
+    CHECK(remediation.find("NOT consumed") != std::string::npos);
+    CHECK(remediation.find("Do not submit a new request until that is corrected") !=
+          std::string::npos);
+    CHECK(remediation.find("correct the account links") != std::string::npos);
+    untouched();
+
+    // A name is the cause: no link edit fixes it, so the text must not send anyone to one.
+    fx.h.appr->set_human_root_resolver(nullptr);
+    json other{{"principal", "carol"}, {"person_id", "p-carol"}};
+    const auto second = mcp_body(fx.h.mcp_call_tool("set_account_person", other));
+    REQUIRE(error_code_of(second) == mcp::kApprovalRequired);
+    const auto second_ticket = second["error"]["data"]["approval_id"].get<std::string>();
+    REQUIRE(fx.h.appr->approve(second_ticket, "oidc:" + std::string(3000, 'q') + "#s", "")
+                .has_value());
+    fx.h.appr->set_human_root_resolver(&*fx.people);
+    other["approval_id"] = second_ticket;
+    const auto by_name = mcp_body(fx.h.mcp_call_tool("set_account_person", other));
+    INFO(by_name.dump());
+    CHECK(error_code_of(by_name) == mcp::kPermissionDenied);
+    const auto name_remediation = by_name["error"]["data"]["remediation"].get<std::string>();
+    CHECK(name_remediation.find("no account link edit changes that") != std::string::npos);
+    CHECK(name_remediation.find("correct the account links") == std::string::npos);
+    fx.h.appr->set_human_root_resolver(nullptr);
+}
 
 TEST_CASE("account person MCP twins: a supervised write needs an approval ticket and a read-only "
           "tier is refused",
@@ -541,7 +669,7 @@ TEST_CASE("account person MCP twins: a supervised write needs an approval ticket
             "set_account_person", json{{"principal", "alice"}, {"person_id", "p-alice"}}));
         INFO(ro.dump());
         REQUIRE(ro.contains("error"));
-        CHECK(error_code_of(ro) != mcp::kApprovalRequired);
+        CHECK(error_code_of(ro) == mcp::kTierDenied);
         CHECK(fx.root("alice").kind == HumanRootKind::kUnmapped);
         // ... and may still read: the list is a Security:Read pair.
         const auto list = mcp_result(fx.h.mcp_call_tool("list_account_persons", json::object()));
@@ -615,13 +743,30 @@ TEST_CASE("account person MCP twins: a refused audit row and a store fault have 
         CHECK(again.contains("error"));
         CHECK(fx.root("alice").kind == HumanRootKind::kUnmapped);
     }
-    SECTION("the mapping store is down: the outcome is unknown and the text says so") {
+    SECTION("a statement failed before any COMMIT: certain, nothing changed") {
         const std::string ticket = fx.h.mcp_mint_and_approve("set_account_person", args);
         rename_mapping_table(fx, "principal_version", "pv_gone");
         json recall = args;
         recall["approval_id"] = ticket;
         const auto r = mcp_body(fx.h.mcp_call_tool("set_account_person", recall));
         rename_mapping_table(fx, "pv_gone", "principal_version");
+        INFO(r.dump());
+        REQUIRE(r.contains("error"));
+        CHECK(error_code_of(r) == mcp::kInternalError);
+        const auto text = r.dump();
+        CHECK(text.find("the person mapping store was unavailable; nothing was changed") !=
+              std::string::npos);
+        CHECK(text.find("may or may not") == std::string::npos);
+        CHECK(text.find("new approval is needed") != std::string::npos);
+        CHECK(text.find("retry_after_ms") != std::string::npos);
+    }
+    SECTION("the COMMIT failed: the outcome is unknown and the text says so") {
+        const std::string ticket = fx.h.mcp_mint_and_approve("set_account_person", args);
+        inject_commit_failure(fx, true);
+        json recall = args;
+        recall["approval_id"] = ticket;
+        const auto r = mcp_body(fx.h.mcp_call_tool("set_account_person", recall));
+        inject_commit_failure(fx, false);
         INFO(r.dump());
         REQUIRE(r.contains("error"));
         CHECK(error_code_of(r) == mcp::kInternalError);

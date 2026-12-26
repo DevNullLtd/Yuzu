@@ -373,8 +373,10 @@ inline constexpr const char* kBoundRequestRequiredMessage =
 
 /// What one review decision learned about the person mapping, for the caller's audit row
 /// (four-eyes P3). `undecidable_cause` is a closed `unresolved_cause_name` token, set only when a
-/// REJECT went ahead through a comparison that is permanently undecidable (rejecting is the safe
-/// direction); empty otherwise, so a decision made on a decided mapping adds nothing.
+/// comparison is permanently undecidable: on a REJECT that went ahead through it (rejecting is
+/// the safe direction), and on an APPROVE that was refused for it (so the caller can word its
+/// remediation for the cause: a link can be corrected, a name cannot). Empty otherwise, so a
+/// decision made on a decided mapping adds nothing.
 struct ReviewDecisionNote {
     std::string undecidable_cause;
 };
@@ -592,6 +594,9 @@ struct ConsumeError {
     /// precondition) — those never reached the binding check, so there is
     /// nothing masked to flag.
     bool binding_check_unevaluated = false;
+    /// With `kMappingUndecidable` only: the closed cause token (`unresolved_cause_name`), so a
+    /// surface can tell a link an administrator can correct from a name no edit fixes.
+    std::string mapping_cause{};
 };
 
 /// One `kPrecondition` denial, handed to the observer installed with
@@ -653,7 +658,8 @@ public:
     };
     static constexpr PersonMappingRefusal kPersonMappingRefusals[] = {
         {"approve", "unreadable"}, {"approve", "undecidable"}, {"reject", "unreadable"},
-        {"redeem", "unreadable"},  {"redeem", "undecidable"},  {"cover", "unreadable"}};
+        {"redeem", "unreadable"},  {"redeem", "undecidable"},  {"cover", "unreadable"},
+        {"cover", "undecidable"}};
 
     /// Four-eyes P3: the resolver every "is this reviewer the same human" decision goes through
     /// (approve, reject, the redemption re-check, and the dashboard through
@@ -940,13 +946,20 @@ public:
     /// is refused learns nothing about WHICH condition failed. An empty argument or an origin that
     /// names no concrete surface is `false` too. A store failure is an error, never `false`, so the
     /// caller can answer it as it answers any other store fault on the lookup (fail closed, retry).
+    /// A reviewer or submitter name that can NEVER be compared (human_root.hpp: an ambiguous link,
+    /// too many '#' splits, an invalid name) is also `false`, but it is counted
+    /// (`kPersonMappingRefusedMetric{op="cover",reason="undecidable"}`), logged throttled, and its
+    /// closed cause token (`unresolved_cause_name`) is written to `*refusal_cause` when the caller
+    /// passes one, for its server-side audit row only; the answer to the client is unchanged.
+    /// `*refusal_cause` is untouched for every other answer.
     /// Two production callers: the MCP C8 cover arm, and the file search job runner's cover
     /// (`file_search_job_approval_covers`, for a job's tick: owner ruling 2026-12-07); a third
     /// caller is a security decision (the #1398 routed row).
     [[nodiscard]] std::expected<bool, StoreReadError>
     covers_continuation(const std::string& id, const std::string& principal,
                         ApprovalOrigin expected_origin, const std::string& definition_id,
-                        const std::string& scope_expression) const;
+                        const std::string& scope_expression,
+                        std::string* refusal_cause = nullptr) const;
 
     /// The schedule-origin retire (#6096): settle the approved or rejected tickets `ids` of
     /// `schedule_id` once the ScheduleRunner has settled an occurrence, so a scheduled

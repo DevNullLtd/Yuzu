@@ -102,7 +102,7 @@ const std::vector<pg::PgMigration>& migrations() {
 
          // The row trigger: bump the link high-water of every identity the row names (the old
          // and the new one of an UPDATE), ascending, so two writers lock in one order, and write
-         // one history row per bumped identity with the SAME version. An UPDATE that keeps the
+         // one history row per bumped identity carrying the version that identity's row was given. An UPDATE that keeps the
          // identity and the resource (a re-login's upsert) is not a change and writes nothing.
          // The history row of an identity holds the scim id it had before (old) and has after
          // (new) the statement: an UPDATE that moves the row to another identity gives the old
@@ -128,15 +128,23 @@ const std::vector<pg::PgMigration>& migrations() {
          "  END IF; "
          "  FOR p IN SELECT x FROM unnest(ARRAY[p_old, p_new]) AS x WHERE x IS NOT NULL "
          "           GROUP BY x ORDER BY x LOOP "
-         "    v := nextval('account_person_store.mapping_version_seq'); "
          "    o := CASE WHEN p = p_old THEN s_old END; "
          "    n := CASE WHEN p = p_new THEN s_new END; "
+         // The version is drawn UNDER THE ROW LOCK, never before it: in ON CONFLICT DO UPDATE the
+         // SET expressions are evaluated after the conflicting row is locked (a writer that has to
+         // wait for the lock draws its number only once it holds it), so the order the versions
+         // are drawn in is the order the changes commit in, per principal, and a version never
+         // moves backwards. (The VALUES draw is used only when the row does not exist yet; a
+         // writer that then loses the insert race to another one takes the DO UPDATE arm and
+         // draws again, leaving a harmless gap.) The value written is read back with RETURNING
+         // and is the one the history row carries.
          "    INSERT INTO account_person_store.principal_version "
          "        (principal, link_version, link_changed_at) "
-         "      VALUES (p, v, now()) "
+         "      VALUES (p, nextval('account_person_store.mapping_version_seq'), now()) "
          "      ON CONFLICT (principal) DO UPDATE "
-         "        SET link_version = EXCLUDED.link_version, "
-         "            link_changed_at = EXCLUDED.link_changed_at; "
+         "        SET link_version = nextval('account_person_store.mapping_version_seq'), "
+         "            link_changed_at = now() "
+         "      RETURNING link_version INTO v; "
          "    INSERT INTO account_person_store.link_change_history "
          "        (principal, op, old_scim_id, new_scim_id, version) "
          "      VALUES (p, lower(TG_OP), o, n, v); "
@@ -146,20 +154,21 @@ const std::vector<pg::PgMigration>& migrations() {
 
          // The statement trigger on TRUNCATE: every principal that ever had a link of that kind
          // gets a new link high-water (a TRUNCATE names no rows) and one 'truncate' history row
-         // with that same version.
+         // carrying the version that principal's row was given. Each row draws its own number in
+         // the SET, which runs after that row is locked (see the row trigger: the version is
+         // drawn under the row lock), and RETURNING feeds the history row in the same statement.
          "CREATE FUNCTION account_person_store.bump_truncated_links() RETURNS trigger "
          "LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$ "
-         "DECLARE v bigint; "
          "BEGIN "
-         "  v := nextval('account_person_store.mapping_version_seq'); "
          "  WITH bumped AS ("
          "    UPDATE account_person_store.principal_version "
-         "       SET link_version = v, link_changed_at = now() "
+         "       SET link_version = nextval('account_person_store.mapping_version_seq'), "
+         "           link_changed_at = now() "
          "     WHERE link_version > 0 AND principal LIKE "
          "       (CASE WHEN TG_TABLE_NAME = 'identity_links' THEN 'oidc:%' ELSE 'saml:%' END) "
-         "    RETURNING principal) "
+         "    RETURNING principal, link_version) "
          "  INSERT INTO account_person_store.link_change_history (principal, op, version) "
-         "    SELECT principal, 'truncate', v FROM bumped ORDER BY principal; "
+         "    SELECT principal, 'truncate', link_version FROM bumped ORDER BY principal; "
          "  RETURN NULL; "
          "END $fn$;"
 
@@ -552,14 +561,20 @@ AccountPersonStore::AccountPersonStore(pg::PgPool& pool, AuditStore* audit)
         // The runner has already logged the statement and its error (PgMigrationRunner: ...). The
         // usual causes: a lock wait that timed out (the pool's lock_timeout, 10 s unless the
         // operator set one) because another transaction holds a lock on the two scim_store link
-        // tables, which the migration attaches triggers to; or the scim_store schema is absent.
+        // tables, which the migration attaches triggers to; or the scim_store schema is absent; or a
+        // recorded migration hash differs from this build's (a database made by an earlier
+        // unreleased build of this store: the runner refuses it and logs the drift line).
         // The migration is one transaction, so a failed attempt leaves nothing half applied.
         open_error_ =
             "schema migration failed: the PgMigrationRunner error line just above names the "
             "cause. If it is a lock timeout, another transaction holds a lock on "
             "scim_store.identity_links or scim_store.saml_identity_links: let it finish and start "
-            "the server again (nothing was half applied); otherwise the scim_store schema must "
-            "exist first";
+            "the server again (nothing was half applied). If it says a recorded migration differs "
+            "from this build (a hash mismatch), the database was built by an earlier unreleased "
+            "build of this store and must be recreated, not migrated: see docs/user-manual/"
+            "upgrading.md, \"Behaviour change: a Postgres store refuses to open when its recorded "
+            "migration differs from this build\". Otherwise the scim_store schema must exist "
+            "first";
         spdlog::error("AccountPersonStore: {}", open_error_);
         return;
     }
@@ -613,7 +628,8 @@ std::optional<std::string> AccountPersonStore::missing_link_machinery(PGconn* co
     if (missing.empty())
         return std::nullopt;
     return "the account-to-person link machinery is missing, or a link trigger is not ENABLE "
-           "ALWAYS (" + missing + "); account-to-person versions and history would miss link changes";
+           "ALWAYS (" + missing + "); account-to-person versions and history would miss link "
+           "changes; see docs/user-manual/server-admin.md, Account-to-person store: link triggers";
 }
 
 std::vector<HumanRoot> AccountPersonStore::resolve(std::span<const std::string> principals) const {
@@ -680,8 +696,9 @@ void AccountPersonStore::set_metrics(yuzu::MetricsRegistry* metrics) {
     metrics_->describe(kWriteMetric,
                        "Account-to-person mapping writes (the set and clear calls of REST and "
                        "MCP) by op and result: changed, unchanged (a no-op), invalid_principal, "
-                       "invalid_person, store_unavailable (the outcome is unknown), audit_failed "
-                       "(nothing changed).",
+                       "invalid_person, store_unavailable (nothing changed when the failure came "
+                       "before the COMMIT; the outcome is unknown when the COMMIT was not "
+                       "acknowledged), audit_failed (nothing changed).",
                        "counter");
     for (const auto op : kWriteOps)
         for (const auto result : kWriteResults)
@@ -728,17 +745,17 @@ AccountPersonStore::read_versions_in_txn(PGconn* conn,
 std::expected<MappingWriteOutcome, MappingWriteError>
 AccountPersonStore::set_person(const std::string& principal, const std::string& person_id,
                                const AuditEvent& audit_template) {
-    const auto result = is_valid_person_id(person_id)
-                            ? write_person(principal, person_id, audit_template)
-                            : std::expected<MappingWriteOutcome, MappingWriteError>(
-                                  std::unexpected(MappingWriteError::kInvalidPerson));
+    auto result = is_valid_person_id(person_id)
+                      ? write_person(principal, person_id, audit_template)
+                      : std::expected<MappingWriteOutcome, MappingWriteError>(
+                            std::unexpected(MappingWriteError::kInvalidPerson));
     count_write("set", result);
     return result;
 }
 
 std::expected<MappingWriteOutcome, MappingWriteError>
 AccountPersonStore::clear_person(const std::string& principal, const AuditEvent& audit_template) {
-    const auto result = write_person(principal, std::nullopt, audit_template);
+    auto result = write_person(principal, std::nullopt, audit_template);
     count_write("clear", result);
     return result;
 }
@@ -749,8 +766,9 @@ AccountPersonStore::write_person(const std::string& principal,
                                  const AuditEvent& audit_template) {
     if (!is_mappable_principal(principal))
         return std::unexpected(MappingWriteError::kInvalidPrincipal);
+    // No transaction was ever begun: certain, nothing was changed.
     if (!open_)
-        return std::unexpected(MappingWriteError::kStoreUnavailable);
+        return std::unexpected(MappingWriteError::kStoreUnavailableNoChange);
     if (audit_ == nullptr) {
         spdlog::error("AccountPersonStore: no audit store, so a mapping change cannot be "
                       "recorded and is refused");
@@ -758,6 +776,10 @@ AccountPersonStore::write_person(const std::string& principal,
     }
     MappingWriteOutcome out;
     bool audit_failed = false;
+    // True only when the callback finished every statement and asked for the COMMIT. A failure
+    // with this still false happened before any COMMIT was sent (no connection, BEGIN, a
+    // statement), so the transaction was rolled back and the answer is certain.
+    bool asked_to_commit = false;
     std::string error;
     const bool committed = pool_.with_txn_for(kWriteTimeout, [&](PGconn* c) {
         if (!exec_ok(c, "SET LOCAL lock_timeout = '2s'") ||
@@ -766,7 +788,8 @@ AccountPersonStore::write_person(const std::string& principal,
             return false;
         }
         // Make sure the row exists, then lock it FOR UPDATE: the lock every mapping writer takes
-        // and the in-transaction reader's FOR SHARE waits on.
+        // and the in-transaction reader's FOR SHARE waits on. The version below is drawn only
+        // after this lock is held, so it never moves backwards (see the link trigger).
         auto ins = pg::exec_params(c,
                                    "INSERT INTO account_person_store.principal_version (principal) "
                                    "VALUES ($1) ON CONFLICT (principal) DO NOTHING",
@@ -814,8 +837,10 @@ AccountPersonStore::write_person(const std::string& principal,
             return false;
         }
         out.root = std::move((*root)[0].root);
-        if (!out.changed)
+        if (!out.changed) {
+            asked_to_commit = true;
             return true;
+        }
         AuditEvent ev = audit_template;
         ev.action = person_id ? kSetAction : kClearAction;
         ev.result = "success";
@@ -831,21 +856,27 @@ AccountPersonStore::write_person(const std::string& principal,
             audit_failed = true;
             return false;
         }
+        asked_to_commit = true;
         return true;
     });
     if (!committed) {
         if (audit_failed)
             return std::unexpected(MappingWriteError::kAuditFailed);
+        // Certain (nothing was changed) when no COMMIT was ever asked for; unknown otherwise.
+        const bool outcome_unknown = asked_to_commit;
         if (warn_throttle().should_warn("write"))
-            spdlog::warn("AccountPersonStore: mapping write failed ({}); the outcome is unknown "
-                         "(repeats of this line are logged at most once a minute)",
-                         error.empty() ? std::string("no connection or the COMMIT was not "
-                                                     "acknowledged")
-                                       : error);
+            spdlog::warn("AccountPersonStore: mapping write failed ({}); {} (repeats of this line "
+                         "are logged at most once a minute)",
+                         error.empty() ? std::string(outcome_unknown
+                                                         ? "the COMMIT was not acknowledged"
+                                                         : "no connection")
+                                       : error,
+                         outcome_unknown ? "the outcome is unknown" : "nothing was changed");
         else
             spdlog::debug("AccountPersonStore: mapping write failed ({})",
                           error.empty() ? std::string("no connection") : error);
-        return std::unexpected(MappingWriteError::kStoreUnavailable);
+        return std::unexpected(outcome_unknown ? MappingWriteError::kStoreUnavailable
+                                               : MappingWriteError::kStoreUnavailableNoChange);
     }
     if (out.changed)
         audit_->count_committed("success");

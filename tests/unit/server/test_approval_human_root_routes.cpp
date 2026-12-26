@@ -364,8 +364,10 @@ TEST_CASE("human root routes: an approve against a permanently undecidable submi
     // No retry hint: nothing a client waits for can change this, so a null retry_after_ms.
     REQUIRE(body.contains("error"));
     CHECK(body["error"]["retry_after_ms"].is_null());
-    CHECK(body["error"]["remediation"].get<std::string>().find("NOT clear on retry") !=
-          std::string::npos);
+    const auto remediation = body["error"]["remediation"].get<std::string>();
+    CHECK(remediation.find("NOT clear on retry") != std::string::npos);
+    // An ambiguous link is something an administrator can correct.
+    CHECK(remediation.find("correct the account links") != std::string::npos);
     CHECK(fx.status_of(id) == "pending");
     CHECK(fx.audit_results.back() == "denied");
     CHECK(fx.audit_details.back() == "person_mapping_undecidable");
@@ -433,6 +435,11 @@ TEST_CASE("human root routes: an unreadable mapping stays retryable for both ver
     REQUIRE(a);
     CHECK(a->status == 409);
     CHECK(error_of(a) == kPersonMappingUndecidableMessage);
+    // A name is the cause: no link edit can fix it, so the remediation must not send anyone to one.
+    const auto name_body = nlohmann::json::parse(a->body, nullptr, false);
+    const auto name_remediation = name_body["error"]["remediation"].get<std::string>();
+    CHECK(name_remediation.find("no account link edit changes that") != std::string::npos);
+    CHECK(name_remediation.find("correct the account links") == std::string::npos);
     exec(fx.mgr.pool(), "ALTER TABLE account_person_store.pv_gone RENAME TO principal_version");
     CHECK(fx.status_of(id) == "pending");
 }
@@ -617,9 +624,15 @@ TEST_CASE("human root routes: the continuation cover asks the person mapping, no
     const std::string huge = "oidc:" + std::string(3000, 'q') + "#s";
     exec(fx.mgr.pool(), "UPDATE approval_manager.approvals SET reviewed_by = '" + huge +
                             "' WHERE id = '" + id + "'");
-    auto perm = covers();
+    std::string cause;
+    auto perm = fx.mgr->covers_continuation(id, "alice5", ApprovalOrigin::kMcp, kCoverDef,
+                                            kCoverScp, &cause);
     REQUIRE(perm.has_value());
     CHECK_FALSE(*perm);
+    // A plain refusal to the caller, but counted and named for the server-side audit row.
+    CHECK(cause == "name_invalid");
+    CHECK(refused(metrics, "cover", "undecidable") == 1.0);
+    CHECK(refused(metrics, "cover", "unreadable") == 1.0);
 }
 
 TEST_CASE("human root routes: the continuation cover runs on a size-1 pool",

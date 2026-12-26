@@ -92,6 +92,12 @@ void write_error(httplib::Response& res, MappingWriteError e) {
                    "read GET /api/v1/account-persons to confirm, then repeat the request if the "
                    "change is not there; repeating a call that already landed changes nothing");
         return;
+    case MappingWriteError::kStoreUnavailableNoChange:
+        // Certain: no COMMIT was asked for (no connection, or a statement failed), so the
+        // transaction was rolled back and nothing was changed.
+        rest_error(res, 503, "the person mapping store was unavailable; nothing was changed",
+                   true, "retry the request once the store is available");
+        return;
     case MappingWriteError::kAuditFailed:
         // Certain: the audit row is written inside the transaction, and a failed row rolls the
         // change back before any COMMIT is sent.

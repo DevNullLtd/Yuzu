@@ -456,6 +456,8 @@ struct IntegrityFault {
     bool undecidable{false};
     /// The person mapping could not be read (transient): counted as a person-mapping refusal.
     bool mapping_unreadable{false};
+    /// With `undecidable` only: the closed cause token (`unresolved_cause_name`).
+    std::string mapping_cause{};
 };
 // The request half of the integrity check, shared by redemption (digest only) and
 // approve() (digest AND readability, so a reviewer is never asked to approve a request
@@ -503,9 +505,11 @@ std::optional<IntegrityFault> approval_integrity_fault(const Approval& a,
     if (match.submitter == RootMatch::kUndecidable || match.excluded == RootMatch::kUndecidable) {
         const auto cause = match.submitter == RootMatch::kUndecidable ? match.submitter_cause
                                                                       : match.excluded_cause;
-        return IntegrityFault{std::string("person mapping can never be decided (") +
-                                  std::string(unresolved_cause_name(cause)) + ")",
-                              /*unevaluated=*/false, /*undecidable=*/true};
+        IntegrityFault fault{std::string("person mapping can never be decided (") +
+                                 std::string(unresolved_cause_name(cause)) + ")",
+                             /*unevaluated=*/false, /*undecidable=*/true};
+        fault.mapping_cause = std::string(unresolved_cause_name(cause));
+        return fault;
     }
     // A mapping that could not be read decided nothing: refused as a store error, like a
     // digest that could not be computed, never redeemed.
@@ -1485,8 +1489,10 @@ ApprovalManager::consume_core(PGconn* held, const std::string& id, const std::st
                           redact_id(id));
         if (fault->undecidable) {
             count_person_mapping_refusal("redeem", "undecidable");
-            return ConsumeError{ConsumeFailure::kMappingUndecidable,
-                                kPersonMappingUndecidableMessage};
+            ConsumeError refusal{ConsumeFailure::kMappingUndecidable,
+                                 kPersonMappingUndecidableMessage};
+            refusal.mapping_cause = fault->mapping_cause;
+            return refusal;
         }
         if (fault->mapping_unreadable)
             count_person_mapping_refusal("redeem", "unreadable");
@@ -1520,6 +1526,12 @@ ApprovalManager::consume_core(PGconn* held, const std::string& id, const std::st
     // computed is the exception: a store error, see integrity_refusal). The cause goes to the
     // server log. A digest that could not be COMPUTED decided nothing, so it is a store
     // error flagged `binding_check_unevaluated`, like a failed read.
+    //
+    // kMappingUndecidable is a SECOND exception to the uniform message: a permanently undecidable
+    // person mapping is refused as its own kind, with its own non-retryable text, because the
+    // caller must not retry it or write the ticket off as spent. It is reached only AFTER the
+    // origin and submitter checks above passed, so a caller who does not hold the ticket still
+    // reads the uniform refusal and learns nothing about the mapping.
     const auto check_examined = [&](const Approval& a) -> std::optional<ConsumeError> {
         if (!origin_redeemable_as(a.origin, expected))
             return ConsumeError{ConsumeFailure::kForeignOrigin, kNotConsumableMessage};
@@ -1889,7 +1901,8 @@ std::expected<bool, StoreReadError>
 ApprovalManager::covers_continuation(const std::string& id, const std::string& principal,
                                      ApprovalOrigin expected_origin,
                                      const std::string& definition_id,
-                                     const std::string& scope_expression) const {
+                                     const std::string& scope_expression,
+                                     std::string* refusal_cause) const {
     if (!open_)
         return std::unexpected(StoreReadError{"database not open"});
     // Nothing to ask is a refusal, not a fault. An origin that names no concrete surface can match
@@ -1947,22 +1960,40 @@ ApprovalManager::covers_continuation(const std::string& id, const std::string& p
     // an account the mapping places on the submitter's person was never a second person, so it
     // covers nothing, even when the mapping was set after the ticket was spent. kSame and a
     // permanent kUndecidable are plain refusals (nothing to retry, and the caller learns nothing
-    // about which condition failed); a mapping that could not be read decided nothing, so it is a
-    // store fault the caller answers closed and retries, never a cover.
+    // about which condition failed; the undecidable one is counted, logged throttled and handed
+    // back as a closed cause token for the caller's server-side audit row); a mapping that could
+    // not be read decided nothing, so it is a store fault the caller answers closed and retries,
+    // never a cover.
     const auto match = review_roots(*human_root_resolver_, /*held=*/nullptr, reviewer, principal,
                                     std::vector<std::string>{});
     if (match.submitter == RootMatch::kUnknown) {
         count_person_mapping_refusal("cover", "unreadable");
         static RefusalLogThrottle cover_throttle;
         if (cover_throttle.should_warn(redact_id(id)))
-            spdlog::warn("ApprovalManager::covers_continuation: the person mapping for {} could "
+            spdlog::warn("ApprovalManager continuation cover: the person mapping for {} could "
                          "not be read; refusing the cover",
                          redact_id(id));
         else
-            spdlog::debug("ApprovalManager::covers_continuation: the person mapping for {} still "
+            spdlog::debug("ApprovalManager continuation cover: the person mapping for {} still "
                           "could not be read",
                           redact_id(id));
         return std::unexpected(StoreReadError{"person mapping could not be read", {}});
+    }
+    if (match.submitter == RootMatch::kUndecidable) {
+        const std::string cause{unresolved_cause_name(match.submitter_cause)};
+        count_person_mapping_refusal("cover", "undecidable");
+        static RefusalLogThrottle undecidable_throttle;
+        if (undecidable_throttle.should_warn(redact_id(id)))
+            spdlog::warn("ApprovalManager continuation cover: the person mapping for {} can "
+                         "never be decided ({}); refusing the cover",
+                         redact_id(id), cause);
+        else
+            spdlog::debug("ApprovalManager continuation cover: the person mapping for {} still "
+                          "can never be decided",
+                          redact_id(id));
+        if (refusal_cause != nullptr)
+            *refusal_cause = cause;
+        return false;
     }
     return match.submitter == RootMatch::kDifferent;
 }
@@ -2076,29 +2107,55 @@ std::expected<void, std::string> ApprovalManager::set_review_status(const std::s
     if (match.submitter == RootMatch::kSame)
         return std::unexpected("reviewer cannot be the same as the submitter");
     const bool approving = status == "approved";
+    // The four refusal lines below repeat for as long as a caller retries a ticket, so each is
+    // throttled per (line, ticket) like the other repeated refusal lines: one warn per minute,
+    // repeats at debug. The counter and the caller's audit row are never throttled.
+    static RefusalLogThrottle review_refusal_throttle;
+    const auto warn_now = [&](const char* line) {
+        return review_refusal_throttle.should_warn(std::string(line) + ":" + redact_id(id));
+    };
     if (approving && (match.submitter == RootMatch::kUndecidable ||
                       match.excluded == RootMatch::kUndecidable)) {
-        spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} can never be "
-                     "decided ({}); refusing the approval",
-                     redact_id(id),
-                     unresolved_cause_name(match.submitter == RootMatch::kUndecidable
-                                               ? match.submitter_cause
-                                               : match.excluded_cause));
+        const auto cause_name = unresolved_cause_name(match.submitter == RootMatch::kUndecidable
+                                                          ? match.submitter_cause
+                                                          : match.excluded_cause);
+        if (warn_now("approve_undecidable"))
+            spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} can never "
+                         "be decided ({}); refusing the approval",
+                         redact_id(id), cause_name);
+        else
+            spdlog::debug("ApprovalManager::set_review_status: the person mapping for {} still "
+                          "can never be decided; refusing the approval",
+                          redact_id(id));
         count_person_mapping_refusal("approve", "undecidable");
+        // The cause rides back to the caller so it can word its remediation for the right cause
+        // (a name no link edit can fix is not told to edit links); the ticket is unchanged.
+        if (note != nullptr)
+            note->undecidable_cause = std::string(cause_name);
         return std::unexpected(std::string{kPersonMappingUndecidableMessage});
     }
     std::string undecidable_cause;
     if (match.submitter == RootMatch::kUndecidable) {
         // A reject only (an approve returned above): it proceeds.
         undecidable_cause = std::string(unresolved_cause_name(match.submitter_cause));
-        spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} can never be "
-                     "decided ({}); the rejection proceeds",
-                     redact_id(id), undecidable_cause);
+        if (warn_now("reject_undecidable"))
+            spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} can never "
+                         "be decided ({}); the rejection proceeds",
+                         redact_id(id), undecidable_cause);
+        else
+            spdlog::debug("ApprovalManager::set_review_status: the person mapping for {} still "
+                          "can never be decided; the rejection proceeds",
+                          redact_id(id));
     }
     if (match.submitter == RootMatch::kUnknown) {
-        spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} could not "
-                     "be read; refusing the review",
-                     redact_id(id));
+        if (warn_now("submitter_unreadable"))
+            spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} could not "
+                         "be read; refusing the review",
+                         redact_id(id));
+        else
+            spdlog::debug("ApprovalManager::set_review_status: the person mapping for {} still "
+                          "could not be read; refusing the review",
+                          redact_id(id));
         count_person_mapping_refusal(approving ? "approve" : "reject", "unreadable");
         return std::unexpected(std::string{kPersonMappingUnreadableMessage});
     }
@@ -2113,9 +2170,14 @@ std::expected<void, std::string> ApprovalManager::set_review_status(const std::s
         if (match.excluded == RootMatch::kSame)
             return std::unexpected(std::string{kExcludedReviewerMessage});
         if (match.excluded == RootMatch::kUnknown) {
-            spdlog::warn("ApprovalManager::set_review_status: the person mapping of an "
-                         "excluded root of {} could not be read; refusing the approval",
-                         redact_id(id));
+            if (warn_now("excluded_unreadable"))
+                spdlog::warn("ApprovalManager::set_review_status: the person mapping of an "
+                             "excluded root of {} could not be read; refusing the approval",
+                             redact_id(id));
+            else
+                spdlog::debug("ApprovalManager::set_review_status: the person mapping of an "
+                              "excluded root of {} still could not be read; refusing the approval",
+                              redact_id(id));
             count_person_mapping_refusal("approve", "unreadable");
             return std::unexpected(std::string{kPersonMappingUnreadableMessage});
         }

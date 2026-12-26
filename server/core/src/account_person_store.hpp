@@ -27,7 +27,15 @@
 ///     read from the `account_person.set` and `account_person.cleared` audit rows, whose detail
 ///     records the person and the previous one.
 ///   - `mapping_version_seq`: the ONE sequence every version is drawn from (never reused, no
-///     cycle), so any effective change strictly raises the effective version.
+///     cycle), so any effective change strictly raises the effective version. THE RULE: a version
+///     is drawn only while the principal's `principal_version` row is locked (the link trigger
+///     draws it in the `SET` of its `ON CONFLICT DO UPDATE`, which runs after the row lock; the
+///     hand-set writer draws it in an UPDATE after `SELECT ... FOR UPDATE`), never before the
+///     lock wait. So per principal the order versions are drawn in is the order the changes
+///     commit in, and a version never moves backwards. A number drawn before a wait would let a
+///     writer that waited behind a later-drawn, earlier-committed change overwrite it with a
+///     LOWER one, and a reader that had seen the higher one would then see no change. (Across
+///     DIFFERENT principals the order of versions carries no meaning.)
 ///   - the link triggers: migration v1 creates the trigger functions and attaches them to
 ///     `scim_store.identity_links` and `scim_store.saml_identity_links` (owner ruling
 ///     2026-12-25: this store owns them; the SCIM store's code and migrations are unchanged), and
@@ -89,10 +97,14 @@
 /// upsert the row (which locks it), write the audit row on the same connection
 /// (`AuditStore::log_in_txn`), commit. A failed audit row rolls the change back
 /// (`kAuditFailed`: certain, nothing changed, because no COMMIT was sent). Any other failure is
-/// `kStoreUnavailable`, whose outcome is UNKNOWN: `PgPool::with_txn_for` answers false both for a
-/// statement that failed (rolled back) and for a COMMIT whose answer was lost, and a lost COMMIT
-/// may have taken effect, so no surface says "nothing was changed" for it; each tells the caller
-/// to read the list before repeating. A repeat is safe: setting the person a principal already
+/// `kStoreUnavailableNoChange` when no COMMIT was asked for (no connection, a BEGIN or a statement
+/// failed: the transaction was rolled back, so nothing was changed and the caller is told to
+/// retry), and `kStoreUnavailable` when every statement succeeded and the pool then did not
+/// report a commit. That one's outcome is UNKNOWN: `PgPool::with_txn_for` answers false for a
+/// COMMIT whose answer was lost as it does for a rollback, and a lost COMMIT may have taken
+/// effect, so no surface says "nothing was changed" for it; each tells the caller to read the
+/// list before repeating. (The store tells the two apart by whether the callback reached its
+/// `return true`, not by anything the pool reports.) A repeat is safe: setting the person a principal already
 /// has, or clearing a principal with no hand-set person, changes nothing and writes no version
 /// and no audit row (`changed == false`), so a change that did land is not written twice.
 ///

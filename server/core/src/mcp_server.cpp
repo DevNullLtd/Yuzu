@@ -13013,9 +13013,10 @@ McpServer::HandlerFn McpServer::build_handler(
                     if (!continuation_param.empty() && appr->consumed_at != 0 &&
                         yuzu::server::approval_continuation::carries_token(args,
                                                                            continuation_param)) {
+                        std::string cover_refusal_cause;
                         const auto cover = approval_manager->covers_continuation(
                             supplied_id, session->username, ApprovalOrigin::kMcp, definition_id,
-                            canon);
+                            canon, &cover_refusal_cause);
                         if (!cover) {
                             // A store fault is the lookup rung's answer (above): fail closed, no
                             // claim about the ticket, a retry may clear it.
@@ -13036,10 +13037,15 @@ McpServer::HandlerFn McpServer::build_handler(
                             // principal, another surface, the window passed, a bound ticket): the
                             // same answer a replayed one-time ticket gets, so the recall is no
                             // probe for who holds a ticket or how old it is. The audit row names
-                            // the cause class; the client text never does.
+                            // the cause class; the client text never does. A person mapping that
+                            // can never be decided adds its closed cause token to the row only.
                             count_denial("yuzu_mcp_approval_refused_total", nullptr);
                             mcp_audit("denied",
-                                      "continuation_not_covered approval_id=" + supplied_id);
+                                      "continuation_not_covered approval_id=" + supplied_id +
+                                          (cover_refusal_cause.empty()
+                                               ? std::string{}
+                                               : " person_mapping_undecidable=" +
+                                                     cover_refusal_cause));
                             res.set_content(
                                 a4_error(kPermissionDenied,
                                          "approval already used (one-time ticket)",
@@ -13373,15 +13379,28 @@ McpServer::HandlerFn McpServer::build_handler(
                         // (the envelope carries null), and the text says so. The ticket is
                         // untouched; nothing here names whose mapping it is.
                         if (kind == ConsumeFailure::kMappingUndecidable) {
+                            // Only an ambiguous link is something an account link edit can
+                            // correct; for every other cause the account name is the problem.
+                            const bool ambiguous =
+                                consumed.error().mapping_cause == "ambiguous_link";
                             res.set_content(
                                 a4_error(kPermissionDenied, // retry-hint-exempt: permanent, the mapping can never be decided
                                          "approval cannot be redeemed: the person mapping behind "
                                          "it can never be decided",
-                                         "this will NOT clear on retry and the approval was NOT "
-                                         "consumed. An account link behind it is ambiguous or "
-                                         "cannot be resolved: ask an administrator to correct the "
-                                         "account links (list_account_persons shows them), or "
-                                         "submit a new request without approval_id"),
+                                         ambiguous
+                                             ? "this will NOT clear on retry and the approval was "
+                                               "NOT consumed. An account link behind it is "
+                                               "ambiguous: ask an administrator to correct the "
+                                               "account links (list_account_persons shows them). "
+                                               "Do not submit a new request until that is "
+                                               "corrected"
+                                             : "this will NOT clear on retry and the approval was "
+                                               "NOT consumed. An account name behind it cannot be "
+                                               "resolved to a person, and no account link edit "
+                                               "changes that. Do not submit the same request "
+                                               "again: a request from a principal whose own "
+                                               "account name cannot be resolved can never be "
+                                               "approved"),
                                 "application/json");
                             return;
                         }
@@ -15964,17 +15983,28 @@ McpServer::HandlerFn McpServer::build_handler(
                     } else {
                         // The approval ticket of a supervised call was spent before this handler
                         // ran and is not restored, so a retry at that tier needs a new approval.
-                        // A store fault leaves the outcome UNKNOWN (a COMMIT whose answer was
-                        // lost may have taken effect), so it never says "nothing was changed";
-                        // only a refused audit row is certain (it rolls back before any COMMIT).
+                        // A store fault whose COMMIT was asked for leaves the outcome UNKNOWN (a
+                        // COMMIT whose answer was lost may have taken effect), so it never says
+                        // "nothing was changed"; a refused audit row and a failure before any
+                        // COMMIT (kStoreUnavailableNoChange) are certain: the transaction was
+                        // rolled back.
+                        const bool nothing_changed = done.error() == E::kAuditFailed ||
+                                                     done.error() == E::kStoreUnavailableNoChange;
                         res.set_content(
                             a4_error(kInternalError,
                                      done.error() == E::kAuditFailed
                                          ? "audit log unavailable; nothing was changed"
+                                     : nothing_changed
+                                         ? "the person mapping store was unavailable; nothing was "
+                                           "changed"
                                          : "the person mapping store was unavailable; the change "
                                            "may or may not have been applied",
                                      done.error() == E::kAuditFailed
                                          ? "retry once the audit log is available; at the "
+                                           "supervised tier the approval ticket is spent, so a "
+                                           "new approval is needed"
+                                     : nothing_changed
+                                         ? "retry the call once the store is available; at the "
                                            "supervised tier the approval ticket is spent, so a "
                                            "new approval is needed"
                                          : "read list_account_persons to confirm, then repeat the "

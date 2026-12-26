@@ -409,11 +409,20 @@ void handle_review(const Deps& deps, const httplib::Request& req, httplib::Respo
                 {"showToast", {{"message", result.error()}, {"level", "error"}}}};
             res.set_header("HX-Trigger",
                            trigger.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+            // The remediation follows the cause: only an ambiguous link can be corrected by an
+            // administrator; a name that is too long or has too many '#' splits is the name's own
+            // fault, no link edit changes it, so the only way out is to reject the request.
+            const bool link_cause = decision_note.undecidable_cause == "ambiguous_link";
             write_a4(res, 409, result.error(),
-                     "this will NOT clear on retry: an account link behind this decision is "
-                     "ambiguous or cannot be resolved. Reject the request, or ask an "
-                     "administrator to correct the account links (GET /api/v1/account-persons); "
-                     "the approval ticket is unchanged and still pending");
+                     link_cause
+                         ? "this will NOT clear on retry: an account link behind this decision "
+                           "is ambiguous. Reject the request, or ask an administrator to correct "
+                           "the account links (GET /api/v1/account-persons); the approval ticket "
+                           "is unchanged and still pending"
+                         : "this will NOT clear on retry: an account name behind this decision "
+                           "cannot be resolved to a person, and no account link edit changes "
+                           "that. Reject the request; the approval ticket is unchanged and "
+                           "still pending");
             return;
         }
         // Four-eyes P3: an unreadable person mapping decided nothing, so it is a retryable 503

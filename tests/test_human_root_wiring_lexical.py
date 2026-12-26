@@ -25,7 +25,14 @@ Required statements (each is one requirement id below):
   * cover-resolver    covers_continuation decides its same-human question through review_roots over
                       the manager's resolver, not in SQL alone;
   * page-roots        the approvals page builds ViewerRoots from the manager's resolver;
-  * page-no-raw       the approvals page compares no submitter to the session name directly.
+  * page-no-raw       the approvals page compares no submitter to the session name directly;
+  * refusal-preseed   server.cpp pre-seeds every person-mapping refusal series from the ONE array
+                      (ApprovalManager::kPersonMappingRefusals), so a new pair is never unseeded
+                      and absent() alerting reads 0, not "no series";
+  * refusal-counted   the approval manager is given the metrics registry (without it every
+                      refusal is counted into nothing);
+  * store-metrics     the mapping store is given the metrics registry (its resolver and write
+                      counters, pre-seeded by set_metrics, are otherwise never exposed).
 
 Comments are stripped (the scanner of tests/test_policy_dispatch_wiring_lexical.py) and all
 whitespace removed before matching. Lexical only: it cannot see a statement in a branch that never
@@ -67,6 +74,11 @@ COVER = "review_roots(*human_root_resolver_,nullptr,reviewer,principal,std::vect
 RAW_DEF = re.compile(r"boolsame_human_root\(")
 PAGE_ROOTS = "ViewerRoots viewer_roots(deps.approval_manager->human_root_resolver(),".replace(" ", "")
 PAGE_RAW = re.compile(r"\.submitted_by(==|!=)session->username")
+PRESEED = ("for(constauto&pair:ApprovalManager::kPersonMappingRefusals)"
+           "metrics_.counter(ApprovalManager::kPersonMappingRefusedMetric,"
+           '{{"op",std::string(pair.op)},{"reason",std::string(pair.reason)}});')
+MANAGER_METRICS = "approval_manager_->set_metrics(&metrics_);"
+STORE_METRICS = "account_person_store_->set_metrics(&metrics_);"
 
 
 def squash(text: str) -> str:
@@ -111,6 +123,12 @@ def check(files: dict[str, str]) -> list[str]:
         failures.append("page-roots")
     if PAGE_RAW.search(page):
         failures.append("page-no-raw")
+    if PRESEED not in server:
+        failures.append("refusal-preseed")
+    if MANAGER_METRICS not in server:
+        failures.append("refusal-counted")
+    if STORE_METRICS not in server:
+        failures.append("store-metrics")
     return failures
 
 
@@ -128,6 +146,10 @@ MUTATIONS = {
     "cover-resolver": (MANAGER, COVER, "review_roots(raw,nullptr,reviewer,principal,{});"),
     "page-roots": (PAGE, PAGE_ROOTS, "ViewerRootsviewer_roots(raw,"),
     "page-no-raw": (PAGE, "namespace{", "namespace{boolf(){returna.submitted_by==session->username;}"),
+    "refusal-preseed": (SERVER, "ApprovalManager::kPersonMappingRefusals)",
+                        "ApprovalManager::kPersonMappingRefusalsX)"),
+    "refusal-counted": (SERVER, MANAGER_METRICS, "noop();"),
+    "store-metrics": (SERVER, STORE_METRICS, "noop();"),
 }
 
 
