@@ -7214,6 +7214,57 @@ TEST_CASE("ScimRoutes: a revive that loses the externalId race undoes its reacti
     CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
 }
 
+TEST_CASE("ScimRoutes: concurrent creates for one userName are handled one at a time",
+          "[pg][scim][routes][revive][race]") {
+    Fixture f;
+    auto created = json::parse(f.post("/scim/v2/Users", {{"userName", "lena"}})->body);
+    REQUIRE(f.del("/scim/v2/Users/" + created["id"].get<std::string>())->status == 204);
+    REQUIRE_FALSE(f.auth_mgr.get_user_role("lena").has_value()); // a tombstone
+
+    std::unique_ptr<httplib::Response> first;
+    std::unique_ptr<httplib::Response> second;
+    {
+        // The first request revives the account and parks inside the mapping write (an
+        // uncommitted holder of its externalId). The second names the same userName. Handled
+        // concurrently it would pass the mapping check while the first is parked and end in the
+        // create_resource conflict branch; handled one at a time it meets the first's mapping at
+        // the mapping check. The answer's audit detail tells the two paths apart.
+        yuzu::test::UncommittedScimRowGate gate(f.auth_db.pool(), "ext-serial");
+        yuzu::test::Workers workers([&] { gate.rollback(); });
+        workers.add([&] {
+            first = f.post("/scim/v2/Users", {{"userName", "lena"}, {"externalId", "ext-serial"}});
+        });
+        REQUIRE(gate.wait_until_contended());
+        workers.add([&] { second = f.post("/scim/v2/Users", {{"userName", "lena"}}); });
+        // Give the second request time to reach the lock (or, without it, the mapping check).
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        gate.rollback();
+        workers.join_all();
+    }
+    REQUIRE(first);
+    REQUIRE(second);
+    CHECK(first->status == 201);
+    CHECK(second->status == 409);
+
+    int denied_rows = 0;
+    for (const auto& row : audit_rows(f, "scim.user.provisioned", "lena")) {
+        if (row.result != "denied")
+            continue;
+        ++denied_rows;
+        CHECK(row.detail == "userName already exists");
+    }
+    CHECK(denied_rows == 1);
+    CHECK(audit_rows(f, "scim.user.compensation_failed", "lena").empty());
+
+    // The winner's account is active and mapped: nothing undid it.
+    REQUIRE(f.auth_mgr.get_user_role("lena").has_value());
+    int total = -1;
+    const auto page = f.scim_store->list(1, 100, total);
+    CHECK(total == 1);
+    REQUIRE_FALSE(page.empty());
+    CHECK(page.front().active);
+}
+
 TEST_CASE("ScimRoutes: the externalId pre-check deactivates an account left active with no mapping",
           "[pg][scim][routes][compensation][revive]") {
     Fixture f;

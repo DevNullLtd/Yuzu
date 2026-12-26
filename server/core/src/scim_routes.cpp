@@ -19,11 +19,13 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <expected>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -2377,6 +2379,40 @@ bool reactivate(ScimStore* scim_store, ApiTokenStore* token_store, auth::AuthMan
     return true;
 }
 
+
+/// Serialises the POST /Users create handler per userName on this server process.
+///
+/// Two concurrent POSTs for one userName both pass the step 1 mapping check, then race to
+/// `create_resource`; the loser undoes the account the winner is using (ledger g9-1, g10-6), and
+/// the pre-check heal can deactivate an account a concurrent request has just mapped (g11-1). Each
+/// undo re-reads the mapping first, which narrows those windows and cannot close them, because the
+/// read, the undo and the winner's mapping write are separate store calls. Holding this lock from
+/// step 1 to the response makes the sequence atomic against another create for the same userName
+/// in this process.
+///
+/// SCOPE: one process. Replicas sharing a database are not serialised by it; the unique constraint
+/// on the mapping and the guarded undo remain their only arbiter (ledger g12-1). PATCH, PUT and
+/// DELETE act on an existing mapping by scim_id and do not take it.
+///
+/// A fixed stripe array bounds memory; two userNames sharing a stripe wait for each other, which
+/// costs latency only. A request locks exactly one stripe and never takes another lock while
+/// holding it, so the stripes cannot deadlock.
+class UserNameCreateLock {
+public:
+    explicit UserNameCreateLock(const std::string& username)
+        : guard_(stripe_for(username)) {}
+    UserNameCreateLock(const UserNameCreateLock&) = delete;
+    UserNameCreateLock& operator=(const UserNameCreateLock&) = delete;
+
+private:
+    static constexpr std::size_t kStripes = 64;
+    static std::mutex& stripe_for(const std::string& username) {
+        static std::array<std::mutex, kStripes> stripes;
+        return stripes[std::hash<std::string>{}(username) % kStripes];
+    }
+    std::lock_guard<std::mutex> guard_;
+};
+
 } // namespace
 
 void ScimRoutes::register_routes(httplib::Server& svr, ScimStore* scim_store,
@@ -2465,6 +2501,10 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             record_request(auth_mgr, "create", 400);
             return;
         }
+
+        // One create at a time per userName on this process: step 1 through the response is
+        // atomic against another create for the same userName (ledger g11-1, g9-1, g10-6).
+        const UserNameCreateLock create_lock(input.user_name);
 
         // Step 1 (unchanged): a LIVE scim_resource row means this identity
         // is provisioned RIGHT NOW — a re-POST for an already-provisioned
@@ -2594,8 +2634,9 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
         // so that path does not undo a revive, and so does not deactivate a
         // DIFFERENT call's winning account through it.
         // The externalId-collision branch and the externalId pre-check also undo an
-        // account a revive left active; each re-reads the mapping first, which narrows that
-        // window and does not close it.
+        // account a revive left active; each re-reads the mapping first. `create_lock`
+        // (above) makes that read, the undo and a concurrent create's mapping write atomic
+        // within this process; across replicas the re-read narrows the window only (g12-1).
         bool created_auth_row_this_call = false;
         std::string revival_detail;   // what a revive revoked, for the success row
         std::string revival_evidence; // the same, for every later row that is not a success
@@ -2630,10 +2671,11 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     // authenticates with no active-account check, so a token minted while the
                     // account was active would otherwise survive it. A revoke that does not
                     // persist answers 500 and leaves the account active for the retry.
-                    // The reads are not atomic with the undo (the mapping re-read narrows the
-                    // window, it does not close it): a mapping written after it is still undone,
-                    // and that request maps an inactive account until a PATCH or PUT sets it
-                    // active. Ledger g11-1.
+                    // `create_lock` makes the reads and the undo atomic against another create
+                    // for this userName in this process (ledger g11-1). Another replica's
+                    // create is not excluded: a mapping it writes after the re-read is still
+                    // undone, and that request maps an inactive account until a PATCH or PUT
+                    // sets it active (ledger g12-1).
                     const auto active = auth_mgr->account_is_active(input.user_name);
                     bool healed = false;
                     if (!active.has_value()) {
@@ -2922,12 +2964,13 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     // A concurrent request for the SAME userName may have mapped it since the
                     // `get_by_username` check above: that account is its winner's, and the undo
                     // would deactivate it. Read again right before undoing and leave it alone.
-                    // This narrows the window; it is not atomic (a mapping written after this
-                    // read is still undone, leaving the winner's account mapped but inactive
-                    // until a PATCH or PUT sets it active). That residual is accepted: it fails
-                    // closed, and closing it needs per-userName serialisation. The checked read
-                    // separates a store fault from "no mapping": on a fault the undo still runs,
-                    // because an account left active with no mapping is the less safe outcome.
+                    // `create_lock` makes this read and the undo atomic against another create
+                    // for this userName in this process. A create on another replica is not
+                    // excluded: a mapping it writes after this read is still undone, leaving
+                    // its account mapped but inactive until a PATCH or PUT sets it active
+                    // (ledger g9-1, g12-1; it fails closed). The checked read separates a store
+                    // fault from "no mapping": on a fault the undo still runs, because an
+                    // account left active with no mapping is the less safe outcome.
                     if (revived_this_call) {
                         const auto mapped = scim_store->get_by_username_checked(input.user_name);
                         if (mapped.has_value() && mapped->has_value()) {

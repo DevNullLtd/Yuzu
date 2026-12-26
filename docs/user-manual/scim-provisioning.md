@@ -964,6 +964,12 @@ and now also carry `Retry-After: 2`.
 Also not covered: Yuzu runs no reconciliation sweep (#6838), and a concurrent revive race
 (#6946).
 
+A server process handles `POST /Users` requests for one `userName` one at a time, so two
+concurrent creates or revives of the same user cannot interleave their checks, undo and mapping
+write. Replicas that share a database are not serialised against each other: there the unique
+constraint on the mapping and the guarded undo decide, and a create that loses the race can leave
+the winner's account mapped but inactive until a `PATCH` or `PUT` sets `active:true`.
+
 ### During a database outage
 
 **What the IdP sees.** `503` with `Retry-After: 2` on the SCIM checks this change converts:
