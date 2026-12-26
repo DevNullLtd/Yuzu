@@ -330,9 +330,9 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
         // was granted (no test here covers that case).
         //
         // The repeat is written `(<test>) IS TRUE`, not as the bare comparison, so that it stays
-        // a filter on the row and is not taken as an index condition on the outer table: the
-        // planner then reaches the outer rows as it did without the repeat. A NULL timestamp is
-        // not due, so such a row is kept.
+        // a filter on the row and is not taken as an index condition on the outer table, where a
+        // low row estimate can make that plan far slower. A NULL timestamp is not due, so such a
+        // row is kept.
         const std::string verb =
             update_mode ? "UPDATE " + q(spec.target_table) + " SET " + q(spec.update_set_sql)
                         : "DELETE FROM " + q(spec.target_table);

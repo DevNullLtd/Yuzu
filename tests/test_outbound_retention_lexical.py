@@ -1165,6 +1165,20 @@ def _render(toks):
     return "".join(out)
 
 
+def _render_exact(toks):
+    """Like `_render`, but every operator and number is kept, so a negation, a comparison or a
+    swapped branch changes the text. Spacing and line breaks still do not."""
+    out = []
+    for t in toks:
+        if t.kind == "str":
+            out.append(repr(t.text))
+        elif t.kind == "id":
+            out.append("<" + t.text + ">")
+        else:
+            out.append(t.text)
+    return "".join(out)
+
+
 def _initialiser(toks, name):
     """The tokens of `name = <initialiser>;` (up to the `;` outside any bracket), or None."""
     for i, t in enumerate(toks):
@@ -1186,12 +1200,14 @@ def _initialiser(toks, name):
 
 CAPPED_HEAD = " WHERE ctid IN (SELECT ctid FROM "
 CAPPED_TAIL = " < $1::bigint LIMIT $2::integer<row_lock>)<outer_cutoff> RETURNING 1"
-OUTER_CUTOFF = "<update_mode><std::string> AND ((<q><spec>.<ts_column>) < $1::bigint) IS TRUE"
+OUTER_CUTOFF = ("<update_mode>?<std::string>{}:" + repr(" AND ((") + "+<q>(<spec>.<ts_column>)+"
+                + repr(") < $1::bigint) IS TRUE"))
 
 
 def guard_delete_problems(toks):
     """The helper's capped statement ends with the outer repeat of the cutoff, and the repeat is
-    the text above in delete mode and empty in update mode."""
+    the text above in delete mode and empty in update mode. The repeat's initialiser is compared
+    with every operator kept, so a negated or swapped condition is a finding."""
     heads = [i for i, t in enumerate(toks) if t.kind == "str" and t.text == CAPPED_HEAD]
     if len(heads) != 1:
         return [f"{GUARD_CPP}: {len(heads)} capped statements found, expected exactly one"]
@@ -1214,7 +1230,7 @@ def guard_delete_problems(toks):
                      "the row lock, the closing parenthesis, outer_cutoff and RETURNING 1; the "
                      "delete must repeat the age test outside the subselect")
     init = _initialiser(toks, "outer_cutoff")
-    if init is None or _render(init) != OUTER_CUTOFF:
+    if init is None or _render_exact(init) != OUTER_CUTOFF:
         found.append(f"{GUARD_CPP}: outer_cutoff is not empty in update mode and ` AND ((<ts>) < "
                      "$1::bigint) IS TRUE` otherwise")
     return found
@@ -2403,6 +2419,13 @@ class SelfTest(unittest.TestCase):
                    '" AND (" ? std::string{} : " AND (("')
         self.check(gc, 'update_mode ? std::string{} : " AND (("',
                    'update_mode ? " AND ((" : std::string{}; "')
+        # the condition negated or spelled differently, the branches swapped
+        self.check(gc, 'update_mode ? std::string{} : " AND (("',
+                   '!update_mode ? std::string{} : " AND (("')
+        self.check(gc, 'update_mode ? std::string{} : " AND (("',
+                   'update_mode == false ? std::string{} : " AND (("')
+        self.check(gc, 'update_mode ? std::string{} : " AND (("',
+                   'update_mode ? " AND ((" : std::string{} + "')
         # the form without `IS TRUE` (the bare comparison, which the planner may take as an index
         # condition) is refused, and so is any other tail
         self.check(gc, '") < $1::bigint) IS TRUE";', '") < $1::bigint)";')
@@ -2424,6 +2447,12 @@ class SelfTest(unittest.TestCase):
         self.assertTrue(problems(m))
         # layout and the `+` between pieces are not part of the check
         m[gc] = GOOD_GUARD_CPP.replace('+ ")" + outer_cutoff +\n', '+ ")" +\n    outer_cutoff\n    +')
+        self.assertEqual(problems(m), [])
+        # the initialiser over other line breaks is still the good one
+        m[gc] = GOOD_GUARD_CPP.replace(
+            'update_mode ? std::string{} : " AND (("',
+            'update_mode\n            ? std::string{}\n            : " AND (("', 1)
+        self.assertNotEqual(m[gc], GOOD_GUARD_CPP)
         self.assertEqual(problems(m), [])
 
     def test_missing_files_fail(self):

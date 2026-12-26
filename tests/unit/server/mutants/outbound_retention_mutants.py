@@ -583,6 +583,14 @@ LEXICAL_MUTANTS = [
     ("61a-request-pass-sets-update-set-sql", [
         (G.RETENTION_CPP, set_field(REQ, "cap_per_pass",
                                     lambda old: old + ",\n        .update_set_sql = kPayloadDropSetSql"))]),
+    # 45 the helper's repeat of the age test takes its condition the wrong way round (the delete
+    # loses it and an update gains it), or is empty in both modes. The gate pins the initialiser
+    # with its operators.
+    ("45a-helper-repeat-condition-negated", [
+        (G.GUARD_CPP, sub_once(r"(outer_cutoff\s*=\s*)update_mode\b", r"\1!update_mode"))]),
+    ("45b-helper-repeat-empty-in-both-modes", [
+        (G.GUARD_CPP, sub_once(r"(outer_cutoff\s*=\s*)update_mode\s*\?[^;]*;",
+                               r"\1std::string{};"))]),
     # 62 the payload pass without its SET list (its statement would be a DELETE)
     ("62-payload-pass-without-update-set-sql", [
         (G.RETENTION_CPP, sub_once(r",\s*\.update_set_sql\s*=\s*kPayloadDropSetSql", ""))]),
