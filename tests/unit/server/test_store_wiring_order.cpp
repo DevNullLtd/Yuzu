@@ -982,7 +982,20 @@ TEST_CASE("server.cpp: every username-keyed resolver seam delegates to the engin
         CHECK(count("return dispatch_has_permission(principal, securable, op, caller.service_scoped);") == 2);
     }
     // The exec-visible derivations (session-keyed and headless username-keyed) feed the composer.
-    CHECK(count("facts.principal_is_engine = sess.is_engine();") == 1);
+    // The session-keyed one lives in exec_visible_facts.cpp; server.cpp only forwards to it.
+    CHECK(count("return yuzu::server::authz::gather_exec_visible(sess, exec_visible_sources());") ==
+          1);
+    {
+        const std::string& facts_src = stripped_source("exec_visible_facts.cpp");
+        const std::string_view needle = "facts.principal_is_engine = sess.is_engine();";
+        const auto first = facts_src.find(needle);
+        CHECK(first != std::string::npos);
+        CHECK(facts_src.find(needle, first + 1) == std::string::npos);
+        // And no second assignment of any other shape overrides it.
+        const std::string_view assign = "facts.principal_is_engine =";
+        CHECK(facts_src.find(assign) == facts_src.rfind(assign));
+    }
+    CHECK(count("facts.principal_is_engine =") == 1);
     CHECK(count("facts.principal_is_engine = yuzu::server::authz::is_engine_principal_name(username);") == 1);
     // No resolver was re-inlined: server.cpp holds no engine-prefix test of its own besides the one above.
     CHECK(count("authz::is_engine_principal_name(") == 1);

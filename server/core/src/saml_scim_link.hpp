@@ -11,10 +11,9 @@
 /// itself is instead covered end-to-end in test_saml_routes.cpp, which DOES
 /// have a signing harness, unlike the OIDC side).
 ///
-/// Never throws: this is the fail-OPEN half of ADR-2001's login-time
-/// linking contract — a link-write/lookup failure never fails the login.
-/// Every `ScimStore` call failure is logged and swallowed here, mirroring
-/// `link_oidc_login_to_scim` exactly.
+/// Never throws. A failed WRITE never fails the login (logged and swallowed
+/// here). A failed READ of what decides the write is reported as
+/// `lookup_store_error`, which refuses the sign-in, as on the OIDC side.
 ///
 /// NameID Format gate (architect BLOCK fix, ADR-2001 PR4a plan review): a
 /// SAML NameID is only a safe join key when it is STABLE across logins and
@@ -64,10 +63,8 @@ namespace yuzu::server::saml {
 [[nodiscard]] bool is_linkable_name_id_format(const std::string& name_id_format);
 
 /// ADR-2001 #3072 — the typed outcome `link_saml_login_to_scim` resolves to.
-/// This is an OBSERVABILITY signal only — every value below is a PROCEED
-/// outcome for the login itself (login-time linking is fail-OPEN by
-/// contract; see the file header). The caller uses this to decide what to
-/// audit/count, never whether to deny the login.
+/// `lookup_store_error` refuses the sign-in (ADR-2001, 2026-12-14 update);
+/// every other value is a PROCEED outcome, used to decide what to audit/count.
 ///  - `not_linkable`: the NameID Format was not one of the STABLE formats
 ///    (`is_linkable_name_id_format` false) — no lookup was attempted, no
 ///    link formed. The observation was still recorded (unconditionally,
@@ -79,15 +76,19 @@ namespace yuzu::server::saml {
 ///  - `ambiguous_match`: the NameID Format was linkable, but MORE THAN ONE
 ///    active SCIM resource matched `name_id` (ADR-2001 §2 mis-link guard —
 ///    an ambiguous externalId is never resolved arbitrarily).
-///  - `lookup_store_error`: the NameID Format was linkable, but the
-///    `ScimStore` lookup itself could not answer (closed store, lease
-///    timeout, or a failed statement) — distinct from `no_active_match`
-///    (a genuine zero-match answer) so the caller can tell "no match" from
-///    "could not ask".
+///  - `lookup_store_error`: the NameID Format was linkable, but a read that
+///    decides the write could not answer (closed store, lease timeout, or a
+///    failed statement): the `externalId` lookup, or the existing link's
+///    state. Distinct from `no_active_match` (a genuine zero-match answer) so
+///    the caller can tell "no match" from "could not ask".
 ///  - `link_write_error`: exactly one active match was found, but the
 ///    `upsert_saml_link` write failed — the existing
 ///    `yuzu_scim_saml_link_write_failures_total` counter still fires for
 ///    this case (unchanged behaviour).
+///  - `orphan_relink_withheld`: exactly one active match was found, but the
+///    existing link is orphaned and the caller had not revoked the identity's
+///    credentials; the link is left as it is. (An UNREADABLE link state is
+///    `lookup_store_error`.)
 enum class SamlScimLinkOutcome {
     not_linkable,
     linked,
@@ -95,6 +96,7 @@ enum class SamlScimLinkOutcome {
     ambiguous_match,
     lookup_store_error,
     link_write_error,
+    orphan_relink_withheld,
 };
 
 /// Resolves `name_id` (the caller MUST have already sanitised it — see
@@ -131,14 +133,13 @@ enum class SamlScimLinkOutcome {
 /// failure; a no-op counter otherwise.
 ///
 /// `scim_store` may be null (no PG configured, or the store failed to open
-/// at boot) — a safe no-op in that case (returns `not_linkable`), same
-/// fail-OPEN posture as every other failure this function absorbs. Never
-/// fails/throws — the caller's login has already succeeded (or is about to)
-/// by the time this runs and must not be undone by a store hiccup here.
+/// at boot) — a safe no-op in that case (returns `not_linkable`). Never
+/// throws.
 SamlScimLinkOutcome link_saml_login_to_scim(ScimStore* scim_store, const std::string& entity_id,
                                             const std::string& name_id,
                                             const std::string& name_id_format,
-                                            yuzu::MetricsRegistry* metrics = nullptr);
+                                            yuzu::MetricsRegistry* metrics = nullptr,
+                                            bool orphan_credentials_revoked = false);
 
 /// ADR-2001 §4 (PR4b) — the deny-at-login backstop's resolve-and-decide
 /// result. SAML analogue of `oidc_scim_link.hpp`'s `OidcLoginDenyDecision`
@@ -151,6 +152,10 @@ SamlScimLinkOutcome link_saml_login_to_scim(ScimStore* scim_store, const std::st
 struct SamlLoginDenyDecision {
     bool denied{false};
     std::optional<std::string> scim_id;
+    /// PROCEED only: the existing link is orphaned and an active resource now holds the
+    /// externalId, so this login is about to repoint it (when the NameID Format is linkable).
+    /// The caller revokes the identity's credentials first.
+    bool reprovisioned_orphan{false};
 };
 
 /// ADR-2001 §4 (PR4b) — the deny-at-login backstop's resolve-and-decide
@@ -196,8 +201,9 @@ struct SamlLoginDenyDecision {
 ///  - the linked resource resolved ORPHANED, but an ACTIVE resource now
 ///    exists for `name_id` — the identity was DELETE'd then re-CREATE'd
 ///    under a new `scim_id` (a returning, re-provisioned user). PROCEED
-///    lets the login continue; the imminent `link_saml_login_to_scim` call
-///    repoints the stale `(entity_id, name_id)` link row to the new
+///    lets the login continue; the caller revokes the identity's credentials
+///    (`reprovisioned_orphan`) and the later `link_saml_login_to_scim` call
+///    then repoints the stale `(entity_id, name_id)` link row to the new
 ///    `scim_id`, so the NEXT login resolves clean via the ordinary
 ///    active-link path.
 ///

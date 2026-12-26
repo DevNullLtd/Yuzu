@@ -9,6 +9,7 @@
  * session injection it uses cannot outlive the call or be reached by a request.
  */
 
+#include "test_auth_db_pg_helper.hpp"
 #include "test_execution_owner_engine.hpp"
 #include "test_execution_owner_scope_rig.hpp"
 #include "test_principal_lock_gate.hpp"
@@ -24,6 +25,7 @@
 #include <chrono>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 using namespace yuzu::server;
@@ -715,6 +717,65 @@ TEST_CASE("make_stream_watch: a stopping server does not start the next target's
     CHECK(closed.reason == sr::StreamCloseReason::kAuthorityChanged);
 }
 
+TEST_CASE("make_stream_watch: a service-scoped stream closes when its creating account is "
+          "inactive, and rides the grace only while that account cannot be read",
+          "[pg][stream_authority][minter]") {
+    namespace sr = yuzu::server::stream_revalidate;
+    using namespace std::chrono_literals;
+    using Act = sr::StreamAuthorityWatch::Action;
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    std::chrono::steady_clock::time_point now{std::chrono::steady_clock::time_point{} + 1h};
+    sr::StreamAuthorityWatch::Config cfg; // production tick, grace and lifetime
+    cfg.tick_jitter_max = 0ms;
+    cfg.grace_jitter_max = 0ms;
+    auto api = sr::make_stream_authority_api(
+        sr::recheck_via_auth_routes(*r.auth), {}, nullptr, [&now] { return now; }, cfg);
+    const auto req = std::make_shared<const httplib::Request>(
+        request_with(ExecutionOwnerRig::bearer(r.creds.svc_a)));
+    const sr::ScopeSet attached{std::unordered_set<std::string>{"a1", "a2"}};
+    auto watch = sr::make_stream_watch(api, req, "mina", {{"Execution", "Read"}}, {attached}, {});
+
+    // Control: the creating account is active, so the stream goes on.
+    now += cfg.tick;
+    REQUIRE(watch.on_pass().action == Act::kContinue);
+
+    SECTION("the account is deactivated: closed at once, never a grace") {
+        REQUIRE(r.auth_mgr.remove_user("mina"));
+        now += cfg.tick;
+        const auto closed = watch.on_pass();
+        CHECK(closed.action == Act::kClose);
+        CHECK(closed.reason == sr::StreamCloseReason::kAuthorityChanged);
+        CHECK(closed.cause == sr::StreamCloseCause::kForbidden);
+    }
+    SECTION("the account cannot be read: the grace, then closed as unavailable") {
+        // The rig keeps accounts in memory; an account store is bound here so its read can fail.
+        yuzu::test::AuthDbPg accounts;
+        r.auth_mgr.set_auth_db(accounts.get());
+        // Unbinds before `accounts` is destroyed, also when a REQUIRE unwinds.
+        const struct AuthDbUnbind {
+            auth::AuthManager& mgr;
+            ~AuthDbUnbind() { mgr.set_auth_db(nullptr); }
+        } unbind{r.auth_mgr};
+        REQUIRE(r.auth_mgr.upsert_user("mina", "correct-horse-battery-staple", auth::Role::user));
+        yuzu::test::SqlFault unreadable{accounts.pool(), "ALTER TABLE auth.users RENAME TO users_gone",
+                                        "ALTER TABLE auth.users_gone RENAME TO users"};
+        // Control: with the account store bound and healthy the stream goes on, so the grace and
+        // the close below are caused by the fault and not by the binding.
+        now += cfg.tick;
+        REQUIRE(watch.on_pass().action == Act::kContinue);
+        const auto healthy = now;
+        unreadable.arm();
+        now += cfg.tick;
+        CHECK(watch.on_pass().action == Act::kContinue); // an outage is not a revocation
+        now = healthy + cfg.grace + 1s;
+        const auto closed = watch.on_pass();
+        CHECK(closed.action == Act::kClose);
+        CHECK(closed.reason == sr::StreamCloseReason::kAuthUnavailable);
+        CHECK(closed.cause == sr::StreamCloseCause::kDegradedGraceExpired);
+    }
+}
+
 TEST_CASE("stream_authority: an engine token is valid while its principal is Active and revoked "
           "once it is not",
           "[pg][stream_authority][7815]") {
@@ -806,4 +867,21 @@ TEST_CASE("stream_authority: a token answering for a cookie that cannot be read 
         CHECK(closed.reason == sr::StreamCloseReason::kCredentialRevoked);
     }
     r.auth_mgr.set_session_store(nullptr);
+}
+
+TEST_CASE("stream credential: a service-scoped token's stream is no longer admitted once its "
+          "creating account is removed",
+          "[pg][events][stream_recheck][minter]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    const auto headers = ExecutionOwnerRig::bearer(r.creds.svc_a);
+    const auto before = recheck(r, headers, "mina");
+    REQUIRE(before.credential == auth::CredentialCheck::kValid);
+    REQUIRE(before.scope.has_value());
+    REQUIRE(r.auth_mgr.remove_user("mina"));
+    const auto after = recheck(r, headers, "mina");
+    // The token itself still resolves; the scope is what is refused, which closes the stream.
+    CHECK(after.credential == auth::CredentialCheck::kValid);
+    REQUIRE_FALSE(after.scope.has_value());
+    CHECK(after.scope.error() == authz::GateFailure::Forbidden);
 }

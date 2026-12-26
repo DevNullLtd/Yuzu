@@ -1128,7 +1128,7 @@ int main(int argc, char* argv[]) {
     app.add_option("--saml-email-attribute", cfg.saml_email_attribute,
                    "SAML <Attribute Name=\"...\"> whose first value is the user's email "
                    "(e.g. the Entra emailaddress claim URI); empty disables email parsing. "
-                   "Used only as a display fallback and logged, never stored or used for identity")
+                   "Used only as a display fallback and logged, never written to the SAML account row or used for identity")
         ->envname("YUZU_SAML_EMAIL_ATTRIBUTE");
 
     // Data infrastructure options. Bound to plain ints (CLI11 cannot fill a LiveInt) and copied into

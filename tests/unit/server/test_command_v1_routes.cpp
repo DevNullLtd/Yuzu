@@ -480,9 +480,10 @@ TEST_CASE("command_v1: even if a gate ever admitted a service-scoped caller, exe
     rig.admit_service_scoped = true; // a future kServiceScopeGlobalSafe entry, simulated
     rig.session.token_scope_service = "payments";
     rig.session.role = auth::Role::admin;
-    // The minting user's own global authority is irrelevant: compose_exec_visible resolves a
-    // service-scoped token FIRST and never unfiltered.
-    rig.facts = {.legacy_open = true, .elevated = true, .global_grant = true};
+    // The minting account's own global authority never widens the token: compose_exec_visible
+    // resolves a service-scoped token FIRST and never unfiltered. The minter is active and holds
+    // Execution:Execute fleet-wide, so the service tag is what bounds the send set.
+    rig.facts = {.minter_active = true, .elevated = true, .global_grant = true};
     rig.facts.service_tagged = std::unordered_set<std::string>{kB};
 
     SECTION("broadcast") {
@@ -499,6 +500,20 @@ TEST_CASE("command_v1: even if a gate ever admitted a service-scoped caller, exe
     }
     SECTION("an unavailable service tag store fails closed to nobody") {
         rig.facts.service_tagged = std::nullopt;
+        const auto res = rig.post(kRead);
+        CHECK(res->status == 503);
+        CHECK(rig.sent().empty());
+    }
+    SECTION("a minting account that is not active reaches nobody, whatever grants survive") {
+        rig.facts.minter_active = false;
+        const auto res = rig.post(kRead);
+        CHECK(res->status == 503);
+        CHECK(reason_of(res) == "no_agents_reached");
+        CHECK(rig.sent().empty());
+    }
+    SECTION("a minting account without the grant on any device reaches nobody") {
+        rig.facts.global_grant = false;
+        rig.facts.scoped_visible = std::unordered_set<std::string>{};
         const auto res = rig.post(kRead);
         CHECK(res->status == 503);
         CHECK(rig.sent().empty());

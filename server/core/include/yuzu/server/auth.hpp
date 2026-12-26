@@ -1515,6 +1515,9 @@ public:
     /// If set, user operations go through the DB instead of config file.
     /// If not set, falls back to config file I/O (backwards compatible).
     void set_auth_db(yuzu::server::AuthDB* db) { auth_db_ = db; }
+    /// Is a durable account store (AuthDB) attached? False only for a bare manager in a unit test
+    /// or config-file mode; the server refuses to boot without one.
+    [[nodiscard]] bool has_auth_db() const noexcept { return auth_db_ != nullptr; }
 
     /// Set the durable session store (HA WS-1/1a, ADR-2002 §4). When set,
     /// operator sessions are written-through to Postgres and validated
@@ -1631,8 +1634,9 @@ public:
     /// values parsed from the same XSW-verified assertion (empty when the
     /// `--saml-name-attribute`/`--saml-email-attribute` flags are unset). They
     /// only derive `Session::display_name` (name -> email -> raw NameID,
-    /// mirroring `create_oidc_session`); email is never stored durably, and
-    /// neither is ever an identity/authz/SCIM-linkage input.
+    /// mirroring `create_oidc_session`). The name also seeds the SAML account row's display
+    /// name; the email is never written to the account row (it can be the session's display
+    /// name for the life of the session). Neither is ever an identity/authz/SCIM-linkage input.
     std::string create_saml_session(const std::string& name_id, const std::string& entity_id,
                                     const std::vector<std::string>& groups = {},
                                     const std::string& admin_group = {},
@@ -1663,15 +1667,32 @@ public:
     /// `kWriteFailed` (any other store failure: the caller MUST refuse the
     /// sign-in and invalidate the session it just minted, because a demoting
     /// sign-in whose write failed would leave an earlier administrator record
-    /// in place). SAML is NOT wired to this method yet: it has no durable
-    /// `users` row, so a SAML session cannot elevate (JIT elevation's
-    /// identity-source guard, auth_routes.cpp, fails closed on the absent
-    /// row), a separate follow-up (docs/auth-architecture.md).
+    /// in place). This method is OIDC only; a SAML sign-in writes its row through
+    /// `provision_saml_identity` below.
     [[nodiscard]] SsoProvisionOutcome provision_sso_identity(const std::string& principal,
                                                              const std::string& iss,
                                                              const std::string& sub,
                                                              const std::string& display_name,
                                                              const std::string& idp_admin_group);
+
+    /// The SAML twin: write (or refresh) the durable `users` row of a SAML-authenticated
+    /// principal, so the row an account's state is read from exists for every SSO identity (the
+    /// service-token creator check judges a `saml:` creator by it, as it does an `oidc:` one).
+    /// Forwards to `AuthDB::upsert_sso_identity(..., "saml", "")`: `iss` is the SAML entity id,
+    /// `sub` the NameID, and no administrator-group fact is recorded (SAML records none: the
+    /// empty value is the "not attested" direction). First sign-in INSERTs `role='user'`,
+    /// `elevation_eligible=false`; later sign-ins refresh only the display name and last-seen
+    /// time and never touch role, eligibility or `is_active`, as for OIDC. The row grants no
+    /// elevation: the `/api/v1/elevate` handler refuses a SAML session outright.
+    ///
+    /// Same lock-ordering contract as `provision_sso_identity` (call it after
+    /// `create_saml_session` returns, never from inside it) and the same outcome contract: `kOk`
+    /// (written, or no durable store) and `kInvalidPrincipal` let the sign-in proceed, anything
+    /// else refuses it and the caller invalidates the session it just minted.
+    [[nodiscard]] SsoProvisionOutcome provision_saml_identity(const std::string& principal,
+                                                              const std::string& entity_id,
+                                                              const std::string& name_id,
+                                                              const std::string& display_name);
 
     const std::filesystem::path& config_path() const { return cfg_path_; }
 

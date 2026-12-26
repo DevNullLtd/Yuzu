@@ -7,7 +7,12 @@
 /// seam: SCIM `active:false` (PATCH/PUT, via the shared `deactivate()`
 /// helper), SCIM `DELETE .../Users/{id}`, SCIM create-with-`active:false`
 /// (all `scim_routes.cpp`), and the dashboard `DELETE /api/settings/users/
-/// {username}` (`settings_routes.cpp`).
+/// {username}` (`settings_routes.cpp`). The SCIM reactivation sites (PATCH/PUT
+/// `active:true` and the `POST /Users` revive) run the same revoke before the
+/// account is active again, so a token minted during a deprovision does not
+/// come back with it. The OIDC and SAML sign-in sites run it too, for the one
+/// SSO principal whose orphaned identity link they are about to repoint at a
+/// re-provisioned resource.
 ///
 /// Lives ABOVE `ScimStore`/`ApiTokenStore`/`AuthManager` (the three stores it
 /// calls in sequence) — never inside any of them (INV-31-3, one owning store
@@ -28,6 +33,8 @@
 /// `AuthManager::invalidate_user_sessions`), credentials-FIRST per ADR-2001
 /// §3.
 
+#include <yuzu/server/scim_store.hpp> // LinkedResourceState
+
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -36,11 +43,21 @@
 
 namespace yuzu::server {
 
-class ScimStore;
 class ApiTokenStore;
 
 namespace auth {
 class AuthManager;
+}
+
+/// True when a login may NOT write its identity link yet: the existing link is orphaned (its
+/// SCIM resource row is gone) or could not be read, and the principal's credentials were not
+/// revoked first. An orphaned link refuses the principal at the issuance and service-token
+/// gates, so repointing it lets a token the deprovision did not revoke be used again.
+[[nodiscard]] inline bool orphan_relink_withheld(const std::optional<LinkedResourceState>& current,
+                                                 bool orphan_credentials_revoked) {
+    if (orphan_credentials_revoked)
+        return false;
+    return !current || (current->scim_id.has_value() && !current->active.has_value());
 }
 
 /// ADR-2001 §1 (PR4a extends it to SAML) — the principal-set resolver. Given

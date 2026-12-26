@@ -23,6 +23,9 @@
 #include "api_token_store.hpp"
 #include "test_analytics_pg_helper.hpp" // AnalyticsEventStorePg — ADR-0049 PG port
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg — PR 4.1 PG port
+#include "saml_principal.hpp"
+#include "token_issuance_gate.hpp" // decide_issuance: an orphaned link stays refused
+#include <yuzu/server/scim_store.hpp>
 #include "audit_store.hpp"
 #include "rbac_store.hpp" // fine-grained SAML RBAC reconcile tests
 #include "pg/pg_pool.hpp"
@@ -32,6 +35,8 @@
 
 #include "test_route_sink.hpp"
 #include "../test_helpers.hpp"
+#include "test_auth_db_pg_helper.hpp" // AuthDbPg: the SAML sign-in writes its auth.users row
+#include "session_store.hpp"           // a session that cannot be persisted
 #include "../test_log_capture.hpp" // LogCapture / stray_control_bytes
 
 #include <catch2/catch_test_macros.hpp>
@@ -132,7 +137,7 @@ struct SamlRoutesFixture {
     yuzu::server::test::TestRouteSink       sink;
 
     explicit SamlRoutesFixture(SamlProvider* saml_provider = nullptr,
-                               RbacStore* rbac_store = nullptr) {
+                               RbacStore* rbac_store = nullptr, ApiTokenStore* tokens = nullptr) {
         // TempDir computes a unique path but does NOT create the directory.
         // Create it before opening any SQLite stores (mirrors the JIT-elevation
         // fixture's comma-operator trick, but explicit is clearer here).
@@ -150,15 +155,9 @@ struct SamlRoutesFixture {
         REQUIRE(audit_store->is_open());
 
         auth_routes = std::make_unique<AuthRoutes>(
-            cfg, auth_mgr,
-            rbac_store,
-            /*api_token_store=*/nullptr,
-            audit_store.get(),
+            cfg, auth_mgr, rbac_store, tokens, audit_store.get(),
             /*mgmt_group_store=*/nullptr,
-            /*tag_store=*/nullptr,
-            analytics.get(),
-            oidc_mu, oidc_provider,
-            saml_provider);
+            /*tag_store=*/nullptr, analytics.get(), oidc_mu, oidc_provider, saml_provider);
         auth_routes->register_routes(sink);
     }
 
@@ -236,7 +235,9 @@ struct SamlTestFixture {
         bool               inject_extra_assertion = false,
         const std::string* signing_priv_key    = nullptr,
         const std::string& attribute_statement_xml = {},
-        const std::string& status_value_xml    = "urn:oasis:names:tc:SAML:2.0:status:Success") const
+        const std::string& status_value_xml    = "urn:oasis:names:tc:SAML:2.0:status:Success",
+        const std::string& name_id_format = "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress")
+        const
     {
         const auto& aud = audience.empty()  ? sp_entity_id : audience;
         const auto& rec = recipient.empty() ? sp_acs_url   : recipient;
@@ -291,7 +292,7 @@ struct SamlTestFixture {
               "</ds:Signature>"
               "<saml:Subject>"
                 "<saml:NameID"
-                  " Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">"
+                  " Format=\"" + name_id_format + "\">"
                   + name_id +
                 "</saml:NameID>"
                 "<saml:SubjectConfirmation"
@@ -640,7 +641,9 @@ static std::string extract_authn_request_id(const std::string& url) {
 /// dance from scratch.
 static std::string run_saml_acs_flow(SamlRoutesFixture& fix, const SamlTestFixture& f,
                                      const std::string& name_id,
-                                     const std::vector<std::string>& groups) {
+                                     const std::vector<std::string>& groups,
+                                     const std::string& name_id_format =
+                                         "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress") {
     // ADR-2001 PR4a — the ACS handler reads cfg_.saml_idp_entity_id (a
     // SEPARATE field from the SamlProvider's own SamlConfig::idp_entity_id,
     // which `f.make_config()` sets) to build the stable SAML principal and
@@ -672,7 +675,8 @@ static std::string run_saml_acs_flow(SamlRoutesFixture& fix, const SamlTestFixtu
 
     const auto attr_stmt = SamlTestFixture::make_attribute_statement("groups", groups);
     const auto response_b64 =
-        f.make_response(request_id, name_id, 3600, {}, {}, false, nullptr, attr_stmt);
+        f.make_response(request_id, name_id, 3600, {}, {}, false, nullptr, attr_stmt,
+                        "urn:oasis:names:tc:SAML:2.0:status:Success", name_id_format);
 
     std::string encoded_response;
     encoded_response.reserve(response_b64.size() + 16);
@@ -1128,6 +1132,97 @@ TEST_CASE("SAML ACS — valid signed SAMLResponse creates session with auth_sour
 }
 
 // ---------------------------------------------------------------------------
+// A SAML sign-in writes the durable auth.users row of its stable principal
+// (AuthManager::provision_saml_identity), and refuses the sign-in when that
+// write fails. Mirrors the OIDC callback's identity-row contract.
+// ---------------------------------------------------------------------------
+TEST_CASE("SAML ACS - a sign-in writes a saml auth.users row and a failed write refuses the sign-in",
+          "[pg][saml][auth_routes][sso]") {
+#if defined(_WIN32)
+    SKIP("SamlProvider always disabled on Windows (N4)");
+#else
+    const auto& f = saml_test_fixture();
+    auto saml_cfg = f.make_config();
+    SamlProvider provider(std::move(saml_cfg));
+    REQUIRE(provider.is_enabled());
+
+    SamlRoutesFixture fix(&provider);
+    yuzu::test::AuthDbPg authdb;
+    fix.auth_mgr.set_auth_db(authdb.get());
+    const std::string name_id = "row_user@example.test";
+    const std::string principal = saml::saml_principal_id(f.idp_entity_id, name_id);
+
+    SECTION("success: the row exists, saml-sourced, role user, not elevation-eligible") {
+        const auto token = run_saml_acs_flow(fix, f, name_id, {"grp-a"});
+        REQUIRE_FALSE(token.empty());
+        auto row = authdb->get_user(principal);
+        REQUIRE(row.has_value());
+        CHECK(row->identity_source == "saml");
+        CHECK(row->role == auth::Role::user);
+        auto eligible = authdb->is_elevation_eligible(principal);
+        REQUIRE(eligible.has_value());
+        CHECK_FALSE(*eligible);
+    }
+
+    SECTION("a session that cannot be persisted is a failed sign-in, not a success") {
+        yuzu::server::SessionStore store{*fix.audit_pool};
+        REQUIRE(store.is_open());
+        fix.auth_mgr.set_session_store(&store);
+        struct Detach {
+            auth::AuthManager& mgr;
+            ~Detach() { mgr.set_session_store(nullptr); }
+        } detach{fix.auth_mgr};
+        {
+            auto lease = fix.audit_pool->acquire();
+            REQUIRE(lease);
+            yuzu::server::pg::exec_params(lease.get(), "DROP SCHEMA session_store CASCADE",
+                                          std::vector<std::string>{});
+        }
+        const auto token = run_saml_acs_flow(fix, f, name_id, {"grp-a"});
+        CHECK(token.empty());
+        CHECK_FALSE(authdb->get_user(principal).has_value()); // no row for a refused sign-in
+        const auto events = fix.audit_events();
+        REQUIRE_FALSE(events.empty());
+        CHECK(events.front().action == "auth.saml_login_failed");
+        CHECK(events.front().detail == "reason=session_create_failed");
+        CHECK(std::count_if(events.begin(), events.end(), [](const AuditEvent& e) {
+                  return e.action == "auth.saml_login" && e.result == "ok";
+              }) == 0);
+        CHECK(fix.counter("yuzu_auth_saml_login_total", {{"result", "error"}, {"role", "none"}}) ==
+              1.0);
+    }
+
+    SECTION("a failed row write refuses the sign-in: no session cookie, a failure audit row") {
+        {
+            auto lease = authdb.pool().acquire();
+            REQUIRE(lease);
+            auto fn = yuzu::server::pg::exec_params(
+                lease.get(),
+                "CREATE FUNCTION auth.yuzu_test_refuse_insert() RETURNS trigger LANGUAGE plpgsql "
+                "AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$",
+                std::vector<std::string>{});
+            REQUIRE(fn.status() == PGRES_COMMAND_OK);
+            auto trg = yuzu::server::pg::exec_params(
+                lease.get(),
+                "CREATE TRIGGER yuzu_test_refuse_insert BEFORE INSERT ON auth.users FOR EACH ROW "
+                "EXECUTE FUNCTION auth.yuzu_test_refuse_insert()",
+                std::vector<std::string>{});
+            REQUIRE(trg.status() == PGRES_COMMAND_OK);
+        }
+        const auto token = run_saml_acs_flow(fix, f, name_id, {"grp-a"});
+        CHECK(token.empty());
+        CHECK_FALSE(authdb->get_user(principal).has_value());
+        const auto events = fix.audit_events();
+        REQUIRE_FALSE(events.empty());
+        CHECK(events.front().action == "auth.saml_login_failed");
+        CHECK(events.front().detail == "reason=identity_fact_write_failed");
+        CHECK(fix.counter("yuzu_auth_saml_login_total", {{"result", "error"}, {"role", "none"}}) ==
+              1.0);
+    }
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // ADR-2001 PR4a — NameID sanitation gate, WIRED at the ACS handler
 // (quality-engineer MEDIUM: is_valid_saml_component's own unit tests
 // (test_saml_principal.cpp) only exercise the pure function — this pins
@@ -1429,6 +1524,20 @@ TEST_CASE("SAML ACS — display-name/email attributes set the session display (n
     // breaks the no-Postgres Linux SAML test leg (adversarial-review CDX-C1).
     SamlRoutesFixture fix(&provider);
     fix.cfg.saml_idp_entity_id = f.idp_entity_id;
+    // The sign-in also writes the account row, which outlives the session: its display name is
+    // the name attribute, else the NameID, and never the email.
+    yuzu::test::AuthDbPg authdb;
+    fix.auth_mgr.set_auth_db(authdb.get());
+    const auto row_display_name = [&]() -> std::string {
+        auto lease = authdb.pool().acquire();
+        REQUIRE(lease);
+        auto r = yuzu::server::pg::exec_params(
+            lease.get(), "SELECT display_name FROM auth.users WHERE username = $1",
+            std::vector<std::string>{saml::saml_principal_id(f.idp_entity_id, name_id)});
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(r.get()) == 1);
+        return PQgetvalue(r.get(), 0, 0);
+    };
 
     auto mint_display = [&](const std::string& attr_stmt) -> std::string {
         auto start_res = fix.sink.Get("/auth/saml/start");
@@ -1484,13 +1593,17 @@ TEST_CASE("SAML ACS — display-name/email attributes set the session display (n
             SamlTestFixture::make_attribute_statement("displayName", {"Ada Lovelace"}) +
             SamlTestFixture::make_attribute_statement("email", {"ada@example.com"});
         CHECK(mint_display(stmt) == "Ada Lovelace");
+        CHECK(row_display_name() == "Ada Lovelace");
     }
     SECTION("email only -> display falls back to the email") {
         const auto stmt = SamlTestFixture::make_attribute_statement("email", {"grace@example.com"});
         CHECK(mint_display(stmt) == "grace@example.com");
+        // The row keeps the NameID: the email is a session display fallback only.
+        CHECK(row_display_name() == name_id);
     }
     SECTION("no enrichment attributes -> display stays the raw NameID (backward-compat)") {
         CHECK(mint_display("") == name_id);
+        CHECK(row_display_name() == name_id);
     }
 #endif
 }
@@ -2506,3 +2619,214 @@ TEST_CASE("SAML ACS error text is neutralised for the log line and the audit det
     CHECK(yuzu::log_key_token(std::string(256, 'a')).size() == 256);
     CHECK(yuzu::log_key_token(std::string(257, 'a')).size() == 256);
 }
+
+#if !defined(_WIN32)
+// The SAML twin of the OIDC "orphaned identity link is repointed only after revoke" case.
+TEST_CASE("SAML ACS: an orphaned identity link is repointed only after the identity's "
+          "credentials are revoked",
+          "[pg][saml][auth_routes][relink]") {
+    const auto& f = saml_test_fixture();
+    SamlProvider provider(f.make_config());
+    REQUIRE(provider.is_enabled());
+    yuzu::test::ApiTokenStorePg tokens; // before the fixture: AuthRoutes keeps the pointer
+    SamlRoutesFixture fix(&provider, nullptr, tokens.get());
+    ScimStore scim{*fix.audit_pool};
+    REQUIRE(scim.is_open());
+    fix.auth_routes->set_scim_store(&scim);
+    // `scim` is destroyed before the fixture's AuthRoutes, so unbind it first.
+    const struct ScimUnbind {
+        AuthRoutes& routes;
+        ~ScimUnbind() { routes.set_scim_store(nullptr); }
+    } unbind{*fix.auth_routes};
+    const std::string name_id = "erin@example.test";
+    const auto principal = yuzu::server::saml::saml_principal_id(f.idp_entity_id, name_id);
+    const auto token_valid = [&](const std::string& raw) {
+        return tokens->validate_token_checked(raw, ApiTokenStore::TokenReadMode::kAuthoritative)
+                   .status == ApiTokenStore::TokenCheck::kValid;
+    };
+
+    auto first = scim.create_resource("erin", name_id);
+    REQUIRE(first.has_value());
+    const auto old_session = run_saml_acs_flow(fix, f, name_id, {}); // forms the link
+    REQUIRE_FALSE(old_session.empty());
+    REQUIRE(scim.saml_links_for_scim_id(first->scim_id)->size() == 1);
+    auto survivor = tokens->create_token("survivor", principal);
+    REQUIRE(survivor.has_value());
+
+    SECTION("control: a sign-in over a live link revokes nothing") {
+        REQUIRE_FALSE(run_saml_acs_flow(fix, f, name_id, {}).empty());
+        CHECK(token_valid(*survivor));
+        CHECK(fix.auth_mgr.validate_session(old_session, yuzu::server::auth::SessionTouch::kSlide).has_value());
+        const auto rows = fix.audit_events(20);
+        CHECK(find_event(rows, "auth.sso.relink_revoke") == nullptr);
+    }
+
+    REQUIRE(scim.delete_by_scim_id(first->scim_id).value());
+    auto second = scim.create_resource("erin-again", name_id);
+    REQUIRE(second.has_value());
+
+    SECTION("revoke, then repoint") {
+        const auto session = run_saml_acs_flow(fix, f, name_id, {});
+        REQUIRE_FALSE(session.empty());
+        CHECK_FALSE(token_valid(*survivor));
+        CHECK_FALSE(fix.auth_mgr.validate_session(old_session, yuzu::server::auth::SessionTouch::kSlide).has_value());
+        CHECK(fix.auth_mgr.validate_session(session, yuzu::server::auth::SessionTouch::kSlide).has_value());
+        CHECK(scim.saml_links_for_scim_id(second->scim_id)->size() == 1);
+    }
+    SECTION("a revoke that does not persist refuses the sign-in and leaves the link") {
+        yuzu::server::pg::PgPool side{{.conninfo = tokens.dsn(), .size = 1}};
+        {
+            auto lease = side.acquire();
+            REQUIRE(lease);
+            auto res = yuzu::server::pg::exec_params(
+                lease.get(), "ALTER TABLE api_token_store.api_tokens RENAME TO api_tokens_fault",
+                std::vector<std::string>{});
+            REQUIRE(res.status() == PGRES_COMMAND_OK);
+        }
+        const yuzu::Labels error_labels{{"result", "error"}, {"role", "none"}};
+        const auto errors_before = fix.counter("yuzu_auth_saml_login_total", error_labels);
+        CHECK(run_saml_acs_flow(fix, f, name_id, {}).empty()); // no session cookie
+        CHECK(fix.counter("yuzu_auth_saml_login_total", error_labels) == errors_before + 1);
+        CHECK(scim.saml_links_for_scim_id(second->scim_id)->empty());
+        CHECK(scim.saml_links_for_scim_id(first->scim_id)->size() == 1);
+        CHECK(decide_issuance(&scim, principal) == IssuanceVerdict::kRefused);
+        const auto rows = fix.audit_events(20);
+        CHECK(std::ranges::any_of(rows, [&](const auto& row) {
+            return row.action == "auth.saml_login_failed" && row.result == "denied" &&
+                   row.principal == principal && row.detail == "reason=relink_revoke_failed";
+        }));
+    }
+}
+
+TEST_CASE("SAML ACS: a first sign-in whose identity-link read fails is refused and mints no "
+          "session",
+          "[pg][saml][auth_routes][relink][link_read]") {
+    const auto& f = saml_test_fixture();
+    SamlProvider provider(f.make_config());
+    REQUIRE(provider.is_enabled());
+    SamlRoutesFixture fix(&provider);
+    ScimStore scim{*fix.audit_pool};
+    REQUIRE(scim.is_open());
+    fix.auth_routes->set_scim_store(&scim);
+    const struct ScimUnbind {
+        AuthRoutes& routes;
+        ~ScimUnbind() { routes.set_scim_store(nullptr); }
+    } unbind{*fix.auth_routes};
+    const std::string name_id = "lena@example.test";
+    auto resource = scim.create_resource("lena", name_id);
+    REQUIRE(resource.has_value());
+    const auto run = [&](const char* sql) {
+        auto lease = fix.audit_pool->acquire();
+        REQUIRE(lease);
+        auto res = yuzu::server::pg::exec_params(lease.get(), sql, std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    };
+
+    // Breaks the externalId lookup only: the deny check selects none of this column.
+    run("ALTER TABLE scim_store.scim_resources RENAME COLUMN etag_version TO etag_gone");
+    const auto refused = run_saml_acs_flow(fix, f, name_id, {});
+    run("ALTER TABLE scim_store.scim_resources RENAME COLUMN etag_gone TO etag_version");
+
+    CHECK(refused.empty()); // no session cookie
+    CHECK(scim.saml_links_for_scim_id(resource->scim_id)->empty());
+    CHECK(fix.counter("yuzu_auth_saml_login_total", {{"result", "error"}, {"role", "none"}}) ==
+          1.0);
+    const auto rows = fix.audit_events(20);
+    CHECK(find_event(rows, "auth.saml.link_lookup_failed") != nullptr);
+    CHECK(std::ranges::any_of(rows, [](const auto& row) {
+        return row.action == "auth.saml_login_failed" && row.result == "denied" &&
+               row.detail == "reason=identity_link_read_failed";
+    }));
+    CHECK(std::ranges::none_of(rows,
+                               [](const auto& row) { return row.action == "auth.saml_login"; }));
+
+    // The retry, with a readable store, signs in and forms the link.
+    CHECK_FALSE(run_saml_acs_flow(fix, f, name_id, {}).empty());
+    CHECK(scim.saml_links_for_scim_id(resource->scim_id)->size() == 1);
+}
+
+TEST_CASE("SAML ACS: a NameID in a non-linkable format signs in, forms no link and revokes "
+          "nothing, even over an orphaned link",
+          "[pg][saml][auth_routes][relink]") {
+    const auto& f = saml_test_fixture();
+    SamlProvider provider(f.make_config());
+    REQUIRE(provider.is_enabled());
+    yuzu::test::ApiTokenStorePg tokens; // before the fixture: AuthRoutes keeps the pointer
+    SamlRoutesFixture fix(&provider, nullptr, tokens.get());
+    ScimStore scim{*fix.audit_pool};
+    REQUIRE(scim.is_open());
+    fix.auth_routes->set_scim_store(&scim);
+    const struct ScimUnbind {
+        AuthRoutes& routes;
+        ~ScimUnbind() { routes.set_scim_store(nullptr); }
+    } unbind{*fix.auth_routes};
+    const std::string name_id = "nell@example.test";
+    const std::string transient = "urn:oasis:names:tc:SAML:2.0:nameid-format:transient";
+    const auto principal = yuzu::server::saml::saml_principal_id(f.idp_entity_id, name_id);
+    const auto token_valid = [&](const std::string& raw) {
+        return tokens->validate_token_checked(raw, ApiTokenStore::TokenReadMode::kAuthoritative)
+                   .status == ApiTokenStore::TokenCheck::kValid;
+    };
+    auto first = scim.create_resource("nell", name_id);
+    REQUIRE(first.has_value());
+
+    SECTION("an active match is not linked") {
+        const auto session = run_saml_acs_flow(fix, f, name_id, {}, transient);
+        CHECK_FALSE(session.empty());
+        CHECK(scim.saml_links_for_scim_id(first->scim_id)->empty());
+        const auto rows = fix.audit_events(20);
+        CHECK(find_event(rows, "auth.saml.link_unmatched") == nullptr);
+        CHECK(find_event(rows, "auth.saml.link_lookup_failed") == nullptr);
+    }
+    SECTION("an orphaned link is neither repointed nor preceded by a revoke") {
+        const auto old_session = run_saml_acs_flow(fix, f, name_id, {}); // forms the link
+        REQUIRE_FALSE(old_session.empty());
+        REQUIRE(scim.saml_links_for_scim_id(first->scim_id)->size() == 1);
+        auto survivor = tokens->create_token("survivor", principal);
+        REQUIRE(survivor.has_value());
+        REQUIRE(scim.delete_by_scim_id(first->scim_id).value());
+        auto second = scim.create_resource("nell-again", name_id);
+        REQUIRE(second.has_value());
+
+        const auto session = run_saml_acs_flow(fix, f, name_id, {}, transient);
+        CHECK_FALSE(session.empty());
+        CHECK(token_valid(*survivor));
+        CHECK(fix.auth_mgr.validate_session(old_session, yuzu::server::auth::SessionTouch::kSlide)
+                  .has_value());
+        CHECK(scim.saml_links_for_scim_id(second->scim_id)->empty());
+        CHECK(scim.saml_links_for_scim_id(first->scim_id)->size() == 1);
+        CHECK(find_event(fix.audit_events(20), "auth.sso.relink_revoke") == nullptr);
+    }
+}
+
+TEST_CASE("SAML ACS: with no API token store an orphaned identity link refuses the sign-in",
+          "[pg][saml][auth_routes][relink]") {
+    const auto& f = saml_test_fixture();
+    SamlProvider provider(f.make_config());
+    REQUIRE(provider.is_enabled());
+    SamlRoutesFixture fix(&provider); // no token store: the revoke cannot run
+    ScimStore scim{*fix.audit_pool};
+    REQUIRE(scim.is_open());
+    fix.auth_routes->set_scim_store(&scim);
+    const struct ScimUnbind {
+        AuthRoutes& routes;
+        ~ScimUnbind() { routes.set_scim_store(nullptr); }
+    } unbind{*fix.auth_routes};
+    const std::string name_id = "nils@example.test";
+
+    auto first = scim.create_resource("nils", name_id);
+    REQUIRE(first.has_value());
+    REQUIRE_FALSE(run_saml_acs_flow(fix, f, name_id, {}).empty()); // forms the link
+    REQUIRE(scim.delete_by_scim_id(first->scim_id).value());
+    auto second = scim.create_resource("nils-again", name_id);
+    REQUIRE(second.has_value());
+
+    CHECK(run_saml_acs_flow(fix, f, name_id, {}).empty());
+    CHECK(scim.saml_links_for_scim_id(second->scim_id)->empty());
+    CHECK(scim.saml_links_for_scim_id(first->scim_id)->size() == 1);
+    CHECK(std::ranges::any_of(fix.audit_events(20), [](const auto& row) {
+        return row.action == "auth.saml_login_failed" && row.result == "denied" &&
+               row.detail == "reason=relink_revoke_failed";
+    }));
+}
+#endif

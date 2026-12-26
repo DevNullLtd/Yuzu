@@ -1003,6 +1003,14 @@ in memory and requires every mutation to be caught; it is its own advisory job,
 reason as the owner-key self-test above. Both runs are also registered in `tests/meson.build`
 (suite `docs`), so the self-test still gates on the required `Linux gcc-15 debug` leg.
 
+### Service token minter authority wiring gate (`docs` suite + `docs-lint.yml`)
+
+`tests/test_service_minter_authority_wiring_lexical.py` is a best-effort lexical check, not a
+control-flow proof, that the admit gates, the dispatch-reach facts and `server.cpp`'s wiring
+(which no unit test builds) keep asking the one minter check. Its self-test mutates the real
+sources in memory and requires every requirement id to go red. Both run in `docs-lint.yml` and
+are registered in `tests/meson.build` (suite `docs`).
+
 ### ClusterFuzzLite (`cflite-pr.yml` + `cflite-batch.yml`)
 
 PR-scoped libFuzzer fuzzing of the untrusted-input parsers (target

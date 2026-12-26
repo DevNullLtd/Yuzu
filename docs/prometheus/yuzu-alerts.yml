@@ -2329,7 +2329,9 @@ groups:
             per-agent scoped permission gate that follows such a read leaves
             an audit row with action auth.scoped_permission_required whose
             detail ends "(read degraded: rbac_store)" (a 403, unlike the
-            503 ceiling forms of the same action).
+            503 ceiling forms of the same action). The same read failing
+            while a service-scoped token is checked against its creating
+            account is a 503 whose detail ends "(source=rbac_store)".
           runbook_url: "https://docs.yuzu.io/runbooks/rbac-read-degraded"
 
       - alert: YuzuRbacBreakerOpen
@@ -3172,6 +3174,68 @@ groups:
             yuzu_pg_pool_in_use for genuine connection exhaustion vs. a
             connect-level failure.
           runbook_url: "https://docs.yuzu.io/runbooks/engine-principal-store-recovery"
+
+      # A service-scoped token is bounded by the account that created it, so every such request
+      # and every open stream reads that account (and, for a single-sign-on account, its SCIM
+      # link). A failed read fails closed: a retryable 503 on a request, a stream that closes
+      # after its grace. The counters below are the only signal of that dependency failing.
+      - alert: YuzuServiceTokenMinterReadDegraded
+        expr: |
+          sum(increase(yuzu_auth_service_token_minter_refused_total{reason="read_degraded"}[10m]))
+          + sum(increase(yuzu_auth_service_token_minter_reach_refused_total{reason="read_degraded"}[10m]))
+          > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Service-scoped tokens are being refused because the creating account cannot be read"
+          description: >-
+            yuzu_auth_service_token_minter_refused_total{reason="read_degraded"}
+            or yuzu_auth_service_token_minter_reach_refused_total{reason="read_degraded"}
+            increased within the last 10 minutes and the condition held for 5
+            minutes. The failure may already have cleared: this alert resolves
+            about 10 minutes after the last refusal. The failing read is
+            the read of the account that created a service-scoped token (the
+            auth users table, and the SCIM link for a single-sign-on account),
+            or of its grants. Requests from those tokens get a
+            retryable 503 and their open event streams close after the
+            outage grace; nothing is granted while the read fails. Check
+            yuzu_auth_get_user_role_store_error_total and the RBAC and
+            management-group degrade counters, then Postgres health
+            (yuzu_pg_acquire_wait_seconds, yuzu_pg_pool_in_use). A refusal
+            made by a request writes an audit row (detail "read degraded
+            resolving the minting account's authority (source=...)", then the
+            refused token's id and the permission) only while the audit store
+            is reachable. An open stream's re-check writes no row, and during
+            a Postgres outage rows are lost
+            (yuzu_server_audit_emit_failed_total), so read the counters first.
+
+      # Held-open event streams that could not confirm their authority within the outage grace.
+      - alert: YuzuSseStreamAuthUnavailable
+        expr: |
+          sum by (surface) (increase(yuzu_server_sse_stream_closes_total{reason="auth_unavailable"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Event streams are closing because their authority cannot be confirmed"
+          description: >-
+            yuzu_server_sse_stream_closes_total{reason="auth_unavailable"}
+            increased on {{ $labels.surface }} within the last 10 minutes. Each
+            stream is counted once, when it closes, so this alert can resolve
+            while the outage continues; check
+            yuzu_auth_service_token_minter_refused_total and
+            YuzuServerPostgresUnreachable for the live state. Open streams
+            re-check their caller about every 10 seconds, and one whose
+            re-check cannot be answered (the session, token, account or RBAC
+            read fails) is closed after about 30 seconds of grace. Clients
+            reconnect when told to, so this is usually a store outage seen from
+            the stream side. Correlate with yuzu_pg_acquire_wait_seconds and
+            yuzu_pg_pool_in_use, and with
+            yuzu_auth_service_token_minter_refused_total{reason="read_degraded"}
+            for streams held by service-scoped tokens. The alert covers every
+            stream caller, not only service-scoped tokens, and each close
+            writes its close audit row only while the audit store is reachable.
 
   - name: yuzu-dispatch
     rules:

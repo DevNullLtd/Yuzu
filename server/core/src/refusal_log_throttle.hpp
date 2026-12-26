@@ -7,7 +7,8 @@
 /// cycle, and a 409 does not prove it ever stops, so an unthrottled warn line per attempt is a
 /// log flood driven by an external party. The caller still writes its audit row and bumps its
 /// counter on EVERY refusal (the evidence is never throttled); only the human-readable log line
-/// is demoted. Header-only and clock-injectable so the policy is unit-testable without sleeping.
+/// is bounded: a throttled caller drops it or demotes it to debug, as that site decides.
+/// Header-only and clock-injectable so the policy is unit-testable without sleeping.
 
 #include <chrono>
 #include <cstddef>
@@ -27,8 +28,8 @@ public:
 
     /// True when the caller should log `key` at warn level now (the first sighting, or the first
     /// one at least `interval` after the last warn for that key); false when it should demote the
-    /// line to debug. Memory is bounded by `max_keys`: when the table is full, entries older than
-    /// the interval are evicted first, and if none is evictable the key is not tracked and is
+    /// line (drop it or log it at debug). Memory is bounded by `max_keys`: when the table is
+    /// full, entries older than the interval are evicted first, and if none is evictable the key is not tracked and is
     /// demoted (never an unbounded map, never a missed audit row).
     [[nodiscard]] bool should_warn(const std::string& key, Clock::time_point now = Clock::now()) {
         std::lock_guard lock(mu_);

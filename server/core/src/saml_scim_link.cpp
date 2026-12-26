@@ -1,5 +1,7 @@
 #include "saml_scim_link.hpp"
 
+#include "deprovision_revoke.hpp" // orphan_relink_withheld
+
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/scim_store.hpp>
 
@@ -60,7 +62,8 @@ bool is_linkable_name_id_format(const std::string& name_id_format) {
 SamlScimLinkOutcome link_saml_login_to_scim(ScimStore* scim_store, const std::string& entity_id,
                                             const std::string& name_id,
                                             const std::string& name_id_format,
-                                            yuzu::MetricsRegistry* metrics) {
+                                            yuzu::MetricsRegistry* metrics,
+                                            bool orphan_credentials_revoked) {
     if (!scim_store)
         return SamlScimLinkOutcome::not_linkable;
 
@@ -98,6 +101,15 @@ SamlScimLinkOutcome link_saml_login_to_scim(ScimStore* scim_store, const std::st
     }
 
     const auto& match = *lookup.resource;
+    const auto current = scim_store->saml_linked_resource_active(entity_id, name_id);
+    if (orphan_relink_withheld(current, orphan_credentials_revoked)) {
+        if (!current)
+            return SamlScimLinkOutcome::lookup_store_error;
+        spdlog::warn("ADR-2001: SAML identity link not written (entity_id={}, scim_id={}): it is "
+                     "orphaned and this sign-in did not revoke the identity's credentials",
+                     entity_id, match.scim_id);
+        return SamlScimLinkOutcome::orphan_relink_withheld;
+    }
     if (!scim_store->upsert_saml_link(entity_id, name_id, match.scim_id)) {
         spdlog::warn("ADR-2001 PR4a: failed to persist SAML identity link (entity_id={}, "
                     "scim_id={}) — login proceeds",
@@ -139,10 +151,11 @@ SamlLoginDenyDecision saml_login_denied_deprovisioned(ScimStore* scim_store,
         if (scim_store->find_unique_active_by_external_id(name_id)) {
             // An ACTIVE resource now exists for this externalId — the
             // identity was re-provisioned under a new scim_id. Proceed;
-            // the imminent link_saml_login_to_scim call repoints the stale
-            // link row to the new id, so the NEXT login resolves clean via
-            // the ordinary active-link path.
-            return {.denied = false, .scim_id = std::nullopt};
+            // the caller revokes this identity's credentials and then
+            // link_saml_login_to_scim repoints the stale link row to the
+            // new id, so the NEXT login resolves clean via the ordinary
+            // active-link path.
+            return {.denied = false, .scim_id = std::nullopt, .reprovisioned_orphan = true};
         }
         // No active resource for this externalId — genuinely deprovisioned
         // (not re-provisioned). Deny and name the stale (now-gone) resource.

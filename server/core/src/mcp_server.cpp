@@ -3764,8 +3764,12 @@ static const ToolDef kTools[] = {
      "(plugin,action). Mirrors POST /api/v1/bundles. Requires Execution:Execute. A "
      "service-scoped token is also held to its ITServiceOwner ceiling for Execution:Execute and for every "
      "step; one step outside it refuses the whole call before anything is sent (-32003), so this "
-     "tool is not a way around a token's ceiling. While four-eyes is enforcing, a step that "
-     "changes a device refuses the whole call and nothing is sent: second_person_required "
+     "tool is not a way around a token's ceiling. The token is also bounded by the account that "
+     "created it: that account must be active and hold Execution:Execute for the device. "
+     "That refusal keeps its HTTP status: 403 with reason minter_account_inactive or "
+     "minter_grant_missing, or, when the account or its grants cannot be read, 503 with "
+     "retry_after_ms 5000. While four-eyes is "
+     "enforcing, a step that changes a device refuses the whole call and nothing is sent: second_person_required "
      "(-32003, permanent; no grant lifts it) or, when the server could not read its four-eyes "
      "state, four_eyes_state_unknown (-32603, retry_after_ms 5000); data.reason names which.",
      R"j({"type":"object","properties":{)j"
@@ -4161,7 +4165,12 @@ static const ToolDef kTools[] = {
      "permission (a role held on a management group does not admit the caller), the SAME "
      "check the REST route runs; "
      "RBAC must be enabled for a scope_service token at all. The raw token is returned exactly "
-     "once - store it now. Mirrors POST /api/v1/tokens. Requires ApiToken:Write (approval-gated "
+     "once - store it now. A scope_service token can do on a device only what the account that "
+     "created it can do there, and is refused while that account is inactive. A tool that asks "
+     "the per-device gate (execute_bundle does) refuses such a token with HTTP 403 and reason "
+     "minter_account_inactive or minter_grant_missing, or with HTTP 503 and retry_after_ms "
+     "when the account or its grants cannot be read. "
+     "Mirrors POST /api/v1/tokens. Requires ApiToken:Write (approval-gated "
      "at the supervised MCP tier - maker-checker for self-service credential minting). Requires "
      "a tiered bearer token; a tierless credential is refused at /mcp/v1/ admission "
      "(kPermissionDenied, 'requires an MCP-tier bearer token'). "
@@ -4545,7 +4554,7 @@ static const ToolDef kTools[] = {
      "check. Requires Security:Write (supervised MCP tier; approval-gated).",
      R"j({"type":"object","properties":{"enabled":{"type":"boolean","description":"true to enable RBAC enforcement, false to disable it"}},"required":["enabled"]})j",
      R"j({"type":"object","properties":{"enabled":{"type":"boolean"},"previous_enabled":{"type":"boolean"},"changed":{"type":"boolean"},)j"
-     R"j("post_transition_administrators":{"type":"integer","minimum":0,"description":"after enabling: fleet-wide Administrator grants held by principals with an active auth.users row (local accounts, and provisioned OpenID Connect principals; a SAML principal has no row and is never counted; an SSO row stays active until deactivated by other means, and SCIM deprovisioning revokes sessions, tokens and login without deactivating it); after disabling: active local accounts holding the admin role"},)j"
+     R"j("post_transition_administrators":{"type":"integer","minimum":0,"description":"after enabling: fleet-wide Administrator grants held by principals with an active auth.users row (local accounts, and provisioned OpenID Connect principals; a SAML principal is never counted, whatever its sign-in row says; an SSO row stays active until deactivated by other means, and SCIM deprovisioning revokes sessions, tokens and login without deactivating it); after disabling: active local accounts holding the admin role"},)j"
      R"j("audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this action itself failed"})j"
      R"j(},"required":["enabled","previous_enabled","changed","post_transition_administrators"]})j"},
 
@@ -11466,6 +11475,22 @@ McpServer::HandlerFn McpServer::build_handler(
                 // kApprovalExemptTools list (each name and its owner ruling are recorded there);
                 // every other tool is unchanged.
                 if (requires_approval_for_tool(tier, tool_name, sec_type, sec_op)) {
+                    // A service-scoped session can never run execute_instruction or
+                    // create_result_set_from_echo_query: each handler's first gate is the global
+                    // Execution:Execute check, which refuses it (the pair is not on the empty
+                    // kServiceScopeGlobalSafe). That gate sits below this block, so without this
+                    // check the call would mint a pending approval, or spend a ticket, under the
+                    // creating account's name and then be refused. Run the SAME gate first; it
+                    // writes its own refusal row and body, and the handler keeps its check as
+                    // defence in depth. Not applied to the tools whose handler gates per target
+                    // (execute_bundle, delete_tag, quarantine_device): a service-scoped token can
+                    // pass those, so an approval for them is a real request. A tool added here
+                    // must have that global gate as its handler's first check.
+                    if ((tool_name == "execute_instruction" ||
+                         tool_name == "create_result_set_from_echo_query") &&
+                        !session->token_scope_service.empty() &&
+                        !perm_fn(req, res, std::string(sec_type), std::string(sec_op)))
+                        return;
                     // ── Approval ticket flow (#289 / Issue 13.5, design D1) ──
                     // ticket-then-recall: the first call MINTS a pollable
                     // approval and returns kApprovalRequired (-32006) with
@@ -25104,7 +25129,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 yuzu::server::detail::LiveGaugeMirror gauge_mirror{
                     stream_budget,
                     metrics != nullptr ? &metrics->gauge(live::kLiveInFlightMetric) : nullptr};
-                auto live_admission = live::admit_live_read(stream_budget, draining_fn_, session->username);
+                auto live_admission = live::admit_live_read(
+                    stream_budget, draining_fn_, yuzu::server::stream_attach::budget_principal(*session));
                 gauge_mirror.publish();
                 if (live_admission.refused) {
                     outcome = *live_admission.refused;
@@ -26091,7 +26117,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 yuzu::server::detail::LiveGaugeMirror gauge_mirror{
                     stream_budget,
                     metrics != nullptr ? &metrics->gauge(live::kLiveInFlightMetric) : nullptr};
-                auto live_admission = live::admit_live_read(stream_budget, draining_fn_, session->username);
+                auto live_admission = live::admit_live_read(
+                    stream_budget, draining_fn_, yuzu::server::stream_attach::budget_principal(*session));
                 gauge_mirror.publish();
                 if (live_admission.refused) {
                     outcome = *live_admission.refused;
@@ -28637,9 +28664,13 @@ McpServer::HandlerFn McpServer::build_handler(
                 // rule above rather than adding a second convention.
                 const bool streamed_post_enabled =
                     p_streamed_post_on != nullptr && *p_streamed_post_on;
+                // A service-scoped session is never streamed: the stream pump's cached check does
+                // not ask about the minting account. The Execution:Execute gate above refuses
+                // such a session today; this holds if that changes.
                 const bool streamed_mode =
                     bridge_eligible && streamed_post_enabled && stream_budget != nullptr &&
                     mcp_sessions != nullptr &&
+                    !is_service_scoped_caller(*session) &&
                     mcp::transport::accept_wants_sse(req.get_header_value("Accept"));
                 if (bridge_eligible) {
                     // The session id was validated (principal- and class-bound) at handler
@@ -30717,17 +30748,15 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (approval_ticket_just_consumed)
                     caller.approval_provenance = yuzu::server::ApprovalProvenance::Ticket;
                 // #9162: a service-scoped token is held to its ITServiceOwner ceiling twice. Here,
-                // for Execution:Execute itself (the REST twin's scoped gate runs the same ceiling;
-                // this handler has no permission gate of its own; the RBAC-off refusal just
-                // below matches the REST twin), and per step at the dispatch chokepoint,
-                // which decides each pair on the MINTER's grant and reads `caller.service_scoped`
-                // to add the ceiling. Both fail closed: an unwired ceiling function or an
-                // unreadable ceiling refuses the call, nothing is sent.
+                // for Execution:Execute itself (the RBAC-off refusal and ceiling just below, then
+                // the per-device scoped gate the REST twin also asks), and per step at the dispatch
+                // chokepoint, which decides each pair on the MINTER's grant and reads
+                // `caller.service_scoped` to add the ceiling. Both fail closed: an unwired ceiling
+                // function or an unreadable ceiling refuses the call, nothing is sent.
                 caller.service_scoped = !session->token_scope_service.empty();
-                // The REST twin refuses a service-scoped token outright while RBAC enforcement is
-                // off ("service-scoped tokens require RBAC to be enabled"); with it off the minter's
-                // grant is legacy-open, so the ceiling and the per-step check would be the only
-                // limits. Refuse here too, as the twin does (#9164 review, UP-11).
+                // With RBAC enforcement off the minter's grant is legacy-open, so a service-scoped
+                // token is refused outright ("service-scoped tokens require RBAC to be enabled"),
+                // as the REST twin's scoped gate refuses it (#9164 review, UP-11).
                 if (caller.service_scoped && !rbac_enforcement_in_effect(rbac_store)) {
                     mcp_audit("denied", "service-scoped token blocked: RBAC enforcement is off");
                     res.status = 403;
@@ -30772,6 +30801,23 @@ McpServer::HandlerFn McpServer::build_handler(
                                                   mcp::kMcpStoreFaultRetryMs),
                                 "application/json");
                         }
+                        return;
+                    }
+                }
+                // A service-scoped token asks the per-device gate the REST bundle twin asks. The
+                // in_scope check below can only answer "not in your visible scope", which hides an
+                // inactive minting account, a missing grant and a failed read; the gate writes the
+                // answer itself (403 with its reason, or a retryable 503) and counts it.
+                if (caller.service_scoped) {
+                    if (!scoped_perm_fn) {
+                        mcp_audit("denied", "service-scoped token blocked: scope gate not "
+                                            "configured");
+                        res.set_content(a4_error(kInternalError, "scope gate not configured"),
+                                        "application/json");
+                        return;
+                    }
+                    if (!scoped_perm_fn(req, res, "Execution", "Execute", agent_id)) {
+                        mcp_audit("denied", "agent_id=" + agent_id + " scoped gate refused");
                         return;
                     }
                 }

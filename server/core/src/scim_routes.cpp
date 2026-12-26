@@ -345,6 +345,46 @@ void bump_deprovision_saml_unlinked(auth::AuthManager* auth_mgr) {
 
 // ── Audit ────────────────────────────────────────────────────────────────
 
+/// The credential revoke a SCIM reactivation or revive has run, held for the rest of that
+/// request: `audit()` appends it to every row that is not a success. The revoke cannot be
+/// undone and the IdP's retry revokes nothing, so the failed request's rows are the only place
+/// its counts can be recorded. The text is read when a row is written and is empty until a
+/// revoke ran. One request runs on one thread.
+class RevocationEvidenceScope {
+public:
+    explicit RevocationEvidenceScope(const std::string& evidence) noexcept : previous_(pending) {
+        pending = &evidence;
+    }
+    // A temporary would leave `pending` dangling at the end of the full expression.
+    explicit RevocationEvidenceScope(std::string&&) = delete;
+    ~RevocationEvidenceScope() { pending = previous_; }
+    RevocationEvidenceScope(const RevocationEvidenceScope&) = delete;
+    RevocationEvidenceScope& operator=(const RevocationEvidenceScope&) = delete;
+
+    static inline thread_local const std::string* pending = nullptr;
+
+private:
+    const std::string* previous_; ///< restored on exit, so a nested scope hands back its outer one
+};
+
+/// `summary` (the `k=v` text `revoke_before_reactivation` returns) behind
+/// `credentials_revoked=true`, with `key_prefix` on every key so a row that also carries a later
+/// revoke's summary names each key once.
+std::string revocation_evidence(const std::string& summary, std::string_view key_prefix) {
+    std::string out = std::string(key_prefix) + "credentials_revoked=true";
+    std::size_t start = 0;
+    while (start < summary.size()) {
+        const auto end = std::min(summary.find(' ', start), summary.size());
+        const auto token = std::string_view(summary).substr(start, end - start);
+        out += ' ';
+        if (token.find('=') != std::string_view::npos)
+            out += key_prefix;
+        out += token;
+        start = end + 1;
+    }
+    return out;
+}
+
 /// Emit a SCIM audit row. AuditStore::log is [[nodiscard]] bool; per the
 /// evidence-integrity contract (audit_store.hpp) EVERY caller on this
 /// surface — including the three termination actions (deactivated/deleted/
@@ -372,6 +412,11 @@ bool audit(auth::AuthManager* auth_mgr, AuditStore* audit_store, const httplib::
     ev.target_type = target_type; // "User" (default) or "Group" (#2021 group ops)
     ev.target_id = target_id;
     ev.detail = detail;
+    if (const auto* revoked = RevocationEvidenceScope::pending;
+        revoked && !revoked->empty() && result != "success") {
+        ev.detail += ev.detail.empty() ? "" : " ";
+        ev.detail += *revoked;
+    }
     ev.result = result;
     ev.source_ip = req.remote_addr;
     ev.user_agent = req.get_header_value("User-Agent");
@@ -2206,6 +2251,56 @@ ProvisionPrecheck provisioning_prechecks(auth::AuthManager* auth_mgr, const std:
     return ProvisionPrecheck::Ok;
 }
 
+/// ADR-2001: an API token minted while a deprovision was in flight is not revoked by it and would
+/// work again once the account is active, so a SCIM reactivation revokes first, through the same
+/// orchestrator the deprovision seams use. `principals` is nullopt when the linked identities
+/// could not be read. Fails closed: false means the response and the audit row are written and
+/// the caller MUST NOT reactivate.
+bool revoke_before_reactivation(const std::optional<std::vector<std::string>>& principals,
+                                ApiTokenStore* token_store, auth::AuthManager* auth_mgr,
+                                AuditStore* audit_store, const httplib::Request& req,
+                                httplib::Response& res, const std::string& audit_action,
+                                const std::string& target_id, std::string& detail_out) {
+    if (!principals.has_value()) {
+        spdlog::error("ScimRoutes: identity-link resolution failed for '{}' - refusing to "
+                      "reactivate without revoking the linked identities' credentials",
+                      ::yuzu::log_key_token(target_id));
+        send_scim_error(res, 500, "failed to resolve linked identities");
+        audit(auth_mgr, audit_store, req, audit_action, "failure", target_id,
+              "identity_link_resolution_failed");
+        return false;
+    }
+    if (!token_store || !token_store->is_open()) {
+        spdlog::error("ScimRoutes: ApiTokenStore unavailable - refusing to reactivate '{}' "
+                      "without being able to revoke its credentials",
+                      ::yuzu::log_key_token(target_id));
+        send_scim_error(res, 503, "credential store unavailable");
+        audit(auth_mgr, audit_store, req, audit_action, "failure", target_id,
+              "api_token_store_unavailable");
+        return false;
+    }
+    const auto revoked = revoke_deprovision_credentials(*token_store, *auth_mgr, *principals);
+    detail_out = "api_tokens_revoked=" + std::to_string(revoked.api_tokens_revoked) +
+                 " sessions_revoked=" + std::to_string(revoked.sessions_revoked) +
+                 " principals=" + std::to_string(principals->size()) +
+                 enumerate_principals_for_audit(*principals);
+    if (!revoked.all_persisted()) {
+        if (!revoked.api_tokens_persisted)
+            detail_out += " api_tokens_db_error=true";
+        if (!revoked.sessions_persisted)
+            detail_out += " sessions_db_error=true";
+        spdlog::error("ScimRoutes: the credential revoke did not persist for '{}' - refusing to "
+                      "reactivate (ADR-2001 fail-closed)",
+                      ::yuzu::log_key_token(target_id));
+        send_scim_error(res, 500,
+                        "failed to revoke " + std::string(failed_legs_phrase(revoked)) +
+                            " before reactivation");
+        audit(auth_mgr, audit_store, req, audit_action, "failure", target_id, detail_out);
+        return false;
+    }
+    return true;
+}
+
 /// Reactivate the auth account backing `resource` (provenance-guarded) and
 /// mark the SCIM resource active again. Shared by PATCH active=true and PUT
 /// active=true — the un-suspend counterpart of `deactivate`. The provenance
@@ -2216,8 +2311,9 @@ ProvisionPrecheck provisioning_prechecks(auth::AuthManager* auth_mgr, const std:
 /// mirror-write failure (M-ATOMICITY). A failed termination-class audit does
 /// NOT fail the call — see `audit()`'s doc comment (set-and-proceed, CC6.8
 /// enforced via the failure-counter alert).
-bool reactivate(ScimStore* scim_store, auth::AuthManager* auth_mgr, AuditStore* audit_store,
-                const httplib::Request& req, httplib::Response& res, const ScimResource& resource) {
+bool reactivate(ScimStore* scim_store, ApiTokenStore* token_store, auth::AuthManager* auth_mgr,
+                AuditStore* audit_store, const httplib::Request& req, httplib::Response& res,
+                const ScimResource& resource, std::string& revoke_evidence) {
     if (!provenance_ok(auth_mgr, audit_store, req, resource.username, resource.scim_id,
                        "scim.user.reactivated", res))
         return false;
@@ -2251,6 +2347,13 @@ bool reactivate(ScimStore* scim_store, auth::AuthManager* auth_mgr, AuditStore* 
         bump_provenance_denied(auth_mgr);
         return false;
     }
+    std::string revoke_detail;
+    if (!revoke_before_reactivation(
+            resolve_deprovision_principals(*scim_store, resource.scim_id, resource.username),
+            token_store, auth_mgr, audit_store, req, res, "scim.user.reactivated", resource.scim_id,
+            revoke_detail))
+        return false;
+    revoke_evidence = revocation_evidence(revoke_detail, "");
     if (!auth_mgr->reactivate_user(resource.username)) {
         spdlog::error("ScimRoutes: AuthManager::reactivate_user failed for '{}' (scim_id={})",
                      ::yuzu::log_key_token(resource.username), resource.scim_id);
@@ -2269,7 +2372,8 @@ bool reactivate(ScimStore* scim_store, auth::AuthManager* auth_mgr, AuditStore* 
         return false;
     }
     // Set-and-proceed (UP-N2) — see the matching comment in `deactivate()`.
-    audit(auth_mgr, audit_store, req, "scim.user.reactivated", "success", resource.scim_id);
+    audit(auth_mgr, audit_store, req, "scim.user.reactivated", "success", resource.scim_id,
+          revoke_detail);
     return true;
 }
 
@@ -2490,6 +2594,9 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
         // concurrent revive's rollback can never deactivate a DIFFERENT
         // call's winning account.
         bool created_auth_row_this_call = false;
+        std::string revival_detail;   // what a revive revoked, for the success row
+        std::string revival_evidence; // the same, for every later row that is not a success
+        const RevocationEvidenceScope evidence_scope(revival_evidence);
 
         if (source_result.has_value()) {
             // REVIVE: a tombstoned or half-created SCIM account this IdP
@@ -2498,6 +2605,16 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             // pointlessly, and reactivate_user is the correct idempotent
             // primitive: it does not touch credentials/rotate the discard
             // password).
+            if (!revoke_before_reactivation(
+                    resolve_deprovision_principals_for_username(scim_store, input.user_name),
+                    token_store, auth_mgr, audit_store, req, res, "scim.user.provisioned",
+                    input.user_name, revival_detail)) {
+                record_request(auth_mgr, "create", res.status);
+                return;
+            }
+            // With active:false a second revoke follows, so these keys take a prefix.
+            revival_evidence =
+                revocation_evidence(revival_detail, input.active.value_or(true) ? "" : "revival_");
             if (!auth_mgr->reactivate_user(input.user_name)) {
                 spdlog::error("ScimRoutes: reactivate_user failed reviving '{}'",
                              ::yuzu::log_key_token(input.user_name));
@@ -2868,8 +2985,11 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
         res.set_content(scim::user_to_json(*resource, base).dump(), kScimJson);
         // set-and-proceed (every SCIM audit call is, per `audit()`'s doc
         // comment) — the 201 above already committed regardless of whether
-        // this row persists. `revoke_detail` is empty unless the
-        // active:false branch above ran a credential revoke.
+        // this row persists. The detail names what a revive or the
+        // active:false branch above revoked.
+        if (!revival_detail.empty())
+            revoke_detail =
+                revoke_detail.empty() ? revival_detail : revoke_detail + " " + revival_evidence;
         audit(auth_mgr, audit_store, req, "scim.user.provisioned", "success", resource->scim_id,
              revoke_detail);
         record_request(auth_mgr, "create", 201);
@@ -2994,6 +3114,9 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     record_request(auth_mgr, "replace", res.status);
                     return;
                 }
+                // Set by reactivate(); every later row that is not a success carries it.
+                std::string revoke_evidence;
+                const RevocationEvidenceScope evidence_scope(revoke_evidence);
                 auto id = req.matches[1].str();
                 auto resource_lookup = scim_store->get_by_scim_id_checked(id);
                 if (!resource_lookup) {
@@ -3051,7 +3174,8 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     resource->active = false;
                     active_transitioned = true;
                 } else if (input.active.has_value() && *input.active && !resource->active) {
-                    if (!reactivate(scim_store, auth_mgr, audit_store, req, res, *resource)) {
+                    if (!reactivate(scim_store, token_store, auth_mgr, audit_store, req, res,
+                                    *resource, revoke_evidence)) {
                         record_request(auth_mgr, "replace", res.status);
                         return;
                     }
@@ -3199,6 +3323,9 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                       record_request(auth_mgr, "patch", res.status);
                       return;
                   }
+                  // Set by reactivate(); every later row that is not a success carries it.
+                  std::string revoke_evidence;
+                  const RevocationEvidenceScope evidence_scope(revoke_evidence);
                   auto id = req.matches[1].str();
                   auto resource_lookup = scim_store->get_by_scim_id_checked(id);
                   if (!resource_lookup) {
@@ -3258,8 +3385,8 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                           resource->active = false;
                           active_transitioned = true;
                       } else if (*patch.active && !resource->active) {
-                          if (!reactivate(scim_store, auth_mgr, audit_store, req, res,
-                                         *resource)) {
+                          if (!reactivate(scim_store, token_store, auth_mgr, audit_store, req, res,
+                                          *resource, revoke_evidence)) {
                               record_request(auth_mgr, "patch", res.status);
                               return;
                           }

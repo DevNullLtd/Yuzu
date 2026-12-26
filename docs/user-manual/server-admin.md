@@ -4844,8 +4844,8 @@ membership — mirroring the OIDC `--oidc-admin-group` mechanism:
 |---|---|---|
 | `--saml-group-attribute` | `YUZU_SAML_GROUP_ATTRIBUTE` | `<Attribute Name="...">` in the assertion's `<AttributeStatement>` whose `<AttributeValue>`s are group identifiers. |
 | `--saml-admin-group` | `YUZU_SAML_ADMIN_GROUP` | The group value (from `--saml-group-attribute`) that grants `role=admin`. |
-| `--saml-name-attribute` | `YUZU_SAML_NAME_ATTRIBUTE` | Optional. `<Attribute Name="...">` whose first value is the user's display name (e.g. Entra's `displayname` claim URI). Empty (default) leaves the session display as the raw NameID. **Display/audit only — never an identity or authz input.** |
-| `--saml-email-attribute` | `YUZU_SAML_EMAIL_ATTRIBUTE` | Optional. `<Attribute Name="...">` whose first value is the user's email (e.g. Entra's `emailaddress` claim URI). Used only as a display fallback and logged — **never stored durably or used for identity.** |
+| `--saml-name-attribute` | `YUZU_SAML_NAME_ATTRIBUTE` | Optional. `<Attribute Name="...">` whose first value is the user's display name (e.g. Entra's `displayname` claim URI). Empty (default) leaves the session display as the raw NameID. The SAML account row's display name is this value, else the raw NameID, never the email. **Display/audit only, never an identity or authz input.** |
+| `--saml-email-attribute` | `YUZU_SAML_EMAIL_ATTRIBUTE` | Optional. `<Attribute Name="...">` whose first value is the user's email (e.g. Entra's `emailaddress` claim URI). Used only as a display fallback (it can be the session's display name for the life of that session) and logged, **never written to the SAML account row or used for identity.** |
 
 A session is `role=admin` only when both flags are set and the assertion's
 group list contains an **exact match** for `--saml-admin-group`; otherwise
@@ -6272,6 +6272,11 @@ A store that does not answer is shown as an unavailable panel, never as an empty
 | `GET` | `/fragments/settings/api-tokens` | Render the API tokens management fragment (HTMX). Sent with `Cache-Control: no-store, private` and `Vary: Cookie`, as are the create and revoke answers that re-render the list. |
 | `POST` | `/api/settings/api-tokens` | Create a new API bearer token. Form fields: `name`, `ttl_hours`, `mcp_tier`; an MCP-tier token needs a TTL of at most 2160 hours. MFA step-up gated, as `POST /api/v1/tokens` is. |
 | `DELETE` | `/api/settings/api-tokens/{id}` | Revoke an API token by ID. MFA step-up gated, as `DELETE /api/v1/tokens/{id}` is. |
+
+**Service-scoped tokens and the account that created them.** A service-scoped token (created with `scope_service`) is bounded at each request by the account that created it, which must be active; see [Service-Scoped Tokens](authentication.md#service-scoped-tokens) for the answers. Two points for the administrator who offboards people:
+
+- **A single-sign-on identity with no SCIM record counts as active.** An `oidc:` or `saml:` creator is refused when its linked SCIM record is deactivated or deleted (and an `oidc:` or `saml:` creator also when its account row is). One the server holds no SCIM record for (never linked, or SCIM not enabled, where every such identity qualifies whatever records remain) passes the SCIM check; the creator is then also refused when its account row is deactivated or removed. A SAML creator who has not signed in since the upgrade has no row and is refused until it does. An `oidc:` or `saml:` creator the account store cannot hold (a SAML NameID with a space, `=`, `;`, a backslash, a quote or a backtick, or an id over 255 bytes) gets no row and stays decided by its SCIM record alone. Removing the person at the identity provider does not stop their service-scoped tokens: revoke them, or deactivate or delete the linked SCIM record (**Tokens and principals** below, or `DELETE /api/v1/tokens/{token_id}`). This is an owner ruling, recorded in ADR 1006 "Update (2026-12-13)".
+- **With RBAC enforcement off, the permission and fleet-read gates refuse every existing service-scoped token.** Service-scoped tokens need RBAC enforcement; while it is off the permission gates and the fleet-read gate answer `403` (`service-scoped tokens require RBAC to be enabled`) before the creating account is looked at, and the routes that send to a device reach no device. The gates decide on each request, so the rule above applies again once enforcement is back on.
 
 ### Tokens and principals page
 

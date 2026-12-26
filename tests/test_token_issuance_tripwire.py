@@ -20,8 +20,8 @@ CHECK 2 (checked entry points). Every call of `create_token_for(` / `rotate_toke
   in api_token_store.cpp, token_issuance_caller.hpp and (as a comment-free code token) nowhere
   else: a route never constructs a caller by hand.
 CHECK 3 (gate wiring). server.cpp calls `set_issuance_gate(` exactly once, with a body that calls
-  `decide_issuance(` and hands it a null store when SCIM is disabled (`cfg_.scim_enable ? ... :
-  nullptr`); asserts `issuance_gate_wired()` exactly once, inside `run()` and BEFORE its
+  `decide_issuance(` and hands it `scim_store_if_enabled()`, whose one body returns a null store
+  when SCIM is disabled (`cfg_.scim_enable ? ... : nullptr`); asserts `issuance_gate_wired()` exactly once, inside `run()` and BEFORE its
   `start_web_server(` call (the serve point: an assertion beside the wiring would be deleted with
   it); api_token_store.cpp calls `run_issuance_gate(` from both `create_token_impl` and
   `rotate_token_impl`.
@@ -213,9 +213,12 @@ def check(read=_read_disk, files=None) -> list[str]:
         body = srv[srv.index("set_issuance_gate("):]
         if "decide_issuance(" not in body[:400]:
             fails.append("CHECK 3: the set_issuance_gate( body must call decide_issuance(")
-        elif not re.search(r"decide_issuance\(\s*cfg_\s*\.\s*scim_enable\s*\?\s*scim_store_\s*\.\s*get\(\)"
-                           r"\s*:\s*nullptr\s*,", body[:400]):
-            fails.append("CHECK 3: the gate must pass decide_issuance( a null store when SCIM is "
+        elif not re.search(r"decide_issuance\(\s*scim_store_if_enabled\(\)\s*,", body[:400]):
+            fails.append("CHECK 3: the gate must pass decide_issuance( the SCIM-if-enabled store "
+                         "(scim_store_if_enabled(), null when SCIM is disabled)")
+        elif not re.search(r"scim_store_if_enabled\(\)\s*const\s*\{\s*return\s+cfg_\s*\.\s*scim_enable"
+                           r"\s*\?\s*scim_store_\s*\.\s*get\(\)\s*:\s*nullptr\s*;", srv):
+            fails.append("CHECK 3: scim_store_if_enabled() must return a null store when SCIM is "
                          "disabled (cfg_.scim_enable ? scim_store_.get() : nullptr)")
     if len(re.findall(r"\bissuance_gate_wired\s*\(", srv)) != 1:
         fails.append("CHECK 3: server.cpp must assert issuance_gate_wired() exactly once")
@@ -361,7 +364,7 @@ def _selftest() -> list[str]:
          lambda s: re.sub(r"(void run\(\) override \{)", r"\1 start_web_server();", s, count=1),
          "CHECK 3"),
         ("SCIM-disabled null store dropped from the gate", SERVER_CPP,
-         lambda s: s.replace("cfg_.scim_enable ? scim_store_.get() : nullptr", "scim_store_.get()", 1),
+         lambda s: s.replace("return cfg_.scim_enable ? scim_store_.get() : nullptr;", "return scim_store_.get();", 1),
          "CHECK 3"),
         ("pinned lock removed from the issuance transaction", STORE_CPP,
          lambda s: s.replace("switch (lock_principal_read_committed(", "switch (lock_principal_removed(", 1),

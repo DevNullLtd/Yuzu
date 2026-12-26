@@ -27,7 +27,10 @@
 #include "agent_decommission.hpp"
 #include "authz_gates.hpp"
 #include "authz_model.hpp"
+#include "exec_visible_facts.hpp"
 #include "management_group_store.hpp"
+
+#include <yuzu/server/auth.hpp>
 #include "rbac_store.hpp"
 #include "service_scope_policy.hpp"
 #include "tag_store.hpp"
@@ -305,39 +308,33 @@ struct Rig {
     }
 };
 
-/// Resolve the facts from REAL stores, then hand them to the PRODUCTION
-/// composer `authz::compose_exec_visible`.
-///
-/// This mirrors only the LOOKUPS `ServerImpl::derive_exec_visible` performs.
-/// The DECISION — crucially the CDX-001 precedence, that a service-scoped token
-/// is resolved first and is never unfiltered — belongs to the production
-/// function, so deleting that branch there FAILS these tests.
+/// The PRODUCTION gathering (`authz::gather_exec_visible`, what
+/// `ServerImpl::derive_exec_visible` forwards to) over REAL stores, so both the
+/// reads and the DECISION belong to production and deleting the CDX-001 branch
+/// there FAILS these tests.
 ///
 /// An earlier revision of this file re-implemented the decision instead, split
 /// across two helpers, one of which took no `RbacStore` at all. The precedence
 /// was therefore composed by neither, and reinstating CDX-001 in production left
 /// every case here green — a false-green offered as closure evidence for a
-/// blocking finding. Do not reintroduce a local copy of the ordering.
+/// blocking finding. Do not reintroduce a local copy of the reads or the ordering.
+///
+/// `minter_active` false = the minting username has no account.
 VisibleSet resolve_and_compose(const yuzu::server::RbacStore& rbac, const std::string& user,
                                yuzu::server::ManagementGroupStore* mgmt,
                                yuzu::server::TagStore* tags = nullptr,
-                               const std::string& token_scope_service = {}) {
-    yuzu::server::authz::ExecVisibleFacts f;
-    f.service_scoped = !token_scope_service.empty();
-    if (f.service_scoped) {
-        if (tags) {
-            // ADR-0050 typed read: a degraded store leaves service_tagged
-            // nullopt (deny-all), same as the production seam.
-            if (auto svc = tags->agents_with_tag("service", token_scope_service))
-                f.service_tagged = std::unordered_set<std::string>(svc->begin(), svc->end());
-        }
-        // tags == nullptr -> service_tagged stays nullopt -> fail closed.
-        return yuzu::server::authz::compose_exec_visible(f);
-    }
-    f.global_grant = rbac.check_permission(user, "Execution", "Execute");
-    if (auto v = rbac.visible_agents_for_permission(user, "Execution", "Execute", mgmt))
-        f.scoped_visible = std::unordered_set<std::string>(v->begin(), v->end());
-    return yuzu::server::authz::compose_exec_visible(f);
+                               const std::string& token_scope_service = {},
+                               bool minter_active = true) {
+    yuzu::server::auth::AuthManager auth_mgr;
+    if (!token_scope_service.empty() && minter_active)
+        REQUIRE(auth_mgr.upsert_user(user, "correct-horse-battery-staple",
+                                     yuzu::server::auth::Role::user));
+    yuzu::server::auth::Session session;
+    session.username = user;
+    session.role = yuzu::server::auth::Role::user;
+    session.token_scope_service = token_scope_service;
+    return yuzu::server::authz::gather_exec_visible(
+        session, {.auth_mgr = auth_mgr, .rbac = &rbac, .mgmt = mgmt, .tags = tags});
 }
 
 /// Non-service-token spelling, kept so the group-arm cases below read plainly.
@@ -365,6 +362,7 @@ TEST_CASE("authz_model #1788: a service-scoped token is narrowed even when the m
     yuzu::server::authz::ExecVisibleFacts f;
     f.service_scoped = true;
     f.service_tagged = std::unordered_set<std::string>{"a_svcA1", "a_svcA2"};
+    f.minter_active = true;
     f.global_grant = true; // THE VECTOR: the minting principal is a global admin
     f.elevated = true;     // and JIT-elevated, the other full-fleet bypass
 
@@ -386,6 +384,93 @@ TEST_CASE("authz_model #1788: a service-scoped token is narrowed even when the m
         f.service_tagged.reset();
         CHECK_FALSE(yuzu::server::authz::compose_exec_visible(f).has_value());
     }
+}
+
+// The minting account bounds a service-scoped token: the tagged set met with
+// what that account can execute on now. Store-free, so it runs everywhere.
+TEST_CASE("authz_model: a service-scoped token reaches only what its active minting account can "
+          "execute on",
+          "[authz_model][service][minter]") {
+    using Set = std::unordered_set<std::string>;
+    yuzu::server::authz::ExecVisibleFacts f;
+    f.service_scoped = true;
+    f.service_tagged = Set{"a_svcA1", "a_svcA2"};
+    f.minter_active = true;
+    const auto compose = [&] {
+        auto visible = yuzu::server::authz::compose_exec_visible(f);
+        REQUIRE(visible.has_value()); // never unfiltered for a service-scoped token
+        return *visible;
+    };
+
+    SECTION("a fleet-wide grant on the minter: the whole tagged set, nothing outside it") {
+        f.global_grant = true;
+        CHECK(compose() == Set{"a_svcA1", "a_svcA2"});
+    }
+    SECTION("a scoped grant: the intersection with the tagged set") {
+        f.scoped_visible = Set{"a_svcA2", "a_svcB1"};
+        CHECK(compose() == Set{"a_svcA2"});
+    }
+    SECTION("no grant at all: nothing") {
+        f.scoped_visible = Set{};
+        CHECK(compose().empty());
+    }
+    SECTION("a failed grant read: nothing") {
+        f.scoped_visible.reset();
+        CHECK(compose().empty());
+    }
+    SECTION("legacy-open RBAC: nothing, whatever the grants say") {
+        f.legacy_open = true;
+        f.global_grant = true;
+        f.scoped_visible = Set{"a_svcA1"};
+        CHECK(compose().empty());
+    }
+    SECTION("a deactivated or removed minter: nothing, even with a fleet-wide grant") {
+        f.minter_active = false;
+        f.global_grant = true;
+        CHECK(compose().empty());
+    }
+    SECTION("an unreadable minter account: nothing, even with a fleet-wide grant") {
+        f.minter_active.reset();
+        f.global_grant = true;
+        CHECK(compose().empty());
+    }
+    SECTION("JIT elevation never widens a service-scoped token") {
+        f.elevated = true;
+        f.scoped_visible = Set{};
+        CHECK(compose().empty());
+    }
+}
+
+TEST_CASE("authz_model: no combination of facts unfilters a service-scoped token or takes it "
+          "past its tagged set",
+          "[authz_model][service][minter]") {
+    using Set = std::unordered_set<std::string>;
+    const std::vector<std::optional<Set>> tagged{std::nullopt, Set{}, Set{"a_1", "a_2"}};
+    const std::vector<std::optional<Set>> scoped{std::nullopt, Set{}, Set{"a_2", "a_3"}};
+    const std::vector<std::optional<bool>> active{std::nullopt, false, true};
+    for (const auto& t : tagged)
+        for (const auto& s : scoped)
+            for (const auto& a : active)
+                for (unsigned bits = 0; bits < 16; ++bits) {
+                    yuzu::server::authz::ExecVisibleFacts f;
+                    f.service_scoped = true;
+                    f.service_tagged = t;
+                    f.scoped_visible = s;
+                    f.minter_active = a;
+                    f.legacy_open = (bits & 1u) != 0;
+                    f.elevated = (bits & 2u) != 0;
+                    f.global_grant = (bits & 4u) != 0;
+                    f.principal_is_engine = (bits & 8u) != 0;
+                    INFO("bits=" << bits << " active=" << (a ? static_cast<int>(*a) : -1));
+                    const auto visible = yuzu::server::authz::compose_exec_visible(f);
+                    REQUIRE(visible.has_value());
+                    for (const auto& id : *visible) {
+                        CHECK(a == std::optional<bool>{true});
+                        CHECK_FALSE(f.legacy_open);
+                        CHECK((t && t->contains(id)));
+                        CHECK((f.global_grant || (s && s->contains(id))));
+                    }
+                }
 }
 
 // #6204 root cause, store-free arm: an engine principal's only authority is an explicit RBAC
@@ -522,6 +607,36 @@ TEST_CASE("authz_model #1788: a service-scoped token narrows to its service, ove
         auto broken = resolve_and_compose(r.rbac, "svc_admin", &r.mgmt, nullptr, "serviceA");
         REQUIRE(broken.has_value());
         CHECK(broken->empty());
+    }
+}
+
+TEST_CASE("authz_model: a service-scoped token is bounded by its minter's management-group "
+          "grant (live arm)",
+          "[pg][authz_model][service][minter]") {
+    yuzu::test::TagStorePg tag_bundle;
+    yuzu::server::TagStore& tags = *tag_bundle;
+    REQUIRE(tags.set_tag("a_p", "service", "serviceA").has_value());
+    REQUIRE(tags.set_tag("a_s", "service", "serviceA").has_value());
+
+    Rig r;
+    r.group_assign(r.gP, "svc_minter", "ExecReader"); // a_p, a_c1, a_c2; not a_s
+
+    auto visible = resolve_and_compose(r.rbac, "svc_minter", &r.mgmt, &tags, "serviceA");
+    REQUIRE(visible.has_value());
+    CHECK(visible->contains("a_p"));
+    CHECK(!visible->contains("a_s"));  // tagged, but outside the minter's reach
+    CHECK(!visible->contains("a_c1")); // in the minter's reach, but not tagged
+
+    SECTION("a minter with no grant reaches no tagged device") {
+        auto none = resolve_and_compose(r.rbac, "no_grants", &r.mgmt, &tags, "serviceA");
+        REQUIRE(none.has_value());
+        CHECK(none->empty());
+    }
+    SECTION("the same minter, not active, reaches no tagged device") {
+        auto inactive =
+            resolve_and_compose(r.rbac, "svc_minter", &r.mgmt, &tags, "serviceA", false);
+        REQUIRE(inactive.has_value());
+        CHECK(inactive->empty());
     }
 }
 

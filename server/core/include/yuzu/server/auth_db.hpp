@@ -392,8 +392,9 @@ public:
     /// for the elevate handler's source-scope guard — see
     /// `docs/security-reviews/sso-durable-identity-2026-07-03.md`).
     /// TODO(#1915): tighten this seam to enforce a reserved prefix
-    /// on `principal` and `source ∈ {oidc,saml,ad}` — this call site is the
-    /// ONLY intended caller (the OIDC callback), so today's looseness is
+    /// on `principal` and `source ∈ {oidc,saml,ad}` — the intended callers
+    /// are the OIDC callback (`"oidc"`) and the SAML callback (`"saml"`), and the RBAC
+    /// administration containment reads the exact string `'saml'`, so today's looseness is
     /// latent, not actively exploitable, but it is a landmine for any future
     /// caller.
     /// On first login this INSERTs a row with `password_hash`/`salt_hex` = ''

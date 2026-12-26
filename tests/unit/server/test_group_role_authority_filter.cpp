@@ -1,7 +1,7 @@
 /**
  * test_group_role_authority_filter.cpp -- #7858: a group role row the store refuses to create
  * grants nothing, as seen by the visibility and dispatch resolvers the routes bind
- * (engine_aware_visibility.hpp, authz::compose_exec_visible) against REAL RbacStore and
+ * (engine_aware_visibility.hpp, authz::gather_exec_visible) against REAL RbacStore and
  * ManagementGroupStore instances.
  *
  * D5 and D6 cover the whole refused set: every seeded built-in role except Operator and Viewer.
@@ -17,12 +17,17 @@
 
 #include "authz_model.hpp"
 #include "engine_aware_visibility.hpp"
+#include "exec_visible_facts.hpp"
 #include "management_group_store.hpp"
 #include "rbac_store.hpp"
+#include "tag_store.hpp"
+
+#include <yuzu/server/auth.hpp>
 
 #include "../test_helpers.hpp"
 #include "test_mgmt_group_pg_helper.hpp"
 #include "test_rbac_store_pg_helper.hpp"
+#include "test_tag_store_pg_helper.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -125,14 +130,15 @@ TEST_CASE("D1b: dispatch reach: the exec-visible set of a refused-role row's hol
     StaleRig r;
     r.plant(r.g1, kStale);
 
-    // The lookups ServerImpl::derive_exec_visible makes for a human session, handed to the
-    // PRODUCTION composer (the decision is not re-implemented here).
+    // The PRODUCTION gathering and composer, as ServerImpl::derive_exec_visible runs them for a
+    // human session.
+    auth::AuthManager auth_mgr;
     auto exec_visible_of = [&](const std::string& user) {
-        authz::ExecVisibleFacts f;
-        f.global_grant = r.rbac.check_permission(user, "Execution", "Execute");
-        if (auto v = r.rbac.visible_agents_for_permission(user, "Execution", "Execute", &r.mgmt))
-            f.scoped_visible = std::unordered_set<std::string>(v->begin(), v->end());
-        return authz::compose_exec_visible(f);
+        auth::Session session;
+        session.username = user;
+        session.role = auth::Role::user;
+        return authz::gather_exec_visible(session,
+                                          {.auth_mgr = auth_mgr, .rbac = &r.rbac, .mgmt = &r.mgmt});
     };
     const auto stale = exec_visible_of(kStale);
     REQUIRE(stale.has_value()); // nullopt would be UNFILTERED
@@ -144,12 +150,11 @@ TEST_CASE("D1b: dispatch reach: the exec-visible set of a refused-role row's hol
     CHECK(*kept == std::unordered_set<std::string>{"a1", "a2"});
 }
 
-TEST_CASE("D3: a service-scoped caller whose minter holds only a refused-role row gains nothing "
-          "from it (#7858 pin)",
+TEST_CASE("D3: a service-scoped caller whose minter holds only a refused-role row gains "
+          "nothing from it (#7858)",
           "[pg][authz][authority_filter]") {
-    // The service-scoped branch decides on the ITServiceOwner CEILING and the target's service
-    // tag, never on the minter's group rows (auth_routes.cpp, the service-scoped branches), so
-    // this is a pin that the filter did not change that, not a before/after.
+    // A service-scoped token's dispatch reach is its service's tagged agents met with what the
+    // minting account can execute on now, so a row the store does not count adds nothing to it.
     StaleRig r;
     r.plant(r.g1, kStale);
     // The ceiling admits the pair (the role holds it) but the minter's own grant does not: with no
@@ -158,14 +163,31 @@ TEST_CASE("D3: a service-scoped caller whose minter holds only a refused-role ro
                                                     authz::Operation::Execute, true));
     CHECK_FALSE(vis::dispatch_permission_for_caller(&r.rbac, kStale, "Execution",
                                                     authz::Operation::Execute, false));
-    // A service-scoped session's exec-visible set is its service tag, whatever the minter holds
-    // through group rows (CDX-001 precedence, unchanged).
-    authz::ExecVisibleFacts f;
-    f.service_scoped = true;
-    f.service_tagged = std::unordered_set<std::string>{"a3"};
-    const auto set = authz::compose_exec_visible(f);
-    REQUIRE(set.has_value());
-    CHECK(*set == std::unordered_set<std::string>{"a3"});
+    // The PRODUCTION gathering and composer for a service-scoped session whose minting account is
+    // active. The service's tag is on a member of the planted row's group (a1) and on a3.
+    yuzu::test::TagStorePg tag_bundle;
+    TagStore& tags = *tag_bundle;
+    REQUIRE(tags.set_tag("a1", "service", "printers").has_value());
+    REQUIRE(tags.set_tag("a3", "service", "printers").has_value());
+    auth::AuthManager auth_mgr;
+    REQUIRE(auth_mgr.upsert_user(kStale, "correct-horse-battery-staple", auth::Role::user));
+    auto exec_visible_now = [&] {
+        auth::Session session;
+        session.username = kStale;
+        session.role = auth::Role::user;
+        session.token_scope_service = "printers";
+        return authz::gather_exec_visible(
+            session, {.auth_mgr = auth_mgr, .rbac = &r.rbac, .mgmt = &r.mgmt, .tags = &tags});
+    };
+    const auto stale = exec_visible_now();
+    REQUIRE(stale.has_value()); // nullopt would be UNFILTERED
+    CHECK(stale->empty());
+
+    // Control: an accepted role on a3's group adds a3, and still nothing for the planted row's.
+    r.grant_scoped(r.g2, kStale, "Operator");
+    const auto kept = exec_visible_now();
+    REQUIRE(kept.has_value());
+    CHECK(*kept == std::unordered_set<std::string>{"a3"});
 }
 
 TEST_CASE("D4: an engine principal's planted row of a refused role shows it nothing (#7858)",

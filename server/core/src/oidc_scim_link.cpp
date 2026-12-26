@@ -1,5 +1,7 @@
 #include "oidc_scim_link.hpp"
 
+#include "deprovision_revoke.hpp" // orphan_relink_withheld
+
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/scim_store.hpp>
 
@@ -38,24 +40,43 @@ void bump_link_write_failure(yuzu::MetricsRegistry* metrics) {
 
 } // namespace
 
-void link_oidc_login_to_scim(ScimStore* scim_store, const std::string& iss, const std::string& sub,
+bool link_oidc_login_to_scim(ScimStore* scim_store, const std::string& iss, const std::string& sub,
                              const std::string& oid, const std::string& link_claim_value,
-                             yuzu::MetricsRegistry* metrics) {
+                             yuzu::MetricsRegistry* metrics, bool orphan_credentials_revoked) {
     if (!scim_store)
-        return;
+        return true;
 
+    bool reads_answered = true;
     if (!link_claim_value.empty()) {
-        if (auto match = scim_store->find_unique_active_by_external_id(link_claim_value)) {
-            // Exactly one active match — `find_unique_active_by_external_id`
-            // already folded zero AND more-than-one matches into nullopt, so
-            // reaching here means the link is unambiguous.
-            if (!scim_store->upsert_link(iss, sub, match->scim_id)) {
+        const auto lookup = scim_store->find_unique_active_by_external_id_checked(link_claim_value);
+        if (lookup.status == ActiveExternalIdLookupStatus::store_error) {
+            reads_answered = false;
+        } else if (lookup.status == ActiveExternalIdLookupStatus::matched) {
+            // Exactly one active match: zero and more-than-one are `no_match` / `ambiguous`,
+            // so reaching here means the link is unambiguous.
+            const auto& match = *lookup.resource;
+            const auto current = scim_store->linked_resource_active(iss, sub);
+            if (orphan_relink_withheld(current, orphan_credentials_revoked)) {
+                if (!current)
+                    reads_answered = false;
+                else
+                    spdlog::warn("ADR-2001: identity link not written (iss={}, scim_id={}): it "
+                                 "is orphaned and this sign-in did not revoke the identity's "
+                                 "credentials",
+                                 iss, match.scim_id);
+            } else if (!scim_store->upsert_link(iss, sub, match.scim_id)) {
                 spdlog::warn("ADR-2001: failed to persist identity link (iss={}, scim_id={}) — "
-                            "login proceeds; D2 detector will surface this via the login "
-                            "observation",
-                            iss, match->scim_id);
+                             "login proceeds; D2 detector will surface this via the login "
+                             "observation",
+                             iss, match.scim_id);
                 bump_link_write_failure(metrics);
             }
+        }
+        if (!reads_answered) {
+            spdlog::warn("ADR-2001: identity link not decided (iss={}): the SCIM store could not "
+                         "be read; the sign-in is refused",
+                         iss);
+            bump_link_write_failure(metrics);
         }
     }
 
@@ -78,6 +99,7 @@ void link_oidc_login_to_scim(ScimStore* scim_store, const std::string& iss, cons
             bump_link_write_failure(metrics);
         }
     }
+    return reads_answered;
 }
 
 OidcLoginDenyDecision oidc_login_denied_deprovisioned(ScimStore* scim_store, const std::string& iss,
@@ -109,10 +131,11 @@ OidcLoginDenyDecision oidc_login_denied_deprovisioned(ScimStore* scim_store, con
         if (scim_store->find_unique_active_by_external_id(link_claim_value)) {
             // An ACTIVE resource now exists for this externalId — the
             // identity was re-provisioned under a new scim_id. Proceed;
-            // the imminent link_oidc_login_to_scim call repoints the
-            // stale link row to the new id, so the NEXT login resolves
-            // clean via the ordinary active-link path.
-            return {.denied = false, .scim_id = std::nullopt};
+            // the caller revokes this identity's credentials and then
+            // link_oidc_login_to_scim repoints the stale link row to the
+            // new id, so the NEXT login resolves clean via the ordinary
+            // active-link path.
+            return {.denied = false, .scim_id = std::nullopt, .reprovisioned_orphan = true};
         }
         // No active resource for this externalId — genuinely deprovisioned
         // (not re-provisioned). Deny and name the stale (now-gone) resource.

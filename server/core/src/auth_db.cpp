@@ -343,8 +343,9 @@ const std::vector<pg::PgMigration>& migrations() {
     //
     // The guard (`RbacAdminAuthorityOwner`, rbac_admin_authority_owner.cpp) also TAKES
     // A ROW LOCK on one `auth.users` row: for an Administrator unassign whose removed
-    // grant was not already among the rows it counted, it runs `SELECT is_active FROM
-    // auth.users WHERE username = $1 FOR UPDATE` for the deleted principal after its
+    // grant was not already among the rows it counted, it runs `SELECT <the account
+    // predicate> FROM auth.users WHERE username = $1 FOR UPDATE` (the same predicate as the
+    // count: active and not a `saml` row) for the deleted principal after its
     // DELETE, so a concurrent reactivation (`reactivate_user`, a single autocommit
     // UPDATE that just blocks on this lock) cannot commit between that read and the
     // guard's own COMMIT. The lock order is documented in

@@ -6,6 +6,7 @@
 #include "oidc_principal.hpp" // oidc_principal_id — ADR-2001 §5 single principal-string builder
 #include "saml_principal.hpp" // saml_principal_id — ADR-2001 PR4a single principal-string builder
 #include "password_policy.hpp" // #5342 — the ONE local password length policy
+#include "refusal_log_throttle.hpp" // one get_user_role store-error line a minute
 #include "session_store.hpp"  // HA WS-1/1a — durable operator sessions (ADR-2002 §4)
 #include "rbac_store.hpp"                // #4966: the last-Administrator guard (deactivate_account / set_local_role)
 #include "credential_change_owner.hpp" // #5342 — the one-transaction credential change
@@ -2807,7 +2808,7 @@ AuthManager::holds_active_administrator_grant(const std::string& username) const
     if (!active) {
         spdlog::warn("AuthManager::holds_active_administrator_grant('{}'): account state read "
                      "failed (AuthDB error {})",
-                     username, static_cast<int>(active.error()));
+                     ::yuzu::log_key_token(username), static_cast<int>(active.error()));
         note_lifecycle_store_failure("grant_read");
         return std::nullopt;
     }
@@ -3110,9 +3111,13 @@ AuthManager::get_user_role(const std::string& username) const {
             // genuine outage during exactly that attack.
             if (db_user.error() != yuzu::server::AuthDBError::UserNotFound &&
                 db_user.error() != yuzu::server::AuthDBError::InvalidUsername) {
-                spdlog::error("get_user_role: AuthDB lookup for '{}' failed (store error, not "
-                              "a genuine miss) - returning DbError",
-                              ::yuzu::log_key_token(username));
+                // Asked on every request that resolves a role while an outage lasts, so the
+                // line is at most one a minute; the counter below counts every failure.
+                static RefusalLogThrottle store_error_log_throttle;
+                if (store_error_log_throttle.should_warn("get_user_role_store_error"))
+                    spdlog::error("get_user_role: AuthDB lookup for '{}' failed (store error, "
+                                  "not a genuine miss) - returning DbError",
+                                  ::yuzu::log_key_token(username));
                 // Gate 5 chaos-injector CH-3/UP-6 follow-up: a log line alone is
                 // invisible exactly while the store is already stressed. The
                 // counter stays (auth_routes.cpp's legacy-token synthesis still
@@ -3348,6 +3353,30 @@ SsoProvisionOutcome AuthManager::provision_sso_identity(const std::string& princ
     return SsoProvisionOutcome::kOk;
 }
 
+SsoProvisionOutcome AuthManager::provision_saml_identity(const std::string& principal,
+                                                         const std::string& entity_id,
+                                                         const std::string& name_id,
+                                                         const std::string& display_name) {
+    if (!auth_db_)
+        return SsoProvisionOutcome::kOk; // no durable store to provision into (see the OIDC twin)
+    auto result = auth_db_->upsert_sso_identity(principal, entity_id, name_id, display_name,
+                                                "saml", std::string());
+    if (!result) {
+        if (result.error() == yuzu::server::AuthDBError::InvalidUsername) {
+            spdlog::warn("provision_saml_identity failed for '{}': error={} (the principal id is "
+                         "not storable; no durable row exists and the sign-in proceeds)",
+                         ::yuzu::log_key_token(principal), static_cast<int>(result.error()));
+            return SsoProvisionOutcome::kInvalidPrincipal;
+        }
+        spdlog::error("provision_saml_identity failed for '{}': error={} (the sign-in is refused)",
+                      ::yuzu::log_key_token(principal), static_cast<int>(result.error()));
+        return SsoProvisionOutcome::kWriteFailed;
+    }
+    if (metrics_)
+        metrics_->counter("yuzu_auth_sso_provision_total", {{"source", "saml"}}).increment();
+    return SsoProvisionOutcome::kOk;
+}
+
 // ── SAML session creation ───────────────────────────────────────────────────
 
 std::string AuthManager::create_saml_session(const std::string& name_id,
@@ -3369,7 +3398,8 @@ std::string AuthManager::create_saml_session(const std::string& name_id,
     // docs/auth-architecture.md "Stable principal vs. display name" — but
     // the cross-IdP NameID-reuse risk this closes is live from PR4a
     // onward). `username` becomes the stable principal; `display_name`
-    // stays the raw NameID (human-readable rendering only). Built through
+    // is the name attribute when the assertion has one, else the raw NameID, never the
+    // email (human-readable rendering only). Built through
     // the single shared builder (saml_principal.hpp) — never hand-built
     // here — so a future deprovision-time resolver reconstructing this same
     // string cannot silently drift from this mint site
@@ -3384,7 +3414,8 @@ std::string AuthManager::create_saml_session(const std::string& name_id,
     // configures --saml-name-attribute/--saml-email-attribute renders exactly
     // as before). `display_name` is UI/audit-detail only, NEVER authz
     // (auth.hpp Session contract), and `saml_email` — like OIDC — is used only
-    // as a display fallback + logged, never stored as a durable session field.
+    // as a display fallback + logged, never written to the account row (it is only the session's
+    // display name for the life of that session).
     const std::string resolved_display =
         !saml_display_name.empty() ? saml_display_name
                                    : (!saml_email.empty() ? saml_email : name_id);

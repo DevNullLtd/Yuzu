@@ -512,6 +512,30 @@ TEST_CASE("a service-scoped token: a tag added to an agent ends the stream",
     expect_released(L, exec, res);
 }
 
+TEST_CASE("a service-scoped token: removing the account that created it ends the stream",
+          "[pg][stream][executions_sse][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    Live L{r};
+    const auto exec = r.ids.run;
+    auto res = attach_and_deliver(L, exec, ExecutionOwnerRig::bearer(r.creds.svc_a), "a1");
+
+    // The token row is untouched and still resolves; the account that minted it is gone.
+    REQUIRE(r.auth_mgr.remove_user("mina"));
+    const auto pass = close_pass(L, *res, exec, "a2");
+    expect_one_close_frame(pass, *res, "authority_changed");
+    CHECK(L.closes("authority_changed") == 1);
+    CHECK(L.closes("credential_revoked") == 0);
+    expect_close_row(r, "mina", exec, "authority_changed", "forbidden",
+                     res->get_header_value("X-Correlation-Id"));
+    expect_released(L, exec, res);
+
+    // A reconnect is refused at the gate.
+    auto again = L.attach(exec, ExecutionOwnerRig::bearer(r.creds.svc_a));
+    REQUIRE(again);
+    CHECK(again->status == 403);
+}
+
 TEST_CASE("turning RBAC enforcement off ends a service-scoped stream with authority_changed",
           "[pg][stream][executions_sse][7815]") {
     YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);

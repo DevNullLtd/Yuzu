@@ -287,8 +287,9 @@ public:
     /// statement, not one snapshot). Reuses the same population readers the guard and
     /// `regime_authority` use, and the same regime split: the grant floor is evaluated under
     /// RBAC ON only, the column floor in both. The argument may be an SSO principal id
-    /// (`is_valid_principal`: an `oidc:`/`saml:` id): a provisioned, active SSO row holding the
-    /// only `Administrator` grant is a counted member of the grant floor, so the answer is true
+    /// (`is_valid_principal`: an `oidc:`/`saml:` id): a provisioned, active `oidc:` row holding
+    /// the only `Administrator` grant is a counted member (a `saml:` row never is: the population
+    /// excludes `identity_source = 'saml'`) of the grant floor, so the answer is true
     /// for it under RBAC ON. An id `is_valid_principal` rejects can never be a stored account and
     /// answers `ok` with `would_strand` false. It reuses `kAuthenticatableAdminGrantsFrom`; no
     /// second copy of that join exists.
