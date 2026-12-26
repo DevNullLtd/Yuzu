@@ -52,8 +52,8 @@ metadata:
     no_deletable_occurrence (the occurrence is not in a place delete acts on, and every place was read to its end),
     lookup_incomplete (a place was not read to its end and the occurrence was not found before it),
     not_a_certificate (the occurrence is a key, a request or another kind of object), multiple_objects (the file
-    holds more than this one object), other_content (the file holds bytes beside the certificate, such as a private
-    key block or p11-kit attributes), place_unreadable (the place could not be opened or read), place_changed (the
+    holds more than this one object, a private key block included), other_content (the file holds bytes
+    beside the certificate that are not a block, such as a comment or p11-kit attributes), place_unreadable (the place could not be opened or read), place_changed (the
     file, directory or store is not what the read showed), deadline_exceeded (the call's time ran out before the
     act). failed: delete_failed (the delete answered an error), delete_unverified (the delete may have run and
     nothing proves its result), still_present (the command exited 0 and the keychain still holds the
