@@ -630,6 +630,40 @@ TEST_CASE("walk plan: a Linux bind mount of one file is no unit and is not prune
     CHECK(asked.empty());
 }
 
+TEST_CASE("walk plan: the file-mount question is asked only of a mount the plan walks", "[certificates_walk][plan]") {
+    std::vector<std::string> asked;
+    const auto answers = [&asked](bool file_below_root) {
+        return [&asked, file_below_root](const std::string& point) {
+            asked.push_back(point);
+            return file_below_root && point != "/";
+        };
+    };
+    // a local mount below an nfs mount, and one below an overlay whose layer is on it: refused, and never asked about
+    yuzu::shared::MountTable behind;
+    auto overlay = mount("/o", "overlay", 5);
+    overlay.super_options = "rw,lowerdir=/mnt/nfs/lower,upperdir=/u,workdir=/w";
+    behind.entries = {mount("/", "ext4", 1), mount("/mnt/nfs", "nfs4", 2), mount("/mnt/nfs/disk", "ext4", 3), overlay,
+                      mount("/o/disk", "ext4", 4)};
+    const auto v = cw::volumes_of_table(behind, fsr::Os::linux_os, answers(false));
+    CHECK(asked == std::vector<std::string>{"/"});
+    for (const char* id : {"walk:/mnt/nfs/disk", "walk:/o/disk"}) {
+        CAPTURE(id);
+        const auto* why = note_named(v, id);
+        REQUIRE(why != nullptr);
+        CHECK(why->status.reason.view() == "behind_network_mount");
+    }
+    // one file bound at two mount points is a unit at neither: the second is asked once it is the one that would be walked
+    yuzu::shared::MountTable twice;
+    twice.entries = {mount("/", "ext4", 1), mount("/etc/a", "ext4", 2, "/srv/ca.crt"),
+                     mount("/etc/b", "ext4", 2, "/srv/ca.crt")};
+    asked.clear();
+    const auto w = cw::volumes_of_table(twice, fsr::Os::linux_os, answers(true));
+    CHECK(unit_paths(w) == std::vector<std::string>{"/"});
+    CHECK(note_named(w, "walk:/etc/a") == nullptr);
+    CHECK(note_named(w, "walk:/etc/b") == nullptr);
+    CHECK(asked == std::vector<std::string>{"/", "/etc/a", "/etc/b"});
+}
+
 TEST_CASE("walk plan: on macOS the data volume is pruned from /, user directories are left and Shared is read",
           "[certificates_walk][plan]") {
     const auto v = volumes_over({mount("/", "apfs", 1), mount("/System/Volumes/Data", "apfs", 2)}, fsr::Os::macos);
