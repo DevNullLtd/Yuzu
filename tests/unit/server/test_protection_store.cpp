@@ -283,6 +283,24 @@ TEST_CASE("ProtectionStore: touch_if_current changes nothing for another hash or
     CHECK(count(pool, "agent_state", "nobody") == "0");
 }
 
+TEST_CASE("ProtectionStore: a touch for the replaced report's hash vouches for nothing of the new one",
+          "[protection_store][pg]") {
+    PROT_SHARED(store, pool);
+    REQUIRE(store.replace_report("a1", "h1", full_report()));
+    ProtectionReport r = full_report();
+    r.volumes.clear();
+    REQUIRE(store.replace_report("a1", "h2", r));
+    back_date(pool);
+
+    CHECK(store.touch_if_current("a1", "h1") == ProtectionTouch::no_match);
+    CHECK(scalar(pool, "SELECT last_seen < now() - interval '1 day' FROM "
+                       "protection_store.agent_state") == "t");
+    CHECK(confirmed_recently(pool, "a1", "av_product") == "f");
+    CHECK(confirmed_recently(pool, "a1", "encryption") == "f");
+    CHECK(store.touch_if_current("a1", "h2") == ProtectionTouch::touched);
+    CHECK(confirmed_recently(pool, "a1", "av_product") == "t");
+}
+
 TEST_CASE("ProtectionStore: an empty agent id is refused", "[protection_store][pg]") {
     PROT_SHARED(store, pool);
     CHECK_FALSE(store.replace_report("", "h", full_report()));
