@@ -282,9 +282,7 @@ struct PasswdEntry {
 /// load-bearing and was added by an adversarial/governance finding: collapsing
 /// "nobody is logged in" together with "the lookup degraded" made a wedged
 /// Directory Service read as an EMPTY CONSOLE, which silently dropped the
-/// login-keychain leg -- `list` then presented a truncated inventory as
-/// complete and `details` answered a confident `status|not_found` for a
-/// certificate that was simply never looked for. Same defect class, and the
+/// login-keychain leg and presented a truncated inventory as complete. Same defect class, and the
 /// same fix shape, as the Gate-6 SRE finding recorded at
 /// discovery_plugin.cpp:346-353 (a degraded reverse-DNS lookup that looked
 /// identical to a host with no PTR record).

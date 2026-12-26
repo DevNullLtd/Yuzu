@@ -364,12 +364,10 @@ TEST_CASE("is_usable_capture: rejects exec failure, timeout, truncation, and a n
 
 // ── clamp_to_action_budget (fix-round finding FP-CERTS-03) ──────────────────
 //
-// Every macOS cert subprocess now receives min(its own per-call cap, the
-// whole action's remaining budget) rather than its own full independent
-// deadline -- before this fix round, list/details' 60s action_deadline was
-// created only after console-user resolution had already run, and every
-// later keychain-level `security` read still got the FULL kKeychainReadDeadline
-// regardless of budget already spent, letting a single call run to roughly
+// Every macOS cert subprocess receives min(its own per-call cap, the whole
+// action's remaining budget) rather than its own full independent deadline:
+// a keychain-level `security` read that took the FULL kKeychainReadDeadline
+// regardless of budget already spent would let a single call run to roughly
 // 100s in the worst case.
 
 TEST_CASE("clamp_to_action_budget: plenty of budget remaining returns the per-call cap unchanged",
