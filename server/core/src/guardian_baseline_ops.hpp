@@ -105,6 +105,13 @@ BaselineOpResult delete_baseline(const BaselineOpsDeps& deps, const std::string&
 std::expected<std::optional<BaselineView>, std::string>
 read_baseline_view(const BaselineOpsDeps& deps, const std::string& baseline_id);
 
+/// Make a twin's answer carry the token the write itself produced (`result.updated_at`) instead of
+/// the one a read-back found. The members and flags still come from the read-back, but the token
+/// is the only part a caller acts on: if a second write landed in between, the older token makes
+/// the caller's next conditional update refuse as stale, not overwrite changes it never saw. A
+/// result with no token (deploy, delete) leaves the view alone.
+void stamp_write_token(BaselineView& view, const BaselineOpResult& result);
+
 /// The view's JSON object, keys in this order: baseline_id, name, description, lifecycle,
 /// updated_at, member_rule_ids, members_changed_since_deploy, redeploy_required. The ONE
 /// projection the REST and MCP twins share.

@@ -247,7 +247,8 @@ std::expected<std::string, std::string> BaselineStore::create_baseline(const Bas
 }
 
 std::expected<std::string, std::string>
-BaselineStore::create_baseline_atomic(const Baseline& b, const std::vector<std::string>& members) {
+BaselineStore::create_baseline_atomic(const Baseline& b, const std::vector<std::string>& members,
+                                       std::int64_t* created_updated_at) {
     if (!open_)
         return std::unexpected("database not open");
     if (b.name.empty())
@@ -318,6 +319,8 @@ BaselineStore::create_baseline_atomic(const Baseline& b, const std::vector<std::
     if (lifecycle == kBaselineDeployed) {
         notify_baseline_mutation();
     }
+    if (created_updated_at)
+        *created_updated_at = now;
     return id;
 }
 

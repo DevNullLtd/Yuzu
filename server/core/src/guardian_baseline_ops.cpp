@@ -182,13 +182,15 @@ BaselineOpResult create_baseline(const BaselineOpsDeps& d, const BaselineWriteIn
     b.updated_by = *actor;
     // One transaction: the row and its members are stored together or not at all.
     const bool has_members = members && !members->empty();
-    auto created =
-        d.baselines->create_baseline_atomic(b, has_members ? *members : std::vector<std::string>{});
+    std::int64_t created_updated_at = 0;
+    auto created = d.baselines->create_baseline_atomic(
+        b, has_members ? *members : std::vector<std::string>{}, &created_updated_at);
     if (!created)
         return write_refused(std::move(created.error()));
 
     BaselineOpResult r;
     r.baseline_id = *created;
+    r.updated_at = created_updated_at;
     r.name = b.name;
     if (has_members)
         note_members_written(r, *members);
@@ -243,6 +245,7 @@ BaselineOpResult update_baseline(const BaselineOpsDeps& d, const std::string& ba
     BaselineOpResult r;
     r.baseline_id = baseline_id;
     r.prev_name = written->prev_name;
+    r.updated_at = written->updated_at;
     r.name = name ? *name : written->prev_name;
     r.was_deployed = written->deployed;
     if (members)
@@ -339,6 +342,11 @@ read_baseline_view(const BaselineOpsDeps& d, const std::string& baseline_id) {
         v.redeploy_required &&
         baseline_snapshot_state(b.lifecycle, b.deployed_snapshot) == kBaselineSnapshotOk;
     return std::optional<BaselineView>{std::move(v)};
+}
+
+void stamp_write_token(BaselineView& view, const BaselineOpResult& result) {
+    if (result.updated_at)
+        view.updated_at = *result.updated_at;
 }
 
 nlohmann::ordered_json baseline_view_json(const BaselineView& v) {

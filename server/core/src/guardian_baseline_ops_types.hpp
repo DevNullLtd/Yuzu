@@ -114,6 +114,11 @@ struct BaselineOpResult {
     int push_result{-1};
     /// Member ids that name no Guard (status Invalid from the existence check only).
     std::vector<std::string> unknown_rule_ids;
+    /// Create and update: the `updated_at` the write itself produced, answered by its own
+    /// transaction. A twin answers with this token, not one read back afterwards, because a second
+    /// write may have moved the row by then and the caller would hold a token for changes it never
+    /// saw. Absent for deploy and delete.
+    std::optional<std::int64_t> updated_at;
 };
 
 /// What a twin answers after a create or an update: the Baseline as stored once the write

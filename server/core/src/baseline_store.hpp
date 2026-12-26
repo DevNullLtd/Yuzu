@@ -182,8 +182,12 @@ public:
     // commit and did not confirm it is a kBaselineOutcomeUnconfirmedPrefix error: the row may or
     // may not exist. The mutation hook fires after the commit, with no lease held, only when the
     // Baseline is created deployed. create_baseline above is this with no members.
+    // `created_updated_at` (optional out-param) receives the `updated_at` the new row was stored
+    // with, so the caller can answer with the token its own write produced rather than one read
+    // back later, which a second write may already have moved.
     std::expected<std::string, std::string>
-    create_baseline_atomic(const Baseline& b, const std::vector<std::string>& members);
+    create_baseline_atomic(const Baseline& b, const std::vector<std::string>& members,
+                           std::int64_t* created_updated_at = nullptr);
     // `store_ok` (optional out-param, same contract as get_baseline_by_name below)
     // disambiguates a transient STORE FAULT (pool/lease/query error — set false)
     // from a genuine NOT-FOUND (set true), so a caller gating a Guardian deploy/

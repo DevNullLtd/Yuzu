@@ -695,6 +695,41 @@ TEST_CASE("update_baseline: absent fields leave the stored values",
     CHECK(h.baselines->get_members(id).empty());
 }
 
+TEST_CASE("create and update answer with the token their own write produced",
+          "[pg][guardian_baseline_ops][update][token]") {
+    OpsHarness h;
+    const auto created = create_baseline(h.deps(), named("Token"));
+    REQUIRE(created.status == Status::Ok);
+    REQUIRE(created.updated_at.has_value());
+    CHECK(*created.updated_at == h.baselines->get_baseline(created.baseline_id)->updated_at);
+
+    BaselineWriteInput in;
+    in.description = "first";
+    const auto first = update_baseline(h.deps(), created.baseline_id, in);
+    REQUIRE(first.status == Status::Ok);
+    REQUIRE(first.updated_at.has_value());
+    CHECK(*first.updated_at > *created.updated_at);
+    CHECK(*first.updated_at == h.baselines->get_baseline(created.baseline_id)->updated_at);
+
+    // A second write lands before the first writer reads the row back: the row now carries a
+    // later token than the one the first write produced. The answer keeps the first write's token,
+    // so the first writer's next conditional update refuses as stale.
+    in.description = "second";
+    const auto second = update_baseline(h.deps(), created.baseline_id, in);
+    REQUIRE(second.status == Status::Ok);
+    auto view = read_baseline_view(h.deps(), created.baseline_id);
+    REQUIRE(view.has_value());
+    REQUIRE(view->has_value());
+    CHECK((*view)->updated_at == *second.updated_at);
+    stamp_write_token(**view, first);
+    CHECK((*view)->updated_at == *first.updated_at);
+    CHECK((*view)->updated_at < *second.updated_at);
+
+    // A result with no token (a deploy or a delete) leaves the view alone.
+    stamp_write_token(**view, BaselineOpResult{});
+    CHECK((*view)->updated_at == *first.updated_at);
+}
+
 TEST_CASE("update_baseline: statuses before any write", "[pg][guardian_baseline_ops][update]") {
     OpsHarness h;
     const auto id = h.seed_baseline("B");

@@ -645,6 +645,7 @@ void guardian_baseline_write(const guardian::BaselineWriteMode mode, const std::
                                result.baseline_id + " before changing it again"});
         return;
     }
+    guardian::stamp_write_token(**view, result);
     auto out = guardian::baseline_view_json(**view);
     if (!audit_persisted)
         out["audit_persisted"] = false;

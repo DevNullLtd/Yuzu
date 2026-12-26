@@ -357,6 +357,7 @@ Run run_baseline_write(const ToolCallContext& ctx, guardian_ops::BaselineWriteMo
     const bool generic_ok = ctx.audit("success", "baseline_id=" + result.baseline_id);
     run.audited = row_ok && generic_ok;
     run.view = std::move(**view);
+    guardian_ops::stamp_write_token(*run.view, result);
     return run;
 }
 
