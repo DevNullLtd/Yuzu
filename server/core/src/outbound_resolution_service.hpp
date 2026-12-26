@@ -2,31 +2,53 @@
 
 /// @file outbound_resolution_service.hpp
 /// The one door an operator uses to end or resolve an outbound request (PR 1.9): cancel a request
-/// that has not been sent, or resolve one the engine could not settle (`needs_resolution`) as
-/// delivered, send again or abandoned. The REST routes and the MCP tools are thin adapters over
-/// this service; neither writes SQL or an audit row.
+/// that is not being sent, or release a dead one that holds an ordering key, or resolve one the
+/// engine could not settle (`needs_resolution`) as delivered, send again or abandoned. The REST
+/// routes and the MCP tools are thin adapters over this service; neither writes SQL or an audit
+/// row.
 ///
 /// ORDER. Validate, read the request, answer an idempotent repeat, write the `attempted` audit row,
-/// make the one guarded store change, write the outcome audit row. The `attempted` row comes first
-/// and fails closed: when it cannot be stored nothing changes (Unavailable). When the outcome row
-/// cannot be stored after the change committed, the change stands, the result says
-/// `audit_persisted = false` and `yuzu_server_outbound_audit_failures_total` counts it; the
-/// `attempted` row is the durable record, and nothing retries the outcome row.
+/// write the sender's owed outcome row when the request owes one (see OWED ROW), make the one
+/// guarded store change, write the outcome audit row. The `attempted` row comes first and fails
+/// closed: when it cannot be stored nothing changes (Unavailable). When the outcome row cannot be
+/// stored after the change committed, the change stands, the result says `audit_persisted = false`
+/// and `yuzu_server_outbound_audit_failures_total` counts it; the `attempted` row is the durable
+/// record, and nothing retries the outcome row.
 ///
-/// OWED ROW. A request that reached `needs_resolution` by a lost claim, or sits in `retry_wait`
-/// after an attempt whose audit write failed, still has `audit_owed` set: the sender's outcome row
-/// for that attempt is not stored yet, and the reconciler would build it from the columns the
-/// request has when it runs. An operator action changes those columns (state, reason, attempt
-/// guard), so for every action the service first writes that owed row itself, from the columns the
-/// request has now and with the reconciler's own row builder (build_outcome_row), and clears the
-/// flag of that attempt; only then does it make the change. When the owed row or the flag clear
-/// fails, nothing is changed (Unavailable). The trail therefore shows the sender's row for the
-/// earlier attempt first, then the operator's rows.
+/// OWED ROW. A request that reached `needs_resolution` by a lost claim, or sits in `retry_wait` or
+/// `dead` after an attempt whose audit write failed, still has `audit_owed` set: the sender's
+/// outcome row for that attempt is not stored yet, and the reconciler would build it from the
+/// columns the request has when it runs. An operator action changes those columns (state, reason,
+/// attempt guard), so the store's guarded change of each of the four actions (cancel, delivered,
+/// send again, abandon) does not match a request that owes its row. For every action the service
+/// writes that owed row itself, from the columns the request has now and with the reconciler's own
+/// row builder (build_outcome_row), and clears the flag of that attempt; only then does the change
+/// match. When the owed row or the flag clear fails, nothing is changed (Unavailable). The trail
+/// therefore shows the sender's row for the earlier attempt first, then the operator's rows.
+///
+/// RETRY. The sender can settle or reclaim the request after the service's first read, so the first
+/// change can match nothing for a request that is owed after all. One loop, the same for all four
+/// actions, makes at most two changes. After a change that matched nothing the service reads the
+/// request again. A repeat is answered as one. After the first change only (a second miss is
+/// always refused): a request that is being sent is refused (a cancel is InFlight, a resolve
+/// WrongState) and no owed row is built for it; a request whose fresh read shows `audit_owed` gets
+/// its owed row written and the change made once more; a request that is not owed but still reads
+/// as one the action takes (for a resolve, in `needs_resolution` with the attempt number the
+/// caller saw) gets the change made once more, because the sender set and cleared the flag in
+/// between. Anything else is refused from the fresh read (WrongState, InFlight or
+/// AttemptMismatch). The loop does not address a request that owes its row and that the sender
+/// claims again before the row is stored.
 ///
 /// REPEAT. A repeat of an action already applied (same action on a request already in that end
 /// state, with the same attempt number) answers success with `repeat = true`, changes nothing and
 /// writes no audit row, so a retried HTTP call or tool call is safe. A different action on a
 /// finished request is WrongState.
+///
+/// KEYED HEAD. Cancel also releases a `dead` request that has an ordering key: it becomes
+/// `cancelled` (its first outcome stays) and the later requests of its key, connection and
+/// submitter can be sent. The state rule is the store's guarded change, so this service adds no
+/// state check of its own; a `dead` request with no ordering key changes nothing and is
+/// WrongState.
 ///
 /// DUPLICATE RISK. `send_again` is the one place the engine knowingly allows a second effect: the
 /// vendor may already have acted on the earlier send. It is refused unless the caller sets
@@ -277,8 +299,11 @@ public:
     /// Describes and pre-seeds the counters. Call before the first action.
     void set_metrics(yuzu::MetricsRegistry* metrics);
 
-    /// Cancel a request in `pending` or `retry_wait`. A request being sent is InFlight; any other
-    /// state is WrongState (a `cancelled` request answers success, repeat).
+    /// Cancel a request in `pending` or `retry_wait`, or a `dead` request that has an ordering key
+    /// (cancelling it lets the later requests of its key be sent; the store makes the change and
+    /// refuses a `dead` request with no key, and any request that still owes its sender row: the
+    /// service writes that row first, see OWED ROW and RETRY above). A request being sent is
+    /// InFlight; any other state is WrongState (a `cancelled` request answers success, repeat).
     [[nodiscard]] Result<ResolutionResult> cancel(const Actor& actor, std::string_view id,
                                                   const std::optional<std::string>& note);
 

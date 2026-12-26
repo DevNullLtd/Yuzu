@@ -14878,8 +14878,13 @@ string; an unknown or repeated key is refused):
 | `pack` | yes | pack name |
 | `definition_id` | yes | request definition on the connection's allowed list |
 | `variables` | yes | object of strings; may be empty |
-| `caller_key` | no | 1 to 128 characters of letters, digits and `. _ : -` |
+| `caller_key` | no, but required when `ordering_key` is sent | 1 to 128 characters of letters, digits and `. _ : -` |
+| `ordering_key` | no | 1 to 128 characters of letters, digits and `. _ : -`. Requests with the same `ordering_key`, from the same account on the same connection, are sent in the order they were queued: Yuzu does not start sending one until every earlier request of the key has ended (`delivered`, `cancelled`, `expired` or `abandoned`); a `dead` or `needs_resolution` request holds the key until an operator acts. It is part of the payload a caller key is bound to: the same `caller_key` with a different `ordering_key` (or with none) is `409` `key_conflict`. A bad value, or one that is not a string, is `400` `bad_ordering_key`. A body with an `ordering_key` and no `caller_key` is `400` `ordering_key_needs_caller_key`: without the caller key a repeat of a submit whose answer was lost would queue a copy. |
 | `ttl_seconds` | no | integer, 1 second to 7 days, default 24 hours |
+
+An ordering key promises no arrival order at the vendor while an earlier attempt may still be in flight,
+and requests of two accounts are not ordered against each other. A request held back by its key keeps its
+own lifetime and ends `expired` if it passes. See [Outbound requests](outbound-requests.md).
 
 `data` is `{request_id, state, existing}` and the `Location` header names the request. For a repeat
 of a caller key whose request was deleted by retention (180 days after it ended), the answer is the
@@ -14893,7 +14898,7 @@ request only: the lost row of an `existing: true` re-post is not repaired).
 |---|---|
 | `202` | queued |
 | `200` | the same caller key and payload: the first request is returned (`existing: true`), from the request or, within 30 days after it was deleted, from its dedup record |
-| `400` | a caller fault: malformed body (`bad_body`), unknown definition, bad variables, bad key, bad lifetime, unknown connection (the `reason` field says which) |
+| `400` | a caller fault: malformed body (`bad_body`), unknown definition, bad variables, bad key, bad ordering key (`bad_ordering_key`, a fixed message that never repeats the value), an ordering key without a caller key (`ordering_key_needs_caller_key`), bad lifetime, unknown connection (the `reason` field says which) |
 | `403` | no `OutboundRequest:Execute`, a federated principal, or a lower-tier token |
 | `409` | the caller key was used with a different payload, the connection is paused, or the definition is not allowed on it |
 | `413` | the body is over 1 MiB |
@@ -14916,21 +14921,26 @@ page); a bad or repeated parameter is `400` `bad_query`. `data` is `{requests, n
 One request. **Permission:** `OutboundRequest:Read`. `404` for an unknown id, and for a request that
 retention deleted: a request that has ended has its variable values removed 30 days after it ended
 and is deleted 180 days after it ended, with its attempt records, and a repeat submit with its
-caller key still returns the original id and final state for another 30 days. Not audited.
+caller key still returns the original id and final state for another 30 days. The exception is a `dead`
+request that has an ordering key: it is never removed or deleted until an operator cancels it, and its
+windows then run from the cancel. Not audited.
 
 Fields of a list entry: `id`, `connection_id`, `connection_slug`, `pack`, `definition_id`, `state`,
 `outcome`, `outcome_reason`, `attempt_no`, `created_at_ms`, `updated_at_ms`, `expires_at_ms`,
 `next_attempt_at_ms` (milliseconds since the epoch) and `has_ref`; a single get adds `submitter`,
-`generation`, `pack_version`, `has_caller_key`, `payload_digest` (the first 16 characters),
-`audit_pending` and `external_ref` (when held). `external_ref` is the vendor's
-reference: untrusted data, show it as text. The variables, the caller key, the attempt token and any
+`generation`, `pack_version`, `has_caller_key`, `has_ordering_key`, `blocked_by` (the id of the earlier
+request of the same ordering key that keeps this one from being sent; present only while the request is
+held back by its key, and always a request of the same submitter), `payload_digest` (the first 16
+characters), `audit_pending` and `external_ref` (when held). `external_ref` is the vendor's
+reference: untrusted data, show it as text. The variables, the caller key, the ordering key, the attempt token and any
 vendor text are never returned. The credential failures (unavailable, mismatch, missing) all show as
 one neutral `outcome_reason`. `attempt_no` counts every claim, including claims given back for pacing.
 `audit_pending` means the audit row for the latest finished attempt is not yet confirmed; rows for
-earlier attempts may be missing. It does not cover a lost submit row, which the reconciler repairs
+earlier attempts may be missing. A `retry_wait` request with `audit_pending` set is not retried
+until its row is stored. It does not cover a lost submit row, which the reconciler repairs
 separately.
 
-A single get also returns `accepted_actions` (`["cancel"]` for `pending` and `retry_wait`; `["delivered",
+A single get also returns `accepted_actions` (`["cancel"]` for `pending`, `retry_wait` and a `dead` request that has an ordering key; `["delivered",
 "send_again", "abandon"]` for `needs_resolution`; empty otherwise) and `resolved_by_operator` (true when
 an operator ended or moved the request). For a request in `needs_resolution` it returns `attempts`:
 each with `attempt_no`, `send_intent_at_ms`, `late_result` and, when set, `result` and `settled_at_ms`,
@@ -14939,7 +14949,9 @@ so the operator can decide. A stored row the server cannot read answers `422` wi
 
 #### `POST /api/v1/outbound/requests/{id}/cancel`
 
-End a `pending` or `retry_wait` request as `cancelled`. **Permission:** `OutboundRequest:Write`
+End a `pending` or `retry_wait` request that is not being sent as `cancelled`, or release a `dead` request that has an ordering
+key (the vendor may already have received it; the request moves from `dead` to `cancelled`, keeps its `outcome`, and the later requests of its key
+can then be sent). A `dead` request without an ordering key is `409` `wrong_state`. **Permission:** `OutboundRequest:Write`
 (Administrator by default), MFA step-up on a browser session. The body is empty or one JSON object `{note?}` (`note`: at most 256 bytes, audit row only). `data` is
 `{request_id, state, generation, repeat}`, with `audit_persisted: false` (and the header
 `Sec-Audit-Failed: true`) when the change committed and its outcome audit row could not be stored. A token of the
@@ -14953,7 +14965,7 @@ supervised tier or lower is refused with `403`; use `cancel_outbound_request`. A
 | `403` | no `OutboundRequest:Write`, an engine principal, a service-scoped token or a lower-tier token |
 | `404` | no such request (`not_found`) |
 | `409` `in_flight` | the request is `sending`: its attempt finishes first |
-| `409` `wrong_state` | any other state; the answer names the current state |
+| `409` `wrong_state` | any other state, including a `dead` request without an ordering key; the answer names the current state |
 | `503` | the audit store or request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |
 
 #### `POST /api/v1/outbound/requests/{id}/resolve`
@@ -17690,7 +17702,7 @@ The server refuses to start (exit status `1`) if a mutating route is registered 
 - `POST /api/v1/guaranteed-state/policy-generation/raise` (raise the Guardian policy generation)
 - `POST /api/v1/inventory/removals/epoch-bump` (bump the removals feed epoch)
 - `POST /api/v1/outbound/requests` (queue an outbound request)
-- `POST /api/v1/outbound/requests/{id}/cancel` (cancel a queued outbound request)
+- `POST /api/v1/outbound/requests/{id}/cancel` (cancel a queued outbound request, or release a keyed `dead` one)
 - `POST /api/v1/outbound/requests/{id}/resolve` (settle an outbound request whose send outcome is unknown)
 - `PUT /api/v1/config/{key}` (write a runtime-configuration override; its legacy twin `PUT /api/config/{key}` is not step-up gated)
 - `POST /api/v1/crypto/revocation-sources` (register a CRL source)

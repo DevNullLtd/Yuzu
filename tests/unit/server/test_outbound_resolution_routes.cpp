@@ -683,6 +683,41 @@ TEST_CASE("a refusal that found the request in a state names that state in the r
     CHECK_FALSE(text.empty());
 }
 
+TEST_CASE("the wrong_state remediation of a cancel names a dead request that has an ordering key",
+          "[outbound_resolution_routes][errors][outbound_ordering]") {
+    const auto refusal = resolution_refusal_of(ResolutionError::WrongState);
+    const std::string text{refusal.remediation};
+    CHECK(has(text, "pending or retry_wait, or dead with an ordering key, can be cancelled"));
+    // The name and the status are the ones every wrong state has.
+    CHECK(refusal.reason == "wrong_state");
+    CHECK(refusal.status == 409);
+}
+
+TEST_CASE("cancel: a cancel of a dead request that has an ordering key is the same route and "
+          "answer",
+          "[outbound_resolution_routes][cancel][outbound_ordering]") {
+    Harness h;
+    // The service decides the state rule; the route passes the id through and answers the result.
+    h.cancel_answer = ResolutionResult{kId, RequestState::Cancelled, 1, false, true};
+    h.start();
+    const auto res = h.cancel();
+    REQUIRE(res->status == 200);
+    REQUIRE(h.cancels.size() == 1);
+    CHECK(h.cancels[0].id == kId);
+    CHECK(body_of(*res)["data"]["state"] == "cancelled");
+
+    // A dead request with no key is the service's wrong_state, with the state named.
+    Harness plain;
+    plain.cancel_answer =
+        std::unexpected(ResolutionFailure{ResolutionError::WrongState, RequestState::Dead});
+    plain.start();
+    const auto refused = plain.cancel();
+    CHECK(refused->status == 409);
+    const auto j = body_of(*refused);
+    CHECK(j["error"]["reason"] == "wrong_state");
+    CHECK(has(j["error"]["remediation"].get<std::string>(), "the request is now dead"));
+}
+
 TEST_CASE("a repeat of an applied action is 200 with repeat true, and the route writes no row",
           "[outbound_resolution_routes][repeat]") {
     Harness h;
