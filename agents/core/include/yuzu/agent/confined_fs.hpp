@@ -137,6 +137,10 @@
 #include <unistd.h>
 
 #include <yuzu/agent/scoped_fd.hpp>
+
+namespace yuzu::shared::fs_read {
+struct FileStamp; // agents/shared/fs_read.hpp: the stamp `unlink_at` may be given to check
+}
 #endif
 
 namespace yuzu::agent::confined_fs {
@@ -382,8 +386,18 @@ YUZU_EXPORT void set_ntcreatefile_for_test(void* fn, bool enable) noexcept;
 /// referenced by `dir_fd`, via `unlinkat`. POSIX `unlinkat` is name-level
 /// and opens nothing, so unlike the Windows twin it needs no root-identity
 /// parameter -- see the asymmetry note above `unlink_at`'s Windows overload.
+///
+/// `expect` (a File only; null: no check, which is what the walk passes) is the stamp the caller judged the
+/// entry by. The entry is captured under an unpredictable name first, so the check reads the captured
+/// inode: when it is not a regular file with `expect`'s device, inode, size and modification time it is
+/// put back under its name and the outcome is Skipped / StampMismatch (CaptureOrphaned when the put-back
+/// fails). The change time is not compared: the capture rename itself moves it. This narrows the window
+/// between the caller's own check and the removal to the capture and the measure that follows it; it does
+/// not close it (see the honest-limit note above the capture name in confined_fs_posix.cpp), and a rewrite
+/// of the same inode that keeps its size and modification time is not seen.
 [[nodiscard]] YUZU_EXPORT UnlinkOutcome unlink_at(int dir_fd, const std::string& name,
-                                                   UnlinkKind kind, std::uint64_t max_bytes_remaining);
+                                                   UnlinkKind kind, std::uint64_t max_bytes_remaining,
+                                                   const yuzu::shared::fs_read::FileStamp* expect = nullptr);
 
 namespace detail {
 /// POSIX metadata-syscall seams, declared here rather than left as an undeclared
