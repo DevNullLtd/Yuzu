@@ -386,7 +386,7 @@ inline constexpr const char* kBoundRequestRequiredMessage =
 /// (four-eyes P3). `undecidable_cause` is a closed `unresolved_cause_name` token, set only when a
 /// comparison is permanently undecidable: on a REJECT that went ahead through it (rejecting is
 /// the safe direction), and on an APPROVE that was refused for it (so the caller can word its
-/// remediation for the cause: a link can be corrected, a name cannot). Empty otherwise, so a
+/// remediation for the cause: an ambiguous link or a name that cannot be resolved). Empty otherwise, so a
 /// decision made on a decided mapping adds nothing.
 struct ReviewDecisionNote {
     std::string undecidable_cause;
@@ -608,7 +608,7 @@ struct ConsumeError {
     /// nothing masked to flag.
     bool binding_check_unevaluated = false;
     /// With `kMappingUndecidable` only: the closed cause token (`unresolved_cause_name`), so a
-    /// surface can tell a link an administrator can correct from a name no edit fixes.
+    /// surface can tell an ambiguous link from a name that cannot be resolved.
     std::string mapping_cause{};
     /// With `kMappingUndecidable` only: which side cannot be decided.
     UndecidableSide mapping_side{UndecidableSide::kNone};

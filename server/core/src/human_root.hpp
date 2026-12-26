@@ -51,8 +51,9 @@
 /// other three causes come from the principal name or from link rows that spell it twice
 /// (`kAmbiguousLink`: two link rows give one principal name with different SCIM resources;
 /// `kTooManySplits`: more '#' split points than the resolver tries; `kNameInvalid`: a name over
-/// 2048 bytes or holding a NUL byte). A retry cannot clear them, only a change of the link data
-/// can: they are PERMANENT (kUndecidable). Approving through a permanently undecidable comparison
+/// 2048 bytes or holding a NUL byte). Neither a retry nor waiting clears them (an ambiguous link
+/// has no supported repair; a name is fixed only by a different name): they are PERMANENT
+/// (kUndecidable). Approving through a permanently undecidable comparison
 /// is refused with a non-retryable error, so the request can be rejected instead of waiting for
 /// its 7-day expiry; rejecting is the safe direction and is allowed through it (a transient
 /// kUnknown of the SUBMITTER comparison still refuses a reject, retryably, because whether the
@@ -293,8 +294,8 @@ enum class RootMatch : std::uint8_t {
 /// approvable; when the reviewer is the only permanent fault but the request side could not be
 /// read, or the stored request state cannot be approved (the store and the page check that),
 /// it is kReviewerBlocked, which promises nothing about another reviewer. When the request side
-/// is permanently unresolved for more than one root, a cause no link edit can fix (a name) wins
-/// over an ambiguous link, so a repair is never suggested when it could not help.
+/// is permanently unresolved for more than one root, a cause that comes from a name wins over an
+/// ambiguous link, so the remediation names the cause that is in the account name itself.
 enum class UndecidableSide : std::uint8_t {
     kNone,
     kReviewer,

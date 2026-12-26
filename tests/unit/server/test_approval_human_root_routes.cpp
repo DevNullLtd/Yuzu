@@ -366,7 +366,7 @@ TEST_CASE("human root routes: an approve against a permanently undecidable submi
     CHECK(body["error"]["retry_after_ms"].is_null());
     const auto remediation = body["error"]["remediation"].get<std::string>();
     CHECK(remediation.find("NOT clear on retry") != std::string::npos);
-    // An ambiguous link is something an administrator can correct.
+    // An ambiguous link has no supported repair in this release.
     CHECK(remediation.find("which has no supported repair in this release") != std::string::npos);
     CHECK(remediation.find("Reject the request;") != std::string::npos);
     CHECK(fx.status_of(id) == "pending");
