@@ -512,13 +512,15 @@ bytes read, the stamp of the file as it was hashed and whether the digest came f
 complete is never an empty success.
 
 What is refused before the first byte is read, in this order: a process that is not the one listed (`pid_reused`; the
-start stamp is checked first, and nothing else is asked), a descriptor that is not open (`descriptor_closed`), anonymous
-memory (`memfd`), a named stream or a named fork of a file (`named_stream`: on Windows the agent's own handle's name
-carries a `:stream` part, and on macOS the path carries a named-fork component), anything that is not a regular file
-(`not_regular`: a directory, pipe, socket or device is never opened for its data), a descriptor that names another object
-than the listing saw (`descriptor_reused`, from the listing's `object_id`: an inode, or on Windows the file index of a disk
-file; a request that carries 0 is not checked), a filesystem whose stamp is not trusted (`unverifiable_filesystem`), a file
-over the request's limit (`too_large`) and a stamp too fresh to be believed (`changed`; the whole-second rule below). A
+start stamp is checked first, and nothing else is asked), a descriptor that is not open (`descriptor_closed`), a descriptor
+that names another object than the listing saw (`descriptor_reused`, from the listing's `object_id`: an inode, or on
+Windows the file index of a disk file; it is judged on the pinned descriptor before its type, so a file replaced by anonymous
+memory, a pipe or a directory is another object, not a miss; a request that carries 0 is refused as `descriptor_reused` on
+Windows and is not checked on macOS and Linux), anonymous memory (`memfd`), a named stream or a named fork of a file
+(`named_stream`: on Windows the agent's own handle's name carries a `:stream` part, and on macOS the path carries a
+named-fork component), anything that is not a regular file (`not_regular`: a directory, pipe, socket or device is never
+opened for its data), a filesystem whose stamp is not trusted (`unverifiable_filesystem`), a file over the request's limit
+(`too_large`) and a stamp too fresh to be believed (`changed`; the whole-second rule below). A
 cloud placeholder is `placeholder` and is never read, and on Windows a file another holder opened without read sharing is
 `sharing_violation`, refused at the data reopen with `ERROR_SHARING_VIOLATION` and no digest. The data open's stat must equal
 the pin's: a swap between the two is `changed`. After the read the stat is taken again, and a digest is given only when it
