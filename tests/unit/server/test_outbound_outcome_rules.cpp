@@ -1427,37 +1427,28 @@ TEST_CASE("T-PROBE a 429 states Retry-After, and it is read for every answer",
     CHECK_FALSE(probe(d, Resp{429, "", {}, false}).evaluation.retry_after.has_value());
 }
 
-TEST_CASE(
-    "T-PROBE a rule that turns a 200 into rejected, auth failed or throttled is passed through",
-    "[outbound_outcome]") {
+TEST_CASE("T-PROBE a rule that turns a 200 into rejected is passed through", "[outbound_outcome]") {
     const std::string rows = R"("result":[{"ref":"abc123","id":"r1"}])";
-    struct Case {
-        RuleOutcome rule;
-        Out want;
-    };
-    for (const auto& c : {Case{RuleOutcome::Rejected, Out::Rejected},
-                          Case{RuleOutcome::AuthFailed, Out::AuthFailed},
-                          Case{RuleOutcome::Throttled, Out::Throttled},
-                          Case{RuleOutcome::Ambiguous, Out::Ambiguous}}) {
-        // A read may not say Ambiguous: the validator refuses that definition, which is no finding.
-        RequestDefinition d = probe_read({ptr_rule(200, 299, "/error", RuleOutcome::Delivered)});
-        d.rules = {ptr_rule(200, 299, "/error", c.rule)};
-        const auto body = R"({"error":"denied",)" + rows + "}";
-        const auto v = probe(d, 200, body);
-        INFO(name(c.rule));
-        if (c.rule == RuleOutcome::Ambiguous) {
-            check_no_finding(v);
-            continue;
-        }
-        CHECK(v.evaluation.outcome == c.want);
-        CHECK(v.evaluation.by_rule);
-        CHECK(v.evaluation.rule_index == std::optional<std::size_t>{0});
-        CHECK_FALSE(v.evaluation.undecidable);
-        CHECK_FALSE(v.finding.has_value());
-        CHECK_FALSE(v.reference.has_value());
-        // The rule's pointer is absent: no rule matched, the table says Delivered, a finding.
-        CHECK(probe(d, 200, "{" + rows + "}").finding ==
-              std::optional<ProbeFinding>{ProbeFinding::One});
+    const auto body = R"({"error":"denied",)" + rows + "}";
+    const auto d = probe_read({ptr_rule(200, 299, "/error", RuleOutcome::Rejected)});
+    const auto v = probe(d, 200, body);
+    CHECK(v.evaluation.outcome == Out::Rejected);
+    CHECK(v.evaluation.by_rule);
+    CHECK(v.evaluation.rule_index == std::optional<std::size_t>{0});
+    CHECK_FALSE(v.evaluation.undecidable);
+    CHECK_FALSE(v.finding.has_value());
+    CHECK_FALSE(v.reference.has_value());
+    // The rule's pointer is absent: no rule matched, the table says Delivered, a finding.
+    CHECK(probe(d, 200, "{" + rows + "}").finding ==
+          std::optional<ProbeFinding>{ProbeFinding::One});
+    // The validator refuses these outcomes on a 2xx of a read, so the definition decides nothing,
+    // whether the rule's pointer is there or not.
+    for (const auto outcome :
+         {RuleOutcome::AuthFailed, RuleOutcome::Throttled, RuleOutcome::Ambiguous}) {
+        INFO(name(outcome));
+        const auto refused = probe_read({ptr_rule(200, 299, "/error", outcome)});
+        check_no_finding(probe(refused, 200, body));
+        check_no_finding(probe(refused, 200, "{" + rows + "}"));
     }
 }
 

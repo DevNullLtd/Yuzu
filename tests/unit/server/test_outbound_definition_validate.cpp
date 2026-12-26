@@ -1839,7 +1839,8 @@ TEST_CASE("T-CLS guarantee class: refusals per class", "[outbound_definition]") 
     CHECK(code_of(d) == Code::BoundOutOfRange);
     CHECK(guarantee_class(GuaranteeDecl{NoGuaranteeDecl{}}) == GuaranteeClass::None);
     CHECK(guarantee_class(GuaranteeDecl{ReceiverDedupDecl{}}) == GuaranteeClass::ReceiverDedup);
-    CHECK(guarantee_class(GuaranteeDecl{ProbeReconcileDecl{}}) == GuaranteeClass::ProbeReconcile);
+    ProbeReconcileDecl probe_decl;
+    CHECK(guarantee_class(GuaranteeDecl{probe_decl}) == GuaranteeClass::ProbeReconcile);
     // Class C: the key is in the body once, at the declared pointer.
     d = mutation_c();
     d.body_template = json::parse(R"({"name":{"$var":"item"}})");

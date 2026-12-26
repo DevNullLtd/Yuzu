@@ -992,7 +992,8 @@ TEST_CASE("T33r render keyed: a class C or probe definition never reads a dedup 
     CHECK(p->body.empty());
     // A class C declaration with every other field at its default still renders.
     RequestDefinition minimal = probe_mutation();
-    minimal.guarantee = ProbeReconcileDecl{};
+    ProbeReconcileDecl defaults;
+    minimal.guarantee = defaults;
     CHECK(go(minimal, kHello, "", "abc").has_value());
     CHECK(fault_of(minimal, kHello, "", "") == Fault::BadWireKey);
 }
