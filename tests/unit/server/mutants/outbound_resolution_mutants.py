@@ -100,10 +100,15 @@ MUTANTS = [
     ("07-abandon-attempt-no-check-removed", STORE, [
         (ABANDON_TAIL, ABANDON_TAIL.replace("attempt_no = $2::integer", "$2::integer = $2::integer", 1))]),
     ("08-generation-not-incremented", STORE, [
-        ("\"generation = generation + 1, attempt_token = NULL", "\"generation = generation, attempt_token = NULL")]),
+        # The replay statement has the same text one indent deeper, so the anchor starts at the
+        # line break and the 8-space indent of the send-again statement.
+        ("outcome_reason = $3, \"\n        \"generation = generation + 1, attempt_token = NULL",
+         "outcome_reason = $3, \"\n        \"generation = generation, attempt_token = NULL")]),
     ("09-expires-at-not-reset", STORE, [
-        ("next_attempt_at = now(), expires_at = now() + make_interval(secs => \"",
-         "next_attempt_at = now(), expires_at = expires_at - make_interval(secs => \"")]),
+        # The replay statement continues with `AND state = 'dead'` on the line after this one; the
+        # send-again statement continues with `NOT audit_owed`.
+        ("next_attempt_at = now(), expires_at = now() + make_interval(secs => \"\n        \"$4::double precision), updated_at = now() WHERE id = $1::uuid AND NOT audit_owed AND \"",
+         "next_attempt_at = now(), expires_at = expires_at - make_interval(secs => \"\n        \"$4::double precision), updated_at = now() WHERE id = $1::uuid AND NOT audit_owed AND \"")]),
     # Not a mutant: dropping "attempt_token = NULL, claim_expires_at = NULL" from the send-again
     # UPDATE changes nothing observable. The statement only matches `needs_resolution` rows, and
     # the schema constraint request_sending_has_claim already forces a NULL token and claim on
@@ -146,8 +151,8 @@ MUTANTS = [
         ('ServiceScopeClass::denied, ToolEffect::Destructive, true, "Resolve outbound request",',
          'ServiceScopeClass::global_safe, ToolEffect::Destructive, true, "Resolve outbound request",')]),
     ("25-resolution-retry-after-dropped", MCP, [
-        ('outbound::retry_after_ms_of(refusal.retry_after_seconds), {},\n                             audit_ok));\n}',
-         '-1, {},\n                             audit_ok));\n}')]),
+        ('refusal.message, remediation,\n                             /*retry_after_ms=*/wait_ms, {}, audit_ok));',
+         'refusal.message, remediation,\n                             /*retry_after_ms=*/-1, {}, audit_ok));')]),
     ("26-resolve-tool-destructive-hint-dropped", MCP, [
         ('ServiceScopeClass::denied, ToolEffect::Destructive, true, "Resolve outbound request",',
          'ServiceScopeClass::denied, ToolEffect::Additive, true, "Resolve outbound request",')]),
@@ -159,8 +164,8 @@ MUTANTS = [
          "\"updated_at = now() WHERE id = $1::uuid AND \"\n        \"((state IN")]),
     # 29: after the owed row is stored the change is not made again
     ("29-change-not-made-again-after-the-owed-row", SERVICE, [
-        ("                return *std::move(refused);\n            continue;\n        }\n        if (step == Step::Retry)",
-         "                return *std::move(refused);\n            return deny(now->state, now->attempt_no);\n        }\n        if (step == Step::Retry)")]),
+        ("        if (step == Step::Refuse)\n            return deny(now->state, now->attempt_no);",
+         "        if (step != Step::Retry)\n            return deny(now->state, now->attempt_no);")]),
     # 30 to 32: a resolve statement takes a request that still owes the sender's outcome row
     ("30-delivered-takes-a-request-that-owes-its-row", STORE, [
         (DELIVERED_TAIL, DELIVERED_TAIL.replace("AND NOT audit_owed AND ", "AND ", 1))]),
@@ -188,6 +193,13 @@ MUTANTS = [
     ("38-owed-row-written-at-the-first-read-of-a-request-being-sent", SERVICE, [
         ("    if (head->audit_owed && head->state != RequestState::Sending) {",
          "    if (head->audit_owed) {")]),
+    # 39: a cancel or a resolve whose commit fails after the statement matched is answered as a
+    # plain failure, not as one whose outcome is unknown (the service then says nothing was changed)
+    ("39-transition-lost-commit-answered-as-a-failure", STORE, [
+        ('whether the change was made: say so, never\n        // "failed".\n'
+         '        fault = Error::OutcomeUnknown;\n',
+         'whether the change was made: say so, never\n        // "failed".\n'
+         '        (void)0;\n')]),
 ]
 
 

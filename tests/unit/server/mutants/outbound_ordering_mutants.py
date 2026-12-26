@@ -150,7 +150,7 @@ def in_region(anchor, end, old, new):
 
 
 CLAIM = "OutboundRequestStore::claim_next(const LeaderFence& fence, std::chrono::seconds ttl,"
-CANCEL = "OutboundRequestStore::Result<TransitionOutcome> OutboundRequestStore::cancel("
+CANCEL = "OutboundRequestStore::cancel(std::string_view id, RequestState from,"
 ENQUEUE = "OutboundRequestStore::Result<EnqueueOutcome> OutboundRequestStore::enqueue("
 FN_END = "\n}\n"
 SEQ_FN = "bool bring_ordering_sequence_forward("

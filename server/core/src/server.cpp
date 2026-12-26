@@ -154,6 +154,7 @@
 #include "app_usage_store.hpp"
 #include "certificate_inventory_ingestion.hpp"
 #include "certificate_inventory_store.hpp"
+#include "protection_store.hpp"
 #include "app_usage_routes.hpp"
 #include "product_registry_store.hpp"
 #include "sle_routes.hpp"
@@ -374,7 +375,7 @@
 #include "outbound_request_routes.hpp" // /api/v1/outbound/requests (PR 1.8)
 #include "outbound_request_store.hpp"
 #include "outbound_resolution_routes.hpp" // /api/v1/outbound/requests/{id}/cancel, /resolve (PR 1.9)
-#include "outbound_resolution_service.hpp" // PR 1.9: operator cancel and resolve
+#include "outbound_resolution_service.hpp" // operator cancel, resolve, replay and preview
 #include "outbound_submitter_authority.hpp" // PR 1.8: the sender's OutboundRequest:Execute check
 #include "outbound_submitter_authority_reads.hpp" // the production reads behind that check
 #include "outbound_audit_reconciler.hpp" // PR 1.7: the audit_owed reconciler
@@ -2940,7 +2941,7 @@ public:
         metrics_.describe("yuzu_inventory_stale_agents",
                           "Agents whose installed-software inventory has not synced within the "
                           "staleness window (two missed daily cycles) - a freshness/liveness signal, "
-                          "by source (installed_software, app_usage)",
+                          "by source (installed_software, app_usage, protection)",
                           "gauge");
         metrics_.describe("yuzu_inventory_stale_count_unavailable_total",
                           "Times the stale-agents freshness count could not be computed (pool "
@@ -9673,10 +9674,14 @@ public:
                 outbound_enqueue_service_->set_audit_ready_probe(
                     [this] { return audit_store_ && audit_store_->is_open(); });
 
-                // Operator cancel and resolve (PR 1.9). The same audit store, read at call time;
-                // stop() resets the service before the backend and the request store.
-                outbound_resolution_backend_ =
-                    std::make_unique<outbound::StoreResolutionBackend>(*outbound_request_store_);
+                // Operator cancel, resolve, replay and preview. The same audit store, read at call
+                // time. The backend borrows the request store, the connection store and the
+                // catalogue (the preview reads the connection and the definition); all three are
+                // declared before it and outlive it, and stop() resets the service before the
+                // backend and the stores.
+                outbound_resolution_backend_ = std::make_unique<outbound::StoreResolutionBackend>(
+                    *outbound_request_store_, outbound_connection_store_.get(),
+                    outbound_catalogue_.get());
                 outbound_resolution_service_ = std::make_unique<outbound::ResolutionService>(
                     *outbound_resolution_backend_, [this](const outbound::SubmitAuditRow& row) {
                         if (!audit_store_ || !audit_store_->is_open())
@@ -10057,6 +10062,26 @@ public:
                 if (gateway_service_)
                     gateway_service_->set_certificate_inventory_store(
                         certificate_inventory_store_.get());
+            }
+        }
+        // Typed endpoint protection and disk encryption state — born-on-Postgres (AM-12, ADR-0016
+        // §5, schema `protection_store`). Independent of the stores above (its own schema, its own
+        // fail-closed). Wires BOTH server entry points (direct ReportInventory + gateway
+        // ProxyInventory) to the protection ingest seam. A store that failed to open would make
+        // ingest acknowledge nothing, so the server refuses to start (ADR-0007/0008) and /readyz
+        // covers it.
+        if (pg_pool_ && !startup_failed_) {
+            protection_store_ = std::make_unique<ProtectionStore>(*pg_pool_);
+            if (!protection_store_->is_open()) {
+                spdlog::error("[PG] Refusing to start: protection store migration/open failed "
+                              "(database reachable but the protection_store schema could not be "
+                              "created/opened)");
+                startup_failed_ = true;
+            } else {
+                protection_store_->set_metrics(&metrics_);
+                agent_service_.set_protection_store(protection_store_.get());
+                if (gateway_service_)
+                    gateway_service_->set_protection_store(protection_store_.get());
             }
         }
 
@@ -11912,6 +11937,21 @@ public:
                     else
                         metrics_.counter("yuzu_inventory_stale_count_unavailable_total").increment();
                 }
+                // Protection freshness gauge (AM-12): same window and degrade posture as the
+                // blocks above.
+                if (protection_store_) {
+                    constexpr std::int64_t kProtectionStaleWindowSecs = 2 * 24 * 60 * 60;
+                    const std::int64_t cutoff =
+                        std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count() -
+                        kProtectionStaleWindowSecs;
+                    if (auto stale = protection_store_->count_stale_agents(cutoff))
+                        metrics_.gauge("yuzu_inventory_stale_agents", {{"source", "protection"}})
+                            .set(static_cast<double>(*stale));
+                    else
+                        metrics_.counter("yuzu_inventory_stale_count_unavailable_total").increment();
+                }
                 // #2530 B7 — KEK cluster-state gauges, sampled HERE rather
                 // than from GET /status (a gauge refreshed only on a /status
                 // call would go stale and miss a lock held by another server
@@ -13023,6 +13063,7 @@ public:
             .offline_endpoint = offline_endpoint_store_.get(),
             .certificate_inventory = certificate_inventory_store_.get(),
             .guaranteed_state = guaranteed_state_store_.get(),
+            .protection = protection_store_.get(),
             .management_group_memberships = mgmt_group_store_.get(),
         }};
         return cascade.decommission(agent_id);
@@ -13838,6 +13879,11 @@ public:
         if (gateway_service_)
             gateway_service_->set_certificate_inventory_store(nullptr);
         certificate_inventory_store_.reset();
+        // Endpoint protection state (AM-12): same discipline.
+        agent_service_.set_protection_store(nullptr);
+        if (gateway_service_)
+            gateway_service_->set_protection_store(nullptr);
+        protection_store_.reset();
         // SLE ProductRegistryStore: the /api/v1/sle/* route closures capture `this`
         // and dereference this store only at request time; the gRPC + HTTP drains
         // above have quiesced every handler, so drop it BEFORE the pool (ADR-0012
@@ -16261,8 +16307,7 @@ private:
             env.dispatch = [this](const auth::Session& sess, const std::vector<std::string>& ids,
                                   std::int64_t delay_max_s, const std::string& execution_id,
                                   const software_sync::RunTargets& run) {
-                return push_sync_now_confined(sess, ids, std::string(software_sync::kSource),
-                                              delay_max_s, execution_id, &run);
+                return push_sync_now_confined(sess, ids, run.source, delay_max_s, execution_id, &run);
             };
             env.caller_unfiltered = [this](const auth::Session& sess) {
                 return !derive_exec_visible(sess).has_value();
@@ -16297,7 +16342,7 @@ private:
             };
             env.track.create = [this](const auth::Session& sess, const software_sync::Selector& sel,
                                       std::int64_t delay_max_s) -> std::string {
-                nlohmann::json params = {{"source", std::string(software_sync::kSource)}};
+                nlohmann::json params = {{"source", sel.source}};
                 if (delay_max_s > 0)
                     params["delay_max_s"] = delay_max_s;
                 // #2673: the agents report at an offset inside `delay_max_s`, so the
@@ -20419,6 +20464,7 @@ private:
                              .enablement_store = enablement_store_.get(),
                              .app_usage_store = app_usage_store_.get(),
                              .certificate_inventory_store = certificate_inventory_store_.get(),
+                             .protection_store = protection_store_.get(),
                              .product_registry_store = product_registry_store_.get(),
                              .software_collection_settings_store =
                                  software_collection_settings_store_.get(),
@@ -24610,6 +24656,21 @@ private:
                             outbound::ResolutionError::Unavailable, std::nullopt});
                     return outbound_resolution_service_->resolve(actor, command);
                 },
+                .replay_fn = [this](const outbound::Actor& actor,
+                                    const outbound::ReplayCommand& command)
+                    -> outbound::ResolutionService::Result<outbound::ResolutionResult> {
+                    if (!outbound_resolution_service_)
+                        return std::unexpected(outbound::ResolutionFailure{
+                            outbound::ResolutionError::Unavailable, std::nullopt});
+                    return outbound_resolution_service_->replay(actor, command);
+                },
+                .preview_fn = [this](const outbound::Actor& actor, std::string_view id)
+                    -> outbound::ResolutionService::Result<outbound::ReplayPreview> {
+                    if (!outbound_resolution_service_)
+                        return std::unexpected(outbound::ResolutionFailure{
+                            outbound::ResolutionError::Unavailable, std::nullopt});
+                    return outbound_resolution_service_->preview(actor, id);
+                },
                 .ready_fn =
                     [this] {
                         return outbound_resolution_service_ && outbound_request_store_ &&
@@ -28076,7 +28137,7 @@ private:
                     return std::nullopt;
                 return found->spec.slug;
             };
-            // cancel_outbound_request / resolve_outbound_request (PR 1.9): the SAME service the REST
+            // cancel, resolve, replay and preview of an outbound request: the SAME service the REST
             // routes use. Read at call time, so a store that did not open answers Unavailable.
             tool_deps.outbound_cancel_fn =
                 [this](const outbound::Actor& actor, std::string_view id,
@@ -28094,6 +28155,23 @@ private:
                     return std::unexpected(outbound::ResolutionFailure{
                         outbound::ResolutionError::Unavailable, std::nullopt});
                 return outbound_resolution_service_->resolve(actor, command);
+            };
+            // replay_outbound_request / preview_outbound_request: the same service again.
+            tool_deps.outbound_replay_fn = [this](const outbound::Actor& actor,
+                                                  const outbound::ReplayCommand& command)
+                -> outbound::ResolutionService::Result<outbound::ResolutionResult> {
+                if (!outbound_resolution_service_)
+                    return std::unexpected(outbound::ResolutionFailure{
+                        outbound::ResolutionError::Unavailable, std::nullopt});
+                return outbound_resolution_service_->replay(actor, command);
+            };
+            tool_deps.outbound_preview_fn = [this](const outbound::Actor& actor,
+                                                   std::string_view id)
+                -> outbound::ResolutionService::Result<outbound::ReplayPreview> {
+                if (!outbound_resolution_service_)
+                    return std::unexpected(outbound::ResolutionFailure{
+                        outbound::ResolutionError::Unavailable, std::nullopt});
+                return outbound_resolution_service_->preview(actor, id);
             };
             // /crypto widgets: list_crypto_widgets' availability, get_crypto_ca_stats' R2
             // withhold and list_issued_certs' filtered form use the SAME callback as the REST
@@ -29863,6 +29941,9 @@ private:
     // after pg_pool_ so it destructs before the pool.
     std::unique_ptr<AppUsageStore> app_usage_store_;
     std::unique_ptr<CertificateInventoryStore> certificate_inventory_store_;
+    // Endpoint protection and disk encryption state (AM-12, ADR-0016 §5). Declared after pg_pool_
+    // so it destructs before the pool.
+    std::unique_ptr<ProtectionStore> protection_store_;
     // SLE canonical product registry (ADR-3018 Decision 4). Declared after pg_pool_
     // so it destructs before the pool; the /api/v1/sle/* routes read it (the UCE
     // module's evaluator writes it, out-of-server).

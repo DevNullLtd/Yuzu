@@ -66,6 +66,16 @@ store tests.
   6. The key lookup that answers from the tombstone is ONE statement: no string literal reads
      dedup_tombstone without also reading `request` and holding `UNION ALL`, and one does. Two
      statements would let a prune that commits between them hide the key.
+  7. The shared helper's capped delete repeats the age test outside the subselect
+     (server/core/src/pg/pg_retention_guard.cpp, read for this one check). The statement's tail is
+     `<subselect LIMIT><row_lock>)<outer_cutoff> RETURNING 1`, and `outer_cutoff` is empty in update
+     mode and ` AND ((<ts_column>) < $1::bigint) IS TRUE` otherwise. A request that an operator
+     replays while the delete waits for its row is `pending` again, and its timestamp is NULL; the
+     repeat is what keeps it on the PostgreSQL minors that plan the delete as a Tid Scan and do not
+     test the ctid match again. Only PostgreSQL 16.10 and 17.6 were seen to delete the row without
+     the repeat, so a run on a newer server cannot tell the text from its absence: this check can.
+     The repeat ends in `IS TRUE` so that it stays a filter on the row and is not taken as an index
+     condition on the outer table; the bare comparison, and `IS NOT FALSE`, are refused.
 
 The self-test mutates synthetic in-memory inputs only (it needs no real tree); the real-tree test
 runs the live checks over the tree this file sits in. The mutation suite
@@ -83,6 +93,7 @@ RETENTION_CPP = SRC + "outbound_request_retention.cpp"
 STORE_HPP = SRC + "outbound_request_store.hpp"
 STORE_CPP = SRC + "outbound_request_store.cpp"
 SERVER_CPP = SRC + "server.cpp"
+GUARD_CPP = SRC + "pg/pg_retention_guard.cpp"
 RETENTION_FILES = (RETENTION_HPP, RETENTION_CPP)
 
 JOB_NAME = "outbound_request_store.run_retention_prune"
@@ -1140,6 +1151,91 @@ def _overdue_problems(store_toks):
     return found
 
 
+def _render(toks):
+    """String literals as written, identifiers as `<name>` and member dots; every other operator
+    is dropped, so the text does not move with spacing, line breaks or the `+` between pieces."""
+    out = []
+    for t in toks:
+        if t.kind == "str":
+            out.append(t.text)
+        elif t.kind == "id":
+            out.append("<" + t.text + ">")
+        elif t.kind == "op" and t.text == ".":
+            out.append(".")
+    return "".join(out)
+
+
+def _render_exact(toks):
+    """Like `_render`, but every operator and number is kept, so a negation, a comparison or a
+    swapped branch changes the text. Spacing and line breaks still do not."""
+    out = []
+    for t in toks:
+        if t.kind == "str":
+            out.append(repr(t.text))
+        elif t.kind == "id":
+            out.append("<" + t.text + ">")
+        else:
+            out.append(t.text)
+    return "".join(out)
+
+
+def _initialiser(toks, name):
+    """The tokens of `name = <initialiser>;` (up to the `;` outside any bracket), or None."""
+    for i, t in enumerate(toks):
+        if (t.kind == "id" and t.text == name and i + 1 < len(toks)
+                and toks[i + 1].kind == "op" and toks[i + 1].text == "="):
+            depth = 0
+            for j in range(i + 2, len(toks)):
+                u = toks[j]
+                if u.kind != "op":
+                    continue
+                if u.text in _OPEN:
+                    depth += 1
+                elif u.text in _CLOSE:
+                    depth -= 1
+                elif u.text == ";" and depth == 0:
+                    return toks[i + 2:j]
+    return None
+
+
+CAPPED_HEAD = " WHERE ctid IN (SELECT ctid FROM "
+CAPPED_TAIL = " < $1::bigint LIMIT $2::integer<row_lock>)<outer_cutoff> RETURNING 1"
+OUTER_CUTOFF = ("<update_mode>?<std::string>{}:" + repr(" AND ((") + "+<q>(<spec>.<ts_column>)+"
+                + repr(") < $1::bigint) IS TRUE"))
+
+
+def guard_delete_problems(toks):
+    """The helper's capped statement ends with the outer repeat of the cutoff, and the repeat is
+    the text above in delete mode and empty in update mode. The repeat's initialiser is compared
+    with every operator kept, so a negated or swapped condition is a finding."""
+    heads = [i for i, t in enumerate(toks) if t.kind == "str" and t.text == CAPPED_HEAD]
+    if len(heads) != 1:
+        return [f"{GUARD_CPP}: {len(heads)} capped statements found, expected exactly one"]
+    depth = 0
+    for j in range(heads[0] - 1, -1, -1):
+        t = toks[j]
+        if t.kind == "op":
+            if t.text == ")":
+                depth += 1
+            elif t.text == "(":
+                if depth == 0:
+                    break
+                depth -= 1
+    else:
+        return [f"{GUARD_CPP}: the capped statement is not inside a call"]
+    statement = _render(toks[j + 1:match_close(toks, j)])
+    found = []
+    if not statement.endswith(CAPPED_TAIL):
+        found.append(f"{GUARD_CPP}: the capped statement does not end with the subselect's LIMIT, "
+                     "the row lock, the closing parenthesis, outer_cutoff and RETURNING 1; the "
+                     "delete must repeat the age test outside the subselect")
+    init = _initialiser(toks, "outer_cutoff")
+    if init is None or _render_exact(init) != OUTER_CUTOFF:
+        found.append(f"{GUARD_CPP}: outer_cutoff is not empty in update mode and ` AND ((<ts>) < "
+                     "$1::bigint) IS TRUE` otherwise")
+    return found
+
+
 # --- the whole gate ----------------------------------------------------------------------------
 _DELETE_RE = re.compile(
     r'\b(?:DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?)\s+(?:ONLY\s+)?(?:"?\w+"?\s*\.\s*)?"?('
@@ -1177,7 +1273,7 @@ def problems(srcs):
                 if m and not (rel == RETENTION_CPP and nospace(text) == nospace(CANON_SET)):
                     found.append(f"{rel}: a string literal assigns {m.group(1)}; a payload is "
                                  "emptied only by the payload pass's one update_set_sql text")
-    need = (RETENTION_HPP, RETENTION_CPP, STORE_HPP, STORE_CPP, SERVER_CPP)
+    need = (RETENTION_HPP, RETENTION_CPP, STORE_HPP, STORE_CPP, SERVER_CPP, GUARD_CPP)
     missing = [rel for rel in need if rel not in srcs]
     found += [f"{rel}: missing" for rel in missing]
     if missing:
@@ -1232,6 +1328,8 @@ def problems(srcs):
     if not whole:
         found.append(f"{STORE_CPP}: no single statement reads the request table UNION ALL "
                      "dedup_tombstone")
+    # 7. the helper's capped delete repeats the cutoff outside the subselect
+    found += guard_delete_problems(toks(GUARD_CPP))
     return found
 
 
@@ -1241,6 +1339,9 @@ def sources(root=ROOT):
     for ext in ("*.cpp", "*.hpp"):
         for p in sorted((root / SRC).glob(ext)):
             out[SRC + p.name] = p.read_text(encoding="utf-8", errors="replace")
+    guard = root / GUARD_CPP
+    if guard.is_file():
+        out[GUARD_CPP] = guard.read_text(encoding="utf-8", errors="replace")
     return out
 
 
@@ -1552,6 +1653,27 @@ class ServerImpl {
 """
 
 GOOD_OTHER = "int unrelated() { return 0; }\n"
+GOOD_GUARD_CPP = """namespace yuzu::server::pg {
+ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuardedPruneSpec& spec) {
+    const bool update_mode = !spec.update_set_sql.empty();
+    // DELETE FROM request is only a comment here
+    const std::string verb =
+        update_mode ? "UPDATE " + q(spec.target_table) + " SET " + q(spec.update_set_sql)
+                    : "DELETE FROM " + q(spec.target_table);
+    const char* const row_lock = update_mode ? " FOR UPDATE SKIP LOCKED" : "";
+    const std::string outer_cutoff =
+        update_mode ? std::string{} : " AND ((" + q(spec.ts_column) + ") < $1::bigint) IS TRUE";
+    pg::PgResult del = pg::exec_params(
+        conn,
+        (verb + " WHERE ctid IN (SELECT ctid FROM " + q(spec.target_table) + " WHERE " +
+         q(spec.ts_column) + " < $1::bigint LIMIT $2::integer" + row_lock + ")" + outer_cutoff +
+         " RETURNING 1")
+            .c_str(),
+        std::vector<std::string>{std::to_string(cutoff), std::to_string(spec.cap_per_pass)});
+    return out;
+}
+}
+"""
 OTHER = SRC + "outbound_other.cpp"
 
 
@@ -1559,6 +1681,7 @@ def good_srcs():
     return {
         STORE_HPP: GOOD_STORE_HPP, STORE_CPP: GOOD_STORE_CPP, RETENTION_HPP: GOOD_RET_HPP,
         RETENTION_CPP: GOOD_RET_CPP, SERVER_CPP: GOOD_SERVER_CPP, OTHER: GOOD_OTHER,
+        GUARD_CPP: GOOD_GUARD_CPP,
     }
 
 
@@ -1579,7 +1702,7 @@ class RealTree(unittest.TestCase):
 
     def test_the_files_the_gate_reads_exist(self):
         srcs = sources()
-        for rel in (RETENTION_HPP, RETENTION_CPP, STORE_HPP, STORE_CPP, SERVER_CPP):
+        for rel in (RETENTION_HPP, RETENTION_CPP, STORE_HPP, STORE_CPP, SERVER_CPP, GUARD_CPP):
             self.assertIn(rel, srcs)
 
     def test_the_gate_reads_real_values(self):
@@ -2271,8 +2394,69 @@ class SelfTest(unittest.TestCase):
         m[sc] = self.good[sc] + 'constexpr const char* kSecond = "SELECT 1 FROM outbound_request_store.dedup_tombstone";\n'
         self.assertTrue(problems(m))
 
+    # 7
+    def test_the_delete_repeats_the_cutoff_outside_the_subselect(self):
+        gc = GUARD_CPP
+        # the text without the repeat: the same statement without outer_cutoff
+        old_text = GOOD_GUARD_CPP.replace(' + ")" + outer_cutoff +\n         " RETURNING 1")',
+                                          ' + ")" +\n         " RETURNING 1")')
+        old_text = old_text.replace(
+            '    const std::string outer_cutoff =\n'
+            '        update_mode ? std::string{} : " AND ((" + q(spec.ts_column) + ") < $1::bigint) IS TRUE";\n', "")
+        self.assertNotEqual(old_text, GOOD_GUARD_CPP)
+        self.assertNotIn("outer_cutoff", old_text)
+        m = dict(self.good)
+        m[gc] = old_text
+        self.assertTrue(problems(m), "the statement without the repeat must be a finding")
+        # the pieces, one at a time
+        self.check(gc, '")" + outer_cutoff +', '")" +')  # the repeat is declared but not used
+        self.check(gc, '" AND (("', '" AND NOT (("')
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") < $2::bigint) IS TRUE";')
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") <= $1::bigint) IS TRUE";')
+        self.check(gc, '" AND ((" + q(spec.ts_column)', '" AND ((" + q(spec.target_table)')
+        self.check(gc, 'update_mode ? std::string{} : " AND (("', 'false ? std::string{} : " AND (("')
+        self.check(gc, 'update_mode ? std::string{} : " AND (("',
+                   '" AND (" ? std::string{} : " AND (("')
+        self.check(gc, 'update_mode ? std::string{} : " AND (("',
+                   'update_mode ? " AND ((" : std::string{}; "')
+        # the condition negated or spelled differently, the branches swapped
+        self.check(gc, 'update_mode ? std::string{} : " AND (("',
+                   '!update_mode ? std::string{} : " AND (("')
+        self.check(gc, 'update_mode ? std::string{} : " AND (("',
+                   'update_mode == false ? std::string{} : " AND (("')
+        self.check(gc, 'update_mode ? std::string{} : " AND (("',
+                   'update_mode ? " AND ((" : std::string{} + "')
+        # the form without `IS TRUE` (the bare comparison, which the planner may take as an index
+        # condition) is refused, and so is any other tail
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") < $1::bigint)";')
+        bare = GOOD_GUARD_CPP.replace('" AND ((" + q(spec.ts_column) + ") < $1::bigint) IS TRUE"',
+                                      '" AND (" + q(spec.ts_column) + ") < $1::bigint"')
+        self.assertNotEqual(bare, GOOD_GUARD_CPP)
+        self.assertNotIn("IS TRUE", bare)
+        m = dict(self.good)
+        m[gc] = bare
+        self.assertTrue(problems(m), "the repeat without IS TRUE must be a finding")
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") < $1::bigint) IS NOT FALSE";')
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") < $1::bigint) IS NOT TRUE";')
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") < $1::bigint) IS FALSE";')
+        self.check(gc, '" RETURNING 1")', '" RETURNING 1 ")')
+        self.check(gc, '" WHERE ctid IN (SELECT ctid FROM "', '" WHERE ctid = ANY (SELECT ctid FROM "')
+        # a second capped statement is not accepted, and neither is none
+        m = dict(self.good)
+        m[gc] = GOOD_GUARD_CPP + 'const char* k = " WHERE ctid IN (SELECT ctid FROM ";\n'
+        self.assertTrue(problems(m))
+        # layout and the `+` between pieces are not part of the check
+        m[gc] = GOOD_GUARD_CPP.replace('+ ")" + outer_cutoff +\n', '+ ")" +\n    outer_cutoff\n    +')
+        self.assertEqual(problems(m), [])
+        # the initialiser over other line breaks is still the good one
+        m[gc] = GOOD_GUARD_CPP.replace(
+            'update_mode ? std::string{} : " AND (("',
+            'update_mode\n            ? std::string{}\n            : " AND (("', 1)
+        self.assertNotEqual(m[gc], GOOD_GUARD_CPP)
+        self.assertEqual(problems(m), [])
+
     def test_missing_files_fail(self):
-        for rel in (RETENTION_HPP, RETENTION_CPP, STORE_HPP, STORE_CPP, SERVER_CPP):
+        for rel in (RETENTION_HPP, RETENTION_CPP, STORE_HPP, STORE_CPP, SERVER_CPP, GUARD_CPP):
             m = dict(self.good)
             m.pop(rel)
             self.assertIn(f"{rel}: missing", problems(m))

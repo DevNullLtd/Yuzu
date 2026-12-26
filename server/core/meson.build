@@ -1004,9 +1004,11 @@ yuzu_server_core_lib = static_library(
     'src/software_licensing_store.cpp',
     'src/software_licensing_ingestion.cpp',
     'src/app_usage_store.cpp',           # Wave 7b PR7b.2
+    'src/protection_store.cpp',          # protection daily-sync source: Postgres store
     'src/certificate_inventory_store.cpp',      # slice-2 PR 2a-2a
     'src/certificate_inventory_ingestion.cpp',  # slice-2 PR 2a-2a
     'src/app_usage_ingestion.cpp',       # Wave 7b PR7b.2
+    'src/protection_ingestion.cpp',      # protection daily-sync source: trust-boundary parser
     'src/app_usage_read_model.cpp',      # Wave 7b PR7b.2 (Rule 1 shared builder)
     'src/device_ci_ingestion.cpp',
     'src/device_inventory_store.cpp',
@@ -1022,6 +1024,7 @@ yuzu_server_core_lib = static_library(
     'src/outbound_send_pacer.cpp', # outbound REST engine (PR 1.7): in-memory spacing of sends per connection
     'src/outbound_quota_groups.cpp', # outbound REST engine (PR 2.1): quota group holds and budgets learned from declared response headers (in memory; caller: the sender)
     'src/outbound_audit_reconciler.cpp', # outbound REST engine (PR 1.7): writes the outcome audit rows that are still owed
+    'src/outbound_replay_preview.cpp', # outbound REST engine (PR 2.4): the next send of a request, rendered without a credential or a send (pure; callers: the resolution service)
     'src/outbound_resolution_service.cpp', # outbound REST engine (PR 1.9): operator cancel and resolve (service over the request store)
     'src/outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service (no production caller until PR 1.8)
     'src/outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store (Postgres, SecretCodec)

@@ -327,7 +327,7 @@ private:
     [[nodiscard]] static SettleSpec exception_result() {
         SettleSpec spec;
         spec.to = RequestState::NeedsResolution;
-        spec.result = "exception";
+        spec.result = std::string{attempt_result::kException};
         spec.reason = std::string{reason::kSenderException};
         return spec;
     }
@@ -1267,7 +1267,7 @@ MappedResult map_result(const ResultInput& in, const JitterFn& jitter) {
         break;
     }
     // Ambiguous, and any value outside the enum: an operator decides, nothing is repeated.
-    set(RequestState::NeedsResolution, "ambiguous", reason::kAmbiguousSend);
+    set(RequestState::NeedsResolution, attempt_result::kAmbiguous, reason::kAmbiguousSend);
     return out;
 }
 
