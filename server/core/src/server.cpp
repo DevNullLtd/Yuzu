@@ -1176,6 +1176,18 @@ public:
                           "clamped to the worker pool). Utilisation = responses / capacity",
                           "gauge");
         metrics_.describe("yuzu_http_worker_pool_size", "Shared HTTP worker pool size", "gauge");
+        metrics_.describe("yuzu_auth_lockout_applied_total",
+                          "Password lockouts armed (label scope: source = one source of one "
+                          "account; account = the account refuses unrecognised sources)",
+                          "counter");
+        metrics_.describe("yuzu_auth_lockout_blocked_total",
+                          "Password attempts refused without verification because a lockout was in "
+                          "force (label scope: source, account)",
+                          "counter");
+        for (const char* scope : {"source", "account"}) {
+            metrics_.counter("yuzu_auth_lockout_applied_total", {{"scope", scope}});
+            metrics_.counter("yuzu_auth_lockout_blocked_total", {{"scope", scope}});
+        }
         metrics_.describe("yuzu_auth_mfa_lockout_applied_total",
                           "Accounts whose second factor was locked by the per-account failure budget",
                           "counter");
