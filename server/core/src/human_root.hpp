@@ -87,6 +87,20 @@ enum class PrincipalClass : std::uint8_t {
 
 enum class HumanRootKind : std::uint8_t { kPerson, kUnmapped, kNoPerson, kUnresolved };
 
+[[nodiscard]] constexpr std::string_view human_root_kind_name(HumanRootKind k) noexcept {
+    switch (k) {
+    case HumanRootKind::kPerson:
+        return "person";
+    case HumanRootKind::kUnmapped:
+        return "unmapped";
+    case HumanRootKind::kNoPerson:
+        return "no_person";
+    case HumanRootKind::kUnresolved:
+        return "unresolved";
+    }
+    return "unresolved";
+}
+
 /// Where a kPerson root's person id came from.
 enum class PersonSource : std::uint8_t { kNone, kOidcLink, kSamlLink, kHandSet };
 

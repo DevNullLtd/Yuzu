@@ -59,6 +59,9 @@
 #include "result_set_members.hpp"        // plugin_may_seed_result_set: Forensics-tier source refusal
 #include "result_set_store.hpp"          // #2146 Batch B2: ResultSetStore — result-set MCP twins
 #include "baseline_store.hpp"            // #2146 Batch B1: BaselineStore (get_guardian_device_compliance)
+#include "account_person_store.hpp" // four-eyes P3: the person mapping tools
+#include "account_person_types.hpp"
+#include "rbac_assignable_principal.hpp"
 #include "revocation_source_admin_gate.hpp" // ADR-0070 R1: decide_admin + RevocationSourceService (shared REST+MCP)
 #include "guardian_generation_raise.hpp"   // raise_guardian_policy_generation: shared REST+MCP parse/audit-detail/result builders
 #include "guardian_push_builder.hpp"      // kPushEmitVerdictsNote (the flagged-push payload note)
@@ -5739,6 +5742,56 @@ static const ToolDef kTools[] = {
      R"j("audit_persisted":{"type":"boolean","description":"False when either audit row (rbac.enforcement.read or mcp.get_rbac_enforcement) failed to persist; the data is still returned. True when both persisted, or when no audit sink is wired"})j"
      R"j(},"required":["enabled","unconfirmed","administrator","audit_persisted"],"additionalProperties":false})j"},
 
+    // ── Account-to-person mapping (four-eyes P3) ──────────────────────────────────────────────
+    // Who counts as one human for every approval decision. Administrator only in both RBAC
+    // states (the durable-administrator predicate; no securable can grant it). REST twins:
+    // /api/v1/account-persons.
+    {"list_account_persons",
+     "List the account-to-person mapping: every principal with an effective person (from a SCIM "
+     "link, OIDC or SAML, or a hand-set row) or a hand-set row, ascending by principal. Approval "
+     "decisions compare these persons, so two accounts with one person are one human for "
+     "four-eyes: the second account cannot approve the first one's request. Each row gives kind "
+     "(person, unmapped or unresolved), source (oidc_link, saml_link or hand_set), person_id, "
+     "the mapping version and its database time (changed_at_ms), and the hand-set person and who "
+     "last set or cleared it. A live SCIM link wins over a hand-set row. limit is 1..1000 "
+     "(default 500); truncated true means more rows exist (use REST GET /api/v1/account-persons "
+     "with a larger limit, at most 1000). Administrator only in both RBAC states (a durable "
+     "Administrator role; not grantable); denied outright to a service-scoped token. Audited as "
+     "account_person.list; if that row cannot be written the list is still returned with "
+     "audit_persisted false. A degraded store is a retryable error, never an empty list. Mirrors "
+     "GET /api/v1/account-persons.",
+     R"j({"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":1000,"default":500,"description":"Maximum rows, 1..1000 (default 500)"}},"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"accounts":{"type":"array","items":{"type":"object","properties":{"principal":{"type":"string"},"kind":{"type":"string","enum":["person","unmapped","no_person","unresolved"]},"source":{"type":"string","enum":["none","oidc_link","saml_link","hand_set"]},"person_id":{"type":["string","null"]},"version":{"type":"integer"},"changed_at_ms":{"type":"integer"},"hand_set_person":{"type":["string","null"]},"hand_set_by":{"type":["string","null"]}},"required":["principal","kind","source","person_id","version","changed_at_ms","hand_set_person","hand_set_by"]}},"count":{"type":"integer"},"truncated":{"type":"boolean"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read did not persist"}},"required":["accounts","count","truncated"]})j"},
+    {"set_account_person",
+     "Set the hand-set person id of one account, so the approval rules treat it as that person. "
+     "Use it to tie a second account of one human (a local admin account, an SSO identity with "
+     "no SCIM link) to their other accounts: the accounts of one person cannot approve each "
+     "other's requests. principal is a local username or the exact lower-case oidc: or saml: "
+     "principal id (get_me shows it); engine:, ad: and upper-case prefixes are refused. "
+     "person_id is 1..128 bytes of letters, digits and . _ @ + : - ; a SCIM-linked identity's "
+     "person id is scim:<scim_id> (list_account_persons shows it), so a local account can be "
+     "mapped to the same person as a linked SSO identity. A live SCIM link still wins over the "
+     "hand-set row; root in the result shows the effective outcome. Setting the person an "
+     "account already has changes nothing (changed false, no new version, no audit row). The "
+     "change and its account_person.set audit row commit in one transaction: if the row cannot "
+     "be written nothing changes (a retryable error). Administrator only in both RBAC states "
+     "(a durable Administrator role; not grantable); needs an MCP-tier token (supervised tier: "
+     "approval-gated). Mirrors PUT /api/v1/account-persons.",
+     R"j({"type":"object","properties":{"principal":{"type":"string","minLength":1,"maxLength":512,"description":"A local username, or the exact lower-case oidc: or saml: principal id"},"person_id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._@+:-]{1,128}$","description":"The person this account belongs to"},"approval_id":{"type":"string","minLength":1,"maxLength":64,"description":"Approval ticket id (32 hex characters) from a prior approval_required response; supply it after the approval to execute"}},"required":["principal","person_id"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"changed":{"type":"boolean"},"previous_hand_set_person":{"type":["string","null"]},"hand_set_person":{"type":["string","null"]},"manual_version":{"type":"integer"},"root":{"type":"object","properties":{"principal":{"type":"string"},"kind":{"type":"string"},"source":{"type":"string"},"person_id":{"type":["string","null"]},"version":{"type":"integer"},"changed_at_ms":{"type":"integer"}}}},"required":["changed","previous_hand_set_person","hand_set_person","manual_version","root"]})j"},
+    {"clear_account_person",
+     "Clear the hand-set person of one account (the row is kept with a new mapping version, so "
+     "the change is recorded). After a clear the account is its own person again unless a live "
+     "SCIM link gives it one. principal is a local username or the exact lower-case oidc: or "
+     "saml: principal id. Clearing an account with no hand-set person changes nothing (changed "
+     "false, no audit row). The change and its account_person.cleared audit row commit in one "
+     "transaction: if the row cannot be written nothing changes (a retryable error). "
+     "Administrator only in both RBAC states (a durable Administrator role; not grantable); "
+     "needs an MCP-tier token (supervised tier: approval-gated). Mirrors POST "
+     "/api/v1/account-persons/clear.",
+     R"j({"type":"object","properties":{"principal":{"type":"string","minLength":1,"maxLength":512,"description":"A local username, or the exact lower-case oidc: or saml: principal id"},"approval_id":{"type":"string","minLength":1,"maxLength":64,"description":"Approval ticket id (32 hex characters) from a prior approval_required response; supply it after the approval to execute"}},"required":["principal"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"changed":{"type":"boolean"},"previous_hand_set_person":{"type":["string","null"]},"hand_set_person":{"type":["string","null"]},"manual_version":{"type":"integer"},"root":{"type":"object"}},"required":["changed","previous_hand_set_person","hand_set_person","manual_version","root"]})j"},
+
     // ── Revocation sources (ADR-0070 R1, slice 2b-1a) ─────────────────────────────────────────
     // Registered CRL sources: a CA plus the CRL URLs the server may fetch for it. Admin-only in
     // both RBAC states (the RevocationSource securable AND the durable-administrator predicate),
@@ -6618,6 +6671,9 @@ static const char* const kWriteToolsRaw[] = {
     // Device removals feed epoch bump: Security:Write (see its kToolSecurity row), so it is a
     // write tool and approval-gated at the supervised tier.
     "bump_device_removals_epoch",
+    // Four-eyes P3: the person mapping set and clear (Security:Write), approval-gated at the
+    // supervised tier; list_account_persons is a Read and deliberately absent.
+    "set_account_person", "clear_account_person",
     // B4 (#2146 API-parity) — management-group mutations; get_management_group
     // and list_management_group_roles are read-only and deliberately absent.
     "create_management_group", "update_management_group",
@@ -7302,6 +7358,11 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     // and so not grantable, and a DENY on the grant must hold on MCP as it does on REST.
     // No ServiceScopeClass: a service-scoped token is denied outright (the default) - the
     // registry is fleet-wide with no per-service slice.
+    // Four-eyes P3: the person mapping. The pair drives the generic tier/approval gate only;
+    // the durable-administrator predicate in the handler is the authorization.
+    {"list_account_persons", {"Security", "Read"}},
+    {"set_account_person", {"Security", "Write"}},
+    {"clear_account_person", {"Security", "Write"}},
     {"list_revocation_sources", {"RevocationSource", "Read"}},
     {"get_revocation_source", {"RevocationSource", "Read"}},
     {"register_revocation_source", {"RevocationSource", "Write"}},
@@ -8190,6 +8251,9 @@ static const std::unordered_map<std::string, ToolAnnotation> kToolAnnotation = {
     // sets a new reset_at and discards the held CRLs again). openWorldHint is true ONLY for
     // register and update: they resolve the administrator-registered host, the only outbound
     // reach any tool has (no tool fetches a CRL; the refresh job does).
+    {"list_account_persons", {ToolEffect::ReadOnly, true, "List the account-to-person mapping"}},
+    {"set_account_person", {ToolEffect::Destructive, true, "Set an account's person"}},
+    {"clear_account_person", {ToolEffect::Destructive, true, "Clear an account's person"}},
     {"list_revocation_sources", {ToolEffect::ReadOnly, true, "List registered CRL sources"}},
     {"get_revocation_source", {ToolEffect::ReadOnly, true, "Show one registered CRL source"}},
     {"register_revocation_source",
@@ -15667,6 +15731,212 @@ McpServer::HandlerFn McpServer::build_handler(
                 body.erase("id");
                 return v;
             };
+
+            // Four-eyes P3: the account-to-person mapping (REST twins /api/v1/account-persons,
+            // account_person_routes.cpp). The C8 gate has applied the tier and approval
+            // ({"Security","Write"} is approval-gated at the supervised tier) and refused a
+            // service-scoped token; the authorization is the durable-administrator decision
+            // (revocation_source::decide_admin over is_rbac_administrator(kMcp), with the regime
+            // re-check on a write), the same one the REST routes use. Administrator only in both
+            // RBAC states, the list included (owner ruling 2026-12-25). Each tool keeps its own
+            // block (the retry-hint gate scans each tool's block).
+            if (tool_name == "list_account_persons") {
+                namespace rs = yuzu::server::revocation_source;
+                const std::string verb = "account_person.list";
+                if (!tier_allows(tier, "Security", "Read")) {
+                    res.set_content(a4_error(kTierDenied, "MCP tier does not allow this operation",
+                                             kTierRemediation),
+                                    "application/json"); // retry-hint-exempt: tier denial
+                    return;
+                }
+                if (account_person_store_ == nullptr || !account_person_store_->is_open()) {
+                    spdlog::error("{}: AccountPersonStore unwired - failing closed", tool_name);
+                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                                    "application/json"); // retry-hint-exempt: unwired dependency, lasts until a restart
+                    return;
+                }
+                const auto decision = rs::decide_admin(*session, auth_db, rbac_store,
+                                                       RbacAdminSurface::kMcp, /*is_write=*/false);
+                if (decision.outcome != rs::AdminDecision::Outcome::kAdmin) {
+                    (void)audit_fn(req, verb, "denied", "AccountPerson", "all",
+                                   decision.audit_reason);
+                    if (decision.outcome == rs::AdminDecision::Outcome::kUnavailable) {
+                        spdlog::warn("{}: {} (user={})", tool_name, decision.audit_reason,
+                                     session->username);
+                        res.set_content(a4_error(kInternalError, decision.message, "retry shortly",
+                                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                        "application/json");
+                    } else {
+                        res.set_content(a4_error(kPermissionDenied, decision.message),
+                                        "application/json"); // retry-hint-exempt: permission denial
+                    }
+                    return;
+                }
+                std::size_t limit = yuzu::server::kAccountPersonListDefaultLimit;
+                for (const auto& [key, value] : args.items()) {
+                    if (key != "limit" || !value.is_number_integer() ||
+                        (value.is_number_unsigned() ? value.get<std::uint64_t>() >
+                                                          yuzu::server::kAccountPersonListMaxLimit
+                                                    : value.get<std::int64_t>() < 1) ||
+                        value.get<std::int64_t>() < 1) {
+                        res.set_content(a4_error(kInvalidParams,
+                                                 "list_account_persons takes only limit, an "
+                                                 "integer from 1 to 1000"),
+                                        "application/json"); // retry-hint-exempt: caller-input rejection
+                        return;
+                    }
+                    limit = static_cast<std::size_t>(value.get<std::uint64_t>());
+                }
+                auto list = account_person_store_->list(limit);
+                if (!list) {
+                    (void)audit_fn(req, verb, "failure", "AccountPerson", "all",
+                                   "the mapping could not be read");
+                    mcp_audit("failure", "the mapping could not be read");
+                    res.set_content(a4_error(kInternalError, "the person mapping could not be read",
+                                             "retry the request",
+                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
+                    return;
+                }
+                const bool audit_ok =
+                    audit_fn(req, verb, "success", "AccountPerson", "all",
+                             "count=" + std::to_string(list->entries.size()) +
+                                 (list->truncated ? "; truncated" : ""));
+                mcp_audit("success");
+                auto payload = yuzu::server::account_person_list_json(*list);
+                if (!audit_ok)
+                    payload["audit_persisted"] = false;
+                res.set_content(success_response(id, tool_result(crypto_library::dump_safe(payload),
+                                                                 kObjectOutputSchema)),
+                                "application/json");
+                return;
+            }
+
+            if (tool_name == "set_account_person" || tool_name == "clear_account_person") {
+                namespace rs = yuzu::server::revocation_source;
+                const bool is_set = tool_name == "set_account_person";
+                const std::string verb = is_set ? yuzu::server::AccountPersonStore::kSetAction
+                                                : yuzu::server::AccountPersonStore::kClearAction;
+                if (!tier_allows(tier, "Security", "Write")) {
+                    res.set_content(a4_error(kTierDenied, "MCP tier does not allow this operation",
+                                             kTierRemediation),
+                                    "application/json"); // retry-hint-exempt: tier denial
+                    return;
+                }
+                if (account_person_store_ == nullptr || !account_person_store_->is_open() ||
+                    !account_person_audit_event_fn_) {
+                    spdlog::error("{}: AccountPersonStore or its audit template unwired - failing "
+                                  "closed",
+                                  tool_name);
+                    res.set_content(error_response(id, kInternalError, "service unavailable"),
+                                    "application/json"); // retry-hint-exempt: unwired dependency, lasts until a restart
+                    return;
+                }
+                // #4309: an empty tier has neither the REST twin's step-up nor an approval ticket.
+                if (session->mcp_tier.empty()) {
+                    (void)audit_fn(req, verb, "denied", "AccountPerson", "account",
+                                   "empty mcp_tier, denied outright (auth_source=" +
+                                       session->auth_source + ")");
+                    res.set_content(
+                        a4_error(kPermissionDenied,
+                                 tool_name + " requires an MCP-tier bearer token; use the REST "
+                                             "twin from an authenticated browser session",
+                                 "use the equivalent REST v1 route, or mint an MCP bearer token "
+                                 "with an appropriate tier"),
+                        "application/json"); // retry-hint-exempt: permission denial
+                    return;
+                }
+                const auto decision = rs::decide_admin(*session, auth_db, rbac_store,
+                                                       RbacAdminSurface::kMcp, /*is_write=*/true);
+                if (decision.outcome != rs::AdminDecision::Outcome::kAdmin) {
+                    (void)audit_fn(req, verb, "denied", "AccountPerson", "account",
+                                   decision.audit_reason);
+                    if (decision.outcome == rs::AdminDecision::Outcome::kUnavailable) {
+                        spdlog::warn("{}: {} (user={})", tool_name, decision.audit_reason,
+                                     session->username);
+                        res.set_content(a4_error(kInternalError, decision.message, "retry shortly",
+                                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                        "application/json");
+                    } else {
+                        res.set_content(a4_error(kPermissionDenied, decision.message),
+                                        "application/json"); // retry-hint-exempt: permission denial
+                    }
+                    return;
+                }
+                // Strict arguments: exactly principal (and person_id for a set), each a string.
+                // approval_id is the gate's ticket, not an argument of the tool.
+                bool args_ok = args.contains("principal") && args["principal"].is_string() &&
+                               (!is_set || (args.contains("person_id") &&
+                                            args["person_id"].is_string()));
+                for (const auto& [key, value] : args.items())
+                    args_ok = args_ok && (key == "principal" || key == "approval_id" ||
+                                          (is_set && key == "person_id"));
+                if (!args_ok) {
+                    (void)audit_fn(req, verb, "denied", "AccountPerson", "account",
+                                   "invalid arguments");
+                    res.set_content(a4_error(kInvalidParams,
+                                             is_set ? "set_account_person takes principal and "
+                                                      "person_id, both strings"
+                                                    : "clear_account_person takes principal, a "
+                                                      "string"),
+                                    "application/json"); // retry-hint-exempt: caller-input rejection
+                    return;
+                }
+                const std::string principal = args["principal"].get<std::string>();
+                auto tmpl = account_person_audit_event_fn_(
+                    req, *session, auth::role_to_string(auth::effective_role(*session)), verb,
+                    "success", "AccountPerson", yuzu::server::rbac_audit_target(principal));
+                tmpl.mcp_tool = tool_name;
+                auto done = is_set ? account_person_store_->set_person(
+                                         principal, args["person_id"].get<std::string>(), tmpl)
+                                   : account_person_store_->clear_person(principal, tmpl);
+                if (!done) {
+                    using E = yuzu::server::MappingWriteError;
+                    const bool caller_fault =
+                        done.error() == E::kInvalidPrincipal || done.error() == E::kInvalidPerson;
+                    (void)audit_fn(req, verb, caller_fault ? "denied" : "failure", "AccountPerson",
+                                   yuzu::server::rbac_audit_target(principal),
+                                   std::string("refused: ") +
+                                       std::string(yuzu::server::mapping_write_error_name(
+                                           done.error())));
+                    mcp_audit(caller_fault ? "denied" : "failure",
+                              std::string(yuzu::server::mapping_write_error_name(done.error())));
+                    if (done.error() == E::kInvalidPrincipal) {
+                        res.set_content(
+                            a4_error(kInvalidParams,
+                                     "principal is not a mappable account: a local username, or "
+                                     "an oidc: or saml: principal id",
+                                     "fix the parameter principal"),
+                            "application/json"); // retry-hint-exempt: caller-input rejection
+                    } else if (done.error() == E::kInvalidPerson) {
+                        res.set_content(
+                            a4_error(kInvalidParams,
+                                     "person_id must be 1 to 128 bytes of letters, digits and . _ "
+                                     "@ + : -",
+                                     "fix the parameter person_id"),
+                            "application/json"); // retry-hint-exempt: caller-input rejection
+                    } else {
+                        res.set_content(
+                            a4_error(kInternalError,
+                                     done.error() == E::kAuditFailed
+                                         ? "audit log unavailable; nothing was changed"
+                                         : "the person mapping store is unavailable; nothing was "
+                                           "changed",
+                                     "retry the request",
+                                     /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                            "application/json");
+                    }
+                    return;
+                }
+                mcp_audit("success", done->changed ? "changed" : "unchanged");
+                res.set_content(
+                    success_response(
+                        id, tool_result(crypto_library::dump_safe(
+                                            yuzu::server::account_person_write_json(*done)),
+                                        kObjectOutputSchema)),
+                    "application/json");
+                return;
+            }
 
             if (tool_name == "list_revocation_sources") {
                 namespace rs = yuzu::server::revocation_source;

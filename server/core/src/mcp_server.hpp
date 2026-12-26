@@ -119,6 +119,7 @@ class SoftwareLifecycleStore; // SAM-29: lifecycle-rule twins (list/import/delet
 class ProductRegistryStore;  // SAM-29: normalisation curation twins
 class SoftwareLicensingStore; // ADR-3018 discovery store (query_software_licenses)
 class AppUsageStore; // wave 7 PR7.2 app-usage projection (get_agent_app_usage)
+class AccountPersonStore; // four-eyes P3: the person mapping tools (*_account_person*)
 // EnginePrincipalStore backs BOTH the PR 4.2 role-assignment MCP twins
 // (assign_engine_role/unassign_engine_role/list_engine_roles) AND the PR 4.3
 // engine-principal lifecycle tools (ADR-1005 item 2b). Forward-declared
@@ -1103,6 +1104,19 @@ public:
     void set_revocation_source_service(::yuzu::server::revocation_source::RevocationSourceService* s) {
         revocation_source_service_ = s;
     }
+    /// Four-eyes P3: the person mapping the three `*_account_person*` tools read and write -
+    /// the SAME store the REST routes use - and the builder of the audit row a write commits in
+    /// its transaction (`AuthRoutes::audit_event_for_session_fn()`). Borrowed; null or empty =
+    /// unwired (the tools answer an internal error, never an empty result).
+    using AccountPersonAuditEventFn = std::function<AuditEvent(
+        const httplib::Request&, const auth::Session&, const std::string& principal_role,
+        const std::string& action, const std::string& result, const std::string& target_type,
+        const std::string& target_id)>;
+    void set_account_person_store(::yuzu::server::AccountPersonStore* s,
+                                  AccountPersonAuditEventFn audit_event_fn) {
+        account_person_store_ = s;
+        account_person_audit_event_fn_ = std::move(audit_event_fn);
+    }
 
     /// B4 (#2146 API-parity): mirrors `RestApiV1::LockoutClearFn` (rest_api_v1.hpp)
     /// so the MCP `unlock_account` tool clears an account's lockout counter
@@ -1637,6 +1651,9 @@ private:
     std::shared_ptr<const CryptoApi> crypto_api_;
     // ADR-0070 R1 - see set_revocation_source_service above.
     ::yuzu::server::revocation_source::RevocationSourceService* revocation_source_service_{nullptr};
+    // Four-eyes P3 - see set_account_person_store above.
+    ::yuzu::server::AccountPersonStore* account_person_store_{nullptr};
+    AccountPersonAuditEventFn account_person_audit_event_fn_;
     // /crypto widgets - see set_crypto_access_fn above.
     CryptoAccessFn crypto_access_fn_;
 };

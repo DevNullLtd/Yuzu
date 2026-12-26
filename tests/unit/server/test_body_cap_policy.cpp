@@ -303,6 +303,10 @@ constexpr ExpectedResolution kExpected[] = {
     {"PUT",    "/api/v1/crypto/revocation-sources/7",                  192u * 1024, false, "crypto_revocation_sources"},
     {"POST",   "/api/v1/crypto/revocation-sources/7/reset-high-water", 192u * 1024, false, "crypto_revocation_sources"},
     {"POST",   "/api/v1/crypto/revocation-sourcesevil",                16u * 1024, false, "crypto"},
+    // Four-eyes P3: the account-to-person mapping set and clear (4 KiB, ANY method).
+    {"PUT",    "/api/v1/account-persons",                              4u * 1024, false, "account_persons"},
+    {"POST",   "/api/v1/account-persons/clear",                        4u * 1024, false, "account_persons"},
+    {"POST",   "/api/v1/account-personsevil",                          4u * 1024 * 1024, false, "default"},
     // Outbound connections: a create or replace body holds a secret, so it must be measurable.
     {"POST",   "/api/v1/outbound/connections",                         96u * 1024, true, "outbound_connections"},
     {"PUT",    "/api/v1/outbound/connections/7",                       96u * 1024, true, "outbound_connections"},
@@ -361,6 +365,7 @@ constexpr std::string_view kExpectedPathClasses[] = {
     "crypto",
     "config",
     "crypto_revocation_sources",
+    "account_persons",
     "outbound_connections",
     "outbound_requests",
     "software_curation",
@@ -538,7 +543,8 @@ TEST_CASE("kBodyCapTable: the row count is locked", "[body_cap]") {
     // + file_search_jobs(1: the file search job routes, 4 MiB and 12000 values).
     // + outbound_connections(1: the outbound connection routes, 96 KiB and 2000 values).
     // + outbound_requests(1: the outbound request routes, 1 MiB and 1000 values).
-    CHECK(std::size(kBodyCapTable) == 50);
+    // + account_persons(1: the four-eyes P3 person mapping set and clear, 4 KiB).
+    CHECK(std::size(kBodyCapTable) == 51);
 }
 
 // The dex_score_policy_form row is derived from the document's own limits (body_cap_policy.hpp),

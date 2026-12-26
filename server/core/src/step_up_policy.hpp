@@ -210,6 +210,10 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     {"PUT",    R"(/api/v1/crypto/revocation-sources/([0-9]+))",                 StepUpClass::kRequired, step_up_detail::kNoReason, "PUT /api/v1/crypto/revocation-sources/{id}"},
     {"DELETE", R"(/api/v1/crypto/revocation-sources/([0-9]+))",                 StepUpClass::kRequired, step_up_detail::kNoReason, "DELETE /api/v1/crypto/revocation-sources/{id}"},
     {"POST",   R"(/api/v1/crypto/revocation-sources/([0-9]+)/reset-high-water)", StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/crypto/revocation-sources/{id}/reset-high-water"},
+    // Four-eyes P3: the account-to-person mapping decides who counts as a second person on every
+    // approval, so a set or clear is an authority change (admin-only, account_person_routes.cpp).
+    {"PUT",    R"(/api/v1/account-persons)",                                    StepUpClass::kRequired, step_up_detail::kNoReason, "PUT /api/v1/account-persons"},
+    {"POST",   R"(/api/v1/account-persons/clear)",                              StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/account-persons/clear"},
     // Outbound connections (outbound_connection_routes.cpp): each route changes where the server
     // may send, or a stored credential, or the stop switch.
     {"POST",   R"(/api/v1/outbound/connections)",                                StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections"},

@@ -197,6 +197,9 @@ inline constexpr McpStepUpPolicyEntry kMcpStepUpPolicy[] = {
     step_up_mcp_detail::pending("remove_revocation_source",             "DELETE", R"(/api/v1/crypto/revocation-sources/([0-9]+))"),
     step_up_mcp_detail::pending("reset_revocation_source_high_water",   "POST",   R"(/api/v1/crypto/revocation-sources/([0-9]+)/reset-high-water)"),
     step_up_mcp_detail::pending("update_revocation_source",             "PUT",    R"(/api/v1/crypto/revocation-sources/([0-9]+))"),
+    // Four-eyes P3 person mapping, likewise added after the baseline was frozen; each twin is kRequired.
+    step_up_mcp_detail::pending("clear_account_person",                 "POST",   R"(/api/v1/account-persons/clear)"),
+    step_up_mcp_detail::pending("set_account_person",                   "PUT",    R"(/api/v1/account-persons)"),
     step_up_mcp_detail::pending("revoke_engine_principal",              "DELETE", R"(/api/v1/engine-principals/([^/]+))"),
     step_up_mcp_detail::pending("rewrap_secrets",                       "POST",   R"(/api/v1/secrets/kek/rewrap)"),
     step_up_mcp_detail::pending("rotate_engine_credential",             "POST",   R"(/api/v1/engine-principals/([^/]+)/credentials/rotate)"),
@@ -236,14 +239,16 @@ inline constexpr std::size_t kMcpPendingBaselineMax = 44;
 /// kRequired cannot be listed here and must be kExempt. Many baseline tools also have a kRequired
 /// twin; this list is not the only such group. The class of these entries needs a maintainer
 /// ruling once an MCP step-up consumer exists. Sorted, unique.
-inline constexpr std::array<std::string_view, 10> kMcpPendingBecauseRestTwinRequired = {
+inline constexpr std::array<std::string_view, 12> kMcpPendingBecauseRestTwinRequired = {
     "bump_device_removals_epoch",
     "cancel_outbound_request",
+    "clear_account_person",
     "raise_guardian_policy_generation",
     "register_revocation_source",
     "remove_revocation_source",
     "reset_revocation_source_high_water",
     "resolve_outbound_request",
+    "set_account_person",
     "set_runtime_config",
     "submit_outbound_request",
     "update_revocation_source",

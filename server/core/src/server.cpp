@@ -392,6 +392,7 @@
 #include "dispatch_denial_text.hpp" // describe_dispatch_denial: the four-eyes refusal wording (legacy forward)
 #include "four_eyes_state.hpp"
 #include "account_person_store.hpp" // four-eyes P3: account-to-person mapping + resolver
+#include "account_person_routes.hpp" // four-eyes P3: /api/v1/account-persons (admin-only)
 #include "agent_service_impl.hpp"
 #include "agent_reregistration_apply.hpp"
 #include "agent_witnessed_leaf.hpp"
@@ -24504,6 +24505,36 @@ private:
                 .step_up_fn = step_up_fn,
                 .service = revocation_source_service_.get()});
 
+        // AccountPersonRoutes - /api/v1/account-persons (four-eyes P3). Administrator only in BOTH
+        // RBAC states, the list read included (owner ruling 2026-12-25: the list is authorization
+        // topology); there is no securable. admin_fn is the same durable-administrator decision
+        // the revocation-source routes use (is_rbac_administrator, kRest, plus the regime
+        // re-check on a write). The store writes each change's audit row inside its transaction,
+        // built from the session-bound template.
+        account_person_routes_ = std::make_unique<AccountPersonRoutes>();
+        account_person_routes_->register_routes(
+            *web_server_,
+            AccountPersonRoutes::Deps{
+                .auth_fn = auth_fn,
+                .audit_fn = audit_fn,
+                .audit_event_fn = auth_routes_->audit_event_for_session_fn(),
+                .admin_fn =
+                    [this](const auth::Session& session, bool is_write) {
+                        return revocation_source::decide_admin(session, auth_db_.get(),
+                                                               rbac_store_.get(),
+                                                               RbacAdminSurface::kRest, is_write);
+                    },
+                .service_scope_denied_fn =
+                    [this](const std::string& permission) {
+                        metrics_
+                            .counter("yuzu_auth_service_scope_default_denied_total",
+                                     {{"permission", permission}, {"path_class", "rest"}})
+                            .increment();
+                    },
+                .write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins},
+                .step_up_fn = step_up_fn,
+                .store = account_person_store_.get()});
+
         // OutboundConnectionRoutes - /api/v1/outbound/connections (PR 1.4). perm_fn gates the
         // OutboundConnection securable (seeded to Administrator only, Read floored under RBAC
         // off); there is no second administrator gate. The MCP reads are wired to the SAME store
@@ -28203,6 +28234,9 @@ private:
             mcp_server_->set_crypto_access_fn(crypto_access_cb);
             // ADR-0070 R1: the SAME RevocationSourceService the REST routes use.
             mcp_server_->set_revocation_source_service(revocation_source_service_.get());
+            // Four-eyes P3: the SAME store the /api/v1/account-persons routes use.
+            mcp_server_->set_account_person_store(account_person_store_.get(),
+                                                  auth_routes_->audit_event_for_session_fn());
             // #4037 — the SAME list_read_fn lambda wired into the REST
             // registration's trailing list_read_fn param below, so the REST
             // GET /guaranteed-state/status and MCP get_guardian_status twins
@@ -29866,6 +29900,7 @@ private:
     std::unique_ptr<RevocationSourceStore> revocation_source_store_;
     std::unique_ptr<revocation_source::RevocationSourceService> revocation_source_service_;
     std::unique_ptr<RevocationSourceRoutes> revocation_source_routes_;
+    std::unique_ptr<AccountPersonRoutes> account_person_routes_;
     std::unique_ptr<OutboundConnectionRoutes> outbound_connection_routes_;
     std::unique_ptr<OutboundRequestRoutes> outbound_request_routes_;
     std::unique_ptr<OutboundResolutionRoutes> outbound_resolution_routes_;

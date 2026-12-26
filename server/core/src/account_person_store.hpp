@@ -72,6 +72,7 @@
 #include <libpq-fe.h>
 
 #include "audit_store.hpp" // AuditEvent
+#include "account_person_types.hpp"
 #include "human_root.hpp"
 
 namespace yuzu::server {
@@ -80,65 +81,6 @@ namespace pg {
 class PgPool;
 }
 
-/// Longest person id, in bytes. Person ids are `[A-Za-z0-9._@+:-]`, 1 to this many bytes.
-inline constexpr std::size_t kMaxPersonIdBytes = 128;
-
-/// Whether `person_id` is a valid hand-set person id (see `kMaxPersonIdBytes`). A SCIM link's
-/// person id (`scim:<scim_id>`) is valid by this rule, so a local account can be mapped to the
-/// same person as a linked SSO identity.
-[[nodiscard]] bool is_valid_person_id(std::string_view person_id) noexcept;
-
-/// Whether `principal` may carry a hand-set person: exactly the A2 assignable principals
-/// (rbac_assignable_principal.hpp: a strict local username, or an exact lower-case `oidc:` or
-/// `saml:` id), so `engine:`, `ad:` and case variants are refused.
-[[nodiscard]] bool is_mappable_principal(const std::string& principal);
-
-enum class MappingWriteError : std::uint8_t {
-    kInvalidPrincipal,
-    kInvalidPerson,
-    kStoreUnavailable, ///< closed store, no connection, a statement failed or timed out
-    kAuditFailed,      ///< the audit row could not be written: nothing changed
-};
-
-[[nodiscard]] constexpr std::string_view mapping_write_error_name(MappingWriteError e) noexcept {
-    switch (e) {
-    case MappingWriteError::kInvalidPrincipal:
-        return "invalid_principal";
-    case MappingWriteError::kInvalidPerson:
-        return "invalid_person";
-    case MappingWriteError::kStoreUnavailable:
-        return "store_unavailable";
-    case MappingWriteError::kAuditFailed:
-        return "audit_failed";
-    }
-    return "store_unavailable";
-}
-
-struct MappingWriteOutcome {
-    bool changed{false};
-    std::string previous_person; ///< the hand-set person before the call ("" when none)
-    std::string person;          ///< the hand-set person after the call ("" when none)
-    /// The hand-set high-water after the call (unchanged when `changed` is false).
-    std::int64_t manual_version{0};
-    /// The principal's root after the call, read in the same transaction (a live link still wins
-    /// over the hand-set row, so this can differ from `person`).
-    HumanRoot root;
-};
-
-/// One row of the list read.
-struct AccountPersonEntry {
-    HumanRoot root;               ///< the effective root (a live link wins)
-    std::string hand_set_person;  ///< the hand-set person, "" when none
-    std::string hand_set_by;      ///< who last set or cleared it, "" when never
-};
-
-struct AccountPersonList {
-    std::vector<AccountPersonEntry> entries;
-    bool truncated{false}; ///< more principals exist past `limit`
-};
-
-inline constexpr std::size_t kAccountPersonListDefaultLimit = 500;
-inline constexpr std::size_t kAccountPersonListMaxLimit = 1000;
 
 class AccountPersonStore final : public HumanRootResolver {
 public:

@@ -232,22 +232,26 @@ TEST_CASE("mcp step-up policy: the pinned baseline list is sorted, unique and mo
 TEST_CASE("mcp step-up policy: every post-baseline (second-list) tool is pending with a kRequired "
           "REST twin and is not in the baseline",
           "[stepup][mcp][policy]") {
-    REQUIRE(kMcpPendingBecauseRestTwinRequired.size() == 10);
+    REQUIRE(kMcpPendingBecauseRestTwinRequired.size() == 12);
     // The removals feed epoch bump, sorted first.
     CHECK(kMcpPendingBecauseRestTwinRequired[0] == "bump_device_removals_epoch");
     // PR 1.9: the outbound request cancel (REST twin POST /api/v1/outbound/requests/{id}/cancel, kRequired).
     CHECK(kMcpPendingBecauseRestTwinRequired[1] == "cancel_outbound_request");
-    CHECK(kMcpPendingBecauseRestTwinRequired[2] == "raise_guardian_policy_generation");
+    // Four-eyes P3: the person mapping clear (REST twin POST /api/v1/account-persons/clear, kRequired).
+    CHECK(kMcpPendingBecauseRestTwinRequired[2] == "clear_account_person");
+    CHECK(kMcpPendingBecauseRestTwinRequired[3] == "raise_guardian_policy_generation");
     // ADR-0070 R1 (slice 2b-1a): the four revocation-source mutations.
-    CHECK(kMcpPendingBecauseRestTwinRequired[3] == "register_revocation_source");
-    CHECK(kMcpPendingBecauseRestTwinRequired[4] == "remove_revocation_source");
-    CHECK(kMcpPendingBecauseRestTwinRequired[5] == "reset_revocation_source_high_water");
+    CHECK(kMcpPendingBecauseRestTwinRequired[4] == "register_revocation_source");
+    CHECK(kMcpPendingBecauseRestTwinRequired[5] == "remove_revocation_source");
+    CHECK(kMcpPendingBecauseRestTwinRequired[6] == "reset_revocation_source_high_water");
     // PR 1.9: the outbound request resolve (REST twin POST /api/v1/outbound/requests/{id}/resolve, kRequired).
-    CHECK(kMcpPendingBecauseRestTwinRequired[6] == "resolve_outbound_request");
-    CHECK(kMcpPendingBecauseRestTwinRequired[7] == "set_runtime_config");
+    CHECK(kMcpPendingBecauseRestTwinRequired[7] == "resolve_outbound_request");
+    // Four-eyes P3: the person mapping set (REST twin PUT /api/v1/account-persons, kRequired).
+    CHECK(kMcpPendingBecauseRestTwinRequired[8] == "set_account_person");
+    CHECK(kMcpPendingBecauseRestTwinRequired[9] == "set_runtime_config");
     // PR 1.8: the outbound request submit (REST twin POST /api/v1/outbound/requests, kRequired).
-    CHECK(kMcpPendingBecauseRestTwinRequired[8] == "submit_outbound_request");
-    CHECK(kMcpPendingBecauseRestTwinRequired[9] == "update_revocation_source");
+    CHECK(kMcpPendingBecauseRestTwinRequired[10] == "submit_outbound_request");
+    CHECK(kMcpPendingBecauseRestTwinRequired[11] == "update_revocation_source");
     std::set<std::string_view> baseline(std::begin(kBaselineMcpPending),
                                         std::end(kBaselineMcpPending));
     std::set<std::string_view> seen;
@@ -276,9 +280,9 @@ TEST_CASE("mcp step-up policy: the pending rows are the baseline plus the post-b
     // Many baseline tools ALSO have a kRequired twin (they are pending because no MCP consumer
     // enforces kRequired yet), so the second list is not the only such group. What is checked here
     // is the count identity; the second-list case above checks each entry's twin.
-    // 54 pending rows = 44 baseline + 10 second-list.
+    // 56 pending rows = 44 baseline + 12 second-list.
     CHECK(pending_rows() == kMcpPendingBaselineMax + kMcpPendingBecauseRestTwinRequired.size());
-    CHECK(pending_rows() == 54);
+    CHECK(pending_rows() == 56);
     CHECK(baseline_pending_rows() + second_list_pending_rows() == pending_rows());
     CHECK(second_list_pending_rows() == kMcpPendingBecauseRestTwinRequired.size());
     // The MCP table shape: 89 rows, 38 exempt, 51 pending (#6087 added the two DEX score policy
@@ -293,7 +297,9 @@ TEST_CASE("mcp step-up policy: the pending rows are the baseline plus the post-b
     // file search job create and cancel are exempt, kExecutionDispatch and kCancelsRecord). PR 1.8
     // added submit_outbound_request, pending (its REST twin is kRequired). PR 1.9 added
     // cancel_outbound_request and resolve_outbound_request, both pending (twins kRequired).
-    CHECK(std::size(kMcpStepUpPolicy) == 94);
+    // Four-eyes P3 added set_account_person and clear_account_person, both pending (twins
+    // kRequired).
+    CHECK(std::size(kMcpStepUpPolicy) == 96);
     std::size_t exempt = 0;
     for (const auto& e : kMcpStepUpPolicy)
         exempt += (e.cls == StepUpClass::kExempt) ? 1 : 0;

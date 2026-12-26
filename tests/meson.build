@@ -2446,6 +2446,7 @@ if build_server
       'unit/server/test_four_eyes_automation.cpp', # four-eyes P2: the automation refusal header (pure)
       'unit/server/test_account_person_store.cpp', # four-eyes P3: account-to-person mapping, versions, triggers (PG-executed)
       'unit/server/test_approval_human_root_routes.cpp', # four-eyes P3: every principal spelling through the real approve route (PG-executed)
+      'unit/server/test_account_person_routes.cpp', # four-eyes P3: /api/v1/account-persons admin-only surface (PG-executed)
       'unit/server/test_dispatch_secrets.cpp', # ADR-3011: the server seam of per-command secret delivery (pure)
       'unit/server/test_capability_catalogue.cpp',
       'unit/server/test_operator_surface_twins.cpp',
