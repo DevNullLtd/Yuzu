@@ -166,7 +166,7 @@ private:
 };
 
 /// The check that follows the `attempted` row, which can wait on the audit pool: the tier, the
-/// caller's session (the same account) and GuaranteedState:Write are looked at again, so a token
+/// caller's session (the same account) and GuaranteedState:Write and Read are looked at again, so a token
 /// revoked or a grant withdrawn in that window changes nothing. False = the request is over: one
 /// closing `denied` row and the generic row are written and the answer is written (by perm_fn
 /// for a missing permission).
@@ -187,7 +187,9 @@ bool authority_still_held(const ToolCallContext& ctx, DomainRows& rows, const st
                                  kTierRemediation, -1, {}, audited)); // retry-hint-exempt: the token's tier never changes
         return false;
     }
-    if (!ctx.perm_fn(ctx.req, ctx.res, "GuaranteedState", "Write")) { // loud: writes its own 403
+    // Read as well as Write: the answer is the Baseline as stored (the GET's Read gate).
+    if (!ctx.perm_fn(ctx.req, ctx.res, "GuaranteedState", "Write") || // loud: writes its own 403
+        !ctx.perm_fn(ctx.req, ctx.res, "GuaranteedState", "Read")) {
         (void)rows.write("denied", target, "permission no longer held");
         return false;
     }
@@ -222,7 +224,8 @@ Run run_baseline_write(const ToolCallContext& ctx, guardian_ops::BaselineWriteMo
 
     if (!tier_admits(ctx))
         return run;
-    if (!ctx.perm_fn(ctx.req, ctx.res, "GuaranteedState", "Write"))
+    if (!ctx.perm_fn(ctx.req, ctx.res, "GuaranteedState", "Write") ||
+        !ctx.perm_fn(ctx.req, ctx.res, "GuaranteedState", "Read"))
         return run; // loud: the gate wrote its own 403
 
     const std::string tool = create ? "create_guardian_baseline" : "update_guardian_baseline";
@@ -491,7 +494,8 @@ constexpr ToolRecord kToolRecords[] = {
      "success mints a new baseline_id, and a repeat with the same name is refused as a name "
      "conflict, so after a lost response call list_guardian_baselines to see whether the "
      "Baseline exists before calling again. Fleet-wide configuration: requires GuaranteedState:"
-     "Write held outright (a management-group-scoped grant alone does not pass) at the "
+     "Write and GuaranteedState:Read held outright (a management-group-scoped grant alone "
+     "does not pass) at the "
      "supervised MCP tier, and is denied outright to a service-scoped API token; no approval "
      "ticket. REST's twin applies an MFA step-up check; MCP applies none. Errors: -32602 (not "
      "retryable) for an unknown argument, a value outside its bound, member rule ids that name no "
@@ -548,8 +552,8 @@ constexpr ToolRecord kToolRecords[] = {
      "the Baseline again and repeat with its current updated_at. A repeat after a lost response "
      "reads as stale because the first call may have applied: read the Baseline first. "
      "Fleet-wide configuration: "
-     "requires GuaranteedState:Write held outright (a management-group-scoped grant alone does "
-     "not pass) at the supervised MCP tier, and is denied outright to a service-scoped API token; "
+     "requires GuaranteedState:Write and GuaranteedState:Read held outright (a "
+     "management-group-scoped grant alone does not pass) at the supervised MCP tier, and is denied outright to a service-scoped API token; "
      "no approval ticket. REST's twin applies an MFA step-up check; MCP applies none. Errors: "
      "-32602 (not retryable) for a baseline_id that is not 12 lower-case hex characters, an "
      "unknown argument, nothing to update, a value outside its bound, a malformed, stale or "

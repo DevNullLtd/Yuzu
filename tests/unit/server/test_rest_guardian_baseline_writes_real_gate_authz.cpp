@@ -13,7 +13,8 @@
  * failed persist when `audit_ok` is false). The gates, session resolution, stores and handlers are
  * real; the MFA step-up function is left unwired (its chokepoint has its own tests).
  *
- * The routes' posture (ruled): GLOBAL `GuaranteedState:Write` only. A Baseline is fleet-wide
+ * The routes' posture (ruled): GLOBAL `GuaranteedState:Write`, plus the Read the GET needs because
+ * the answer is the Baseline as stored. A Baseline is fleet-wide
  * configuration, so a caller whose Write is only through a management group is refused (it is NOT
  * admit-then-filter), a service-scoped token is refused, and a token's tier must admit the write.
  */
@@ -91,6 +92,10 @@ struct Rig {
         // gary: GLOBAL Write. bob: Write only through his management group. dave: nothing.
         REQUIRE(rig.rbac.create_role({"BaselineWriterRest", "", false, 0}).has_value());
         REQUIRE(rig.rbac.set_permission({"BaselineWriterRest", "GuaranteedState", "Write", "allow"})
+                    .has_value());
+        // Read too: the answer of a write is the Baseline as stored, so the route needs the Read
+        // the GET needs (a Write-only role is refused; see the Write-without-Read test below).
+        REQUIRE(rig.rbac.set_permission({"BaselineWriterRest", "GuaranteedState", "Read", "allow"})
                     .has_value());
         REQUIRE(rig.rbac.assign_role({"user", "gary", "BaselineWriterRest"}).has_value());
         REQUIRE(
