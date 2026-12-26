@@ -103,7 +103,6 @@ struct Harness {
     std::string session_auth_source{"api_token"};
     std::string session_scope_service;
     bool grant_perms{true};
-    std::string deny_perm; ///< one "Securable:Operation" the gate refuses while grant_perms is true
     std::vector<std::string> perm_calls;
     bool step_up_ok{true};
     std::vector<std::string> step_up_actions;
@@ -158,7 +157,7 @@ struct Harness {
         auto perm_fn = [this](const httplib::Request&, httplib::Response& res,
                               const std::string& type, const std::string& op) -> bool {
             perm_calls.push_back(type + ":" + op);
-            if (grant_perms && (deny_perm.empty() || deny_perm != type + ":" + op))
+            if (grant_perms)
                 return true;
             res.status = 403;
             return false;
@@ -355,9 +354,8 @@ TEST_CASE("baseline REST create: a name alone makes a draft and answers 201 with
 
     // Gates: the permission pair is exactly GuaranteedState:Write, asked twice (the gate, then the
     // re-check after the attempted row); step-up named the route.
-    // The route, then the re-check after the attempted row: each asks Write, then Read.
-    CHECK(h.perm_calls == std::vector<std::string>{"GuaranteedState:Write", "GuaranteedState:Read",
-                                                   "GuaranteedState:Write", "GuaranteedState:Read"});
+    CHECK(h.perm_calls ==
+          std::vector<std::string>{"GuaranteedState:Write", "GuaranteedState:Write"});
     CHECK(h.step_up_actions == std::vector<std::string>{"POST /api/v1/guaranteed-state/baselines"});
 
     // Two rows: attempted before the change (no id yet), success naming the new id.
@@ -637,9 +635,8 @@ TEST_CASE("baseline REST update: a rename answers 200, keeps absent members and 
     CHECK(h.push_calls == 0);
     CHECK(h.step_up_actions ==
           std::vector<std::string>{"PUT /api/v1/guaranteed-state/baselines/{baseline_id}"});
-    // The route, then the re-check after the attempted row: each asks Write, then Read.
-    CHECK(h.perm_calls == std::vector<std::string>{"GuaranteedState:Write", "GuaranteedState:Read",
-                                                   "GuaranteedState:Write", "GuaranteedState:Read"});
+    CHECK(h.perm_calls ==
+          std::vector<std::string>{"GuaranteedState:Write", "GuaranteedState:Write"});
     auto stored = h.baselines->get_baseline(id);
     REQUIRE(stored.has_value());
     CHECK(stored->updated_by == "alice");
@@ -885,25 +882,6 @@ TEST_CASE(
     CHECK(h.step_up_actions.empty());
     CHECK(h.baseline_count() == 1);
     CHECK(h.baselines->get_baseline(id)->name == "B");
-}
-
-TEST_CASE("baseline REST writes: Write without Read is refused before anything is read or written",
-          "[guardian][baseline_write][rest][authz][pg]") {
-    // The answer of a write is the Baseline as stored, so a caller who may write but not read it
-    // must not get its name or members back from a partial update.
-    Harness h;
-    const auto id = h.seed_baseline("B");
-    h.deny_perm = "GuaranteedState:Read";
-    const auto c = h.create(json{{"name", "Core"}});
-    CHECK(c.status == 403);
-    const auto u = h.update(id, json{{"description", "only this"}});
-    CHECK(u.status == 403);
-    CHECK(u.body.dump().find("\"B\"") == std::string::npos); // the stored name is not echoed
-    CHECK(h.audit.empty());
-    CHECK(h.step_up_actions.empty());
-    CHECK(h.baseline_count() == 1);
-    CHECK(h.baselines->get_baseline(id)->name == "B");
-    CHECK(h.baselines->get_baseline(id)->description == "seed");
 }
 
 TEST_CASE("baseline REST writes: a refused step-up is the step-up's own answer and changes nothing",

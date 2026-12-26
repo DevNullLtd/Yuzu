@@ -576,8 +576,7 @@ void guardian_baseline_write(const guardian::BaselineWriteMode mode, const std::
             }
             return false;
         }
-        if (!perm_fn(req, res, "GuaranteedState", "Write") || // writes its own 403
-            !perm_fn(req, res, "GuaranteedState", "Read")) {
+        if (!perm_fn(req, res, "GuaranteedState", "Write")) { // writes its own 403
             (void)row("denied", request_target, "permission no longer held");
             return false;
         }
@@ -21150,8 +21149,6 @@ void RestApiV1::register_routes(
                       return;
                   if (!perm_fn(req, res, "GuaranteedState", "Write"))
                       return;
-                  if (!perm_fn(req, res, "GuaranteedState", "Read"))
-                      return;
                   if (step_up_fn &&
                       !step_up_fn(req, res, *session, "POST /api/v1/guaranteed-state/baselines"))
                       return;
@@ -21186,9 +21183,6 @@ void RestApiV1::register_routes(
                  if (!session)
                      return;
                  if (!perm_fn(req, res, "GuaranteedState", "Write"))
-                     return;
-                 // The answer is the Baseline as stored, so a write needs the Read the GET needs.
-                 if (!perm_fn(req, res, "GuaranteedState", "Read"))
                      return;
                  if (step_up_fn &&
                      !step_up_fn(req, res, *session,

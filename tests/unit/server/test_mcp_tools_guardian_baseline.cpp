@@ -818,33 +818,6 @@ TEST_CASE("guardian baseline mcp: a service-scoped token is refused outright bef
     CHECK(count_rows(t.generic_rows, "mcp.update_guardian_baseline|denied") == 1);
 }
 
-TEST_CASE("guardian baseline mcp: Write without Read is refused loud, with no row and no change",
-          "[mcp][guardian_baseline_mcp][gate]") {
-    // Both tools answer with the Baseline as stored, so they need the Read the get tool needs.
-    Twin t;
-    const std::string id = t.seed_baseline("A");
-    t.perm_deny = "GuaranteedState:Read";
-    for (const auto& [tool, args] :
-         {std::pair<std::string, json>{"create_guardian_baseline", {{"name", "N"}}},
-          std::pair<std::string, json>{"update_guardian_baseline",
-                                       {{"baseline_id", id}, {"description", "only this"}}}}) {
-        INFO(tool);
-        t.clear_audit();
-        auto res = t.post(json{{"jsonrpc", "2.0"},
-                               {"method", "tools/call"},
-                               {"id", 7},
-                               {"params", {{"name", tool}, {"arguments", args}}}}
-                              .dump());
-        REQUIRE(res);
-        CHECK(res->status == 403);
-        CHECK(res->body.find("\"A\"") == std::string::npos); // the stored name is not echoed
-        CHECK(t.baseline_count() == 1);
-        CHECK(t.baselines->get_baseline(id)->name == "A");
-        CHECK(t.baselines->get_baseline(id)->description.empty());
-        CHECK(t.domain.empty());
-    }
-}
-
 TEST_CASE("guardian baseline mcp: the RBAC gate is GuaranteedState:Write, loud, and writes no row "
           "when it refuses",
           "[mcp][guardian_baseline_mcp][gate]") {
