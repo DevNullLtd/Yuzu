@@ -809,6 +809,7 @@ agent_test_exe = executable(
     'unit/test_agent_logging_local_dispatcher.cpp',  # agent_logging plugin: a UTF-8 agent.data_dir is read and named as UTF-8 text
     'unit/test_echo_local_dispatcher.cpp',        # #1567/#1846: real echo plugin via LocalDispatcher + KvStore-backed StandalonePluginContext, unguarded on every OS
     'unit/test_sync_source_app_usage.cpp',       # Wave 7b PR7b.3: app_usage daily-sync source
+    'unit/test_sync_source_protection.cpp',      # protection daily-sync source: row schema, parser, report, bounded collection
     'unit/test_execution_artifacts_parsers.cpp',   # Wave 7b PR7b.1: pure binary parsers over REAL CAPTURE fixtures + mutation fuzz
     'unit/test_execution_artifacts_local_dispatcher.cpp',  # Wave 7b PR7b.1: real plugin via LocalDispatcher, unguarded on every OS
     'unit/test_execution_artifacts_win_local.cpp',  # Wave 7b PR7b.1: Windows leg shape assertions, unguarded TU
@@ -2882,8 +2883,10 @@ if build_server
       'unit/server/test_software_licensing_store.cpp',
       'unit/server/test_software_licensing_ingestion.cpp',
       'unit/server/test_app_usage_store.cpp',       # Wave 7b PR7b.2
+      'unit/server/test_protection_store.cpp',      # protection daily-sync source: Postgres store
       'unit/server/test_certificate_inventory.cpp',  # slice-2 PR 2a-2a: store, ingest seam, lint
       'unit/server/test_app_usage_ingestion.cpp',   # Wave 7b PR7b.2
+      'unit/server/test_protection_ingestion.cpp',  # protection daily-sync source: parser and ingest seam
       'unit/server/test_app_usage_routes.cpp',      # Wave 7b PR7b.2
       'unit/server/test_device_inventory_store.cpp',
       'unit/server/test_device_ci_write_pause.cpp', # #7730: write pause + ingest-seam gate
@@ -6364,6 +6367,19 @@ test('DEX Apps wiring lexical gate (#7520, #7519)',
 test('agent decommission cascade wiring lexical gate (#5675)',
   _python3_test,
   args: [files('test_decommission_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# AM-12 wiring pin for the `protection` daily-sync source: both ReportInventory handlers call the
+# ingest helper behind an open-store guard and nack a throw, the store's replace and delete take the
+# per-agent advisory lock once each (the touch never), boot refuses a store that does not open and
+# readiness reports it, and the agent looks the antivirus and bitlocker plugins up and registers
+# the source once. Every unit test builds its own seam, so none sees a production seam left
+# unconnected. Carries its own in-memory mutation self-test. No build required. Suite 'docs'.
+test('protection source wiring lexical gate (AM-12)',
+  _python3_test,
+  args: [files('test_protection_wiring_lexical.py')],
   suite: 'docs',
   timeout: 60,
 )

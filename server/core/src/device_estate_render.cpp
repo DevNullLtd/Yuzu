@@ -38,10 +38,11 @@ std::string render_stored_data_panel(const StoredDataView& v) {
     const std::string confirm_value = v.hostname.empty() ? v.agent_id : v.hostname;
     std::string h = "<section id=\"hw-stored-data\" class=\"hw-panel\" style=\"margin-top:18px\">"
                     "<div class=\"hw-hd\"><h2>Stored data</h2></div><div class=\"ci-sec\">";
-    h += "<p>Removing stored data erases what Yuzu holds about this device from ten stores: "
+    h += "<p>Removing stored data erases what Yuzu holds about this device from eleven stores: "
          "generic inventory, installed software, device configuration item, application "
          "performance, detected licences, application usage, the endpoint presence row, "
-         "fleet certificates, Guardian compliance results, and management-group memberships. "
+         "fleet certificates, Guardian compliance results, endpoint protection and disk "
+         "encryption state, and management-group memberships. "
          "Guardian event history and DEX observations are kept until retention expires "
          "(30 days by default). "
          "It cannot be undone.</p>"
