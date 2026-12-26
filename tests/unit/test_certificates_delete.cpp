@@ -880,6 +880,43 @@ TEST_CASE("run_delete asks the stop once more right before the act", "[certifica
     CHECK(acts == 0);
 }
 
+// ---- the Linux targets ----
+
+TEST_CASE("linux_trust_root_source is true for the thirteen trust roots and for nothing else", "[certificates_delete][linux]") {
+    for (const auto root : cd::kLinuxTrustRoots)
+        CHECK(cx::linux_trust_root_source("linux:" + std::string(root)));
+    for (const std::string id :
+         {"linux:/etc/ssl/certs/", "linux:/etc/ssl", "linux:p11kit:/usr/share/ca-certificates/trust-source", "linux:ssh:/etc/ssh",
+          "linux:openpgp:/usr/share/keyrings", "linux:", "linux", "/etc/ssl/certs", "mac:/Library/Keychains/System.keychain",
+          "win:LocalMachine", "linux:firmware:db"})
+        CHECK_FALSE(cx::linux_trust_root_source(id));
+}
+
+TEST_CASE("linux_delete_targets keeps exactly the trust roots of the plan, each with the file act", "[certificates_delete][linux]") {
+    const auto plan_of = [] {
+        return cd::linux_store_plan(std::optional<std::vector<std::string>>(std::vector<std::string>{}),
+                                    [](std::vector<std::string>) { return cd::FileLeg{}; });
+    };
+    const auto whole = plan_of();
+    REQUIRE(whole.size() > cd::kLinuxTrustRoots.size()); // the plan also holds p11-kit, SSH and keyring sources
+    World w;
+    w.file = kReal;
+    auto targets = cx::linux_delete_targets(plan_of(), w.ops());
+    REQUIRE(targets.size() == cd::kLinuxTrustRoots.size());
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        CHECK(targets[i].source.id == "linux:" + std::string(cd::kLinuxTrustRoots[i]));
+        CHECK(static_cast<bool>(targets[i].act));
+    }
+    // the act is the file act, and its stop is the one the action passes, not the one the ops were built with
+    CHECK(targets.front().act(file_item(id_of(kReal), w.path), [] { return false; }).status == "ok");
+    CHECK(w.unlinks.size() == 1);
+    World stopped;
+    stopped.file = kReal;
+    auto again = cx::linux_delete_targets(plan_of(), stopped.ops());
+    CHECK(again.front().act(file_item(id_of(kReal), stopped.path), [] { return true; }).reason == "deadline_exceeded");
+    CHECK(stopped.unlinks.empty());
+}
+
 #ifndef _WIN32
 // ---- the real unlink, over a TempDir ----
 

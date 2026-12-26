@@ -17,6 +17,7 @@
 // `internal_error`. The reasons are closed (`kDeleteReasons`). Exit code 0 is `ok` alone.
 
 #include "certificates_discover.hpp"
+#include "certificates_discover_linux_plan.hpp"
 
 #include <cert_budget.hpp>
 #include <cert_object.hpp>
@@ -459,6 +460,45 @@ struct DeleteEnv {
         return finish(kDeadlineExceeded.status, kDeadlineExceeded.reason, counts);
     const Answer answer = target.act(*found.item, env.stop);
     return finish(answer.status, answer.reason, counts);
+}
+
+// ---- the places each OS lets `delete` act on ----
+
+/// What an OS shell hands the one function that builds its targets (`build_delete_targets`).
+struct DeleteCtx {
+    std::function<bool()> stop; ///< the action's deadline; empty: never
+    /// macOS: runs `security delete-certificate` for the SHA-1 and keychain it is given, through the bounded runner.
+    std::function<CommandEnd(const std::string& sha1_hex, const std::string& keychain_path)> run_keychain_delete;
+};
+
+/// The targets of this OS, defined by the one shell compiled for it (certificates_discover_{win,linux,macos}.cpp). Builds
+/// the sources the lookup reads from their first position and the one act each place has; reads no object.
+[[nodiscard]] std::vector<DeleteTarget> build_delete_targets(const DeleteCtx& ctx);
+
+/// Whether the source `id` is a trust root of the Linux plan (`linux:` and one of `kLinuxTrustRoots`): the one kind of place
+/// `delete` removes a file from. The p11-kit, SSH and keyring sources, the firmware sources and the TPM are not.
+[[nodiscard]] inline bool linux_trust_root_source(std::string_view id) {
+    constexpr std::string_view prefix = "linux:";
+    return id.starts_with(prefix) && std::ranges::find(cd::kLinuxTrustRoots, id.substr(prefix.size())) != cd::kLinuxTrustRoots.end();
+}
+
+/// The Linux targets: each source of `plan` that is a trust root, with the file act over `ops`. Every other source of the
+/// plan is dropped here, so no occurrence that sits in one is ever found.
+[[nodiscard]] inline std::vector<DeleteTarget> linux_delete_targets(std::vector<cd::Source> plan, const FileOps& ops) {
+    std::vector<DeleteTarget> targets;
+    for (cd::Source& source : plan) {
+        if (!linux_trust_root_source(source.id))
+            continue;
+        DeleteTarget target;
+        target.source = std::move(source);
+        target.act = [ops](const cd::Item& item, const std::function<bool()>& stop) {
+            FileOps call = ops;
+            call.stop = stop;
+            return delete_file_object(item, call);
+        };
+        targets.push_back(std::move(target));
+    }
+    return targets;
 }
 
 } // namespace yuzu::certificates_delete
