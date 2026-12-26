@@ -580,8 +580,64 @@ TEST_CASE("file_search volumes: two local mounts that differ only in case are tw
     const VolumePlan p = build_plan(m.table(), "/", Os::macos);
     CHECK(unit_at(p, "/Volumes/NAS").mount_point == "/Volumes/NAS");
     CHECK(unit_at(p, "/Volumes/nas").mount_point == "/Volumes/nas");
-    // a named root is walked on the volume spelled as it is
-    CHECK(mount_points(build_plan(m.table(), "/Volumes/nas", Os::macos)).front() == "/Volumes/nas");
+    // a named root is walked on the volume spelled as it is, and on no other
+    CHECK(mount_points(build_plan(m.table(), "/Volumes/nas", Os::macos)) == Strs{"/Volumes/nas"});
+}
+
+TEST_CASE("file_search volumes: a named root on one case twin neither plans nor prunes the other's mounts",
+          "[file_search][file_search_volumes]") {
+    Mounts m = boot_container();
+    m.add("/Volumes/nas", "apfs", "9:9", "/", "/dev/disk9s1")
+        .add("/Volumes/NAS", "apfs", "9:8", "/", "/dev/disk8s1")
+        .add("/Volumes/NAS/disk", "apfs", "9:7", "/", "/dev/disk7s1");
+    const VolumePlan lower = build_plan(m.table(), "/Volumes/nas", Os::macos);
+    CHECK(mount_points(lower) == Strs{"/Volumes/nas"});
+    CHECK(unit_at(lower, "/Volumes/nas").prune.empty());
+    CHECK(lower.refused.empty());
+    const VolumePlan below = build_plan(m.table(), "/Volumes/NAS/disk", Os::macos);
+    CHECK(mount_points(below) == Strs{"/Volumes/NAS/disk"});
+    CHECK(below.refused.empty());
+
+    const VolumePlan all = build_plan(m.table(), "/", Os::macos);
+    CHECK(unit_at(all, "/Volumes/nas").prune.empty());
+    CHECK(unit_at(all, "/Volumes/NAS").prune == Strs{"/Volumes/NAS/disk"});
+
+    // one listed spelling only: a root typed in another case is placed by the fold
+    Mounts one = boot_container();
+    one.add("/Volumes/NAS", "apfs", "9:8", "/", "/dev/disk8s1").add("/Volumes/NAS/disk", "apfs", "9:7", "/", "/dev/disk7s1");
+    CHECK(mount_points(build_plan(one.table(), "/volumes/nas", Os::macos)) ==
+          Strs{"/Volumes/NAS", "/Volumes/NAS/disk"});
+}
+
+TEST_CASE("file_search volumes: case twins leave every comparison outside their own subtree folded",
+          "[file_search][file_search_volumes]") {
+    Mounts plain = boot_container();
+    plain.add("/Volumes/Backup", "apfs", "9:6", "/", "/dev/disk6s1")
+        .add("/Volumes/Backup/usb", "exfat", "9:5", "/", "/dev/disk5s1")
+        .add("/Volumes/Backup/disk", "apfs", "9:4", "/", "/dev/disk4s1");
+    Mounts twinned = plain;
+    twinned.add("/Volumes/nas", "apfs", "9:9", "/", "/dev/disk9s1").add("/Volumes/NAS", "apfs", "9:8", "/", "/dev/disk8s1");
+
+    // a root typed in another case outside the twins: the plan the table gives without them
+    const VolumePlan with = build_plan(twinned.table(), "/volumes/Backup", Os::macos);
+    const VolumePlan without = build_plan(plain.table(), "/volumes/Backup", Os::macos);
+    CHECK(mount_points(with) == Strs{"/Volumes/Backup", "/Volumes/Backup/disk"});
+    CHECK(mount_points(with) == mount_points(without));
+    CHECK(rows_of(with) == rows_of(without));
+    CHECK(unit_at(with, "/Volumes/Backup").prune == unit_at(without, "/Volumes/Backup").prune);
+    CHECK(unit_at(with, "/Volumes/Backup").respelled == unit_at(without, "/Volumes/Backup").respelled);
+    CHECK_FALSE(unit_at(with, "/Volumes/Backup").respelled.empty());
+
+    // a root above the twins typed in another case: each twin is its own unit
+    const VolumePlan above = build_plan(twinned.table(), "/volumes", Os::macos);
+    CHECK(unit_at(above, "/Volumes/nas").mount_point == "/Volumes/nas");
+    CHECK(unit_at(above, "/Volumes/NAS").mount_point == "/Volumes/NAS");
+
+    // a root typed as neither twin is on the containing volume, with neither twin a unit or a prune
+    const VolumePlan neither = build_plan(twinned.table(), "/Volumes/Nas", Os::macos);
+    CHECK(mount_points(neither) == Strs{"/"});
+    CHECK(unit_at(neither, "/").prune.empty());
+    CHECK(neither.refused.empty());
 }
 
 TEST_CASE("file_search volumes: a local mount outside every firmlink keeps its own directory in the data tree",

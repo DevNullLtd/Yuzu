@@ -11,6 +11,11 @@
  *
  * PATH TESTS. Every path test here is on a component boundary (under()): /home2 is not under /home.
  *
+ * CASE TWINS (macOS). Mount paths compare folded. Where the table lists two local mounts under spellings that differ
+ * only in case (a case-sensitive volume holds both), a local mount's path at or below such a spelling is placed by its
+ * bytes: a root named on one of the two searches that one, and `/` or `*` gives each its own unit. A comparison with no
+ * such spelling at or above its prefix is decided by the fold alone, and network mounts always are.
+ *
  * WINDOWS. A Windows walk never crosses a volume (a mount point is a reparse entry and is skipped), so its
  * mount table is the ONE volume that holds the root: mount_point is the label `/C:` or `/Volume{guid}`,
  * root_field the volume GUID path, fstype the filesystem name of a fixed drive or a drive-type token that
@@ -132,6 +137,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -475,15 +481,20 @@ namespace detail {
     return yuzu::shared::macos_mount_spelling(path);
 #endif
 }
+/// The offset of the '/' that ends the first `n` components of the absolute `path`; npos when it holds no more.
+[[nodiscard]] inline std::size_t components_end(std::string_view path, std::ptrdiff_t n) {
+    std::size_t at = 0;
+    for (; n > 0 && at != std::string_view::npos; --n)
+        at = path.find('/', at + 1);
+    return at;
+}
 /// `path`, strictly below `root` in the plan's spelling, as a walk of `root` spells it: the root as it is written, then
 /// the path's own further components. A walk builds its paths from the named root, so a root typed in another case
 /// still meets the mounts below it.
 [[nodiscard]] inline std::string respelled_below(std::string_view path, std::string_view root) {
     if (root == "/")
         return std::string{path};
-    std::size_t at = 0;
-    for (auto n = std::ranges::count(root, '/'); n > 0 && at != std::string_view::npos; --n)
-        at = path.find('/', at + 1);
+    const std::size_t at = components_end(path, std::ranges::count(root, '/'));
     return at == std::string_view::npos ? std::string{path} : std::string{root}.append(path.substr(at));
 }
 } // namespace detail
@@ -608,11 +619,39 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
     const auto network_typed = [](const MountEntry& m) {
         return yuzu::shared::is_network_mount_fstype(m.fstype) || yuzu::shared::is_strict_network_fstype(m.fstype);
     };
+    // The plan spellings two local entries share under different bytes (macOS: the fold is the identity elsewhere).
+    std::set<std::string, std::less<>> twins;
+    std::unordered_map<std::string_view, std::string_view> listed_as; // plan spelling -> the bytes first listed
+    for (const auto& e : table.entries) {
+        if (e.mount_point.empty() || e.mount_point.front() != '/' || network_typed(e))
+            continue;
+        const auto listed = yuzu::shared::detail::without_trailing_separators(e.mount_point);
+        const auto [it, fresh] = listed_as.try_emplace(fold(listed), listed);
+        if (!fresh && it->second != listed)
+            twins.emplace(it->first);
+    }
+    // in() for the placement of a local mount: at or below a twin spelling the components that spell the twin are also
+    // the same bytes. The longest twin at or above the prefix covers the shorter ones.
+    const auto in_local = [&](std::string_view path, std::string_view prefix) {
+        if (!in(path, prefix))
+            return false;
+        std::string_view twin = fold(prefix);
+        while (twin.size() > 1 && !twins.contains(twin))
+            twin = twin.substr(0, twin.rfind('/'));
+        if (twin.size() <= 1)
+            return true;
+        const auto n = std::ranges::count(twin, '/');
+        return path.substr(0, detail::components_end(path, n)) == prefix.substr(0, detail::components_end(prefix, n));
+    };
+    const auto strictly_in_local = [&](std::string_view path, std::string_view prefix) {
+        return fold(path) != fold(prefix) && in_local(path, prefix);
+    };
+
     std::map<std::string, const MountEntry*> by_point; // byte order
     for (const auto& e : table.entries) {
         if (e.mount_point.empty() || e.mount_point.front() != '/' || e.mount_point.find('\0') != std::string::npos)
             continue;
-        if (!(every_volume || in(e.mount_point, root) || in(root, e.mount_point)))
+        if (!(every_volume || in_local(e.mount_point, root) || in_local(root, e.mount_point)))
             continue;
         const auto [held, fresh] =
             by_point.try_emplace(std::string{yuzu::shared::detail::without_trailing_separators(e.mount_point)}, &e);
@@ -624,7 +663,7 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
     std::string_view containing_at;
     for (const auto& [at, entry] : by_point)
         // the longest; of two spellings of one length, the one spelled as the root is
-        if (!every_volume && in(root, at) &&
+        if (!every_volume && in_local(root, at) &&
             (containing == nullptr || at.size() > containing_at.size() ||
              (at.size() == containing_at.size() && under(root, at)))) {
             containing = entry;
@@ -692,7 +731,7 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
         const std::string& mp = point.first;
         const MountEntry* e = point.second;
         const bool is_containing = e == containing;
-        if (!every_volume && !in(mp, root) && !is_containing)
+        if (!every_volume && !in_local(mp, root) && !is_containing)
             continue; // an ancestor of the root that does not contain it: never searched, never reported
         if (mp.size() > kMaxVolumePathBytes) {
             ++plan.volumes_dropped;
@@ -772,7 +811,7 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
         if (os == Os::windows && e->source == kNtfsEnumSource)
             u.source = UnitSource::ntfs_enum;
         for (const auto& point : by_point)
-            if (strictly_in(point.first, u.walk_root))
+            if (strictly_in_local(point.first, u.walk_root))
                 u.prune.push_back(point.first);
         for (const NetworkSpelling& n : network) {
             if (!strictly_in(n.path, u.walk_root))
