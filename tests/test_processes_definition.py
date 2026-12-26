@@ -51,13 +51,19 @@ class ProcessDetailDefinition(unittest.TestCase):
         self.assertTrue(wire)
         self.assertEqual([c["name"] for c in _columns()], wire)
 
-    def test_the_server_tests_copy_of_the_schema_has_the_same_columns(self):
+    def test_the_server_tests_copies_of_the_schemas_have_the_same_columns(self):
         source = MATCHER_TEST.read_text(encoding="utf-8")
-        schema = re.search(r"kProcessDetailSchema =(.*?);", source, re.S)
-        self.assertIsNotNone(schema, "kProcessDetailSchema not found in the matcher test")
-        names = re.findall(r'"name":"([a-z0-9_]+)"', schema.group(1))
-        self.assertTrue(names)
-        self.assertEqual(names, [c["name"] for c in _columns()])
+        for definition_id, constant in (
+            (DETAIL_ID, "kProcessDetailSchema"),
+            (HASHED_ID, "kListHashedSchema"),
+            (TREE_ID, "kListTreeSchema"),
+        ):
+            with self.subTest(definition_id):
+                schema = re.search(constant + r" =(.*?);\n", source, re.S)
+                self.assertIsNotNone(schema, f"{constant} not found in the matcher test")
+                declared = _definition(definition_id)["spec"]["result"]["columns"]
+                self.assertEqual(re.findall(r'"name":"([a-z0-9_]+)"', schema.group(1)),
+                                 [c["name"] for c in declared])
 
     def test_row_kind_opts_in_to_the_every_pipe_split(self):
         # Without it a `processes` row is key + remainder to the matcher and never has the
@@ -121,16 +127,6 @@ class ProcessDetailDefinition(unittest.TestCase):
                 # Without the discriminator a `processes` row is key + remainder to the matcher.
                 self.assertEqual([c["name"] for c in declared if c.get("discriminator")], ["row_kind"])
                 self.assertEqual(declared[0]["values"], ["proc"])
-
-    def test_the_server_tests_copies_of_the_hashed_schemas_have_the_same_columns(self):
-        source = MATCHER_TEST.read_text(encoding="utf-8")
-        for definition_id, constant in ((HASHED_ID, "kListHashedSchema"), (TREE_ID, "kListTreeSchema")):
-            with self.subTest(definition_id):
-                schema = re.search(constant + r" =(.*?);\n", source, re.S)
-                self.assertIsNotNone(schema, f"{constant} not found in the matcher test")
-                declared = _definition(definition_id)["spec"]["result"]["columns"]
-                self.assertEqual(re.findall(r'"name":"([a-z0-9_]+)"', schema.group(1)),
-                                 [c["name"] for c in declared])
 
     def test_open_files_columns_are_the_wire_columns_in_order(self):
         header = OPEN_FILES_ROWS_HEADER.read_text(encoding="utf-8")
