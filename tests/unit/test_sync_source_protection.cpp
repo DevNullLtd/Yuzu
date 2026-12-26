@@ -246,8 +246,12 @@ TEST_CASE("protection parse: exactly one status row is required", "[sync][protec
     CHECK(bad.reason == "agent:bad_status");
     CHECK(bad.rows.empty());
     // A status row of the wrong width is a bad status, with or without data rows.
-    for (const char* text : {"status|products|supported\n", "status|products\n",
-                             "status|products|supported\nav_product|A|active\n"}) {
+    // A full valid status row followed by a short same-action row with no data rows is refused
+    // too, not read as the valid row alone.
+    for (const std::string text :
+         {std::string("status|products|supported\n"), std::string("status|products\n"),
+          std::string("status|products|supported\nav_product|A|active\n"),
+          std::string(kProductsOk) + "status|products\n"}) {
         const auto narrow = parse_products(text);
         CHECK(narrow.level == "unavailable");
         CHECK(narrow.reason == "agent:bad_status");
