@@ -42,6 +42,15 @@
 ///     a SCIM resource delete does not cascade to its links (no foreign key): the resolver reads
 ///     the link rows only, never the resource, so a resource delete or an active-state change
 ///     does not change a resolution and is not a source.
+///     A link write that CHANGES a link updates the version row of the identity it names
+///     (an `INSERT ... ON CONFLICT DO UPDATE` inside the trigger, so it takes that row's lock),
+///     and so it WAITS behind a mapping writer or a
+///     held-transaction reader holding that row. The wait is bounded by the pool's `lock_timeout`
+///     (10 s unless the operator set one), after which the link write fails and the SCIM link
+///     code (`oidc_scim_link.cpp`, `saml_scim_link.cpp`) logs it, counts it and lets the login
+///     proceed unlinked, as it does for any link write failure. A re-login that changes nothing
+///     writes nothing and takes no version lock. This is a bounded, accepted cost of owning the
+///     triggers without changing the SCIM store; it is not removed by this store.
 ///
 /// CONSTRUCTION fails closed (`is_open() == false`, `open_error()` says why) when the schema
 /// cannot be migrated or when the link machinery is not whole (`missing_link_machinery`): the
@@ -78,9 +87,24 @@
 /// WRITES (`set_person`, `clear_person`): administrator-only at the route and tool (this
 /// class does not decide who may call it). One transaction: lock_timeout and statement_timeout,
 /// upsert the row (which locks it), write the audit row on the same connection
-/// (`AuditStore::log_in_txn`), commit. A failed audit row rolls the change back. Setting the
-/// person a principal already has, or clearing a principal with no hand-set person, changes
-/// nothing and writes no version and no audit row (`changed == false`).
+/// (`AuditStore::log_in_txn`), commit. A failed audit row rolls the change back
+/// (`kAuditFailed`: certain, nothing changed, because no COMMIT was sent). Any other failure is
+/// `kStoreUnavailable`, whose outcome is UNKNOWN: `PgPool::with_txn_for` answers false both for a
+/// statement that failed (rolled back) and for a COMMIT whose answer was lost, and a lost COMMIT
+/// may have taken effect, so no surface says "nothing was changed" for it; each tells the caller
+/// to read the list before repeating. A repeat is safe: setting the person a principal already
+/// has, or clearing a principal with no hand-set person, changes nothing and writes no version
+/// and no audit row (`changed == false`), so a change that did land is not written twice.
+///
+/// AUDIT DETAIL of the two rows (`account_person.set`, `account_person.cleared`), written only
+/// when a change was made: single-space-separated `key=value` tokens, in this order, each value
+/// passed through `log_token` (an empty value reads as an empty string after the `=`):
+/// `person=` (the hand-set person after the call, empty for a clear), `previous=` (the hand-set
+/// person before it, empty when there was none), `manual_version=` (the new hand-set version),
+/// `effective_person=` (the displayed person after the call, empty when the principal has none),
+/// `effective_source=` (`none`, `oidc_link`, `saml_link` or `hand_set`) and
+/// `effective_version=` (the effective mapping version). The row's target is the principal
+/// (`rbac_audit_target`), its target type `AccountPerson`, its principal the administrator.
 
 #include <cstdint>
 #include <expected>
@@ -96,12 +120,15 @@
 #include "account_person_types.hpp"
 #include "human_root.hpp"
 
+namespace yuzu {
+class MetricsRegistry;
+}
+
 namespace yuzu::server {
 
 namespace pg {
 class PgPool;
 }
-
 
 class AccountPersonStore final : public HumanRootResolver {
 public:
@@ -115,6 +142,17 @@ public:
     [[nodiscard]] bool is_open() const noexcept { return open_; }
     /// Why construction failed ("" when open).
     [[nodiscard]] const std::string& open_error() const noexcept { return open_error_; }
+
+    /// Wire the metrics registry and pre-seed both families below to 0. Set ONCE during
+    /// single-threaded startup; null (the default) disables emission. Both label sets are CLOSED:
+    ///  - `kUnresolvedMetric{reason}`: one per root a resolve answered unresolved, by
+    ///    `unresolved_cause_name` (`read_failed`: a failed read; `ambiguous_link`,
+    ///    `too_many_splits`, `name_invalid`: permanent causes);
+    ///  - `kWriteMetric{op,result}`: one per set or clear call, `op` set or clear, `result`
+    ///    changed, unchanged, or the `mapping_write_error_name` of the refusal.
+    void set_metrics(yuzu::MetricsRegistry* metrics);
+    static constexpr const char* kUnresolvedMetric = "yuzu_server_account_person_unresolved_total";
+    static constexpr const char* kWriteMetric = "yuzu_server_account_person_write_total";
 
     /// The pooled read (see the file comment). Never throws.
     [[nodiscard]] std::vector<HumanRoot>
@@ -162,8 +200,13 @@ private:
     write_person(const std::string& principal, const std::optional<std::string>& person_id,
                  const AuditEvent& audit_template);
 
+    void count_unresolved(const std::vector<HumanRoot>& roots) const;
+    void count_write(std::string_view op,
+                     const std::expected<MappingWriteOutcome, MappingWriteError>& result) const;
+
     pg::PgPool& pool_;
     AuditStore* audit_;
+    yuzu::MetricsRegistry* metrics_{nullptr}; // borrowed; set_metrics, startup only
     bool open_{false};
     std::string open_error_;
 };

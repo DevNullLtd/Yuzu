@@ -25,6 +25,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 
+#include <yuzu/metrics.hpp>
+
 #include <memory>
 #include <optional>
 #include <string>
@@ -482,4 +484,157 @@ TEST_CASE("human root routes: redemption refuses a ticket whose mapping became p
     CHECK(transient.error().kind == ConsumeFailure::kStoreError);
     CHECK(transient.error().binding_check_unevaluated);
     exec(fx.mgr.pool(), "ALTER TABLE account_person_store.pv_gone RENAME TO principal_version");
+}
+
+// ── Redemption on an unreadable mapping, the continuation cover, and the refusal counters ─────────
+
+namespace {
+double refused(yuzu::MetricsRegistry& m, const char* op, const char* reason) {
+    return m.counter(ApprovalManager::kPersonMappingRefusedMetric, {{"op", op}, {"reason", reason}})
+        .value();
+}
+} // namespace
+
+TEST_CASE("human root routes: redemption with an unreadable mapping refuses on both read paths and "
+          "keeps the ticket",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    yuzu::MetricsRegistry metrics;
+    fx.mgr->set_metrics(&metrics);
+    const auto id = fx.submit("leo3");
+    REQUIRE(fx.decide("approve", id, session_of("mia3", "local"))->status == 200);
+
+    // The held-path manager and its resolver are built while the mapping is still readable.
+    pg::PgPool one{{.conninfo = fx.mgr.dsn(), .size = 1}};
+    ApprovalManager m1{one};
+    REQUIRE(m1.is_open());
+    m1.set_metrics(&metrics);
+    AccountPersonStore p1{one, &*fx.audit};
+    REQUIRE(p1.is_open());
+    m1.set_human_root_resolver(&p1);
+
+    exec(fx.mgr.pool(), "ALTER TABLE account_person_store.principal_version RENAME TO pv_gone");
+    // Pooled read path.
+    auto pooled = fx.mgr->consume_ticket(id, "leo3", ApprovalOrigin::kInstruction, {});
+    REQUIRE_FALSE(pooled.has_value());
+    CHECK(pooled.error().kind == ConsumeFailure::kStoreError);
+    CHECK(pooled.error().binding_check_unevaluated);
+    // Held path on a size-1 pool: the same refusal, never a redemption.
+    std::optional<ConsumeError> held_error;
+    (void)one.with_txn_for(std::chrono::seconds(5), [&](PGconn* c) {
+        auto r = m1.consume_ticket(c, id, "leo3", ApprovalOrigin::kInstruction, {});
+        if (!r)
+            held_error = r.error();
+        return false;
+    });
+    REQUIRE(held_error.has_value());
+    CHECK(held_error->kind == ConsumeFailure::kStoreError);
+    CHECK(refused(metrics, "redeem", "unreadable") == 2.0);
+    CHECK(refused(metrics, "redeem", "undecidable") == 0.0);
+
+    exec(fx.mgr.pool(), "ALTER TABLE account_person_store.pv_gone RENAME TO principal_version");
+    CHECK(fx.status_of(id) == "approved"); // nothing was consumed by the refusals
+    CHECK(fx.mgr->consume_ticket(id, "leo3", ApprovalOrigin::kInstruction, {}).has_value());
+}
+
+TEST_CASE("human root routes: the review and redemption refusals are counted by op and reason",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    yuzu::MetricsRegistry metrics;
+    fx.mgr->set_metrics(&metrics);
+    const auto id = fx.submit("judy4");
+    exec(fx.mgr.pool(), "ALTER TABLE account_person_store.principal_version RENAME TO pv_gone");
+    CHECK(fx.decide("approve", id, session_of("kim4", "local"))->status == 503);
+    CHECK(fx.decide("reject", id, session_of("kim4", "local"))->status == 503);
+    CHECK(refused(metrics, "approve", "unreadable") == 1.0);
+    CHECK(refused(metrics, "reject", "unreadable") == 1.0);
+    exec(fx.mgr.pool(), "ALTER TABLE account_person_store.pv_gone RENAME TO principal_version");
+
+    // A permanently undecidable submitter: approve is refused and counted, reject proceeds and is
+    // not a refusal.
+    const std::string huge = "oidc:" + std::string(3000, 'q') + "#s";
+    const auto id2 = fx.submit(huge);
+    CHECK(fx.decide("approve", id2, session_of("kim4", "local"))->status == 409);
+    CHECK(refused(metrics, "approve", "undecidable") == 1.0);
+    const auto id3 = fx.submit(huge);
+    CHECK(fx.decide("reject", id3, session_of("kim4", "local"))->status == 200);
+    CHECK(refused(metrics, "reject", "unreadable") == 1.0); // unchanged by the proceeding reject
+    CHECK(refused(metrics, "redeem", "undecidable") == 0.0);
+}
+
+namespace {
+constexpr const char* kCoverDef = "mcp.execute_instruction";
+constexpr const char* kCoverScp = "continuation=cursor window_s=86400\n{\"action\":\"search\"}";
+
+/// An approved, SPENT, unbound MCP ticket: submitted and consumed by `principal`, reviewed by `reviewer`.
+std::string spent_ticket(Fx& fx, const std::string& principal, const std::string& reviewer) {
+    auto id = fx.mgr->submit(kCoverDef, principal, kCoverScp, "", ApprovalOrigin::kMcp);
+    REQUIRE(id.has_value());
+    REQUIRE(fx.mgr->approve(*id, reviewer, "ok").has_value());
+    REQUIRE(fx.mgr->consume_ticket(*id, principal, ApprovalOrigin::kMcp, {}).has_value());
+    return *id;
+}
+} // namespace
+
+TEST_CASE("human root routes: the continuation cover asks the person mapping, not only the names",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    yuzu::MetricsRegistry metrics;
+    fx.mgr->set_metrics(&metrics);
+    const auto id = spent_ticket(fx, "alice5", "reviewer5");
+    const auto covers = [&] {
+        return fx.mgr->covers_continuation(id, "alice5", ApprovalOrigin::kMcp, kCoverDef, kCoverScp);
+    };
+
+    // Two different accounts nobody mapped: covered, exactly as before P3.
+    auto before = covers();
+    REQUIRE(before.has_value());
+    CHECK(*before);
+
+    // An administrator later places both accounts on one person: the ticket was never the work of
+    // two people, so the cover ends even though the stored names differ.
+    fx.map("alice5", "p-five");
+    fx.map("reviewer5", "p-five");
+    auto same = covers();
+    REQUIRE(same.has_value());
+    CHECK_FALSE(*same);
+
+    // Clearing the mapping restores the cover.
+    REQUIRE(fx.people->clear_person("reviewer5", admin_template()).has_value());
+    auto restored = covers();
+    REQUIRE(restored.has_value());
+    CHECK(*restored);
+
+    // An unreadable mapping is a store fault the caller answers closed, never a cover.
+    exec(fx.mgr.pool(), "ALTER TABLE account_person_store.principal_version RENAME TO pv_gone");
+    auto fault = covers();
+    REQUIRE_FALSE(fault.has_value());
+    CHECK(refused(metrics, "cover", "unreadable") == 1.0);
+    exec(fx.mgr.pool(), "ALTER TABLE account_person_store.pv_gone RENAME TO principal_version");
+
+    // A reviewer name no mapping can ever hold (written straight into the row, since approve()
+    // would refuse it) decides nothing either: a plain refusal, not a fault and not a cover.
+    const std::string huge = "oidc:" + std::string(3000, 'q') + "#s";
+    exec(fx.mgr.pool(), "UPDATE approval_manager.approvals SET reviewed_by = '" + huge +
+                            "' WHERE id = '" + id + "'");
+    auto perm = covers();
+    REQUIRE(perm.has_value());
+    CHECK_FALSE(*perm);
+}
+
+TEST_CASE("human root routes: the continuation cover runs on a size-1 pool",
+          "[server][routes][approval_routes][pg][account_person]") {
+    // The cover reads the ticket row on one lease and the person mapping afterwards: holding the
+    // first lease across the second read would deadlock a pool of one.
+    Fx fx;
+    const auto id = spent_ticket(fx, "alice6", "reviewer6");
+    pg::PgPool one{{.conninfo = fx.mgr.dsn(), .size = 1}};
+    ApprovalManager m1{one};
+    REQUIRE(m1.is_open());
+    AccountPersonStore p1{one, &*fx.audit};
+    REQUIRE(p1.is_open());
+    m1.set_human_root_resolver(&p1);
+    auto r = m1.covers_continuation(id, "alice6", ApprovalOrigin::kMcp, kCoverDef, kCoverScp);
+    REQUIRE(r.has_value());
+    CHECK(*r);
 }

@@ -20,6 +20,10 @@ Required statements (each is one requirement id below):
   * redemption        the redemption re-check calls approval_integrity_fault with the resolver
                       and the held connection;
   * no-raw-compare    approval_manager.cpp defines no raw-name same_human_root;
+  * stop-reset-order  stop() resets the store AFTER approval_manager_ (the borrower of its resolver
+                      pointer) and BEFORE audit_store_ and pg_pool_ (which it borrows);
+  * cover-resolver    covers_continuation decides its same-human question through review_roots over
+                      the manager's resolver, not in SQL alone;
   * page-roots        the approvals page builds ViewerRoots from the manager's resolver;
   * page-no-raw       the approvals page compares no submitter to the session name directly.
 
@@ -55,6 +59,11 @@ STORE_MEMBER = "std::unique_ptr<AccountPersonStore>account_person_store_;"
 MANAGER_MEMBER = "std::unique_ptr<ApprovalManager>approval_manager_;"
 REVIEW = "review_roots(*human_root_resolver_,nullptr,reviewer,submitted_by,excluded);"
 REDEEM = "approval_integrity_fault(a,*human_root_resolver_,held);"
+MANAGER_RESET = "approval_manager_.reset();"
+STORE_RESET = "account_person_store_.reset();"
+AUDIT_RESET = "audit_store_.reset();"
+POOL_RESET = "pg_pool_.reset();"
+COVER = "review_roots(*human_root_resolver_,nullptr,reviewer,principal,std::vector<std::string>{});"
 RAW_DEF = re.compile(r"boolsame_human_root\(")
 PAGE_ROOTS = "ViewerRoots viewer_roots(deps.approval_manager->human_root_resolver(),".replace(" ", "")
 PAGE_RAW = re.compile(r"\.submitted_by(==|!=)session->username")
@@ -88,6 +97,14 @@ def check(files: dict[str, str]) -> list[str]:
         failures.append("review-status")
     if REDEEM not in manager:
         failures.append("redemption")
+    at_mgr_reset = server.find(MANAGER_RESET)
+    at_store_reset = server.find(STORE_RESET)
+    at_audit_reset = server.find(AUDIT_RESET)
+    at_pool_reset = server.find(POOL_RESET)
+    if not (0 <= at_mgr_reset < at_store_reset < at_audit_reset and at_store_reset < at_pool_reset):
+        failures.append("stop-reset-order")
+    if COVER not in manager:
+        failures.append("cover-resolver")
     if RAW_DEF.search(manager):
         failures.append("no-raw-compare")
     if PAGE_ROOTS not in page:
@@ -107,6 +124,8 @@ MUTATIONS = {
     "review-status": (MANAGER, REVIEW, "review_roots(raw,nullptr,reviewer,submitted_by,excluded);"),
     "redemption": (MANAGER, REDEEM, "approval_integrity_fault(a,raw,held);"),
     "no-raw-compare": (MANAGER, "namespace{", "namespace{boolsame_human_root(int);"),
+    "stop-reset-order": (SERVER, STORE_RESET, "noop();"),
+    "cover-resolver": (MANAGER, COVER, "review_roots(raw,nullptr,reviewer,principal,{});"),
     "page-roots": (PAGE, PAGE_ROOTS, "ViewerRootsviewer_roots(raw,"),
     "page-no-raw": (PAGE, "namespace{", "namespace{boolf(){returna.submitted_by==session->username;}"),
 }

@@ -5747,52 +5747,79 @@ static const ToolDef kTools[] = {
     // states (the durable-administrator predicate; no securable can grant it). REST twins:
     // /api/v1/account-persons.
     {"list_account_persons",
-     "List the account-to-person mapping: every principal with an effective person (from a SCIM "
-     "link, OIDC or SAML, or a hand-set row) or a hand-set row, ascending by principal. Approval "
-     "decisions compare these persons, so two accounts with one person are one human for "
-     "four-eyes: the second account cannot approve the first one's request. Each row gives kind "
-     "(person, unmapped or unresolved), source (oidc_link, saml_link or hand_set), person_id, "
-     "the mapping version and its database time (changed_at_ms), and the hand-set person and who "
-     "last set or cleared it. A live SCIM link is the person shown and a hand-set person still "
-     "counts as well: shadowed is true when both exist and differ. limit is 1..1000 "
-     "(default 500); truncated true means more rows exist (use REST GET /api/v1/account-persons "
-     "with a larger limit, at most 1000). Administrator only in both RBAC states (a durable "
-     "Administrator role; not grantable); denied outright to a service-scoped token. Audited as "
-     "account_person.list; if that row cannot be written the list is still returned with "
-     "audit_persisted false. A degraded store is a retryable error, never an empty list. Mirrors "
-     "GET /api/v1/account-persons.",
-     R"j({"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":1000,"default":500,"description":"Maximum rows, 1..1000 (default 500)"}},"additionalProperties":false})j",
-     R"j({"type":"object","properties":{"accounts":{"type":"array","items":{"type":"object","properties":{"principal":{"type":"string"},"kind":{"type":"string","enum":["person","unmapped","no_person","unresolved"]},"source":{"type":"string","enum":["none","oidc_link","saml_link","hand_set"]},"person_id":{"type":["string","null"]},"version":{"type":"integer"},"changed_at_ms":{"type":"integer"},"hand_set_person":{"type":["string","null"]},"hand_set_by":{"type":["string","null"]},"shadowed":{"type":"boolean"}},"required":["principal","kind","source","person_id","version","changed_at_ms","hand_set_person","hand_set_by","shadowed"]}},"count":{"type":"integer"},"truncated":{"type":"boolean"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read did not persist"}},"required":["accounts","count","truncated"]})j"},
+     "Read-only. List the account-to-person mapping that four-eyes approvals use to decide whether two "
+     "accounts are one human. Use it before set_account_person or clear_account_person, to see what a "
+     "SCIM link already gives and what is set by hand, and to find out why a reviewer was refused as "
+     "the same person as a submitter; to learn only your own principal id use get_me. Returns every "
+     "principal that has a person (an OIDC or SAML identity with a SCIM link, or a hand-set row), "
+     "ascending by principal, at most limit rows (1..1000, default 500). Per row: principal; kind "
+     "(person, or unresolved; unmapped and no_person describe an account with no person and are not "
+     "listed); source (oidc_link, saml_link or hand_set); person_id (the displayed person: a live SCIM "
+     "link wins over a hand-set one); version and changed_at_ms (the mapping version and its database "
+     "time, epoch milliseconds); hand_set_person and hand_set_by; and shadowed, true when a hand-set "
+     "person exists beside a SCIM link that names a different person (both persons count in the "
+     "comparison). Two accounts are one human when any person id of one equals any person id of the "
+     "other; ids are compared byte for byte, so Alice and alice are different persons. kind unresolved "
+     "means that account's link data is ambiguous or cannot be resolved: approving a request that "
+     "involves it is refused for good (REST answers 409; redeeming an approved ticket is refused as "
+     "undecidable) while rejecting still works, until an administrator corrects the links (this tool "
+     "cannot). Empty or partial results: an account that is not listed has no person on record and "
+     "compares by its account name, but only when truncated is false; when truncated is true the list "
+     "stopped at limit, neither this tool nor the REST route pages past 1000 principals, so an account "
+     "missing from it proves nothing. The data is read in one consistent transaction when the call "
+     "runs (a snapshot, not cached). Errors: a degraded store is retryable (retry_after_ms 5000) and "
+     "is never an empty list; an invalid limit (-32602), a tier denial and a permission denial are "
+     "terminal; an internal error with no retry_after_ms means the store is not wired and does not "
+     "clear until the server restarts. Administrator only in both RBAC states (a durable Administrator "
+     "role; not grantable); denied outright to a service-scoped token. Audited as account_person.list; "
+     "if that row cannot be written the list is still returned with audit_persisted false (REST fails "
+     "closed instead). Mirrors GET /api/v1/account-persons.",
+     R"j({"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":1000,"default":500,"description":"Maximum rows, 1..1000 (default 500). There is no way to page past 1000 principals"}},"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"accounts":{"type":"array","items":{"type":"object","properties":{"principal":{"type":"string"},"kind":{"type":"string","enum":["person","unmapped","no_person","unresolved"],"description":"person or unresolved in this list; see the tool description"},"source":{"type":"string","enum":["none","oidc_link","saml_link","hand_set"]},"person_id":{"type":["string","null"],"description":"The displayed person: a live SCIM link wins over a hand-set person"},"version":{"type":"integer"},"changed_at_ms":{"type":"integer","description":"Database time of version, epoch milliseconds"},"hand_set_person":{"type":["string","null"]},"hand_set_by":{"type":["string","null"],"description":"Who last set or cleared the hand-set person"},"shadowed":{"type":"boolean","description":"True when a hand-set person exists beside a live SCIM link naming a different person; both count in the comparison"}},"required":["principal","kind","source","person_id","version","changed_at_ms","hand_set_person","hand_set_by","shadowed"],"additionalProperties":false}},"count":{"type":"integer"},"truncated":{"type":"boolean","description":"True when more principals exist past limit; an unlisted account then proves nothing"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read did not persist"}},"required":["accounts","count","truncated"],"additionalProperties":false})j"},
     {"set_account_person",
-     "Set the hand-set person id of one account, so the approval rules treat it as that person. "
-     "Use it to tie a second account of one human (a local admin account, an SSO identity with "
-     "no SCIM link) to their other accounts: the accounts of one person cannot approve each "
-     "other's requests. principal is a local username or the exact lower-case oidc: or saml: "
-     "principal id (get_me shows it); engine:, ad: and upper-case prefixes are refused. "
-     "person_id is 1..128 bytes of letters, digits and . _ @ + : - ; a SCIM-linked identity's "
-     "person id is scim:<scim_id> (list_account_persons shows it), so a local account can be "
-     "mapped to the same person as a linked SSO identity. A live SCIM link is the person shown "
-     "(root in the result shows it), and the hand-set person still counts as well. Setting the "
-     "person an "
-     "account already has changes nothing (changed false, no new version, no audit row). The "
-     "change and its account_person.set audit row commit in one transaction: if the row cannot "
-     "be written nothing changes (a retryable error). Administrator only in both RBAC states "
-     "(a durable Administrator role; not grantable); needs an MCP-tier token (supervised tier: "
-     "approval-gated). Mirrors PUT /api/v1/account-persons.",
-     R"j({"type":"object","properties":{"principal":{"type":"string","minLength":1,"maxLength":512,"description":"A local username, or the exact lower-case oidc: or saml: principal id"},"person_id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._@+:-]{1,128}$","description":"The person this account belongs to"},"approval_id":{"type":"string","minLength":1,"maxLength":64,"description":"Approval ticket id (32 hex characters) from a prior approval_required response; supply it after the approval to execute"}},"required":["principal","person_id"],"additionalProperties":false})j",
-     R"j({"type":"object","properties":{"changed":{"type":"boolean"},"previous_hand_set_person":{"type":["string","null"]},"hand_set_person":{"type":["string","null"]},"manual_version":{"type":"integer"},"root":{"type":"object","properties":{"principal":{"type":"string"},"kind":{"type":"string"},"source":{"type":"string"},"person_id":{"type":["string","null"]},"version":{"type":"integer"},"changed_at_ms":{"type":"integer"}}}},"required":["changed","previous_hand_set_person","hand_set_person","manual_version","root"]})j"},
+     "Set the hand-set person id of one account, so four-eyes treats it as that person. Two accounts "
+     "that share a person id are one human, and neither can approve the other's request. Use it to tie "
+     "a local administrator account to the same person's SSO identity, or an SSO identity with no SCIM "
+     "link; undo it with clear_account_person; read list_account_persons first (a SCIM-linked "
+     "identity's person is shown there as scim:<scim_id>, and that value is a valid person_id, so a "
+     "local account can be tied to a linked identity). principal: a local username (1..64 characters "
+     "of letters, digits and . _ -) or the exact lower-case oidc: or saml: principal id, at most 255 "
+     "bytes (a signed-in user sees their own in get_me); engine:, ad: and upper-case prefixes are "
+     "refused. person_id: 1..128 bytes of letters, digits and . _ @ + : - ; compared byte for byte, so "
+     "Alice and alice are different persons. A SCIM link, when the principal has one, is the person "
+     "shown in root, and the hand-set person still counts as well (list_account_persons shows both and "
+     "sets shadowed when they differ). Result: changed false means the person was already set (no new "
+     "version, no audit row); root is the principal's displayed person after the call. The change and "
+     "its account_person.set audit row commit in one transaction. Errors: invalid_principal and "
+     "invalid_person (-32602) are terminal, fix the parameter; a refused audit row (nothing was "
+     "changed) and a store fault are retryable (retry_after_ms 5000). After a store fault the change "
+     "may or may not have been applied: read list_account_persons to confirm before repeating; "
+     "repeating a call that already landed changes nothing. At the supervised tier the approval ticket "
+     "is spent before this tool runs and is not restored when the call then fails, so every retry "
+     "needs a new approval. Administrator only in both RBAC states (a durable Administrator role; not "
+     "grantable); needs an MCP-tier token (supervised tier: approval-gated). Mirrors PUT "
+     "/api/v1/account-persons.",
+     R"j({"type":"object","properties":{"principal":{"type":"string","minLength":1,"maxLength":255,"description":"A local username, or the exact lower-case oidc: or saml: principal id"},"person_id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._@+:-]{1,128}$","description":"The person this account belongs to; case-sensitive (Alice and alice are different persons)"},"approval_id":{"type":"string","minLength":1,"maxLength":64,"description":"Approval ticket id (32 hex characters) from a prior approval_required response; supply it after the approval to execute"}},"required":["principal","person_id"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"changed":{"type":"boolean","description":"False when nothing changed: no new version and no audit row"},"previous_hand_set_person":{"type":["string","null"]},"hand_set_person":{"type":["string","null"]},"manual_version":{"type":"integer"},"root":{"type":"object","properties":{"principal":{"type":"string"},"kind":{"type":"string","enum":["person","unmapped","no_person","unresolved"],"description":"person: a person id is known; unmapped: none, so this account compares by its own name; no_person: not a human account class; unresolved: the link data cannot be decided"},"source":{"type":"string","enum":["none","oidc_link","saml_link","hand_set"]},"person_id":{"type":["string","null"],"description":"The displayed person: a live SCIM link wins over a hand-set person; null unless kind is person"},"version":{"type":"integer","description":"Effective mapping version; 0 when nothing was ever recorded for this principal"},"changed_at_ms":{"type":"integer","description":"Database time of that version, epoch milliseconds; 0 when version is 0"}},"required":["principal","kind","source","person_id","version","changed_at_ms"],"additionalProperties":false}},"required":["changed","previous_hand_set_person","hand_set_person","manual_version","root"],"additionalProperties":false})j"},
     {"clear_account_person",
-     "Clear the hand-set person of one account (the row is kept with a new mapping version, so "
-     "the change is recorded). After a clear the account is its own person again unless a live "
-     "SCIM link gives it one. principal is a local username or the exact lower-case oidc: or "
-     "saml: principal id. Clearing an account with no hand-set person changes nothing (changed "
-     "false, no audit row). The change and its account_person.cleared audit row commit in one "
-     "transaction: if the row cannot be written nothing changes (a retryable error). "
-     "Administrator only in both RBAC states (a durable Administrator role; not grantable); "
-     "needs an MCP-tier token (supervised tier: approval-gated). Mirrors POST "
-     "/api/v1/account-persons/clear.",
-     R"j({"type":"object","properties":{"principal":{"type":"string","minLength":1,"maxLength":512,"description":"A local username, or the exact lower-case oidc: or saml: principal id"},"approval_id":{"type":"string","minLength":1,"maxLength":64,"description":"Approval ticket id (32 hex characters) from a prior approval_required response; supply it after the approval to execute"}},"required":["principal"],"additionalProperties":false})j",
-     R"j({"type":"object","properties":{"changed":{"type":"boolean"},"previous_hand_set_person":{"type":["string","null"]},"hand_set_person":{"type":["string","null"]},"manual_version":{"type":"integer"},"root":{"type":"object"}},"required":["changed","previous_hand_set_person","hand_set_person","manual_version","root"]})j"},
+     "Clear the hand-set person of one account (the row is kept with a new mapping version, so the "
+     "change stays recorded). Use it to undo set_account_person; read list_account_persons first. "
+     "After a clear the account is its own person again unless a live SCIM link gives it one: a SCIM "
+     "link is never cleared by this tool, and a person that a link gives still counts. principal: a "
+     "local username (1..64 characters of letters, digits and . _ -) or the exact lower-case oidc: or "
+     "saml: principal id, at most 255 bytes; engine:, ad: and upper-case prefixes are refused. Result: "
+     "changed false means the account had no hand-set person (no new version, no audit row); root is "
+     "the principal's displayed person after the call. The change and its account_person.cleared audit "
+     "row commit in one transaction. Errors: invalid_principal (-32602) is terminal, fix the "
+     "parameter; a refused audit row (nothing was changed) and a store fault are retryable "
+     "(retry_after_ms 5000). After a store fault the change may or may not have been applied: read "
+     "list_account_persons to confirm before repeating; repeating a call that already landed changes "
+     "nothing. At the supervised tier the approval ticket is spent before this tool runs and is not "
+     "restored when the call then fails, so every retry needs a new approval. Administrator only in "
+     "both RBAC states (a durable Administrator role; not grantable); needs an MCP-tier token "
+     "(supervised tier: approval-gated). Mirrors POST /api/v1/account-persons/clear.",
+     R"j({"type":"object","properties":{"principal":{"type":"string","minLength":1,"maxLength":255,"description":"A local username, or the exact lower-case oidc: or saml: principal id"},"approval_id":{"type":"string","minLength":1,"maxLength":64,"description":"Approval ticket id (32 hex characters) from a prior approval_required response; supply it after the approval to execute"}},"required":["principal"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"changed":{"type":"boolean","description":"False when nothing changed: no new version and no audit row"},"previous_hand_set_person":{"type":["string","null"]},"hand_set_person":{"type":["string","null"]},"manual_version":{"type":"integer"},"root":{"type":"object","properties":{"principal":{"type":"string"},"kind":{"type":"string","enum":["person","unmapped","no_person","unresolved"],"description":"person: a person id is known; unmapped: none, so this account compares by its own name; no_person: not a human account class; unresolved: the link data cannot be decided"},"source":{"type":"string","enum":["none","oidc_link","saml_link","hand_set"]},"person_id":{"type":["string","null"],"description":"The displayed person: a live SCIM link wins over a hand-set person; null unless kind is person"},"version":{"type":"integer","description":"Effective mapping version; 0 when nothing was ever recorded for this principal"},"changed_at_ms":{"type":"integer","description":"Database time of that version, epoch milliseconds; 0 when version is 0"}},"required":["principal","kind","source","person_id","version","changed_at_ms"],"additionalProperties":false}},"required":["changed","previous_hand_set_person","hand_set_person","manual_version","root"],"additionalProperties":false})j"},
 
     // ── Revocation sources (ADR-0070 R1, slice 2b-1a) ─────────────────────────────────────────
     // Registered CRL sources: a CA plus the CRL URLs the server may fetch for it. Admin-only in
@@ -15917,9 +15944,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         done.error() == E::kInvalidPrincipal || done.error() == E::kInvalidPerson;
                     (void)audit_fn(req, verb, caller_fault ? "denied" : "failure", "AccountPerson",
                                    yuzu::server::rbac_audit_target(principal),
-                                   std::string("refused: ") +
-                                       std::string(yuzu::server::mapping_write_error_name(
-                                           done.error())));
+                                   yuzu::server::mapping_write_refusal_detail(done.error()));
                     mcp_audit(caller_fault ? "denied" : "failure",
                               std::string(yuzu::server::mapping_write_error_name(done.error())));
                     if (done.error() == E::kInvalidPrincipal) {
@@ -15937,13 +15962,26 @@ McpServer::HandlerFn McpServer::build_handler(
                                      "fix the parameter person_id"),
                             "application/json"); // retry-hint-exempt: caller-input rejection
                     } else {
+                        // The approval ticket of a supervised call was spent before this handler
+                        // ran and is not restored, so a retry at that tier needs a new approval.
+                        // A store fault leaves the outcome UNKNOWN (a COMMIT whose answer was
+                        // lost may have taken effect), so it never says "nothing was changed";
+                        // only a refused audit row is certain (it rolls back before any COMMIT).
                         res.set_content(
                             a4_error(kInternalError,
                                      done.error() == E::kAuditFailed
                                          ? "audit log unavailable; nothing was changed"
-                                         : "the person mapping store is unavailable; nothing was "
-                                           "changed",
-                                     "retry the request",
+                                         : "the person mapping store was unavailable; the change "
+                                           "may or may not have been applied",
+                                     done.error() == E::kAuditFailed
+                                         ? "retry once the audit log is available; at the "
+                                           "supervised tier the approval ticket is spent, so a "
+                                           "new approval is needed"
+                                         : "read list_account_persons to confirm, then repeat the "
+                                           "call if the change is not there (a repeat of a call "
+                                           "that landed changes nothing); at the supervised tier "
+                                           "the approval ticket is spent, so a new approval is "
+                                           "needed",
                                      /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
                             "application/json");
                     }

@@ -1750,6 +1750,19 @@ public:
                                   ApprovalOrigin::kFileSearchJob})
             metrics_.counter("yuzu_approval_precondition_denied_total",
                              {{"origin", to_string(origin)}});
+        // Four-eyes P3: person-mapping refusals of a review or a redemption. Both labels are
+        // CLOSED sets (the one array in approval_manager.hpp), so every pair is pre-seeded.
+        metrics_.describe(ApprovalManager::kPersonMappingRefusedMetric,
+                          "Reviews and redemptions refused because the account-to-person mapping "
+                          "could not be read (reason unreadable: transient, retryable) or can "
+                          "never be decided (reason undecidable: an ambiguous or unresolvable "
+                          "link), by the refused decision (op approve, reject, redeem or cover, "
+                          "the continuation cover). A reject through an undecidable mapping goes "
+                          "ahead and is not counted here.",
+                          "counter");
+        for (const auto& pair : ApprovalManager::kPersonMappingRefusals)
+            metrics_.counter(ApprovalManager::kPersonMappingRefusedMetric,
+                             {{"op", std::string(pair.op)}, {"reason", std::string(pair.reason)}});
         // #2437 handler-side bound denials. The label set is closed on BOTH
         // axes: `tool` is execute_instruction alone (the only tool that EMITS
         // this counter today; the two kAgenticParamMaxLen read tools bound in
@@ -8322,6 +8335,7 @@ public:
         if (pg_pool_ && !startup_failed_) {
             account_person_store_ =
                 std::make_unique<AccountPersonStore>(*pg_pool_, audit_store_.get());
+            account_person_store_->set_metrics(&metrics_);
             if (!account_person_store_->is_open()) {
                 spdlog::error("[PG] Refusing to start: account-to-person mapping store failed to "
                               "open ({})",
@@ -13665,6 +13679,16 @@ public:
         // (it borrows `event_bus_`), then the bus.
         execution_event_bus_.reset();
         approval_manager_.reset();
+        // Four-eyes P3: account_person_store_ is borrowed by approval_manager_ (its resolver
+        // pointer, reset just above), by the account-person routes (Deps::store) and by
+        // mcp_server_ (the three *_account_person* tools). Every thread that could reach it is
+        // already joined (the listener and gRPC drains above), so the borrowers' raw pointers
+        // are only dropped here, and the store itself is reset AFTER its borrower
+        // approval_manager_ and BEFORE audit_store_ and pg_pool_, which it borrows in turn.
+        // Pinned by tests/test_human_root_wiring_lexical.py (stop-reset-order).
+        if (mcp_server_)
+            mcp_server_->set_account_person_store(nullptr, {});
+        account_person_store_.reset();
         schedule_engine_.reset();
         // WS-3 3.3 (CDX-P1-03): command_outbox_store_ borrows pg_pool_ and MUST be
         // reset before pg_pool_.reset() below — the member-declaration order is not
@@ -29138,8 +29162,10 @@ private:
     /// same-human decision reads. Declared after pg_pool_ (which it borrows) and BEFORE
     /// approval_manager_, which holds a raw pointer to it as its resolver, so it outlives the
     /// manager. Built after scim_store_ (its migration attaches triggers to that store's
-    /// tables). Its writes use audit_store_ (declared later); every writer (the REST and MCP
-    /// surfaces) has stopped before any store is torn down.
+    /// tables). Its writes use audit_store_ (declared later), so stop() resets it explicitly,
+    /// right after approval_manager_ (its borrower) and before audit_store_ and pg_pool_, once
+    /// every writer (the REST and MCP surfaces) has stopped; the member order alone would
+    /// destroy audit_store_ first. Pinned by tests/test_human_root_wiring_lexical.py.
     std::unique_ptr<AccountPersonStore> account_person_store_;
     /// The bulk device-CI read's concurrency cap (#7949/#7951, bulk_read_slots.hpp): ONE instance
     /// shared by `hardware_routes_` (`Deps::ci_read_slots`) and `mcp_server_`

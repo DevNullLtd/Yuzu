@@ -2,8 +2,8 @@
 
 /// @file account_person_routes.hpp
 /// `/api/v1/account-persons` - the administrator surface of the account-to-person mapping
-/// (four-eyes P3): list, set and clear. The MCP twins (mcp_tools_account_person.cpp) answer the
-/// same JSON views (account_person_types.hpp) over the same store.
+/// (four-eyes P3): list, set and clear. The MCP twins (the three `*_account_person*` tools in
+/// mcp_server.cpp) answer the same JSON views (account_person_types.hpp) over the same store.
 ///
 ///   GET  /api/v1/account-persons?limit=N   every principal with a person or a hand-set row
 ///   PUT  /api/v1/account-persons           {"principal": "...", "person_id": "..."}: set
@@ -25,8 +25,10 @@
 /// AUDIT: the list writes `account_person.list` and FAILS CLOSED (a row that does not persist
 /// answers 503 with no data). A write's audit row (`account_person.set` / `.cleared`) is
 /// written by the store INSIDE the write's transaction, so the change and its row commit
-/// together or not at all (a lost row is a 503 and nothing changed). A call that changes nothing
-/// writes no row. Refusals write a `denied` row through `audit_fn`.
+/// together or not at all (a lost row is a 503 and nothing changed). A write that fails for any
+/// other store reason is a 503 whose outcome is UNKNOWN (a COMMIT whose answer was lost may have
+/// taken effect): the answer says so and tells the caller to read the list before repeating.
+/// A call that changes nothing writes no row. Refusals write a `denied` row through `audit_fn`.
 ///
 /// Every response is per-caller and `Cache-Control: no-store, private`. Errors are the A4
 /// envelope.

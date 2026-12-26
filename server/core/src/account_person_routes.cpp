@@ -83,9 +83,18 @@ void write_error(httplib::Response& res, MappingWriteError e) {
                    "fix the parameter person_id");
         return;
     case MappingWriteError::kStoreUnavailable:
-        rest_error(res, 503, "the person mapping store is unavailable; nothing was changed", true);
+        // The store cannot tell a failure before the COMMIT from a COMMIT whose answer was lost
+        // after it took effect, so the outcome is unknown, never "nothing was changed".
+        rest_error(res, 503,
+                   "the person mapping store was unavailable; the change may or may not have "
+                   "been applied",
+                   true,
+                   "read GET /api/v1/account-persons to confirm, then repeat the request if the "
+                   "change is not there; repeating a call that already landed changes nothing");
         return;
     case MappingWriteError::kAuditFailed:
+        // Certain: the audit row is written inside the transaction, and a failed row rolls the
+        // change back before any COMMIT is sent.
         rest_error(res, 503, "audit log unavailable; nothing was changed", true,
                    "retry once the audit log is available");
         return;
@@ -212,8 +221,7 @@ void AccountPersonRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             if (!done) {
                 (void)detail::emit_behavioral_audit(
                     deps_.audit_fn, req, res, verb, write_error_result(done.error()), kTargetType,
-                    rbac_audit_target(principal),
-                    std::string("refused: ") + std::string(mapping_write_error_name(done.error())));
+                    rbac_audit_target(principal), mapping_write_refusal_detail(done.error()));
                 write_error(res, done.error());
                 return;
             }

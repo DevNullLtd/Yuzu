@@ -640,6 +640,21 @@ public:
     /// disables emission.
     void set_metrics(yuzu::MetricsRegistry* m) noexcept { metrics_ = m; }
 
+    /// The counter of a person-mapping refusal (four-eyes P3): a review or redemption that was
+    /// refused because the mapping could not be read (`unreadable`, transient) or can never be
+    /// decided (`undecidable`, permanent). `op` is the decision that was refused. The pairs below
+    /// are the whole label set, pre-seeded to 0 in server.cpp from this one array, so a new pair
+    /// is added here and nowhere else.
+    static constexpr const char* kPersonMappingRefusedMetric =
+        "yuzu_server_approval_person_mapping_refused_total";
+    struct PersonMappingRefusal {
+        std::string_view op;
+        std::string_view reason;
+    };
+    static constexpr PersonMappingRefusal kPersonMappingRefusals[] = {
+        {"approve", "unreadable"}, {"approve", "undecidable"}, {"reject", "unreadable"},
+        {"redeem", "unreadable"},  {"redeem", "undecidable"},  {"cover", "unreadable"}};
+
     /// Four-eyes P3: the resolver every "is this reviewer the same human" decision goes through
     /// (approve, reject, the redemption re-check, and the dashboard through
     /// `human_root_resolver`). Set ONCE during single-threaded startup; null restores the
@@ -909,10 +924,14 @@ public:
 
     /// Does the already-SPENT ticket `id` still cover a continuation call (`approval_continuation.hpp`)
     /// by `principal` on the `expected_origin` surface, for exactly `definition_id` and
-    /// `scope_expression`? ONE read-only SELECT, no write, on the database clock. True only
+    /// `scope_expression`? ONE read-only SELECT, no write, on the database clock, then one read of
+    /// the person mapping. True only
     /// when ALL hold: status approved; origin, definition_id and scope_expression equal; submitted_by
     /// and consumed_by both equal `principal` (a non-empty one); reviewed_by non-empty and not the
-    /// submitter; request_json, request_digest and excluded_roots all empty (an UNBOUND ticket only:
+    /// submitter's human (the SELECT refuses equal names; the mapping read, through the manager's
+    /// `HumanRootResolver`, refuses a reviewer the mapping places on the submitter's person, so a
+    /// mapping set after the ticket was spent still ends the cover; a mapping that cannot be read
+    /// is an error, never a cover); request_json, request_digest and excluded_roots all empty (an UNBOUND ticket only:
     /// a four-eyes ticket binds one request and never covers a second); consumed_at is set, no
     /// older than `approval_continuation::kCoverSeconds` and not ahead of now by more than
     /// `kApprovalReviewedAtSlackSeconds`; and the ticket is still inside its own 7-day lifetime
@@ -1095,6 +1114,9 @@ private:
     // check-then-act is an ADR-2002 (HA) concern, not addressed here.
     mutable std::mutex mtx_;
     yuzu::MetricsRegistry* metrics_{nullptr};     // borrowed; set_metrics, startup only
+    /// Adds one to `kPersonMappingRefusedMetric`; a no-op without a registry. Only the pairs in
+    /// `kPersonMappingRefusals` are counted, so a typo at a call site mints no series.
+    void count_person_mapping_refusal(std::string_view op, std::string_view reason) const;
     PreconditionDenialObserver denial_observer_;  // set_..._observer, startup only
     std::function<void(ConsumeTestStage)> consume_test_hook_; // tests only, see the setter
 };

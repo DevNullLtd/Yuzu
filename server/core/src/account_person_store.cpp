@@ -9,6 +9,7 @@
 #include <spdlog/spdlog.h>
 
 #include <yuzu/log_token.hpp>
+#include <yuzu/metrics.hpp>
 
 #include "oidc_principal.hpp"
 #include "pg/pg_array.hpp"
@@ -16,6 +17,7 @@
 #include "pg/pg_migration_runner.hpp"
 #include "pg/pg_pool.hpp"
 #include "rbac_assignable_principal.hpp"
+#include "refusal_log_throttle.hpp"
 #include "saml_principal.hpp"
 
 namespace yuzu::server {
@@ -38,6 +40,31 @@ constexpr std::size_t kMaxLinkCandidates = 32;
 constexpr const char* kTriggerNames[] = {"account_person_link_version",
                                          "account_person_link_truncate"};
 constexpr const char* kLinkTables[] = {"identity_links", "saml_identity_links"};
+
+/// The closed label sets of the two counters (account_person_store.hpp, `set_metrics`).
+constexpr UnresolvedCause kUnresolvedReasons[] = {
+    UnresolvedCause::kReadFailed, UnresolvedCause::kAmbiguousLink, UnresolvedCause::kTooManySplits,
+    UnresolvedCause::kNameInvalid};
+constexpr std::string_view kWriteOps[] = {"set", "clear"};
+constexpr std::string_view kWriteResults[] = {
+    "changed", "unchanged", "invalid_principal", "invalid_person", "store_unavailable",
+    "audit_failed"};
+
+/// A degraded mapping store is read on every approval decision, so a sustained fault would put
+/// one warn line per request in the log. One warn per site per minute; the rest go to debug. The
+/// counters (not throttled) carry the rate.
+RefusalLogThrottle& warn_throttle() {
+    static RefusalLogThrottle throttle;
+    return throttle;
+}
+void log_degraded(const char* site, std::string_view error) {
+    if (warn_throttle().should_warn(site))
+        spdlog::warn("AccountPersonStore::{}: read failed ({}); answering unresolved (repeats of "
+                     "this line are logged at most once a minute)",
+                     site, error);
+    else
+        spdlog::debug("AccountPersonStore::{}: read failed ({})", site, error);
+}
 
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets search_path to this schema for the migration. The
@@ -522,7 +549,17 @@ AccountPersonStore::AccountPersonStore(pg::PgPool& pool, AuditStore* audit)
         return;
     }
     if (!pg::PgMigrationRunner::run(lease.get(), kStoreName, migrations())) {
-        open_error_ = "schema migration failed (the scim_store link tables must exist first)";
+        // The runner has already logged the statement and its error (PgMigrationRunner: ...). The
+        // usual causes: a lock wait that timed out (the pool's lock_timeout, 10 s unless the
+        // operator set one) because another transaction holds a lock on the two scim_store link
+        // tables, which the migration attaches triggers to; or the scim_store schema is absent.
+        // The migration is one transaction, so a failed attempt leaves nothing half applied.
+        open_error_ =
+            "schema migration failed: the PgMigrationRunner error line just above names the "
+            "cause. If it is a lock timeout, another transaction holds a lock on "
+            "scim_store.identity_links or scim_store.saml_identity_links: let it finish and start "
+            "the server again (nothing was half applied); otherwise the scim_store schema must "
+            "exist first";
         spdlog::error("AccountPersonStore: {}", open_error_);
         return;
     }
@@ -582,8 +619,11 @@ std::optional<std::string> AccountPersonStore::missing_link_machinery(PGconn* co
 std::vector<HumanRoot> AccountPersonStore::resolve(std::span<const std::string> principals) const {
     if (principals.empty())
         return {};
-    if (!open_)
-        return unresolved_all(principals);
+    if (!open_) {
+        auto closed = unresolved_all(principals);
+        count_unresolved(closed);
+        return closed;
+    }
     std::vector<HumanRoot> result;
     std::string error;
     const bool ok = pool_.with_txn_for(kReadTimeout, [&](PGconn* c) {
@@ -601,10 +641,10 @@ std::vector<HumanRoot> AccountPersonStore::resolve(std::span<const std::string> 
         return true;
     });
     if (!ok) {
-        spdlog::warn("AccountPersonStore::resolve: read failed ({}); answering unresolved",
-                     error.empty() ? std::string("no connection") : error);
-        return unresolved_all(principals);
+        log_degraded("resolve", error.empty() ? std::string("no connection") : error);
+        result = unresolved_all(principals);
     }
+    count_unresolved(result);
     return result;
 }
 
@@ -613,12 +653,63 @@ std::vector<HumanRoot> AccountPersonStore::resolve_on(pg_conn* held,
     if (held == nullptr)
         return resolve(principals);
     auto r = read_versions_in_txn(held, principals);
+    std::vector<HumanRoot> roots;
     if (!r) {
-        spdlog::warn("AccountPersonStore::resolve_on: read failed ({}); answering unresolved",
-                     r.error());
-        return unresolved_all(principals);
+        log_degraded("resolve_on", r.error());
+        roots = unresolved_all(principals);
+    } else {
+        roots = std::move(*r);
     }
-    return std::move(*r);
+    count_unresolved(roots);
+    return roots;
+}
+
+void AccountPersonStore::set_metrics(yuzu::MetricsRegistry* metrics) {
+    metrics_ = metrics;
+    if (metrics_ == nullptr)
+        return;
+    metrics_->describe(kUnresolvedMetric,
+                       "Person-mapping roots the resolver answered unresolved, by reason "
+                       "(read_failed: the mapping store could not be read, transient; "
+                       "ambiguous_link, too_many_splits, name_invalid: permanent). Every "
+                       "four-eyes decision that meets one is refused or, for a reject through a "
+                       "permanent cause, noted.",
+                       "counter");
+    for (const auto cause : kUnresolvedReasons)
+        metrics_->counter(kUnresolvedMetric, {{"reason", std::string(unresolved_cause_name(cause))}});
+    metrics_->describe(kWriteMetric,
+                       "Account-to-person mapping writes (the set and clear calls of REST and "
+                       "MCP) by op and result: changed, unchanged (a no-op), invalid_principal, "
+                       "invalid_person, store_unavailable (the outcome is unknown), audit_failed "
+                       "(nothing changed).",
+                       "counter");
+    for (const auto op : kWriteOps)
+        for (const auto result : kWriteResults)
+            metrics_->counter(kWriteMetric,
+                              {{"op", std::string(op)}, {"result", std::string(result)}});
+}
+
+void AccountPersonStore::count_unresolved(const std::vector<HumanRoot>& roots) const {
+    if (metrics_ == nullptr)
+        return;
+    for (const auto& r : roots) {
+        if (r.kind != HumanRootKind::kUnresolved)
+            continue;
+        // A default-constructed unresolved root (cause kNone) reads as transient (human_root.hpp).
+        const auto cause = r.cause == UnresolvedCause::kNone ? UnresolvedCause::kReadFailed : r.cause;
+        metrics_->counter(kUnresolvedMetric, {{"reason", std::string(unresolved_cause_name(cause))}})
+            .increment();
+    }
+}
+
+void AccountPersonStore::count_write(
+    std::string_view op, const std::expected<MappingWriteOutcome, MappingWriteError>& result) const {
+    if (metrics_ == nullptr)
+        return;
+    const std::string_view name = result ? (result->changed ? "changed" : "unchanged")
+                                         : mapping_write_error_name(result.error());
+    metrics_->counter(kWriteMetric, {{"op", std::string(op)}, {"result", std::string(name)}})
+        .increment();
 }
 
 std::expected<std::vector<HumanRoot>, std::string>
@@ -637,14 +728,19 @@ AccountPersonStore::read_versions_in_txn(PGconn* conn,
 std::expected<MappingWriteOutcome, MappingWriteError>
 AccountPersonStore::set_person(const std::string& principal, const std::string& person_id,
                                const AuditEvent& audit_template) {
-    if (!is_valid_person_id(person_id))
-        return std::unexpected(MappingWriteError::kInvalidPerson);
-    return write_person(principal, person_id, audit_template);
+    const auto result = is_valid_person_id(person_id)
+                            ? write_person(principal, person_id, audit_template)
+                            : std::expected<MappingWriteOutcome, MappingWriteError>(
+                                  std::unexpected(MappingWriteError::kInvalidPerson));
+    count_write("set", result);
+    return result;
 }
 
 std::expected<MappingWriteOutcome, MappingWriteError>
 AccountPersonStore::clear_person(const std::string& principal, const AuditEvent& audit_template) {
-    return write_person(principal, std::nullopt, audit_template);
+    const auto result = write_person(principal, std::nullopt, audit_template);
+    count_write("clear", result);
+    return result;
 }
 
 std::expected<MappingWriteOutcome, MappingWriteError>
@@ -740,8 +836,15 @@ AccountPersonStore::write_person(const std::string& principal,
     if (!committed) {
         if (audit_failed)
             return std::unexpected(MappingWriteError::kAuditFailed);
-        spdlog::warn("AccountPersonStore: mapping write failed ({})",
-                     error.empty() ? std::string("no connection") : error);
+        if (warn_throttle().should_warn("write"))
+            spdlog::warn("AccountPersonStore: mapping write failed ({}); the outcome is unknown "
+                         "(repeats of this line are logged at most once a minute)",
+                         error.empty() ? std::string("no connection or the COMMIT was not "
+                                                     "acknowledged")
+                                       : error);
+        else
+            spdlog::debug("AccountPersonStore: mapping write failed ({})",
+                          error.empty() ? std::string("no connection") : error);
         return std::unexpected(MappingWriteError::kStoreUnavailable);
     }
     if (out.changed)
@@ -794,8 +897,13 @@ std::optional<AccountPersonList> AccountPersonStore::list(std::size_t limit) con
         return true;
     });
     if (!ok) {
-        spdlog::warn("AccountPersonStore::list: read failed ({})",
-                     error.empty() ? std::string("no connection") : error);
+        if (warn_throttle().should_warn("list"))
+            spdlog::warn("AccountPersonStore::list: read failed ({}) (repeats of this line are "
+                         "logged at most once a minute)",
+                         error.empty() ? std::string("no connection") : error);
+        else
+            spdlog::debug("AccountPersonStore::list: read failed ({})",
+                          error.empty() ? std::string("no connection") : error);
         return std::nullopt;
     }
     return result;

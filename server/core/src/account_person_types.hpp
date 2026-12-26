@@ -1,11 +1,14 @@
 #pragma once
 
 /// @file account_person_types.hpp
-/// The store-free half of the account-to-person mapping (four-eyes P3): the write outcome and
-/// error, the list entry, the limits, and the JSON views both transports answer with. The REST
-/// routes (account_person_routes.cpp) and the MCP tools (mcp_tools_account_person.cpp) include
-/// this header and never the store's, so a tool file stays free of store and libpq headers; the
-/// store (account_person_store.hpp) includes it and fills these types.
+/// The value types of the account-to-person mapping (four-eyes P3): the write outcome and error,
+/// the list entry, the limits, and the JSON views both transports answer with. The REST routes
+/// (account_person_routes.cpp) and the MCP tools (the three `*_account_person*` tools in
+/// mcp_server.cpp) answer with these views. This header includes only human_root.hpp (pure
+/// decision code) and nlohmann::json, so it pulls in no libpq or store header; the two functions
+/// it declares (`is_valid_person_id`, `is_mappable_principal`) are defined in
+/// account_person_store.cpp. Both transports also include the store's header
+/// (account_person_store.hpp), which includes this one and fills these types.
 
 #include <cstddef>
 #include <cstdint>
@@ -19,7 +22,8 @@
 
 namespace yuzu::server {
 
-/// Longest person id, in bytes. Person ids are `[A-Za-z0-9._@+:-]`, 1 to this many bytes.
+/// Longest person id, in bytes. Person ids are `[A-Za-z0-9._@+:-]`, 1 to this many bytes, and are
+/// compared byte for byte: `Alice` and `alice` are two different persons (nothing folds case).
 inline constexpr std::size_t kMaxPersonIdBytes = 128;
 
 /// Whether `person_id` is a valid hand-set person id (see `kMaxPersonIdBytes`). A SCIM link's
@@ -35,7 +39,10 @@ inline constexpr std::size_t kMaxPersonIdBytes = 128;
 enum class MappingWriteError : std::uint8_t {
     kInvalidPrincipal,
     kInvalidPerson,
-    kStoreUnavailable, ///< closed store, no connection, a statement failed or timed out
+    /// A closed store, no connection, a statement that failed or timed out, or a COMMIT that
+    /// was not acknowledged. The outcome of a write is UNKNOWN: a COMMIT whose answer was lost
+    /// may have taken effect, and the store cannot tell that from a failure before it.
+    kStoreUnavailable,
     kAuditFailed,      ///< the audit row could not be written: nothing changed
 };
 
@@ -51,6 +58,18 @@ enum class MappingWriteError : std::uint8_t {
         return "audit_failed";
     }
     return "store_unavailable";
+}
+
+/// The detail of the `denied` or `failure` audit row of a refused write, the same on REST and MCP:
+/// `refused: <token>`, and ` outcome_unknown=true` after `store_unavailable` (the change may have
+/// landed, see `MappingWriteError::kStoreUnavailable`), so a reader of the row never takes the
+/// failure for "nothing changed".
+[[nodiscard]] inline std::string mapping_write_refusal_detail(MappingWriteError e) {
+    std::string out = "refused: ";
+    out += mapping_write_error_name(e);
+    if (e == MappingWriteError::kStoreUnavailable)
+        out += " outcome_unknown=true";
+    return out;
 }
 
 struct MappingWriteOutcome {

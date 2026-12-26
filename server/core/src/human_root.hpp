@@ -6,8 +6,10 @@
 ///
 /// THE ONE QUESTION. "Is this reviewer the same human as that principal?" is answered here and
 /// nowhere else: `ApprovalManager::approve` (the submitter check and the excluded-roots check),
-/// the redemption integrity re-check, and the Approvals page's Approve and Reject buttons all go
-/// through `compare_human_roots` on roots this resolver produced.
+/// the redemption integrity re-check, the continuation cover (`ApprovalManager::covers_continuation`,
+/// which also keeps a cheap raw `reviewed_by <> submitted_by` test in its SQL that can only refuse
+/// more), and the Approvals page's Approve and Reject buttons all go through
+/// `compare_human_roots` on roots this resolver produced.
 ///
 /// THE RULE (`compare_human_roots`), in this order:
 ///   1. byte-for-byte equal names are the same human (kSame);

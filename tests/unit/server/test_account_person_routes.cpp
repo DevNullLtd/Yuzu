@@ -27,6 +27,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -465,4 +466,253 @@ TEST_CASE("account person MCP twins: an unwired store is an internal error, neve
     const auto list = mcp_body(fx.h.mcp_call_tool("list_account_persons", json::object()));
     REQUIRE(list.contains("error"));
     CHECK(list["error"]["code"] == mcp::kInternalError);
+}
+
+// ── Four-eyes P3 fix round 2: the MCP gating cases and the fault texts ───────────────────────────
+
+namespace {
+
+void wire_mcp(Fx& fx) {
+    fx.h.mcp.set_account_person_store(&*fx.people, [](const httplib::Request&, const auth::Session& s,
+                                                       const std::string& role,
+                                                       const std::string& action,
+                                                       const std::string& result,
+                                                       const std::string& type,
+                                                       const std::string& target) {
+        AuditEvent ev;
+        ev.principal = s.username;
+        ev.principal_role = role;
+        ev.action = action;
+        ev.result = result;
+        ev.target_type = type;
+        ev.target_id = target;
+        return ev;
+    });
+}
+
+int error_code_of(const json& body) {
+    REQUIRE(body.contains("error"));
+    return body["error"]["code"].get<int>();
+}
+
+void rename_audit_table(Fx& fx, const char* from, const char* to) {
+    auto lease = fx.h.auth_db.pool().acquire();
+    REQUIRE(lease);
+    auto r = pg::exec_params(lease.get(),
+                             (std::string("ALTER TABLE audit_store.") + from + " RENAME TO " + to).c_str(),
+                             std::vector<std::string>{});
+    REQUIRE(r.ok());
+}
+
+void rename_mapping_table(Fx& fx, const char* from, const char* to) {
+    auto lease = fx.h.auth_db.pool().acquire();
+    REQUIRE(lease);
+    auto r = pg::exec_params(
+        lease.get(),
+        (std::string("ALTER TABLE account_person_store.") + from + " RENAME TO " + to).c_str(),
+        std::vector<std::string>{});
+    REQUIRE(r.ok());
+}
+
+} // namespace
+
+TEST_CASE("account person MCP twins: a supervised write needs an approval ticket and a read-only "
+          "tier is refused",
+          "[server][mcp][account_person][pg]") {
+    for (const bool rbac_on : {false, true}) {
+        INFO("rbac_on=" << rbac_on);
+        Fx fx;
+        wire_mcp(fx);
+        fx.h.make_caller_admin(rbac_on);
+        // No ticket: the gate answers approval_required and the handler never runs.
+        const auto bare = mcp_body(fx.h.mcp_call_tool(
+            "set_account_person", json{{"principal", "alice"}, {"person_id", "p-alice"}}));
+        INFO(bare.dump());
+        CHECK(error_code_of(bare) == mcp::kApprovalRequired);
+        CHECK(fx.root("alice").kind == HumanRootKind::kUnmapped);
+        const auto bare_clear =
+            mcp_body(fx.h.mcp_call_tool("clear_account_person", json{{"principal", "alice"}}));
+        CHECK(error_code_of(bare_clear) == mcp::kApprovalRequired);
+        CHECK(mcp_tool_rows(fx, AccountPersonStore::kSetAction) == 0);
+
+        // A read-only token is refused before any ticket and writes nothing.
+        fx.h.session_mcp_tier = "readonly";
+        const auto ro = mcp_body(fx.h.mcp_call_tool(
+            "set_account_person", json{{"principal", "alice"}, {"person_id", "p-alice"}}));
+        INFO(ro.dump());
+        REQUIRE(ro.contains("error"));
+        CHECK(error_code_of(ro) != mcp::kApprovalRequired);
+        CHECK(fx.root("alice").kind == HumanRootKind::kUnmapped);
+        // ... and may still read: the list is a Security:Read pair.
+        const auto list = mcp_result(fx.h.mcp_call_tool("list_account_persons", json::object()));
+        INFO(list.dump());
+        CHECK(list.is_object());
+    }
+}
+
+TEST_CASE("account person MCP twins: strict arguments and the list limit are caller errors",
+          "[server][mcp][account_person][pg]") {
+    Fx fx;
+    wire_mcp(fx);
+    fx.h.make_caller_admin(false);
+    for (const auto& args : {json{{"principal", "alice"}},                                  // set: no person_id
+                             json{{"principal", "alice"}, {"person_id", 7}},               // not a string
+                             json{{"principal", "alice"}, {"person_id", "p"}, {"x", 1}},  // unknown key
+                             json{{"person_id", "p"}}}) {                                  // no principal
+        INFO(args.dump());
+        const auto r = mcp_body(fx.h.mcp_call_tool("set_account_person", args));
+        INFO(r.dump());
+        REQUIRE(r.contains("error"));
+        CHECK(error_code_of(r) == mcp::kInvalidParams);
+        CHECK(fx.root("alice").kind == HumanRootKind::kUnmapped);
+    }
+    for (const auto& args : {json{{"principal", "alice"}, {"extra", true}}, json::object()}) {
+        INFO(args.dump());
+        const auto r = mcp_body(fx.h.mcp_call_tool("clear_account_person", args));
+        REQUIRE(r.contains("error"));
+        CHECK(error_code_of(r) == mcp::kInvalidParams);
+    }
+    for (const auto& args : {json{{"limit", 0}}, json{{"limit", 1001}}, json{{"limit", "5"}},
+                             json{{"limit", 1.5}}, json{{"offset", 1}}}) {
+        INFO(args.dump());
+        const auto r = mcp_body(fx.h.mcp_call_tool("list_account_persons", args));
+        REQUIRE(r.contains("error"));
+        CHECK(error_code_of(r) == mcp::kInvalidParams);
+    }
+    // A valid limit is honoured.
+    REQUIRE(fx.people->set_person("a1", "p1", AuditEvent{}).has_value());
+    REQUIRE(fx.people->set_person("a2", "p2", AuditEvent{}).has_value());
+    const auto one = mcp_result(fx.h.mcp_call_tool("list_account_persons", json{{"limit", 1}}));
+    REQUIRE(one.is_object());
+    CHECK(one["count"] == 1);
+    CHECK(one["truncated"] == true);
+}
+
+TEST_CASE("account person MCP twins: a refused audit row and a store fault have different texts",
+          "[server][mcp][account_person][pg]") {
+    Fx fx;
+    wire_mcp(fx);
+    fx.h.make_caller_admin(false);
+    const json args{{"principal", "alice"}, {"person_id", "p-alice"}};
+
+    SECTION("the in-transaction audit row cannot be written: certain, nothing changed") {
+        const std::string ticket = fx.h.mcp_mint_and_approve("set_account_person", args);
+        rename_audit_table(fx, "audit_events", "audit_events_gone");
+        json recall = args;
+        recall["approval_id"] = ticket;
+        const auto r = mcp_body(fx.h.mcp_call_tool("set_account_person", recall));
+        rename_audit_table(fx, "audit_events_gone", "audit_events");
+        INFO(r.dump());
+        REQUIRE(r.contains("error"));
+        CHECK(error_code_of(r) == mcp::kInternalError);
+        const auto text = r.dump();
+        CHECK(text.find("audit log unavailable; nothing was changed") != std::string::npos);
+        CHECK(text.find("new approval is needed") != std::string::npos);
+        CHECK(text.find("retry_after_ms") != std::string::npos);
+        CHECK(fx.root("alice").kind == HumanRootKind::kUnmapped);
+        // The ticket was spent by the gate: the same recall does not run the tool again.
+        const auto again = mcp_body(fx.h.mcp_call_tool("set_account_person", recall));
+        CHECK(again.contains("error"));
+        CHECK(fx.root("alice").kind == HumanRootKind::kUnmapped);
+    }
+    SECTION("the mapping store is down: the outcome is unknown and the text says so") {
+        const std::string ticket = fx.h.mcp_mint_and_approve("set_account_person", args);
+        rename_mapping_table(fx, "principal_version", "pv_gone");
+        json recall = args;
+        recall["approval_id"] = ticket;
+        const auto r = mcp_body(fx.h.mcp_call_tool("set_account_person", recall));
+        rename_mapping_table(fx, "pv_gone", "principal_version");
+        INFO(r.dump());
+        REQUIRE(r.contains("error"));
+        CHECK(error_code_of(r) == mcp::kInternalError);
+        const auto text = r.dump();
+        CHECK(text.find("may or may not have been applied") != std::string::npos);
+        CHECK(text.find("nothing was changed") == std::string::npos);
+        CHECK(text.find("read list_account_persons to confirm") != std::string::npos);
+        CHECK(text.find("new approval is needed") != std::string::npos);
+        CHECK(text.find("retry_after_ms") != std::string::npos);
+    }
+    SECTION("an invalid principal and an invalid person are terminal caller errors") {
+        // A principal no mapping can hold passes the schema, so it reaches the handler (after an
+        // approval); a person id off the schema pattern is refused before any ticket is minted.
+        const auto bad_principal = mcp_body(fx.h.mcp_call_tool_approved(
+            "set_account_person", json{{"principal", "engine:x"}, {"person_id", "p"}}));
+        CHECK(error_code_of(bad_principal) == mcp::kInvalidParams);
+        const auto bad_person = mcp_body(fx.h.mcp_call_tool(
+            "set_account_person", json{{"principal", "alice"}, {"person_id", "has space"}}));
+        CHECK(error_code_of(bad_person) == mcp::kInvalidParams);
+        CHECK(fx.root("alice").kind == HumanRootKind::kUnmapped);
+    }
+}
+
+TEST_CASE("account person MCP twins: the list is still returned, and says so, when its audit row "
+          "does not persist; a degraded store is retryable",
+          "[server][mcp][account_person][pg]") {
+    Fx fx;
+    wire_mcp(fx);
+    fx.h.make_caller_admin(false);
+    REQUIRE(fx.people->set_person("alice", "p-alice", AuditEvent{}).has_value());
+
+    SECTION("audit_persisted false") {
+        fx.h.audit_fail_result = "success";
+        const auto list = mcp_result(fx.h.mcp_call_tool("list_account_persons", json::object()));
+        INFO(list.dump());
+        REQUIRE(list.is_object());
+        CHECK(list["audit_persisted"] == false);
+        CHECK(list["count"] == 1);
+    }
+    SECTION("the audit row persists: no audit_persisted key") {
+        const auto list = mcp_result(fx.h.mcp_call_tool("list_account_persons", json::object()));
+        REQUIRE(list.is_object());
+        CHECK_FALSE(list.contains("audit_persisted"));
+    }
+    SECTION("an unreadable mapping is an internal error with a retry hint, never an empty list") {
+        rename_mapping_table(fx, "principal_version", "pv_gone");
+        const auto r = mcp_body(fx.h.mcp_call_tool("list_account_persons", json::object()));
+        rename_mapping_table(fx, "pv_gone", "principal_version");
+        REQUIRE(r.contains("error"));
+        CHECK(error_code_of(r) == mcp::kInternalError);
+        CHECK(r.dump().find("retry_after_ms") != std::string::npos);
+    }
+}
+
+TEST_CASE("account person MCP twins: the tool metadata is honest about the contract",
+          "[server][mcp][account_person][pg]") {
+    Fx fx;
+    wire_mcp(fx);
+    fx.h.make_caller_admin(false);
+    const auto listing = mcp_body(fx.h.mcp_call(
+        json{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/list"}, {"params", json::object()}}
+            .dump()));
+    REQUIRE(listing.contains("result"));
+    std::map<std::string, json> tools;
+    for (const auto& t : listing["result"]["tools"])
+        tools[t["name"].get<std::string>()] = t;
+    for (const char* name : {"list_account_persons", "set_account_person", "clear_account_person"}) {
+        INFO(name);
+        REQUIRE(tools.count(name) == 1);
+        const auto& t = tools.at(name);
+        const auto d = t["description"].get<std::string>();
+        CHECK(d.size() > 400);
+        CHECK((d.find("byte for byte") != std::string::npos ||
+               std::string(name) == "clear_account_person"));
+        CHECK(d.find("Administrator only") != std::string::npos);
+        CHECK(t["inputSchema"]["additionalProperties"] == false);
+        REQUIRE(t.contains("outputSchema"));
+        CHECK(t["outputSchema"]["properties"].is_object());
+    }
+    CHECK(tools.at("list_account_persons")["annotations"]["readOnlyHint"] == true);
+    CHECK(tools.at("set_account_person")["annotations"]["destructiveHint"] == true);
+    CHECK(tools.at("clear_account_person")["annotations"]["destructiveHint"] == true);
+    // The principal bound is the one the code enforces (is_valid_principal caps it at 255).
+    CHECK(tools.at("set_account_person")["inputSchema"]["properties"]["principal"]["maxLength"] == 255);
+    CHECK(tools.at("clear_account_person")["inputSchema"]["properties"]["principal"]["maxLength"] ==
+          255);
+    // The list item carries shadowed, and the write result types the root.
+    CHECK(tools.at("list_account_persons")["outputSchema"]["properties"]["accounts"]["items"]
+              ["properties"].contains("shadowed"));
+    CHECK(tools.at("set_account_person")["outputSchema"]["properties"]["root"]["properties"]
+              .contains("kind"));
+    CHECK(tools.at("set_account_person")["description"].get<std::string>().find("Alice and alice") !=
+          std::string::npos);
 }

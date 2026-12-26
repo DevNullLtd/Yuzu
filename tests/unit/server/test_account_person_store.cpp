@@ -24,6 +24,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 
+#include <yuzu/metrics.hpp>
+
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -585,6 +587,7 @@ TEST_CASE("account_person: the connection-taking read runs on a size-1 pool and 
     REQUIRE(writer_store.is_open());
 
     std::thread writer;
+    bool writer_was_waiting = false;
     const bool ok = fx.pool.with_txn_for(5s, [&](PGconn* c) {
         auto r = fx.store->read_versions_in_txn(c, names);
         REQUIRE(r.has_value());
@@ -594,7 +597,19 @@ TEST_CASE("account_person: the connection-taking read runs on a size-1 pool and 
             writer_before_release = !released.load();
             writer_done = w.has_value();
         });
-        std::this_thread::sleep_for(400ms);
+        // Wait until the database itself reports a backend blocked on a lock (the writer, waiting
+        // on the reader's FOR SHARE row lock), not for a guessed time: the check below then
+        // proves the writer was held back BY THE LOCK. Bounded at 10 s so a regression fails
+        // instead of hanging.
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (scalar(other, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = "
+                              "'Lock' AND datname = current_database()") != "0") {
+                writer_was_waiting = true;
+                break;
+            }
+            std::this_thread::sleep_for(10ms);
+        }
         released = true;
         return true;
     });
@@ -605,6 +620,7 @@ TEST_CASE("account_person: the connection-taking read runs on a size-1 pool and 
     CHECK(roots[0].kind == HumanRootKind::kUnmapped);
     CHECK(roots[1].person_id == "p1");
     CHECK(roots[2].kind == HumanRootKind::kNoPerson);
+    CHECK(writer_was_waiting);
     CHECK(writer_done);
     CHECK_FALSE(writer_before_release);
     CHECK(fx.root("alice").person_id == "p2");
@@ -931,4 +947,299 @@ TEST_CASE("account_person: an ambiguous name or an invalid name is permanent, a 
     CHECK(roots[3].cause == UnresolvedCause::kTooManySplits);
     CHECK(same_human_root(*fx.store, "kim", "oidc:a#b#c") == RootMatch::kUnknown);
     CHECK(same_human_root(*fx.store, "kim", huge) == RootMatch::kUndecidable);
+}
+
+// ── Four-eyes P3 fix round 2 ────────────────────────────────────────────────
+
+TEST_CASE("account_person: a refused audit row rolls the mapping change back (set and clear)",
+          "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx(db.dsn());
+    yuzu::MetricsRegistry metrics;
+    fx.store->set_metrics(&metrics);
+    REQUIRE(fx.store->set_person("alice", "p-old", admin_template()).has_value());
+    const auto before = fx.root("alice");
+    REQUIRE(before.person_id == "p-old");
+    const std::string seq_before =
+        scalar(fx.pool, "SELECT last_value FROM account_person_store.mapping_version_seq");
+    REQUIRE(audit_rows(fx.pool, "account_person.set") == 1);
+
+    // The audit table is gone for the duration: the in-transaction audit INSERT fails, so the
+    // whole write must roll back (the mapping row, the version row and the history).
+    exec(fx.pool, "ALTER TABLE audit_store.audit_events RENAME TO audit_events_gone");
+    auto set = fx.store->set_person("alice", "p-new", admin_template());
+    auto cleared = fx.store->clear_person("alice", admin_template());
+    auto fresh = fx.store->set_person("bob", "p-bob", admin_template());
+    exec(fx.pool, "ALTER TABLE audit_store.audit_events_gone RENAME TO audit_events");
+
+    REQUIRE_FALSE(set.has_value());
+    CHECK(set.error() == MappingWriteError::kAuditFailed);
+    REQUIRE_FALSE(cleared.has_value());
+    CHECK(cleared.error() == MappingWriteError::kAuditFailed);
+    REQUIRE_FALSE(fresh.has_value());
+    CHECK(fresh.error() == MappingWriteError::kAuditFailed);
+
+    const auto after = fx.root("alice");
+    CHECK(after.person_id == "p-old");
+    CHECK(after.version == before.version);
+    CHECK(fx.root("bob").kind == HumanRootKind::kUnmapped);
+    CHECK(fx.root("bob").version == 0);
+    CHECK(audit_rows(fx.pool, "account_person.set") == 1);
+    CHECK(audit_rows(fx.pool, "account_person.cleared") == 0);
+    // A rolled-back write leaves no placeholder row for a principal it never mapped.
+    CHECK(scalar(fx.pool, "SELECT count(*) FROM account_person_store.principal_version "
+                          "WHERE principal = 'bob'") == "0");
+    // (A sequence value drawn by a rolled-back transaction is never returned, so it is not
+    // asserted: only the rows are.)
+    (void)seq_before;
+
+    CHECK(metrics.counter(AccountPersonStore::kWriteMetric,
+                          {{"op", "set"}, {"result", "audit_failed"}}).value() == 2.0);
+    CHECK(metrics.counter(AccountPersonStore::kWriteMetric,
+                          {{"op", "clear"}, {"result", "audit_failed"}}).value() == 1.0);
+
+    // And the store is not stuck: the same write goes through once the audit table is back.
+    auto ok = fx.store->set_person("alice", "p-new", admin_template());
+    REQUIRE(ok.has_value());
+    CHECK(ok->changed);
+    CHECK(fx.root("alice").person_id == "p-new");
+}
+
+TEST_CASE("account_person: a repeat of a write that already landed changes nothing",
+          "[account_person][pg]") {
+    // The recovery a caller is told to follow after an unknown outcome (a lost COMMIT answer):
+    // read, then repeat. The repeat of a write that did land is a no-op with no second audit row.
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx(db.dsn());
+    auto first = fx.store->set_person("alice", "p1", admin_template());
+    REQUIRE(first.has_value());
+    CHECK(first->changed);
+    auto repeat = fx.store->set_person("alice", "p1", admin_template());
+    REQUIRE(repeat.has_value());
+    CHECK_FALSE(repeat->changed);
+    CHECK(repeat->manual_version == first->manual_version);
+    CHECK(audit_rows(fx.pool, "account_person.set") == 1);
+    auto clear_first = fx.store->clear_person("alice", admin_template());
+    REQUIRE(clear_first.has_value());
+    auto clear_repeat = fx.store->clear_person("alice", admin_template());
+    REQUIRE(clear_repeat.has_value());
+    CHECK_FALSE(clear_repeat->changed);
+    CHECK(audit_rows(fx.pool, "account_person.cleared") == 1);
+    // A failure that cannot tell whether COMMIT happened is a store fault, never an audit fault.
+    exec(fx.pool, "ALTER TABLE account_person_store.principal_version RENAME TO pv_gone");
+    auto down = fx.store->set_person("bob", "p2", admin_template());
+    REQUIRE_FALSE(down.has_value());
+    CHECK(down.error() == MappingWriteError::kStoreUnavailable);
+    CHECK(mapping_write_refusal_detail(down.error()) ==
+          "refused: store_unavailable outcome_unknown=true");
+    CHECK(mapping_write_refusal_detail(MappingWriteError::kAuditFailed) ==
+          "refused: audit_failed");
+}
+
+TEST_CASE("account_person: the audit detail of a set and a clear row has one grammar",
+          "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx(db.dsn());
+    REQUIRE(fx.store->set_person("alice", "p1", admin_template()).has_value());
+    REQUIRE(fx.store->set_person("alice", "p2", admin_template()).has_value());
+    REQUIRE(fx.store->clear_person("alice", admin_template()).has_value());
+    const auto detail = [&](const char* action, const char* nth) {
+        return scalar(fx.pool, std::string("SELECT detail FROM audit_store.audit_events WHERE "
+                                           "action = '") + action +
+                                   "' ORDER BY id OFFSET " + nth + " LIMIT 1");
+    };
+    // Tokens: person previous manual_version effective_person effective_source effective_version,
+    // single-space separated, in that order.
+    const auto shape = [](const std::string& d) {
+        std::vector<std::string> keys;
+        std::size_t pos = 0;
+        while (pos < d.size()) {
+            const auto sp = d.find(' ', pos);
+            const auto tok = d.substr(pos, sp == std::string::npos ? sp : sp - pos);
+            keys.push_back(tok.substr(0, tok.find('=')));
+            if (sp == std::string::npos)
+                break;
+            pos = sp + 1;
+        }
+        return keys;
+    };
+    const std::vector<std::string> keys{"person",           "previous",
+                                        "manual_version",   "effective_person",
+                                        "effective_source", "effective_version"};
+    const auto d1 = detail("account_person.set", "0");
+    const auto d2 = detail("account_person.set", "1");
+    const auto d3 = detail("account_person.cleared", "0");
+    CHECK(shape(d1) == keys);
+    CHECK(shape(d2) == keys);
+    CHECK(shape(d3) == keys);
+    CHECK(d1.starts_with("person=p1 previous="));
+    CHECK(d2.starts_with("person=p2 previous=p1 manual_version="));
+    CHECK(d2.find(" effective_person=p2 effective_source=hand_set effective_version=") !=
+          std::string::npos);
+    CHECK(d3.find("previous=p2 ") != std::string::npos);
+    CHECK(d3.find(" effective_source=none ") != std::string::npos);
+    CHECK(scalar(fx.pool, "SELECT target_type || '|' || target_id FROM audit_store.audit_events "
+                          "WHERE action = 'account_person.set' ORDER BY id LIMIT 1") ==
+          "AccountPerson|alice");
+}
+
+TEST_CASE("account_person: refusal and degrade counters", "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx(db.dsn());
+    yuzu::MetricsRegistry metrics;
+    fx.store->set_metrics(&metrics);
+    const auto unresolved = [&](const char* reason) {
+        return metrics.counter(AccountPersonStore::kUnresolvedMetric, {{"reason", reason}})
+            .value();
+    };
+    const auto writes = [&](const char* op, const char* result) {
+        return metrics.counter(AccountPersonStore::kWriteMetric,
+                               {{"op", op}, {"result", result}})
+            .value();
+    };
+    // Every pre-seeded series reads 0 before anything happened.
+    CHECK(unresolved("read_failed") == 0.0);
+    CHECK(unresolved("ambiguous_link") == 0.0);
+    CHECK(writes("set", "changed") == 0.0);
+
+    CHECK(fx.store->set_person("alice", "p1", admin_template()).has_value());
+    CHECK(fx.store->set_person("alice", "p1", admin_template()).has_value());
+    CHECK(fx.store->clear_person("alice", admin_template()).has_value());
+    CHECK_FALSE(fx.store->set_person("alice", "bad id", admin_template()).has_value());
+    CHECK_FALSE(fx.store->clear_person("engine:e", admin_template()).has_value());
+    CHECK(writes("set", "changed") == 1.0);
+    CHECK(writes("set", "unchanged") == 1.0);
+    CHECK(writes("clear", "changed") == 1.0);
+    CHECK(writes("set", "invalid_person") == 1.0);
+    CHECK(writes("clear", "invalid_principal") == 1.0);
+
+    const std::string a = fx.scim_id("amb-a");
+    const std::string b = fx.scim_id("amb-b");
+    REQUIRE(fx.scim.upsert_link("i#j", "k", a));
+    REQUIRE(fx.scim.upsert_link("i", "j#k", b));
+    CHECK(fx.root("oidc:i#j#k").kind == HumanRootKind::kUnresolved);
+    CHECK(unresolved("ambiguous_link") == 1.0);
+    CHECK(unresolved("read_failed") == 0.0);
+
+    exec(fx.pool, "ALTER TABLE account_person_store.principal_version RENAME TO pv_gone");
+    CHECK(fx.root("kim").kind == HumanRootKind::kUnresolved);
+    CHECK(unresolved("read_failed") == 1.0);
+    auto down = fx.store->set_person("kim", "p", admin_template());
+    REQUIRE_FALSE(down.has_value());
+    CHECK(writes("set", "store_unavailable") == 1.0);
+    // A held-connection read counts the same way.
+    const std::string names[] = {"kim", "lee"};
+    auto lease = fx.pool.acquire();
+    REQUIRE(lease);
+    const auto roots = fx.store->resolve_on(lease.get(), names);
+    CHECK(roots.size() == 2);
+    CHECK(unresolved("read_failed") >= 3.0);
+}
+
+TEST_CASE("account_person: SAML links version, record history and survive a re-login",
+          "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx(db.dsn());
+    const std::string erin = fx.scim_id("saml-erin");
+    const std::string fay = fx.scim_id("saml-fay");
+    const std::string p = "saml:urn:idp:x#erin@example.com";
+    const auto gt = std::string(">");
+
+    // insert
+    REQUIRE(fx.scim.upsert_saml_link("urn:idp:x", "erin@example.com", erin));
+    CHECK(history_of(fx.pool, p) == "insert:-" + gt + erin);
+    const auto v_insert = fx.root(p).version;
+    CHECK(v_insert > 0);
+    // a re-login (same resource): no row, no version
+    REQUIRE(fx.scim.upsert_saml_link("urn:idp:x", "erin@example.com", erin));
+    CHECK(history_of(fx.pool, p) == "insert:-" + gt + erin);
+    CHECK(fx.root(p).version == v_insert);
+    // relink to another resource: one row with both ids at a higher version
+    REQUIRE(fx.scim.upsert_saml_link("urn:idp:x", "erin@example.com", fay));
+    CHECK(history_of(fx.pool, p) == "insert:-" + gt + erin + ";update:" + erin + gt + fay);
+    CHECK(fx.root(p).version > v_insert);
+    CHECK(fx.root(p).person_id == scim_person_id(fay));
+    // a row moved to another identity: old (id, -), new (-, id)
+    exec(fx.pool, "UPDATE scim_store.saml_identity_links SET name_id = 'fay@example.com' "
+                  "WHERE name_id = 'erin@example.com'");
+    CHECK(history_of(fx.pool, p) ==
+          "insert:-" + gt + erin + ";update:" + erin + gt + fay + ";update:" + fay + gt + "-");
+    CHECK(history_of(fx.pool, "saml:urn:idp:x#fay@example.com") == "update:-" + gt + fay);
+    // delete
+    exec(fx.pool, "DELETE FROM scim_store.saml_identity_links");
+    CHECK(history_of(fx.pool, "saml:urn:idp:x#fay@example.com") ==
+          "update:-" + gt + fay + ";delete:" + fay + gt + "-");
+    CHECK(fx.root("saml:urn:idp:x#fay@example.com").kind == HumanRootKind::kUnmapped);
+    // The OIDC principal space is untouched by every SAML change.
+    CHECK(scalar(fx.pool, "SELECT count(*) FROM account_person_store.link_change_history WHERE "
+                          "principal LIKE 'oidc:%'") == "0");
+}
+
+TEST_CASE("account_person: a SAML TRUNCATE writes one history row per SAML principal only",
+          "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx(db.dsn());
+    const std::string a = fx.scim_id("st-a");
+    REQUIRE(fx.scim.upsert_saml_link("urn:idp:x", "one@example.com", a));
+    REQUIRE(fx.scim.upsert_saml_link("urn:idp:x", "two@example.com", a));
+    REQUIRE(fx.scim.upsert_link("https://idp", "o1", a));
+    exec(fx.pool, "TRUNCATE scim_store.saml_identity_links");
+    CHECK(scalar(fx.pool, "SELECT count(*) FROM account_person_store.link_change_history "
+                          "WHERE op = 'truncate'") == "2");
+    CHECK(scalar(fx.pool, "SELECT count(*) FROM account_person_store.link_change_history "
+                          "WHERE op = 'truncate' AND principal NOT LIKE 'saml:%'") == "0");
+    CHECK(scalar(fx.pool, "SELECT count(DISTINCT version) FROM "
+                          "account_person_store.link_change_history WHERE op = 'truncate'") == "1");
+    CHECK(history_of(fx.pool, "saml:urn:idp:x#one@example.com") ==
+          "insert:-" + std::string(">") + a + ";truncate:->-");
+    CHECK(history_of(fx.pool, "oidc:https://idp#o1") == "insert:-" + std::string(">") + a);
+    CHECK(fx.root("saml:urn:idp:x#one@example.com").kind == HumanRootKind::kUnmapped);
+}
+
+TEST_CASE("account_person: a SAML link present when the store first opens is in the history",
+          "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ScimStore scim{pool};
+    AuditStore audit{pool};
+    REQUIRE(scim.is_open());
+    auto r = scim.create_resource("early-saml");
+    REQUIRE(r.has_value());
+    REQUIRE(scim.upsert_saml_link("urn:idp:early", "early@example.com", r->scim_id));
+    AccountPersonStore store(pool, &audit);
+    REQUIRE(store.is_open());
+    CHECK(history_of(pool, "saml:urn:idp:early#early@example.com") ==
+          "insert:-" + std::string(">") + r->scim_id);
+    const std::string names[] = {"saml:urn:idp:early#early@example.com"};
+    const auto roots = store.resolve(names);
+    REQUIRE(roots.size() == 1);
+    CHECK(roots[0].source == PersonSource::kSamlLink);
+    CHECK(roots[0].version > 0);
+}
+
+TEST_CASE("account_person: a replica-role session still fires the link triggers",
+          "[account_person][pg]") {
+    // ENABLE ALWAYS: a restore or a logical apply (session_replication_role = replica) must
+    // not skip the version bump.
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx(db.dsn());
+    const std::string a = fx.scim_id("rep-a");
+    {
+        auto lease = fx.pool.acquire();
+        REQUIRE(lease);
+        auto set_role = pg::exec_params(lease.get(), "SET session_replication_role = replica",
+                                        std::vector<std::string>{});
+        REQUIRE(set_role.ok());
+        auto ins = pg::exec_params(
+            lease.get(),
+            "INSERT INTO scim_store.identity_links (iss, sub, scim_id, linked_at) VALUES "
+            "('https://idp', 'rep', $1, 1)",
+            std::vector<std::string>{a});
+        REQUIRE(ins.ok());
+        // The lease goes back to the pool: reset the role so no other test sees a replica session.
+        auto reset = pg::exec_params(lease.get(), "SET session_replication_role = origin",
+                                     std::vector<std::string>{});
+        REQUIRE(reset.ok());
+    }
+    CHECK(history_of(fx.pool, "oidc:https://idp#rep") == "insert:-" + std::string(">") + a);
 }
