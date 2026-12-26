@@ -79,7 +79,7 @@ Rows are pipe-delimited, but the row shape is genuinely different per OS, not on
 | `CONSTRAINED` | `PARTIAL` | `subprocess_runner:signaled` | macOS only — the tool was killed by a signal rather than exiting cleanly |
 | `OK` | `PARTIAL` | `subprocess_runner:line_limit` | macOS only — the runner deliberately capped output at its line limit and killed a still-producing child |
 
-These are the plugin's only `set_result_status` calls. On macOS a later tool's status replaces an earlier one's. Every other run leaves the status unset: the agent records `UNDECLARED`, and all three sample captures show `UNDECLARED / UNKNOWN /` for a clean run.
+These are the plugin's only `set_result_status` calls. On macOS the read stops at the first tool that hits its deadline, so that status is the one reported; a failure of the first tool that is not a deadline can be replaced by a later tool's status. Every other run leaves the status unset: the agent records `UNDECLARED`, and all three sample captures show `UNDECLARED / UNKNOWN /` for a clean run.
 
 ### Where the data goes
 
