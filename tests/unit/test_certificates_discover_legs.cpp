@@ -2053,6 +2053,15 @@ TEST_CASE("discover windows plan: one rule turns a location's name listing into 
     REQUIRE(l.status.size() == 1);
     CHECK_FALSE(l.open_stores);
     CHECK(status_line(l.status[0]) == "win:LocalMachine|complete|absent");
+    // error 2 with no name is that same row, and a failure that came with names still opens no store
+    l = listing(names_of(BoundedStatus::Completed, 2, false, {}));
+    REQUIRE(l.status.size() == 1);
+    CHECK_FALSE(l.open_stores);
+    CHECK(status_line(l.status[0]) == "win:LocalMachine|complete|absent");
+    l = listing(names_of(BoundedStatus::Completed, 5, false, {"My", "Root"}));
+    REQUIRE(l.status.size() == 1);
+    CHECK_FALSE(l.open_stores);
+    CHECK(status_line(l.status[0]) == "win:LocalMachine|inaccessible|permission_denied");
     // a cut list names its own partial row beside the stores it did list, and stores are opened even when it lists none
     l = listing(names_of(BoundedStatus::Completed, 0, true, {"My"}));
     REQUIRE(l.status.size() == 1);

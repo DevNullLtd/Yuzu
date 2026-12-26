@@ -464,7 +464,13 @@ TEST_CASE("beside_one_certificate tells one certificate from a file that holds m
 }
 
 TEST_CASE("delete_file_object removes a file that holds that one certificate and nothing else", "[certificates_delete]") {
-    for (const std::string& body : {kReal, "\r\n" + kReal + "\r\n\r\n", kReal.substr(0, kReal.size() - 1) /* no final newline */}) {
+    std::string crlf; // every line of the PEM ends in CR LF, as a file saved on Windows does
+    for (const char c : kReal) {
+        if (c == '\n')
+            crlf += '\r';
+        crlf += c;
+    }
+    for (const std::string& body : {kReal, "\r\n" + kReal + "\r\n\r\n", kReal.substr(0, kReal.size() - 1) /* no final newline */, crlf}) {
         World w;
         w.file = body;
         const auto answer = act_on(w, id_of(kReal));
@@ -1006,6 +1012,86 @@ TEST_CASE("run_delete answers lookup_incomplete for a gap that a later read hid 
         const Call c = run_call(other, {std::move(moved)}, cx::kDeleted);
         REQUIRE(c.rows.size() == 1);
         CHECK(c.rows.front().starts_with("delete|refused|no_deletable_occurrence|"));
+    }
+}
+
+namespace {
+
+/// Two targets that hold the same certificate in two stores, each with an act that records the store it ran for.
+std::vector<cx::DeleteTarget> twin_stores(std::vector<std::string>& acted) {
+    std::vector<cx::DeleteTarget> targets;
+    for (const std::string store : {"store_a", "store_b"}) {
+        Script s;
+        s.chunks = {spec_of({{kId, store, 0}}, true)};
+        targets.push_back(s.target(store));
+        targets.back().act = [&acted, store](const cd::Item&, const std::function<bool()>&) {
+            acted.push_back(store);
+            return cx::kDeleted;
+        };
+    }
+    return targets;
+}
+
+} // namespace
+
+TEST_CASE("run_delete acts on the store the occurrence names and on no other store that holds the same certificate",
+          "[certificates_delete][run]") {
+    for (const std::string store : {"store_a", "store_b"}) {
+        INFO("the occurrence of " << store);
+        std::vector<std::string> acted;
+        cx::DeleteEnv env;
+        env.make_targets = [&] { return twin_stores(acted); };
+        std::vector<std::string> rows;
+        const auto result = cx::run_delete(request_of(occ_of(item_of(kId, store, 0))), env, [&](std::string_view row) { rows.emplace_back(row); });
+        CHECK(result.status == "ok");
+        CHECK(acted == std::vector<std::string>{store}); // exactly one act, for that store
+        REQUIRE(rows.size() == 1);
+    }
+}
+
+TEST_CASE("run_delete reads a status-only place beside whole sources and says so in its counts", "[certificates_delete][run]") {
+    const auto call = [](cd::SourceStatus status, const std::string& occurrence) {
+        Call c;
+        cx::DeleteEnv env;
+        env.make_targets = [&] {
+            ++c.makes;
+            std::vector<cx::DeleteTarget> targets;
+            cx::DeleteTarget status_target; // a place that could not be listed: no act
+            status_target.source = cd::status_source("win:LocalMachine", "machine", status);
+            targets.push_back(std::move(status_target));
+            Script s;
+            s.chunks = one_item();
+            targets.push_back(s.target("store"));
+            targets.back().act = [&c](const cd::Item&, const std::function<bool()>&) {
+                ++c.acts;
+                return cx::kDeleted;
+            };
+            return targets;
+        };
+        c.result = cx::run_delete(request_of(occurrence), env, [&](std::string_view row) { c.rows.emplace_back(row); });
+        return c;
+    };
+    const std::string other = std::string(32, '1');
+    {
+        INFO("a location that could not be listed, and an occurrence a whole source holds: found, acted on, counted partial");
+        const Call c = call({sc::CoverageState::inaccessible, "permission_denied"}, kOneOcc);
+        CHECK(c.acts == 1);
+        REQUIRE(c.rows.size() == 1);
+        CHECK(c.rows.front() == "delete|ok|-|seq=0|q=" + kOneOcc.substr(0, 8) + "|as_of=-|coverage=partial|gaps=1|not_attempted=0");
+    }
+    {
+        INFO("the same location, and an occurrence nothing holds: the lookup is incomplete, never an absence");
+        const Call c = call({sc::CoverageState::inaccessible, "permission_denied"}, other);
+        CHECK(c.acts == 0);
+        REQUIRE(c.rows.size() == 1);
+        CHECK(c.rows.front() == "delete|refused|lookup_incomplete|seq=0|q=11111111|as_of=-|coverage=partial|gaps=1|not_attempted=0");
+    }
+    {
+        INFO("a location that lists no store (complete, absent): the other source is the whole answer");
+        const Call c = call({sc::CoverageState::complete, "absent"}, other);
+        CHECK(c.acts == 0);
+        REQUIRE(c.rows.size() == 1);
+        CHECK(c.rows.front() == "delete|refused|no_deletable_occurrence|seq=0|q=11111111|as_of=-|coverage=complete|gaps=0|not_attempted=0");
     }
 }
 
