@@ -12,9 +12,11 @@
  * PATH TESTS. Every path test here is on a component boundary (under()): /home2 is not under /home.
  *
  * CASE TWINS (macOS). Mount paths compare folded. Where the table lists two local mounts under spellings that differ
- * only in case (a case-sensitive volume holds both), a local mount's path at or below such a spelling is placed by its
- * bytes: a root named on one of the two searches that one, and `/` or `*` gives each its own unit. A comparison with no
- * such spelling at or above its prefix is decided by the fold alone, and network mounts always are.
+ * only in case or Unicode normalisation (a case-sensitive volume holds both), a local mount's path at or below such a
+ * spelling is placed by the bytes of its components from the first one in which the listed spellings differ through the
+ * spelling's last: a root named on one of the two searches that one, and `/` or `*` gives each its own unit. The
+ * components before them fold. A comparison with no such spelling at or above its prefix is decided by the fold alone,
+ * and network mounts always are.
  *
  * WINDOWS. A Windows walk never crosses a volume (a mount point is a reparse entry and is skipped), so its
  * mount table is the ONE volume that holds the root: mount_point is the label `/C:` or `/Volume{guid}`,
@@ -623,29 +625,40 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
     const auto network_typed = [](const MountEntry& m) {
         return yuzu::shared::is_network_mount_fstype(m.fstype) || yuzu::shared::is_strict_network_fstype(m.fstype);
     };
-    // The plan spellings two local entries share under different bytes (macOS: the fold is the identity elsewhere).
-    std::set<std::string, std::less<>> twins;
+    // The plan spellings two local entries share under different bytes (macOS: the fold is the identity elsewhere), each
+    // with the first component (from 1) in which the listed bytes differ.
+    std::map<std::string, std::ptrdiff_t, std::less<>> twins;
     std::unordered_map<std::string_view, std::string_view> listed_as; // plan spelling -> the bytes first listed
     for (const auto& e : table.entries) {
         if (e.mount_point.empty() || e.mount_point.front() != '/' || network_typed(e))
             continue;
         const auto listed = yuzu::shared::detail::without_trailing_separators(e.mount_point);
         const auto [it, fresh] = listed_as.try_emplace(fold(listed), listed);
-        if (!fresh && it->second != listed)
-            twins.emplace(it->first);
+        if (!fresh && it->second != listed) {
+            const auto differs = std::ranges::mismatch(it->second, listed).in1;
+            const std::ptrdiff_t part = std::ranges::count(it->second.begin(), differs, '/');
+            auto& from = twins.try_emplace(std::string{it->first}, part).first->second;
+            from = std::min(from, part);
+        }
     }
-    // in() for the placement of a local mount: at or below a twin spelling the components that spell the twin are also
-    // the same bytes. The longest twin at or above the prefix covers the shorter ones.
+    // in() for the placement of a local mount: for every twin spelling at or above the prefix, the components from the
+    // first one its listed bytes differ in through its last are also the same bytes. The ones before them fold.
     const auto in_local = [&](std::string_view path, std::string_view prefix) {
         if (!in(path, prefix))
             return false;
-        std::string_view twin = fold(prefix);
-        while (twin.size() > 1 && !twins.contains(twin))
-            twin = twin.substr(0, twin.rfind('/'));
-        if (twin.size() <= 1)
-            return true;
-        const auto n = std::ranges::count(twin, '/');
-        return path.substr(0, detail::components_end(path, n)) == prefix.substr(0, detail::components_end(prefix, n));
+        for (std::string_view at = fold(prefix); at.size() > 1; at = at.substr(0, at.rfind('/'))) {
+            const auto twin = twins.find(at);
+            if (twin == twins.end())
+                continue;
+            const auto last = std::ranges::count(at, '/');
+            const auto decided = [&](std::string_view p) {
+                const std::size_t from = detail::components_end(p, twin->second - 1);
+                return p.substr(from, detail::components_end(p, last) - from);
+            };
+            if (decided(path) != decided(prefix))
+                return false;
+        }
+        return true;
     };
     const auto strictly_in_local = [&](std::string_view path, std::string_view prefix) {
         return fold(path) != fold(prefix) && in_local(path, prefix);

@@ -686,6 +686,33 @@ TEST_CASE("file_search volumes: a named root on one case twin neither plans nor 
               Strs{"/Volumes/NAS", "/Volumes/NAS/disk"});
 }
 
+TEST_CASE("file_search volumes: a case twin's bytes decide only from the component its listed spellings differ in",
+          "[file_search][file_search_volumes]") {
+    // the twins differ in their second component: another case of `Volumes` folds
+    Mounts m = boot_container();
+    m.add("/Volumes/nas", "apfs", "9:9", "/", "/dev/disk9s1").add("/Volumes/NAS", "apfs", "9:8", "/", "/dev/disk8s1");
+    for (const auto& table : tables_of(m, "/volumes/NAS", Os::macos)) {
+        const VolumePlan p = build_plan(table, "/volumes/NAS", Os::macos);
+        CHECK(mount_points(p) == Strs{"/Volumes/NAS"});
+        CHECK(unit_at(p, "/Volumes/NAS").walk_root == "/volumes/NAS");
+    }
+    // a twin below a twin: each pair decides its own component
+    m.add("/Volumes/NAS/x", "apfs", "9:7", "/", "/dev/disk7s1").add("/Volumes/NAS/X", "apfs", "9:6", "/", "/dev/disk6s1");
+    for (const auto& table : tables_of(m, "/volumes/NAS/X", Os::macos))
+        CHECK(mount_points(build_plan(table, "/volumes/NAS/X", Os::macos)) == Strs{"/Volumes/NAS/X"});
+    for (const auto& table : tables_of(m, "/volumes/nas/X", Os::macos))
+        CHECK(mount_points(build_plan(table, "/volumes/nas/X", Os::macos)) == Strs{"/Volumes/nas"});
+
+    // twins that differ in the first component: its bytes decide too
+    Mounts up = boot_container();
+    up.add("/Volumes/nas", "apfs", "9:9", "/", "/dev/disk9s1").add("/volumes/nas", "apfs", "9:8", "/", "/dev/disk8s1");
+    for (const std::string point : {"/Volumes/nas", "/volumes/nas"})
+        for (const auto& table : tables_of(up, point, Os::macos))
+            CHECK(mount_points(build_plan(table, point, Os::macos)) == Strs{point});
+    for (const auto& table : tables_of(up, "/VOLUMES/nas", Os::macos))
+        CHECK(mount_points(build_plan(table, "/VOLUMES/nas", Os::macos)) == Strs{"/"});
+}
+
 TEST_CASE("file_search volumes: case twins leave every comparison outside their own subtree folded",
           "[file_search][file_search_volumes]") {
     Mounts plain = boot_container();
