@@ -660,9 +660,6 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
         }
         return true;
     };
-    const auto strictly_in_local = [&](std::string_view path, std::string_view prefix) {
-        return fold(path) != fold(prefix) && in_local(path, prefix);
-    };
 
     std::map<std::string, const MountEntry*> by_point; // byte order
     for (const auto& e : table.entries) {
@@ -838,7 +835,7 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
         if (os == Os::windows && e->source == kNtfsEnumSource)
             u.source = UnitSource::ntfs_enum;
         for (const auto& point : by_point)
-            if (strictly_in_local(point.first, u.walk_root))
+            if (fold(point.first) != fold(u.walk_root) && in_local(point.first, u.walk_root))
                 u.prune.push_back(point.first);
         for (const NetworkSpelling& n : network) {
             if (!strictly_in(n.path, u.walk_root))
