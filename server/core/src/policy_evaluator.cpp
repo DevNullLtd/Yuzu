@@ -1978,8 +1978,8 @@ void PolicyEvaluator::collect_ready() {
         // Forensics securable is not dispatched at all: every such action carries an execute gate,
         // so `dispatch_instruction` refuses it and the targets show `blocked`; the same holds for
         // `certificates.scan`, `certificates.walk` and `certificates.delete`. A check of an
-        // ungated Forensics-tier action (the `certificates` read actions `list`, `details`,
-        // `discover` and `protocols`, `imprint.status`, and `interaction.survey_result`) is dispatched and scored;
+        // ungated Forensics-tier action (the `certificates` read actions `discover` and
+        // `protocols`, `imprint.status`, and `interaction.survey_result`) is dispatched and scored;
         // `interaction.survey_cancel` is refused as destructive. The FixWait phase reads no
         // verdict from an answer: its read excludes the Forensics plugins outright.
         const auto tier = f.phase == Phase::Check

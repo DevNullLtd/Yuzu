@@ -1183,7 +1183,7 @@ class CertificatesShipOn(unittest.TestCase):
     enables it, which nothing else would notice.
     """
 
-    ACTIONS = ("list", "details", "delete", "discover", "protocols", "scan", "walk")
+    ACTIONS = ("delete", "discover", "protocols", "scan", "walk")
 
     def test_no_default_off_seed_names_certificates(self):
         seeds = []
@@ -1196,7 +1196,7 @@ class CertificatesShipOn(unittest.TestCase):
         self.assertTrue(seeds, "no default-off seed call found: this tripwire's pattern is stale")
         self.assertEqual([s for s in seeds if s[1] == "certificates"], [])
 
-    def test_the_enablement_units_carry_all_seven_certificates_actions(self):
+    def test_the_enablement_units_carry_all_five_certificates_actions(self):
         text = (REPO_ROOT / "server" / "core" / "src" / "enablement_units.hpp").read_text(encoding="utf-8")
         found = re.findall(r'\{"certificates",\s*"([a-z_]+)"', text)
         self.assertEqual(sorted(found), sorted(self.ACTIONS))
