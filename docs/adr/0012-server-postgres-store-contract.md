@@ -714,3 +714,38 @@ setting; it is a guard against an
 accidental edit, not tamper-proof (ADR-1009, "What P1 records as residual"). There is one refresh thread
 (`four_eyes_state.refresh`, a `ReplicaSafe` row in `background_jobs.hpp`), started in `run()` and joined in
 `stop()`.
+
+## Update (2026-12-26) -- `ScimStore::take_username_turn`: a bounded exception to rules 2(b) and 2(c)
+
+`POST /scim/v2/Users` serialises creates and revives of one `userName` across replicas that share a
+database (#6946, ledger g12-1). The only mechanism that spans the handler's several store calls is a
+PostgreSQL SESSION advisory lock held on one pooled connection from before the first mapping read
+until the handler returns. That breaks rule 2(b) (a lease held across work that is not SQL on that
+lease: the handler calls the auth, token, audit and analytics stores meanwhile) and rule 2(c) (the
+handler leases further connections while the pinned one is held). It also departs from ADR-2002 §10,
+which wants a session-lock holder to be a dedicated, never-recycled connection with connection-loss
+fencing; this holder is an ordinary recycling lease.
+
+The exception is allowed because every one of these holds, and a change that removes one removes the
+exception:
+
+- **Bounded count.** At most `(pool size - 1) / 2` turns are held per replica; a pool of 2 or fewer
+  takes no turn and the in-process lock serialises alone. Pollers hold no connection while they wait
+  (each poll leases one, runs `pg_try_advisory_lock` and returns it) and are not counted. The pinned
+  connection is never used by the handler's own SQL, so the handler's work needs the connections the
+  cap leaves free.
+- **Bounded time.** One deadline (5 seconds, from the lock's construction) covers the in-process
+  stripe and the turn. A request past it answers 503 `Retry-After: 2` with nothing changed.
+- **Fail closed.** An unreadable lock answer releases the lock if it was granted and answers 503; a
+  lock granted to a guard that cannot be built is unlocked, or the session ended, before the connection
+  can reach the pool.
+- **Released before the lease returns.** `PgSessionAdvisoryLockGuard` releases the lock, then the
+  lease returns, then the slot is freed.
+- **A lost session loses the exclusion, and that is stated.** A failover or a killed backend releases
+  the lock with the session, so a create in flight at that moment is serialised by the unique constraint
+  on the mapping and the guarded undo alone. No fencing token detects it.
+
+This is not a template: a store that wants a request-wide cross-replica turn needs its own entry here.
+The held-nothing alternative (a claim row under a database-clock lease, or one `pg_advisory_xact_lock`
+transaction through a cross-store query owner, rule 3) removes the exception and is the tracked
+follow-up.

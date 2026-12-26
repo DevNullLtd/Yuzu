@@ -7291,8 +7291,16 @@ TEST_CASE("ScimRoutes: a create that waits too long for its userName's turn answ
             first = f.post("/scim/v2/Users", {{"userName", "mara"}, {"externalId", "ext-timeout"}});
         });
         REQUIRE(gate.wait_until_contended());
-        workers.add([&] { second = f.post("/scim/v2/Users", {{"userName", "mara"}}); });
-        std::this_thread::sleep_for(std::chrono::seconds(6));
+        std::atomic<bool> second_done{false};
+        workers.add([&] {
+            second = f.post("/scim/v2/Users", {{"userName", "mara"}});
+            second_done.store(true);
+        });
+        // Release the first request only after the second has answered, whatever the box's load:
+        // a fixed sleep would let a late-scheduled second request outlive the gate.
+        for (int i = 0; i < 300 && !second_done.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        REQUIRE(second_done.load());
         gate.rollback();
         workers.join_all();
     }
@@ -7568,15 +7576,83 @@ TEST_CASE("ScimStore: a userName turn excludes a taker on another replica until 
     CHECK(blocked.outcome == Outcome::Busy);
     CHECK_FALSE(blocked.turn.held());
 
+    // Names are exact: "tia" holds nothing of "Tia".
+    auto upper = replica_b.take_username_turn("Tia", Clock::now() + 2s);
+    CHECK(upper.outcome == Outcome::Held);
+    upper.turn = ScimStore::UserNameTurn{}; // each store's slot budget may be as small as one
+
     first.turn = ScimStore::UserNameTurn{}; // drop it: the lock goes with the object
     auto later = replica_b.take_username_turn("tia", Clock::now() + 2s);
     CHECK(later.outcome == Outcome::Held);
 
-    // Names are exact: "tia" does not hold "Tia", and a name outside the username alphabet is
-    // refused rather than put in SQL text.
+    // A name outside the username alphabet, or over 64 characters, is refused rather than put in
+    // SQL text.
     CHECK(f.scim_store->take_username_turn("a'b", Clock::now() + 1s).outcome ==
           Outcome::Unavailable);
     CHECK(f.scim_store->take_username_turn("", Clock::now() + 1s).outcome == Outcome::Unavailable);
+    CHECK(f.scim_store->take_username_turn(std::string(65, 'a'), Clock::now() + 1s).outcome ==
+          Outcome::Unavailable);
+    CHECK(f.scim_store->take_username_turn(std::string(64, 'a'), Clock::now() + 1s).outcome ==
+          Outcome::Held);
+}
+
+TEST_CASE("ScimStore: held turns are capped at (pool size - 1) / 2 and a refused taker returns "
+          "its slot",
+          "[pg][scim][store][serialise]") {
+    using Clock = std::chrono::steady_clock;
+    using Outcome = ScimStore::UserNameTurnOutcome;
+    using namespace std::chrono_literals;
+    Fixture f;
+    const std::size_t size = f.auth_db.pool().size();
+    REQUIRE(size > 2);
+    const std::size_t cap = (size - 1) / 2;
+    REQUIRE(cap >= 1);
+
+    std::vector<ScimStore::UserNameTurnResult> held;
+    for (std::size_t i = 0; i < cap; ++i) {
+        held.push_back(f.scim_store->take_username_turn("cap" + std::to_string(i), Clock::now() + 2s));
+        REQUIRE(held.back().outcome == Outcome::Held);
+    }
+    // The budget is spent: a different userName waits for a slot and is refused at the deadline,
+    // with nothing held.
+    const auto refused = f.scim_store->take_username_turn("capx", Clock::now() + 300ms);
+    CHECK(refused.outcome == Outcome::Busy);
+    CHECK_FALSE(refused.turn.held());
+
+    // Dropping one holder frees a slot, and the refused taker's own attempt did not keep one.
+    held.pop_back();
+    const auto after = f.scim_store->take_username_turn("capx", Clock::now() + 2s);
+    CHECK(after.outcome == Outcome::Held);
+}
+
+TEST_CASE("ScimStore: a turn is Unavailable when no pooled connection can be had, and Skipped on a "
+          "pool of 2 or fewer",
+          "[pg][scim][store][serialise]") {
+    using Clock = std::chrono::steady_clock;
+    using Outcome = ScimStore::UserNameTurnOutcome;
+    using namespace std::chrono_literals;
+    Fixture f;
+    SECTION("saturated pool") {
+        std::vector<yuzu::server::pg::PgPool::Lease> all;
+        for (std::size_t i = 0; i < f.auth_db.pool().size(); ++i) {
+            all.push_back(f.auth_db.pool().try_acquire_for(5s));
+            REQUIRE(all.back());
+        }
+        const auto starved = f.scim_store->take_username_turn("sal", Clock::now() + 3s);
+        CHECK(starved.outcome == Outcome::Unavailable);
+        CHECK_FALSE(starved.turn.held());
+        all.clear();
+        // The refusal took no slot: the same taker succeeds once connections are back.
+        CHECK(f.scim_store->take_username_turn("sal", Clock::now() + 2s).outcome == Outcome::Held);
+    }
+    SECTION("a pool of 2") {
+        yuzu::server::pg::PgPool small{{.conninfo = f.auth_db.dsn(), .size = 2}};
+        ScimStore small_store(small);
+        REQUIRE(small_store.is_open());
+        const auto r = small_store.take_username_turn("sal", Clock::now() + 1s);
+        CHECK(r.outcome == Outcome::Skipped);
+        CHECK_FALSE(r.turn.held());
+    }
 }
 
 TEST_CASE("ScimRoutes: a create waits for another replica's turn on its userName and then "
@@ -7610,6 +7686,36 @@ TEST_CASE("ScimRoutes: a create waits for another replica's turn on its userName
     REQUIRE(res);
     CHECK(res->status == 201);
     CHECK(f.auth_mgr.get_user_role("nell").has_value());
+}
+
+TEST_CASE("ScimRoutes: a create refused for want of a turn slot answers 503 and changes nothing",
+          "[pg][scim][routes][serialise]") {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    Fixture f;
+    const std::size_t cap = (f.auth_db.pool().size() - 1) / 2;
+    REQUIRE(f.auth_db.pool().size() > 2);
+    REQUIRE(cap >= 1);
+    std::vector<ScimStore::UserNameTurnResult> held;
+    for (std::size_t i = 0; i < cap; ++i) {
+        held.push_back(f.scim_store->take_username_turn("slot" + std::to_string(i), Clock::now() + 2s));
+        REQUIRE(held.back().outcome == ScimStore::UserNameTurnOutcome::Held);
+    }
+    // A DIFFERENT userName than any holder: only the slot budget refuses it.
+    const auto res = f.post("/scim/v2/Users", {{"userName", "slotx"}});
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "2");
+    CHECK_FALSE(f.auth_mgr.get_user_role("slotx").has_value());
+    const auto rows = audit_rows(f, "scim.user.provisioned", "slotx");
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].result == "failure");
+    CHECK(rows[0].detail == "create serialisation timeout; nothing changed");
+
+    held.pop_back(); // a slot frees: the same create now succeeds
+    const auto retry = f.post("/scim/v2/Users", {{"userName", "slotx"}});
+    REQUIRE(retry);
+    CHECK(retry->status == 201);
 }
 
 TEST_CASE("ScimRoutes: a compensation that SUCCEEDS still answers the original 409 and "
@@ -9951,6 +10057,41 @@ TEST_CASE("ScimRoutes: a store fault at the POST-revive role re-check undoes the
     REQUIRE(role.has_value());
     CHECK(*role == auth::Role::user);
     CHECK(f.scim_store->get_by_username("rex").has_value());
+}
+
+// The undo of a revive at the role re-check is followed by the same second credential sweep as the
+// externalId pre-check's heal: a sweep that does not persist answers 500 with a `partial` row and
+// the account stays down.
+TEST_CASE("ScimRoutes: the credential sweep after the revive role-check undo fails closed when it "
+          "does not persist",
+          "[pg][scim][routes][revive][store-error][sweep]") {
+    Fixture f;
+    f.use_session_store();
+    auto created = json::parse(f.post("/scim/v2/Users", {{"userName", "rex"}})->body);
+    REQUIRE(f.del("/scim/v2/Users/" + created["id"].get<std::string>())->status == 204);
+
+    std::unique_ptr<httplib::Response> res;
+    {
+        ReviveRoleReadFault role_fault{f.auth_db.pool(), "rex"};
+        role_fault.arm();
+        // The fourth session DELETE: the credentials-first revoke, the wipe inside the
+        // reactivation, the wipe inside the undo, then the sweep.
+        auto delete_fault = yuzu::test::SessionDeleteFault::NthStatement(f.auth_db.pool(), 4);
+        delete_fault.arm();
+        res = f.post("/scim/v2/Users", {{"userName", "rex"}});
+        delete_fault.repair();
+        role_fault.repair();
+    }
+    REQUIRE(res);
+    CHECK(res->status == 500);
+    CHECK_FALSE(f.auth_mgr.get_user_role("rex").has_value()); // the account is down
+    const auto rows = audit_rows(f, "scim.user.provisioned", "rex");
+    std::size_t partial = 0;
+    for (const auto& r : rows)
+        if (r.result == "partial" &&
+            r.detail.find("post_undo_sweep_not_persisted=true") != std::string::npos)
+            ++partial;
+    CHECK(partial == 1);
 }
 
 // ── #6835: a SCIM-store fault is a retryable 503 on every verb, never 401 / 404 / 409 ───────────

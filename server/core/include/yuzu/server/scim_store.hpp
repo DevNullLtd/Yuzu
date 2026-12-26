@@ -692,10 +692,13 @@ public:
     /// Take the cross-replica turn for `username` (1-64 chars of `[A-Za-z0-9._-]`; anything else
     /// is `Unavailable`), polling until `deadline`. The wait holds no connection: each poll
     /// leases one, tries the lock without blocking (`pg_try_advisory_lock`) and returns it. Only
-    /// a granted turn keeps its connection, and the number of turns held at once is capped at
-    /// `(pool size - 1) / 2` so the handlers that hold them always have connections left for their
-    /// own store calls; a request over the cap waits for a slot until `deadline` and then reports
-    /// `Busy`. A lost session (a replica that dies, a failover) releases the turn with it.
+    /// a granted turn keeps its connection, and the number of turns HELD (pinned) at once is
+    /// capped at `(pool size - 1) / 2`, which leaves the pool at least half its connections for
+    /// everything else (the handler's own store calls, REST, SSE, gRPC); pollers are not counted.
+    /// A request over the cap waits for a slot until `deadline` and then reports `Busy`, as it
+    /// does when another holder keeps the lock. A lost session (a replica that dies, a failover)
+    /// releases the turn with it. The turn is a bounded exception to the rule against holding a
+    /// pool lease across a request (ADR-0012 §2 Update 2026-12-26).
     [[nodiscard]] UserNameTurnResult
     take_username_turn(const std::string& username,
                        std::chrono::steady_clock::time_point deadline);

@@ -2308,8 +2308,9 @@ bool revoke_before_reactivation(const std::optional<std::vector<std::string>>& p
 /// `post_removal_sweep_or_respond`, which needs a mapping this account lacks). A session cached on
 /// another replica can mint a human API token after the first revoke, and such a token
 /// authenticates with no active-account check, so a token minted between the revoke and the undo
-/// would outlive the deactivation. Runs AFTER the undo, and also on an account found already
-/// inactive, so a retry that meets the account down still converges. It goes through the same
+/// would outlive the deactivation. Runs AFTER every undo of a revived account (the pre-check heal,
+/// the role refusal and fault undos, the externalId-collision undo), and also on an account found
+/// already inactive, so a retry that meets the account down still converges. It goes through the same
 /// chokepoint (`revoke_deprovision_credentials`) over the principals resolved by userName now.
 /// `swept_detail_out` receives ` post_undo_tokens_revoked=N post_undo_sessions_revoked=M` when the
 /// sweep found anything. Fails closed: false means the 500 and a `partial` audit row are written;
@@ -2318,7 +2319,6 @@ bool sweep_unmapped_account_credentials(ScimStore* scim_store, ApiTokenStore* to
                                         auth::AuthManager* auth_mgr, AuditStore* audit_store,
                                         const httplib::Request& req, httplib::Response& res,
                                         const std::string& username,
-                                        const std::string& revoke_evidence,
                                         std::string& swept_detail_out) {
     const auto principals = resolve_deprovision_principals_for_username(scim_store, username);
     std::string phrase;
@@ -2348,8 +2348,8 @@ bool sweep_unmapped_account_credentials(ScimStore* scim_store, ApiTokenStore* to
                   "is already down, answering 500 (ADR-2001 §3 fail-closed)",
                   ::yuzu::log_key_token(username));
     send_scim_error(res, 500, "account is deactivated; failed " + phrase + " the unmapped account");
-    audit(auth_mgr, audit_store, req, "scim.user.provisioned", "partial", username,
-          detail + revoke_evidence);
+    // `audit` appends the revive's revoke evidence to a row that is not a success.
+    audit(auth_mgr, audit_store, req, "scim.user.provisioned", "partial", username, detail);
     return false;
 }
 
@@ -2444,12 +2444,13 @@ bool reactivate(ScimStore* scim_store, ApiTokenStore* token_store, auth::AuthMan
 /// TWO TIERS, taken in this order. (1) An in-process stripe: a request that loses it waits on a
 /// mutex and costs no connection. (2) `ScimStore::take_username_turn`, a session advisory lock on
 /// one pinned pool connection, which excludes a create on another replica. The turn is polled,
-/// never blocked on, and the number held at once is capped below the pool size so a handler that
-/// holds one always has connections left for its own store calls. A pool too small to spare one
+/// never blocked on, and the number held at once is capped at (pool size - 1) / 2, which leaves the
+/// pool at least half its connections for the handler's own store calls and for everything else. A pool too small to spare one
 /// (size 2 or less) reports `Skipped` and the stripe alone serialises. PATCH, PUT and DELETE act
 /// on an existing mapping by scim_id and do not take it.
 ///
-/// BOUND: both tiers share one deadline, `kWait` from construction. A holder parked behind a slow
+/// BOUND: both tiers share ONE deadline, `kWait` from construction (the turn is handed the
+/// remainder, not a fresh `kWait`). A holder parked behind a slow
 /// store (or an IdP retry storm for one userName) would otherwise pin one httplib worker per
 /// queued request with no limit, and the pool is shared with REST and SSE; a request that cannot
 /// take its turn in time is answered 503 with nothing changed (`result()` is not `Acquired`). A
@@ -2470,17 +2471,19 @@ public:
 
     enum class Result {
         Acquired,    ///< Both tiers are held (or the pool is too small for the second).
-        Timeout,     ///< Another create for this userName kept its turn past `kWait`.
+        Timeout,     ///< The stripe or the turn was not free by the deadline (a same-userName
+                     ///< holder, a shared stripe, or every turn slot in use on this replica).
         Unavailable, ///< The store could not answer; nothing is held.
     };
 
     UserNameCreateLock(const std::string& username, ScimStore& store)
-        : lock_(stripe_for(username), std::chrono::steady_clock::now() + kWait) {
+        : deadline_(std::chrono::steady_clock::now() + kWait),
+          lock_(stripe_for(username), deadline_) {
         if (!lock_.owns_lock()) {
             result_ = Result::Timeout;
             return;
         }
-        auto taken = store.take_username_turn(username, std::chrono::steady_clock::now() + kWait);
+        auto taken = store.take_username_turn(username, deadline_);
         switch (taken.outcome) {
         case ScimStore::UserNameTurnOutcome::Held:
             turn_ = std::move(taken.turn);
@@ -2508,6 +2511,7 @@ private:
         return stripes[std::hash<std::string>{}(username) % kStripes];
     }
     // Members destruct in reverse order: the database turn is released before the stripe.
+    const std::chrono::steady_clock::time_point deadline_;
     std::unique_lock<std::timed_mutex> lock_;
     ScimStore::UserNameTurn turn_;
     Result result_{Result::Unavailable};
@@ -2614,7 +2618,8 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                              ::yuzu::log_key_token(input.user_name),
                              UserNameCreateLock::kWait.count());
                 send_scim_unavailable(res, "temporarily unable to provision (another create for "
-                                           "this userName is still running); retry");
+                                           "this userName, or too many creates in progress, is "
+                                           "still running); retry");
             } else {
                 spdlog::warn("SCIM: create for '{}' could not take the userName turn (the SCIM "
                              "store did not answer)",
@@ -2854,7 +2859,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     if (active.has_value() &&
                         !sweep_unmapped_account_credentials(scim_store, token_store, auth_mgr,
                                                             audit_store, req, res, input.user_name,
-                                                            revival_evidence, sweep_detail)) {
+                                                            sweep_detail)) {
                         record_request(auth_mgr, "create", res.status);
                         return;
                     }
@@ -2958,17 +2963,28 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     record_request(auth_mgr, "create", 500);
                     return;
                 }
+                // The account is down again: sweep what a session on another replica may have
+                // minted between the revoke and the undo.
+                std::string undo_sweep_detail;
+                if (!sweep_unmapped_account_credentials(scim_store, token_store, auth_mgr,
+                                                        audit_store, req, res, input.user_name,
+                                                        undo_sweep_detail)) {
+                    record_request(auth_mgr, "create", res.status);
+                    return;
+                }
                 if (role_read_failed) {
                     send_scim_unavailable(res, "temporarily unable to verify the account's role "
                                                "(authorization store unavailable); retry");
                     audit(auth_mgr, audit_store, req, "scim.user.provisioned", "failure",
-                          input.user_name, "store_unavailable: revive role check");
+                          input.user_name,
+                          "store_unavailable: revive role check" + undo_sweep_detail);
                     record_request(auth_mgr, "create", 503);
                     return;
                 }
                 send_scim_error(res, 404, "resource not found");
                 audit(auth_mgr, audit_store, req, "scim.user.provenance_denied", "denied",
-                     input.user_name, "role is not 'user' for username=" + input.user_name);
+                     input.user_name,
+                     "role is not 'user' for username=" + input.user_name + undo_sweep_detail);
                 bump_provenance_denied(auth_mgr);
                 record_request(auth_mgr, "create", 404);
                 return;
@@ -3137,11 +3153,20 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                         record_request(auth_mgr, "create", 500);
                         return;
                     }
+                    std::string undo_sweep_detail;
+                    if (revived_this_call &&
+                        !sweep_unmapped_account_credentials(scim_store, token_store, auth_mgr,
+                                                            audit_store, req, res, input.user_name,
+                                                            undo_sweep_detail)) {
+                        record_request(auth_mgr, "create", res.status);
+                        return;
+                    }
                     send_scim_error(res, 409, "externalId already mapped to another resource",
                                     "uniqueness");
                     audit(auth_mgr, audit_store, req, "scim.user.provisioned", "denied",
                          input.user_name,
-                         "externalId already mapped to scim_id=" + colliding->scim_id);
+                         "externalId already mapped to scim_id=" + colliding->scim_id +
+                             undo_sweep_detail);
                     record_request(auth_mgr, "create", 409);
                     return;
                 }

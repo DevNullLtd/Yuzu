@@ -1368,10 +1368,10 @@ std::optional<bool> ScimStore::saml_observation_matches(const std::string& name_
 
 // ── Cross-replica turn for one userName (POST /Users) ───────────────────
 
-/// What a held turn owns: the budget slot, the pinned connection and the lock on it. The members
-/// destruct in the reverse of declaration order, so the lock is released BEFORE the connection
-/// returns to the pool (a session lock outlives the statement that took it), and the slot is
-/// returned last.
+/// What a held turn owns: the budget slot, the pinned connection and the lock on it. The
+/// destructor body fixes the order: the lock is released BEFORE the connection returns to the pool
+/// (a session lock outlives the statement that took it), and the slot is returned last. `store`
+/// is set only once the slot has been counted, so a State that never counted one returns none.
 struct ScimStore::UserNameTurn::State {
     ScimStore* store{nullptr};
     pg::PgPool::Lease lease;
@@ -1385,7 +1385,9 @@ struct ScimStore::UserNameTurn::State {
                 const std::lock_guard<std::mutex> lk(store->turn_mu_);
                 --store->turns_held_;
             }
-            store->turn_cv_.notify_one();
+            // notify_all: a waiter that is timing out can absorb a single wakeup, leaving a free
+            // slot with a live waiter asleep.
+            store->turn_cv_.notify_all();
         }
     }
 };
@@ -1424,23 +1426,29 @@ ScimStore::take_username_turn(const std::string& username,
     }
     const std::size_t cap = (size - 1) / 2;
 
-    {
-        std::unique_lock<std::mutex> lk(turn_mu_);
-        if (!turn_cv_.wait_until(lk, deadline, [&] { return turns_held_ < cap; })) {
-            out.outcome = UserNameTurnOutcome::Busy;
-            return out;
-        }
-        ++turns_held_;
-    }
-    // From here the State owns the slot and returns it on every path out.
+    // Everything that allocates is built BEFORE any lock is taken, so nothing between a granted
+    // lock and its owner can throw. The State exists before the slot is counted for the same
+    // reason: it returns a slot only once `store` is set.
     auto state = std::make_unique<UserNameTurn::State>();
-    state->store = this;
-
     static constexpr std::chrono::milliseconds kPoll{50};
     const auto key = pg::PgAdvisoryLockKey::single(
         "hashtextextended('scim_store:create:" + username + "', 0)");
     const std::string try_sql = key.try_lock_sql();
+    const std::string unlock_sql = key.unlock_sql();
+
+    // A turn pins one connection for the whole request, so `cap` bounds the PINNED turns. A poller
+    // holds no connection while it sleeps and is not counted: a burst for slow names elsewhere
+    // cannot fill the budget with waiters.
+    const auto wait_for_slot = [&]() -> bool {
+        std::unique_lock<std::mutex> lk(turn_mu_);
+        return turn_cv_.wait_until(lk, deadline, [&] { return turns_held_ < cap; });
+    };
+
     for (;;) {
+        if (!wait_for_slot()) {
+            out.outcome = UserNameTurnOutcome::Busy;
+            return out;
+        }
         const auto now = Clock::now();
         if (now >= deadline) {
             out.outcome = UserNameTurnOutcome::Busy;
@@ -1448,8 +1456,11 @@ ScimStore::take_username_turn(const std::string& username,
         }
         const auto remaining =
             std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-        auto lease = pool_.try_acquire_for(std::min<std::chrono::milliseconds>(kReadTimeout,
-                                                                               remaining));
+        // Round a sub-millisecond remainder up, so the last poll is not a zero-length wait that
+        // reports the pool as unavailable.
+        const auto wait = std::min<std::chrono::milliseconds>(
+            kReadTimeout, std::max<std::chrono::milliseconds>(remaining, std::chrono::milliseconds{1}));
+        auto lease = pool_.try_acquire_for(wait);
         if (!lease)
             return out; // Unavailable
         pg::PgResult probe = pg::exec_params(lease.get(), try_sql.c_str(), std::vector<std::string>{});
@@ -1460,11 +1471,38 @@ ScimStore::take_username_turn(const std::string& username,
             return out; // Unavailable
         }
         if (to_bool(PQgetvalue(probe.get(), 0, 0))) {
+            // The lock is granted. Own it at once: if the guard cannot be built, unlock with the
+            // precomputed statement (or end the session) before the connection can reach the pool.
+            try {
+                state->guard.emplace(lease.get(), key, "ScimStore username turn");
+            } catch (...) {
+                pg::PgResult unlocked{PQexec(lease.get(), unlock_sql.c_str())};
+                if (!unlocked.ok()) {
+                    pg::PgResult ended{
+                        PQexec(lease.get(), "SELECT pg_terminate_backend(pg_backend_pid())")};
+                }
+                throw;
+            }
             state->lease = std::move(lease);
-            state->guard.emplace(state->lease.get(), key, "ScimStore username turn");
-            out.turn.state_ = std::move(state);
-            out.outcome = UserNameTurnOutcome::Held;
-            return out;
+            bool counted = false;
+            {
+                const std::lock_guard<std::mutex> lk(turn_mu_);
+                if (turns_held_ < cap) {
+                    ++turns_held_;
+                    state->store = this;
+                    counted = true;
+                }
+            }
+            if (counted) {
+                out.turn.state_ = std::move(state);
+                out.outcome = UserNameTurnOutcome::Held;
+                return out;
+            }
+            // Another taker filled the budget between the wait and the grant: give the lock and
+            // the connection back and wait for a slot again.
+            state->guard.reset();
+            state->lease.reset();
+            continue;
         }
         lease.reset(); // not granted: the poll holds no connection while it sleeps
         const auto left = deadline - Clock::now();
