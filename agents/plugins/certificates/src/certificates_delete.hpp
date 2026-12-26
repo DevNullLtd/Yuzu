@@ -23,8 +23,18 @@
 #include <cert_rows.hpp>
 #include <fs_read.hpp>
 
+#ifndef _WIN32
+#include <fs_walk_posix.hpp>
+
+#include <yuzu/agent/confined_fs.hpp>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#endif
+
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -261,5 +271,49 @@ inline constexpr Answer kDeadlineExceeded{"refused", "deadline_exceeded"};
     }
     return ops.unlink_unchanged(dir, name, *read.stamp);
 }
+
+#ifndef _WIN32
+// ---- the unlink: the file the read stamped, under a directory held open ----
+
+/// Removes `name` of the directory `dir` when it is still the regular file whose stamp is `expect`: the directory is opened
+/// once (a link or a missing directory is refused), the entry is judged from that descriptor without following a link, and
+/// agent-core's confined unlink removes it by the same descriptor, refusing a file larger than the one read. Equality of
+/// the stamp (device, inode, size, modification and change times) is what ties the removal to the bytes the checks read.
+[[nodiscard]] inline Answer unlink_unchanged(const std::string& dir, const std::string& name, const rd::FileStamp& expect) {
+    namespace cfs = ::yuzu::agent::confined_fs;
+    const cfs::OpenRootResult opened = cfs::open_root(dir);
+    if (!opened.root)
+        return opened.os_error == ENOENT ? kPlaceChanged : kPlaceUnreadable;
+    const int dir_fd = opened.root->fd_.get();
+
+    struct stat seen {};
+    int stat_error = 0;
+    // the directory's descriptor stands for the creation time the stamp also carries, which is information only
+    const auto live = ::yuzu::shared::fs_walk::content_stamp_with(dir_fd, [&](struct stat& st) {
+        const int rc = ::fstatat(dir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW);
+        stat_error = rc == 0 ? 0 : errno;
+        seen = st;
+        return rc;
+    });
+    if (!live)
+        return stat_error == ENOENT ? kPlaceChanged : kPlaceUnreadable;
+    if (!S_ISREG(seen.st_mode) || !(*live == expect))
+        return kPlaceChanged;
+
+    const cfs::UnlinkOutcome out = cfs::unlink_at(dir_fd, name, cfs::UnlinkKind::File, expect.size);
+    if (out.status == cfs::EntryStatus::Deleted)
+        return kDeleted;
+    if (out.status == cfs::EntryStatus::Skipped) // the file is larger than the one read: it was put back
+        return kPlaceChanged;
+    if (out.reason == cfs::Reason::CaptureOrphaned) {
+        spdlog::warn("certificates delete: the file was set aside by the unlink and could not be put back (errno {})", out.os_error);
+        return {"failed", "capture_orphaned"};
+    }
+    if (out.os_error == ENOENT)
+        return kPlaceChanged;
+    spdlog::warn("certificates delete: the unlink failed (errno {})", out.os_error);
+    return {"failed", "delete_failed"};
+}
+#endif // !_WIN32
 
 } // namespace yuzu::certificates_delete

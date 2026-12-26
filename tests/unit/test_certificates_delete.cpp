@@ -22,13 +22,21 @@
 #include <certificates_delete.hpp>
 
 #include "certificates_pem_fixtures.hpp"
+#include "test_helpers.hpp"
+
+#ifndef _WIN32
+#include "certificates_file_leg.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <map>
+#include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -520,3 +528,131 @@ TEST_CASE("delete_file_object carries the answer of the unlink", "[certificates_
     CHECK(answer.reason == "place_changed");
     CHECK(w.unlinks.size() == 1);
 }
+
+#ifndef _WIN32
+// ---- the real unlink, over a TempDir ----
+
+namespace {
+
+namespace fs = std::filesystem;
+
+void write_file(const fs::path& p, const std::string& bytes) {
+    std::ofstream out(p, std::ios::binary);
+    out << bytes;
+}
+
+std::string read_whole(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+/// The operations of a delete over real files: the plugin's own bounded reader and the real unlink.
+cx::FileOps real_ops() {
+    cx::FileOps o;
+    o.read_chunk = cd::make_posix_file_leg({}, {}).read_chunk;
+    o.unlink_unchanged = cx::unlink_unchanged;
+    o.now = [] { return std::chrono::steady_clock::now(); };
+    return o;
+}
+
+/// The stamp a whole read of `path` returns.
+rd::FileStamp stamp_of(const fs::path& path) {
+    const cx::FileOps ops = real_ops();
+    rd::ReadBudget budget;
+    budget.max_bytes = cd::kFileWindowBytes;
+    budget.chunk_bytes = cd::kFileChunkBytes;
+    budget.deadline = ops.now() + cd::kFileReadDeadline;
+    const rd::ReadResult r = rd::read_bounded(
+        [&](std::uint64_t offset, std::size_t n) { return ops.read_chunk(path.string(), offset, n); }, 0, budget, ops.now);
+    REQUIRE(r.stop == rd::ReadStop::complete);
+    REQUIRE(r.stamp.has_value());
+    return *r.stamp;
+}
+
+} // namespace
+
+TEST_CASE("unlink_unchanged removes the file its stamp names and nothing else", "[certificates_delete][unlink]") {
+    yuzu::test::TempDir tmp("yuzu_test_certdelunlink_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path dir = fs::canonical(tmp.path / "certs");
+    write_file(dir / "a.pem", kReal);
+    write_file(dir / "b.pem", kExpired);
+    const auto answer = cx::unlink_unchanged(dir.string(), "a.pem", stamp_of(dir / "a.pem"));
+    CHECK(answer.status == "ok");
+    CHECK_FALSE(fs::exists(dir / "a.pem"));
+    CHECK(read_whole(dir / "b.pem") == kExpired);
+}
+
+TEST_CASE("unlink_unchanged refuses a file that is not the one stamped and leaves it", "[certificates_delete][unlink]") {
+    yuzu::test::TempDir tmp("yuzu_test_certdelstale_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path dir = fs::canonical(tmp.path / "certs");
+    write_file(dir / "a.pem", kReal);
+    const rd::FileStamp stamp = stamp_of(dir / "a.pem");
+    for (const auto& change : std::vector<std::function<void(rd::FileStamp&)>>{
+             [](rd::FileStamp& s) { s.size += 1; }, [](rd::FileStamp& s) { s.id += 1; }, [](rd::FileStamp& s) { s.dev += 1; },
+             [](rd::FileStamp& s) { s.mtime_ns += 1; }, [](rd::FileStamp& s) { s.ctime_ns += 1; }}) {
+        rd::FileStamp stale = stamp;
+        change(stale);
+        const auto answer = cx::unlink_unchanged(dir.string(), "a.pem", stale);
+        CHECK(answer.status == "refused");
+        CHECK(answer.reason == "place_changed");
+        CHECK(read_whole(dir / "a.pem") == kReal);
+    }
+    CHECK(cx::unlink_unchanged(dir.string(), "gone.pem", stamp).reason == "place_changed");
+}
+
+TEST_CASE("unlink_unchanged refuses a link in place of the directory or of the file", "[certificates_delete][unlink]") {
+    yuzu::test::TempDir tmp("yuzu_test_certdellink_");
+    fs::create_directories(tmp.path / "real");
+    const fs::path real = fs::canonical(tmp.path / "real");
+    write_file(real / "a.pem", kReal);
+    const rd::FileStamp stamp = stamp_of(real / "a.pem");
+    fs::create_directory_symlink(real, tmp.path / "linked");
+    fs::create_symlink(real / "a.pem", real / "alias.pem");
+    {
+        INFO("a link in place of the directory");
+        const auto answer = cx::unlink_unchanged((tmp.path / "linked").string(), "a.pem", stamp);
+        CHECK(answer.status == "refused");
+        CHECK(answer.reason == "place_unreadable");
+    }
+    {
+        INFO("a link in place of the file");
+        const auto answer = cx::unlink_unchanged(real.string(), "alias.pem", stamp);
+        CHECK(answer.status == "refused");
+        CHECK(answer.reason == "place_changed");
+    }
+    CHECK(read_whole(real / "a.pem") == kReal);
+    CHECK(fs::is_symlink(real / "alias.pem"));
+}
+
+TEST_CASE("delete_file_object over real files removes one certificate and leaves a file that holds more", "[certificates_delete][unlink]") {
+    yuzu::test::TempDir tmp("yuzu_test_certdelreal_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path dir = fs::canonical(tmp.path / "certs");
+    const std::string id = id_of(kReal);
+
+    write_file(dir / "one.pem", kReal);
+    CHECK(cx::delete_file_object(file_item(id, (dir / "one.pem").string()), real_ops()).status == "ok");
+    CHECK_FALSE(fs::exists(dir / "one.pem"));
+
+    struct Case {
+        const char* what;
+        std::string file;
+        std::string_view reason;
+    };
+    const std::vector<Case> cases = {
+        {"three certificates", kReal + kExpired + kReal, "multiple_objects"},
+        {"a certificate and a block labelled as a key", kReal + pem_block("PRIVATE KEY"), "multiple_objects"},
+        {"a certificate and a note", kReal + "# kept by hand\n", "other_content"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        write_file(dir / "kept.pem", c.file);
+        const auto answer = cx::delete_file_object(file_item(id, (dir / "kept.pem").string()), real_ops());
+        CHECK(answer.status == "refused");
+        CHECK(answer.reason == c.reason);
+        CHECK(read_whole(dir / "kept.pem") == c.file);
+    }
+}
+#endif // !_WIN32
