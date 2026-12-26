@@ -2591,7 +2591,8 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
         // UP-N1 (FIX-1): tracks whether THIS call is the one that created the
         // auth row (the fresh-create branch below) vs. revived a pre-existing
         // one. It gates the generic create_resource-failure rollback further down
-        // so that path never deactivates a DIFFERENT call's winning account.
+        // so that path does not undo a revive, and so does not deactivate a
+        // DIFFERENT call's winning account through it.
         // The externalId-collision branch also undoes a revive; it re-reads the
         // mapping first, which narrows that window and does not close it.
         bool created_auth_row_this_call = false;
@@ -2870,10 +2871,11 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                             record_request(auth_mgr, "create", 409);
                             return;
                         }
-                        if (!mapped.has_value())
+                        if (!mapped.has_value()) {
                             spdlog::warn("SCIM: the mapping re-read for '{}' failed before the "
                                          "revive undo; undoing anyway (the undo fails closed)",
                                          ::yuzu::log_key_token(input.user_name));
+                        }
                     }
                     if ((created_auth_row_this_call || revived_this_call) &&
                         !compensate_created_account(auth_mgr, audit_store, analytics_store, req,
@@ -2921,7 +2923,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                  input.user_name,
                  !undone ? "undo did not complete; see scim.user.compensation_failed"
                  : !created_auth_row_this_call
-                     ? "revived account left active without a mapping; the retry adopts it"
+                     ? "revived account left active; mapping not confirmed absent"
                      : "");
             record_request(auth_mgr, "create", 500);
             return;

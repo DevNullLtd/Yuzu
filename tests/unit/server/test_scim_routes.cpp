@@ -7171,6 +7171,7 @@ TEST_CASE("ScimRoutes: a revive that loses the externalId race undoes its reacti
     REQUIRE_FALSE(f.auth_mgr.get_user_role("ivo").has_value()); // a tombstone
     const auto token = f.token_store->create_token("survivor", "ivo");
     REQUIRE(token.has_value());
+    REQUIRE(f.token_store->validate_token(*token).has_value());
 
     std::unique_ptr<httplib::Response> res;
     {
@@ -7201,9 +7202,9 @@ TEST_CASE("ScimRoutes: a revive that loses the externalId race undoes its reacti
     CHECK(denied.back().detail.find("externalId already mapped") != std::string::npos);
     // The revive and its revoke ran before the mapping write failed (the pre-check, which would
     // revoke nothing, did not answer): the row names the revoke and the token is dead.
-    CHECK(denied.back().detail.find("credentials_revoked=true api_tokens_revoked=1 ") !=
+    CHECK(denied.back().detail.find("credentials_revoked=true api_tokens_revoked=1 "
+                                    "sessions_revoked=0 principals=1 revoked_principals=ivo") !=
           std::string::npos);
-    CHECK(denied.back().detail.find(" revoked_principals=ivo") != std::string::npos);
     CHECK_FALSE(f.token_store->validate_token(*token).has_value());
 
     // The IdP's retry meets the pre-check 409 with nothing to undo.
