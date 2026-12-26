@@ -245,6 +245,14 @@ TEST_CASE("protection parse: exactly one status row is required", "[sync][protec
     CHECK(bad.level == "unavailable");
     CHECK(bad.reason == "agent:bad_status");
     CHECK(bad.rows.empty());
+    // A status row of the wrong width is a bad status, with or without data rows.
+    for (const char* text : {"status|products|supported\n", "status|products\n",
+                             "status|products|supported\nav_product|A|active\n"}) {
+        const auto narrow = parse_products(text);
+        CHECK(narrow.level == "unavailable");
+        CHECK(narrow.reason == "agent:bad_status");
+        CHECK(narrow.rows.empty());
+    }
 }
 
 TEST_CASE("protection parse: the answers the plugins give in this build carry no schema rows",

@@ -144,14 +144,16 @@ ProtectionSection parse_protection_rows(std::string_view section, std::string_vi
 
     std::optional<yuzu::shared::StatusRow> status;
     std::size_t status_rows = 0;
+    // A status line for this action counts at any width: one too short to parse is a bad
+    // status, never a missing one.
     for (const auto& t : lines)
-        if (auto row = yuzu::shared::parse_status_row(t, action)) {
+        if (yuzu::shared::is_status_line(t) && t.size() >= 2 && t[1] == action) {
             ++status_rows;
-            status = std::move(row);
+            status = yuzu::shared::parse_status_row(t, action);
         }
     if (status_rows == 0)
         return status_only("unavailable", "agent:no_status_row");
-    if (status_rows > 1 || !status->level)
+    if (status_rows > 1 || !status || !status->level)
         return status_only("unavailable", "agent:bad_status");
     const std::string tokens = status->tokens == "-" ? std::string{} : status->tokens;
     if (*status->level == yuzu::shared::StatusLevel::constrained)
