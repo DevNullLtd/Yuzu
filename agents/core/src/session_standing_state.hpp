@@ -482,9 +482,20 @@ struct UsageKey {
     return true;
 }
 
-/// The slice came back whole: add its rows and clear its marker in the same record.
+/// Milliseconds a whole slice may fall short of its length before the rest is listed: the collector
+/// starts after the helper does, and the helper's start-up is inside the slice's window.
+inline constexpr std::uint64_t kSliceSlackMs = 2000;
+
+/// The slice came back whole: add its rows and clear its marker in the same record. What its rows
+/// do not cover of its length, past the slack, is gap not_collected: a slice that returns DONE early
+/// does not make the rest of its interval covered.
 inline void settle_folded(DayRecord& rec, std::uint32_t session_id, const StagedSlice& slice) {
     fold_slice(rec, slice);
+    if (const auto it = rec.open.find(session_id); it != rec.open.end()) {
+        const std::uint64_t own = slice_ms(it->second);
+        if (own > slice.total_ms + kSliceSlackMs)
+            add_gap(rec, GapReason::not_collected, own - slice.total_ms);
+    }
     rec.open.erase(session_id);
 }
 

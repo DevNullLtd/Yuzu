@@ -3376,11 +3376,11 @@ TEST_CASE("standing: a slice folds at DONE, its marker goes, and the next slice 
 
     // The second slice adds to the first's rows.
     advance(300s);
-    send_slice(pipe, second, {"foreground|notepad.exe|100000"});
+    send_slice(pipe, second, {"foreground|notepad.exe|300000"});
     REQUIRE(h.watch.until([&] {
         const auto again = stored_day(h, key);
         return again && again->ms.contains("foreground|notepad.exe") &&
-               again->ms.at("foreground|notepad.exe") == 350000 &&
+               again->ms.at("foreground|notepad.exe") == 550000 &&
                again->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'600}};
     }));
     CHECK(stored_day(h, key)->gaps.empty()); // slices that follow each other leave no gap
@@ -3614,7 +3614,7 @@ TEST_CASE("standing: a fold the store refuses is held, tried again on the backof
     const auto first = run_of(pipe, 0);
     writes.failures = 2;
     advance(300s);
-    send_slice(pipe, first, {"foreground|notepad.exe|250000"});
+    send_slice(pipe, first, {"foreground|notepad.exe|300000"});
     REQUIRE(yuzu::test::spin_until([&] { return writes.failed >= 1; }, kHang));
     advance(5s); // the first retry: refused again
     h.bridge->poke();
@@ -3630,7 +3630,7 @@ TEST_CASE("standing: a fold the store refuses is held, tried again on the backof
         return rec && rec->ms.size() == 1 && rec->open.size() == 1;
     }));
     const auto rec = stored_day(h, key);
-    CHECK(rec->ms == std::map<std::string, std::uint64_t>{{"foreground|notepad.exe", 250000}}); // once
+    CHECK(rec->ms == std::map<std::string, std::uint64_t>{{"foreground|notepad.exe", 300000}}); // once
     CHECK(rec->gaps.at("not_collected") == 20'000); // from the slice's end to the next start
 }
 
@@ -3881,7 +3881,8 @@ TEST_CASE("standing: a slice that returns early still folds, and the next one wa
     REQUIRE(rec);
     // Started when the backoff ended, not when the slice did.
     CHECK(rec->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'015}});
-    CHECK(rec->gaps.at("not_collected") == 5'000);
+    // The 290 s the slice did not cover, and the 5 s wait for its next start.
+    CHECK(rec->gaps.at("not_collected") == 295'000);
 }
 
 TEST_CASE("standing: a slice that does not return is cancelled after its end, then its channel is closed",
@@ -4016,9 +4017,9 @@ TEST_CASE("standing result: on, one session collecting, rows after a slice", "[s
 
     const auto pipe = h.backend->pipe(0);
     advance(300s);
-    send_slice(pipe, run_of(pipe, 0), {"foreground|notepad.exe|250000", "unobserved|secure_desktop|5000"});
+    send_slice(pipe, run_of(pipe, 0), {"foreground|notepad.exe|295000", "unobserved|secure_desktop|5000"});
     const auto rows = tick_result_when(h, [](const RouteReply& r) {
-        return has_line(r, std::string{"foreground|2027-01-15|"} + kSidA + "|notepad.exe|250");
+        return has_line(r, std::string{"foreground|2027-01-15|"} + kSidA + "|notepad.exe|295");
     });
     CHECK(has_line(rows, std::string{"unobserved|2027-01-15|"} + kSidA + "|secure_desktop|5"));
     CHECK(rows.status == YUZU_RESULT_STATUS_OK); // a slice running behind it is not a gap

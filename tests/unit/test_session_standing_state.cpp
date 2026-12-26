@@ -338,6 +338,22 @@ TEST_CASE("slice_end at midnight minus 301, 300, 299, 1 and 0 seconds", "[sessio
 
 // ── Unsettled-slice markers ──────────────────────────────────────────────────
 
+TEST_CASE("markers: a slice that folds short of its length lists the rest as not_collected",
+          "[session_bridge][standing]") {
+    const std::int64_t t = kMidnight - 7200;
+    const std::uint64_t own = standing::slice_ms(t);
+    standing::DayRecord rec;
+    REQUIRE(standing::mark_open(rec, 3, t));
+    standing::settle_folded(rec, 3, slice_of({"foreground|a.exe|100000"}));
+    CHECK(rec.gaps.at("not_collected") == own - 100'000);
+
+    // Within the slack a collector needs to come up: no gap.
+    standing::DayRecord whole;
+    REQUIRE(standing::mark_open(whole, 3, t));
+    standing::settle_folded(whole, 3, slice_of({"foreground|a.exe|" + std::to_string(own - 1500)}));
+    CHECK_FALSE(whole.gaps.contains("not_collected"));
+}
+
 TEST_CASE("markers: mark then fold clears it; mark then lost records the elapsed time capped at the slice length",
           "[session_bridge][standing]") {
     const std::int64_t t = kMidnight - 7200;
