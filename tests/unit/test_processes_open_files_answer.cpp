@@ -545,6 +545,20 @@ TEST_CASE("open_files answer: a drive-root path filter matches the row that show
     CHECK(out.rows[0].find("|C:/|") != std::string::npos);
 }
 
+TEST_CASE("open_files answer: a drive-root path filter matches in the OS spelling and the shown spelling",
+          "[processes][agent]") {
+    const auto list = listing({process(4, {file(8, "\\Device\\HarddiskVolume9\\")})});
+    const auto display = [](std::string_view) { return pr::DosPath{"C:\\", true}; };
+    for (const char* spelling : {"C:\\", "C:/", "C:"}) {
+        const auto out = pr::build_open_files_answer(
+            BoundedStatus::Completed, list, filters_of({{"path", spelling}}), true, display,
+            [](const ProcessDescriptors&, const OpenDescriptor&) { return pr::DescriptorHash{kDigest, false}; },
+            pr::kOpenFilesMaxBytes);
+        INFO(spelling);
+        CHECK(out.rows.size() == 2); // the descriptor row and the summary
+    }
+}
+
 TEST_CASE("open_files answer: a listing that did not read is one summary row with its cause",
           "[processes][agent]") {
     Hashes hashes;
