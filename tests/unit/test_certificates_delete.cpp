@@ -1409,25 +1409,35 @@ struct MeasureSeam {
 } // namespace
 
 TEST_CASE("unlink_unchanged puts back an entry that another file replaced after the check", "[certificates_delete][unlink]") {
-    yuzu::test::TempDir tmp("yuzu_test_certdelswap_");
-    fs::create_directories(tmp.path / "certs");
-    const fs::path dir = fs::canonical(tmp.path / "certs");
-    write_file(dir / "a.pem", kReal);
-    const rd::FileStamp stamp = stamp_of(dir / "a.pem");
-    const std::string intruder = kReal + kExpired + kReal; // a bundle the checks never saw
-    write_file(dir / "swap.tmp", intruder);
-    g_swap_dir = dir;
-    cx::Answer answer;
-    {
-        const MeasureSeam seam(swap_in_the_capture);
-        answer = cx::unlink_unchanged(dir.string(), "a.pem", stamp);
+    struct Case {
+        const char* what;
+        std::string intruder;
+    };
+    const std::vector<Case> cases = {
+        {"a bundle, larger than the file stamped", kReal + kExpired + kReal},
+        {"a file of the size of the one stamped, which the size measure alone lets through", std::string(kReal.size(), 'x')},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        yuzu::test::TempDir tmp("yuzu_test_certdelswap_");
+        fs::create_directories(tmp.path / "certs");
+        const fs::path dir = fs::canonical(tmp.path / "certs");
+        write_file(dir / "a.pem", kReal);
+        const rd::FileStamp stamp = stamp_of(dir / "a.pem");
+        write_file(dir / "swap.tmp", c.intruder);
+        g_swap_dir = dir;
+        cx::Answer answer;
+        {
+            const MeasureSeam seam(swap_in_the_capture);
+            answer = cx::unlink_unchanged(dir.string(), "a.pem", stamp);
+        }
+        CHECK(answer.status == "refused");
+        CHECK(answer.reason == "place_changed");
+        CHECK(read_whole(dir / "a.pem") == c.intruder); // put back under its name, never removed
+        CHECK_FALSE(fs::exists(dir / "swap.tmp"));
+        for (const auto& e : fs::directory_iterator(dir))
+            CHECK(e.path().filename().string().rfind(".yuzu_cfs_capture_", 0) != 0);
     }
-    CHECK(answer.status == "refused");
-    CHECK(answer.reason == "place_changed");
-    CHECK(read_whole(dir / "a.pem") == intruder); // put back under its name, never removed
-    CHECK_FALSE(fs::exists(dir / "swap.tmp"));
-    for (const auto& e : fs::directory_iterator(dir))
-        CHECK(e.path().filename().string().rfind(".yuzu_cfs_capture_", 0) != 0);
 }
 
 TEST_CASE("unlink_unchanged refuses a link in place of the directory or of the file", "[certificates_delete][unlink]") {
