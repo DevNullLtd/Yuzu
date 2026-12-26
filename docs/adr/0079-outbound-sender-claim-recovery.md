@@ -33,8 +33,10 @@ may already have started to be sent again.
    as ambiguous.
 4. **Send-time checks are repeated on the claimed row**, on one snapshot of the connection. A pause
    and a store or credential-decrypt trouble hold the request; the other refusals end it `dead`. This
-   departs from the gold plan for pause only (it says `dead`); with replay deferred, a dead request
-   cannot be sent again under its key. The pre-send recheck is also stricter than the spec: the whole
+   departs from the gold plan for pause only (it says `dead`): a held request needs no operator, while a
+   `dead` one does. An operator can send a `dead` request again by replay, which keeps its place under its
+   key; the pause rule stands, and a replayed request on a paused connection waits like any other held
+   request, until its lifetime ends. The pre-send recheck is also stricter than the spec: the whole
    send must fit in the claim. This is checked before the send intent is written, so a request that starts late is held (`claim_too_short`, back to `retry_wait`, no attempt row), not sent. The same check runs again after the intent because the clock moves between the two; if it fails then, the attempt row already exists and the request ends `needs_resolution` through reclaim (the narrow case).
 5. **`audit_owed` is set by the settle statement, by a denial release and by a reclaim to
    `needs_resolution`, and cleared after the audit row for that outcome is stored.** An audit

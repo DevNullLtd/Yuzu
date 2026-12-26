@@ -226,8 +226,10 @@ later request of its key, because the order cannot be kept by skipping a request
 An operator releases the key by cancelling the `dead` request (see [Cancel and
 resolve](#cancel-and-resolve)), or sends it again (see [Replay and preview](#replay-and-preview)): a
 replayed request keeps its place in the order of its key, so it is sent before the requests queued after
-it. A cancelled request keeps its outcome and its audit trail, and the later requests of the key are then
-sent.
+it. A replayed request holds the key until it ends, and if it ends `expired` (for example because its
+connection stayed paused for its whole lifetime) the key is released and the later requests are sent
+without it. A cancelled request keeps its outcome and its audit trail, and the later requests of the key
+are then sent.
 A `needs_resolution` request holds its key until it is resolved. `send_again` keeps its place, so it is
 sent before the requests queued after it.
 
@@ -279,9 +281,11 @@ A cancel ends the request only in the state and attempt number of the read it ma
 it made when the call began, or a fresh one for the second change),
 and never while the sender's own outcome row for it is still owed: that row is stored first, so the
 sender's record of the attempt is not replaced by an operator cancel. A `dead` request that another
-operator replayed in the meantime is `pending` again, and the cancel is refused `wrong_state` naming
-`pending`: it never ends the replay. A cancel that finds nothing to change is read again and tried once
-more under the rule given with the repeats below.
+operator replayed while one cancel call was running is `pending` again, and that call is refused
+`wrong_state` naming `pending`: it does not end the replay. This holds inside one call only. A cancel that
+is made after the replay, for example from an approval ticket that was made while the request was `dead`,
+reads a queued request and ends it, and the replay is not sent. A cancel that finds nothing to change
+is read again and tried once more under the rule given with the repeats below.
 
 **Resolve.** `POST /api/v1/outbound/requests/{id}/resolve` (MCP `resolve_outbound_request`) acts on a
 `needs_resolution` request. The body is strict JSON (an unknown or repeated key is refused):
@@ -336,7 +340,17 @@ what the first read saw. A cancel of a request that is `sending` is `409` `in_fl
 owes a row. While the audit store cannot take rows, these routes answer `503` and change nothing. None
 of them opens a credential, resolves a name or sends.
 
-The get view lists the actions a request accepts (`accepted_actions`) and marks a request an operator
+The one `503` that does not promise that nothing changed is `outcome_unknown`. It answers any of the
+five changes when the database's commit of a change that matched failed, so it is not known whether the
+change was made. It carries no `Retry-After` and no `retry_after_ms` (over MCP it is an internal error
+with no retry hint), the server does not retry it or read the request again, and the outcome audit row
+is `failure` with `reason=outcome_unknown`. Read the
+request: its state, reason and generation show whether the change was made. The same call can then be
+made again; it answers a repeat when the change was made and the request has not moved on.
+
+The get view lists the actions a request accepts (`accepted_actions`, by the request's state alone: a
+`dead` request whose variables were removed still lists `replay`, and the replay is then refused
+`payload_expired`) and marks a request an operator
 ended or moved (`resolved_by_operator`). For a request in `needs_resolution` it also lists the attempts
 (number, when the send started, result, when it settled, and whether a result arrived late). A row the
 server cannot read answers `422` `unreadable_row` instead of a server fault. Cancel and abandon read only the row's classifying columns and work on such a
@@ -358,7 +372,8 @@ rendered values that the read views never show. The steps an operator follows ar
 next send of a `dead` or `needs_resolution` request would be, as the sender would build it now: `method`,
 `url` (`https`, the connection's host and port, then the path and query), `headers`, `content_type`,
 `body`, the `next_generation` the send would carry, the `guarantee` class of the definition, `paused` (the
-connection is paused, so the request would wait), `masked` and a `preview_token`. A preview opens no
+connection is paused, so the request would wait; see the paused connection below), `masked` and a
+`preview_token`. A preview opens no
 credential, resolves no name and sends nothing, and it writes no `outbound.request.*` audit row of its own (see [Audit](#audit)).
 
 - **Personal values are masked.** A variable whose data class is personal is replaced by a stand-in of its
@@ -380,8 +395,11 @@ credential, resolves no name and sends nothing, and it writes no `outbound.reque
   paused connection is not a refusal. A request in another state is `409` `wrong_state`.
 - **The token.** `preview_token` is 32 hexadecimal characters. It binds a confirmation to what the next
   send depends on: the request id, its attempt number, the next generation, the digest of its variables,
-  the pack's digest and the connection's id and revision. It changes when any of these changes, and it is
-  never derived from a rendered value.
+  the pack digest stored on the request and the connection's id and revision. It changes when the
+  request's attempt number or generation or the connection's revision changes, and it is never derived
+  from a rendered value. Pausing or resuming the connection does not change it, so a pause after the
+  preview leaves the token valid. A pack that changed after the request was submitted does not change it
+  either: the preview is refused as `not_replayable` (`pack_changed`) instead.
 
 **Replay.** `POST /api/v1/outbound/requests/{id}/replay` (MCP `replay_outbound_request`) acts on a `dead`
 request. The body is strict JSON, at most 4 KiB (an unknown or repeated key is refused):
@@ -389,7 +407,7 @@ request. The body is strict JSON, at most 4 KiB (an unknown or repeated key is r
 | Field | Required | Meaning |
 |---|---|---|
 | `expected_attempt_no` | yes | the attempt number the operator read in the request view; a different current value is `409` `attempt_mismatch` and nothing changes |
-| `preview_token` | yes | the token of the preview the operator just read; a request, its pack or its connection's settings (revision) that changed since is `409` `preview_stale` |
+| `preview_token` | yes | the token of the preview the operator just read; a request or a connection's revision that changed since the preview is `409` `preview_stale` (a changed pack is `422` `not_replayable`, not `preview_stale`) |
 | `note` | no | free text, at most 256 bytes; stored in the audit row only |
 
 A replay moves the request from `dead` back to `pending`, reason `operator_replayed`:
@@ -408,11 +426,21 @@ A replay moves the request from `dead` back to `pending`, reason `operator_repla
   row whose number is the request's own attempt number) has no settled result, arrived late, or ended
   `ambiguous` or by an exception. A claim that a check refused before the send writes no attempt row, so an
   earlier row, one that a send again already settled, does not count and the replay goes ahead.
+  **That check covers only the attempt of the latest claim.** When an operator sent the request again
+  earlier (its `generation` is above 1 and the audit trail shows an `outbound.request.resolve` with
+  `send_again`), an attempt of an earlier claim may have reached the vendor, and the replay does not see
+  it. Before such a replay, read the earlier attempts in the audit rows of the request
+  (`outbound.request.resolve` and `outbound.request.outcome`) and search the vendor for the record.
 - **The queue caps apply.** A replay adds a queued request as a submit does, so it is refused as
   `queue_full` (`429`, retry after 30 seconds) when the global count, the byte total or its submitter's
   count would pass the cap. A keyed `dead` request already counts toward its submitter's count (see [The
   queue cap](#the-queue-cap)), so a replay does not count it a second time there.
-- **A paused connection does not refuse a replay.** The request waits until the connection is resumed.
+- **A paused connection does not refuse a replay, but the request waits only as long as its lifetime.** A replayed
+  request waits while its connection is paused, and it has its 24 hour lifetime. If the connection is
+  still paused when that ends, the request ends `expired`, cannot be replayed and releases its ordering
+  key, so the requests queued behind it are then sent without it. Resume the connection first, then
+  replay. Pausing after the preview does not change the token, so the replay is accepted and the answer
+  does not say that the request is held.
 - **An owed sender row is written first.** A `dead` request that still owes the sender's outcome row
   gets that row stored and its flag cleared before the replay, as for the other actions (see the
   repeats of [Cancel and resolve](#cancel-and-resolve)).
@@ -426,30 +454,54 @@ The refusals of a replay, in the order they are made (the first that applies is 
 | `wrong_state` | `409` | the request is not `dead` |
 | `attempt_mismatch` | `409` | `expected_attempt_no` is not the request's current attempt number |
 | `payload_expired` | `409` | the request's variables were removed 30 days after it ended; submit a new request |
-| `effect_unknown` | `409` | an earlier attempt may have reached the vendor |
+| `effect_unknown` | `409` | the attempt of the request's latest claim may have reached the vendor (an attempt of an earlier claim is not checked) |
 | `not_replayable` | `422` | the preview would be refused (a fixed refusal token is named) |
-| `preview_stale` | `409` | the token does not match the request, its pack or its connection's settings (revision) as they are now |
+| `preview_stale` | `409` | the token no longer matches the request or its connection's revision |
 | `queue_full` | `429` | a queue cap would be passed; `Retry-After: 30` |
-| `unavailable` | `503` | the request store or the audit store is unavailable: nothing was changed |
+| `unavailable` | `503` | the request store or the audit store is unavailable: nothing was changed; `Retry-After: 5` |
+| `outcome_unknown` | `503` | the commit of the replay failed: it is not known whether the request was replayed; no `Retry-After`. Read the request (its state, reason and generation show whether it was), then make the same call again |
 
 A repeat of a replay that already took effect (the request is `pending` with the reason
 `operator_replayed` and the attempt number the caller sent) answers `200` with `repeat: true` and
-changes nothing, even though its token is now stale. A request that ends `dead` again after a replay can be
-previewed and replayed again.
+changes nothing, even though its token is now stale. A reply that is lost can be followed by `wrong_state`
+or `attempt_mismatch` instead, once the sender has claimed the request: the replay was made, so read the
+request before deciding. A request that ends `dead` again after a replay can be previewed and replayed
+again. There is no limit on the number of replays of one request, and each one raises the generation and
+adds audit rows, so stop when the vendor's refusal is permanent. The attempt number keeps counting too,
+and the wait before a retry grows with it (see [Backoff](outbound-sender.md#backoff-and-retry-after)): from
+the ninth attempt, the longest possible wait after a send that did not go out is already 15 minutes, so a
+replayed request can wait that long for its next try, and the requests of its key wait with it.
 
 A request whose variables were removed cannot be replayed. A `dead` request that has no ordering key
 loses its variables 30 days after it ended; one that has an ordering key keeps them until an operator
-cancels it, or replays it and it then ends. A request that cannot be replayed is tried again by a new submit with a new caller key.
+cancels it, or replays it and it then ends.
+
+What cannot be corrected by a replay needs a new submit with a new caller key: a deleted connection (a
+recreated one has another id, so the request never matches it), a pack that changed (only a build that
+ships the original pack bytes clears it), variables that were wrong, and a request whose variables were
+removed. A request that has an ordering key still holds the key, so a new request on that key queues behind
+it: cancel the `dead` request first. Before a replay, check that the work was not already submitted again
+under a new caller key and delivered: a replay of the old request would send it a second time, and the
+replay does not look for that.
+
+When the replay of a keyed `dead` request is refused `queue_full` because the requests queued behind its
+key use up the global count or the byte cap, waiting does not help: cancel one of the waiting requests, or
+let them expire.
 
 `send_again` on a `needs_resolution` request also accepts the preview token (optional, REST and MCP). When
-it is given it is checked the same way and a mismatch is `409` `preview_stale`; when it is absent nothing
-is checked, and `confirm_duplicate_risk` is still required.
+it is given it is checked the same way: a mismatch is `409` `preview_stale`, and a request that fails a
+check the preview runs (for example its connection was deleted or its pack changed) is `422`
+`not_replayable` with the refusal token; when it is absent nothing is checked, and `confirm_duplicate_risk`
+is still required.
 
 The MCP approval ticket of `replay_outbound_request` shows the request id, the action `replay`,
 `expected_attempt_no`, `note` as absent or present with a length in bytes, and the token only as
 present or absent, never their text; the
 ticket binds their exact bytes by a SHA-256 digest, so a call that changes either does not use the
-approval. The ticket of `preview_outbound_request` shows the request id and the action `preview`.
+approval. The ticket of `preview_outbound_request` shows the request id and the action `preview`. A token
+goes stale when the connection is edited while a replay ticket waits for its approval: the replay is then
+refused `preview_stale` after the ticket is spent, and the preview and the replay each need a new
+approval.
 
 ## The queue cap
 
@@ -481,7 +533,10 @@ are never changed or deleted. A `dead` request that has an ordering key counts a
 operator releases it (see below).
 
 - **Windows.** All three are counted from the moment the request ended (the last update of the row,
-  which for an ended request is the moment it ended):
+  which for an ended request is the moment it ended). A request that an operator replayed is not ended
+  while it is sent again, so its windows restart at its last end; nothing bounds the number of replays, and
+  a request that is replayed again and again keeps its personal variable values until 30 days after the
+  last time it ended:
 
   | After the request ended | What happens |
   |---|---|
@@ -636,19 +691,26 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
 - **Local administrators only.** A federated principal cannot submit (see How to submit).
 - **A caller key is not a complete duplicate guard** (see above).
 - **A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key** for the 210 days of
-  the dedup horizon. To try the same payload again after one, the submitter uses a new caller key: a
-  repeat of the old key returns the first request.
+  the dedup horizon. To try the same payload again after an `expired`, `cancelled` or `abandoned` one, the
+  submitter uses a new caller key: a repeat of the old key returns the first request. A `dead` one can
+  also be replayed as the same request while it still holds its variables.
 - **Replay is for a `dead` request that still holds its variables.** An `expired`, `cancelled` or
   `abandoned` request is tried again by a new submit with a new caller key. A `dead` request without an
   ordering key loses its variables 30 days after it ended and can then no longer be replayed
   (`payload_expired`). A replay sends with a new idempotency key and never asks for a duplicate-risk
   confirmation, because a `dead` request had no effect in its current generation; a vendor that may have
   acted on an earlier send is the case of `needs_resolution` and `send_again`, and a request whose latest
-  attempt may have had an effect is refused as `effect_unknown`. A replay is one request at a time: there
-  is no bulk replay, and the variables cannot be corrected before it.
+  claim's attempt may have had an effect is refused as `effect_unknown`. That check does not look at the
+  attempts of earlier claims: when an operator sent the request again earlier, an earlier attempt may have
+  reached the vendor and a replay does not rule it out. A replay is one request at a time: there
+  is no bulk replay, no limit on the number of replays of one request, and the variables cannot be
+  corrected before it. Replaying a request whose work was already submitted again under a new caller key
+  sends it a second time.
 - **A preview shows the request as the next send would render it now.** It does not promise that the
   send will succeed, and a pack, a connection or a vendor that changes after the preview can end the
-  request `dead` again. The preview masks personal values with no way to show them, and names the
+  request `dead` again. The replay uses the connection as it is when the request is sent, not as it was
+  at the preview: the token is checked when the replay is made, so an edit made while the request waits
+  (for example on a paused connection) can send it to a host nobody previewed. The preview masks personal values with no way to show them, and names the
   credential header without a value.
 - **An ordering key can be blocked for a long time.** A keyed `dead` or `needs_resolution` request holds
   its key until an operator acts, with no limit of age, and each keyed `dead` request counts toward its
@@ -674,15 +736,20 @@ system row marked `reconciled=true`) before the change. The outcome row follows,
 - `success` when the change was applied;
 - `denied` when the request is refused because of what it is or what the caller sent: `wrong_state`,
   `attempt_mismatch`, `in_flight`, and, for a replay, `payload_expired`, `effect_unknown`,
-  `not_replayable` (with the fixed refusal token) and `preview_stale`, with the reason;
+  `not_replayable` (with the fixed refusal token) and `preview_stale`, with the reason (a `send_again`
+  that carries a preview token can be refused `preview_stale` or `not_replayable` too);
 - `failure` when the store fails, when the sender's owed row could not be written (nothing changed), or
-  when a replay is refused as `queue_full` (the row names `reason=queue_full`).
+  when a replay is refused as `queue_full` (the row names `reason=queue_full`). When the store's commit of a
+  change that matched failed, the row is `failure` with `reason=outcome_unknown`: the change may or may not
+  have been made, and the answer is `503` `outcome_unknown` (see [Cancel and resolve](#cancel-and-resolve)).
 
 A request that does not exist when it is first read (`not_found`), a request store that is not open, and a repeat of an action
 that already took effect when the request is first read (see the repeats under Cancel and resolve) write no row.
 The detail names the request id, generation, the states before and after, the attempt number, the surface
 and the note; it holds whether a reference was given and its length, never the reference. A replay's row
-names the same fields and never the preview token. A preview writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row that an engine principal's refused call writes. The system also writes the rows it writes for any call: over MCP the generic `mcp.preview_outbound_request` row, and over REST the standard `auth.permission_required` denied row when the permission gate refuses the caller (`auth.approval_required` for a supervised MCP-tier token). A failure to store the outcome row after the change is counted in
+names the same fields and never the preview token. A preview served over REST writes no audit row by design:
+the preview masks personal values and never opens the credential, and any other value is shown in clear to
+a `Write` holder. A preview writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row that an engine principal's refused call writes. The system also writes the rows it writes for any call: over MCP the generic `mcp.preview_outbound_request` row, and over REST the standard `auth.permission_required` denied row when the permission gate refuses the caller (`auth.approval_required` for a supervised MCP-tier token). A failure to store the outcome row after the change is counted in
 `yuzu_server_outbound_audit_failures_total` and does not undo the change.
 
 The REST and MCP surfaces, not the service, refuse a federated principal (an id containing a

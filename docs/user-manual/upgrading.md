@@ -147,19 +147,40 @@ changes on upgrade:
 Administrators can send a `dead` outbound request again (`POST /api/v1/outbound/requests/{id}/replay`,
 MCP `replay_outbound_request`) and read what the next send would be before they do
 (`GET /api/v1/outbound/requests/{id}/preview`, MCP `preview_outbound_request`). See
-[outbound requests](outbound-requests.md#replay-and-preview) and the
-[operator runbook](../outbound-runbook.md#a-dead-request-is-to-be-sent-again). What this build does:
+[outbound requests](outbound-requests.md#preview-and-replay) and the
+[operator runbook](../outbound-runbook.md#a-dead-request-is-to-be-sent-again).
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build. An older build is not tested against a database that holds replayed requests. What this build does:
 
 - **Nothing is sent unless an operator calls them.** The routes and tools act only when called, and they use
   the existing `OutboundRequest:Write` grant: no new securable, role or setting.
 - **A replay needs MFA step-up on a browser session** and a supervised MCP token needs an approval ticket
   (for the preview as well). It needs no duplicate-risk confirmation, because a `dead` request had no effect
-  in its current generation; it sends with a new idempotency key.
+  in its current generation; it sends with a new idempotency key. Its `effect_unknown` check covers only
+  the attempt of the request's latest claim: if an operator sent the request again earlier, read the
+  earlier attempts in the audit rows and search the vendor before you replay.
+- **A replay on a paused connection waits at most its 24 hour lifetime**, then the request ends
+  `expired`, cannot be replayed and releases its ordering key. The replay is accepted on a paused connection
+  and the answer does not say that the request is held: resume the connection first. A pause after the
+  preview leaves the preview token valid.
 - **The preview masks personal values** with no way to show them, and names the credential header without
   a value. It needs `OutboundRequest:Write`, not `Read`, because it shows rendered values.
-- **`send_again` accepts an optional `preview_token`**, checked when it is given.
+- **`send_again` accepts an optional `preview_token`**, checked when it is given: a stale token is
+  `409` `preview_stale` and a request that fails a check the preview runs (a deleted connection, a changed
+  pack) is `422` `not_replayable`.
+- **A cancel no longer ends a request that moved on.** A cancel ends a request only in the state and
+  attempt number it read, so a request that another operator moved on (for example a `dead` head that was
+  just replayed) answers `409` `wrong_state` and nothing changes. An operator change that matched nothing is
+  tried once more, and only while the request still has the generation first read. The outcome audit row
+  of a change made from a second read can carry `changed_from` and `changed_attempt_no`.
+- **An uncertain commit answers `outcome_unknown`.** When the commit of a cancel, resolve or replay fails
+  after the change matched, the call answers `503` `outcome_unknown` with no `Retry-After` (over MCP an
+  internal error with no retry hint), and the audit row is `failure` with `reason=outcome_unknown`. Read
+  the request to see whether the change was made, then repeat the call. Other `503` answers still mean
+  that nothing was changed.
 - **A `dead` request's get view lists `replay`** in `accepted_actions` (a keyed one lists `cancel` and
-  `replay`), and a replayed request carries the reason `operator_replayed`.
+  `replay`), and a replayed request carries the reason `operator_replayed`. A client that checks these
+  fields should tolerate values it does not know: `accepted_actions`, the reasons and the refusal
+  reasons can gain values, and a generated client with strict enums fails on them.
 - **The counter** `yuzu_server_outbound_operator_actions_total` has the `action` values `replay` and
   `preview`, and `yuzu_server_outbound_audit_failures_total` counts `outbound.request.replay`.
 - **Two OpenAPI operations** (`getOutboundRequestsByIdPreview` and `postOutboundRequestsByIdReplay`, with

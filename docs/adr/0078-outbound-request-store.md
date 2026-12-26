@@ -229,7 +229,7 @@ residual of ADR-0079), and two submitters' requests for one record are not order
    choice, documented for operators. A connection-wide scope was rejected: any account that may submit could stall another account's
    key by queuing a request that ends `dead`. The cost is accepted and documented: requests for one record
    from two principals are not ordered against each other.
-4. **`dead` holds the key, and an operator releases it by cancel.** Skipping a request that failed or whose
+4. **`dead` holds the key, and an operator cancels or replays it.** Skipping a request that failed or whose
    outcome is unknown would break the order, so `dead` blocks. A request that expires unsent releases the
    key, because its lifetime is the bound the caller chose for how long it may wait. An operator can also send a `dead` head again by replay (a replay keeps its place in the order). The
    operator cancel (same permission, step-up and audit as for a queued request) also accepts a `dead` request
@@ -288,3 +288,41 @@ Accepted limits: a key blocked by `dead` or `needs_resolution` stays blocked unt
 later requests expire at their lifetime; an unreleased keyed `dead` request keeps its row and its variable
 values at any age and holds its submitter's share of the queue cap; no metric or alert names a blocked key; ordering is within one
 connection and one submitter only.
+
+## Update (2026-12-26): replay and preview of a `dead` request
+
+An operator can send a `dead` request again, and can see what the next send would be first. Replay was
+deferred by the earlier decisions; it is built now, and the decisions below hold for it and the preview.
+
+1. **Replay moves `dead` to `pending`.** The transition table already allowed `dead -> pending`, and nothing
+   made the move until now. The store makes it one guarded update: the request must be `dead`, at the
+   attempt number the caller read, with its variables still held, and it must not owe the sender's outcome row. The generation rises by one (so the
+   vendor sees a new idempotency key), the reason is `operator_replayed`, and the queue caps are checked in
+   the same transaction under the enqueue lock. The request keeps its `ordering_key` and `ordering_seq`, so
+   a keyed request keeps its place and is sent before the requests queued after it.
+2. **The lifetime restarts.** A replay gives the request a full default lifetime (24 hours), as `send_again`
+   does; the lifetime it was submitted with is not kept. A replayed request on a paused connection waits at
+   most that lifetime, then ends `expired`, cannot be replayed and releases its key.
+3. **The preview token is required.** A replay carries the token of a preview read just before. The token
+   binds the request id, its attempt number, the next generation, the payload digest, the pack digest the
+   request stored and the connection's id and revision, never a rendered value. It is a staleness check, not
+   a secret. `send_again` accepts the token optionally. A pack that changed since the request was submitted
+   is refused by the preview itself, not by the token.
+4. **No second confirmation.** A `dead` request had no effect in its current generation: every send whose
+   outcome is unknown goes to `needs_resolution`, which keeps its own action and its duplicate-risk
+   confirmation. The token is the confirmation of a replay. The one extra guard, `effect_unknown`, reads
+   the attempt of the request's latest claim only. It does not read the attempts of earlier claims: when an
+   operator sent the request again earlier, that decision already carried the duplicate-risk confirmation,
+   and refusing every older ambiguous attempt would send the operator to a new submit with the same risk
+   and no place in the order. The operator is told to read the earlier attempts in the audit rows first.
+5. **The preview is a masked read.** It renders what the next send would be, with personal values replaced
+   by a stand-in and the credential header named without a value; it opens no credential and sends nothing.
+   A preview served over REST writes no audit row by design, because personal values are masked and the
+   credential is never opened; other values are shown in clear to a holder of `OutboundRequest:Write`, the
+   permission the preview needs. The MCP twin writes the generic row every MCP call writes.
+6. **Retention and ordering follow the replay.** A replayed request is not ended while it is sent again,
+   so its retention windows restart at its last end, and nothing bounds the number of replays. A keyed
+   `dead` request holds its key until it is cancelled, or replayed and it then ends.
+
+ADR-0079 decision 4 now says that a `dead` request can be sent again, and its decision 13 names the replay
+among the operator changes that write a request's owed row first.

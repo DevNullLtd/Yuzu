@@ -19,7 +19,8 @@ vendor may already have acted on it, and a second send is a second effect (a sec
 record). Yuzu cannot tell. The vendor in this release gives the server no way to check, so the
 decision is yours, and the server asks you to confirm it each time. This is the case of a request in
 `needs_resolution`. A `dead` request had no effect in its current generation, so sending it again
-([replay](#a-dead-request-is-to-be-sent-again)) asks for no such confirmation.
+([replay](#a-dead-request-is-to-be-sent-again)) asks for no such confirmation. That does not cover an
+earlier generation: if an operator sent the request again before, read the earlier attempts first.
 
 ## What each state means, and what you can do
 
@@ -36,8 +37,9 @@ decision is yours, and the server asks you to confirm it each time. This is the 
 | `abandoned` | finished: an operator decided it was not delivered and should not be sent again | none |
 
 A cancelled, abandoned, dead or expired request keeps its caller key. Submitting the same key and
-payload again returns that finished request, not a new one. Use a new caller key to send the same
-payload again, or replay a `dead` request as the same request.
+payload again returns that finished request, not a new one. To send the same payload again after an
+`expired`, `cancelled` or `abandoned` request, use a new caller key; a `dead` request can instead be
+replayed as the same request.
 
 A `dead` request can be sent again as the same request: see [A `dead` request is to be sent
 again](#a-dead-request-is-to-be-sent-again).
@@ -314,8 +316,11 @@ the vendor definitely rejected it, or a throttle outlasted its life. Once the ca
 it again as the same request. It keeps its caller key, its submitter and, if it has one, its ordering key
 and its place in the key's order.
 
-1. Read the request: `GET /api/v1/outbound/requests/{id}`. Note `attempt_no`, the reason, and that
-   `accepted_actions` lists `replay`. A request that is not `dead` is refused (`wrong_state`).
+1. Read the request: `GET /api/v1/outbound/requests/{id}`. Note `attempt_no`, the reason, `generation`
+   and that `accepted_actions` lists `replay`. That list is by the request's state alone: it still lists
+   `replay` for a `dead` request whose variables were removed, which is then refused (`payload_expired`).
+   A request that is not `dead` is refused (`wrong_state`). If `generation` is above 1 an operator sent the
+   request again before: see the check below.
 2. Fix the cause first. The reason says what it was: a pack or definition that is no longer allowed or
    shipped, a pack that changed, a removed or invalid connection, a submitter who is no longer permitted, a credential
    that is missing or was sealed for another destination, a vendor that rejected the payload (a
@@ -326,38 +331,63 @@ and its place in the key's order.
    generation it would send with, so the vendor sees a new idempotency key. `paused: true` means the
    connection is paused and the request would wait. If the preview is refused as `not_replayable`, its
    remediation names the check that failed (for example `connection_removed` or `pack_changed`):
-   fix that and preview again. `payload_expired` means the variables were removed 30 days after the
-   request ended: submit a new request.
+   fix that and preview again. A refusal that cannot be corrected (a deleted connection, which a new
+   one never matches, or a pack that changed) means a new request: submit it, and cancel a keyed `dead`
+   request first, because a new request on its key queues behind it. `payload_expired` means the
+   variables were removed 30 days after the request ended: submit a new request. Over MCP the preview
+   needs `OutboundRequest:Write` and its own approval ticket, so one replay costs two approvals. If the
+   connection is paused, resume it before the replay (see below).
 4. Replay it: `POST /api/v1/outbound/requests/{id}/replay` with `expected_attempt_no` (the `attempt_no`
    you read) and `preview_token` (from the preview), or `replay_outbound_request`. It needs
    `OutboundRequest:Write`, MFA step-up on a browser session and, over MCP, an approval ticket from a second
    administrator. The request is `pending` with the generation raised by one and a full default
    lifetime (24 hours).
 
-There is no duplicate-risk confirmation, because the request had no effect to duplicate. The server
-refuses the replay when it cannot be sure of that:
+There is no duplicate-risk confirmation, because a `dead` request had no effect in its current
+generation. The server refuses the replay when the attempt of the latest claim may have had an effect.
+**It does not look at the attempts of earlier claims.** If an operator sent the request again before
+(`generation` above 1, and `outbound.request.resolve` rows with `send_again` in the audit trail for the
+request), an attempt of an earlier claim may have reached the vendor, and a late result may show that the
+vendor acted. Read the earlier attempts in the audit rows of the request (`outbound.request.resolve` and
+`outbound.request.outcome`) and search the vendor for the record before you replay. Check also that the
+work was not submitted again under a new caller key and delivered: a replay of the old request would send
+it a second time.
+
+**A paused connection.** A replay is accepted on a paused connection (the preview shows `paused: true`, and
+a pause after the preview does not change the token), and the answer does not say that the request is
+held. The request waits at most its 24 hour lifetime. If the connection is still paused when that
+ends, the request ends `expired`, cannot be replayed and, if it has an ordering key, releases the key, so
+the requests behind it are sent without it. Resume the connection first, then replay.
 
 | Answer | What to do |
 |---|---|
-| `effect_unknown` | an earlier attempt may have reached the vendor. Do not replay: look at the vendor, then submit a new request if it is needed |
-| `preview_stale` | the request, its pack or its connection's settings (revision) changed since the preview. Preview again and use the new token |
+| `effect_unknown` | the attempt of the latest claim may have reached the vendor. Do not replay: look at the vendor, then submit a new request if it is needed (cancel a keyed `dead` request first) |
+| `preview_stale` | the request or its connection's revision changed since the preview. Preview again and use the new token. A pack that changed is `not_replayable` (`pack_changed`), not this answer |
 | `attempt_mismatch` | the request moved on. Read it again |
-| `queue_full` | a queue cap would be passed. Retry after the wait given, or free capacity ([The queue is filling](#the-queue-is-filling)) |
-| `payload_expired`, `not_replayable`, `wrong_state` | as above: submit a new request, fix what is named, or nothing to do |
+| `queue_full` | a queue cap would be passed. Retry after the wait given, or free capacity ([The queue is filling](#the-queue-is-filling)). For a keyed `dead` request whose followers fill the cap, waiting does not help: cancel one of the waiting requests |
+| `payload_expired`, `not_replayable`, `wrong_state` | as above: submit a new request (cancel a keyed `dead` request first), fix what is named, or nothing to do |
+| `outcome_unknown` | `503`, no `Retry-After`: the commit failed and it is not known whether the replay was made. Read the request: `pending` with the reason `operator_replayed` and a generation one higher means it was. Then make the same call again |
 
 A repeat of a replay that already took effect answers `200` with `repeat: true` and changes nothing. If
-the request ends `dead` again the cause was not fixed: read its reason, fix it and replay again. The
-rows `outbound.request.replay` in the audit trail show each replay and who made it.
+the reply to a replay was lost, a retry can answer `wrong_state` or `attempt_mismatch` instead once the
+sender has claimed the request (the state is `sending`, `retry_wait` or `delivered`): the replay was made,
+so read the request before you decide. If the request ends `dead` again the cause was not fixed: read its
+reason, fix it and replay again. There is no limit on the number of replays; stop when the vendor's
+refusal is permanent. The rows `outbound.request.replay` in the audit trail show each replay and who made
+it.
 
 `send_again` on a `needs_resolution` request accepts the same `preview_token`, optionally: it
-makes the call refused as `preview_stale` if the request, its pack or its connection's settings (revision) changed since the preview.
+makes the call refused as `preview_stale` if the request or its connection's revision changed
+since the preview, and as `not_replayable` if the preview would be refused (for example its pack changed).
 It does not remove the duplicate-risk confirmation.
 
 ## Repeating a call
 
 A repeat of an action that already took effect (the request is already `cancelled`, or already
 resolved the same way) answers `200` and changes nothing, so a retried HTTP call is safe. A
-different action on a finished request is refused with `wrong_state`.
+different action on a finished request is refused with `wrong_state`. After a `503` `outcome_unknown`
+read the request first, then repeat the call: it answers a repeat when the change was made and the
+request has not moved on.
 
 ## Walk-through: ServiceNow (guarantee class D)
 
@@ -471,8 +501,8 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
   pack or definition changed, or its submitter lost the right to send) or `expired` (it ran
   out of life before it was delivered: it was never sent, or it was tried without effect and was
   waiting for another try). Neither state is sent again by itself (an operator can replay a `dead` request) and no other alert reports the request
-  itself: the action its submitter asked for did not happen through this request (if an operator
-  sent it again, an earlier attempt may have taken effect).
+  itself: the action its submitter asked for did not happen through this request (if an operator used
+  `send_again` on it, an earlier attempt may have taken effect).
 - **Read.** `GET /api/v1/outbound/requests?state=dead` (or `state=expired`). The reason is on the
   request. The alert does not split by reason; the request read is where the reason is. An `expired` request writes no audit row of its own when it
   ends (see [What the audit trail records](#what-the-audit-trail-records)).
@@ -489,7 +519,9 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
   (see [How to decide: delivered or not
   delivered](#how-to-decide-delivered-or-not-delivered)). The audit rows for the request id
   (`outbound.request.resolve`, `outbound.request.replay`, `outbound.request.outcome`) show the earlier
-  attempts. A request that was replayed from `dead` is different: its earlier generation had no effect.
+  attempts. A replay of a `dead` request asks for no confirmation and checks only the attempt of the
+  latest claim, so the same search applies before you replay a request whose `generation` is above 1 after
+  a `send_again`.
   A `dead` request can also be sent again as the same request: [A `dead` request is to be sent
   again](#a-dead-request-is-to-be-sent-again).
   If the `dead` request has an ordering key (`has_ordering_key` on the single get), it also holds the
@@ -545,7 +577,9 @@ when it began.
   A large `pending` or `retry_wait` count with a working sender means more is being submitted than
   the sender can send (one request is in flight per connection, with a minimum interval between
   sends); look at the submitter, or at a paused or credential-held connection. A refused submit is not queued: the submitter retries after the
-  `queue_full` answer's wait. If one submitter alone is refused, look for its `dead` requests with an
+  `queue_full` answer's wait. A burst of replays can be the cause: each replay adds a queued request, and
+  a replay refused `queue_full` is counted only in `yuzu_server_outbound_operator_actions_total`, not in the
+  refused-submit counter. If one submitter alone is refused, look for its `dead` requests with an
   ordering key: they count toward its 2,500 until an operator cancels them, or replays them and they then end, so the wait the answer names
   does not end the refusal (see [A key is blocked](#a-key-is-blocked)).
 
@@ -840,7 +874,9 @@ written to the audit row (only whether one was given and its length), and neithe
 replay. A replay refused as `wrong_state`, `attempt_mismatch`, `payload_expired`, `effect_unknown`,
 `not_replayable` (with the refusal) or `preview_stale` writes an `attempted` row and then a `denied`
 row with the reason. A replay refused as `queue_full` writes `attempted` and then a `failure` row
-(`reason=queue_full`). A request that does not exist when it is first read, a request store that is not open, and a repeat of an
+(`reason=queue_full`). An action whose commit failed after its statement matched writes a `failure` row
+with `reason=outcome_unknown`, and the call answers `503` `outcome_unknown`: read the request to see
+whether the change was made, then make the same call again. A request that does not exist when it is first read, a request store that is not open, and a repeat of an
 action that already took effect when the request is first read write no row; a malformed body writes one
 `denied` row. A preview writes no `outbound.request.*` audit row, except
 the `outbound.request.preview` denied row that an engine principal's refused call writes. The system also writes the rows it writes for any call: over MCP the generic `mcp.preview_outbound_request` row, and over REST the standard `auth.permission_required` denied row when the permission gate refuses the caller (`auth.approval_required` for a supervised MCP-tier token). See the
@@ -883,12 +919,24 @@ and the rows of any attempt that was made).
   the server must read the whole record to write that row, so the call answers `503` with a retry
   hint until the row is readable or the audit debt is cleared. Mitigation: contact the administrator
   of the platform.
-- A cancelled, abandoned, dead or expired request keeps its caller key; a retry needs a new key.
+- A cancelled, abandoned, dead or expired request keeps its caller key; a retry as a new request needs
+  a new key (a `dead` request can instead be replayed as the same request).
+- A `503` `outcome_unknown` from `cancel`, `resolve` or `replay` means the commit failed and it is not
+  known whether the change was made. It has no `Retry-After`, the server does not retry it, and it is not
+  the `503` of an audit or request store that is down (that one changed nothing). Read the request: its
+  state, reason and generation show whether the change was made. The same call can then be made again; it
+  answers a repeat when the change was made and the request has not moved on.
 - A replay works on a `dead` request that still holds its variables: a `dead` request without an
   ordering key loses them 30 days after it ended (`payload_expired`), and one that has an ordering key
   keeps them until an operator cancels it, or replays it and it then ends. A replay sends the stored variables, so it cannot correct
-  them. A request an earlier attempt of which may have reached the vendor is refused (`effect_unknown`).
-  There is no bulk replay.
+  them. A request whose latest claim's attempt may have reached the vendor is refused (`effect_unknown`);
+  the check does not cover the attempts of earlier claims, so after an earlier `send_again` read those
+  attempts and search the vendor first. There is no bulk replay and no limit on the number of replays of
+  one request. A replay on a paused connection waits at most the request's 24 hour lifetime, then the
+  request ends `expired`: resume the connection first. After an outage, replay a large `dead` backlog
+  in batches: check that the connection is unpaused and its breaker closed, keep each batch under the
+  queue headroom (a replay adds a queued request to the global count, the byte total and its submitter's
+  count), and watch `yuzu_server_outbound_queue_depth`.
 - A preview is what the next send would be now. It does not promise success: it does not run the
   submitter's re-authorisation, spacing, the circuit breaker, quota, the credential or the transport
   checks, so a send can still be refused or held. It never shows a personal value or the credential.

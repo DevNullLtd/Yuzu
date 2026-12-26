@@ -10473,7 +10473,8 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
   - name: yuzu-outbound
     # Outbound request engine (docs/outbound-runbook.md, "Alerts and what to do"). A request that
-    # ends `dead` or `expired` is never sent again by itself (an operator can replay a `dead` one),
+    # ends `dead` or `expired` is never sent again by itself (an operator can replay a `dead` one,
+    # which waits at most its 24 hour lifetime on a paused connection and then ends `expired`),
     # and a `needs_resolution` request waits for a person, so these rules exist to make sure a
     # person looks.
     # The requests counter is pre-seeded at 0 for every state, so `increase` is right across a
@@ -10504,9 +10505,11 @@ groups:
             reason. Once the cause is fixed, preview a request (GET
             /api/v1/outbound/requests/{id}/preview) and replay it, or cancel one that has an
             ordering key, or submit a new request when it cannot be replayed (its payload is
-            gone, an earlier attempt may have reached the vendor, or the payload itself must
-            change). A dead request that has an ordering key holds its key until it is cancelled,
-            or replayed and then ends: a new request on that key queues behind it.
+            gone, the attempt of its latest claim may have reached the vendor, or the payload
+            itself must change). The replay checks only that attempt: when an operator sent the
+            request again earlier, read its earlier attempts and search the vendor first. A dead
+            request that has an ordering key holds its key until it is cancelled, or replayed and
+            then ends: a new request on that key queues behind it.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundRequestExpiredUnsent
@@ -10523,7 +10526,10 @@ groups:
           description: >-
             In the last 15 minutes one or more outbound requests passed their expiry before they
             were delivered. Read them with GET /api/v1/outbound/requests?state=expired. A connection that
-            stays paused, held or unreachable for longer than the request lifetime can cause this.
+            stays paused, held or unreachable for longer than the request lifetime can cause this,
+            and so can a replayed request whose connection stayed paused for its 24 hour lifetime:
+            it cannot be replayed, and if it has an ordering key the key is released. Resume a
+            paused connection before you replay.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundNeedsResolutionOverdue

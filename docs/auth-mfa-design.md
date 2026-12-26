@@ -373,7 +373,7 @@ destructive as updating one), keeping the count at eleven.
 The eleven-site count above describes PR 2. The gated set has since grown
 (engine-principal, RBAC assignment and enforcement toggle, password reset,
 unlock, Guardian guard update / delete, MFA recovery-code regeneration and
-MFA disable, and others) to 51 mutating routes, 48 enforced by one
+MFA disable, and others) to 55 mutating routes, 52 enforced by one
 chokepoint and three, the JIT-elevation routes, by their own stricter
 handler gate. Other mutating routes (73 REST rows are still
 `kPendingRuling`) and all MCP tools are not MFA-step-up gated in this
