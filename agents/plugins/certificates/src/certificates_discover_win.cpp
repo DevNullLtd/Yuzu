@@ -20,11 +20,13 @@
 #endif
 #include <windows.h>
 
+#include "certificates_delete.hpp"
 #include "certificates_file_leg.hpp"
 #include "certificates_firmware.hpp"
 #include "certificates_ssh_openpgp.hpp"
 #include "certificates_win_blob.hpp"
 
+#include <yuzu/agent/win_cert_store_delete.hpp>
 #include <yuzu/agent/win_cert_store_read.hpp>
 #include <yuzu/agent/win_profile_list_read.hpp>
 
@@ -157,5 +159,41 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
 }
 
 } // namespace yuzu::certificates_discover
+
+namespace yuzu::certificates_delete {
+
+/// The places `delete` acts on under Windows: every system store of the LocalMachine location, the same sources `discover`
+/// reads them through (so an occurrence id of `discover` is found here), and the one bounded delete of agent-core as the act of
+/// each. The location's name listing is read by the rule the discover plan uses: a listing that failed, did not answer or was
+/// cut leaves its status source in the lookup with no act, so a certificate the lookup could not find is reported as an
+/// incomplete lookup and never as absent. The other locations hold the user's, the service's and the policy copies of a
+/// store: `delete` does not act on them.
+std::vector<DeleteTarget> build_delete_targets(const DeleteCtx&) {
+    namespace cd = ::yuzu::certificates_discover;
+    namespace wcs = ::yuzu::agent::win;
+    const cd::LocationInfo machine{wcs::CertStoreLocation::LocalMachine, "machine"};
+    const wcs::CertStoreNames names = wcs::read_cert_store_names(machine.location, wcs::kCertStoreNamesDeadline);
+    auto listing = yuzu::certificates_win::location_listing(wcs::cert_store_location_name(machine.location), machine.kind, names);
+    std::vector<DeleteTarget> targets;
+    for (cd::Source& status : listing.status) {
+        DeleteTarget target;
+        target.source = std::move(status);
+        targets.push_back(std::move(target));
+    }
+    if (!listing.open_stores)
+        return targets;
+    for (const std::string& store : names.names) {
+        DeleteTarget target;
+        target.source = cd::store_source(machine, store);
+        target.act = [store](const cd::Item& item, const std::function<bool()>&) {
+            return store_delete_answer(
+                wcs::delete_cert_store_item(wcs::CertStoreLocation::LocalMachine, store, item.id, wcs::kCertStoreDeleteDeadline));
+        };
+        targets.push_back(std::move(target));
+    }
+    return targets;
+}
+
+} // namespace yuzu::certificates_delete
 
 #endif // _WIN32
