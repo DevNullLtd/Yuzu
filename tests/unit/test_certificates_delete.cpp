@@ -1282,6 +1282,50 @@ TEST_CASE("unlink_unchanged refuses a file that is not the one stamped and leave
     CHECK(cx::unlink_unchanged(dir.string(), "gone.pem", stamp).reason == "place_changed");
 }
 
+namespace {
+
+fs::path g_swap_dir;
+
+/// Puts `swap.tmp` over the entry the unlink has captured aside, while the unlink measures it: the one moment between the
+/// caller's check and the removal that a test can reach with no race (the seam is the unlink's own measure call).
+int swap_in_the_capture(int dirfd, const char* name, struct stat* st, int flags) {
+    for (const auto& e : fs::directory_iterator(g_swap_dir))
+        if (e.path().filename().string().rfind(".yuzu_cfs_capture_", 0) == 0)
+            fs::rename(g_swap_dir / "swap.tmp", e.path());
+    return ::fstatat(dirfd, name, st, flags);
+}
+
+struct MeasureSeam {
+    explicit MeasureSeam(yuzu::agent::confined_fs::detail::FstatatFn fn) { yuzu::agent::confined_fs::detail::set_fstatat_for_test(fn, true); }
+    ~MeasureSeam() { yuzu::agent::confined_fs::detail::set_fstatat_for_test(nullptr, false); }
+    MeasureSeam(const MeasureSeam&) = delete;
+    MeasureSeam& operator=(const MeasureSeam&) = delete;
+};
+
+} // namespace
+
+TEST_CASE("unlink_unchanged puts back an entry that another file replaced after the check", "[certificates_delete][unlink]") {
+    yuzu::test::TempDir tmp("yuzu_test_certdelswap_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path dir = fs::canonical(tmp.path / "certs");
+    write_file(dir / "a.pem", kReal);
+    const rd::FileStamp stamp = stamp_of(dir / "a.pem");
+    const std::string intruder = kReal + kExpired + kReal; // a bundle the checks never saw
+    write_file(dir / "swap.tmp", intruder);
+    g_swap_dir = dir;
+    cx::Answer answer;
+    {
+        const MeasureSeam seam(swap_in_the_capture);
+        answer = cx::unlink_unchanged(dir.string(), "a.pem", stamp);
+    }
+    CHECK(answer.status == "refused");
+    CHECK(answer.reason == "place_changed");
+    CHECK(read_whole(dir / "a.pem") == intruder); // put back under its name, never removed
+    CHECK_FALSE(fs::exists(dir / "swap.tmp"));
+    for (const auto& e : fs::directory_iterator(dir))
+        CHECK(e.path().filename().string().rfind(".yuzu_cfs_capture_", 0) != 0);
+}
+
 TEST_CASE("unlink_unchanged refuses a link in place of the directory or of the file", "[certificates_delete][unlink]") {
     yuzu::test::TempDir tmp("yuzu_test_certdellink_");
     fs::create_directories(tmp.path / "real");

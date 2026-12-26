@@ -317,9 +317,15 @@ inline constexpr Answer kDeadlineExceeded{"refused", "deadline_exceeded"};
 // ---- the unlink: the file the read stamped, under a directory held open ----
 
 /// Removes `name` of the directory `dir` when it is still the regular file whose stamp is `expect`: the directory is opened
-/// once (a link or a missing directory is refused), the entry is judged from that descriptor without following a link, and
-/// agent-core's confined unlink removes it by the same descriptor, refusing a file larger than the one read. Equality of
-/// the stamp (device, inode, size, modification and change times) is what ties the removal to the bytes the checks read.
+/// once (a link or a missing directory is refused), the entry is judged from that descriptor without following a link (the
+/// whole stamp must be equal), and agent-core's confined unlink then captures the entry under a name nothing can guess and
+/// removes it only when the captured inode is again a regular file with that device, inode, size and modification time;
+/// any other entry is put back under its name and the answer is `place_changed`.
+///
+/// SELECTION stays best-effort, as the confined unlink states: whoever can write the directory and watches it can still put
+/// another file over the capture name between the unlink's own check and its removal, and a rewrite of the same inode that
+/// keeps its size and modification time is not seen. Neither is closed here, so `ok` is not a proof that the bytes removed
+/// are the bytes read.
 [[nodiscard]] inline Answer unlink_unchanged(const std::string& dir, const std::string& name, const rd::FileStamp& expect) {
     namespace cfs = ::yuzu::agent::confined_fs;
     const cfs::OpenRootResult opened = cfs::open_root(dir);
@@ -341,7 +347,7 @@ inline constexpr Answer kDeadlineExceeded{"refused", "deadline_exceeded"};
     if (!S_ISREG(seen.st_mode) || !(*live == expect))
         return kPlaceChanged;
 
-    const cfs::UnlinkOutcome out = cfs::unlink_at(dir_fd, name, cfs::UnlinkKind::File, expect.size);
+    const cfs::UnlinkOutcome out = cfs::unlink_at(dir_fd, name, cfs::UnlinkKind::File, expect.size, &expect);
     const Answer answer = unlink_answer(out);
     if (answer.status == "failed")
         spdlog::warn("certificates delete: the unlink did not complete ({}, errno {})", answer.reason, out.os_error);
