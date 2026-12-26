@@ -1229,8 +1229,9 @@ TEST_CASE("a file index or volume serial that is not the handle's is descriptor_
     WinFile file;
     const WinHandle holder = open_for_read(file.file.path, kShareAll);
     REQUIRE(holder);
-    if (!volume_trusted(holder))
-        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE(no_trusted_volume(file, "its refusal comes before the index check"));
+    // Each refusal of an identity is made ahead of the volume rule, so it is asserted on any volume; the request that
+    // matches goes on to that rule, and has a digest only where the volume's stamp is trusted.
+    const bool trusted = volume_trusted(holder);
     const std::uint64_t index = listed_file_index(holder);
     REQUIRE(index != 0); // the listing gives a disk file its index
 
@@ -1245,8 +1246,10 @@ TEST_CASE("a file index or volume serial that is not the handle's is descriptor_
     auto right = handle_request(holder);
     right.expected_object_id = index;
     const auto checked = yuzu::agent::hash_open_descriptor(right, 20s);
-    CHECK(checked.outcome == DescriptorHashOutcome::ok);
-    CHECK(checked.hex == file.digest());
+    REQUIRE(checked.status == BoundedStatus::Completed);
+    CHECK(checked.outcome ==
+          (trusted ? DescriptorHashOutcome::ok : DescriptorHashOutcome::unverifiable_filesystem));
+    CHECK(checked.hex == (trusted ? file.digest() : std::string{}));
 
     auto none = handle_request(holder);
     none.expected_object_id = 0; // the listing read no index: no file to compare
