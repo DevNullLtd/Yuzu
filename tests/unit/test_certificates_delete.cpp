@@ -751,7 +751,7 @@ TEST_CASE("the verify read of a keychain delete proves absence only from a page 
     const std::string occ = occ_of(item);
     for (const auto& c : cases) {
         INFO(c.what);
-        ChunkSpec page = spec_of({}, true); // the keychain no longer holds the certificate
+        ChunkSpec page = spec_of({}, true); // the keychain does not hold the certificate
         page.changed_reads = c.changed_reads;
         Script verify;
         verify.chunks = {std::move(page)};
