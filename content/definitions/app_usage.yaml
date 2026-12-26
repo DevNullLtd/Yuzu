@@ -388,7 +388,7 @@ spec:
     # state|off|0
     # status|changed | status|unchanged
     # constrained|foreground_not_captured|<detail>     Linux and macOS
-    # A state or status row has two fields; a constrained row has three.
+    # A status row has two fields; a state row and a constrained row have three.
     columns:
       - name: row
         type: string
