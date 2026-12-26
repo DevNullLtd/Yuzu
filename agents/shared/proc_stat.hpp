@@ -5,7 +5,6 @@
 
 #include <cstdint>
 #include <istream>
-#include <iterator>
 #include <limits>
 #include <optional>
 #include <string>
@@ -49,14 +48,25 @@ namespace yuzu::shared {
     return std::nullopt;
 }
 
+/// The whole text of an open stream, up to a NUL; nullopt when the stream is unreadable or a read
+/// fails. A /proc file whose process exits mid-read fails with ESRCH: std::getline turns that into
+/// badbit, where a streambuf iterator would let the streambuf's exception out.
+[[nodiscard]] inline std::optional<std::string> read_whole_stream(std::istream& in) {
+    if (!in)
+        return std::nullopt;
+    std::string text;
+    std::getline(in, text, '\0');
+    if (in.bad())
+        return std::nullopt;
+    return text;
+}
+
 /// The start time from an open /proc/<pid>/stat stream. Reads the WHOLE stream, never one line: a
 /// process names itself with prctl and the name may hold a newline, which would leave a first line
 /// without its closing ')'. nullopt when the stream is unreadable or off-shape.
 [[nodiscard]] inline std::optional<std::uint64_t> read_stat_start_ticks(std::istream& in) {
-    if (!in)
-        return std::nullopt;
-    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-    return parse_stat_start_ticks(text);
+    const auto text = read_whole_stream(in);
+    return text ? parse_stat_start_ticks(*text) : std::nullopt;
 }
 
 /// A row is trustworthy only when the process start time seen at enumeration equals the one seen

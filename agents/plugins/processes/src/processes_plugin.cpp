@@ -153,12 +153,12 @@ struct StatFacts {
 StatFacts read_stat_facts(unsigned long pid) {
     std::ifstream ifs("/proc/" + std::to_string(pid) + "/stat");
     StatFacts out;
-    if (!ifs.is_open())
-        return out;
     // The whole stream, as read_stat_start_ticks reads it: a name may hold a newline.
-    const std::string text{std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>()};
-    out.start_ticks = yuzu::shared::parse_stat_start_ticks(text);
-    if (const auto stat = yuzu::shared::proc_perf::parse_linux_pid_stat_fields(text))
+    const auto text = yuzu::shared::read_whole_stream(ifs);
+    if (!text)
+        return out;
+    out.start_ticks = yuzu::shared::parse_stat_start_ticks(*text);
+    if (const auto stat = yuzu::shared::proc_perf::parse_linux_pid_stat_fields(*text))
         out.kernel_thread = yuzu::shared::linux_kernel_thread(*stat);
     return out;
 }
