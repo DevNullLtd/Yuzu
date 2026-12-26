@@ -54,6 +54,7 @@
 #elif defined(__APPLE__)
 #include <chrono>
 
+#include <yuzu/agent/runner_status.hpp>    // yuzu::agent::forward_runner_failure (ABI4 result seam)
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess (K-7/CDX-07)
 
 #include "bitlocker_macos_apfs.hpp"
@@ -72,7 +73,8 @@ constexpr std::chrono::seconds kBitlockerCmdDeadline{20};
 // the old shell-wrapped form relied on is equivalent to merge_stderr=false,
 // the runner's default, so stderr is dropped the same way with no shell
 // needed to do it.
-std::string run_macos_tool(const std::vector<std::string>& argv, std::string_view operation) {
+std::string run_macos_tool(yuzu::CommandContext& ctx, const std::vector<std::string>& argv,
+                           std::string_view operation, bool& hit_deadline) {
     auto res = yuzu::agent::run_bounded_subprocess(
         argv, yuzu::agent::SubprocessOptions{.deadline = kBitlockerCmdDeadline});
     // A deadline-killed or exec-failed tool returns empty/partial output that
@@ -83,6 +85,10 @@ std::string run_macos_tool(const std::vector<std::string>& argv, std::string_vie
         spdlog::warn("bitlocker: degraded {} (timed_out={}, tool_ran={}, truncated={})", operation,
                      res.timed_out, res.tool_ran, res.output_truncated);
     }
+    // A deadline-killed tool also says so on the result seam, so a caller that needs a complete
+    // answer (the daily sync) can tell it from a genuinely empty one.
+    yuzu::agent::forward_runner_failure(ctx, res);
+    hit_deadline = res.timed_out;
     std::string result = res.output;
     while (!result.empty() && (result.back() == '\n' || result.back() == '\r'))
         result.pop_back();
@@ -296,7 +302,9 @@ void list_luks_volumes(yuzu::CommandContext& ctx) {
 void report_filevault_status(yuzu::CommandContext& ctx) {
     // sink: bitlocker/report_filevault_status#1 — rung 2, clean argv
     // through the bounded runner (no shell).
-    auto fdesetup_output = run_macos_tool({"/usr/bin/fdesetup", "status"}, "fdesetup status");
+    bool hit_deadline = false;
+    auto fdesetup_output =
+        run_macos_tool(ctx, {"/usr/bin/fdesetup", "status"}, "fdesetup status", hit_deadline);
     if (fdesetup_output.find("On") != std::string::npos ||
         fdesetup_output.find("FileVault is On") != std::string::npos) {
         ctx.write_output("filevault|enabled");
@@ -312,9 +320,14 @@ void report_filevault_status(yuzu::CommandContext& ctx) {
             std::format("filevault|unknown|{}", yuzu::util::safe_output_field(fdesetup_output)));
     }
 
+    // A tool that hit its deadline ends the read: a later tool's own failure would replace the
+    // deadline status on the result seam, and the daily sync would send a cut-short report.
+    if (hit_deadline)
+        return;
+
     // sink: bitlocker/report_filevault_status#2 — rung 2, clean argv
     // through the bounded runner (no shell).
-    auto diskutil_output = run_macos_tool({"/usr/bin/diskutil", "apfs", "list"}, "diskutil apfs list");
+    auto diskutil_output = run_macos_tool(ctx, {"/usr/bin/diskutil", "apfs", "list"}, "diskutil apfs list", hit_deadline);
     auto volumes = yuzu::bitlocker::macos::parse_diskutil_apfs_list(diskutil_output);
     for (const auto& vol : volumes) {
         // plg-L1 (round-4 review): escape every dynamic field before the positional

@@ -4,9 +4,12 @@
  * ended (the payload pass, an UPDATE that keeps every other column) and is deleted, with its
  * attempts, 180 days after it ended (the request pass), leaving a dedup tombstone when it carried a
  * caller key; a tombstone is deleted 30 days after that. A request that has not ended is never
- * selected by any pass, and the request pass also keeps one whose audit row is still owed. The
- * guard cases run on each of the three passes: a missing anchor, a clock step of either direction,
- * a would-wipe, an unusable reading, the cap, the lock and the shared anchor.
+ * selected by any pass, and the request pass also keeps one whose audit row is still owed. A `dead`
+ * request that carries an ordering key (PR 2.3) holds its key until an operator releases it, so no
+ * pass selects it at any age; once released (cancelled) it ages like the others, and a `dead`
+ * request without a key does so from the start. The guard cases run on each of the three passes: a
+ * missing anchor, a clock step of either direction, a would-wipe, an unusable reading, the cap, the
+ * lock and the shared anchor.
  *
  * The [pg] cases skip when YUZU_TEST_POSTGRES_DSN is unset and fail when it is set but broken
  * (docs/postgres-store-playbook.md section 7). The cases without that tag need no database.
@@ -14,6 +17,7 @@
 #include "outbound_request_retention.hpp"
 
 #include "outbound_request_store.hpp"
+#include "outbound_request_support.hpp"
 #include "outbound_sha256.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
@@ -27,6 +31,7 @@
 #include <libpq-fe.h>
 #include <yuzu/metrics.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -34,6 +39,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -43,6 +49,7 @@ using yuzu::server::pg::ClockGuardedPruneOutcome;
 using yuzu::server::pg::PgConn;
 using yuzu::server::pg::PgPool;
 using yuzu::server::pg::PgResult;
+using yuzu::test::cancel_now;
 
 namespace {
 
@@ -186,6 +193,7 @@ struct Row {
     std::string external_ref; ///< empty = none
     std::string variables = "variables-text";
     bool payload_dropped = false; ///< the payload pass had run: empty variables, the stamp set
+    std::string ordering_key;     ///< ordering key; empty = none (the sequence number follows it)
 };
 
 std::string insert_row_sql(const Row& r) {
@@ -196,7 +204,7 @@ std::string insert_row_sql(const Row& r) {
            "pack_digest, definition_id, submitter, namespace_key, caller_key, payload_digest, "
            "variables, body_bytes, state, attempt_token, claim_expires_at, expires_at, created_at, "
            "updated_at, outcome, outcome_reason, external_ref, audit_owed, submit_audit_owed, "
-           "payload_dropped_at) "
+           "payload_dropped_at, ordering_key, ordering_seq) "
            "VALUES (7, 'example_api', 1, decode(repeat('aa', 32), 'hex'), 'create_record', "
            "'alice', decode(repeat('bb', 32), 'hex'), " +
            (r.key.empty() ? std::string{"NULL"} : quote(r.key)) +
@@ -208,7 +216,12 @@ std::string insert_row_sql(const Row& r) {
            (terminal ? "'seeded_reason'" : "NULL") + ", " +
            (r.external_ref.empty() ? std::string{"NULL"} : quote(r.external_ref)) + ", " +
            (r.audit_owed ? "true" : "false") + ", " + (r.submit_audit_owed ? "true" : "false") +
-           ", " + (r.payload_dropped ? "now() - interval '1 day'" : "NULL") + ") RETURNING id";
+           ", " + (r.payload_dropped ? "now() - interval '1 day'" : "NULL") + ", " +
+           (r.ordering_key.empty()
+                ? std::string{"NULL, NULL"}
+                : quote(r.ordering_key) +
+                      ", nextval('outbound_request_store.request_ordering_seq')") +
+           ") RETURNING id";
 }
 
 std::string add(const Fixture& f, const Row& row) {
@@ -228,6 +241,51 @@ void add_bulk_requests(const Fixture& f, int n, int age_days, const std::string&
           "now() + interval '1 day', " +
           at + ", " + at + ", 'seeded_reason' FROM generate_series(1, " + std::to_string(n) +
           ") g");
+}
+
+/// `n` requests in `state`, as a store from before the ordering key left them: inserted by SQL
+/// without the two ordering columns, so it works only on a database rewound with
+/// rewind_to_version_4. Keys `<tag>-1` .. `<tag>-n`, last changed `age_days` ago.
+void add_pre_ordering_requests(const Fixture& f, int n, int age_days, const std::string& tag,
+                               const std::string& state) {
+    const std::string at = "now() - interval '" + std::to_string(age_days) + " days'";
+    f.sql("INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
+          "pack_digest, definition_id, submitter, namespace_key, caller_key, payload_digest, "
+          "variables, body_bytes, state, expires_at, created_at, updated_at, outcome_reason) "
+          "SELECT 7, 'example_api', 1, decode(repeat('aa', 32), 'hex'), 'create_record', 'alice', "
+          "decode(repeat('bb', 32), 'hex'), '" +
+          tag + "-' || g, decode(repeat('cc', 32), 'hex'), '\\x00', 10, '" + state +
+          "', now() + interval '1 day', " + at + ", " + at +
+          ", 'seeded_reason' FROM generate_series(1, " + std::to_string(n) + ") g");
+}
+
+/// Rewinds the database to what a build with migration 4 left: no ordering key, sequence number or
+/// sequence, the prune, payload-drop and per-submitter indexes as that build made them, the
+/// recorded version 4 and no recorded hash for version 5. Dropping the two columns takes with it
+/// every index that names them.
+void rewind_to_version_4(const Fixture& f) {
+    const std::string prunable =
+        "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+        "AND NOT audit_owed AND NOT submit_audit_owed "
+        "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+    const std::string droppable =
+        "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+        "AND payload_dropped_at IS NULL "
+        "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+    f.sql("ALTER TABLE outbound_request_store.request DROP COLUMN ordering_key;"
+          "ALTER TABLE outbound_request_store.request DROP COLUMN ordering_seq;"
+          "DROP SEQUENCE IF EXISTS outbound_request_store.request_ordering_seq;"
+          "CREATE INDEX request_prune_idx ON outbound_request_store.request ((" +
+          prunable + ")) WHERE (" + prunable +
+          ") IS NOT NULL;"
+          "CREATE INDEX request_payload_drop_idx ON outbound_request_store.request ((" +
+          droppable + ")) WHERE (" + droppable +
+          ") IS NOT NULL;"
+          "CREATE INDEX request_submitter_queue_idx ON outbound_request_store.request "
+          "(submitter) WHERE state IN ('pending','sending','retry_wait','needs_resolution');"
+          "UPDATE public.schema_meta SET version = 4 WHERE store = 'outbound_request_store';"
+          "DELETE FROM public.yuzu_schema_migrations WHERE store = 'outbound_request_store' AND "
+          "version = 5");
 }
 
 /// `n` tombstones whose request row was deleted `age_days` ago, keys `<tag>-1` .. `<tag>-n`.
@@ -332,6 +390,96 @@ NewRequest resubmit(const std::string& key) {
     r.body_bytes = 10;
     return r;
 }
+
+/// Threads that are joined when the object goes away, on every exit path.
+struct Joiner {
+    std::vector<std::thread> threads;
+    Joiner() = default;
+    Joiner(const Joiner&) = delete;
+    Joiner& operator=(const Joiner&) = delete;
+    void join_all() {
+        for (auto& thread : threads) {
+            if (thread.joinable())
+                thread.join();
+        }
+    }
+    ~Joiner() { join_all(); }
+};
+
+/// A session-level advisory lock held by a connection of its own. Destroying the object closes the
+/// connection, which releases the lock, so a failed check cannot leave a waiter stuck.
+class AdvisoryGate {
+public:
+    AdvisoryGate(const std::string& dsn, std::string key_sql)
+        : conn_{PQconnectdb(dsn.c_str())}, key_sql_(std::move(key_sql)) {
+        REQUIRE(PQstatus(conn_.get()) == CONNECTION_OK);
+        run("SELECT pg_advisory_lock(" + key_sql_ + ")");
+        held_ = true;
+    }
+    AdvisoryGate(const AdvisoryGate&) = delete;
+    AdvisoryGate& operator=(const AdvisoryGate&) = delete;
+    ~AdvisoryGate() = default;
+    void release() {
+        if (held_) {
+            held_ = false;
+            run("SELECT pg_advisory_unlock(" + key_sql_ + ")");
+        }
+    }
+
+private:
+    void run(const std::string& sql) {
+        PgResult res{PQexec(conn_.get(), sql.c_str())};
+        INFO(sql << " -> " << PQerrorMessage(conn_.get()));
+        REQUIRE(res.ok());
+    }
+    PgConn conn_;
+    std::string key_sql_;
+    bool held_ = false;
+};
+
+/// A connection of its own that stays open, for a case that reads the database many times while
+/// two calls are in flight: no new connection per read, so the reads cost little of the store's
+/// own lock and statement bounds that run meanwhile.
+class Probe {
+public:
+    explicit Probe(const std::string& dsn) : conn_{PQconnectdb(dsn.c_str())} {
+        REQUIRE(PQstatus(conn_.get()) == CONNECTION_OK);
+    }
+    Probe(const Probe&) = delete;
+    Probe& operator=(const Probe&) = delete;
+    /// The first column of the rows `sql` returns, one row per line.
+    [[nodiscard]] std::string value(const std::string& sql) const {
+        PgResult res{PQexec(conn_.get(), sql.c_str())};
+        INFO(sql << " -> " << PQerrorMessage(conn_.get()));
+        REQUIRE(res.ok());
+        std::string out;
+        for (int i = 0; i < PQntuples(res.get()); ++i)
+            out += std::string{i ? "\n" : ""} + PQgetvalue(res.get(), i, 0);
+        return out;
+    }
+
+private:
+    PgConn conn_;
+};
+
+/// True once the scalar `sql` answers `want`, or false after `limit`. Used to see that a session is
+/// waiting, so a case orders two calls by what the database shows, never by a fixed delay. It reads
+/// every five milliseconds on the probe's one connection.
+bool wait_for_value(const Probe& probe, const std::string& sql, const std::string& want,
+                    std::chrono::milliseconds limit = std::chrono::seconds{10}) {
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (probe.value(sql) == want)
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    return false;
+}
+
+/// Rows of filler in the overlap case's table: a few hundred rows inside the window, so that the
+/// table has the size and the statistics a table of this kind has (and the cases that look at the
+/// plan have something to plan over).
+constexpr int kFillerRows = 300;
 
 } // namespace
 
@@ -758,12 +906,12 @@ TEST_CASE("payload retention[pg]: the database refuses a stamp on a request that
     CHECK(f.requests("id = '" + ended + "' AND state = 'delivered'") == "1");
 }
 
-TEST_CASE("payload retention[pg]: a dead request is dropped and pruned like the others until "
-          "ordered delivery exists",
+TEST_CASE("payload retention[pg]: a dead request without an ordering key is dropped and pruned "
+          "like the others",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    // Pinned on purpose: no request can block a key yet, so a dead request is not held back.
-    // Ordered delivery has to change this test when it keeps a blocking dead request.
+    // A dead request with no ordering key blocks nothing, so it is not held back. The one that
+    // carries an ordering key is held back, by the cases below.
     const std::string dead = add(f, {.state = "dead", .age_days = 181, .key = "k-dead"});
     add(f, {.age_days = 1, .key = "k-recent"});
     f.settle("payload");
@@ -773,6 +921,61 @@ TEST_CASE("payload retention[pg]: a dead request is dropped and pruned like the 
     CHECK(f.retention->run_request_pass() == 1);
     CHECK(f.requests("id = '" + dead + "'") == "0");
     CHECK(f.tombstones("caller_key = 'k-dead' AND state = 'dead'") == "1");
+}
+
+TEST_CASE("payload retention[pg]: a dead head that holds its ordering key keeps its payload at any "
+          "age, until it is released",
+          "[pg][outbound_request][outbound_retention][outbound_ordering]") {
+    Fixture f;
+    // A pruned-eligible dead head: 400 days old, with a waiting request of its key behind it.
+    // Beside it a dead request without a key and a delivered one with a key, of the same age, which
+    // go.
+    const std::string head =
+        add(f, {.state = "dead", .age_days = 400, .key = "k-head", .ordering_key = "order-1"});
+    add(f, {.state = "pending", .age_days = 1, .key = "k-next", .ordering_key = "order-1"});
+    const std::string unkeyed = add(f, {.state = "dead", .age_days = 400, .key = "k-unkeyed-dead"});
+    const std::string delivered =
+        add(f, {.age_days = 400, .key = "k-keyed-delivered", .ordering_key = "order-2"});
+    add(f, {.age_days = 1, .key = "k-recent"});
+    f.settle("payload");
+    const std::string held = "' AND payload_dropped_at IS NULL AND "
+                             "convert_from(variables, 'UTF8') = 'variables-text'";
+
+    CHECK(f.retention->run_payload_pass() == 2);
+    // Pass after pass, the head keeps its payload and is never stamped.
+    for (int i = 0; i < 3; ++i)
+        CHECK(f.retention->run_payload_pass() == 0);
+    CHECK(f.requests("id = '" + head + held) == "1");
+    CHECK(f.requests("id IN ('" + unkeyed + "', '" + delivered +
+                     "') AND payload_dropped_at IS NOT NULL AND length(variables) = 0") == "2");
+
+    // The operator releases it. It is cancelled, its window runs from the release, and the next
+    // pass after that window drops its payload.
+    const auto released = cancel_now(*f.store, head);
+    REQUIRE(released.has_value());
+    REQUIRE(released->applied);
+    CHECK(f.requests("id = '" + head +
+                     "' AND state = 'cancelled' AND outcome = 'ok' AND "
+                     "outcome_reason = 'operator_cancelled'") == "1");
+    CHECK(f.retention->run_payload_pass() == 0);
+    CHECK(f.requests("id = '" + head + held) == "1");
+    f.sql("UPDATE outbound_request_store.request SET updated_at = updated_at - interval '31 days' "
+          "WHERE id = '" +
+          head + "'");
+    CHECK(f.retention->run_payload_pass() == 1);
+    CHECK(f.requests("id = '" + head + "' AND payload_dropped_at IS NOT NULL") == "1");
+}
+
+TEST_CASE("payload retention[pg]: a held dead head is not an overdue payload",
+          "[pg][outbound_request][outbound_retention][outbound_ordering]") {
+    Fixture f;
+    add(f, {.state = "dead", .age_days = 100, .key = "k-head", .ordering_key = "order-1"});
+    f.store->refresh_depth_gauges();
+    CHECK(f.metrics.gauge(kPayloadsOverdue).value() == 0);
+    // The same request without a key is overdue.
+    add(f, {.state = "dead", .age_days = 100, .key = "k-unkeyed-dead"});
+    f.store->refresh_depth_gauges();
+    CHECK(f.metrics.gauge(kPayloadsOverdue).value() == 1);
 }
 
 TEST_CASE("payload retention[pg]: the drop does not restart the evidence window",
@@ -1149,6 +1352,80 @@ TEST_CASE("request retention[pg]: a request without a caller key leaves no tombs
     CHECK(f.tombstones() == "0");
 }
 
+TEST_CASE("request retention[pg]: a dead head that holds its ordering key is never pruned until it "
+          "is released, then it goes at the next window",
+          "[pg][outbound_request][outbound_retention][outbound_ordering]") {
+    Fixture f;
+    // A pruned-eligible dead head: 400 days old, with a waiting request of its key behind it.
+    // Beside it a dead request without a key and a delivered one with a key, of the same age, which
+    // go.
+    const std::string head =
+        add(f, {.state = "dead", .age_days = 400, .key = "k-head", .ordering_key = "order-1"});
+    const std::string next =
+        add(f, {.state = "pending", .age_days = 1, .key = "k-next", .ordering_key = "order-1"});
+    add(f, {.state = "dead", .age_days = 400, .key = "k-unkeyed-dead"});
+    add(f, {.age_days = 400, .key = "k-keyed-delivered", .ordering_key = "order-2"});
+    add(f, {.age_days = 1, .key = "k-recent"});
+    add_attempt(f, head);
+    f.settle("request");
+
+    CHECK(f.retention->run_request_pass() == 2);
+    // It survives every pass, with its attempt record, and leaves no tombstone.
+    for (int i = 0; i < 3; ++i)
+        CHECK(f.retention->run_request_pass() == 0);
+    CHECK(f.requests("id = '" + head + "' AND state = 'dead'") == "1");
+    CHECK(f.attempts() == "1");
+    CHECK(f.tombstones("caller_key = 'k-head'") == "0");
+
+    // Released, it is cancelled and its window runs from the release.
+    const auto released = cancel_now(*f.store, head);
+    REQUIRE(released.has_value());
+    REQUIRE(released->applied);
+    CHECK(f.retention->run_request_pass() == 0);
+    CHECK(f.requests("id = '" + head + "'") == "1");
+    f.sql("UPDATE outbound_request_store.request SET updated_at = updated_at - interval '181 days' "
+          "WHERE id = '" +
+          head + "'");
+    CHECK(f.retention->run_request_pass() == 1);
+    CHECK(f.requests("id = '" + head + "'") == "0");
+    CHECK(f.attempts() == "0");
+    CHECK(f.tombstones("caller_key = 'k-head' AND state = 'cancelled' AND "
+                       "outcome = 'ok' AND outcome_reason = 'operator_cancelled'") == "1");
+    // The waiting request is not an ended request: it stays.
+    CHECK(f.requests("id = '" + next + "' AND state = 'pending'") == "1");
+}
+
+TEST_CASE("request retention[pg]: rows from before the ordering key keep their windows after the "
+          "upgrade",
+          "[pg][outbound_request][outbound_retention][outbound_ordering]") {
+    Fixture f;
+    rewind_to_version_4(f);
+    // As that build left them: dead and delivered requests that ended 400 days ago, and a recent
+    // one.
+    add_pre_ordering_requests(f, 3, 400, "old-dead", "dead");
+    add_pre_ordering_requests(f, 2, 400, "old-delivered", "delivered");
+    add_pre_ordering_requests(f, 1, 1, "old-recent", "delivered");
+    {
+        OutboundRequestStore upgraded{*f.pool};
+        REQUIRE(upgraded.is_open());
+    }
+    CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
+                  "'outbound_request_store'") == "5");
+    // No row has a key or a sequence number, and the indexes are the ones that serve the new text.
+    CHECK(f.requests("ordering_key IS NULL AND ordering_seq IS NULL") == "6");
+    CHECK(f.value("SELECT count(*) FROM pg_indexes WHERE schemaname = 'outbound_request_store' "
+                  "AND indexname IN ('request_prune_idx', 'request_payload_drop_idx', "
+                  "'request_submitter_queue_idx') AND indexdef LIKE '%ordering_key%'") == "3");
+    f.settle("payload");
+    f.settle("request");
+    // Every old dead request is dropped and pruned as before, with its tombstone.
+    CHECK(f.retention->run_payload_pass() == 5);
+    CHECK(f.retention->run_request_pass() == 5);
+    CHECK(f.requests() == "1");
+    CHECK(f.tombstones() == "5");
+    CHECK(f.tombstones("state = 'dead'") == "3");
+}
+
 TEST_CASE("request retention[pg]: a request that has not ended is never selected, at any age",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
@@ -1288,6 +1565,185 @@ TEST_CASE("request retention[pg]: a held pass lock skips; the tombstone pass has
     PgResult unlock2{PQexec(holder.get(), "SELECT pg_advisory_unlock(hashtextextended("
                                           "'outbound_request_store:retention_tombstone', 0))")};
     CHECK(unlock2.ok());
+}
+
+TEST_CASE("request retention[pg]: a replay and a request pass that overlap on one old dead "
+          "request leave one winner, and a pending request is never deleted",
+          "[pg][outbound_request][outbound_retention][outbound_replay]") {
+    Fixture f;
+    // The one state in which a request is both prunable and replayable: it has ended as `dead`
+    // with no ordering key (a keyed dead head is never pruned), it carries a caller key (so a
+    // delete leaves a tombstone) and its payload is still held, because the payload pass has not
+    // reached it. That is reachable: the payload pass runs on its own anchor and may decline or
+    // not have run for the whole of a 180 day window, and the request pass does not look at the
+    // payload. A replay then needs only the state, the attempt number and the held payload.
+    const std::string id = add(f, {.state = "dead", .age_days = 181, .key = "k-replay-prune"});
+    add_attempt(f, id);
+    add(f, {.age_days = 1, .key = "k-recent"});
+    // A table of the size and with the statistics a real one has, so that the planner chooses as it
+    // does there (the first section looks at the plan). The filler is inside the window: no pass
+    // selects it.
+    add_bulk_requests(f, kFillerRows, 1, "filler");
+    f.sql("ANALYZE outbound_request_store.request");
+    f.settle("request");
+    REQUIRE(f.requests("id = '" + id +
+                       "' AND payload_dropped_at IS NULL AND ordering_key IS NULL "
+                       "AND " +
+                       std::string{kPrunableAtSql} + " < " +
+                       std::to_string(f.now_ms() - kRowRetentionMs)) == "1");
+
+    // -1 while the call runs; 0 not applied; 1 applied; 100 plus the error otherwise.
+    std::atomic<int> replay_result{-1};
+    std::atomic<int> replay_generation{0};
+    std::atomic<int> pruned{-100};
+    const auto start_replay = [&](Joiner& joiner) {
+        joiner.threads.emplace_back([&] {
+            const auto out = f.store->replay_dead(id, 0, kDefaultTtl);
+            if (!out) {
+                replay_result.store(100 + static_cast<int>(out.error()));
+                return;
+            }
+            replay_generation.store(out->generation);
+            replay_result.store(out->applied ? 1 : 0);
+        });
+    };
+    const std::string waiting_on_advisory =
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND "
+        "wait_event_type = 'Lock' AND wait_event = 'advisory'";
+    const std::string id_text = "id = '" + id + "'";
+
+    // How long the case waits to see a call waiting. It is under the store's five second statement
+    // bound, so a wait that runs out fails the case at the wait, not as a later `Busy` answer. The
+    // store's own bounds on the held replay (two seconds on its lock wait, five on a statement) run
+    // meanwhile, and the case polls on one connection every five milliseconds to stay well inside
+    // them.
+    constexpr auto kWindow = std::chrono::seconds{4};
+    const std::string delete_waiting =
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND "
+        "wait_event_type = 'Lock' AND query LIKE 'DELETE FROM%'";
+
+    SECTION("the replay holds the row first and the pass waits for it") {
+        // The replay's UPDATE is stalled, inside its transaction and after it has locked the row,
+        // by a trigger that waits for an advisory lock this case holds. The trigger lifts the lock
+        // wait bound of that one transaction (the store sets two seconds). It cannot lift the
+        // statement bound (five seconds) of the UPDATE it runs in, which is armed when the
+        // statement starts; so the work between the stall and the release is kept to two waits
+        // (each reads on one connection every five milliseconds), one thread start and one row
+        // read.
+        f.sql("CREATE FUNCTION outbound_request_store.stall_replay() RETURNS trigger AS $$ BEGIN "
+              "IF OLD.state = 'dead' AND NEW.state = 'pending' THEN "
+              "PERFORM set_config('lock_timeout', '0', true); "
+              "PERFORM pg_advisory_xact_lock(7240417::bigint); END IF; RETURN NEW; END $$ "
+              "LANGUAGE plpgsql");
+        f.sql("CREATE TRIGGER stall_replay BEFORE UPDATE ON outbound_request_store.request FOR "
+              "EACH ROW EXECUTE FUNCTION outbound_request_store.stall_replay()");
+
+        // The plan that matters. A delete of the form `WHERE ctid IN (SELECT ctid ... LIMIT n)`
+        // that is planned as a Tid Scan removed a row that the replay had made `pending` while the
+        // delete waited for it, on PostgreSQL 16.10 and 17.6 (16.11, 16.15 and 18.4 kept it). On
+        // this table the planner chooses a hash join instead (seen on 16.10: the row survived), so
+        // the case would pass on those versions with or without the guard's repeat of the cutoff.
+        // The prune therefore runs on a pool whose sessions have hash and merge joins and
+        // sequential scans switched off (a database-level setting, seen by connections opened
+        // after it), which leaves the Tid Scan as the way to join on ctid.
+        f.sql("DO $$ BEGIN "
+              "EXECUTE format('ALTER DATABASE %I SET enable_hashjoin = off', current_database()); "
+              "EXECUTE format('ALTER DATABASE %I SET enable_mergejoin = off', current_database()); "
+              "EXECUTE format('ALTER DATABASE %I SET enable_seqscan = off', current_database()); "
+              "END $$");
+        // The guard builds its statement inside its own function, so the text below is a copy of
+        // the delete without the cutoff repeated outside the subselect (the
+        // repeat is pinned by the retention lexical gate). It is the statement on which the
+        // versions above delete the replayed row; this check shows that the table and the
+        // settings give it the Tid Scan. The pass below runs the guard's own statement, which
+        // repeats the cutoff, and the case checks that the row is kept.
+        const std::string unrepeated =
+            "DELETE FROM outbound_request_store.request WHERE ctid IN (SELECT ctid FROM "
+            "outbound_request_store.request WHERE " +
+            std::string{kPrunableAtSql} + " < " + std::to_string(f.now_ms() - kRowRetentionMs) +
+            "::bigint LIMIT " + std::to_string(kRowPruneCapPerPass) + "::integer) RETURNING 1";
+        const std::string plan = f.value("EXPLAIN " + unrepeated);
+        INFO(plan);
+        REQUIRE(plan.find("Tid Scan") != std::string::npos);
+        PgPool steered_pool{{.conninfo = f.dsn(), .size = 2}};
+        REQUIRE(steered_pool.valid());
+        OutboundRequestRetention steered{steered_pool, *f.store};
+        steered.set_metrics(&f.metrics);
+
+        Probe probe{f.dsn()};
+        Joiner
+            joiner; // declared before the gate: the gate is released first, then the threads join
+        AdvisoryGate gate{f.dsn(), "7240417::bigint"};
+        start_replay(joiner);
+        // The replay is inside its transaction, stalled at its UPDATE, with the row locked.
+        REQUIRE(wait_for_value(probe, waiting_on_advisory, "1", kWindow));
+        CHECK(replay_result.load() == -1);
+
+        joiner.threads.emplace_back([&] { pruned.store(steered.run_request_pass()); });
+        // The pass has selected the old row and its DELETE waits for the row the replay holds:
+        // both calls are in flight at once, and neither has changed the row.
+        REQUIRE(wait_for_value(probe, delete_waiting, "1", kWindow));
+        CHECK(pruned.load() == -100);
+        CHECK(replay_result.load() == -1);
+        CHECK(probe.value("SELECT count(*) FROM outbound_request_store.request WHERE " + id_text +
+                          " AND state = 'dead' AND generation = 1") == "1");
+
+        gate.release();
+        joiner.join_all();
+
+        // The replay won: the row is there, pending, one generation on, with its attempt record
+        // and without a tombstone; the pass deleted nothing and did not decline. A replay that
+        // answers `Busy` here ran out of the store's own bound while the case waited: the machine
+        // was too slow for the window above.
+        INFO("replay answer " << replay_result.load() << " (Busy is "
+                              << 100 + static_cast<int>(RequestError::Busy) << ")");
+        CHECK(replay_result.load() == 1);
+        CHECK(replay_generation.load() == 2);
+        CHECK(pruned.load() == 0);
+        CHECK(f.requests(id_text + " AND state = 'pending' AND generation = 2 AND "
+                                   "outcome_reason = 'operator_replayed'") == "1");
+        CHECK(f.requests() == std::to_string(2 + kFillerRows));
+        CHECK(f.attempts() == "1");
+        CHECK(f.tombstones() == "0");
+        CHECK(f.passes("request", "nothing_due") == 1);
+        CHECK(f.deleted_total("request") == 0);
+        CHECK(f.all_declines() == 0);
+        // A pending request has no retention timestamp, so no later pass selects it either.
+        CHECK(f.retention->run_request_pass() == 0);
+        CHECK(f.requests(id_text) == "1");
+    }
+
+    SECTION("the pass deletes first and the replay finds nothing to replay") {
+        // The replay is held at the first thing it does, the enqueue lock, so it is in flight but
+        // has not looked at the row when the pass runs. The pass deletes the old row and writes
+        // its tombstone; the replay then answers not found and brings nothing back. The replay's
+        // wait for that lock is bounded at two seconds by the store and nothing can lift that
+        // bound from outside, so only the pass runs inside the window; every row check follows
+        // the release.
+        Probe probe{f.dsn()};
+        Joiner joiner;
+        AdvisoryGate gate{f.dsn(), "hashtextextended('outbound_request_store:enqueue', 0)"};
+        start_replay(joiner);
+        REQUIRE(wait_for_value(probe, waiting_on_advisory, "1", kWindow));
+        CHECK(replay_result.load() == -1);
+
+        CHECK(f.retention->run_request_pass() == 1);
+
+        gate.release();
+        joiner.join_all();
+
+        // A replay that answers `Busy` here ran out of the store's two second lock bound before
+        // the release: the machine was too slow for the window above.
+        INFO("replay answer " << replay_result.load() << " (Busy is "
+                              << 100 + static_cast<int>(RequestError::Busy) << ")");
+        CHECK(replay_result.load() == 100 + static_cast<int>(RequestError::NotFound));
+        CHECK(f.requests(id_text) == "0");
+        CHECK(f.tombstones("caller_key = 'k-replay-prune'") == "1");
+        CHECK(f.requests("state = 'pending'") == "0");
+        CHECK(f.requests() == std::to_string(1 + kFillerRows));
+        CHECK(f.attempts() == "0");
+        CHECK(f.tombstones() == "1");
+    }
 }
 
 TEST_CASE("request retention[pg]: a second replica's pass finds the anchor the first one stored",

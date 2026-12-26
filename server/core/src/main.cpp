@@ -583,7 +583,7 @@ int main(int argc, char* argv[]) {
     app.add_option("--mfa-step-up-window-secs", cfg.mfa_step_up_window_secs,
                    "Seconds after a TOTP proof that high-risk endpoints accept the session as "
                    "stepped-up (default: 300). A value <= 0 disables the stale-proof "
-                   "requirement on the 46 ordinary step-up routes only: a stale or absent proof "
+                   "requirement on the 50 ordinary step-up routes only: a stale or absent proof "
                    "is neither refused nor recorded, SAML sessions pass, and the auth store is "
                    "not read; engine denials and unwired-store refusals still apply and are "
                    "recorded. Two route classes are NOT switched off by <= 0: approval "
@@ -648,16 +648,26 @@ int main(int argc, char* argv[]) {
 
     // Account lockout — SOC 2 CC6.3. See docs/auth-architecture.md.
     app.add_option("--auth-lockout-threshold", cfg.auth_lockout_threshold,
-                   "Consecutive failed local-password attempts before an account is temporarily "
-                   "locked (default: 5). 0 disables lockout. The counter resets on a successful "
-                   "login or an admin unlock.")
+                   "Consecutive failed local-password attempts from ONE source address before that "
+                   "source is temporarily locked out of the account (default: 5). 0 disables "
+                   "lockout. See also --auth-lockout-account-threshold.")
         ->default_val(5)
         // Fail fast on a negative value rather than silently treating it as
         // "disabled" (Hermes cyber-review F5 / Codex note). 0 is valid (off).
         ->check(CLI::NonNegativeNumber)
         ->envname("YUZU_AUTH_LOCKOUT_THRESHOLD");
+    app.add_option("--auth-lockout-account-threshold", cfg.auth_lockout_account_threshold,
+                   "Failed local-password attempts on one account, from all sources together "
+                   "within one lockout window, "
+                   "before the account refuses every source that has not completed a sign-in to "
+                   "it in the last 30 days (default: 100). Must be at least "
+                   "--auth-lockout-threshold while that is above 0.")
+        ->default_val(100)
+        ->check(CLI::PositiveNumber)
+        ->envname("YUZU_AUTH_LOCKOUT_ACCOUNT_THRESHOLD");
     app.add_option("--auth-lockout-window-secs", cfg.auth_lockout_window_secs,
-                   "Seconds an account stays locked after the threshold is crossed (default: 900). "
+                   "Seconds a lock lasts, for both thresholds (default: 900), and the length "
+                   "of the account threshold's window. "
                    "The lock auto-expires after this window — it is never permanent.")
         ->default_val(900)
         // Reject 0 / negative at parse time instead of the runtime clamp-to-1s
@@ -1339,11 +1349,16 @@ int main(int argc, char* argv[]) {
     // so an operator/auditor can confirm the deployment's brute-force
     // protection from journald without scraping per-event logs. The posture is
     // gated on the Postgres auth store being wired (--postgres-dsn set):
-    // lockout state lives in Postgres (users.failed_login_count / locked_until,
+    // lockout state lives in Postgres (auth.users and auth.login_source_attempts,
     // ADR-0006), not the legacy auth.db. Without --postgres-dsn there is no
     // auth store at all (ADR-0006/0007 fail-closed, no SQLite fallback) and the
     // server will refuse to start below — claiming "active" here would overstate
     // a deployment that will not boot (governance/adversarial C4), so warn honest.
+    if (const auto bad = yuzu::server::account_lockout_config_error(
+            cfg.auth_lockout_threshold, cfg.auth_lockout_account_threshold)) {
+        spdlog::error("{}", *bad);
+        return EXIT_FAILURE;
+    }
     if (cfg.auth_lockout_threshold > 0) {
         if (cfg.postgres_dsn.empty()) {
             spdlog::warn("Account lockout CONFIGURED (threshold={}) but INACTIVE: failed-login "
@@ -1352,9 +1367,11 @@ int main(int argc, char* argv[]) {
                          "will fail closed at boot.",
                          cfg.auth_lockout_threshold);
         } else {
-            spdlog::info("Account lockout active: {} failed local-password attempts → locked "
-                         "for {}s (auto-expiring).",
-                         cfg.auth_lockout_threshold, cfg.auth_lockout_window_secs);
+            spdlog::info("Account lockout active: {} failed local-password attempts from one "
+                         "source lock that source, {} from all sources lock out unrecognised "
+                         "ones, each for {}s (auto-expiring).",
+                         cfg.auth_lockout_threshold, cfg.auth_lockout_account_threshold,
+                         cfg.auth_lockout_window_secs);
         }
     } else {
         spdlog::warn("Account lockout DISABLED (--auth-lockout-threshold=0) — local-password "
@@ -1399,9 +1416,9 @@ int main(int argc, char* argv[]) {
     // disabled state at all (see approver_step_up_window in mfa_factor_state.hpp).
     if (cfg.mfa_step_up_window_secs <= 0) {
         spdlog::warn(
-            "--mfa-step-up-window-secs={} disables the stale-proof requirement on the 46 ordinary "
+            "--mfa-step-up-window-secs={} disables the stale-proof requirement on the 50 ordinary "
             "step-up routes only (REST, dashboard and Settings routes; the three JIT-elevation "
-            "routes keep their own 300 s window). On those 46 a stale or absent proof is neither "
+            "routes keep their own 300 s window). On those 50 a stale or absent proof is neither "
             "refused nor recorded (no SOC 2 CC6.6 `mfa.step_up.required` evidence row), they will "
             "NOT re-prompt for MFA proof, SAML sessions pass, and the auth "
             "store is not read. Engine-principal denials and unwired-auth-store refusals still "
