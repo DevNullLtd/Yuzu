@@ -269,14 +269,14 @@
     "gathered": true,
     "mutating": true
   },
-  "leg_hash": "f695d66bea46",
+  "leg_hash": "0af4bf4d1738",
   "manifest_version": 1,
   "name": "app_usage",
   "outputs": [
     {
       "columns": [
         {
-          "description": "What the row is. state says whether collection is on, listing says the session list was too large or unreadable, session reports one signed-in session, foreground is time with a named application in front, unobserved is time with no application attributed, gap is time that was not collected, and constrained is the Linux and macOS answer. Values: state, listing, session, foreground, unobserved, gap, constrained, error.",
+          "description": "What the row is. state says whether collection is on, listing says the session list was too large or unreadable, session reports one signed-in session, foreground is time with a named application in front, unobserved is time with no application attributed, gap is time that was not collected, and constrained says why the answer is not the whole picture. A state, listing, session or constrained row carries fewer fields than the columns below; the fields it does not use are absent. Values: state, listing, session, foreground, unobserved, gap, constrained, error.",
           "example": "foreground",
           "name": "row",
           "platforms": [
@@ -288,21 +288,25 @@
           "values": null
         },
         {
-          "description": "For foreground, unobserved and gap rows, the UTC day the seconds belong to. A state row carries on or off here, a listing row carries too_many or unavailable, and a session row carries the session id. Values: YYYY-MM-DD, on, off, too_many, unavailable, or a session id.",
+          "description": "For foreground, unobserved and gap rows, the UTC day the seconds belong to. A state row carries on or off here, a listing row carries too_many or unavailable, a session row carries the session id, and a constrained row carries its reason. Values: YYYY-MM-DD, on, off, too_many, unavailable, a session id, or the reason foreground_not_captured, result_capped or store_reset.",
           "example": "2026-12-23",
           "name": "day",
           "platforms": [
-            "windows"
+            "windows",
+            "linux",
+            "darwin"
           ],
           "type": "string",
           "values": null
         },
         {
-          "description": "Which signed-in user the row is about, as the account's security identifier (SID) on Windows; never the account name. A state row carries the epoch second collection was switched on (0 when off), and a session row carries that session's collection status. Values: SID, epoch seconds, or one of collecting, waiting, not_reachable, user_cap, store_full, store_failed.",
+          "description": "Which signed-in user the row is about, as the account's security identifier (SID) on Windows; never the account name. A state row carries the epoch second collection was switched on (0 when off), a session row carries that session's collection status, and a foreground_not_captured row carries its explanation. Values: SID, epoch seconds, one of collecting, waiting, not_reachable, user_cap, store_full, store_failed, or a sentence.",
           "example": "S-1-5-21-1111111111-2222222222-3333333333-1001",
           "name": "user_key",
           "platforms": [
-            "windows"
+            "windows",
+            "linux",
+            "darwin"
           ],
           "type": "string",
           "values": null
@@ -345,23 +349,27 @@
           "values": null
         },
         {
-          "description": "On the state row, whether collection is on or off after the call. On the status row, whether the call changed it. Values: on, off, changed, unchanged.",
+          "description": "On the state row, whether collection is on or off after the call. On the status row, whether the call changed it. On a constrained row, the reason. Values: on, off, changed, unchanged, foreground_not_captured.",
           "example": "on",
           "name": "state",
           "platforms": [
-            "windows"
+            "windows",
+            "linux",
+            "darwin"
           ],
           "type": "string",
           "values": null
         },
         {
-          "description": "On the state row, the epoch second collection was switched on; 0 when it is off. Values: epoch seconds, or 0.",
+          "description": "On the state row, the epoch second collection was switched on; 0 when it is off. On a constrained row, the explanation sentence. Values: epoch seconds, 0, or a sentence.",
           "example": "1766448000",
           "name": "since",
           "platforms": [
-            "windows"
+            "windows",
+            "linux",
+            "darwin"
           ],
-          "type": "int64",
+          "type": "string",
           "values": null
         }
       ],
@@ -647,13 +655,13 @@
       "completeness": "partial",
       "provenance": "`bridge:rows_limited`",
       "status": "`CONSTRAINED`",
-      "when": "`foreground` on Windows with collection on: a `gap` row exists (`slice_lost`, `slice_refused`, `subject_cap`, `not_collected` or `unreadable`), or a session is `not_reachable`, `user_cap`, `store_full` or `store_failed`. The rows are returned; the status says they are not the whole picture."
+      "when": "`foreground` on Windows with collection on: a `gap` row exists (`slice_lost`, `slice_refused`, `subject_cap`, `not_collected` or `unreadable`), or a session is `not_reachable` (also while a failed start of its helper waits out its backoff), `user_cap`, `store_full` or `store_failed`. A slice that returns having covered less than its length, past two seconds, lists the rest as `not_collected`. The rows are returned; the status says they are not the whole picture."
     },
     {
       "completeness": "partial",
       "provenance": "`bridge:result_capped`",
       "status": "`CONSTRAINED`",
-      "when": "`foreground`: the answer reached the 4096-row limit and stops there."
+      "when": "`foreground`: the answer reached the 4096-row limit and stops there; its last row is `constrained|result_capped`."
     },
     {
       "completeness": "partial",
@@ -677,7 +685,7 @@
       "completeness": "partial",
       "provenance": "`bridge:store_reset`",
       "status": "`CONSTRAINED`",
-      "when": "`foreground` on Windows, after a start at which the agent moved its store aside: the answer holds no switch and no stored day (`state|off|0` alone), so the device cannot tell a switch or a day it never held from one that went with the old store."
+      "when": "`foreground` on Windows, after a start at which the agent moved its store aside: the answer holds no switch and no stored day (`state|off|0` alone), so the device cannot tell a switch or a day it never held from one that went with the old store; the answer ends with `constrained|store_reset`."
     },
     {
       "completeness": "partial",
@@ -831,9 +839,9 @@
         }
       ],
       "stamp": {
-        "date": "2026-12-23",
+        "date": "2026-12-26",
         "host_class": "bare-metal",
-        "leg_hash": "f695d66bea46",
+        "leg_hash": "0af4bf4d1738",
         "os": "macos",
         "os_version": "macOS 27.3.1 arm64",
         "privilege": "euid 501"
@@ -971,7 +979,7 @@
   "where_the_data_goes": [
     "**Instruction result.** Every action's rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore, queryable at `/api/responses/{id}`. Rows written by this plugin are served only to callers holding `Forensics:Read` on the stored-response read paths (REST legacy and v1, MCP, the dashboard including the executions drawer and the hardware result poll) and in the server's own consumers of them (bundle collation, result-set membership, policy checks, the live output stream); other readers see them as absent, so an empty result does not imply that no data exists. A read that serves them is audited as `response.forensics.read`, in addition to the ordinary read row where the surface writes one (the dashboard results fragment writes only the forensics row; bundle collation writes this row too, with `surface=bundle`, next to its own `bundle.collate` row). Only the `plugin` name is stored with a row, so the filter works per plugin, not per action. A command's failure text is reduced to a short machine token in the server's derived copies of it (execution record, event outbox and stream, failure notification, analytics event, webhook and offload payload); the stored response row keeps the plugin's own message and is served through the tier. The tier is decided by the plugin the server recorded when it dispatched the command, not by the command id the agent echoes back; a response with no server dispatch record is stored `~unverified` and is served under the same tier.",
     "**Also consumed by daily-sync.** `last_used` is additionally invoked in-process (`LocalDispatcher`, no extra network hop) once per sync cycle by `sync_source_app_usage.cpp` (ADR-0016), once per 24 hours; the server persists the projection in `AppUsageStore`. A `constrained` capture is parsed and skipped (`collect()` returns `std::nullopt`) rather than sent as an empty replace, so a disabled/errored/schema-missing host never overwrites a previously-good server view with \"zero usage\". `summary` and `foreground` are not sync sources — instruction-result only.",
-    "**Foreground time stays on the agent.** The day records live in the agent's `kv_store.db` (namespace `__bridge__`), are served only through `foreground`, and are not part of the daily sync (`last_used` is the only action that sync calls). They are kept for 30 days after the end of their UTC day, then deleted by the agent's purge. At most 32 users per UTC day, 256 application names per user-day and 16 MiB of day records in all are stored; a slice that would pass a limit is refused and its time is shown as a `gap` or a session status, never evicting an older row.",
+    "**Foreground time stays on the agent.** The day records live in the agent's `kv_store.db` (namespace `__bridge__`), are served only through `foreground`, and are not part of the daily sync (`last_used` is the only action that sync calls). They are kept for 30 days after the end of their UTC day, then deleted by the agent's purge. At most 32 users per UTC day, 256 subjects per user-day (application names and the unobserved reasons share the count) and 16 MiB of day records in all are stored; a slice that would pass a limit is refused and its time is shown as a `gap` or a session status, never evicting an older row.",
     "**Not consumed by** Echo itself, DEX, or metrics — `app_usage` only reads `echo.db` (and the agent's own foreground records for `foreground`); it emits no Prometheus series of its own.",
     "**Sensitivity, foreground.** Foreground time is per signed-in user, so it says which application a named account (by SID) had in front and for how long. It carries no window title, document name, URL or text, and collection is off until `foreground_switch` is sent to one device by an administrator or with an approval (securable `Forensics`, `Write`); the switch is audited.",
     "**Sensitivity.** Executable names and run times are a working-hours/presence proxy even with no user column at all — a host whose interactive tools (shell, editor, browser) cluster their `usage_daily` rows in a narrow daily window says something about when its operator is active, regardless of who that operator is. `distinct_users` is a `COUNT(DISTINCT user)` only; no user name, pid, or command line ever leaves the agent's SQLite database — enforced by a grep-based test over the plugin's own sources (`test_app_usage_parsers.cpp`) for the raw process-event table name and `cmdline`.",

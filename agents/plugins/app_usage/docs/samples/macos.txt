@@ -1,4 +1,4 @@
-captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-23 · euid 501 · leg-hash f695d66bea46
+captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-26 · euid 501 · leg-hash 0af4bf4d1738
 == action=summary
 constrained|echo_db_unavailable|/var/lib/yuzu/agent/echo.db|unable to open database file
 [result_status] UNAVAILABLE / PARTIAL / unable to open database file

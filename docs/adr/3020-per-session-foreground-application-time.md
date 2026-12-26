@@ -104,8 +104,8 @@ is already switched on, until the server half of #8935 is built; this is a state
 ### D6. Retention and bounds
 
 A day record is kept **30 days after the end of its UTC day**, deleted by the agent's clock-guarded purge
-(`docs/clock-guarded-retention.md`). The store holds at most 32 users per UTC day, 256 applications per
-user-day and 16 MiB of day records in all. A cap **refuses and never evicts**: nothing stored is deleted to
+(`docs/clock-guarded-retention.md`). The store holds at most 32 users per UTC day, 256 subjects per
+user-day (the applications and the unobserved reasons share the count) and 16 MiB of day records in all. A cap **refuses and never evicts**: nothing stored is deleted to
 make room, and the refused time is shown as a gap or a session status. A slice that does not meet the
 slice contract (`docs/user-session-bridge.md`, section 6.1) is refused whole and never truncated.
 

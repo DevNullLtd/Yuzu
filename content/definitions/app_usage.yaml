@@ -280,7 +280,7 @@ spec:
 
   result:
     # state|on|<since_epoch_s>      collection is on (since when)
-    # state|off|0                   collection is off
+    # state|off|0                   collection is off (the stored rows of the window still follow)
     # listing|too_many              the host reports more sessions than the agent can track
     # listing|unavailable           the host's session list could not be read
     # session|<session_id>|<status> one row per session while collection is on
@@ -288,25 +288,27 @@ spec:
     # unobserved|<day>|<user_key>|<reason>|<seconds>
     # gap|<day>|<user_key>|<reason>|<seconds>
     # constrained|foreground_not_captured|<detail>     Linux and macOS
+    # constrained|result_capped                         the answer reached its row limit
+    # constrained|store_reset                           the agent's store was moved aside and holds no switch or day
     columns:
       - name: row
         type: string
         description: >-
-          What the row is. state says whether collection is on, listing says the session list was too large or unreadable, session reports one signed-in session, foreground is time with a named application in front, unobserved is time with no application attributed, gap is time that was not collected, and constrained is the Linux and macOS answer. Values: state, listing, session, foreground, unobserved, gap, constrained, error.
+          What the row is. state says whether collection is on, listing says the session list was too large or unreadable, session reports one signed-in session, foreground is time with a named application in front, unobserved is time with no application attributed, gap is time that was not collected, and constrained says why the answer is not the whole picture. A state, listing, session or constrained row carries fewer fields than the columns below; the fields it does not use are absent. Values: state, listing, session, foreground, unobserved, gap, constrained, error.
         example: "foreground"
         platforms: [windows, linux, darwin]
       - name: day
         type: string
         description: >-
-          For foreground, unobserved and gap rows, the UTC day the seconds belong to. A state row carries on or off here, a listing row carries too_many or unavailable, and a session row carries the session id. Values: YYYY-MM-DD, on, off, too_many, unavailable, or a session id.
+          For foreground, unobserved and gap rows, the UTC day the seconds belong to. A state row carries on or off here, a listing row carries too_many or unavailable, a session row carries the session id, and a constrained row carries its reason. Values: YYYY-MM-DD, on, off, too_many, unavailable, a session id, or the reason foreground_not_captured, result_capped or store_reset.
         example: "2026-12-23"
-        platforms: [windows]
+        platforms: [windows, linux, darwin]
       - name: user_key
         type: string
         description: >-
-          Which signed-in user the row is about, as the account's security identifier (SID) on Windows; never the account name. A state row carries the epoch second collection was switched on (0 when off), and a session row carries that session's collection status. Values: SID, epoch seconds, or one of collecting, waiting, not_reachable, user_cap, store_full, store_failed.
+          Which signed-in user the row is about, as the account's security identifier (SID) on Windows; never the account name. A state row carries the epoch second collection was switched on (0 when off), a session row carries that session's collection status, and a foreground_not_captured row carries its explanation. Values: SID, epoch seconds, one of collecting, waiting, not_reachable, user_cap, store_full, store_failed, or a sentence.
         example: "S-1-5-21-1111111111-2222222222-3333333333-1001"
-        platforms: [windows]
+        platforms: [windows, linux, darwin]
       - name: subject
         type: string
         description: >-
@@ -386,6 +388,7 @@ spec:
     # state|off|0
     # status|changed | status|unchanged
     # constrained|foreground_not_captured|<detail>     Linux and macOS
+    # A state or status row has two fields; a constrained row has three.
     columns:
       - name: row
         type: string
@@ -396,15 +399,15 @@ spec:
       - name: state
         type: string
         description: >-
-          On the state row, whether collection is on or off after the call. On the status row, whether the call changed it. Values: on, off, changed, unchanged.
+          On the state row, whether collection is on or off after the call. On the status row, whether the call changed it. On a constrained row, the reason. Values: on, off, changed, unchanged, foreground_not_captured.
         example: "on"
-        platforms: [windows]
+        platforms: [windows, linux, darwin]
       - name: since
-        type: int64
+        type: string
         description: >-
-          On the state row, the epoch second collection was switched on; 0 when it is off. Values: epoch seconds, or 0.
+          On the state row, the epoch second collection was switched on; 0 when it is off. On a constrained row, the explanation sentence. Values: epoch seconds, 0, or a sentence.
         example: "1766448000"
-        platforms: [windows]
+        platforms: [windows, linux, darwin]
 
   readablePayload: "Turn foreground-time collection ${state}"
 
