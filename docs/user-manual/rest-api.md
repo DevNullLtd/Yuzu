@@ -14908,9 +14908,9 @@ supervised tier or lower is refused with `403`; use `cancel_outbound_request`. A
 | `403` | no `OutboundRequest:Write`, an engine principal, a service-scoped token or a lower-tier token |
 | `404` | no such request (`not_found`) |
 | `409` `in_flight` | the request is `sending`: its attempt finishes first |
-| `409` `wrong_state` | any other state, including a `dead` request without an ordering key and one that another operator replayed after this call read it (it is `pending` again); the answer names the current state |
+| `409` `wrong_state` | any other state, including a `dead` request without an ordering key and one that another operator replayed after this call read it (it is `pending` again); the answer names the current state. This is checked inside one call: a cancel made after the replay reads a queued request and ends it, so read the request first |
 | `503` | the audit store or request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000`; nothing was changed |
-| `503` `outcome_unknown` | the commit failed after the change matched: it is not known whether the request was cancelled. No `Retry-After` header, and `retry_after_ms` is `null`. Read the request (its state, reason and generation show whether it was), then make the same call again: it answers `200` with `repeat` when the cancel was made and the request has not moved on |
+| `503` `outcome_unknown` | the commit failed after the change matched: it is not known whether the request was cancelled. No `Retry-After` header, and `retry_after_ms` is `null`. Read the request (its state, reason and generation show whether it was), then make the same call again: it answers `200` with `repeat` when the cancel was made and the request has not moved on. If the cancel was not made and another operator replayed the request since, the second call ends the replayed request |
 
 #### `POST /api/v1/outbound/requests/{id}/resolve`
 

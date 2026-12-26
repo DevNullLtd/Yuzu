@@ -387,7 +387,9 @@ A repeat of an action that already took effect (the request is already `cancelle
 resolved the same way) answers `200` and changes nothing, so a retried HTTP call is safe. A
 different action on a finished request is refused with `wrong_state`. After a `503` `outcome_unknown`
 read the request first, then repeat the call: it answers a repeat when the change was made and the
-request has not moved on.
+request has not moved on. A supervised MCP token needs a new approval for the repeat, because the first
+call used its ticket. Read the request again just before you repeat a cancel: if the first one was not made
+and another operator replayed the request since, the second one ends the replayed request.
 
 ## Walk-through: ServiceNow (guarantee class D)
 
@@ -925,7 +927,8 @@ and the rows of any attempt that was made).
   known whether the change was made. It has no `Retry-After`, the server does not retry it, and it is not
   the `503` of an audit or request store that is down (that one changed nothing). Read the request: its
   state, reason and generation show whether the change was made. The same call can then be made again; it
-  answers a repeat when the change was made and the request has not moved on.
+  answers a repeat when the change was made and the request has not moved on (see [Repeating a
+  call](#repeating-a-call) for the approval it needs over MCP and for a repeated cancel).
 - A replay works on a `dead` request that still holds its variables: a `dead` request without an
   ordering key loses them 30 days after it ended (`payload_expired`), and one that has an ordering key
   keeps them until an operator cancels it, or replays it and it then ends. A replay sends the stored variables, so it cannot correct
@@ -935,7 +938,9 @@ and the rows of any attempt that was made).
   one request. A replay on a paused connection waits at most the request's 24 hour lifetime, then the
   request ends `expired`: resume the connection first. After an outage, replay a large `dead` backlog
   in batches. Check that the connection is unpaused, then replay one request first: when nothing is queued
-  on the connection an open breaker stays open, and that request is the test that closes it. Keep each batch
+  on the connection an open breaker stays open, and that request is the test. It is a real send, so an
+  ambiguous answer leaves it in `needs_resolution`. Wait until the connection reads **Circuit
+  closed** in the Outbound connections panel, then replay the rest. Keep each batch
   under the queue headroom (a replay adds a queued request to the global count and the byte total, and to
   its submitter's count unless the request holds an ordering key, which already counts there), and small
   enough to be sent within 24 hours at the connection's pace, because a replayed request that is not sent
