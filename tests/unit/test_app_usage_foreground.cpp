@@ -377,7 +377,7 @@ TEST_CASE("foreground: the daemon refuses a row kind or subject the collector ne
     CHECK(taken("unobserved|secure_desktop|1000"));
     CHECK_FALSE(taken("keystrokes|notepad.exe|1000"));
     CHECK_FALSE(taken("unobserved|made_up|1000"));
-    CHECK_FALSE(taken("foreground|c:/users/a/notepad.exe|1000"));
+    CHECK_FALSE(taken("foreground|dir/notepad.exe|1000"));
 }
 
 TEST_CASE("foreground: the slice clock", "[app_usage][foreground]") {
