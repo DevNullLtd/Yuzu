@@ -27,6 +27,7 @@
 
 #include <yuzu/agent/scoped_fd.hpp>
 
+#include <open_descriptors_macos.hpp>
 #include <open_descriptors_model.hpp>
 #include <posix_secure_read.hpp>
 #include <proc_stat.hpp>
@@ -110,6 +111,10 @@ private:
 
 ActionCache& g_action_cache = *new ActionCache;
 
+// The next token of new_descriptor_hash_action_token. It starts at 1 and counts up, so it answers 0 never and
+// repeats never in the life of the process (2^64 calls are not made).
+std::atomic<std::uint64_t> g_next_action_token{1};
+
 /// The flow of one request over a source, on the worker: the OS legs bind a source and call this. The cache is
 /// asked inside the flow, after the data open and its checks and before the first read.
 [[nodiscard]] DescriptorHashRead run_pinned(const sh::DescriptorHashSource& source, const DescriptorHashRequest& request,
@@ -125,7 +130,8 @@ ActionCache& g_action_cache = *new ActionCache;
         }};
     const sh::StableHash hashed =
         sh::hash_pinned_descriptor(source, request.start_token, request.descriptor, request.expected_object_id,
-                                   request.max_bytes, stop_at, token != 0 ? &cache : nullptr);
+                                   request.max_bytes, stop_at, token != 0 ? &cache : nullptr,
+                                   request.expected_object_dev);
     DescriptorHashRead out;
     out.outcome = hashed.outcome;
     out.error = hashed.err;
@@ -367,7 +373,7 @@ private:
         const auto& st = info.pvip.vip_vi.vi_stat;
         out.facts = {.err = 0,
                      .mode = st.vst_mode,
-                     .dev = static_cast<std::uint64_t>(static_cast<dev_t>(st.vst_dev)), // as fstat's, sign-extended
+                     .dev = sh::mac_device_identity(st.vst_dev),
                      .ino = st.vst_ino,
                      .size = static_cast<std::uint64_t>(st.vst_size),
                      .mtime_s = st.vst_mtime,
@@ -452,21 +458,24 @@ private:
 constexpr std::size_t kMaxNameUnits = 32768;
 
 /// Why the agent's own handle (the attribute-only reopen) is not hashed, from what the handle says about itself
-/// and before any data-right open or cache lookup; nothing when it may be. In this order: a volume that is not
-/// NTFS is `unverifiable_filesystem` (a remote volume was refused by the reopen); a name that is not the file's
-/// default data stream is `named_stream`; and, when the request carries the object id the listing saw, a file
-/// whose index is another one is `descriptor_reused` (0 is not checked). A query that fails, or a name that does
+/// and before any data-right open or cache lookup; nothing when it may be. In this order: a request that carries
+/// no file index or no volume serial (0), or a file whose index or volume is not the one the listing saw, is
+/// `descriptor_reused`; a
+/// name that is not the file's default data stream is `named_stream`; a volume that is not NTFS is
+/// `unverifiable_filesystem` (a remote volume was refused by the reopen). A query that fails, or a name that does
 /// not fit, is `failed` with its code.
-[[nodiscard]] std::optional<DescriptorHashRead> refuse_own_handle(HANDLE own, std::uint64_t expected_object_id) {
-    wchar_t volume[MAX_PATH + 1] = {};
-    if (!::GetVolumeInformationByHandleW(own, nullptr, 0, nullptr, nullptr, nullptr, volume,
-                                         static_cast<DWORD>(std::size(volume))))
+[[nodiscard]] std::optional<DescriptorHashRead> refuse_own_handle(HANDLE own, std::uint64_t expected_object_id,
+                                                         std::uint64_t expected_object_dev) {
+    // A listing that read no file index or no volume serial names no file to compare (an index is unique on one
+    // volume only): the handle is refused, never hashed unchecked.
+    if (expected_object_id == 0 || expected_object_dev == 0)
+        return refusal(sh::DescriptorHashOutcome::descriptor_reused);
+    BY_HANDLE_FILE_INFORMATION file{};
+    if (!::GetFileInformationByHandle(own, &file))
         return refusal(sh::DescriptorHashOutcome::failed, static_cast<int>(::GetLastError()));
-    std::string volume_name;
-    for (const wchar_t* c = volume; *c != L'\0'; ++c)
-        volume_name.push_back(*c < 0x80 ? static_cast<char>(*c) : '?');
-    if (!sh::stamp_trusted_windows_volume(volume_name))
-        return refusal(sh::DescriptorHashOutcome::unverifiable_filesystem);
+    const std::uint64_t index = (std::uint64_t{file.nFileIndexHigh} << 32) | file.nFileIndexLow;
+    if (!sh::same_listed_object(index, file.dwVolumeSerialNumber, expected_object_id, expected_object_dev))
+        return refusal(sh::DescriptorHashOutcome::descriptor_reused);
 
     alignas(FILE_NAME_INFO) std::array<unsigned char, sizeof(FILE_NAME_INFO) + kMaxNameUnits * sizeof(WCHAR)> buffer{};
     if (!::GetFileInformationByHandleEx(own, FileNameInfo, buffer.data(), static_cast<DWORD>(buffer.size())))
@@ -480,14 +489,16 @@ constexpr std::size_t kMaxNameUnits = 32768;
     if (!sh::names_default_stream(name))
         return refusal(sh::DescriptorHashOutcome::named_stream);
 
-    if (expected_object_id != 0) {
-        BY_HANDLE_FILE_INFORMATION file{};
-        if (!::GetFileInformationByHandle(own, &file))
-            return refusal(sh::DescriptorHashOutcome::failed, static_cast<int>(::GetLastError()));
-        const std::uint64_t index = (std::uint64_t{file.nFileIndexHigh} << 32) | file.nFileIndexLow;
-        if (index != expected_object_id)
-            return refusal(sh::DescriptorHashOutcome::descriptor_reused);
-    }
+    wchar_t volume[MAX_PATH + 1] = {};
+    if (!::GetVolumeInformationByHandleW(own, nullptr, 0, nullptr, nullptr, nullptr, volume,
+                                         static_cast<DWORD>(std::size(volume))))
+        return refusal(sh::DescriptorHashOutcome::failed, static_cast<int>(::GetLastError()));
+    std::string volume_name;
+    for (const wchar_t* c = volume; *c != L'\0'; ++c)
+        volume_name.push_back(*c < 0x80 ? static_cast<char>(*c) : '?');
+    if (!sh::stamp_trusted_windows_volume(volume_name))
+        return refusal(sh::DescriptorHashOutcome::unverifiable_filesystem);
+
     return std::nullopt;
 }
 
@@ -501,9 +512,10 @@ constexpr std::size_t kMaxNameUnits = 32768;
     const detail::ReopenedFile reopened =
         detail::reopen_descriptor_file(request.pid, request.start_token, request.descriptor, stop_at);
     if (reopened.outcome != sh::DescriptorHashOutcome::ok)
-        return refusal(reopened.outcome, static_cast<int>(reopened.win32));
+        return refusal(sh::identity_change_first(reopened.outcome, request.expected_object_id),
+                       static_cast<int>(reopened.win32));
     const HANDLE own = reopened.file.get();
-    if (auto refused = refuse_own_handle(own, request.expected_object_id))
+    if (auto refused = refuse_own_handle(own, request.expected_object_id, request.expected_object_dev))
         return *refused;
 
     g_action_cache.adopt(request.action_token);
@@ -589,6 +601,10 @@ DescriptorHashRead hash_pinned_source_for_test(SingleFlightSlot& slot, const sh:
                [source](const DescriptorHashRequest& asked, std::chrono::steady_clock::time_point stop_at) {
                    return run_pinned(source, asked, stop_at);
                });
+}
+
+std::uint64_t new_descriptor_hash_action_token() {
+    return g_next_action_token.fetch_add(1, std::memory_order_relaxed);
 }
 
 } // namespace yuzu::agent

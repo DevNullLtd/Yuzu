@@ -71,9 +71,12 @@ PINS = {
         r"&found\s*\)\s*;\s*const\s+auto\s+cause\s*=\s*"
         r"sh::account_name_cause_of_getpwuid\s*\(\s*rc\s*,\s*found\s*!=\s*nullptr\s*\)\s*;\s*"
         r"if\s*\(\s*!cause\s*\)\s*return\s*\{\s*std::string\(found->pw_name\)\s*,\s*0\s*\}\s*;\s*"
-        r"return\s+without_name\(",
-    "the SID lookup's error is classified":
-        r"\bconst\s+auto\s+cause\s*=\s*sh::account_name_cause_of_win32\s*\(\s*error\s*\)\s*;",
+        r"return\s+without_name\s*\(\s*\*cause\s*,\s*\*cause\s*==\s*sh::AccountNameCause::lookup_failed"
+        r"\s*\?\s*rc\s*:\s*0\s*\)\s*;",
+    "the SID lookup's error is classified, and the value used is that cause and the OS error":
+        r"\bconst\s+auto\s+cause\s*=\s*sh::account_name_cause_of_win32\s*\(\s*error\s*\)\s*;\s*"
+        r"return\s+without_name\s*\(\s*cause\s*,\s*cause\s*==\s*sh::AccountNameCause::lookup_failed"
+        r"\s*\?\s*static_cast<int>\(\s*error\s*\)\s*:\s*0\s*\)\s*;",
     "LookupAccountSidW and its buffers":
         r"::LookupAccountSidW\s*\(\s*nullptr\s*,\s*sid->data\(\)\s*,\s*name\s*,\s*&name_length\s*,"
         r"\s*domain\s*,\s*&domain_length\s*,\s*&use\s*\)",
@@ -200,6 +203,19 @@ def self_check(files: dict[str, str]) -> list[str]:
         ("an unclassified SID error",
          swapped(TU, "sh::account_name_cause_of_win32(error)", "sh::AccountNameCause::not_found"),
          "error is classified"),
+        ("a passwd failure that reports no OS code",
+         swapped(TU, "lookup_failed ? rc : 0);", "lookup_failed ? 0 : rc);"),
+         "classified, and not retried"),
+        ("a passwd cause that is not the classified one",
+         swapped(TU, "return without_name(*cause,", "return without_name(AccountNameCause::not_found,"),
+         "classified, and not retried"),
+        ("a SID failure that reports no OS error",
+         swapped(TU, "? static_cast<int>(error)\n                                       : 0);",
+                 "? 0\n                                       : static_cast<int>(error));"),
+         "the value used is that cause"),
+        ("a SID cause that is not the classified one",
+         swapped(TU, "return without_name(cause, cause ==", "return without_name(other_cause, cause =="),
+         "the value used is that cause"),
         ("another SID", swapped(TU, "sid->data(), name", "other, name"),
          "LookupAccountSidW and its buffers"),
         ("a shorter name buffer", swapped(TU, "wchar_t name[sh::kMaxAccountNameBytes + 1]",

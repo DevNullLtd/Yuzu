@@ -10,31 +10,67 @@
  *
  * Tagged [processes].
  */
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h> // before windows.h
+#include <ws2tcpip.h>
+
+#include "guard_win_handle.hpp" // agents/core/src: the owner of a pipe or device handle
+#endif
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <yuzu/agent/plugin_loader.hpp>
+#include <yuzu/agent/process_detail_read.hpp> // read_process_details: this process's descriptor count
 #include "plugin_pin.hpp"
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
 
+#include <open_descriptors_hash.hpp> // stamp_trusted_windows_volume, posix_fs_trusted
 #include <processes_detail_rows.hpp> // kDetailColumns
+#include <processes_open_files_rows.hpp> // kOpenFilesColumns
 
 #include "local_dispatcher.hpp"
 #include "pkg_inventory_test_support.hpp"
 #include "test_getenv.hpp"
+#include "test_helpers.hpp"
 
+#include <sha256.hpp>
+
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #if defined(_WIN32)
+#include <io.h>      // _get_osfhandle
 #include <process.h> // _getpid
+#include <windows.h>
 #else
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <unistd.h>
+#include <yuzu/agent/scoped_fd.hpp>
+
+#include "trusted_scratch_dir.hpp"
+#if defined(__linux__)
+#include <sys/mman.h> // memfd_create
+#include <sys/prctl.h> // PR_SET_NAME
+#endif
 #endif
 
 namespace fs = std::filesystem;
@@ -145,6 +181,93 @@ TEST_CASE("processes plugin: list with a pid filter answers that one process", "
     CHECK(captured_rows(none.captured).empty());
 }
 
+TEST_CASE("processes plugin: a name filter reads the whole name of a process whose name is cut",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    // This test program's name has 16 bytes: Linux keeps 15 and macOS may hold 16 of them. The
+    // text after the cut is read from the image, so a value that lies there is a match, and one
+    // that is not in the name is a definite no, not a process the filter could not be judged on.
+    const auto found = run(*plugin, "list", {{"pid", own_pid()}, {"name", "agent_tests"}});
+    CHECK(found.rc == 0);
+    CHECK(captured_rows(found.captured).size() == 1);
+    CHECK(found.result_status != YUZU_RESULT_STATUS_CONSTRAINED);
+
+    const auto none = run(*plugin, "list", {{"pid", own_pid()}, {"name", "no-such-name"}});
+    CHECK(none.rc == 0);
+    CHECK(captured_rows(none.captured).empty());
+    CHECK(none.result_status != YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(none.result_provenance.empty());
+}
+
+TEST_CASE("processes plugin: a list that could not judge a process says so in its status",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    // Whether some process on this host cannot be judged against a name is the host's to decide
+    // (a cut name whose image the agent may not read), so the case holds the pair together: a list
+    // that left one out is constrained and names it, and one that did not is not constrained.
+    // `query` answers an unjudged name as its error row and return code: the next case holds it.
+    const auto result = run(*plugin, "list", {{"name", "no-process-has-this-long-a-name-at-all"}});
+    const bool constrained = result.result_status == YUZU_RESULT_STATUS_CONSTRAINED;
+    if (constrained) {
+        CHECK(result.result_provenance.find("filter_unevaluated") != std::string::npos);
+    } else {
+        CHECK(captured_rows(result.captured).empty());
+        CHECK(result.result_provenance.empty());
+    }
+}
+
+#if defined(__linux__)
+namespace {
+
+/// Gives the calling thread a name for its lifetime and restores the one it had. The test runs on
+/// the main thread, so this is the name /proc/<pid>/status holds for the process.
+class ThreadNameGuard {
+public:
+    explicit ThreadNameGuard(const char* name) {
+        ::prctl(PR_GET_NAME, saved_);
+        ::prctl(PR_SET_NAME, name);
+    }
+    ~ThreadNameGuard() { ::prctl(PR_SET_NAME, saved_); }
+    ThreadNameGuard(const ThreadNameGuard&) = delete;
+    ThreadNameGuard& operator=(const ThreadNameGuard&) = delete;
+
+private:
+    char saved_[16]{};
+};
+
+} // namespace
+
+TEST_CASE("processes plugin: a process whose cut name the image does not hold is not judged",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    // Fifteen bytes is where the kernel cuts a name, and no test image's file name starts with it,
+    // so the whole name cannot be read back from the image: the filter has no definite answer.
+    constexpr const char* kKept = "yuzu_cutname_15";
+    const ThreadNameGuard named(kKept);
+    std::string comm;
+    std::ifstream("/proc/self/comm") >> comm;
+    REQUIRE(comm == kKept);
+
+    const auto result = run(*plugin, "list", {{"pid", own_pid()}, {"name", "no-such-name"}});
+    CHECK(result.rc == 0);
+    CHECK(captured_rows(result.captured).empty());
+    CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(result.result_provenance.find("filter_unevaluated") != std::string::npos);
+}
+#endif
+
 TEST_CASE("processes plugin: query over a real listing is never answered as not listed",
           "[processes]") {
     auto plugin = load_plugin();
@@ -244,13 +367,70 @@ TEST_CASE("processes plugin: detail with a pid filter answers that process and a
     CHECK(owner == std::to_string(::geteuid()));
 #endif
     CHECK(summary[0] == "summary");
-    CHECK(summary[28] == "1"); // rows_written
+    CHECK(summary[24] == "complete"); // only this pid was read, and it was read whole
+    CHECK(summary[28] == "1");        // rows_written
 
     // The id the row carries selects the row again through the user filter.
     const auto owned = run(*plugin, "detail", {{"pid", own_pid()}, {"user", owner}});
     const auto owned_rows = captured_rows(owned.captured);
     REQUIRE(owned_rows.size() == 2);
     CHECK(fields_of(owned_rows[0])[1] == own_pid());
+}
+
+TEST_CASE("processes plugin: detail with a user filter given as this account's name matches by id",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto first = run(*plugin, "detail", {{"pid", own_pid()}});
+    const auto first_rows = captured_rows(first.captured);
+    REQUIRE(first_rows.size() == 2);
+    const auto process = fields_of(first_rows[0]);
+    const std::string& owner = process[5]; // owner_name, with its status in [6]
+    if (process[6] != "ok" || owner.empty())
+        SKIP("this host gave no account name for this process, so the name path cannot be shown");
+    const auto named = run(*plugin, "detail", {{"pid", own_pid()}, {"user", owner}});
+    const auto rows = captured_rows(named.captured);
+    REQUIRE(rows.size() == 2);
+    CHECK(fields_of(rows[0])[1] == own_pid());
+}
+
+TEST_CASE("processes plugin: a user filter over 512 bytes is refused before anything is read",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto result = run(*plugin, "detail", {{"user", std::string(513, 'u')}});
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0] == "error|filter_invalid|user");
+    CHECK(rows[0].find("summary") == std::string::npos);
+    CHECK(run(*plugin, "detail", {{"pid", own_pid()}, {"user", std::string(512, 'u')}}).rc == 0);
+}
+
+TEST_CASE("processes plugin: detail for a pid no process has writes no process row",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto result = run(*plugin, "detail", {{"pid", "2147483000"}});
+    CHECK(result.rc == 0);
+    const auto rows = captured_rows(result.captured);
+    INFO(result.captured);
+    REQUIRE_FALSE(rows.empty());
+    CHECK(fields_of(rows.back())[0] == "summary");
+#if defined(__linux__)
+    // /proc may hide other accounts' processes: that is one unreadable row, never an exited one.
+    CHECK(rows.size() <= 2);
+#else
+    CHECK(rows.size() == 1);
+#endif
 }
 
 TEST_CASE("processes plugin: detail with no filter ends in one summary that agrees with its status",
@@ -300,3 +480,359 @@ TEST_CASE("processes plugin: detail refuses a filter it does not take before it 
     CHECK(invalid.rc == 1);
     CHECK(captured_rows(invalid.captured) == std::vector<std::string>{"error|filter_invalid|min_age"});
 }
+
+TEST_CASE("processes plugin: open_files on this process ends in one summary that agrees with its status",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto result = run(*plugin, "open_files", {{"pid", own_pid()}});
+    CHECK(result.rc == 0);
+    const auto rows = captured_rows(result.captured);
+    INFO(result.captured);
+    REQUIRE(rows.size() >= 1);
+    std::size_t summaries = 0;
+    for (const auto& row : rows) {
+        const auto fields = fields_of(row);
+        REQUIRE(fields.size() == yuzu::processes::kOpenFilesColumns.size());
+        if (fields[0] == "summary")
+            ++summaries;
+        else
+            CHECK(fields[1] == own_pid());
+    }
+    CHECK(summaries == 1);
+    const auto summary = fields_of(rows.back());
+    REQUIRE(summary[0] == "summary");
+    if (summary[yuzu::processes::kOpenFilesDescriptorColumns] == "complete") {
+        CHECK(result.result_provenance.empty());
+        CHECK(result.result_status != YUZU_RESULT_STATUS_CONSTRAINED);
+    } else {
+        CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+        CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        CHECK(result.result_provenance ==
+              "processes:open_files:" + summary[yuzu::processes::kOpenFilesDescriptorColumns + 1]);
+    }
+}
+
+namespace {
+
+// Where a descriptor row keeps what the cases read.
+constexpr std::size_t kColDescriptor = 2;
+constexpr std::size_t kColKind = 3;
+constexpr std::size_t kColPath = 4;
+constexpr std::size_t kColSha256 = 6;
+constexpr std::size_t kColSummaryHashUnavailable = 20;
+constexpr std::size_t kColSummaryFilterUnevaluated = 21;
+
+std::vector<std::vector<std::string>> descriptor_rows(const std::vector<std::string>& rows) {
+    std::vector<std::vector<std::string>> out;
+    for (const auto& row : rows)
+        if (auto fields = fields_of(row); fields[0] == "descriptor")
+            out.push_back(std::move(fields));
+    return out;
+}
+
+const std::vector<std::string>* row_for(const std::vector<std::vector<std::string>>& rows,
+                                        const std::string& number) {
+    for (const auto& row : rows)
+        if (row[kColDescriptor] == number)
+            return &row;
+    return nullptr;
+}
+
+const std::string kRefusedFilesystem = "hash_unavailable:unverifiable_filesystem";
+
+/// Descriptors this process holds for the length of a case: a file of known bytes, a pipe, a
+/// loopback listener, the null device and, on Linux, a memfd. Every one is released by its owner,
+/// so a throwing case leaves no descriptor and no scratch file.
+struct OwnDescriptors {
+    std::string bytes = [] {
+        std::string out(5000, '\0');
+        for (std::size_t i = 0; i < out.size(); ++i)
+            out[i] = static_cast<char>(i * 7 + 3);
+        return out;
+    }();
+    std::string digest = [this] {
+        yuzu::shared::Sha256 h;
+        h.update(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size());
+        return h.hex_digest();
+    }();
+#if defined(_WIN32)
+    using Handle = yuzu::agent::detail::ScopedWinHandle<&yuzu::agent::detail::close_handle_>;
+    /// Winsock for the life of the fixture; declared first, so it ends after the listener.
+    struct Winsock {
+        WSADATA data{};
+        const bool ok{::WSAStartup(MAKEWORD(2, 2), &data) == 0};
+        ~Winsock() {
+            if (ok)
+                ::WSACleanup();
+        }
+    } winsock;
+    struct Listener {
+        SOCKET socket{INVALID_SOCKET};
+        ~Listener() {
+            if (socket != INVALID_SOCKET)
+                ::closesocket(socket);
+        }
+    };
+    yuzu::test::TempDbFile file{"yuzu_test_open_files_"};
+    struct Closer {
+        void operator()(std::FILE* f) const { std::fclose(f); }
+    };
+    std::unique_ptr<std::FILE, Closer> held;
+    Handle pipe_read, pipe_write, null_device;
+    Listener listener;
+    bool volume_trusted{false};
+    OwnDescriptors() {
+        {
+            std::ofstream out(file.path, std::ios::binary);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        }
+        held.reset(std::fopen(file.path.string().c_str(), "rb"));
+        REQUIRE(held);
+        // The volume's own name, once: the production rule judges it the way the hash does.
+        wchar_t volume[MAX_PATH + 1] = {};
+        REQUIRE(::GetVolumeInformationByHandleW(
+            reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(held.get()))), nullptr, 0, nullptr,
+            nullptr, nullptr, volume, static_cast<DWORD>(std::size(volume))));
+        std::string name;
+        for (const wchar_t* c = volume; *c != L'\0'; ++c)
+            name.push_back(*c < 0x80 ? static_cast<char>(*c) : '?');
+        volume_trusted = yuzu::shared::stamp_trusted_windows_volume(name);
+        HANDLE read_end = nullptr;
+        HANDLE write_end = nullptr;
+        REQUIRE(::CreatePipe(&read_end, &write_end, nullptr, 0));
+        pipe_read.reset(read_end);
+        pipe_write.reset(write_end);
+        null_device.reset(::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                        nullptr, OPEN_EXISTING, 0, nullptr));
+        REQUIRE(null_device);
+        REQUIRE(winsock.ok);
+        listener.socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        REQUIRE(listener.socket != INVALID_SOCKET);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE(::bind(listener.socket, reinterpret_cast<sockaddr*>(&address), sizeof address) == 0);
+        REQUIRE(::listen(listener.socket, 1) == 0);
+    }
+    [[nodiscard]] static std::string number_of(std::uintptr_t value) { return std::to_string(value); }
+    [[nodiscard]] std::string file_number() const {
+        return number_of(static_cast<std::uintptr_t>(_get_osfhandle(_fileno(held.get()))));
+    }
+    [[nodiscard]] std::string pipe_read_number() const {
+        return number_of(reinterpret_cast<std::uintptr_t>(pipe_read.get()));
+    }
+    [[nodiscard]] std::string pipe_write_number() const {
+        return number_of(reinterpret_cast<std::uintptr_t>(pipe_write.get()));
+    }
+    [[nodiscard]] std::string null_device_number() const {
+        return number_of(reinterpret_cast<std::uintptr_t>(null_device.get()));
+    }
+    [[nodiscard]] std::string listener_number() const {
+        return number_of(static_cast<std::uintptr_t>(listener.socket));
+    }
+    [[nodiscard]] bool digest_taken() const { return volume_trusted; }
+    [[nodiscard]] bool digest_expected(const std::string& field) const {
+        return field == (digest_taken() ? digest : kRefusedFilesystem);
+    }
+#else
+    yuzu::test::TrustedScratchDir scratch; // declared first: destroyed after the file
+    yuzu::test::TempDbFile file{scratch.dir() /
+                                yuzu::test::unique_temp_path("yuzu_test_open_files_").filename()};
+    yuzu::agent::ScopedFd file_fd, pipe_read, pipe_write, listener, null_device;
+#if defined(__linux__)
+    yuzu::agent::ScopedFd memory;
+#endif
+    OwnDescriptors() : scratch(yuzu::test::Volume::trusted_if_possible) {
+        {
+            std::ofstream out(file.path, std::ios::binary);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        }
+        file_fd.reset(::open(file.path.c_str(), O_RDONLY | O_CLOEXEC));
+        REQUIRE(file_fd.valid());
+        int ends[2];
+        REQUIRE(::pipe(ends) == 0);
+        pipe_read.reset(ends[0]);
+        pipe_write.reset(ends[1]);
+        listener.reset(::socket(AF_INET, SOCK_STREAM, 0));
+        REQUIRE(listener.valid());
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE(::bind(listener.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+        REQUIRE(::listen(listener.get(), 1) == 0);
+        null_device.reset(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+        REQUIRE(null_device.valid());
+#if defined(__linux__)
+        memory.reset(::memfd_create("yuzu_test_open_files", MFD_CLOEXEC));
+        REQUIRE(memory.valid());
+#endif
+    }
+    [[nodiscard]] std::string file_number() const { return std::to_string(file_fd.get()); }
+    [[nodiscard]] std::string pipe_read_number() const { return std::to_string(pipe_read.get()); }
+    [[nodiscard]] std::string pipe_write_number() const { return std::to_string(pipe_write.get()); }
+    [[nodiscard]] std::string null_device_number() const {
+        return std::to_string(null_device.get());
+    }
+    [[nodiscard]] std::string listener_number() const { return std::to_string(listener.get()); }
+    [[nodiscard]] bool digest_taken() const { return yuzu::shared::posix_fs_trusted(file_fd.get()); }
+    [[nodiscard]] bool digest_expected(const std::string& field) const {
+        return field == (digest_taken() ? digest : kRefusedFilesystem);
+    }
+#endif
+    [[nodiscard]] std::string file_name() const { return file.path.filename().string(); }
+};
+
+} // namespace
+
+TEST_CASE("processes plugin: open_files lists this process's own descriptors by number and kind",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const OwnDescriptors held;
+    const auto result = run(*plugin, "open_files", {{"pid", own_pid()}});
+    CHECK(result.rc == 0);
+    INFO(result.captured);
+    const auto rows = descriptor_rows(captured_rows(result.captured));
+    const auto expect_kind = [&](const std::string& number, const char* kind) {
+        const auto* row = row_for(rows, number);
+        INFO("descriptor " << number << " should be a " << kind);
+        REQUIRE(row != nullptr);
+        CHECK((*row)[kColKind] == kind);
+    };
+    expect_kind(held.file_number(), "file");
+    expect_kind(held.pipe_read_number(), "pipe");
+    expect_kind(held.pipe_write_number(), "pipe");
+    expect_kind(held.listener_number(), "socket");
+    expect_kind(held.null_device_number(), "device");
+}
+
+TEST_CASE("processes plugin: open_files gives a file's digest on a trusted filesystem and the refusal elsewhere",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const OwnDescriptors held;
+    const auto result = run(*plugin, "open_files", {{"pid", own_pid()}});
+    INFO(result.captured);
+    const auto rows = descriptor_rows(captured_rows(result.captured));
+    const auto* file = row_for(rows, held.file_number());
+    REQUIRE(file != nullptr);
+    CHECK(held.digest_expected((*file)[kColSha256]));
+#if defined(__linux__)
+    const auto* memory = row_for(rows, std::to_string(held.memory.get()));
+    REQUIRE(memory != nullptr);
+    CHECK((*memory)[kColSha256] == "hash_unavailable:memfd");
+#endif
+}
+
+TEST_CASE("processes plugin: open_files path and sha256 filters select the held file",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const OwnDescriptors held;
+    const auto by_path = run(*plugin, "open_files", {{"pid", own_pid()}, {"path", held.file_name()}});
+    INFO(by_path.captured);
+    const auto path_rows = descriptor_rows(captured_rows(by_path.captured));
+    REQUIRE(path_rows.size() == 1);
+    CHECK(path_rows[0][kColDescriptor] == held.file_number());
+    CHECK(path_rows[0][kColPath].ends_with(held.file_name()));
+
+    const auto by_digest = run(*plugin, "open_files", {{"pid", own_pid()}, {"sha256", held.digest}});
+    INFO(by_digest.captured);
+    const auto digest_rows = descriptor_rows(captured_rows(by_digest.captured));
+    if (held.digest_taken()) {
+        REQUIRE(digest_rows.size() == 1);
+        CHECK(digest_rows[0][kColDescriptor] == held.file_number());
+        CHECK(digest_rows[0][kColSha256] == held.digest);
+    } else {
+        // The digest could not be taken, so the row is neither a match nor a mismatch: it is counted.
+        CHECK(digest_rows.empty());
+        const auto summary = fields_of(captured_rows(by_digest.captured).back());
+        CHECK(std::stoul(summary[kColSummaryFilterUnevaluated]) >= 1);
+        CHECK(by_digest.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+    }
+}
+
+TEST_CASE("processes plugin: open_files with kind=socket returns only sockets and hashes no file",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const OwnDescriptors held;
+    const auto result = run(*plugin, "open_files", {{"pid", own_pid()}, {"kind", "socket"}});
+    INFO(result.captured);
+    const auto rows = descriptor_rows(captured_rows(result.captured));
+    for (const auto& row : rows)
+        CHECK(row[kColKind] == "socket");
+    const auto summary = fields_of(captured_rows(result.captured).back());
+    CHECK(summary[kColSummaryHashUnavailable] == "0");
+    CHECK(row_for(rows, held.listener_number()) != nullptr);
+}
+
+TEST_CASE("processes plugin: open_files refuses a filter it does not take before it reads anything",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    for (const char* key : {"name", "user", "min_age"}) {
+        const auto result = run(*plugin, "open_files", {{key, "x"}});
+        CHECK(result.rc == 1);
+        CHECK(captured_rows(result.captured) ==
+              std::vector<std::string>{std::string{"error|filter_not_supported|"} + key});
+    }
+    const auto invalid = run(*plugin, "open_files", {{"kind", "bogus"}});
+    CHECK(invalid.rc == 1);
+    CHECK(captured_rows(invalid.captured) == std::vector<std::string>{"error|filter_invalid|kind"});
+}
+
+#if !defined(_WIN32)
+// Hidden from every shard by its [.] tag and run alone through its own meson entry: no other test
+// thread of the process opens or closes a descriptor between the two counts, so they are exact. A
+// descriptor opened to hash the file, or a pin the hash left behind, would move the second.
+TEST_CASE("processes plugin: open_files leaves this process's descriptor count as it found it",
+          "[.][open_files_fd]") {
+    auto plugin = load_plugin();
+    REQUIRE(plugin);
+    const OwnDescriptors held;
+    const auto count = [] {
+        const auto read = yuzu::agent::read_process_details(
+            static_cast<std::uint32_t>(::getpid()), yuzu::agent::kProcessDetailDeadline);
+        REQUIRE(read.status == yuzu::agent::BoundedStatus::Completed);
+        REQUIRE(read.list.rows.size() == 1);
+        REQUIRE(read.list.rows[0].handles.has_value());
+        return *read.list.rows[0].handles;
+    };
+    const auto warm = run(*plugin, "open_files", {{"pid", own_pid()}});
+    REQUIRE(warm.rc == 0);
+    const std::uint64_t before = count();
+    const auto second = run(*plugin, "open_files", {{"pid", own_pid()}});
+    REQUIRE(second.rc == 0);
+    // The second call hashed the file (or was refused it) and, on Linux, was refused the memfd.
+    const auto rows = descriptor_rows(captured_rows(second.captured));
+    const auto* file = row_for(rows, held.file_number());
+    REQUIRE(file != nullptr);
+    CHECK(held.digest_expected((*file)[kColSha256]));
+#if defined(__linux__)
+    const auto* memory = row_for(rows, std::to_string(held.memory.get()));
+    REQUIRE(memory != nullptr);
+    CHECK((*memory)[kColSha256] == "hash_unavailable:memfd");
+#endif
+    CHECK(count() == before);
+}
+#endif

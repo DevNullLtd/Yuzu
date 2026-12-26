@@ -713,6 +713,8 @@ agent_test_exe = executable(
     'unit/test_processes_filters.cpp',         # processes plugin: listing filters, parse and match, and the hashed row's read order (processes_filters.hpp), portable; [processes][agent]
     'unit/test_processes_detail_rows.cpp',     # processes plugin: detail row text, one schema for both row kinds (processes_detail_rows.hpp), portable; [processes][agent]
     'unit/test_processes_detail_answer.cpp',   # processes plugin: the detail answer from a listing and a name read, causes and verdict (processes_detail_answer.hpp), portable; [processes][agent]
+    'unit/test_processes_open_files_rows.cpp', # processes plugin: open_files row text, one schema for both row kinds (processes_open_files_rows.hpp), portable; [processes][agent]
+    'unit/test_processes_open_files_answer.cpp', # processes plugin: the open_files answer, hash budget, verdict and causes (processes_open_files_answer.hpp), portable; [processes][agent]
     'unit/test_open_descriptors_linux.cpp',    # open descriptors: one Linux process over an injected /proc source, the socket endpoint join, the list (agents/shared/open_descriptors_linux.hpp, open_descriptors.hpp), portable; [open_descriptors][agent]
     'unit/test_open_descriptors_macos.cpp',    # open descriptors: one macOS process over plain mirrors of the libproc answers, the two rusage samples, socket endpoints (agents/shared/open_descriptors_macos.hpp), portable; [open_descriptors][agent]
     'unit/test_open_descriptor_read.cpp',      # open descriptors: the bounded call (agents/core open_descriptor_read.hpp), a stalled reader through the test seam, and one real listing of this process, a held-unreaped child and a pid that cannot exist; [open_descriptors][bounded_os_call][agent]
@@ -1762,6 +1764,36 @@ if host_machine.system() == 'windows'
     args: ['[components_host_walk]', '--durations=yes'],
     suite: 'agent',
     timeout: 300,
+    depends: agent_shard_deps,
+  )
+endif
+
+# The process-detail handle-count case (#10690), hidden from every shard by its [.] tag. It opens
+# eight descriptors and reads this process's count before, during and after, and asserts the exact
+# figures; another test thread of the same process opening or closing one between those reads would
+# move the count, so the case runs alone in its own process. Not on Windows: the case does not exist
+# there. No --allow-running-no-tests, so a renamed tag fails loudly.
+if host_machine.system() != 'windows'
+  test(
+    'process detail handle count',
+    agent_test_exe,
+    args: ['[process_detail_fd]', '--durations=yes'],
+    suite: 'agent',
+    timeout: 60,
+    depends: agent_shard_deps,
+  )
+endif
+
+# The open_files descriptor-count case, hidden by its [.] tag for the same reason: it counts this
+# process's descriptors around a second open_files call and asserts them equal, which only holds
+# while no other test thread opens or closes one. Not on Windows. No --allow-running-no-tests.
+if host_machine.system() != 'windows'
+  test(
+    'processes open_files descriptor count',
+    agent_test_exe,
+    args: ['[open_files_fd]', '--durations=yes'],
+    suite: 'agent',
+    timeout: 60,
     depends: agent_shard_deps,
   )
 endif

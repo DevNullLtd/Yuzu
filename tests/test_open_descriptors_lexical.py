@@ -29,8 +29,11 @@ source text:
   * the public header includes exactly the six headers named here and keeps std::function, default
     arguments and the test seam out;
   * no plugin is spelled in the files, and no plugin names the reader, its public header or its test
-    seam: READER_ALLOWED, the plugin files that may, is empty and a plugin that needs the reader
-    adds its file there in the change that adds the action (ADR-3008);
+    seam: READER_ALLOWED, the plugin files that may, holds the processes plugin (its `open_files` action)
+    and a plugin that needs the reader adds its file there in the change that adds the action
+    (ADR-3008);
+  * the processes plugin takes the digest-cache token of an action once, in `do_open_files`, outside
+    the lambda that hashes, and gives a hash request that token and no other;
   * the descriptor hash's own TU (open_descriptor_hash.cpp, ADR-3008 D6) opens the file behind a
     descriptor once per OS leg (Linux: an O_PATH pin of the held fd entry, then one read-only open
     through /proc/self/fd; macOS: one checked open of the vnode path), reads only the data
@@ -170,10 +173,12 @@ LINK_NAME_FULL = re.compile(
     r"\bout\.full\s*=\s*static_cast\s*<\s*std::size_t\s*>\s*\(\s*n\s*\)\s*>=\s*out\.target\.size\s*\(\s*\)\s*;")
 PATH_NAME_FULL = re.compile(
     r"\bout\.path_full\s*=\s*length\s*\+\s*1\s*>=\s*sizeof\s+info\.pvip\.vip_path\s*;")
-# The start of the time budget: read in read_open_descriptors straight before the one call that
+# The deadline is held to [0, kOpenDescriptorsDeadline] once, at the entry, and the start of the
+# time budget is read in read_open_descriptors straight before the one call that
 # hands the reader to the driver, and carried into read_all by value with the unscaled deadline.
 TIME_BUDGET_CALL = re.compile(r"\btime_budget_spent\s*\(\s*started\s*,\s*deadline\s*,")
 BUDGET_STARTED_AT_CALL = re.compile(
+    r"const\s+auto\s+deadline\s*=\s*clamp_open_descriptors_deadline\s*\(\s*requested\s*\)\s*;\s*"
     r"const\s+auto\s+started\s*=\s*std::chrono::steady_clock::now\s*\(\s*\)\s*;\s*"
     r"return\s+run\s*\(\s*deadline\s*,\s*\[\s*pid\s*,\s*started\s*,\s*deadline\s*\]\s*"
     r"\{\s*return\s+read_all\s*\(\s*pid\s*,\s*started\s*,\s*deadline\s*\)\s*;\s*\}\s*\)\s*;")
@@ -183,7 +188,18 @@ SEAM = re.compile(r"\b(?:read_open_descriptors_for_test|parked_descriptor_probes
 # The reader and its public header are agent-core's: a plugin that names either is a plugin that
 # reads another process's descriptors, which is a new action with its own review (ADR-3012 D8).
 READER = re.compile(r"\bread_open_descriptors\b|\bopen_descriptor_read\.hpp\b")
-READER_ALLOWED: set[str] = set()
+PROCESSES_PLUGIN = "agents/plugins/processes/src/processes_plugin.cpp"
+# the processes plugin's `open_files` action lists descriptors, then hashes the files behind them
+READER_ALLOWED: set[str] = {PROCESSES_PLUGIN}
+
+# The token that scopes the descriptor hash's digest cache to ONE action. The core cache outlives an action and is
+# emptied only by a different token, so a token that is a constant, or one taken per hash, serves one action's
+# digests to the next (or never serves a hit): the plugin takes it once per action, in the function that runs it.
+TOKEN_ALLOCATOR = re.compile(r"\bnew_descriptor_hash_action_token\s*\(")
+TOKEN_DECLARATION = re.compile(r"\bconst\s+std::uint64_t\s+action_token\s*=\s*"
+                               r"yuzu::agent::new_descriptor_hash_action_token\s*\(\s*\)\s*;")
+TOKEN_ASSIGNMENT = re.compile(r"\baction_token\s*=(?!=)\s*([^;]*);")
+OPEN_FILES_SHELL = re.compile(r"\bint\s+do_open_files\s*\(")
 
 
 # ── the Windows leg's own TU ────────────────────────────────────────────────
@@ -276,6 +292,8 @@ WIN_NT_CALLS = (
                r"sizeof\s+device\s*,\s*kFileFsDeviceInformation\s*\)", "kFileFsDeviceInformation", 4),
     ("file", r"\bnt\s*\.\s*file\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*&io\s*,\s*&standard\s*,\s*"
              r"sizeof\s+standard\s*,\s*kFileStandardInformation\s*\)", "kFileStandardInformation", 5),
+    ("volume serial", r"\bnt\s*\.\s*volume\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*&vio\s*,\s*volume\s*,\s*"
+                      r"sizeof\s+volume\s*,\s*kFileFsVolumeInformation\s*\)", "kFileFsVolumeInformation", 1),
     ("file index", r"\bnt\s*\.\s*file\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*&io\s*,\s*index\s*,\s*"
                    r"sizeof\s+index\s*,\s*kFileInternalInformation\s*\)", "kFileInternalInformation", 6),
     ("object", r"\bnt\s*\.\s*object\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*kObjectNameInformation\s*,\s*"
@@ -283,16 +301,18 @@ WIN_NT_CALLS = (
 )
 # A regular disk file's index (ADR-3012 D4, G1): asked once, on the probe thread, of the job's own duplicate, after
 # the name, while the job is not retired and only for the kind the facts name `file`, and decoded from the bytes the
-# call returned (the status block's length, never the buffer's size).
+# call returned (the status block's length, never the buffer's size); an answer that is not exactly the class's size
+# marks the index unread.
 WIN_FILE_ID = re.compile(
     r"\bif\s*\(\s*!\s*retired\s*&&\s*sh\s*::\s*win_kind_of\s*\(\s*out\s*\)\s*==\s*sh\s*::\s*DescriptorKind\s*::\s*file\s*\)\s*\{"
     r"\s*alignas\s*\(\s*8\s*\)\s*unsigned\s+char\s+index\s*\[\s*sh\s*::\s*file_internal_information\s*::\s*kSize\s*\]\s*;"
     r"\s*IO_STATUS_BLOCK\s+io\s*\{\s*\}\s*;"
     r"\s*const\s+NTSTATUS\s+status\s*=\s*nt\s*\.\s*file\s*\(\s*duplicate\s*\.\s*get\s*\(\s*\)\s*,\s*&io\s*,\s*index\s*,"
     r"\s*sizeof\s+index\s*,\s*kFileInternalInformation\s*\)\s*;"
-    r"\s*if\s*\(\s*status\s*==\s*0\s*&&\s*io\s*\.\s*Information\s*<=\s*sizeof\s+index\s*\)"
+    r"\s*if\s*\(\s*status\s*==\s*0\s*&&\s*io\s*\.\s*Information\s*==\s*sizeof\s+index\s*\)"
     r"\s*out\s*\.\s*file_id\s*=\s*sh\s*::\s*decode_file_index\s*\(\s*std\s*::\s*span\s*<\s*const\s+unsigned\s+char\s*>"
-    r"\s*\{\s*index\s*,\s*io\s*\.\s*Information\s*\}\s*\)\s*;\s*\}")
+    r"\s*\{\s*index\s*,\s*io\s*\.\s*Information\s*\}\s*\)\s*;"
+    r"\s*else\s*out\s*\.\s*file_index_unread\s*=\s*true\s*;")
 WIN_NT_CALLS_RE = {member: re.compile(shape) for member, shape, _, _ in WIN_NT_CALLS}
 WIN_SNAPSHOT = re.compile(r"\bkSystemExtendedHandleInformation\s*=\s*64\s*;")
 WIN_SNAPSHOT_CALL = re.compile(r"\bnt\.query_system\s*\(\s*kSystemExtendedHandleInformation\s*,")
@@ -485,8 +505,9 @@ def win_findings(win: str) -> list[str]:
         out.append(f"{WIN_TU}: a stuck object is skipped before it is duplicated")
     once(WIN_STUCK_ANSWER, "a stuck handle reads stalled")
     once(WIN_LANE_ANSWER, "a handle the lane did not take or did not answer reads stalled")
-    for member in ("query_system", "volume", "object"):
+    for member in ("query_system", "object"):
         once(rf"(?:\.|->)\s*{member}\s*\(", f"one {member} query")
+    once(r"(?:\.|->)\s*volume\s*\(", "one device type query and one volume serial query, each written once", jobs=2)
     if len(re.findall(r"(?:\.|->)\s*file\s*\(", ident)) != 2:
         out.append(f"{WIN_TU}: two file queries, the standard information and the file index, written once each")
     once(WIN_FILE_ID, "a regular disk file's index is asked of the job's duplicate after the name, decoded by "
@@ -813,7 +834,10 @@ def win_self_check(win: str) -> list[str]:
              swap("std::span<const unsigned char>{index, io.Information}", "std::span<const unsigned char>{index, sizeof index}"),
              "a regular disk file's index is asked"),
             ("a file index with no returned-length bound",
-             swap("if (status == 0 && io.Information <= sizeof index)", "if (status == 0)"),
+             swap("if (status == 0 && io.Information == sizeof index)", "if (status == 0)"),
+             "a regular disk file's index is asked"),
+            ("a file index whose failed answer is not marked unread",
+             swap("else\n                out.file_index_unread = true;", ""),
              "a regular disk file's index is asked"),
             ("a file index of another class",
              swap("sizeof index, kFileInternalInformation)", "sizeof index, kFileStandardInformation)"),
@@ -919,19 +943,23 @@ HASH_WIN_STREAM = re.compile(r"if\s*\(\s*!\s*sh::names_default_stream\s*\(\s*nam
 HASH_WIN_REOPEN = re.compile(r"detail::reopen_descriptor_file\s*\(\s*request\.pid\s*,\s*request\.start_token\s*,\s*"
                              r"request\.descriptor\s*,\s*stop_at\s*\)")
 HASH_WIN_REOPEN_OK = re.compile(r"if\s*\(\s*reopened\.outcome\s*!=\s*sh::DescriptorHashOutcome::ok\s*\)\s*"
-                                r"return\s+refusal\s*\(\s*reopened\.outcome\s*,")
+                                r"return\s+refusal\s*\(\s*sh::identity_change_first\s*\(\s*reopened\.outcome\s*,"
+                                r"\s*request\.expected_object_id\s*\)\s*,")
 HASH_WIN_OWN = re.compile(r"const\s+HANDLE\s+own\s*=\s*reopened\.file\.get\s*\(\s*\)\s*;")
-HASH_WIN_REFUSAL = re.compile(r"if\s*\(\s*auto\s+refused\s*=\s*refuse_own_handle\s*\(\s*own\s*,\s*request\.expected_object_id\s*\)\s*\)"
+HASH_WIN_REFUSAL = re.compile(r"if\s*\(\s*auto\s+refused\s*=\s*refuse_own_handle\s*\(\s*own\s*,\s*request\.expected_object_id\s*,"
+                              r"\s*request\.expected_object_dev\s*\)\s*\)"
                               r"\s*return\s+\*refused\s*;")
-# The object id the listing saw (0 is not checked) is compared with the file index of the agent's OWN attribute handle,
-# after the volume, name and stream refusals and before the cache is asked or the data right is taken (ADR-3012 D4).
+# The object id and volume serial the listing saw (a request without either is refused) are compared with the file index of the agent's OWN attribute handle,
+# before the name, stream and volume refusals and before the cache is asked or the data right is taken (ADR-3012 D4).
 HASH_WIN_ID = re.compile(
-    r"if\s*\(\s*expected_object_id\s*!=\s*0\s*\)\s*\{\s*BY_HANDLE_FILE_INFORMATION\s+file\s*\{\s*\}\s*;\s*"
+    r"if\s*\(\s*expected_object_id\s*==\s*0\s*\|\|\s*expected_object_dev\s*==\s*0\s*\)\s*return\s+refusal\s*\(\s*sh::DescriptorHashOutcome::descriptor_reused\s*\)\s*;\s*"
+    r"BY_HANDLE_FILE_INFORMATION\s+file\s*\{\s*\}\s*;\s*"
     r"if\s*\(\s*!\s*::\s*GetFileInformationByHandle\s*\(\s*own\s*,\s*&file\s*\)\s*\)\s*return\s+refusal\s*\(\s*"
     r"sh::DescriptorHashOutcome::failed\s*,\s*static_cast\s*<\s*int\s*>\s*\(\s*::\s*GetLastError\s*\(\s*\)\s*\)\s*\)\s*;\s*"
     r"const\s+std::uint64_t\s+index\s*=\s*\(\s*std::uint64_t\s*\{\s*file\.nFileIndexHigh\s*\}\s*<<\s*32\s*\)\s*\|\s*"
-    r"file\.nFileIndexLow\s*;\s*if\s*\(\s*index\s*!=\s*expected_object_id\s*\)\s*return\s+refusal\s*\(\s*"
-    r"sh::DescriptorHashOutcome::descriptor_reused\s*\)\s*;\s*\}")
+    r"file\.nFileIndexLow\s*;\s*if\s*\(\s*!\s*sh::same_listed_object\s*\(\s*index\s*,\s*"
+    r"file\.dwVolumeSerialNumber\s*,\s*expected_object_id\s*,\s*expected_object_dev\s*\)\s*\)\s*return\s+refusal\s*\(\s*"
+    r"sh::DescriptorHashOutcome::descriptor_reused\s*\)\s*;")
 HASH_WIN_HASH = re.compile(r"win::detail::hash_held_file_on_worker\s*\(\s*own\s*,\s*request\.max_bytes\s*,\s*stop_at\s*,"
                            r"\s*nullptr\s*,\s*token\s*!=\s*0\s*\?\s*&cache\s*:\s*nullptr\s*\)")
 HASH_WIN_LOOKUP = re.compile(r"g_action_cache\.lookup\s*\(\s*token\s*,\s*sh::descriptor_identity_key\s*\(\s*stamp\s*\)\s*\)")
@@ -1036,12 +1064,12 @@ def hash_findings(hash_tu: str) -> list[str]:
     once(r"\bhash_held_file_on_worker\b", "one hash body")
     once(r"\breopen_descriptor_file\b", "one reopen")
     once(r"\bnames_default_stream\b", "one named-stream test")
-    at = [m.start() for m in (HASH_WIN_VOLUME.search(ident), HASH_WIN_TRUSTED.search(ident), HASH_WIN_NAME.search(ident),
-                              HASH_WIN_STREAM.search(ident), HASH_WIN_ID.search(ident), HASH_WIN_REOPEN.search(ident),
+    at = [m.start() for m in (HASH_WIN_ID.search(ident), HASH_WIN_NAME.search(ident), HASH_WIN_STREAM.search(ident),
+                              HASH_WIN_VOLUME.search(ident), HASH_WIN_TRUSTED.search(ident), HASH_WIN_REOPEN.search(ident),
                               HASH_WIN_REOPEN_OK.search(ident), HASH_WIN_OWN.search(ident),
                               HASH_WIN_REFUSAL.search(ident), HASH_WIN_HASH.search(ident)) if m]
     if len(at) == 10 and at != sorted(at):
-        out.append(f"{HASH_TU}: the Windows leg's order is volume, name, named-stream test, file index, then the reopen, its "
+        out.append(f"{HASH_TU}: the Windows leg's order is file index, name, named-stream test, volume, then the reopen, its "
                    "judgment, the own handle's refusals and last the hash body: a named stream is refused before "
                    "the cache and before any data-right open")
     return out
@@ -1059,7 +1087,7 @@ def hash_self_check(hash_tu: str) -> list[str]:
             return src.replace(old, new, count)
         return apply
 
-    refusal = "if (auto refused = refuse_own_handle(own, request.expected_object_id))\n        return *refused;\n"
+    refusal = "if (auto refused = refuse_own_handle(own, request.expected_object_id, request.expected_object_dev))\n        return *refused;\n"
 
     def refuse_after_the_hash(src: str) -> str:
         if refusal not in src:
@@ -1067,14 +1095,15 @@ def hash_self_check(hash_tu: str) -> list[str]:
         return src.replace(refusal, "", 1).replace("DescriptorHashRead out;\n    out.outcome = descriptor_outcome_of",
                                                    refusal + "DescriptorHashRead out;\n    out.outcome = descriptor_outcome_of", 1)
 
-    def id_before_volume(src: str) -> str:
-        """The index compare moved ahead of the volume query: the order the gate refuses."""
+    def id_after_the_stream(src: str) -> str:
+        """The index compare moved behind the named-stream refusal: the order the gate refuses."""
         block = HASH_WIN_ID.search(src)
         if not block:
             raise AssertionError("self-check anchor: the file index compare not found")
         moved = src[:block.start()] + src[block.end():]
-        volume = moved.index("wchar_t volume[MAX_PATH + 1] = {};")
-        return moved[:volume] + block.group(0) + "\n    " + moved[volume:]
+        anchor = "return refusal(sh::DescriptorHashOutcome::named_stream);"
+        at = moved.index(anchor) + len(anchor)
+        return moved[:at] + "\n    " + block.group(0) + moved[at:]
 
     mutants = [
         ("a second reader", add("sh::posix_read_retrying(data_.get(), b, n);"), "exactly the two legs' readers"),
@@ -1141,20 +1170,21 @@ def hash_self_check(hash_tu: str) -> list[str]:
          "judged before its handle is used"),
         ("a second reopen", add("detail::reopen_descriptor_file(1, 2, 3, stop_at);"), "one reopen"),
         ("the own handle's refusals not returned", swap(refusal, ""), "refusals are returned"),
-        ("the listing's object id not passed", swap("refuse_own_handle(own, request.expected_object_id)", "refuse_own_handle(own, 0)"),
+        ("the listing's object id not passed", swap("refuse_own_handle(own, request.expected_object_id, request.expected_object_dev)", "refuse_own_handle(own, 0, request.expected_object_dev)"),
          "refusals are returned"),
-        ("an object id never compared", swap("if (expected_object_id != 0) {", "if (false) {"), "file index of the agent's own handle"),
-        ("an object id compared when 0", swap("if (expected_object_id != 0) {", "if (true) {"), "file index of the agent's own handle"),
+        ("an object id never compared", swap("if (expected_object_id == 0 || expected_object_dev == 0)", "if (false)"), "file index of the agent's own handle"),
+        ("an object id of 0 passed", swap("if (expected_object_id == 0 || expected_object_dev == 0)", "if (expected_object_dev == 0)"), "file index of the agent's own handle"),
+        ("a volume serial of 0 passed", swap("if (expected_object_id == 0 || expected_object_dev == 0)", "if (expected_object_id == 0)"), "file index of the agent's own handle"),
         ("an index asked of another handle", swap("::GetFileInformationByHandle(own, &file)", "::GetFileInformationByHandle(other, &file)"),
          "file index of the agent's own handle"),
-        ("an index that must differ", swap("if (index != expected_object_id)", "if (index == expected_object_id)"),
+        ("an index that must differ", swap("if (!sh::same_listed_object(index,", "if (sh::same_listed_object(index,"),
          "file index of the agent's own handle"),
         ("a mismatch refused as another cause",
          swap("return refusal(sh::DescriptorHashOutcome::descriptor_reused);", "return refusal(sh::DescriptorHashOutcome::changed);"),
          "file index of the agent's own handle"),
         ("a second index query", add("::GetFileInformationByHandle(own, &file);"), "one file index query"),
-        ("the index compared before the volume", id_before_volume, "order is volume"),
-        ("the own handle's refusals after the hash", refuse_after_the_hash, "order is volume"),
+        ("the index compared after the stream test", id_after_the_stream, "order is file index"),
+        ("the own handle's refusals after the hash", refuse_after_the_hash, "order is file index"),
         ("a second hash body", add("win::detail::hash_held_file_on_worker(own, 1, stop_at, nullptr, nullptr);"),
          "one hash body"),
         ("a cache for every request", swap("stop_at, nullptr, token != 0 ? &cache : nullptr)", "stop_at, nullptr, &cache)"), "with a cache only for a token"),
@@ -1401,6 +1431,32 @@ def agent_texts() -> dict[str, str]:
     return found
 
 
+def action_token_findings(code: str) -> list[str]:
+    """The processes plugin's digest-cache token: one allocator call, in do_open_files, at the top level
+    of its body (not in the hash lambda), and every hash request takes that token and no other."""
+    name = PROCESSES_PLUGIN
+    shell = OPEN_FILES_SHELL.search(code)
+    if not shell:
+        return [f"{name}: has no do_open_files: the action token pin would pass vacuously"]
+    lo, hi = braced(code, shell.end())
+    calls = [m.start() for m in TOKEN_ALLOCATOR.finditer(code)]
+    out = []
+    if len(calls) != 1 or not lo <= calls[0] < hi:
+        out.append(f"{name}: calls new_descriptor_hash_action_token {len(calls)} times: an action takes its "
+                   "digest-cache token once, inside do_open_files")
+    else:
+        before = code[lo:calls[0]]
+        if before.count("{") - before.count("}") != 1:
+            out.append(f"{name}: takes the action token inside a nested block: it is taken once, outside "
+                       "the lambda that hashes")
+    if len(TOKEN_DECLARATION.findall(code)) != 1:
+        out.append(f"{name}: does not declare `const std::uint64_t action_token` from the allocator once")
+    for m in TOKEN_ASSIGNMENT.finditer(TOKEN_DECLARATION.sub("", code)):
+        if " ".join(m[1].split()) != "action_token":
+            out.append(f"{name}: sets action_token from `{m[1].strip()}`: from the action's one token only")
+    return out
+
+
 def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, str]) -> list[str]:
     """One message per violation. The arguments are source texts; comments are not matched."""
     out = []
@@ -1464,6 +1520,7 @@ def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, st
     if len(BUDGET_STARTED_AT_CALL.findall(ident)) != 1:
         out.append(f"{TU}: the time budget is not counted from the call: `started` must be read from "
                    "steady_clock::now() in read_open_descriptors straight before `return run(deadline, ...)`, "
+                   "after `deadline` is the caller's clamped to the cap, "
                    "outside the worker, and passed to read_all with the unscaled deadline")
     if len(WINDOWS_FORWARD.findall(ident)) != 1:
         out.append(f"{TU}: the Windows leg must forward `only, started, deadline` as given, written once")
@@ -1498,10 +1555,12 @@ def findings(tu: str, public: str, shared: dict[str, str], plugins: dict[str, st
             for m in READER.finditer(code):
                 out.append(f"{name}: a plugin names the descriptor reader ({m.group(0)}): only a file "
                            "in READER_ALLOWED may, added on purpose in the change that adds its action")
+        if name == PROCESSES_PLUGIN:
+            out.extend(action_token_findings(code))
     return out
 
 
-def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
+def self_check(tu: str, public: str, shared: dict[str, str], plugins: dict[str, str]) -> list[str]:
     """Every planted mutant must be flagged by the check it is planted for."""
     opened = SHARED[0]
     net = SHARED[1]
@@ -1594,6 +1653,9 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
               "return run(deadline, [pid, deadline] {\n        const auto started = "
               "std::chrono::steady_clock::now();\n        return read_all(pid, started, deadline); });"),
          "not counted from the call"),
+        ("the caller's deadline used unclamped",
+         swap("const auto deadline = clamp_open_descriptors_deadline(requested);",
+              "const auto deadline = requested;"), "not counted from the call"),
         ("a halved deadline for the driver", swap("return run(deadline, [pid", "return run(deadline / 2, [pid"),
          "not counted from the call"),
         ("a constant deadline for the driver",
@@ -1685,6 +1747,20 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         mutated = {n: t for n, t in {"agents/plugins/x/src/x.cpp": text}.items() if mentions_reader(t)}
         if not any(expected in f for f in findings(tu, public, shared, mutated)):
             errs.append(f"self-check: did not flag the plugin mutant: {name}")
+    real = plugins.get(PROCESSES_PLUGIN)
+    if real is None:
+        errs.append("self-check: the processes plugin does not name the reader: the action token pin is vacuous")
+    for name, old, new, expected in (
+            ("a literal token", "request.action_token = action_token;", "request.action_token = 7;",
+             "sets action_token from `7`"),
+            ("a token taken in the hash lambda", "request.action_token = action_token;",
+             "request.action_token = yuzu::agent::new_descriptor_hash_action_token();",
+             "calls new_descriptor_hash_action_token 2 times")) if real else ():
+        if old not in real:
+            errs.append(f"self-check anchor {old!r} not found in the processes plugin")
+        elif not any(expected in f for f in findings(
+                tu, public, shared, {**plugins, PROCESSES_PLUGIN: real.replace(old, new, 1)})):
+            errs.append(f"self-check: did not flag the token mutant: {name}")
     quiet = {"agents/plugins/x/src/x.cpp":
              "// read_open_descriptors is agent-core's, in open_descriptor_read.hpp\nint f() { return 0; }\n"}
     if findings(tu, public, shared, quiet):
@@ -1707,7 +1783,7 @@ def plugin_texts() -> dict[str, str]:
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         if mentions_reader(text):
-            found[str(path.relative_to(ROOT))] = text
+            found[path.relative_to(ROOT).as_posix()] = text
     return found
 
 
@@ -1729,9 +1805,10 @@ def main() -> int:
     if not others:
         print("FAIL: no agent source duplicates a handle: the repo-wide rule would pass vacuously")
         return 1
-    errs = (findings(tu, public, shared, plugin_texts()) + win_findings(win) + hash_findings(hash_tu)
+    plugins = plugin_texts()
+    errs = (findings(tu, public, shared, plugins) + win_findings(win) + hash_findings(hash_tu)
             + hash_shared_findings(hash_header) + scope_findings(shared, others)
-            or self_check(tu, public, shared) + win_self_check(win) + hash_self_check(hash_tu)
+            or self_check(tu, public, shared, plugins) + win_self_check(win) + hash_self_check(hash_tu)
             + hash_shared_self_check(hash_header) + scope_self_check(shared))
     for e in errs:
         print("FAIL:", e)

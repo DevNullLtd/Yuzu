@@ -62,6 +62,33 @@ namespace yuzu::shared {
 
 // ── the list ────────────────────────────────────────────────────────────────
 
+/// The endpoints a joined row or a `pid_endpoints` entry names, in first-use order, with those
+/// indices rewritten to match: a listing for one pid carries that pid's endpoints, not the whole
+/// host's tables. One path on every OS.
+inline std::vector<SocketEndpoint> compact_endpoints(std::vector<ProcessDescriptors>& processes,
+                                                     std::vector<SocketEndpoint> all) {
+    constexpr std::uint32_t kUnused = UINT32_MAX;
+    std::vector<std::uint32_t> remap(all.size(), kUnused);
+    std::vector<SocketEndpoint> kept;
+    const auto take = [&](std::uint32_t& index) {
+        if (index >= all.size())
+            return;
+        if (remap[index] == kUnused) {
+            remap[index] = static_cast<std::uint32_t>(kept.size());
+            kept.push_back(std::move(all[index]));
+        }
+        index = remap[index];
+    };
+    for (auto& process : processes) {
+        for (auto& row : process.rows)
+            if (row.endpoint_state == EndpointState::joined)
+                take(row.endpoint_index);
+        for (auto& index : process.pid_endpoints)
+            take(index);
+    }
+    return kept;
+}
+
 /// The list over an enumeration: `describe` builds one process. A failed enumeration, or one that
 /// holds no pid, answers `failed` with no processes. The list stops early, keeping what it has, when
 /// a process that keeps its rows reports on the budget that the time budget is spent or the list's
@@ -95,7 +122,7 @@ inline OpenDescriptorList assemble_descriptor_list(
         }
     }
     out.endpoint_tables_complete = join.tables_complete;
-    out.endpoints = std::move(join.endpoints);
+    out.endpoints = compact_endpoints(out.processes, std::move(join.endpoints));
     return out;
 }
 

@@ -104,7 +104,7 @@ call together.
   closes the duplicate (D3): closing one can block for as long as the operation that holds the object
   (a pipe or a socket with a read pending, a file another process locked), which the agent cannot bound.
   That was measured on duplicates of a probe program's own handles, with the longest wait ending when the
-  owning process ended; it was not measured on a duplicate the reader made. The listing's worker
+  owning process ended; on a duplicate the reader made, a pipe end with a read pending kept exactly one parked probe through four listings of the process in a row: the first listing parked it, and the next three started no second probe (Measurement for `hash_open_descriptor`). The listing's worker
   releases the slot as usual. This is an exception to "at most one thread per function is ever
   abandoned" for this function only.
 - Update (2026-12-18, ADR-3012): `hash_open_descriptor` on Windows runs one more kind of job on that
@@ -115,7 +115,7 @@ call together.
   the parked threads and the asks in flight are counted together under the registry's lock, so two lanes
   cannot park past the cap. The stall wait `kDescriptorReopenStall` is 1000 ms and is held under
   `kDescriptorHashBaseDeadline` by a `static_assert`, so a reopen that does not answer reads `stalled`, not a
-  driver timeout; it has not yet been measured alone (D6). A handle with the same process id, creation stamp and
+  driver timeout; the reopen is bounded by the measurement below (D6). A handle with the same process id, creation stamp and
   value as one a parked probe holds is not duplicated again and reads `stalled`; another value of the same object
   is duplicated, compared with the parked probes' duplicates on the probe thread and closed there, and reads
   `stalled` when a stuck probe holds that object. The exception above covers this function too.
@@ -246,8 +246,9 @@ call together.
   a right reached through a macro or a variable, is not seen, nor is an open, write or security call under a
   spelling the list does not name (it names the `Nt` and `Zw` forms of `CreateFile`, `OpenFile`, `WriteFile` and
   `SetInformationFile`, `SetFileSecurity*` and `SetSecurityInfo`), nor a call made through a pointer.
-- The gate allow-lists no plugin for `hash_open_descriptor`: the file that first names it adds itself to the
-  gate, on purpose, in the change that adds the consumer. A plugin that spells one of its test seams
+- The gate allow-lists one file for `hash_open_descriptor` and `new_descriptor_hash_action_token`, the
+  `processes` plugin's `processes_plugin.cpp`, the first caller, which added itself to the gate on purpose in the
+  change that added the consumer; every later file that names either does the same. A plugin that spells one of its test seams
   (`open_descriptor_hash_seam.hpp`, `hash_open_descriptor_for_test`, `hash_pinned_source_for_test`) is refused,
   and over `open_descriptor_hash.hpp` and `open_descriptor_hash.cpp` the gate refuses a default argument or a
   `std::function` on the exported function and on `hash_held_file_on_worker`, the body it shares with
@@ -279,7 +280,7 @@ call together.
 | `read_file_names_by_id` | `win_ntfs_enum.hpp` | `kFileNamesDeadline` | 5000 ms | `g_names_slot` | up to 1,024 ids and all their names, and the volume serial; the first id is always attempted, then the worker stops taking ids at three quarters of it and answers each remaining id as unattempted (1460, or 234 past the 8 MiB result cap) |
 | `read_physical_drives` | `win_physical_drives.hpp` | `kPhysicalDrivesDeadline` | 5000 ms | `g_drives_slot` | all drives asked for, up to 64 |
 | `read_volumes` | `win_volumes.hpp` | `kVolumesDeadline` | 15000 ms | `g_volumes_slot` | the whole walk: the volume names (up to 256) and, for each volume, its mount points, filesystem and backing-drive extents (up to 32) |
-| `read_volume_names` | `win_volumes.hpp` | `kVolumeNamesDeadline` | 5000 ms | `g_names_slot` (in `win_volumes.cpp`, apart from `g_volumes_slot`) | the listing of up to 256 volume names and their mount points; it opens no volume, so a dead volume cannot hold it |
+| `read_volume_names` | `win_volumes.hpp` | `kVolumeNamesDeadline` | 5000 ms | `g_names_slot` (in `win_volumes.cpp`, apart from `g_volumes_slot`) | the listing of up to 256 volume names, their mount points and each one's NT device name (`QueryDosDeviceW`, which asks the object manager); it opens no volume, so a dead volume cannot hold it |
 | `read_hklm_values` | `win_registry_read.hpp` | `kRegistryReadDeadline` | 5000 ms | `g_registry_slot` | one request |
 | `read_profile_list` | `win_profile_list_read.hpp` | `kProfileListDeadline` | 10000 ms | `g_profile_list_slot` | the ProfileList walk up to its record cap and the two walks of the `HKEY_USERS` names |
 | `read_smb_sessions` | `win_session_enum.hpp` | `kSmbSessionsDeadline` | 5000 ms | `g_smb_slot` | all pages at one level |
@@ -402,7 +403,16 @@ takes no new process after three quarters of the deadline, so a listing the budg
 set and its rows. A listing whose OS enumeration did not finish, or held no process, is `Completed` with `listed`
 false, no rows and a `fault` that says why (`os_error` with its code, `empty`, `malformed`, `over_ceiling` or
 `exception`). One plugin file may name the function, the `processes` plugin's for its `detail` action; that, the
-`getsid` call and the one `sysctl` name are pinned by `tests/test_process_detail_read_lexical.py`.
+`getsid` call and the one `sysctl` name are pinned by `tests/test_process_detail_read_lexical.py`. The `pid` is
+optional: a named pid lists that one process, and the same file's `open_files` action reads descriptors through
+`read_open_descriptors` and not through this function.
+
+`yuzu::agent::read_process_image_path` (the same header, `kProcessImagePathDeadline` 5000 ms,
+`g_process_image_path_slot` in `process_image_path_read.cpp`) bounds one `proc_pidpath` call for one pid, on macOS;
+on Linux and Windows the worker makes no OS call and the path is empty. It returns the path as copied text, empty when
+the OS gave none. Measurement (2026-12-26, one macOS 27.3.1 arm64 host, a debug build, load average about 2, an
+ordinary user; a throwaway program with the same call, not committed): three runs of 20 passes over 843 processes,
+16,860 calls a run, median 0.9 microseconds, the slowest call of all 663 microseconds.
 
 `yuzu::agent::read_account_names` bounds the lookups of the account names behind process owner ids: `getpwuid_r` and
 `LookupAccountSidW` can reach a directory service and have no timeout of their own.
@@ -455,8 +465,11 @@ tables, the one handle snapshot, for each process one open and two time samples,
 duplicate and its queries on the probe lane (D2 update). The worker takes no new process or descriptor after three
 quarters of the deadline (on Windows one stall wait earlier), so a listing the budget cut returns `Completed` with `cut_time_budget` and the rows it
 has, while a call that did not complete returns an empty list with outcome `failed`. Its test seam is declared in
-`agents/core/src/open_descriptor_read_seam.hpp`; no plugin may name the seam or the reader, and
-`tests/test_open_descriptors_lexical.py` fails on any plugin text that does. The measured worst healthy
+`agents/core/src/open_descriptor_read_seam.hpp`; no plugin may name the seam, only the `processes` plugin's
+`processes_plugin.cpp` may name the reader (its `open_files` action), and
+`tests/test_open_descriptors_lexical.py` fails on any other plugin text that names either. The deadline the
+action passes is the smaller of the reader's own constant and the time left in the action's budget, so the reader's
+clamp to its constant stands whatever the action passes. The measured worst healthy
 time is reported in the pull request. What a listing proves, and what it does not, is ADR-3012.
 
 Measurement for the Windows leg of `read_open_descriptors` (2026-12-16, one Windows 11 x64 host, about 101,000
@@ -480,7 +493,12 @@ The deadline is read before the driver is asked, so a call queued behind another
 is clamped to the ceiling before it becomes a time point; a zero or negative one starts no body and answers
 `TimedOut`. The byte ceiling is the image-hash cap already in use (512 MiB), and a `static_assert` ties the longest
 deadline to it at the floor rate (2000 ms plus 128,000 ms is within 130,000 ms), so one hash holds the slot for at most the
-longest deadline. A caller that knows the file's size passes `descriptor_hash_deadline(size)`.
+longest deadline. A caller that knows the file's size passes `descriptor_hash_deadline(size)`. The first caller,
+the `processes` plugin's `open_files` action, passes only `descriptor_hash_deadline` of the byte limit it sets for
+the call, bounded by the time left in its own action budget, and carries no figure of its own. It takes the cache
+token for each action once from `yuzu::agent::new_descriptor_hash_action_token()` and gives every hash of that action
+the same token; `tests/test_open_descriptors_lexical.py` pins that one allocator call and that no other value is
+assigned to a request's token.
 
 One deadline covers, on Linux, the held `/proc/<pid>` directory, the start stamp of the process, the `O_PATH` pin of
 the descriptor (which grants no right to read it) with its `fstat`, `fstatfs` and link text, the one data open of
@@ -491,8 +509,8 @@ opener (`PosixFs::open_checked_detail`: no link followed at any hop, the opened 
 and the same reads and stats, with dataless materialisation switched off for the worker's thread from before the first
 libproc call to after the last read (a switch that fails is `failed` before anything is asked); on Windows, the system
 handle snapshot, the process binding, the one duplicate and the one attribute-only reopen on a probe thread (D2 update),
-the checks of the agent's own handle (the volume is NTFS, the name is the file's default data stream and, when the
-request carries an object id, the file's index is that id), then the held-file
+the checks of the agent's own handle (a request with no file index or no volume serial is refused; the handle's file
+index and volume serial are the request's; the name is the file's default data stream; the volume is NTFS), then the held-file
 hash body, which makes its own data reopen from that handle (`FILE_READ_DATA`, full sharing), takes the stamp, asks the
 cache, reads in 64 KiB chunks and takes the stamp again.
 
@@ -501,13 +519,19 @@ bytes read, the stamp of the file as it was hashed and whether the digest came f
 complete is never an empty success.
 
 What is refused before the first byte is read, in this order: a process that is not the one listed (`pid_reused`; the
-start stamp is checked first, and nothing else is asked), a descriptor that is not open (`descriptor_closed`), anonymous
-memory (`memfd`), a named stream or a named fork of a file (`named_stream`: on Windows the agent's own handle's name
-carries a `:stream` part, and on macOS the path carries a named-fork component), anything that is not a regular file
-(`not_regular`: a directory, pipe, socket or device is never opened for its data), a descriptor that names another object
-than the listing saw (`descriptor_reused`, from the listing's `object_id`: an inode, or on Windows the file index of a disk
-file; a request that carries 0 is not checked), a filesystem whose stamp is not trusted (`unverifiable_filesystem`), a file
-over the request's limit (`too_large`) and a stamp too fresh to be believed (`changed`; the whole-second rule below). A
+start stamp is checked first, and nothing else is asked), a descriptor that is not open (`descriptor_closed`), a descriptor
+that names another object than the listing saw (`descriptor_reused`, from the listing's `object_id` and `object_dev`:
+an inode and its device, or on Windows the file index of a disk file and its volume serial; it is judged on the pinned descriptor before its type, so a file replaced by anonymous
+memory, a pipe or a directory is another object, not a miss; a request that carries 0 as the file index or as the volume serial
+is refused as `descriptor_reused` on Windows, and a 0 is not checked on macOS and Linux; one exception on Windows, where the reopen judges what the duplicate names
+before the agent holds a handle to compare: a file on a remote device is `unverifiable_filesystem` whatever the
+identity or stream name, and a pipe, a socket, a mailslot, another device (a volume or raw disk included) or a
+directory is `not_regular` when the request carries 0 as the file index; a reopen or device query that itself fails
+answers that failure, whatever the identity), anonymous memory (`memfd`), a named stream or a named fork of a file
+(`named_stream`: on Windows the agent's own handle's name carries a `:stream` part, and on macOS the path carries a
+named-fork component), anything that is not a regular file (`not_regular`: a directory, pipe, socket or device is never
+opened for its data), a filesystem whose stamp is not trusted (`unverifiable_filesystem`), a file over the request's limit
+(`too_large`) and a stamp too fresh to be believed (`changed`; the whole-second rule below). A
 cloud placeholder is `placeholder` and is never read, and on Windows a file another holder opened without read sharing is
 `sharing_violation`, refused at the data reopen with `ERROR_SHARING_VIOLATION` and no digest. The data open's stat must equal
 the pin's: a swap between the two is `changed`. After the read the stat is taken again, and a digest is given only when it
@@ -573,7 +597,7 @@ distinct change times. Whole-second rule on a loop-mounted ext3 image: a 1 MiB f
 read `changed` three times out of three.
 
 macOS (Apple M4, 10 cores, 32 GiB, macOS 27.2.1, unoptimised debug build, run unprivileged, file warm in the page cache, 10 calls per size on a quiet host): worst healthy call 14.1 ms for 1 MiB, 907.5 ms for 64 MiB and 7141 ms for 512 MiB (about 72 MB/s); each deadline is at least 18 times the worst.
-Windows: the healthy call times for 1 MiB, 64 MiB and 512 MiB and the reopen alone are not measured; the Windows deadlines rest on the Linux and macOS rates; any figure is for the token the run used, and LocalSystem and a service account are not measured.
+Windows (2026-12-24, one Windows 11 host, OS build 26300.10251, an NTFS volume on an NVMe SSD, MSVC debug build, idle, the files written just before the call so the pages were cached, a fresh file and no action token for every call, `descriptor_hash_deadline(size)` as the deadline; a throwaway case not committed, run under three tokens: an elevated administrator, LocalSystem and the virtual service account `NT SERVICE\YuzuAgent`): a 1 KiB file (the whole call: hand-off, duplicate, reopen, one block) took at most 17.1, 22.0 and 17.1 ms; a 1 MiB file took at most 29.9, 29.9 and 33.3 ms; a 64 MiB file at most 926.0, 1060.3 and 967.4 ms; a 512 MiB file at most 8697.5, 8017.6 and 7371.7 ms (15, 15, 5 and 3 calls per size and token; every call answered `ok`). The worst 512 MiB call is about 59 MiB/s. Against the worst of the three tokens the four ratios are: base deadline 2000 ms over the slowest 1 MiB call, 60 times; the 18 s deadline of 64 MiB over its slowest call, 17 times; the 130 s ceiling over the slowest 512 MiB call, 14.9 times; the floor rate of 4 MiB/s is 6.8 percent of the slowest measured rate; `kDescriptorReopenStall` (1000 ms) over the slowest whole 1 KiB call, which holds the reopen, 45 times. Each is past the margin D6 asks for, so no constant changes. The reopen alone is not timed apart from the call, so the last ratio is a lower bound on the stall's margin. A cold file, a spinning disk and a loaded volume are not covered. The kind of handle was a pipe end with a read pending on another thread in the same process: the first listing took 278 to 285 ms and parked one probe, and three further listings took 20 to 25 ms each, reported that handle as an unreadable `other` row and left the parked count at one, so a listing that finds a handle already parked starts no second probe, under all three tokens.
 Stamp resolution on APFS: 20,000 same-size rewrites gave 20,000 distinct modification times and 20,000 distinct change times, the smallest step 1166 ns. On NTFS it is not measured.
 
 D6 needs `kDescriptorHashBaseDeadline` to be at least four times the slowest healthy 1 MiB call, the floor rate at most a

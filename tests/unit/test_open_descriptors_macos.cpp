@@ -42,7 +42,7 @@ struct FakeMac {
     FakeMac& vnode(std::uint32_t fd, std::string path, std::uint32_t mode = kRegular,
                    std::uint64_t ino = 0, std::uint32_t nlink = 1) {
         entries.push_back({fd, kMacFdVnode});
-        vnodes[fd] = {.mode = mode, .nlink = nlink, .ino = ino != 0 ? ino : 100 + fd, .path = std::move(path)};
+        vnodes[fd] = {.mode = mode, .nlink = nlink, .ino = ino != 0 ? ino : 100 + fd, .dev = 21, .path = std::move(path)};
         return *this;
     }
     FakeMac& pipe(std::uint32_t fd, std::uint64_t handle) {
@@ -128,6 +128,7 @@ TEST_CASE("macos descriptors: a clean walk returns every row with its kind, name
     CHECK(row_of(p, 3).kind == DescriptorKind::file);
     CHECK(*row_of(p, 3).name == "/etc/hosts");
     CHECK(row_of(p, 3).object_id == 11);
+    CHECK(row_of(p, 3).object_dev == 21);
     CHECK(row_of(p, 3).link_state == LinkState::linked);
     CHECK(row_of(p, 4).kind == DescriptorKind::directory);
     CHECK(row_of(p, 5).kind == DescriptorKind::device);
@@ -302,7 +303,7 @@ TEST_CASE("an error on one descriptor keeps the row with the cause as its name",
     fake.vnodes[4].err = ENOENT; // a vnode path that could not be read: never "exited"
     fake.sockets[6].err = EACCES;
     const auto p = run(fake);
-    CHECK(p.outcome == ProcessOutcome::complete);
+    CHECK(p.outcome == ProcessOutcome::partial_enumeration_error); // ENOENT left a descriptor unread
     CHECK(p.rows.size() == 4);
     REQUIRE_FALSE(row_of(p, 3).name.has_value());
     CHECK(row_of(p, 3).name.error() == FieldCause::permission_denied);
@@ -313,6 +314,24 @@ TEST_CASE("an error on one descriptor keeps the row with the cause as its name",
     CHECK(row_of(p, 6).endpoint_state == EndpointState::unavailable);
     CHECK(p.refused == 2);
     CHECK(p.error == EPERM); // the first failing call's
+}
+
+TEST_CASE("a refusal alone keeps the process complete; an I/O error on one descriptor does not",
+          "[open_descriptors][agent]") {
+    FakeMac refused;
+    refused.vnode(3, "/a").vnode(4, "/b");
+    refused.vnodes[3].err = EPERM;
+    const auto only_refused = run(refused);
+    CHECK(only_refused.outcome == ProcessOutcome::complete);
+    CHECK(only_refused.refused == 1);
+
+    FakeMac io;
+    io.vnode(3, "/a").vnode(4, "/b");
+    io.vnodes[3].err = EIO;
+    const auto p = run(io);
+    CHECK(p.outcome == ProcessOutcome::partial_enumeration_error);
+    CHECK(p.rows.size() == 2); // the row stays, with the cause as its name
+    CHECK(p.error == EIO);
 }
 
 TEST_CASE("the closing sample refused gives refused with no rows; refusals already counted are kept",
@@ -546,4 +565,14 @@ TEST_CASE("MAC-12b a process already cut by the per-process cap still ends the l
         CHECK(list.processes[0].outcome == ProcessOutcome::partial_descriptor_cap);
         CHECK(list.not_read == 2);
     }
+}
+
+TEST_CASE("macos descriptors: one device number names one device in the listing and the hash",
+          "[open_descriptors][agent]") {
+    // vst_dev arrives as uint32; fstat widens the same bits as a signed dev_t.
+    constexpr std::uint32_t kHighBit = 0x80000001u;
+    CHECK(mac_device_identity(kHighBit) ==
+          static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(kHighBit))));
+    CHECK(mac_device_identity(kHighBit) == 0xFFFFFFFF80000001ull);
+    CHECK(mac_device_identity(0x01000004u) == 0x01000004ull);
 }

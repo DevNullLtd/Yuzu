@@ -67,6 +67,7 @@
 #include "netstat_parsers.hpp" // yuzu::netstat::escape_pipes -- pure, unit-tested (test_netstat_parsers.cpp)
 #include <proc_access.hpp>     // WP13 UP14: refusal tally (CAP_SYS_PTRACE-less /proc reads)
 #include <proc_net_sockets.hpp> // /proc/net address, port and TCP-state helpers (shared with agent core)
+#include <win_tcp_state.hpp>    // the one Windows TCP state-name table (shared with Echo and agent core)
 
 namespace {
 
@@ -418,37 +419,6 @@ void enumerate_and_stream_attribution(yuzu::CommandContext& ctx) {
 // -- Windows implementation ---------------------------------------------------
 #elif defined(_WIN32)
 
-constexpr std::string_view tcp_state_str_win(DWORD st) noexcept {
-    switch (st) {
-    case 1:
-        return "CLOSED";
-    case 2:
-        return "LISTEN";
-    case 3:
-        return "SYN_SENT";
-    case 4:
-        return "SYN_RECV";
-    case 5:
-        return "ESTABLISHED";
-    case 6:
-        return "FIN_WAIT1";
-    case 7:
-        return "FIN_WAIT2";
-    case 8:
-        return "CLOSE_WAIT";
-    case 9:
-        return "CLOSING";
-    case 10:
-        return "LAST_ACK";
-    case 11:
-        return "TIME_WAIT";
-    case 12:
-        return "DELETE_TCB";
-    default:
-        return "UNKNOWN";
-    }
-}
-
 std::string format_addr4(DWORD addr) {
     struct in_addr in{};
     in.s_addr = addr; // already in network byte order
@@ -485,11 +455,13 @@ void emit_tcp4(yuzu::CommandContext& ctx) {
     auto* table = reinterpret_cast<MIB_TCPTABLE_OWNER_PID*>(buf.data());
     for (DWORD i = 0; i < table->dwNumEntries; ++i) {
         auto& row = table->table[i];
+        const auto peer = yuzu::netstat::windows_peer(
+            row.dwState, yuzu::netstat::Family::v4, format_addr4(row.dwRemoteAddr),
+            ntohs(static_cast<u_short>(row.dwRemotePort)));
         ctx.write_output(std::format(
             "tcp|{}|{}|{}|{}|{}|{}", format_addr4(row.dwLocalAddr),
-            ntohs(static_cast<u_short>(row.dwLocalPort)), format_addr4(row.dwRemoteAddr),
-            ntohs(static_cast<u_short>(row.dwRemotePort)), tcp_state_str_win(row.dwState),
-            static_cast<int>(row.dwOwningPid)));
+            ntohs(static_cast<u_short>(row.dwLocalPort)), peer.addr, peer.port,
+            yuzu::shared::win_tcp_state_name(row.dwState), static_cast<int>(row.dwOwningPid)));
     }
 }
 
@@ -515,11 +487,13 @@ void emit_tcp6(yuzu::CommandContext& ctx) {
     auto* table = reinterpret_cast<MIB_TCP6TABLE_OWNER_PID*>(buf.data());
     for (DWORD i = 0; i < table->dwNumEntries; ++i) {
         auto& row = table->table[i];
+        const auto peer = yuzu::netstat::windows_peer(
+            row.dwState, yuzu::netstat::Family::v6, format_addr6(row.ucRemoteAddr),
+            ntohs(static_cast<u_short>(row.dwRemotePort)));
         ctx.write_output(std::format(
             "tcp6|{}|{}|{}|{}|{}|{}", format_addr6(row.ucLocalAddr),
-            ntohs(static_cast<u_short>(row.dwLocalPort)), format_addr6(row.ucRemoteAddr),
-            ntohs(static_cast<u_short>(row.dwRemotePort)), tcp_state_str_win(row.dwState),
-            static_cast<int>(row.dwOwningPid)));
+            ntohs(static_cast<u_short>(row.dwLocalPort)), peer.addr, peer.port,
+            yuzu::shared::win_tcp_state_name(row.dwState), static_cast<int>(row.dwOwningPid)));
     }
 }
 
@@ -657,11 +631,14 @@ void emit_tcp4_attributed(yuzu::CommandContext& ctx, std::unordered_map<DWORD, P
     for (DWORD i = 0; i < table->dwNumEntries; ++i) {
         auto& row = table->table[i];
         auto& proc = lookup_proc(row.dwOwningPid, cache);
+        const auto peer = yuzu::netstat::windows_peer(
+            row.dwState, yuzu::netstat::Family::v4, format_addr4(row.dwRemoteAddr),
+            ntohs(static_cast<u_short>(row.dwRemotePort)));
         ctx.write_output(std::format(
             "tcp|{}|{}|{}|{}|{}|{}|{}|{}", format_addr4(row.dwLocalAddr),
-            ntohs(static_cast<u_short>(row.dwLocalPort)), format_addr4(row.dwRemoteAddr),
-            ntohs(static_cast<u_short>(row.dwRemotePort)), tcp_state_str_win(row.dwState),
-            static_cast<int>(row.dwOwningPid), escape_pipes(proc.name), escape_pipes(proc.path)));
+            ntohs(static_cast<u_short>(row.dwLocalPort)), peer.addr, peer.port,
+            yuzu::shared::win_tcp_state_name(row.dwState), static_cast<int>(row.dwOwningPid),
+            escape_pipes(proc.name), escape_pipes(proc.path)));
     }
 }
 
@@ -688,11 +665,14 @@ void emit_tcp6_attributed(yuzu::CommandContext& ctx, std::unordered_map<DWORD, P
     for (DWORD i = 0; i < table->dwNumEntries; ++i) {
         auto& row = table->table[i];
         auto& proc = lookup_proc(row.dwOwningPid, cache);
+        const auto peer = yuzu::netstat::windows_peer(
+            row.dwState, yuzu::netstat::Family::v6, format_addr6(row.ucRemoteAddr),
+            ntohs(static_cast<u_short>(row.dwRemotePort)));
         ctx.write_output(std::format(
             "tcp6|{}|{}|{}|{}|{}|{}|{}|{}", format_addr6(row.ucLocalAddr),
-            ntohs(static_cast<u_short>(row.dwLocalPort)), format_addr6(row.ucRemoteAddr),
-            ntohs(static_cast<u_short>(row.dwRemotePort)), tcp_state_str_win(row.dwState),
-            static_cast<int>(row.dwOwningPid), escape_pipes(proc.name), escape_pipes(proc.path)));
+            ntohs(static_cast<u_short>(row.dwLocalPort)), peer.addr, peer.port,
+            yuzu::shared::win_tcp_state_name(row.dwState), static_cast<int>(row.dwOwningPid),
+            escape_pipes(proc.name), escape_pipes(proc.path)));
     }
 }
 

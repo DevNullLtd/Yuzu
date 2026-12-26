@@ -481,9 +481,9 @@ struct Process {
                 .data_fs_trusted = [this] { return data_trusted; }};
     }
     StableHash hash(std::uint64_t start = kStart, std::uint64_t inode = kInode,
-                    std::uint64_t max_bytes = 1 << 20) {
+                    std::uint64_t max_bytes = 1 << 20, std::uint64_t dev = 0) {
         const auto result = hash_pinned_descriptor(source(), start, kDescriptor, inode, max_bytes,
-                                                   HashClock::now() + kFar);
+                                                   HashClock::now() + kFar, nullptr, dev);
         // The rule of the whole flow: a digest is given with `ok` and with nothing else.
         CHECK((result.outcome == ok) == !result.hex.empty());
         return result;
@@ -491,6 +491,41 @@ struct Process {
 };
 
 } // namespace
+
+TEST_CASE("pinned descriptor: the listing's device is part of the identity",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    Process same_device; // file(100) is on device 3
+    CHECK(same_device.hash(kStart, kInode, 1 << 20, 3).outcome == ok);
+    Process other_device;
+    const auto refused = other_device.hash(kStart, kInode, 1 << 20, 4);
+    CHECK(refused.outcome == descriptor_reused);
+    CHECK(other_device.opens == 0);
+    Process unchecked; // 0 is not checked
+    CHECK(unchecked.hash().outcome == ok);
+    CHECK(same_listed_object(9, 3, 9, 3));
+    CHECK_FALSE(same_listed_object(9, 4, 9, 3));
+    CHECK_FALSE(same_listed_object(10, 3, 9, 3));
+    CHECK(same_listed_object(10, 3, 0, 3));
+}
+
+TEST_CASE("pinned descriptor: a file replaced by another type is another object, not a miss",
+          "[open_descriptors][open_descriptors_hash][agent]") {
+    Process pipe_now;
+    pipe_now.pin.facts.mode = 0010644; // S_IFIFO
+    pipe_now.pin.facts.ino = kInode + 7;
+    CHECK(pipe_now.hash().outcome == descriptor_reused);
+    Process memfd_now;
+    memfd_now.pin.name = "/memfd:x";
+    memfd_now.pin.facts.ino = kInode + 7;
+    CHECK(memfd_now.hash().outcome == descriptor_reused); // the identity is asked before the memfd name
+    CHECK(memfd_now.opens == 0);
+    Process dir_same_id;
+    dir_same_id.pin.facts.mode = 0040755;
+    CHECK(dir_same_id.hash().outcome == not_regular); // the listed object itself, not a regular file
+    CHECK(identity_change_first(DescriptorHashOutcome::not_regular, 9) == descriptor_reused);
+    CHECK(identity_change_first(DescriptorHashOutcome::not_regular, 0) == DescriptorHashOutcome::not_regular);
+    CHECK(identity_change_first(DescriptorHashOutcome::changed, 9) == DescriptorHashOutcome::changed);
+}
 
 TEST_CASE("pinned descriptor: a regular file on a trusted filesystem is hashed after one open",
           "[open_descriptors][open_descriptors_hash][agent]") {

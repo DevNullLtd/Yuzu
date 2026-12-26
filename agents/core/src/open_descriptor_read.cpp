@@ -19,6 +19,8 @@
 #include "bounded_run.hpp"
 #include <bounded_wait.hpp> // time_budget_spent (agents/shared)
 
+#include <spdlog/spdlog.h>
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -48,6 +50,7 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #endif
 
@@ -136,6 +139,7 @@ sh::MacFdSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
         out.mode = stat.vst_mode;
         out.nlink = stat.vst_nlink;
         out.ino = stat.vst_ino;
+        out.dev = sh::mac_device_identity(stat.vst_dev);
         const std::size_t length = ::strnlen(info.pvip.vip_path, sizeof info.pvip.vip_path);
         // A path that leaves no room for its terminator may have been cut.
         out.path_full = length + 1 >= sizeof info.pvip.vip_path;
@@ -296,6 +300,7 @@ private:
         out.mask = stx.stx_mask;
         out.mode = stx.stx_mode;
         out.ino = stx.stx_ino;
+        out.dev = makedev(stx.stx_dev_major, stx.stx_dev_minor); // st_dev, as fstat gives it
         out.nlink = stx.stx_nlink;
         return out;
     }
@@ -365,6 +370,12 @@ OpenDescriptorRead run(std::chrono::milliseconds deadline,
         g_open_descriptor_slot, deadline, "open_descriptors", [owned = std::move(reader)] {
             OpenDescriptorRead out;
             out.list = owned();
+            // Count only: no pid, path, handle value or object address leaves this line.
+            std::size_t stalled = 0;
+            for (const sh::ProcessDescriptors& process : out.list.processes)
+                stalled += process.stalled;
+            if (stalled != 0)
+                spdlog::warn("open_descriptors: {} handles were not described", stalled);
             return out;
         });
 }
@@ -382,7 +393,8 @@ sh::ProcVisibility own_proc_visibility(int proc_fd) {
 #endif
 
 OpenDescriptorRead read_open_descriptors(std::optional<std::uint32_t> pid,
-                                         std::chrono::milliseconds deadline) {
+                                         std::chrono::milliseconds requested) {
+    const auto deadline = clamp_open_descriptors_deadline(requested);
     // Read here, before the driver and its slot wait, so the time budget counts that wait.
     const auto started = std::chrono::steady_clock::now();
     return run(deadline, [pid, started, deadline] { return read_all(pid, started, deadline); });

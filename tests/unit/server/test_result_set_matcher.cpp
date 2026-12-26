@@ -9,6 +9,7 @@
  * server maintenance thread is a thin caller; this is where the rule lives.
  */
 
+#include "../../../agents/plugins/processes/src/processes_rows.hpp" // the rows the plugin writes
 #include "result_set_matcher.hpp"
 #include "live_model.hpp"
 #include "result_parsing.hpp"
@@ -1523,4 +1524,58 @@ TEST_CASE("matcher: a partial processes.detail answer with no matching process i
     bind_declared_columns(m, kProcessDetailSchema, "processes");
     CHECK_FALSE(response_matches(m.dump(), kOk, kProcessSummaryRow));
     CHECK(constrained_answer_is_unresolved(m.dump(), kPluginResultConstrained));
+}
+
+// processes.list_hashed and list_tree rows as the plugin formats them, against literal copies of
+// the two definitions' column names; tests/test_processes_definition.py pins both copies.
+namespace {
+const char* kListHashedSchema =
+    R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+    R"({"name":"pid"},{"name":"name"},{"name":"sha256"},{"name":"path"}]})";
+const char* kListTreeSchema =
+    R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+    R"({"name":"pid"},{"name":"ppid"},{"name":"name"},{"name":"sha256"},{"name":"path"}]})";
+
+const char* kListSchema =
+    R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+    R"({"name":"pid"},{"name":"name"}]})";
+const char* kQuerySchema =
+    R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+    R"({"name":"pid"},{"name":"name"}]})";
+
+bool hashed_matches(const char* schema, const std::string& column, const std::string& value,
+                    std::string_view output) {
+    nlohmann::json m{{"column", column}, {"op", "eq"}, {"value", value}};
+    bind_declared_columns(m, schema, "processes");
+    return response_matches(m.dump(), kOk, output);
+}
+} // namespace
+
+TEST_CASE("matcher: processes.list_hashed and list_tree columns bind on the rows the plugin writes",
+          "[result_set][matcher]") {
+    const std::string hashed = yuzu::processes::format_hashed_row(4242, "nginx", "ab12", "/usr/sbin/nginx");
+    CHECK(hashed_matches(kListHashedSchema, "name", "nginx", hashed));
+    CHECK(hashed_matches(kListHashedSchema, "pid", "4242", hashed));
+    CHECK(hashed_matches(kListHashedSchema, "path", "/usr/sbin/nginx", hashed));
+    CHECK_FALSE(hashed_matches(kListHashedSchema, "name", "sshd", hashed));
+    const std::string tree = yuzu::processes::format_tree_row(4242, 1, "nginx", "ab12", "/usr/sbin/nginx");
+    CHECK(hashed_matches(kListTreeSchema, "name", "nginx", tree));
+    CHECK(hashed_matches(kListTreeSchema, "ppid", "1", tree));
+    CHECK_FALSE(hashed_matches(kListTreeSchema, "ppid", "2", tree));
+}
+
+TEST_CASE("matcher: processes.list and query columns bind on the rows the plugin writes",
+          "[result_set][matcher]") {
+    const std::string row = yuzu::processes::format_query_row(4242, "nginx");
+    CHECK(hashed_matches(kListSchema, "name", "nginx", row));
+    CHECK(hashed_matches(kListSchema, "pid", "4242", row));
+    CHECK_FALSE(hashed_matches(kListSchema, "name", "sshd", row));
+    const std::string found = "found|true\n" + row;
+    CHECK(hashed_matches(kQuerySchema, "name", "nginx", found));
+    CHECK(hashed_matches(kQuerySchema, "pid", "4242", found));
+    CHECK_FALSE(hashed_matches(kQuerySchema, "name", "sshd", found));
+    // The two-field found row is narrower than the declaration: no column matcher reads it.
+    CHECK_FALSE(hashed_matches(kQuerySchema, "row_kind", "found", found));
+    CHECK_FALSE(hashed_matches(kQuerySchema, "pid", "true", found));
+    CHECK_FALSE(hashed_matches(kQuerySchema, "row_kind", "found", "found|false"));
 }

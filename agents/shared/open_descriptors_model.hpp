@@ -75,6 +75,7 @@ struct OpenDescriptor {
     DescriptorKind kind{DescriptorKind::other};
     Field<std::string> name; ///< the target's text byte for byte; empty is a value (a pipe)
     std::uint64_t object_id{0}; ///< inode (Linux, macOS vnode), pipe handle or socket id
+    std::uint64_t object_dev{0}; ///< the device (Linux, macOS) or volume serial (Windows) of a file's object_id; 0 = not read
     LinkState link_state{LinkState::unknown};
     EndpointState endpoint_state{EndpointState::none};
     std::uint32_t endpoint_index{0}; ///< into OpenDescriptorList::endpoints when joined
@@ -105,6 +106,7 @@ struct ProcessDescriptors {
     int error{0};                 ///< first failing call's errno (Windows: Win32 code), 0 if none
     std::size_t vanished{0};      ///< descriptors that closed or changed under the read: no row
     std::size_t refused{0};       ///< reads the OS refused
+    std::size_t unlisted{0};      ///< descriptors an OS call failed for, vanished ones apart: no row
     std::vector<OpenDescriptor> rows;
     /// Into OpenDescriptorList::endpoints: what the OS attributes to the pid and not to one handle
     /// (Windows; empty elsewhere).

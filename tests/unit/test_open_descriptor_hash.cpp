@@ -53,8 +53,10 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__linux__) || defined(__APPLE__)
@@ -335,6 +337,61 @@ TEST_CASE("descriptor_hash_deadline is the base plus the bytes at the floor rate
         CHECK(deadline >= last);
         CHECK(deadline <= yuzu::agent::kDescriptorHashDeadlineCeiling);
         last = deadline;
+    }
+}
+
+TEST_CASE("an action token is never 0 and never answered twice",
+          "[open_descriptors][bounded_os_call][agent]") {
+    std::set<std::uint64_t> seen;
+    for (int i = 0; i < 1000; ++i) {
+        const std::uint64_t token = yuzu::agent::new_descriptor_hash_action_token();
+        CHECK(token != 0);
+        CHECK(seen.insert(token).second);
+    }
+    // Calls from several threads are all distinct too.
+    std::vector<std::vector<std::uint64_t>> per_thread(4);
+    std::vector<std::thread> threads;
+    for (auto& mine : per_thread)
+        threads.emplace_back([&mine] {
+            for (int i = 0; i < 250; ++i)
+                mine.push_back(yuzu::agent::new_descriptor_hash_action_token());
+        });
+    for (auto& thread : threads)
+        thread.join();
+    for (const auto& mine : per_thread)
+        for (const auto token : mine)
+            CHECK(seen.insert(token).second);
+    CHECK(seen.size() == 2000);
+}
+
+TEST_CASE("descriptor_hash_bytes_within is the largest file the time left covers",
+          "[open_descriptors][bounded_os_call][agent]") {
+    using yuzu::agent::descriptor_hash_bytes_within;
+    constexpr std::uint64_t kMiB = 1024 * 1024;
+    // At or under the base nothing starts.
+    CHECK(descriptor_hash_bytes_within(0ms) == 0);
+    CHECK(descriptor_hash_bytes_within(-1ms) == 0);
+    CHECK(descriptor_hash_bytes_within(2000ms) == 0);
+    // One second past the base covers the floor rate's bytes for that second, 4 MiB.
+    CHECK(descriptor_hash_bytes_within(3000ms) == 4 * kMiB);
+    CHECK(descriptor_hash_bytes_within(2001ms) == 4 * kMiB / 1000); // rounded down, never up
+    CHECK(descriptor_hash_bytes_within(18000ms) == 64 * kMiB);
+    // The longest deadline covers the ceiling, and no time covers more.
+    CHECK(descriptor_hash_bytes_within(130000ms) == yuzu::agent::kDescriptorHashByteCeiling);
+    CHECK(descriptor_hash_bytes_within(1h) == yuzu::agent::kDescriptorHashByteCeiling);
+    CHECK(descriptor_hash_bytes_within(std::chrono::milliseconds::max()) ==
+          yuzu::agent::kDescriptorHashByteCeiling);
+    // 120 s: 472 MiB, the figure a fresh 120 s action gives its first hash.
+    CHECK(descriptor_hash_bytes_within(120000ms) == 472 * kMiB);
+
+    // For every time, the deadline of the file the time covers is within that time, and one byte more
+    // would not be (below the ceiling).
+    for (std::chrono::milliseconds left = 2000ms; left <= 131000ms; left += 37ms) {
+        const std::uint64_t covered = descriptor_hash_bytes_within(left);
+        INFO(left.count());
+        CHECK(yuzu::agent::descriptor_hash_deadline(covered) <= std::max(left, 2000ms));
+        if (covered < yuzu::agent::kDescriptorHashByteCeiling && left > 2000ms)
+            CHECK(yuzu::agent::descriptor_hash_deadline(covered + 4 * kMiB) > left);
     }
 }
 
@@ -961,26 +1018,29 @@ std::uint64_t own_start_token() {
     return token;
 }
 
-/// The handle's value in this process, the process's stamp and the action's token. No file index is expected (0 is
-/// not checked): a case that asks for the check sets `expected_object_id` itself.
+/// The row the listing of this process gives `handle`; the case fails when there is none.
+sh::OpenDescriptor listed_row(const WinHandle& handle) {
+    const auto read = yuzu::agent::read_open_descriptors(static_cast<std::uint32_t>(::GetCurrentProcessId()), 20s);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.processes.size() == 1);
+    const auto& rows = read.list.processes[0].rows;
+    const auto row = std::ranges::find(rows, value_of(handle), &sh::OpenDescriptor::number);
+    REQUIRE(row != rows.end());
+    return *row;
+}
+
+/// The handle's value in this process, the process's stamp, the action's token and the file index and volume serial
+/// the listing gives the handle: a request without either is refused.
 DescriptorHashRequest handle_request(const WinHandle& handle, std::uint64_t action_token = 0) {
     DescriptorHashRequest request;
     request.pid = static_cast<std::uint32_t>(::GetCurrentProcessId());
     request.start_token = own_start_token();
     request.descriptor = value_of(handle);
     request.action_token = action_token;
+    const sh::OpenDescriptor row = listed_row(handle);
+    request.expected_object_id = row.object_id;
+    request.expected_object_dev = row.object_dev;
     return request;
-}
-
-/// The file index the listing of this process gives `handle`: its row's object id, 0 when the row has none.
-std::uint64_t listed_file_index(const WinHandle& handle) {
-    const auto read = yuzu::agent::read_open_descriptors(static_cast<std::uint32_t>(::GetCurrentProcessId()), 20s);
-    REQUIRE(read.status == BoundedStatus::Completed);
-    REQUIRE(read.list.processes.size() == 1);
-    for (const auto& row : read.list.processes[0].rows)
-        if (row.number == value_of(handle))
-            return row.object_id;
-    return 0;
 }
 
 WinHandle open_for_read(const std::filesystem::path& path, DWORD share) {
@@ -1159,14 +1219,16 @@ TEST_CASE("a file on a volume the leg does not trust is unverifiable_filesystem 
     CHECK(hashed.bytes == 0);
 }
 
-TEST_CASE("a file index that is not the handle's is descriptor_reused, and 0 is not checked",
+TEST_CASE("a file index or volume serial that is not the handle's is descriptor_reused, and so is 0",
           "[open_descriptors][bounded_os_call][agent]") {
     WinFile file;
     const WinHandle holder = open_for_read(file.file.path, kShareAll);
     REQUIRE(holder);
-    if (!volume_trusted(holder))
-        YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE(no_trusted_volume(file, "its refusal comes before the index check"));
-    const std::uint64_t index = listed_file_index(holder);
+    // Each refusal of an identity is made ahead of the own-handle volume rule, so it is asserted on any local volume
+    // (the reopen refuses a remote device first); the request that matches goes on to that rule, and has a digest only
+    // where the volume's stamp is trusted.
+    const bool trusted = volume_trusted(holder);
+    const std::uint64_t index = listed_row(holder).object_id;
     REQUIRE(index != 0); // the listing gives a disk file its index
 
     auto wrong = handle_request(holder);
@@ -1180,11 +1242,29 @@ TEST_CASE("a file index that is not the handle's is descriptor_reused, and 0 is 
     auto right = handle_request(holder);
     right.expected_object_id = index;
     const auto checked = yuzu::agent::hash_open_descriptor(right, 20s);
-    CHECK(checked.outcome == DescriptorHashOutcome::ok);
-    CHECK(checked.hex == file.digest());
-    const auto unchecked = yuzu::agent::hash_open_descriptor(handle_request(holder), 20s); // 0: not checked
-    CHECK(unchecked.outcome == DescriptorHashOutcome::ok);
-    CHECK(unchecked.hex == file.digest());
+    REQUIRE(checked.status == BoundedStatus::Completed);
+    CHECK(checked.outcome ==
+          (trusted ? DescriptorHashOutcome::ok : DescriptorHashOutcome::unverifiable_filesystem));
+    CHECK(checked.hex == (trusted ? file.digest() : std::string{}));
+
+    auto none = handle_request(holder);
+    none.expected_object_id = 0; // the listing read no index: no file to compare
+    const auto refused_none = yuzu::agent::hash_open_descriptor(none, 20s);
+    REQUIRE(refused_none.status == BoundedStatus::Completed);
+    CHECK(refused_none.outcome == DescriptorHashOutcome::descriptor_reused);
+    CHECK(refused_none.hex.empty());
+    CHECK(refused_none.bytes == 0);
+
+    const std::uint64_t serial = right.expected_object_dev;
+    REQUIRE(serial != 0); // the listing gives a disk file its volume serial
+    for (const std::uint64_t wrong_serial : {serial + 1, std::uint64_t{0}}) { // another volume, and none read
+        auto elsewhere = handle_request(holder);
+        elsewhere.expected_object_dev = wrong_serial;
+        const auto refused_volume = yuzu::agent::hash_open_descriptor(elsewhere, 20s);
+        REQUIRE(refused_volume.status == BoundedStatus::Completed);
+        CHECK(refused_volume.outcome == DescriptorHashOutcome::descriptor_reused);
+        CHECK(refused_volume.hex.empty());
+    }
 }
 
 TEST_CASE("a handle value reused for another file is descriptor_reused, then hashes the new file and misses the cache",
@@ -1200,7 +1280,7 @@ TEST_CASE("a handle value reused for another file is descriptor_reused, then has
         if (!volume_trusted(holder))
             YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE(no_trusted_volume(second, "no digest is given on it"));
         value = value_of(holder);
-        first_index = listed_file_index(holder);
+        first_index = listed_row(holder).object_id;
         REQUIRE(first_index != 0);
         auto request = handle_request(holder, token);
         request.expected_object_id = first_index;
@@ -1226,7 +1306,7 @@ TEST_CASE("a handle value reused for another file is descriptor_reused, then has
     CHECK(refused.hex.empty());
     // Asked with what a listing of the new file says, the new file is hashed and the first file's digest is not served.
     auto fresh = handle_request(reused, token);
-    fresh.expected_object_id = listed_file_index(reused);
+    fresh.expected_object_id = listed_row(reused).object_id;
     REQUIRE(fresh.expected_object_id != first_index);
     const auto again = yuzu::agent::hash_open_descriptor(fresh, 20s);
     CHECK(again.outcome == DescriptorHashOutcome::ok);

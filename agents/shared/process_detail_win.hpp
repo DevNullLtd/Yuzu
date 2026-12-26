@@ -162,8 +162,11 @@ template <typename T> T load_at(std::span<const unsigned char> buf, std::size_t 
 } // namespace detail
 
 /// `base_address` is the address the kernel saw for `buf`: the name pointers in it are absolute.
+/// With `only`, the whole buffer is still walked and checked, and only that pid's entry is kept:
+/// the row cap counts kept rows, so a named pid past the first `max_rows` entries is still found.
 inline SysProcWalk parse_system_process_buffer(std::span<const unsigned char> buf,
-                                               std::uint64_t base_address, std::size_t max_rows) {
+                                               std::uint64_t base_address, std::size_t max_rows,
+                                               std::optional<std::uint32_t> only) {
     using detail::load_at;
     SysProcWalk out;
     std::size_t off = 0;
@@ -195,7 +198,8 @@ inline SysProcWalk parse_system_process_buffer(std::span<const unsigned char> bu
             next >= sysproc::kHeaderSize && next <= entry.size() ? next : entry.size();
         if (row.threads > (extent - sysproc::kHeaderSize) / systhread::kSize)
             return out;
-        for (std::size_t i = 0; i < row.threads; ++i) {
+        const bool keep = !only || row.pid == *only;
+        for (std::size_t i = 0; keep && i < row.threads; ++i) {
             const std::size_t at = sysproc::kHeaderSize + i * systhread::kSize;
             const auto state = load_at<std::uint32_t>(entry, at + systhread::kState);
             const auto reason = load_at<std::uint32_t>(entry, at + systhread::kWaitReason);
@@ -210,12 +214,13 @@ inline SysProcWalk parse_system_process_buffer(std::span<const unsigned char> bu
         // The name is copied only when its whole (pointer, length) span lies inside the buffer.
         const auto length = load_at<std::uint16_t>(entry, sysproc::kImageNameLength);
         const auto pointer = load_at<std::uint64_t>(entry, sysproc::kImageNameBuffer);
-        if (length != 0 && length % 2 == 0 && pointer >= base_address && length <= buf.size() &&
+        if (keep && length != 0 && length % 2 == 0 && pointer >= base_address && length <= buf.size() &&
             pointer - base_address <= buf.size() - length) {
             row.name.resize(length / 2);
             std::memcpy(row.name.data(), buf.data() + (pointer - base_address), length);
         }
-        out.rows.push_back(std::move(row));
+        if (keep)
+            out.rows.push_back(std::move(row));
 
         if (next == 0) {
             out.end = WalkEnd::end_of_list;
@@ -226,6 +231,11 @@ inline SysProcWalk parse_system_process_buffer(std::span<const unsigned char> bu
         off += next;
     }
     return out;
+}
+
+inline SysProcWalk parse_system_process_buffer(std::span<const unsigned char> buf,
+                                               std::uint64_t base_address, std::size_t max_rows) {
+    return parse_system_process_buffer(buf, base_address, max_rows, std::nullopt);
 }
 
 // ── the token user's SID ────────────────────────────────────────────────────
@@ -464,10 +474,12 @@ inline void settle_windows_row(const SysProcRow& entry, const WinHandleFacts* fa
 
 /// The list over a walk: `facts` is called once for each row that has a create time, and
 /// `out_of_time` is asked before each process. A malformed walk answers not listed with NO rows; the
-/// row cap keeps its rows and sets `truncated`.
+/// row cap keeps its rows and sets `truncated`. With `only` (the walk was parsed for that pid) a
+/// pid the walk does not hold is one `exited` and no row, never the fault of an empty host.
 inline ProcessDetailList
 assemble_windows_list(const SysProcWalk& walk, const std::function<bool()>& out_of_time,
-                      const std::function<WinHandleFacts(std::uint32_t pid)>& facts) {
+                      const std::function<WinHandleFacts(std::uint32_t pid)>& facts,
+                      std::optional<std::uint32_t> only) {
     ProcessDetailList out;
     if (walk.end == WalkEnd::malformed) {
         out.fault = ListFault::malformed;
@@ -494,6 +506,10 @@ assemble_windows_list(const SysProcWalk& walk, const std::function<bool()>& out_
         }
         out.rows.push_back(std::move(row));
     }
+    if (out.rows.empty() && !out.cut_time_budget && only) {
+        out.exited = 1;
+        return out;
+    }
     if (out.rows.empty() && !out.cut_time_budget) { // the Idle entry alone: a real one holds the caller
         out = {};
         out.fault = ListFault::empty;
@@ -503,10 +519,17 @@ assemble_windows_list(const SysProcWalk& walk, const std::function<bool()>& out_
     return out;
 }
 
+inline ProcessDetailList
+assemble_windows_list(const SysProcWalk& walk, const std::function<bool()>& out_of_time,
+                      const std::function<WinHandleFacts(std::uint32_t pid)>& facts) {
+    return assemble_windows_list(walk, out_of_time, facts, std::nullopt);
+}
+
 /// The list over a fetch: a failed fetch is not listed and carries its own fault and code.
 inline ProcessDetailList
 assemble_windows_list(const SnapshotFetch& fetch, const std::function<bool()>& out_of_time,
-                      const std::function<WinHandleFacts(std::uint32_t pid)>& facts) {
+                      const std::function<WinHandleFacts(std::uint32_t pid)>& facts,
+                      std::optional<std::uint32_t> only) {
     if (fetch.fault != ListFault::none) {
         ProcessDetailList out;
         out.fault = fetch.fault;
@@ -515,8 +538,14 @@ assemble_windows_list(const SnapshotFetch& fetch, const std::function<bool()>& o
     }
     return assemble_windows_list(
         parse_system_process_buffer(fetch.bytes, reinterpret_cast<std::uintptr_t>(fetch.bytes.data()),
-                                    kMaxProcessDetailRows),
-        out_of_time, facts);
+                                    kMaxProcessDetailRows, only),
+        out_of_time, facts, only);
+}
+
+inline ProcessDetailList
+assemble_windows_list(const SnapshotFetch& fetch, const std::function<bool()>& out_of_time,
+                      const std::function<WinHandleFacts(std::uint32_t pid)>& facts) {
+    return assemble_windows_list(fetch, out_of_time, facts, std::nullopt);
 }
 
 #if defined(_WIN32)
