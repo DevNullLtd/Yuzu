@@ -1064,12 +1064,12 @@ def hash_findings(hash_tu: str) -> list[str]:
     once(r"\bhash_held_file_on_worker\b", "one hash body")
     once(r"\breopen_descriptor_file\b", "one reopen")
     once(r"\bnames_default_stream\b", "one named-stream test")
-    at = [m.start() for m in (HASH_WIN_VOLUME.search(ident), HASH_WIN_TRUSTED.search(ident), HASH_WIN_NAME.search(ident),
-                              HASH_WIN_STREAM.search(ident), HASH_WIN_ID.search(ident), HASH_WIN_REOPEN.search(ident),
+    at = [m.start() for m in (HASH_WIN_ID.search(ident), HASH_WIN_VOLUME.search(ident), HASH_WIN_TRUSTED.search(ident),
+                              HASH_WIN_NAME.search(ident), HASH_WIN_STREAM.search(ident), HASH_WIN_REOPEN.search(ident),
                               HASH_WIN_REOPEN_OK.search(ident), HASH_WIN_OWN.search(ident),
                               HASH_WIN_REFUSAL.search(ident), HASH_WIN_HASH.search(ident)) if m]
     if len(at) == 10 and at != sorted(at):
-        out.append(f"{HASH_TU}: the Windows leg's order is volume, name, named-stream test, file index, then the reopen, its "
+        out.append(f"{HASH_TU}: the Windows leg's order is file index, volume, name, named-stream test, then the reopen, its "
                    "judgment, the own handle's refusals and last the hash body: a named stream is refused before "
                    "the cache and before any data-right open")
     return out
@@ -1095,14 +1095,15 @@ def hash_self_check(hash_tu: str) -> list[str]:
         return src.replace(refusal, "", 1).replace("DescriptorHashRead out;\n    out.outcome = descriptor_outcome_of",
                                                    refusal + "DescriptorHashRead out;\n    out.outcome = descriptor_outcome_of", 1)
 
-    def id_before_volume(src: str) -> str:
-        """The index compare moved ahead of the volume query: the order the gate refuses."""
+    def id_after_the_stream(src: str) -> str:
+        """The index compare moved behind the named-stream refusal: the order the gate refuses."""
         block = HASH_WIN_ID.search(src)
         if not block:
             raise AssertionError("self-check anchor: the file index compare not found")
         moved = src[:block.start()] + src[block.end():]
-        volume = moved.index("wchar_t volume[MAX_PATH + 1] = {};")
-        return moved[:volume] + block.group(0) + "\n    " + moved[volume:]
+        anchor = "return refusal(sh::DescriptorHashOutcome::named_stream);"
+        at = moved.index(anchor) + len(anchor)
+        return moved[:at] + "\n    " + block.group(0) + moved[at:]
 
     mutants = [
         ("a second reader", add("sh::posix_read_retrying(data_.get(), b, n);"), "exactly the two legs' readers"),
@@ -1181,8 +1182,8 @@ def hash_self_check(hash_tu: str) -> list[str]:
          swap("return refusal(sh::DescriptorHashOutcome::descriptor_reused);", "return refusal(sh::DescriptorHashOutcome::changed);"),
          "file index of the agent's own handle"),
         ("a second index query", add("::GetFileInformationByHandle(own, &file);"), "one file index query"),
-        ("the index compared before the volume", id_before_volume, "order is volume"),
-        ("the own handle's refusals after the hash", refuse_after_the_hash, "order is volume"),
+        ("the index compared after the stream test", id_after_the_stream, "order is file index"),
+        ("the own handle's refusals after the hash", refuse_after_the_hash, "order is file index"),
         ("a second hash body", add("win::detail::hash_held_file_on_worker(own, 1, stop_at, nullptr, nullptr);"),
          "one hash body"),
         ("a cache for every request", swap("stop_at, nullptr, token != 0 ? &cache : nullptr)", "stop_at, nullptr, &cache)"), "with a cache only for a token"),
