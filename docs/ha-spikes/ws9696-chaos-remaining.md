@@ -44,7 +44,9 @@ numbers they are. Mapping onto the old numbering is the project lead's to confir
 
 ## Cooldown
 
-Method: drop one route row so one session is unknown, wait for the first full replay, drop a second row at a
+Method: delete every live route row of the agents gateway-1 holds, so every session it holds is unknown (this
+makes the evidence test pass on purpose, so only the cooldown can hold a replay back), wait for the first full
+replay, delete them again at a
 chosen nominal gap, then record whether a second full replay started. The gap is measured from the first
 replay's end to about 2 s resolution, so the harness records the measured gap and bins on it, not on the
 nominal one.
@@ -97,7 +99,9 @@ Rig note: this run was made after `max_connections` was raised to 300 (see Confo
 
 ## Back-to-back server restarts
 
-Method: restart replica 1, then replica 2 after a gap of 20, 45 or 75 s, three rounds per gap. Expectation,
+Method: restart both server replicas together (one `docker restart` of both), then both again after a gap of
+20, 45 or 75 s, three rounds per gap. This is two whole-tier server outages, not a staggered restart; one
+replica was never left serving. Expectation,
 written before the run: zero full replays and every agent registered again.
 
 | Gap | Rounds | Rounds with a full replay | Seconds from the first restart to every agent registered |
@@ -141,7 +145,7 @@ column is 0 in all nine.
   started in 7 of 8 trials past it. That is consistent with the rule, at a count too small to call a rate.
 - **[measured]** Two replicas losing Postgres for 40 s did not start a full replay in 6 of 6 windows with no
   unknown session, and did in 1 of 6 with one; every window was proven degraded.
-- **[measured]** Restarting both replicas 20, 45 and 75 s apart started no full replay in 9 of 9 rounds, and
+- **[measured]** Restarting both replicas together, twice, 20, 45 and 75 s apart started no full replay in 9 of 9 rounds, and
   the fleet was whole again within 31, 56 and 86 s.
 - **Not shown:** the stale-verdict interleaving, CH-2 at scale, any fleet of 128 or more agents (floor 2 or
   more), more than one host, load on Postgres or on dispatch while a replay runs, and the unidentified
