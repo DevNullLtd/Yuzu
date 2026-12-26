@@ -6933,10 +6933,14 @@ TEST_CASE("#10476 valve spent by AGE through the engine while a compensating tea
 }
 
 TEST_CASE("#10476 valve spent by AGE through the engine while a late success is Recovered "
-          "(adopted, no tick since): the push 270 s after the application opened is a Reapply "
-          "that acknowledges inline (#4415 skip) and is counted as an age force",
+          "(adopted, no tick since): the push at and the push past the 270 s bound is a Reapply "
+          "and an age force (and acknowledges inline, #4415 skip, when the Service verdict is "
+          "known)",
           "[spark][guardian][reconcile][5459][5459valve][10476]") {
     using std::chrono::seconds;
+    // 0 s: the decisive push lands ON the bound. 30 s: strictly past it (300 s, the server's
+    // capped cadence). Each value re-runs the whole case with a fresh rig.
+    const auto over = GENERATE(seconds{0}, seconds{30});
     std::chrono::steady_clock::time_point now{std::chrono::hours{1}};
     std::mutex now_mu;
     LateFailureRig5459 r;
@@ -6966,7 +6970,7 @@ TEST_CASE("#10476 valve spent by AGE through the engine while a late success is 
     CHECK(r.f.engine->valve_forced_reapplies() == 0);
     r.require_generation_held();
 
-    advance(seconds{1});
+    advance(seconds{1} + over);
     // The age force itself does not depend on the host; only the inline acknowledgement does
     // (#4415 skips a HEALTHY rule, and this Service rule reads Unknown on a host with no system
     // bus, where it is rebuilt instead). So the host-independent assertions always run and the
@@ -6979,7 +6983,7 @@ TEST_CASE("#10476 valve spent by AGE through the engine while a late success is 
         },
         std::chrono::seconds(30)));
     const bool verdict_known = !rt.status_for_rule("r1")->in_unknown;
-    r.push(); // at the bound: a forced Reapply, a fresh application
+    r.push(); // at (or past) the bound: a forced Reapply, a fresh application
     CHECK(r.runtime().application_fence_for_test().first == epoch_before.first + 1);
     CHECK(r.f.engine->valve_forced_reapplies() == 1);
     if (verdict_known) {

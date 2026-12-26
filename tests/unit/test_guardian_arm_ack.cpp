@@ -15,6 +15,7 @@
 #include "test_helpers.hpp"       // yuzu::test::spin_until
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -1602,7 +1603,8 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): the safety valve bounds EVERY w
 // (decide_retry's `outstanding_wedge` arm), so a per-state exemption from the age term would
 // leave the count-bound tests above green. Each section builds the state exactly as its
 // count-bound proof does, keeps the count UNSPENT so age is the binding bound, and steps the
-// injected clock to one nanosecond short of the bound (Suppress: the control) and then onto it.
+// injected clock to one nanosecond short of the bound (Suppress: the control) and then onto it,
+// and, in a second pass, 30 s past it (an age check narrowed to equality passes the first only).
 // ---------------------------------------------------------------------------
 
 TEST_CASE("GuardianArmAckLedger::decide_retry(): the safety valve's AGE bound applies in every "
@@ -1611,19 +1613,22 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): the safety valve's AGE bound ap
           "[spark][ack][5459][10476]") {
     std::chrono::steady_clock::time_point now{std::chrono::hours{1}};
     using Cause = GuardianArmAckLedger::ValveForce::Cause;
+    // 0 s: the decisive decision lands ON the bound. 30 s: it lands strictly past it (300 s, the
+    // server's capped push cadence). Each value re-runs every section with a fresh rig.
+    const auto over = GENERATE(std::chrono::seconds{0}, std::chrono::seconds{30});
 
-    // Shared tail: one Suppress spent, age is the binding bound, control then bound.
-    auto expect_age_forces = [&now](Rig5459& f) {
+    // Shared tail: one Suppress spent, age is the binding bound, control then decision.
+    auto expect_age_forces = [&now, over](Rig5459& f) {
         REQUIRE(f.retry() == RD::Suppress);
         REQUIRE(f.ledger.wedge_suppress_count_for_test() < kWedgeSuppressMaxDecisions);
         now += kWedgeSuppressMaxAge - std::chrono::nanoseconds{1};
         CHECK(f.retry() == RD::Suppress); // control: one nanosecond young
         CHECK_FALSE(f.ledger.last_valve_force().has_value());
-        now += std::chrono::nanoseconds{1};
+        now += std::chrono::nanoseconds{1} + over;
         CHECK(f.retry() == RD::Reapply);
         REQUIRE(f.ledger.last_valve_force().has_value());
         CHECK(f.ledger.last_valve_force()->cause == Cause::Age);
-        CHECK(f.ledger.last_valve_force()->age == kWedgeSuppressMaxAge);
+        CHECK(f.ledger.last_valve_force()->age == kWedgeSuppressMaxAge + over);
         CHECK(f.ledger.last_valve_force()->suppressed == 2);
         CHECK_FALSE(f.ledger.can_advance()); // the valve forces a re-apply, never an ack
     };
@@ -1734,16 +1739,21 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): a Committed-only hold is never 
         REQUIRE(f.ledger.wedge_suppress_count_for_test() == 1);
 
         now += kWedgeSuppressMaxAge - std::chrono::nanoseconds{1}; // one ns short of the bound
-        f.open_delta({"r2"}); // omits r1: its retained wedge is carried
+        // A DIFFERENT valid digest: a real successive delta carries different content, and the
+        // restart must not depend on the two applications sharing an identity.
+        const std::string digest2(64, 'b');
+        f.ledger.begin_delta_application(1, digest2, 1, {"r2"}); // omits r1: its wedge is carried
         REQUIRE(f.ledger.failed_receipt_count_for_test() == 1);
         CHECK(f.ledger.wedge_suppress_count_for_test() == 0); // the count restarted
-        CHECK(f.retry() == RD::Suppress); // young either way; the later steps prove the restart
+        // young either way; the later steps prove the restart
+        CHECK(f.ledger.decide_retry(1, digest2, false, *f.rt) == RD::Suppress);
         CHECK_FALSE(f.ledger.last_valve_force().has_value());
 
         now += kWedgeSuppressMaxAge - std::chrono::nanoseconds{1};
-        CHECK(f.retry() == RD::Suppress); // a full bound minus 1 ns after the NEW opening
+        // a full bound minus 1 ns after the NEW opening
+        CHECK(f.ledger.decide_retry(1, digest2, false, *f.rt) == RD::Suppress);
         now += std::chrono::nanoseconds{1};
-        CHECK(f.retry() == RD::Reapply);
+        CHECK(f.ledger.decide_retry(1, digest2, false, *f.rt) == RD::Reapply);
         REQUIRE(f.ledger.last_valve_force().has_value());
         CHECK(f.ledger.last_valve_force()->cause == Cause::Age);
     }
