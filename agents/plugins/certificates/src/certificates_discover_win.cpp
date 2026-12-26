@@ -147,17 +147,6 @@ Source ssh_source(const PlatformCtx& ctx) {
 
 } // namespace
 
-std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
-    std::vector<Source> plan = store_plan();
-    plan.push_back(ssh_source(ctx));
-    // Windows has no firmware variable read: the two firmware sources and the TPM source each say so.
-    namespace fw = ::yuzu::certificates_firmware;
-    for (Source& s : fw::unsupported_firmware_sources())
-        plan.push_back(std::move(s));
-    plan.push_back(fw::tpm_source());
-    return plan;
-}
-
 } // namespace yuzu::certificates_discover
 
 namespace yuzu::certificates_delete {
@@ -195,5 +184,21 @@ std::vector<DeleteTarget> build_delete_targets(const DeleteCtx&) {
 }
 
 } // namespace yuzu::certificates_delete
+
+namespace yuzu::certificates_discover {
+
+// Last in the file: tests/test_hku_listing_pin_lexical.py reads from here to the end of the file.
+std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
+    std::vector<Source> plan = store_plan();
+    plan.push_back(ssh_source(ctx));
+    // Windows has no firmware variable read: the two firmware sources and the TPM source each say so.
+    namespace fw = ::yuzu::certificates_firmware;
+    for (Source& s : fw::unsupported_firmware_sources())
+        plan.push_back(std::move(s));
+    plan.push_back(fw::tpm_source());
+    return plan;
+}
+
+} // namespace yuzu::certificates_discover
 
 #endif // _WIN32
