@@ -23,7 +23,7 @@ The `echo` plugin was named `tar` before 2026-10 (`tar.dll`, `tar.so`, `tar.dyli
 | `bitlocker` | ✅ ✅ ✅ | Disk encryption status — BitLocker, LUKS, FileVault | [README](../../agents/plugins/bitlocker/README.md) |
 | `browser_inventory` | 🟡 🟡 ✅ | Chromium-family browser and profile inventory | [README](../../agents/plugins/browser_inventory/README.md) |
 | `browser_policy` | 🟡 🟡 ✅ | Enterprise-managed Chrome, Chromium and Edge browser policy inventory | [README](../../agents/plugins/browser_policy/README.md) |
-| `certificates` | ✅ ✅ ✅ | Certificate inventory and management for system stores | [README](../../agents/plugins/certificates/README.md) |
+| `certificates` | 🟡 🟡 ✅ | Certificate inventory and management for system stores | [README](../../agents/plugins/certificates/README.md) |
 | `chargen` | ✅ ✅ ✅ | RFC 864 character generator — streams rotating ASCII lines | [README](../../agents/plugins/chargen/README.md) |
 | `components` | ✅ ✅ ✅ | Installed software components found in application trees (Java archives, native libraries, Python distributions, Node packages) | [README](../../agents/plugins/components/README.md) |
 | `content_dist` | ✅ ✅ ✅ | Content staging — download, verify, execute, and manage staged files (no shell-out) | [README](../../agents/plugins/content_dist/README.md) |
