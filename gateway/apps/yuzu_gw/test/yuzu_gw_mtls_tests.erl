@@ -342,7 +342,24 @@ evaluate_upstream_posture_allows_verified_and_plaintext_test() ->
 %%%   whitelist. Cases: mutual (the strict default), one-way (the agent edge:
 %%%   verify_none, no client cert needed) and optional (a certificate is asked
 %%%   for and not required, the step towards mutual TLS on the agent edge).
+%%%
+%%%   Time bounds (#10979). Every case is built by handshake_tc/2, so every case
+%%%   has the same EUnit budget, ?HANDSHAKE_CASE_TIMEOUT_S. That budget is a
+%%%   backstop, set well above the sum of a case's own bounds: a connect gives
+%%%   up after ?CONNECT_TIMEOUT_MS, and a refusal read after ?CONNECT_TIMEOUT_MS
+%%%   more. No case makes more than two connects or one connect and one read, so
+%%%   those bounds total 10 s; closing a socket and asking it for its protocol
+%%%   add little to that. A slow case therefore fails on its own bound instead
+%%%   of being cancelled by EUnit, and a cancellation also cancels every later
+%%%   case in the fixture. handshake_setup/0 makes one throwaway handshake
+%%%   before any case runs, so the first case does not pay the one-off cost of
+%%%   the first TLS handshake. On a loaded host that cost alone took the first
+%%%   case past EUnit's 5 s default.
 %%%===================================================================
+
+-define(CONNECT_TIMEOUT_MS, 5000).
+-define(HANDSHAKE_CASE_TIMEOUT_S, 60).
+-define(WARM_TIMEOUT_MS, 30000).
 
 handshake_test_() ->
     {setup, fun handshake_setup/0, fun handshake_cleanup/1,
@@ -351,20 +368,20 @@ handshake_test_() ->
             {error, Why} ->
                 yuzu_gw_authz_tests:certs_unavailable("yuzu_gw_mtls_tests", Why);
             #{} ->
-                [{"mutual handshake with client cert succeeds",
-                  fun() -> mutual_handshake_ok(State) end},
-                 {"client with no cert is rejected (fail_if_no_peer_cert)",
-                  fun() -> no_client_cert_rejected(State) end},
-                 {"unenrolled client (NO cert) connects to a one-way-TLS listener",
-                  fun() -> oneway_no_client_cert_ok(State) end},
-                 {"a one-way-TLS listener serves a client that does bring a cert too",
-                  fun() -> oneway_client_cert_ok(State) end},
-                 {"unenrolled client (NO cert) connects to a listener that only requests one",
-                  fun() -> optional_no_client_cert_ok(State) end},
-                 {"a client that offers a cipher outside the whitelist is refused",
-                  fun() -> cipher_outside_whitelist_refused(State) end},
-                 {"a client that offers only TLS 1.3 is refused (TLS 1.2 only)",
-                  fun() -> tls13_only_refused(State) end}]
+                [handshake_tc("mutual handshake with client cert succeeds",
+                              fun() -> mutual_handshake_ok(State) end),
+                 handshake_tc("client with no cert is rejected (fail_if_no_peer_cert)",
+                              fun() -> no_client_cert_rejected(State) end),
+                 handshake_tc("unenrolled client (NO cert) connects to a one-way-TLS listener",
+                              fun() -> oneway_no_client_cert_ok(State) end),
+                 handshake_tc("a one-way-TLS listener serves a client that does bring a cert too",
+                              fun() -> oneway_client_cert_ok(State) end),
+                 handshake_tc("unenrolled client (NO cert) connects to a listener that only requests one",
+                              fun() -> optional_no_client_cert_ok(State) end),
+                 handshake_tc("a client that offers a cipher outside the whitelist is refused",
+                              fun() -> cipher_outside_whitelist_refused(State) end),
+                 handshake_tc("a client that offers only TLS 1.3 is refused (TLS 1.2 only)",
+                              fun() -> tls13_only_refused(State) end)]
         end
      end}.
 
@@ -381,9 +398,56 @@ handshake_setup() ->
                                   Base#{tls => Tls#{verify => verify_none}}),
             {OptPort, Optional} = yuzu_gw_test_listener:start(
                                     Base#{tls => Tls#{fail_if_no_peer_cert => false}}),
+            warm_up(Certs, OnePort),
             #{certs => Certs, mutual => MutualPort, oneway => OnePort, optional => OptPort,
               listeners => [Mutual, OneWay, Optional]}
     end.
+
+%% One throwaway handshake before any case runs (#10979). It takes the one-off
+%% cost of the first TLS handshake, so that cost does not land in the first
+%% case. The result is deliberately not asserted: the cases own every
+%% assertion, and a warm-up that fails leaves them to report the real fault. It
+%% runs in a process of its own and is killed if it overruns, so nothing it
+%% waits on can hold up setup, and one that does not complete says so.
+warm_up(Certs, Port) ->
+    {Pid, Ref} =
+        spawn_monitor(fun() ->
+                          exit({warm_up,
+                                try ssl:connect("localhost", Port, client_ssl_opts(Certs, none),
+                                                ?WARM_TIMEOUT_MS) of
+                                    {ok, Sock} -> _ = ssl:close(Sock), ok;
+                                    {error, _} = Error -> Error
+                                catch Class:_ -> {raised, Class}
+                                end})
+                      end),
+    Outcome = receive
+                  {'DOWN', Ref, process, Pid, {warm_up, Result}} -> Result;
+                  {'DOWN', Ref, process, Pid, _} -> crashed
+              after ?WARM_TIMEOUT_MS + 5000 ->
+                  exit(Pid, kill),
+                  receive {'DOWN', Ref, process, Pid, _} -> ok end,
+                  killed
+              end,
+    case Outcome of
+        ok -> ok;
+        _ -> io:format(user, "~n~p: TLS warm-up handshake did not complete (~P); the first "
+                             "case may pay the first-use cost~n", [?MODULE, Outcome, 6])
+    end.
+
+%% Every handshake case is built here, so no case can be left on EUnit's 5 s
+%% default.
+handshake_tc(Title, Fun) ->
+    {Title, {timeout, ?HANDSHAKE_CASE_TIMEOUT_S, Fun}}.
+
+%% Every case of the handshake fixture carries the same EUnit budget (#10979).
+%% Building the list runs no case: the fixture function only makes closures.
+every_handshake_case_is_bounded_test() ->
+    {setup, _, _, Instantiate} = handshake_test_(),
+    Cases = Instantiate(#{}),
+    ?assertNotEqual([], Cases),
+    [?assertMatch({Title, {timeout, ?HANDSHAKE_CASE_TIMEOUT_S, F}}
+                    when is_list(Title) andalso is_function(F, 0), Case)
+     || Case <- Cases].
 
 handshake_cleanup({error, _}) ->
     ok;
@@ -414,7 +478,7 @@ client_ssl_opts(#{dir := Dir, ca := Ca}, Leaf) ->
     end.
 
 connect(Port, Opts) ->
-    ssl:connect("localhost", Port, Opts, 5000).
+    ssl:connect("localhost", Port, Opts, ?CONNECT_TIMEOUT_MS).
 
 %% A connection that works: the handshake finished on h2 and TLS 1.2.
 assert_connected(Result) ->
@@ -431,7 +495,7 @@ assert_connected(Result) ->
 assert_refused({error, _}) ->
     ok;
 assert_refused({ok, Sock}) ->
-    Read = ssl:recv(Sock, 0, 5000),
+    Read = ssl:recv(Sock, 0, ?CONNECT_TIMEOUT_MS),
     ssl:close(Sock),
     ?assertMatch({error, _}, Read),
     ?assertNotEqual({error, timeout}, Read).

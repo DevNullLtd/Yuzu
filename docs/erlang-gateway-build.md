@@ -235,10 +235,32 @@ The shard's module list reaches rebar3 through
 because `--module m1,m2` runs every listed module in one shared process.
 `tests/test_gateway_eunit_shards.py` pins this. `python3 scripts/test_gateway.py
 gateway eunit` with no `--shard` still runs the whole suite in one go, which is
-what you want locally. One thing is different: the modules run in a different
-order, sorted within each shard rather than in `--dir`'s order. A module that
-leaks VM state can therefore fail in a shard and pass in the whole run, or the
-other way round (see the canonical-name pitfall below).
+what you want locally. Two things are different. The modules run in a
+different order, sorted within each shard rather than in `--dir`'s order, so a
+module that leaks VM state can fail in a shard and pass in the whole run, or the
+other way round (see the canonical-name pitfall below). And every shard first
+runs one more test, `yuzu_gw_eunit_prelude:warm_up/0` (#10979). It loads the
+gRPC stack's modules (gun, cowboy, cowlib, ranch, ssl, public_key, crypto,
+yuzu_gw) and makes one TLS handshake, under a 150 s bound of its own, so the
+first module in the shard to use that stack no longer pays the one-off cost
+inside its own tests. On a loaded runner that cost alone used to outlast
+EUnit's 5 s default, and a cancelled case cancels the rest of its fixture.
+So a shard's count is its modules' tests plus one, which the wrapper leaves out
+of its zero-executed check. A shard also starts with ssl running and those
+modules loaded. A module that relies on that without starting ssl itself passes
+in every shard and in `scripts/ci/check-gateway-eunit-order.sh`, and can fail only
+in the whole-suite run. That run includes the release gate in
+`.github/workflows/release.yml`, which runs `rebar3 eunit --dir` without the
+prelude.
+
+The per-case budgets in `yuzu_grpc_client_tls_tests` and `yuzu_gw_mtls_tests`
+(#10979) trade speed of failure for a named failure. A slow case now fails on
+its own bound, with an assertion, instead of being cancelled at 5 s together
+with every later case in its fixture. The cost shows when the TLS client really
+breaks: on Linux, a channel that never comes up made the client TLS module take
+155 s instead of 5 s, and its shard 492 s of the wrapper's 540 s. On a slower
+leg such a shard can hit the wrapper deadline. It still fails, never passes,
+and the streamed log names every failed case.
 
 ## Standing Erlang pitfalls
 

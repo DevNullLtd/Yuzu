@@ -11,7 +11,11 @@
 # gateway eunit`, only ever sees the order of the host it runs on; this script
 # runs the opposite of the alphabetical order, so a leak that the usual order
 # hides is exposed. A cancelled test shows up as exit status 1 ("One or more tests
-# were cancelled") even with zero failures.
+# were cancelled") even with zero failures. Because it goes through the shard
+# config script, it also runs the shard prelude first (#10979): ssl is running and
+# the gRPC stack's modules are loaded before any module, so this check cannot see
+# a module that relies on whichever module first starts ssl or loads that code.
+# Only the whole-suite `rebar3 eunit --dir` run can.
 #
 # What it does: lists apps/yuzu_gw/test/*_tests.erl, sorts the module names in
 # reverse, and runs them once through gateway/eunit_shard.config.script

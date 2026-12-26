@@ -94,12 +94,17 @@ def executed_count(text):
     return None if s is None else s[0]
 
 
-def strict_verdict(text, returncode):
+def strict_verdict(text, returncode, *, harness_tests=0):
     """Return (exit_code, level, message) without accepting partial cancellation.
 
     A nonzero child status is preserved. Even a zero status cannot override
     a failed summary or EUnit's cancellation marker. The final summary must
     still establish that at least one test ran (#4800).
+
+    `harness_tests` is how many of the executed tests the harness itself
+    added rather than the suite under test (an eunit shard's prelude, #10979).
+    They always pass, so they are left out of the zero-executed check: a shard
+    whose own modules ran nothing still fails, as it did before the prelude.
     """
     s = last_summary(text)
     cancelled = bool(_CANCELLED_RE.search(_ANSI_RE.sub("", text)))
@@ -114,9 +119,11 @@ def strict_verdict(text, returncode):
             "Test run printed no recognisable test summary -- cannot confirm any "
             "test ran. Check the capture and summary format (#4800).")
     executed, failed, _ = s
-    if executed == 0:
+    if executed <= harness_tests:
+        harness = (f" (up to {harness_tests} harness test(s) are not counted)"
+                   if harness_tests else "")
         return 1, "error", (
-            "Test run executed ZERO tests -- nothing was discovered or every "
+            f"Test run executed ZERO tests{harness} -- nothing was discovered or every "
             "test was skipped/cancelled (#4800).")
     if failed:
         return 1, "error", f"Test summary reports {failed} failed of {executed} executed."
@@ -144,9 +151,10 @@ def failure_context(text):
     return "\n".join(excerpt)
 
 
-def require_tests_executed(text, label, returncode, prog="test_gateway.py", *, log_dir=None):
+def require_tests_executed(text, label, returncode, prog="test_gateway.py", *, log_dir=None,
+                           harness_tests=0):
     """Require successful completion and a nonempty successful summary."""
-    code, level, message = strict_verdict(text, returncode)
+    code, level, message = strict_verdict(text, returncode, harness_tests=harness_tests)
     if code and text:
         log_path = None
         if log_dir is not None:

@@ -57,11 +57,20 @@ Usage:
 
 `--shard K/N` (eunit only) runs shard K of a deterministic N-way partition
 of the top-level test modules, each module in its own test process (via
-gateway/eunit_shard.config.script); the N shards together run exactly what
-the whole-suite `--dir` run does. The partition, and why it is faithful to
+gateway/eunit_shard.config.script); the N shards together run the same
+tests as the whole-suite `--dir` run, in a different order, plus one prelude
+test per shard (below). The partition, and why it is faithful to
 `--dir`, is in scripts/gateway_eunit_shards.py. Meson runs the gateway eunit suite as
 shards (`gateway eunit shard A` to `C`; root meson.build) so each
 stays well inside the per-run deadline below on the Windows MSVC leg.
+
+Every shard runs one test before its modules: yuzu_gw_eunit_prelude:warm_up/0
+(added by the same config script), which loads the gRPC stack's modules and
+makes one TLS handshake under a bound of its own (#10979). Without it the first
+module in a shard to use that stack paid the one-off cost inside its own tests,
+and on a loaded runner a 5 s EUnit default cancelled its whole fixture. So a
+shard's test count is its modules' tests plus one, and the whole-suite run
+(no `--shard`), which does not run the prelude, counts one test per shard fewer.
 """
 import os
 import queue
@@ -95,7 +104,8 @@ for p in reversed(_extra_paths):
 os.environ["PATH"] = _path
 
 from gateway_eunit_shards import (  # noqa: E402
-    SHARD_CONFIG_SCRIPT, foreign_modules, parse_shard, shard_load, shard_modules)
+    SHARD_CONFIG_SCRIPT, SHARD_HARNESS_TESTS, foreign_modules, parse_shard, shard_load,
+    shard_modules)
 
 # Zero-executed guard (#4800): a rebar3 exit 0 with ZERO executed tests, or
 # with no recognisable summary, is a failure. Logic and the summary shapes
@@ -477,7 +487,10 @@ if shard is not None:
             returncode = 1
 
 # Zero-executed guard (#4800), imported at the top: judged per run, so a
-# shard that executes nothing fails on its own.
+# shard that executes nothing fails on its own. A shard always runs the
+# prelude the config script puts first (#10979), which always passes, so the
+# guard leaves those SHARD_HARNESS_TESTS out: a shard whose modules ran
+# nothing still fails.
 # (An OTP-25-only override used to live here: when CT's I/O handler crashed
 # at teardown it replaced rebar3's non-zero exit with 0 if every "N failed"
 # count in the output was 0. Governance for #4800 found that it could also
@@ -488,4 +501,5 @@ if shard is not None:
 # Both Meson registrations explicitly select its uploaded meson-logs directory.
 # Direct invocations retain the same diagnostics in their rebar build root.
 _log_dir = Path(os.environ.get("YUZU_GATEWAY_TEST_LOG_DIR") or Path(_base) / "test-logs")
-sys.exit(_require_tests_executed(output, label, returncode, log_dir=_log_dir))
+sys.exit(_require_tests_executed(output, label, returncode, log_dir=_log_dir,
+                                 harness_tests=SHARD_HARNESS_TESTS if shard else 0))
