@@ -4104,7 +4104,7 @@ static const ToolDef kTools[] = {
      "never retry; and a retryable kInternalError carrying retry_after_ms when the token store is "
      "briefly unavailable. Mirrors POST "
      "/api/v1/tokens/{id}/rotate. Destructive — requires ApiToken:Rotate."
-     " If the response is lost after the ticket was spent, the retry needs a NEW ticket and the 120-second re-serve will usually have lapsed: the predecessor stays valid until its own expiry, so revoke the successor over REST or the dashboard (no ticket) and rotate again.",
+     " If the response is lost after the ticket was spent, the retry needs a NEW ticket and the 120-second re-serve will usually have lapsed: the predecessor stays valid until its own expiry, so revoke the successor with revoke_api_token (its own ticket), or from a signed-in session or a token without an MCP tier (REST DELETE answers 403 to a supervised token), then rotate again.",
      R"j({"type":"object","properties":{)j"
      R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"token_id":{"type":"string","minLength":1,"maxLength":64,"description":"The token_id of the predecessor token being rotated — must be owned by the calling principal"},)j"
      R"j("overlap_days":{"type":"integer","default":7,"minimum":1,"maximum":3650,"description":"Overlap window before the predecessor auto-revokes; rejected outright (never truncated) if it would fall below the 24h floor"})j"
@@ -6312,7 +6312,7 @@ static const ToolDef kTools[] = {
 
     {"delete_software_lifecycle_rules",
      "Empty the imported software lifecycle rule set. The shipped and external sets are never "
-     "touched. Takes no arguments. Returns {removed}, the count the call saw; a second delete "
+     "touched. Takes no arguments besides approval_id. Returns {removed}, the count the call saw; a second delete "
      "answers removed 0. SUPERVISED tier only (readonly and operator tokens are refused). Approval-gated: the first call returns an approval_id (-32006) and changes nothing; once an administrator approves it, repeat the identical call with that approval_id. Audited "
      "like the REST route: a requested row is written BEFORE the change and the change is refused "
      "(retryable, nothing changed) if that row cannot be stored, and an outcome row follows; "
