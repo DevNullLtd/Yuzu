@@ -526,7 +526,8 @@ memory, a pipe or a directory is another object, not a miss; a request that carr
 is refused as `descriptor_reused` on Windows, and a 0 is not checked on macOS and Linux; one exception on Windows, where the reopen judges what the duplicate names
 before the agent holds a handle to compare: a file on a remote device is `unverifiable_filesystem` whatever the
 identity or stream name, and a pipe, a socket, a mailslot, another device (a volume or raw disk included) or a
-directory is `not_regular` when the request carries 0 as the file index), anonymous memory (`memfd`), a named stream or a named fork of a file
+directory is `not_regular` when the request carries 0 as the file index; a reopen or device query that itself fails
+answers that failure, whatever the identity), anonymous memory (`memfd`), a named stream or a named fork of a file
 (`named_stream`: on Windows the agent's own handle's name carries a `:stream` part, and on macOS the path carries a
 named-fork component), anything that is not a regular file (`not_regular`: a directory, pipe, socket or device is never
 opened for its data), a filesystem whose stamp is not trusted (`unverifiable_filesystem`), a file over the request's limit
