@@ -8,8 +8,9 @@
 /// header, never fork a per-surface copy (a second copy is how the surfaces drift apart).
 ///
 /// Who may not decide a grant, by the grant's `principal_type`:
-///   * `user`   : the reviewer IS the subject (`session->username == principal_id`, byte-exact, the
-///                same comparison `ApprovalManager::same_human_root` makes). `AccessReviewStore`
+///   * `user`   : the reviewer IS the subject (`session->username == principal_id`, byte-exact;
+///                the account-to-person mapping the approval decisions read is NOT consulted
+///                here, so two accounts of one person are two subjects). `AccessReviewStore`
 ///                also refuses this inside the write (a `forbidden:` result), so the rule holds
 ///                even for a caller that skips this gate; `sod_from_store_error` maps that result
 ///                onto the same refusal.

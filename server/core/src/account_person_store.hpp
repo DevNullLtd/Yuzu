@@ -157,6 +157,12 @@ public:
     [[nodiscard]] std::vector<HumanRoot>
     resolve(std::span<const std::string> principals) const override;
 
+    /// `read_versions_in_txn` on `held` (its rows locked FOR SHARE until the caller's
+    /// transaction ends), or the pooled read when `held` is null. A failed read is unresolved
+    /// for every name that can have a person.
+    [[nodiscard]] std::vector<HumanRoot>
+    resolve_on(pg_conn* held, std::span<const std::string> principals) const override;
+
     /// The connection-taking read (see the file comment). An error (the statement that failed,
     /// one line) leaves the caller's transaction aborted: the caller must roll back.
     [[nodiscard]] std::expected<std::vector<HumanRoot>, std::string>

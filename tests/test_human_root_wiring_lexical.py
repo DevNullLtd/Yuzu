@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Four-eyes P3 static lexical gate: every same-human decision keeps resolving through the mapping.
+
+The account-to-person mapping (account_person_store.hpp) changes who counts as "the same human"
+for the submitter check, the excluded-root check and the redemption re-check. Every unit test
+builds its own ApprovalManager, whose default resolver compares raw names, so a dropped wiring
+line in server.cpp would silently put production back on the pre-P3 rule with every test green.
+This gate pins the statements lexically.
+
+Required statements (each is one requirement id below):
+  * store-built       server.cpp builds the store on the shared pool with the audit store;
+  * built-in-order    it is built after the SCIM store (its migration attaches triggers to that
+                      store's tables) and before the approval manager;
+  * refuse-boot       a store that did not open sets startup_failed_;
+  * resolver-wired    approval_manager_->set_human_root_resolver(account_person_store_.get());
+  * member-order      the store member is declared before approval_manager_ (it outlives the
+                      manager that points at it);
+  * review-status     ApprovalManager::set_review_status decides through review_roots over the
+                      manager's resolver;
+  * redemption        the redemption re-check calls approval_integrity_fault with the resolver
+                      and the held connection;
+  * no-raw-compare    approval_manager.cpp defines no raw-name same_human_root;
+  * page-roots        the approvals page builds ViewerRoots from the manager's resolver;
+  * page-no-raw       the approvals page compares no submitter to the session name directly.
+
+Comments are stripped (the scanner of tests/test_policy_dispatch_wiring_lexical.py) and all
+whitespace removed before matching. Lexical only: it cannot see a statement in a branch that never
+runs. --selftest mutates each requirement in memory and requires the gate to name it alone.
+
+Usage: python3 -I tests/test_human_root_wiring_lexical.py [--selftest]
+"""
+from __future__ import annotations
+
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from test_policy_dispatch_wiring_lexical import strip_comments  # noqa: E402
+
+REPO_ROOT = os.path.dirname(HERE)
+SRC = os.path.join("server", "core", "src")
+SERVER = os.path.join(SRC, "server.cpp")
+MANAGER = os.path.join(SRC, "approval_manager.cpp")
+PAGE = os.path.join(SRC, "approvals_fragment_routes.cpp")
+TAG = "test_human_root_wiring_lexical"
+
+BUILD = "account_person_store_=std::make_unique<AccountPersonStore>(*pg_pool_,audit_store_.get());"
+SCIM_BUILD = "scim_store_=std::make_unique<ScimStore>(*pg_pool_);"
+MANAGER_BUILD = "approval_manager_=std::make_unique<ApprovalManager>(*pg_pool_);"
+REFUSE = "if(!account_person_store_->is_open()){"
+WIRED = "approval_manager_->set_human_root_resolver(account_person_store_.get());"
+STORE_MEMBER = "std::unique_ptr<AccountPersonStore>account_person_store_;"
+MANAGER_MEMBER = "std::unique_ptr<ApprovalManager>approval_manager_;"
+REVIEW = "review_roots(*human_root_resolver_,nullptr,reviewer,submitted_by,excluded);"
+REDEEM = "approval_integrity_fault(a,*human_root_resolver_,held);"
+RAW_DEF = re.compile(r"boolsame_human_root\(")
+PAGE_ROOTS = "ViewerRoots viewer_roots(deps.approval_manager->human_root_resolver(),".replace(" ", "")
+PAGE_RAW = re.compile(r"\.submitted_by(==|!=)session->username")
+
+
+def squash(text: str) -> str:
+    return re.sub(r"\s+", "", strip_comments(text))
+
+
+def check(files: dict[str, str]) -> list[str]:
+    server, manager, page = files[SERVER], files[MANAGER], files[PAGE]
+    failures: list[str] = []
+    at_build = server.find(BUILD)
+    if at_build < 0:
+        failures.append("store-built")
+    else:
+        at_scim = server.find(SCIM_BUILD)
+        at_mgr = server.find(MANAGER_BUILD)
+        if not (0 <= at_scim < at_build < at_mgr):
+            failures.append("built-in-order")
+        at_refuse = server.find(REFUSE, at_build)
+        if at_refuse < 0 or at_refuse - at_build > 200 or \
+                "startup_failed_=true;" not in server[at_refuse:at_refuse + 400]:
+            failures.append("refuse-boot")
+    if WIRED not in server:
+        failures.append("resolver-wired")
+    at_member = server.find(STORE_MEMBER)
+    if at_member < 0 or not at_member < server.find(MANAGER_MEMBER):
+        failures.append("member-order")
+    if REVIEW not in manager:
+        failures.append("review-status")
+    if REDEEM not in manager:
+        failures.append("redemption")
+    if RAW_DEF.search(manager):
+        failures.append("no-raw-compare")
+    if PAGE_ROOTS not in page:
+        failures.append("page-roots")
+    if PAGE_RAW.search(page):
+        failures.append("page-no-raw")
+    return failures
+
+
+# (file, token, replacement): applied once in memory.
+MUTATIONS = {
+    "store-built": (SERVER, BUILD, "noop();"),
+    "built-in-order": (SERVER, SCIM_BUILD, "noop();"),
+    "refuse-boot": (SERVER, REFUSE, "if(false){"),
+    "resolver-wired": (SERVER, WIRED, "noop();"),
+    "member-order": (SERVER, STORE_MEMBER, ""),
+    "review-status": (MANAGER, REVIEW, "review_roots(raw,nullptr,reviewer,submitted_by,excluded);"),
+    "redemption": (MANAGER, REDEEM, "approval_integrity_fault(a,raw,held);"),
+    "no-raw-compare": (MANAGER, "namespace{", "namespace{boolsame_human_root(int);"),
+    "page-roots": (PAGE, PAGE_ROOTS, "ViewerRootsviewer_roots(raw,"),
+    "page-no-raw": (PAGE, "namespace{", "namespace{boolf(){returna.submitted_by==session->username;}"),
+}
+
+
+def mutate(files: dict[str, str], rid: str) -> dict[str, str]:
+    path, token, repl = MUTATIONS[rid]
+    assert token in files[path], rid
+    out = dict(files)
+    out[path] = files[path].replace(token, repl, 1)
+    return out
+
+
+def main() -> int:
+    files = {}
+    for path in (SERVER, MANAGER, PAGE):
+        with open(os.path.join(REPO_ROOT, path), encoding="utf-8") as f:
+            files[path] = squash(f.read())
+    failures = check(files)
+    if failures:
+        for rid in failures:
+            print(f"{TAG}: FAIL {rid}: the four-eyes P3 human-root wiring is gone "
+                  f"(see this file's docstring)", file=sys.stderr)
+        return 1
+    if "--selftest" in sys.argv[1:]:
+        for rid in MUTATIONS:
+            named = check(mutate(files, rid))
+            if named != [rid]:
+                print(f"{TAG}: SELFTEST FAIL {rid}: mutation named {named}", file=sys.stderr)
+                return 1
+        print(f"{TAG}: selftest OK ({len(MUTATIONS)} mutations, each named)")
+        return 0
+    print(f"{TAG}: OK ({len(MUTATIONS)} requirements)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

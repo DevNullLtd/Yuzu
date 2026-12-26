@@ -316,9 +316,10 @@ std::expected<std::vector<ReadRoot>, std::string> read_roots(PGconn* conn,
     std::set<std::string> capable;
     std::set<std::string> bad;
     for (const auto& p : names) {
-        if (!class_can_have_person(classify_principal(p)))
+        // An empty name can never be mapped, so it is its own (unmapped) root and reads nothing.
+        if (p.empty() || !class_can_have_person(classify_principal(p)))
             continue;
-        if (p.empty() || p.size() > kMaxPrincipalBytes || p.find('\0') != std::string::npos)
+        if (p.size() > kMaxPrincipalBytes || p.find('\0') != std::string::npos)
             bad.insert(p);
         else
             capable.insert(p);
@@ -497,6 +498,19 @@ std::vector<HumanRoot> AccountPersonStore::resolve(std::span<const std::string> 
         return unresolved_all(principals);
     }
     return result;
+}
+
+std::vector<HumanRoot> AccountPersonStore::resolve_on(pg_conn* held,
+                                                   std::span<const std::string> principals) const {
+    if (held == nullptr)
+        return resolve(principals);
+    auto r = read_versions_in_txn(held, principals);
+    if (!r) {
+        spdlog::warn("AccountPersonStore::resolve_on: read failed ({}); answering unresolved",
+                     r.error());
+        return unresolved_all(principals);
+    }
+    return std::move(*r);
 }
 
 std::expected<std::vector<HumanRoot>, std::string>

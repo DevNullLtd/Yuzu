@@ -87,7 +87,9 @@ struct ApprovalRowView {
     std::string review_comment;
     int64_t submitted_at{0};
     int64_t reviewed_at{0};
-    bool mine{false}; ///< submitted_by == the viewing session's username
+    /// The viewing session is the submitter's human (the same account, or two accounts the
+    /// account-to-person mapping places on one person): the server refuses both verbs.
+    bool mine{false};
     bool mcp{false};  ///< definition_id is in the reserved `mcp.` namespace
     /// The frozen request (#6062), raw JSON text as stored; EMPTY for an unbound ticket.
     /// Only `summarize_bound_request` ever reads it, and nothing emits it verbatim.
@@ -100,6 +102,10 @@ struct ApprovalRowView {
     /// unverifiable request, unreadable excluded roots): the controller offers Reject only.
     /// Emitted as `data-unreadable="1"`, alongside the same flag derived from the request.
     bool unapprovable{false};
+    /// Four-eyes P3: the person mapping this row's decision needs could not be read, so the
+    /// server refuses a review while it lasts. Emitted as `data-person-unknown="1"`; the page
+    /// then offers neither verb and shows why.
+    bool person_unknown{false};
     /// The viewing session lacks a permission this row's ticket needs of its approver beyond
     /// Approval:Approve (`kApproverPermissions`, outbound_submit_ticket.hpp: an outbound submit
     /// ticket needs OutboundRequest:Execute). false is emitted as `data-can-decide="0"` on the row,

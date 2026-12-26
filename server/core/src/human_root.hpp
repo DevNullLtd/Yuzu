@@ -43,6 +43,10 @@
 #include <string_view>
 #include <vector>
 
+// libpq's connection type (`typedef struct pg_conn PGconn`), declared here so this header stays
+// free of libpq.
+struct pg_conn;
+
 namespace yuzu::server {
 
 enum class PrincipalClass : std::uint8_t {
@@ -181,6 +185,16 @@ public:
     virtual ~HumanRootResolver() = default;
     [[nodiscard]] virtual std::vector<HumanRoot>
     resolve(std::span<const std::string> principals) const = 0;
+    /// As `resolve`, but on `held`, a connection the caller holds inside its own transaction,
+    /// so a caller that already holds a pooled connection takes no second lease (a nested lease
+    /// deadlocks a size-1 pool). A null `held` is the pooled read. The default ignores the
+    /// connection, which is right for a resolver that reads nothing. A failed read on `held`
+    /// is unresolved, and leaves the caller's transaction aborted.
+    [[nodiscard]] virtual std::vector<HumanRoot>
+    resolve_on(pg_conn* held, std::span<const std::string> principals) const {
+        (void)held;
+        return resolve(principals);
+    }
 };
 
 /// The pre-P3 behaviour: every principal is its own root (kUnmapped, or kNoPerson for a class
@@ -244,6 +258,47 @@ public:
             unknown = true;
     }
     return unknown ? RootMatch::kUnknown : RootMatch::kDifferent;
+}
+
+/// The names one review decision reads, in the order `match_review_roots` expects: the
+/// reviewer, the submitter, then every excluded root.
+[[nodiscard]] inline std::vector<std::string>
+review_names(const std::string& reviewer, const std::string& submitter,
+             const std::vector<std::string>& excluded_roots) {
+    std::vector<std::string> names;
+    names.reserve(excluded_roots.size() + 2);
+    names.push_back(reviewer);
+    names.push_back(submitter);
+    names.insert(names.end(), excluded_roots.begin(), excluded_roots.end());
+    return names;
+}
+
+/// The two answers of one review decision.
+struct ReviewRootMatch {
+    RootMatch submitter{RootMatch::kUnknown}; ///< is the reviewer the submitter's human
+    RootMatch excluded{RootMatch::kUnknown};  ///< is the reviewer one of the excluded roots
+};
+
+/// Decides both questions from roots resolved in `review_names` order, so the approve path, the
+/// redemption re-check and the page take one read and the same rule. A result of the wrong size
+/// is kUnknown for both.
+[[nodiscard]] inline ReviewRootMatch match_review_roots(const std::vector<HumanRoot>& roots,
+                                                        std::size_t expected_size) noexcept {
+    ReviewRootMatch out;
+    if (roots.size() != expected_size || roots.size() < 2)
+        return out;
+    out.submitter = compare_human_roots(roots[0], roots[1]);
+    out.excluded = RootMatch::kDifferent;
+    for (std::size_t i = 2; i < roots.size(); ++i) {
+        const auto m = compare_human_roots(roots[0], roots[i]);
+        if (m == RootMatch::kSame) {
+            out.excluded = RootMatch::kSame;
+            break;
+        }
+        if (m == RootMatch::kUnknown)
+            out.excluded = RootMatch::kUnknown;
+    }
+    return out;
 }
 
 } // namespace yuzu::server

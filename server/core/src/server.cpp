@@ -391,6 +391,7 @@
 #include "agent_registry.hpp"
 #include "dispatch_denial_text.hpp" // describe_dispatch_denial: the four-eyes refusal wording (legacy forward)
 #include "four_eyes_state.hpp"
+#include "account_person_store.hpp" // four-eyes P3: account-to-person mapping + resolver
 #include "agent_service_impl.hpp"
 #include "agent_reregistration_apply.hpp"
 #include "agent_witnessed_leaf.hpp"
@@ -8310,6 +8311,24 @@ public:
             }
         }
 
+        // Four-eyes P3: the governed account-to-person mapping (schema account_person_store).
+        // Its migration attaches row and TRUNCATE triggers to scim_store's two link tables, so
+        // it is built AFTER scim_store_ (above), and its construction refuses when a trigger is
+        // missing or disabled: without them a link change would not raise a mapping version.
+        // Fail closed: no mapping store means no server (an approval decided without it would
+        // fall back to comparing raw names). audit_store_ records every mapping change in the
+        // same transaction; a null audit store makes every change fail closed.
+        if (pg_pool_ && !startup_failed_) {
+            account_person_store_ =
+                std::make_unique<AccountPersonStore>(*pg_pool_, audit_store_.get());
+            if (!account_person_store_->is_open()) {
+                spdlog::error("[PG] Refusing to start: account-to-person mapping store failed to "
+                              "open ({})",
+                              account_person_store_->open_error());
+                startup_failed_ = true;
+            }
+        }
+
         // ApprovalManager — migrated Postgres store (ADR-0009/0065, schema
         // `approval_manager`; migration-programme PR 5, 2/3). Construction was
         // ALREADY fail-closed in the SQLite era (a failed migration nulled
@@ -8319,6 +8338,9 @@ public:
         // legacy_sqlite_probe call.
         if (pg_pool_ && !startup_failed_) {
             approval_manager_ = std::make_unique<ApprovalManager>(*pg_pool_);
+            // Four-eyes P3: every same-human decision (approve, reject, redemption, the page)
+            // resolves through the mapping store. Pinned by tests/test_human_root_wiring_lexical.py.
+            approval_manager_->set_human_root_resolver(account_person_store_.get());
             if (!approval_manager_->is_open()) {
                 spdlog::error("[PG] Refusing to start: approval manager migration/open failed "
                               "(database reachable but the approval_manager schema could not be "
@@ -29078,6 +29100,13 @@ private:
     /// uses audit_store_ (declared later), so stop() joins it before any store is torn down; the
     /// constructor never starts it.
     std::unique_ptr<FourEyesState> four_eyes_state_;
+    /// Four-eyes P3: the account-to-person mapping and the human-root resolver every
+    /// same-human decision reads. Declared after pg_pool_ (which it borrows) and BEFORE
+    /// approval_manager_, which holds a raw pointer to it as its resolver, so it outlives the
+    /// manager. Built after scim_store_ (its migration attaches triggers to that store's
+    /// tables). Its writes use audit_store_ (declared later); every writer (the REST and MCP
+    /// surfaces) has stopped before any store is torn down.
+    std::unique_ptr<AccountPersonStore> account_person_store_;
     /// The bulk device-CI read's concurrency cap (#7949/#7951, bulk_read_slots.hpp): ONE instance
     /// shared by `hardware_routes_` (`Deps::ci_read_slots`) and `mcp_server_`
     /// (`ToolDeps::ci_read_slots`), so REST and MCP draw on the same slots. It holds no store

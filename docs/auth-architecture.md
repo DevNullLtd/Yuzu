@@ -4779,8 +4779,9 @@ row (the foreign key forbids it) is kept with an empty name. `GET /api/v1/rbac/r
 **Separation of duties.** `evaluate_attestation_sod` runs as the last call before the store, after the
 permission, session, engine-session and (REST) browser-write checks, on both surfaces. By `principal_type`:
 
-- `user`: the reviewer is the subject when `session->username == principal_id`, compared byte-exact (the same
-  comparison `ApprovalManager::same_human_root` makes). This rule is decided in C++ from the arguments, before
+- `user`: the reviewer is the subject when `session->username == principal_id`, compared byte-exact. The
+  account-to-person mapping that the approval decisions read is not consulted here, so two accounts of one person
+  are two subjects. This rule is decided in C++ from the arguments, before
   any lease is taken: in the gate, and again in the store (a `forbidden:` result), so it holds even for a caller
   that skips the gate, and it is answered before `not_found`. The UPDATE predicate and the history `CHECK` are
   backstops. A self-subject attempt against a closed campaign is therefore refused with 403, not 404.

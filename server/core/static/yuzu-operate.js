@@ -221,17 +221,20 @@
       var mine = d.mine === '1';
       var mcp = d.mcp === '1';
       var excluded = d.excluded === '1';
+      // The person mapping could not be read: the server refuses a review, so no verb is offered.
+      var personUnknown = d.personUnknown === '1';
       var list = $('.ops-list', host);
       var canDecide = !!list && list.getAttribute('data-can-decide') === '1';
       // A row whose ticket needs a permission the viewer lacks carries data-can-decide="0".
       canDecide = canDecide && d.canDecide !== '0';
       field(detail, 'self').hidden = !(pending && mine);
-      field(detail, 'excluded').hidden = !(pending && !mine && excluded && canDecide);
+      field(detail, 'excluded').hidden = !(pending && !mine && excluded && canDecide && !personUnknown);
+      field(detail, 'person-unknown').hidden = !(pending && !mine && personUnknown && canDecide);
       // The decision container serves every non-own pending row the viewer may decide.
       // Approve is hidden when the server would refuse it: the viewer is an excluded
       // root (they may still Reject, which is how a designer withdraws a request), or the
       // stored request could not be read (Reject then clears the row).
-      field(detail, 'actions').hidden = !(pending && !mine && canDecide);
+      field(detail, 'actions').hidden = !(pending && !mine && canDecide && !personUnknown);
       if (redacted) field(detail, 'actions').hidden = true; // the reader cannot see what would be decided (#4654)
       // A scope the page clipped (only an unbound ticket from a tool without its own bound can
       // exceed the clip) cannot be read in full here: Approve is withheld and the notice says

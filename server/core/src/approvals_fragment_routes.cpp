@@ -5,6 +5,7 @@
 #include "approval_read_tier.hpp"
 #include "approver_assurance.hpp"
 #include "approvals_page_render.hpp"
+#include "human_root.hpp"
 #include "http_route_sink.hpp"
 #include "refusal_log_throttle.hpp"
 #include "instruction_store.hpp"
@@ -17,6 +18,7 @@
 
 #include <algorithm>
 #include <ctime>
+#include <set>
 #include <expected>
 #include <map>
 #include <optional>
@@ -37,16 +39,75 @@ std::string note(std::string_view attr, std::string_view text) {
     return out;
 }
 
-/// The viewing session is NAMED in `a`'s excluded roots (#6062) and so may not APPROVE it. A
-/// render hint only - the store refuses the approval either way (`ApprovalManager::approve`) -
-/// and it decides through the store's own `reviewer_is_excluded`, so the two cannot drift. It
+/// Shown in place of the decision buttons while the person mapping cannot be read.
+constexpr const char* kPersonUnknownHint =
+    "Your person mapping could not be read, so the server cannot tell whether you may review "
+    "this request. Try again shortly.";
+
+/// The viewing session's relation to every listed ticket's submitter and excluded roots
+/// (#6062, four-eyes P3), from ONE resolver read for the whole list, decided by the store's own
+/// rule (`match_review_roots`, human_root.hpp, the rule `approve()` applies), so the page cannot
+/// offer a button the store refuses or hide one it allows. A render hint only: the store
+/// decides again on every approve and reject.
+class ViewerRoots {
+public:
+    ViewerRoots(const HumanRootResolver& resolver, const std::string& viewer,
+                const std::vector<Approval>& listed)
+        : viewer_(viewer) {
+        if (viewer_.empty())
+            return;
+        std::set<std::string> names{viewer_};
+        for (const auto& a : listed) {
+            names.insert(a.submitted_by);
+            names.insert(a.excluded_roots.begin(), a.excluded_roots.end());
+        }
+        const std::vector<std::string> ordered(names.begin(), names.end());
+        auto roots = resolver.resolve(ordered);
+        if (roots.size() != ordered.size())
+            return; // every lookup below then answers kUnknown
+        for (auto& r : roots) {
+            auto key = r.principal;
+            roots_.emplace(std::move(key), std::move(r));
+        }
+    }
+
+    /// An empty viewer (no session name) is nobody's root, as before P3.
+    [[nodiscard]] ReviewRootMatch of(const Approval& a) const {
+        if (viewer_.empty())
+            return ReviewRootMatch{RootMatch::kDifferent, RootMatch::kDifferent};
+        std::vector<HumanRoot> ordered;
+        for (const auto& name : review_names(viewer_, a.submitted_by, a.excluded_roots)) {
+            const auto it = roots_.find(name);
+            if (it == roots_.end())
+                return ReviewRootMatch{};
+            ordered.push_back(it->second);
+        }
+        const auto expected = ordered.size();
+        return match_review_roots(ordered, expected);
+    }
+
+private:
+    std::string viewer_;
+    std::map<std::string, HumanRoot> roots_;
+};
+
+/// The viewer is the submitter's human (#1821, four-eyes P3): the store refuses both verbs.
+bool viewer_is_submitter(const ReviewRootMatch& m) { return m.submitter == RootMatch::kSame; }
+
+/// The viewing session is one of `a`'s excluded roots (#6062) and so may not APPROVE it. It
 /// gates Approve ONLY: the store lets an excluded root REJECT, so an excluded viewer is still
 /// offered Reject (the way a designer withdraws a request). The submitter is different -
 /// barred from both verbs. An UNREADABLE roots list names nobody, so it is not "excluded"
 /// (the hint would give the wrong cause); it is unapprovable, below.
-bool viewer_is_excluded(const Approval& a, const std::string& username) {
-    return !a.excluded_roots_unreadable && !username.empty() &&
-           reviewer_is_excluded(username, a.excluded_roots);
+bool viewer_is_excluded(const Approval& a, const ReviewRootMatch& m) {
+    return !a.excluded_roots_unreadable && m.excluded == RootMatch::kSame;
+}
+
+/// The viewer's person mapping, or one this ticket's decision needs, could not be read (four-eyes
+/// P3): the store refuses the review while that lasts, so the page offers neither verb.
+bool viewer_person_unknown(const Approval& a, const ReviewRootMatch& m) {
+    return m.submitter == RootMatch::kUnknown ||
+           (!a.excluded_roots_unreadable && m.excluded == RootMatch::kUnknown);
 }
 
 /// The stored state of `a` is one `approve()` would refuse whoever asks (#6062): the frozen
@@ -165,11 +226,13 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
             // by both views (#6061): the tab used to offer Approve/Reject on the class check
             // alone, so a Viewer-level approver-class session saw buttons the route would
             // refuse with a 403 the tab cannot surface.
+            // One person-mapping read for the whole list (four-eyes P3), shared by this and both views.
+            const ViewerRoots viewer_roots(deps.approval_manager->human_root_resolver(),
+                                           session->username, listed->approvals);
             const bool decidable_row = std::any_of(
                 listed->approvals.begin(), listed->approvals.end(), [&](const auto& a) {
                     // An excluded viewer still has Reject, so the row is decidable.
-                    return a.status == "pending" &&
-                           (session->username.empty() || a.submitted_by != session->username);
+                    return a.status == "pending" && !viewer_is_submitter(viewer_roots.of(a));
                 });
             const bool can_decide = approver_class_ok && decidable_row && deps.probe_perm_fn &&
                                     deps.probe_perm_fn(req, "Approval", "Approve");
@@ -217,7 +280,8 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                     row.reviewed_by = a.reviewed_by;
                     row.submitted_at = a.submitted_at;
                     row.reviewed_at = a.reviewed_at;
-                    row.mine = !session->username.empty() && a.submitted_by == session->username;
+                    const auto match = viewer_roots.of(a);
+                    row.mine = viewer_is_submitter(match);
                     row.mcp = is_mcp_definition_id(a.definition_id);
                     row.request_digest = a.request_digest;
                     row.unapprovable = state_unapprovable(a);
@@ -236,7 +300,8 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                         row.scope_expression = a.scope_expression;
                         row.review_comment = a.review_comment;
                         row.request_json = a.request_json;
-                        row.excluded = viewer_is_excluded(a, session->username);
+                        row.excluded = viewer_is_excluded(a, match);
+                        row.person_unknown = !row.mine && viewer_person_unknown(a, match);
                     }
                     view.rows.push_back(std::move(row));
                 }
@@ -295,8 +360,9 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                         }
                     }
                     html += "</td><td class=\"act\">";
+                    const auto match = viewer_roots.of(a);
                     if (a.status == "pending") {
-                        if (a.submitted_by == session->username) {
+                        if (viewer_is_submitter(match)) {
                             // Self-review is denied server-side
                             // (ApprovalManager: "reviewer cannot be the
                             // same as the submitter") — don't render
@@ -304,11 +370,14 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                             html += "<span class=\"hint\">"
                                     "You submitted this — another reviewer must "
                                     "approve</span>";
+                        } else if (viewer_person_unknown(a, match)) {
+                            html += std::string("<span class=\"hint\">") + kPersonUnknownHint +
+                                    "</span>";
                         } else if (can_decide && !reduced && row_decidable(a.definition_id)) {
                             // Approve is withheld when the store would refuse it: the
                             // viewer is an excluded root, or the stored state cannot be
                             // approved (state_unapprovable). Reject stays in both cases.
-                            if (viewer_is_excluded(a, session->username))
+                            if (viewer_is_excluded(a, match))
                                 html += "<span class=\"hint\">You are excluded from approving "
                                         "this request. You can still reject it.</span> ";
                             // A scope clipped to kScopeAttrBytes cannot be read in full
@@ -322,7 +391,7 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                                         html_escape(a.id) +
                                         "/approve from a signed-in session. You can still "
                                         "reject it.</span> ";
-                            if (!viewer_is_excluded(a, session->username) &&
+                            if (!viewer_is_excluded(a, match) &&
                                 !state_unapprovable(a) &&
                                 !operate_pages::scope_is_clipped(a.scope_expression))
                                 html += "<button class=\"btn btn-primary btn-sm\" "

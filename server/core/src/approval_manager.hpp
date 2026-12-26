@@ -28,6 +28,7 @@
 /// to be locally wrong gets a loud signal instead of silent loss.
 
 #include "approval_request_limits.hpp" // kMaxRequestJsonBytes
+#include "human_root.hpp"              // four-eyes P3: HumanRootResolver
 
 #include <cstddef>
 #include <cstdint>
@@ -290,16 +291,18 @@ inline constexpr std::size_t kMaxExcludedRootBytes = 256;
 /// per-viewer question (`reviewer_is_excluded`).
 [[nodiscard]] bool approval_state_is_approvable(const Approval& a);
 
-/// THE excluded-reviewer predicate (#6062): is `reviewer` one of the human roots barred
-/// from approving? Byte-for-byte, the same comparison as the submitter check (a root IS
-/// the principal name at this layer; ADR-0033 section 7's resolution table is applied by
-/// whoever builds `excluded_roots` and picks the reviewer). `approve()`, the redemption
-/// integrity re-check and the dashboard (which hides Approve, never Reject, from an
-/// excluded viewer) all decide through this one function, so the page cannot offer a
-/// button the store refuses or hide one it allows. A caller that holds an `Approval` must
-/// ALSO refuse on `excluded_roots_unreadable`: an unreadable list is not an empty one.
-[[nodiscard]] bool reviewer_is_excluded(const std::string& reviewer,
-                                        const std::vector<std::string>& excluded_roots);
+/// THE excluded-reviewer predicate (#6062, four-eyes P3): is `reviewer` one of the human
+/// roots barred from approving? Decided through `resolver` (human_root.hpp): two accounts an
+/// administrator or a SCIM link maps to one person are one human, an unmapped account is only
+/// itself, and a mapping that could not be read is kUnknown, which every caller refuses on.
+/// `approve()`, the redemption integrity re-check and the dashboard (which hides Approve, never
+/// Reject, from an excluded viewer) all decide through `match_review_roots`, the rule this
+/// wraps, so the page cannot offer a button the store refuses or hide one it allows. A caller
+/// that holds an `Approval` must ALSO refuse on `excluded_roots_unreadable`: an unreadable list
+/// is not an empty one.
+[[nodiscard]] RootMatch reviewer_is_excluded(const HumanRootResolver& resolver,
+                                             const std::string& reviewer,
+                                             const std::vector<std::string>& excluded_roots);
 
 /// Whether a stored bound request can be shown to a reviewer and verified (#6062): at
 /// most `kMaxRequestJsonBytes`, nested no deeper than `kMaxRequestJsonDepth`, and a JSON
@@ -352,6 +355,10 @@ inline constexpr const char* kExcludedReviewerMessage =
     "reviewer is excluded from approving this request";
 inline constexpr const char* kExcludedRootsUnreadableMessage =
     "this request's excluded reviewers could not be read; it cannot be approved";
+/// Four-eyes P3: the account-to-person mapping of the reviewer, the submitter or an excluded
+/// root could not be read, so whether they are one person is unknown and the review is refused.
+inline constexpr const char* kPersonMappingUnreadableMessage =
+    "the person mapping of this reviewer could not be read; the review was refused, retry";
 inline constexpr const char* kBoundRequestUnreadableMessage =
     "this request's frozen content could not be read or verified; it cannot be approved";
 inline constexpr const char* kBoundRequestRequiredMessage =
@@ -610,6 +617,19 @@ public:
     /// Set ONCE during single-threaded startup, before any consume; null (the default)
     /// disables emission.
     void set_metrics(yuzu::MetricsRegistry* m) noexcept { metrics_ = m; }
+
+    /// Four-eyes P3: the resolver every "is this reviewer the same human" decision goes through
+    /// (approve, reject, the redemption re-check, and the dashboard through
+    /// `human_root_resolver`). Set ONCE during single-threaded startup; null restores the
+    /// default, `RawNameHumanRootResolver` (each principal is only itself), which tests use.
+    /// Production wires the `AccountPersonStore` (server.cpp). The resolver must outlive this
+    /// manager.
+    void set_human_root_resolver(const HumanRootResolver* resolver) noexcept {
+        human_root_resolver_ = resolver != nullptr ? resolver : &raw_name_resolver_;
+    }
+    [[nodiscard]] const HumanRootResolver& human_root_resolver() const noexcept {
+        return *human_root_resolver_;
+    }
 
     /// Install the observer that records a `kPrecondition` denial in the audit trail
     /// (#6062: "a precondition denial gets an audit row plus a counter" - at the
@@ -1036,6 +1056,8 @@ private:
 
     pg::PgPool& pool_;
     bool open_{false};
+    RawNameHumanRootResolver raw_name_resolver_;
+    const HumanRootResolver* human_root_resolver_{&raw_name_resolver_}; // startup only, see setter
     // Protects ONLY submit()'s compound cap-check + expiry-sweep + insert
     // (G4-UHP-MCP-005) — narrowed from the SQLite era's "all db_ access"
     // scope now that Postgres's own per-row/per-statement concurrency

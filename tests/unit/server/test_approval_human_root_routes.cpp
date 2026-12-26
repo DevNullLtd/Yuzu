@@ -1,0 +1,327 @@
+/**
+ * test_approval_human_root_routes.cpp - four-eyes P3: every same-human decision resolves through
+ * the account-to-person mapping, exercised through the REAL approve and reject routes
+ * (approval::register_approval_routes) over a real ApprovalManager whose resolver is a real
+ * AccountPersonStore, on one Postgres database (zero skips when YUZU_TEST_POSTGRES_DSN is set).
+ *
+ * Stubbed: the permission gate (allow), the session (set per case), the generic step-up and the
+ * approver MFA gate (both pass: their own suites pin them; this file pins who is the same human).
+ * The approver class check (approver_assurance.hpp) is real, so a token or engine session is
+ * refused by class before the store is asked.
+ */
+
+#include "account_person_store.hpp"
+#include "approval_manager.hpp"
+#include "approval_routes.hpp"
+#include "audit_store.hpp"
+#include "human_root.hpp"
+#include "pg/pg_exec.hpp"
+#include "pg/pg_pool.hpp"
+#include "test_approval_manager_pg_helper.hpp"
+#include "test_route_sink.hpp"
+
+#include "yuzu/server/scim_store.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+using namespace yuzu::server;
+
+namespace {
+
+const char* const kRequest =
+    R"({"definition":{"name":"Block RDP","hash":"abc123"},"params":{"port":3389},"targets":["host-1"]})";
+
+auth::Session session_of(const std::string& username, const char* auth_source,
+                         const char* principal_kind = "human") {
+    auth::Session s;
+    s.username = username;
+    s.role = auth::Role::admin;
+    s.auth_source = auth_source;
+    s.principal_kind = principal_kind;
+    return s;
+}
+
+AuditEvent admin_template() {
+    AuditEvent ev;
+    ev.principal = "admin";
+    return ev;
+}
+
+void exec(pg::PgPool& pool, const std::string& sql) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto r = pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{});
+    INFO(sql << " -> " << PQerrorMessage(lease.get()));
+    REQUIRE(r.ok());
+}
+
+struct Fx {
+    yuzu::test::ApprovalManagerPg mgr;
+    std::optional<ScimStore> scim;
+    std::optional<AuditStore> audit;
+    std::optional<AccountPersonStore> people;
+    yuzu::server::test::TestRouteSink sink;
+    std::optional<auth::Session> session;
+    std::vector<std::string> audit_results;
+
+    Fx() {
+        scim.emplace(mgr.pool());
+        REQUIRE(scim->is_open());
+        audit.emplace(mgr.pool());
+        REQUIRE(audit->is_open());
+        people.emplace(mgr.pool(), &*audit);
+        INFO(people->open_error());
+        REQUIRE(people->is_open());
+        mgr->set_human_root_resolver(&*people);
+
+        approval::Deps deps;
+        deps.approval_manager = mgr.get();
+        deps.perm_fn = [](const httplib::Request&, httplib::Response&, const std::string&,
+                          const std::string&) { return true; };
+        deps.resolve_session_fn = [this](const httplib::Request&) { return session; };
+        deps.audit_fn = [this](const httplib::Request&, const std::string&, const std::string& r,
+                               const std::string&, const std::string&, const std::string&) {
+            audit_results.push_back(r);
+            return true;
+        };
+        deps.emit_event_fn = [](const std::string&, const httplib::Request&, const nlohmann::json&,
+                                const nlohmann::json&) {};
+        deps.step_up_fn = [](const httplib::Request&, httplib::Response&, const auth::Session&,
+                             const std::string&) { return true; };
+        deps.approver_mfa_fn = [](const httplib::Request&, httplib::Response&,
+                                  const auth::Session&, const std::string&) {
+            ApproverMfaOutcome o;
+            o.kind = ApproverMfaOutcome::Kind::kPass;
+            return o;
+        };
+        sink.default_headers = {{"Host", "yuzu.test"}, {"Origin", "https://yuzu.test"}};
+        approval::register_approval_routes(sink, deps);
+    }
+    Fx(const Fx&) = delete;
+    Fx& operator=(const Fx&) = delete;
+
+    std::string submit(const std::string& submitter, std::vector<std::string> excluded = {}) {
+        static int n = 0;
+        if (excluded.empty()) {
+            auto id = mgr->submit("def-hr-" + std::to_string(++n), submitter, "group:x", "",
+                                  ApprovalOrigin::kInstruction);
+            REQUIRE(id.has_value());
+            return *id;
+        }
+        auto id = mgr->submit_bound("guardian.hr." + std::to_string(++n), submitter, "scope",
+                                    ApprovalOrigin::kGuardianDeploy,
+                                    BoundRequest{kRequest, std::move(excluded)});
+        REQUIRE(id.has_value());
+        return *id;
+    }
+    void map(const std::string& principal, const std::string& person) {
+        REQUIRE(people->set_person(principal, person, admin_template()).has_value());
+    }
+    std::string scim_id(const std::string& user) {
+        auto r = scim->create_resource(user);
+        REQUIRE(r.has_value());
+        return r->scim_id;
+    }
+    std::unique_ptr<httplib::Response> decide(const std::string& verb, const std::string& ticket,
+                                              const auth::Session& as) {
+        session = as;
+        return sink.Post("/api/approvals/" + ticket + "/" + verb, "{}");
+    }
+    std::string status_of(const std::string& ticket) {
+        auto row = mgr->get(ticket);
+        REQUIRE(row.has_value());
+        return row->status;
+    }
+};
+
+std::string error_of(const std::unique_ptr<httplib::Response>& r) {
+    const auto j = nlohmann::json::parse(r->body, nullptr, false);
+    if (j.is_object() && j.contains("error")) {
+        if (j["error"].is_string())
+            return j["error"].get<std::string>();
+        if (j["error"].is_object() && j["error"].contains("message"))
+            return j["error"]["message"].get<std::string>();
+    }
+    return r->body;
+}
+
+constexpr const char* kSelfMessage = "reviewer cannot be the same as the submitter";
+
+} // namespace
+
+TEST_CASE("human root routes: a second LOCAL account of the submitter's person cannot approve "
+          "or reject; an unmapped account can",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    fx.map("alice", "p-alice");
+    fx.map("alice-admin", "p-alice");
+    const auto id = fx.submit("alice");
+    for (const char* verb : {"approve", "reject"}) {
+        INFO(verb);
+        auto r = fx.decide(verb, id, session_of("alice-admin", "local"));
+        REQUIRE(r);
+        CHECK(r->status == 400);
+        CHECK(error_of(r) == kSelfMessage);
+    }
+    CHECK(fx.status_of(id) == "pending");
+    // The same name stays refused whatever the mapping says.
+    auto self = fx.decide("approve", id, session_of("alice", "local"));
+    REQUIRE(self);
+    CHECK(error_of(self) == kSelfMessage);
+    // Another person approves.
+    auto ok = fx.decide("approve", id, session_of("bob", "local"));
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    CHECK(fx.status_of(id) == "approved");
+}
+
+TEST_CASE("human root routes: an OIDC account LINKED by SCIM to the submitter's person cannot "
+          "approve",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    const auto carol = fx.scim_id("carol");
+    REQUIRE(fx.scim->upsert_link("https://idp.example", "carol-sub", carol));
+    // The local account is hand-mapped to the SCIM person id the link yields.
+    fx.map("carol", scim_person_id(carol));
+    const auto id = fx.submit("carol");
+    auto r = fx.decide("approve", id, session_of("oidc:https://idp.example#carol-sub", "oidc"));
+    REQUIRE(r);
+    CHECK(r->status == 400);
+    CHECK(error_of(r) == kSelfMessage);
+    CHECK(fx.status_of(id) == "pending");
+
+    // Relinking the identity to another person lifts the refusal.
+    const auto dave = fx.scim_id("dave");
+    REQUIRE(fx.scim->upsert_link("https://idp.example", "carol-sub", dave));
+    auto ok = fx.decide("approve", id, session_of("oidc:https://idp.example#carol-sub", "oidc"));
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+}
+
+TEST_CASE("human root routes: a HAND-MAPPED OIDC account of the submitter's person cannot approve",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    fx.map("erin", "p-erin");
+    fx.map("oidc:https://idp.example#erin", "p-erin");
+    const auto id = fx.submit("oidc:https://idp.example#erin");
+    auto r = fx.decide("approve", id, session_of("erin", "local"));
+    REQUIRE(r);
+    CHECK(r->status == 400);
+    CHECK(error_of(r) == kSelfMessage);
+    CHECK(fx.status_of(id) == "pending");
+}
+
+TEST_CASE("human root routes: a SAML account linked to the submitter's person cannot approve",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    const auto frank = fx.scim_id("frank");
+    REQUIRE(fx.scim->upsert_saml_link("urn:idp:x", "frank@example.com", frank));
+    fx.map("frank", scim_person_id(frank));
+    const auto id = fx.submit("frank");
+    // The production approver MFA gate refuses a SAML session by class (saml_mfa_unsupported);
+    // stubbed here, so the store's own person check is what refuses.
+    auto r = fx.decide("approve", id, session_of("saml:urn:idp:x#frank@example.com", "saml"));
+    REQUIRE(r);
+    CHECK(r->status == 400);
+    CHECK(error_of(r) == kSelfMessage);
+    CHECK(fx.status_of(id) == "pending");
+}
+
+TEST_CASE("human root routes: a token or engine session is refused by class before the store",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    fx.map("gina", "p-gina");
+    const auto id = fx.submit("gina");
+    // A token session carries its owning account's name; refused as non-interactive.
+    for (const char* source : {"api_token", "mcp_token"}) {
+        INFO(source);
+        auto r = fx.decide("approve", id, session_of("gina", source));
+        REQUIRE(r);
+        CHECK(r->status == 403);
+    }
+    auto e = fx.decide("approve", id, session_of("engine:planner", "engine_token", "engine"));
+    REQUIRE(e);
+    CHECK(e->status == 403);
+    CHECK(fx.status_of(id) == "pending");
+}
+
+TEST_CASE("human root routes: an excluded root's second account cannot approve, and may reject",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    fx.map("hana", "p-hana");
+    fx.map("oidc:https://idp#hana", "p-hana");
+    const auto id = fx.submit("ivan", {"hana"});
+    auto r = fx.decide("approve", id, session_of("oidc:https://idp#hana", "oidc"));
+    REQUIRE(r);
+    CHECK(r->status == 400);
+    CHECK(error_of(r) == kExcludedReviewerMessage);
+    CHECK(fx.status_of(id) == "pending");
+    auto rej = fx.decide("reject", id, session_of("oidc:https://idp#hana", "oidc"));
+    REQUIRE(rej);
+    CHECK(rej->status == 200);
+    CHECK(fx.status_of(id) == "rejected");
+}
+
+TEST_CASE("human root routes: an unreadable mapping refuses the review with a retryable 503",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    const auto id = fx.submit("judy");
+    exec(fx.mgr.pool(), "ALTER TABLE account_person_store.principal_version RENAME TO pv_gone");
+    for (const char* verb : {"approve", "reject"}) {
+        INFO(verb);
+        auto r = fx.decide(verb, id, session_of("kim", "local"));
+        REQUIRE(r);
+        CHECK(r->status == 503);
+        CHECK(error_of(r) == kPersonMappingUnreadableMessage);
+    }
+    CHECK(fx.status_of(id) == "pending");
+    exec(fx.mgr.pool(), "ALTER TABLE account_person_store.pv_gone RENAME TO principal_version");
+    auto ok = fx.decide("approve", id, session_of("kim", "local"));
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+}
+
+TEST_CASE("human root routes: redemption re-checks the mapping on both read paths",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    const auto id = fx.submit("leo");
+    auto ok = fx.decide("approve", id, session_of("mia", "local"));
+    REQUIRE(ok);
+    REQUIRE(ok->status == 200);
+    // After approval, an administrator maps the reviewer and the submitter to one person: the
+    // ticket is no longer the work of two people and must not redeem.
+    fx.map("leo", "p-one");
+    fx.map("mia", "p-one");
+
+    auto pooled = fx.mgr->consume_ticket(id, "leo", ApprovalOrigin::kInstruction, {});
+    REQUIRE_FALSE(pooled.has_value());
+    CHECK(pooled.error().kind == ConsumeFailure::kForeignOrigin);
+
+    // The held path on a SIZE-1 pool: the mapping must be read on the caller's connection (a
+    // second lease would time out and read as unresolved, a store error, not this refusal).
+    pg::PgPool one{{.conninfo = fx.mgr.dsn(), .size = 1}};
+    ApprovalManager m1{one};
+    REQUIRE(m1.is_open());
+    AccountPersonStore p1{one, &*fx.audit};
+    REQUIRE(p1.is_open());
+    m1.set_human_root_resolver(&p1);
+    std::optional<ConsumeError> held_error;
+    (void)one.with_txn_for(std::chrono::seconds(5), [&](PGconn* c) {
+        auto r = m1.consume_ticket(c, id, "leo", ApprovalOrigin::kInstruction, {});
+        if (!r)
+            held_error = r.error();
+        return false;
+    });
+    REQUIRE(held_error.has_value());
+    CHECK(held_error->kind == ConsumeFailure::kForeignOrigin);
+
+    // Clearing the mapping restores the ticket.
+    REQUIRE(fx.people->clear_person("mia", admin_template()).has_value());
+    CHECK(fx.mgr->consume_ticket(id, "leo", ApprovalOrigin::kInstruction, {}).has_value());
+}

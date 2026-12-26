@@ -416,18 +416,23 @@ bool bound_request_is_readable(std::string_view text) {
 
 namespace {
 
-// THE four-eyes root comparison (#6062): the submitter check and the excluded-root
-// check in set_review_status both go through here, so "is this reviewer the same human
-// as that principal" has one definition. At this layer a root IS the principal name -
-// the approve routes admit only interactive human sessions (approver_assurance.hpp),
-// for which the session username is the human, and ADR-0033 section 7's resolution
-// table (token -> owner, engine -> owner, run -> admitting operator) is applied by the
-// CALLER that builds `excluded_roots` and picks the reviewer, not guessed at here.
-// Byte-for-byte: account names are case-sensitive keys in the auth store, and folding
-// case here would equate two distinct accounts. Deliberately NOT a normalising
-// compare - a fold that is wrong in the permissive direction would let a designer
-// approve their own effect.
-bool same_human_root(const std::string& a, const std::string& b) { return a == b; }
+// THE four-eyes root comparison (#6062, four-eyes P3): the submitter check and the
+// excluded-root check in set_review_status, and the redemption re-check, all decide through
+// `review_roots` below, so "is this reviewer the same human as that principal" has one
+// definition: match_review_roots (human_root.hpp) over roots resolved by the manager's
+// HumanRootResolver in ONE read. Two accounts the account-to-person mapping places on one
+// person are one human; an unmapped account is only itself, compared byte-for-byte (account
+// names are case-sensitive keys, and folding case would equate two accounts); a mapping that
+// could not be read is kUnknown, which every caller here refuses on, never "different". The
+// approve routes admit only interactive human sessions (approver_assurance.hpp), and ADR-0033
+// section 7's resolution table (token -> owner, engine -> owner, run -> admitting operator) is
+// applied by the CALLER that builds `excluded_roots` and picks the reviewer, not guessed at here.
+ReviewRootMatch review_roots(const HumanRootResolver& resolver, pg_conn* held,
+                             const std::string& reviewer, const std::string& submitter,
+                             const std::vector<std::string>& excluded_roots) {
+    const auto names = review_names(reviewer, submitter, excluded_roots);
+    return match_review_roots(resolver.resolve_on(held, names), names.size());
+}
 
 // Why an APPROVED ticket must not be redeemed even though its row says "approved"
 // (#6062): the approval is only worth what produced it. approve() refuses the
@@ -470,17 +475,28 @@ std::optional<IntegrityFault> request_binding_fault(const std::string& request_j
     return std::nullopt;
 }
 
-std::optional<IntegrityFault> approval_integrity_fault(const Approval& a) {
+// `held`: the caller's connection on the held redemption path (the mapping rows are read
+// on it, locked FOR SHARE after the approval row, so no second lease is taken), or null on the
+// pooled path, which holds no lease at this point.
+std::optional<IntegrityFault> approval_integrity_fault(const Approval& a,
+                                                       const HumanRootResolver& resolver,
+                                                       pg_conn* held) {
     // approve() always records its reviewer (it refuses an empty one), so an approved
     // ticket with none was not produced by it: set by hand, an old build, or a restore.
     if (a.reviewed_by.empty())
         return IntegrityFault{"approved with no recorded reviewer"};
     if (a.excluded_roots_unreadable)
         return IntegrityFault{"excluded_roots column unreadable"};
-    if (same_human_root(a.reviewed_by, a.submitted_by))
+    const auto match = review_roots(resolver, held, a.reviewed_by, a.submitted_by,
+                                    a.excluded_roots);
+    if (match.submitter == RootMatch::kSame)
         return IntegrityFault{"reviewer is the submitter"};
-    if (reviewer_is_excluded(a.reviewed_by, a.excluded_roots))
+    if (match.excluded == RootMatch::kSame)
         return IntegrityFault{"reviewer is an excluded root"};
+    // A mapping that could not be read decided nothing: refused as a store error, like a
+    // digest that could not be computed, never redeemed.
+    if (match.submitter == RootMatch::kUnknown || match.excluded == RootMatch::kUnknown)
+        return IntegrityFault{"person mapping could not be read", /*unevaluated=*/true};
     // A row of an origin whose mint always freezes a request but which has none: submit_bound
     // cannot have produced it (an unbound submit() refuses such an origin), so it was set by
     // hand, an old build or a restore, and an empty request with an empty digest would
@@ -673,10 +689,12 @@ const std::vector<pg::PgMigration>& migrations() {
 
 } // namespace
 
-bool reviewer_is_excluded(const std::string& reviewer,
-                          const std::vector<std::string>& excluded_roots) {
-    return std::any_of(excluded_roots.begin(), excluded_roots.end(),
-                       [&](const std::string& root) { return same_human_root(reviewer, root); });
+RootMatch reviewer_is_excluded(const HumanRootResolver& resolver, const std::string& reviewer,
+                               const std::vector<std::string>& excluded_roots) {
+    if (excluded_roots.empty())
+        return RootMatch::kDifferent;
+    // The submitter slot is the reviewer itself, so only the excluded answer is read.
+    return review_roots(resolver, /*held=*/nullptr, reviewer, reviewer, excluded_roots).excluded;
 }
 
 bool approval_state_is_approvable(const Approval& a) {
@@ -1436,7 +1454,7 @@ ApprovalManager::consume_core(PGconn* held, const std::string& id, const std::st
     const auto integrity_refusal = [&](const Approval& a) -> std::optional<ConsumeError> {
         if (a.status != "approved" || a.consumed_at != 0)
             return std::nullopt;
-        const auto fault = approval_integrity_fault(a);
+        const auto fault = approval_integrity_fault(a, *human_root_resolver_, held);
         if (!fault)
             return std::nullopt;
         // A caller retries a refused ticket, so the line is throttled per ticket (one error per
@@ -1910,7 +1928,14 @@ std::expected<void, std::string> ApprovalManager::set_review_status(const std::s
 
     // Fetch the current approval to validate state (a friendly error
     // message only — the real TOCTOU guard is the UPDATE's own
-    // WHERE status='pending' below, not this read).
+    // WHERE status='pending' below, not this read). The person mapping is read after it, on
+    // its own lease, and is not held to the UPDATE: making the decision and the write one
+    // transaction is the plan's P5, not this change.
+    std::string current_status;
+    std::string submitted_by;
+    std::string excluded_column;
+    std::string request_json;
+    std::string request_digest;
     {
         auto lease = pool_.try_acquire_for(kReadTimeout);
         if (!lease)
@@ -1935,47 +1960,74 @@ std::expected<void, std::string> ApprovalManager::set_review_status(const std::s
         if (PQntuples(sel.get()) == 0)
             return std::unexpected("approval not found: " + id);
 
-        auto current_status = col_str(sel.get(), 0, 0);
-        auto submitted_by = col_str(sel.get(), 0, 1);
+        current_status = col_str(sel.get(), 0, 0);
+        submitted_by = col_str(sel.get(), 0, 1);
+        excluded_column = col_str(sel.get(), 0, 2);
+        request_json = col_str(sel.get(), 0, 3);
+        request_digest = col_str(sel.get(), 0, 4);
+    } // the read's lease is released here: the mapping read below takes its own (four-eyes P3)
 
-        // Cannot review an already-reviewed approval
-        if (current_status != "pending")
-            return std::unexpected("approval already reviewed (status: " + current_status + ")");
+    // Cannot review an already-reviewed approval
+    if (current_status != "pending")
+        return std::unexpected("approval already reviewed (status: " + current_status + ")");
 
-        // Ownership rule: reviewer must not be the submitter
-        if (same_human_root(reviewer, submitted_by))
-            return std::unexpected("reviewer cannot be the same as the submitter");
+    // Excluded roots (#6062): the people who designed the effect cannot approve it.
+    // APPROVE only. A non-submitter excluded root may still REJECT: rejecting
+    // grants nothing, so there is nothing to bar, and it is the way a designer
+    // withdraws a request they no longer want (the dashboard offers it too). The
+    // SUBMITTER is barred from both verbs by the check below, so a submitter cannot
+    // withdraw through this store at all - this exemption does not reach them.
+    // Fail CLOSED on an unreadable column: an unparseable list must not read as
+    // "nobody is excluded".
+    std::vector<std::string> excluded;
+    bool excluded_unreadable = false;
+    if (status == "approved") {
+        if (auto roots = decode_excluded_roots(excluded_column))
+            excluded = std::move(*roots);
+        else
+            excluded_unreadable = true;
+    }
 
-        // Excluded roots (#6062): the people who designed the effect cannot approve it.
-        // APPROVE only. A non-submitter excluded root may still REJECT: rejecting
-        // grants nothing, so there is nothing to bar, and it is the way a designer
-        // withdraws a request they no longer want (the dashboard offers it too). The
-        // SUBMITTER is barred from both verbs by the check above, so a submitter cannot
-        // withdraw through this store at all - this exemption does not reach them.
-        // Fail CLOSED on an unreadable column: an unparseable list must not read as
-        // "nobody is excluded".
-        if (status == "approved") {
-            const auto roots = decode_excluded_roots(col_str(sel.get(), 0, 2));
-            if (!roots) {
-                spdlog::error("ApprovalManager::set_review_status: excluded_roots of {} is "
-                              "unreadable; refusing the approval",
-                              redact_id(id));
-                return std::unexpected(std::string{kExcludedRootsUnreadableMessage});
-            }
-            if (reviewer_is_excluded(reviewer, *roots))
-                return std::unexpected(std::string{kExcludedReviewerMessage});
-            // A bound request the reviewer could not have read, or that no longer
-            // hashes to its digest, cannot be approved - "approve exactly what you saw"
-            // is only true if what is stored is what can be shown. Reject stays open: it
-            // grants nothing, and it is the only way to clear such a row from the queue.
-            if (const auto fault = request_binding_fault(col_str(sel.get(), 0, 3),
-                                                         col_str(sel.get(), 0, 4),
-                                                         /*require_readable=*/true)) {
-                spdlog::error("ApprovalManager::set_review_status: the bound request of {} "
-                              "failed its check ({}); refusing the approval",
-                              redact_id(id), fault->cause);
-                return std::unexpected(std::string{kBoundRequestUnreadableMessage});
-            }
+    // Ownership rule (and, for approve, the excluded roots), decided by one mapping read of the
+    // reviewer, the submitter and every excluded root (four-eyes P3: two accounts mapped to one
+    // person are one human). A mapping that could not be read refuses either verb: whether the
+    // reviewer is the submitter is then unknown, and the submitter may not reject.
+    const auto match = review_roots(*human_root_resolver_, /*held=*/nullptr, reviewer,
+                                    submitted_by, excluded);
+    if (match.submitter == RootMatch::kSame)
+        return std::unexpected("reviewer cannot be the same as the submitter");
+    if (match.submitter == RootMatch::kUnknown) {
+        spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} could not "
+                     "be read; refusing the review",
+                     redact_id(id));
+        return std::unexpected(std::string{kPersonMappingUnreadableMessage});
+    }
+
+    if (status == "approved") {
+        if (excluded_unreadable) {
+            spdlog::error("ApprovalManager::set_review_status: excluded_roots of {} is "
+                          "unreadable; refusing the approval",
+                          redact_id(id));
+            return std::unexpected(std::string{kExcludedRootsUnreadableMessage});
+        }
+        if (match.excluded == RootMatch::kSame)
+            return std::unexpected(std::string{kExcludedReviewerMessage});
+        if (match.excluded == RootMatch::kUnknown) {
+            spdlog::warn("ApprovalManager::set_review_status: the person mapping of an "
+                         "excluded root of {} could not be read; refusing the approval",
+                         redact_id(id));
+            return std::unexpected(std::string{kPersonMappingUnreadableMessage});
+        }
+        // A bound request the reviewer could not have read, or that no longer
+        // hashes to its digest, cannot be approved - "approve exactly what you saw"
+        // is only true if what is stored is what can be shown. Reject stays open: it
+        // grants nothing, and it is the only way to clear such a row from the queue.
+        if (const auto fault = request_binding_fault(request_json, request_digest,
+                                                     /*require_readable=*/true)) {
+            spdlog::error("ApprovalManager::set_review_status: the bound request of {} "
+                          "failed its check ({}); refusing the approval",
+                          redact_id(id), fault->cause);
+            return std::unexpected(std::string{kBoundRequestUnreadableMessage});
         }
     }
 

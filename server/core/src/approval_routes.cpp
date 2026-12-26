@@ -392,6 +392,23 @@ void handle_review(const Deps& deps, const httplib::Request& req, httplib::Respo
     auto result = is_approve ? deps.approval_manager->approve(id, reviewer, comment)
                              : deps.approval_manager->reject(id, reviewer, comment);
     if (!result) {
+        // Four-eyes P3: an unreadable person mapping decided nothing, so it is a retryable 503
+        // (and a denied row), never the 400 of a decision the store made.
+        if (result.error() == kPersonMappingUnreadableMessage) {
+            res.status = 503;
+            (void)deps.audit_fn(req, audit_action, "denied", "approval", audit_id,
+                                "person_mapping_unreadable");
+            spdlog::warn("approval {} refused: id={} reviewer={} reason=person_mapping_unreadable",
+                         verb, audit_id, log_safe(reviewer));
+            nlohmann::json trigger = {
+                {"showToast", {{"message", result.error()}, {"level", "error"}}}};
+            res.set_header("HX-Trigger",
+                           trigger.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+            write_a4(res, 503, result.error(),
+                     "retry the request; the approval ticket is unchanged and still pending",
+                     /*retry_after_ms=*/5000);
+            return;
+        }
         write_denied(result.error(), result.error());
         return;
     }
