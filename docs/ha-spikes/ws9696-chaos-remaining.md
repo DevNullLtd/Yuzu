@@ -17,7 +17,7 @@ numbers they are. Mapping onto the old numbering is the project lead's to confir
 | Scenario (this record) | Run |
 |---|---|
 | Cooldown: does the 60 s full-replay cooldown hold a second replay? | run |
-| Degraded read: Postgres unreachable from both replicas, with and without one unknown session | run |
+| Degraded read: Postgres unreachable from both replicas, with and without a route row deleted by the harness | run |
 | Back-to-back server restarts at three gaps | run |
 | CH-2 at scale (4096 sessions on a gateway; this rig has about 33) | **not run** |
 | A stale verdict interleaving with `ProxyRegister` (the verdict-to-pop window is milliseconds [inferred], not measured) | **not run**, not constructed |
@@ -36,7 +36,7 @@ numbers they are. Mapping onto the old numbering is the project lead's to confir
   starts a full replay when `Unknown>0` and (the list was truncated, or `Batch>0` and `Unknown*2>=Batch` and
   `Unknown>=verdict_floor`) and the 60 s cooldown, measured from the end of the last full replay, has passed.
   The floor is `max(1, min(16, Agents div 64))`, so 1 here.
-- **Reading the counter [measured].** `yuzu_gw_registration_replay_triggered_total{trigger="server_lost_state"}`
+- **Reading the counter [code].** `yuzu_gw_registration_replay_triggered_total{trigger="server_lost_state"}`
   is a full replay (every agent the node holds). `trigger="heartbeat"` replays only the sessions a verdict
   listed and is NOT a full replay. After a server restart the all-triggers total rose by 147 to 267 per round while
   `server_lost_state` rose by 0, because the increase is almost all `heartbeat`; read the per-label counter,
@@ -46,54 +46,69 @@ numbers they are. Mapping onto the old numbering is the project lead's to confir
 
 Method: delete every live route row of the agents gateway-1 holds, so every session it holds is unknown (this
 makes the evidence test pass on purpose, so only the cooldown can hold a replay back), wait for the first full
-replay, delete them again at a
-chosen nominal gap, then record whether a second full replay started. The gap is measured from the first
-replay's end to about 2 s resolution, so the harness records the measured gap and bins on it, not on the
-nominal one.
+replay, delete them again at a chosen nominal gap, then record whether a second full replay started. The
+harness records `measured_gap`: the time from the first replay's end until it SAW the outcome (the counter rose,
+or the rows were back), not the time of the second drop, and it bins on that. It is measured to about 2 s of
+polling, and the values are not spread over the four nominal gaps: they cluster at 35 to 52 s (every nominal 5
+and 20 s trial, and one 50 s trial) and at 60 to 62 s (every 35 s trial and the other 50 s trials), consistent
+with a replay being decided on the 30 s heartbeat verdict [inferred, not verified]. So the four nominal gaps are
+not four test points, and binning fires by the time they were seen makes "fires sit at 60 s or more"
+partly circular.
 
 | Result [measured] | Count |
 |---|---|
 | Trials started | 16 |
 | First replay fired (trial valid) | 15 |
 | First replay did not fire (trial 13, voided) | 1 |
-| Second drop at a measured gap under 60 s: cooldown held | **7 of 7**, 0 fired |
-| Second drop at a measured gap of 60 s or more: fired | **7 of 8**; 1 held |
+| Second drop at a measured gap under 60 s: no second full replay | **7 of 7**, 0 fired |
+| Second drop at a measured gap of 60 s or more: a second full replay | **8 of 8** fired (trial 12 was recorded "hold" and fired, see below) |
 
-A "held" outcome means the rows came back, and no second full replay had been seen by then; the harness did not
-re-read the counter afterwards, so a replay deferred past that point would not show. The seven fires at nominal
-gaps of 35 and 50 s all sit at a measured 60 to 62 s, which is consistent with a replay held back until the
-cooldown expired [inferred], and 6 of the 8 trials in that bin measured exactly 60 s, so "a measured 60 s" is
-weak evidence about the true gap (the measurement can err in either direction). Of the 16 trials, 15 were valid
-and 1 void; "harness failures: 0" does not count void trials.
+The harness classified trial 12 as a hold; that was wrong. The run's own counters show gateway-1's
+`server_lost_state` went 83 to 85 across trial 12 (two full replays, the first and the second), the same as in
+every trial recorded as a fire, and the one-per-trial rises of the seven holds (68, 69, 73, 74, 80, 81, 86). The
+harness reads the counter, then the rows, and the second replay landed between the two reads. The run's printed
+summary (7 held at 60 s or more, 1 hold) is therefore wrong on that point and is corrected here; the run files
+are not edited. Trial 13's void follows from it: its first drop came about 10 s after trial 12's unrecorded
+second replay, inside the cooldown of that replay, so its first drop started no full replay: a void of the series' own
+making, not an unexplained one, and not counted in either row of the table. For the seven true holds the counter at the end of the trial equals the counter at the start of
+the next, so a replay deferred past the harness's reading did not occur in them.
 
-The one hold at a measured 60 s (trial 12) is not a cooldown result: the evidence was that every session was
-unknown, so it says nothing about the cooldown. 0 of 7 is a bound, not a rate. An earlier, invalid run had one
-fire at a measured 59 s; the valid run did not reproduce it, and the gap's 2 s resolution means a gap labelled
-59 s may have been 60 s or more.
+0 of 7 is a bound, not a rate. Two earlier, invalid runs each had one fire at a measured 59 s (`chaos-cooldown-090811`
+trial 7 and `chaos-cooldown-170443` trial 8); the valid run did not reproduce it, and with this measurement a gap
+labelled 59 s may have been 60 s or more.
 
 Rig note: this run was made with the Postgres default `max_connections=100`.
 
 ## Degraded read
 
 Method: reject, with a TCP reset, both replicas' connections to Postgres for 40 s, six windows per arm, 70 s
-apart. Arm A has no unknown session. Arm B deletes one live route row before the fault. A window counts as
+apart. Arm A deletes no route row. Arm B deletes one live route row before the fault. A window counts as
 proven degraded only if both `yuzu_server_gateway_route_write_failed_total{op="session_lookup"}` and
 `yuzu_server_gateway_batch_heartbeat_duration_seconds_count{outcome="degraded"}` advanced.
 
 | Result [measured] | Arm A | Arm B |
 |---|---|---|
 | Windows proven degraded | 6 of 6 | 6 of 6 |
-| Windows with a full replay (`server_lost_state`) | 0 of 6 | 1 of 6 (window 5) |
+| Full replay (`server_lost_state`, gateway-1) inside the window, as the harness recorded it | 0 of 6 | 1 of 6 (window 5) |
+| Full replay on gateway-1 between this window's snapshot and the next window's | 0 of 6 | 5 of 5 windows with a next snapshot (B1 to B5); B6's next snapshot is another run's, 97 to 98 |
 | Deleted row replayed after the fault was undone | n/a | 6 of 6, in 5 to 27 s |
 
 Per-window failed lookups were 84 to 93 and degraded batches 84 to 93.
 
-Window B5: `server_lost_state` rose from 96 to 97 on gateway-1 only (gateway-2 and gateway-3 did not move).
-Gateway-1 is the gateway holding the deleted row's agent, and the unknown session was present in that window,
-so a full replay there may be the rule working as written. It happened in 1 of 6 arm-B windows and in none of
-the other five, and **the reason it fired in this window and not the others is not established**: the logs
-were not read for the batch size, and this record does not claim a mechanism. It also had the slowest
-restoration of the deleted row (27 s). Arm A, which has no unknown session, had none.
+**The harness's "1 of 6" is a measurement artefact and is corrected here.** Its per-window snapshot is taken
+when the deleted row is back (5 to 27 s after the fault is undone), and in five of the six windows the full
+replay had not yet happened. Gateway-1's `server_lost_state` was flat at 92 through all of arm A (and into the
+first arm-B snapshot), then rose by one after every arm-B window: 92 to 93, 93 to 94, 94 to 95, 95 to 96 between
+windows, 96 to 97 inside window 5 (the one with the slowest restoration, 27 s), and 97 to 98 by the next run's
+first snapshot, which also spans that run's closing probe. So a full replay on the holding gateway followed one
+deleted route row plus a 40 s degraded window in 5 of 6 windows for certain and probably all 6; gateway-2 and
+gateway-3 did not move. **The mechanism is not established.** One unknown session among the 33 or so agents the gateway holds does
+not satisfy `Unknown*2>=Batch` [code], so the rule as read would need a small batch or a truncated list, and
+neither was checked; the gateway logs were not read. Arm A (no row deleted by the harness) had none, and an
+earlier invalid run (`chaos-degraded-read-101744`) did not show it for B1 and B2, so it is not universal. This is
+the same gap as #5649's open question and is not a result about what a production fault does. Arm A is "no row
+deleted by the harness", not "no unknown session": the `heartbeat` label rose in every arm-A window, as it does
+at rest.
 
 Rig note: this run was made after `max_connections` was raised to 300 (see Confounds).
 
@@ -107,15 +122,15 @@ timed column below measures).
 
 | Gap | Rounds | Rounds with a full replay | Seconds from the first restart until the REST API answers again after the second (`seconds_to_all_registered` in the CSV) |
 |---|---|---|---|
-| 20 s | 3 | 0 | 30, 31, 31 |
-| 45 s | 3 | 0 | 55, 56, 56 |
+| 20 s | 3 | 0 | 31, 30, 31 |
+| 45 s | 3 | 0 | 56, 55, 56 |
 | 75 s | 3 | 0 | 86, 86, 86 |
 
 The last column is REST login latency after the second restart, not a recovery time and not an agent
 re-registration time.
 
 [measured] 0 of 9 rounds had a full replay. 0 of 9 is a bound, not a rate. The all-triggers count per round was
-147 to 267, and the per-label breakdown of round 20-1 shows it is the `heartbeat` label (about 50 per gateway),
+147 to 267 (a floor: the counter kept rising after the snapshot), and the per-label breakdown of round 20-1 shows it is the `heartbeat` label (about 50 per gateway),
 with `server_lost_state` flat. The other rounds' breakdowns were not each read; the `server_lost_state` delta
 column is 0 in all nine.
 
@@ -135,6 +150,12 @@ Found in review and not fixed here; this is a lab harness run by hand, one run a
   cause. No window here had zero deltas, so none was voided.
 - **"Held" in the cooldown means the rows came back.** Lease renewal could in principle restore rows without a
   replay, and an absent queue-depth metric reads as idle, which would shorten the measured gap.
+- **"Harness failures: 0" is not "every outcome read correctly".** The cooldown reads the counter and then the
+  rows, so a replay landing between the two is recorded as a hold (trial 12), and the degraded-read snapshot is
+  taken when the row is back, before a later full replay. Neither raises a harness failure. A fix would re-read
+  the counter after declaring a hold, and take the degraded-read delta from one window's start to the next.
+  Neither is done here and no run was repeated; the corrections above come from reading the runs' own counter
+  snapshots.
 - **Order of the end-of-run markers.** The `INVALID` marker is removed before `COMPLETE` is written, so a kill
   in between leaves neither.
 
@@ -176,9 +197,11 @@ Found in review and not fixed here; this is a lab harness run by hand, one run a
 ## What this does and does not show
 
 - **[measured]** On this rig, a second full replay inside the 60 s cooldown did not start in 7 trials, and
-  started in 7 of 8 trials past it. That is consistent with the rule, at a count too small to call a rate.
-- **[measured]** Two replicas losing Postgres for 40 s did not start a full replay in 6 of 6 windows with no
-  unknown session, and did in 1 of 6 with one; every window was proven degraded.
+  started in 8 of 8 trials past it. That is consistent with the rule, at a count too small to call a rate.
+- **[measured]** Two replicas losing Postgres for 40 s, with no route row deleted by the harness, was followed by
+  no full replay in 6 of 6 windows; with one row deleted it was followed by a full replay on the holding gateway
+  in 5 of 6 windows for certain and probably 6 of 6 (mechanism not established, see Degraded read); every
+  window was proven degraded.
 - **[measured]** Restarting both replicas together, twice, 20, 45 and 75 s apart started no full replay in 9 of 9 rounds, and
   the REST API answered again after the second restart at 31, 56 and 86 s, each the gap plus about 11 s. That
   column is NOT a measure of agents re-registering: the route directory stays in Postgres across a server
