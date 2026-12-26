@@ -29,11 +29,13 @@ administrator, so it must not let the server be pointed at internal addresses.
 2. **Posture: authoritative and fail-closed.** A migration, registration or codec initialisation
    failure refuses the server start. A read that fails is an error, never "not found" or an empty
    list. Reads use a 2 s bounded acquire and writes 4 s.
-3. **Secrets.** Its own `SecretCodec` over the shared key provider; the column
-   `connection.credential` is registered before `init()`, the id is allocated before sealing, a
-   failed seal writes nothing, and the codec is enrolled in KEK rotate, re-wrap, status and the
-   decrypt-failure metric. `auth_scheme` is the flag independent of the column (a CHECK ties
-   them).
+3. **Secrets.** Its own `SecretCodec` over the shared key provider; two columns are registered
+   before `init()`, `connection.credential` and `connection.next_credential` (decision 11), the id
+   is allocated before sealing, a failed seal writes nothing, and the codec is enrolled in KEK
+   rotate, re-wrap, status and the decrypt-failure metric. A registration that fails keeps the
+   store closed. `auth_scheme` is the flag independent of `credential` and `next_staged_at` the
+   flag independent of `next_credential` (a CHECK ties each pair). The store holds at most 1000
+   connections, so the second column adds a small, bounded scan to a re-wrap.
 4. **The credential is sealed with its destination.** The sealed plaintext is a version byte then
    length-prefixed bound fields, then user and secret. Version 1 binds five fields (host, port,
    path prefix, scheme name, key header name); version 2, used by `oauth2_client_credentials`
@@ -68,12 +70,39 @@ administrator, so it must not let the server be pointed at internal addresses.
     would refuse creates that only take turns. Sealing before the transaction and sealing
     again after the commit was rejected: a lost commit reply, a crash or a failed second write left
     the row on the old key. This covers one server process.
+11. **A next credential can be staged beside the current one.** Schema version 4 adds
+    `connection.next_credential` (a `SecretCodec` envelope, never plaintext), `next_staged_at` and
+    `next_revision`, with CHECKs that tie the first two together and refuse a staged credential on
+    scheme `none`. The column is registered as a second column of the store's codec, so re-wrap
+    covers it and the codec's retire guard counts it; an unregistered column would leave a staged
+    credential on a key version that a retire could destroy. The staged plaintext has the layout
+    and destination binding of the current one, sealed under its own column's authenticated data,
+    so a blob cannot be moved between the columns: a promote opens it, checks the binding against
+    the row, validates it again and seals it as `credential`. `stage`, `promote` and `discard`
+    take the numbers the caller read (`revision`, `next_revision`) and compare those, not the
+    numbers of a fresh read; a stale number is `changed`. Staging and discarding do not move
+    `revision`, so no send is held, no OAuth token dropped and no preview made stale; a promote
+    and an update that drops a staged credential do. `next_revision` moves on every change of the
+    staged credential and never goes back. A promote overwrites the current credential in one
+    statement; the old value is not kept. Any failure to open or accept the staged credential at
+    promote is one answer, `next_unusable`, whatever the cause. A re-wrap skips a staged blob that is
+    malformed and stops on any other damage to it, as it does for `credential`; `stage` and `discard`
+    never open the blob, so either clears the damage. The three operations take the KEK operation
+    lock as decision 10 describes (discard seals nothing and does not). An update that keeps the
+    stored credential keeps the staged one, and an update that carries a credential, or moves the
+    connection to `none`, drops it and says so in its audit row. Stage, promote and discard are REST only, under
+    `OutboundConnection:Write` and MFA step-up, with no second approver and no expiry.
 
 ## Consequences
 
 - An operator changing a host must have the credential at hand.
 - A private or on-premises receiver cannot be a connection destination. A later decision would add
   an explicit approval, not loosen this tier.
+- The sealed old credential stays in dead row versions, the write-ahead log and database backups,
+  still sealed, until they are removed and for as long as its key version exists. Revoking it at
+  the vendor ends its use.
+- A server replica that has not seen a KEK rotation made through another can answer a staged
+  credential as unusable (the known gap tracked in #10580).
 - A network-specific NAT64 prefix inside `2000::/3` is not seen by the guard (accepted for now).
 - Nothing is enforced at send time by this change. The sender, when it arrives, must check the
   allowed list and the pause flag, compare the sealed destination with the row (auditing a

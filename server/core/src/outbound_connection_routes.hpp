@@ -1,8 +1,9 @@
 #pragma once
 
 /// @file outbound_connection_routes.hpp
-/// `/api/v1/outbound/connections` (PR 1.4): list, get, create, replace, delete, pause and resume
-/// of outbound connections, and the health read (`GET .../connections/health`: per-connection
+/// `/api/v1/outbound/connections`: list, get, create, replace, delete, pause and resume of outbound
+/// connections, `POST .../{id}/credential/{stage,promote,discard}` (load a next credential, make
+/// it the current one, drop it) and the health read (`GET .../connections/health`: per-connection
 /// queue depth, circuit state, paused flag and a derived health word). MCP has the reads only
 /// (mcp_tools_outbound.cpp). Parsing, views, the destination check and the error and audit text
 /// are outbound_connection_admin.hpp; the health view is outbound_connection_health.hpp.
@@ -17,12 +18,16 @@
 /// empty or failing `health_fn` answers 503.
 ///
 /// AUDIT: reads write no row. A mutation writes `outbound.connection.<create|update|delete|
-/// pause|resume>`: an `attempted` row first (no row, no change: 503), then the outcome row
+/// pause|resume>` or `outbound.connection.credential.<stage|promote|discard>`: an `attempted` row
+/// first (no row, no change: 503), then the outcome row
 /// (`success`, `denied` for a caller fault, `failure` otherwise). A request refused for its body,
 /// values, destination or id before that writes one `denied` or `failure` row; the permission,
 /// same-site and step-up gates write their own; a 413 and a store that is not open write none. A
 /// lost success row keeps the 2xx, sets
-/// `Sec-Audit-Failed` and `audit_persisted: false`.
+/// `Sec-Audit-Failed` and `audit_persisted: false`. The success row of a replace that dropped a
+/// staged credential ends with ` staged_credential=dropped`. A stage, promote or discard row names
+/// the connection, scheme, revision and next_revision, never a user name or secret; the body's
+/// numbers are the ones the store compares.
 ///
 /// Every response is `Cache-Control: no-store, private`. Errors are the A4 envelope.
 

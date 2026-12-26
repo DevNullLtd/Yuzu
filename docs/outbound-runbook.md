@@ -457,6 +457,40 @@ early) is dropped, and a request whose pack rule declares that `401` as `auth_fa
 after about a second with a new token. If the new token is refused too, the request waits 15 minutes
 as for any refused credential ([outbound sender](outbound-sender.md#a-rejected-token)).
 
+## A vendor secret is to be changed
+
+Change a connection's secret with a staged credential, not a replace, so no send waits for it. The
+calls are in the [user manual](user-manual/outbound-connections.md#rotating-a-credential) and the rules
+in [outbound connections](outbound-connections.md#credential-rotation). Steps:
+
+1. Create the new secret at the vendor and leave the old one valid. Read the connection and note
+   `revision` and `next_revision`.
+2. **Stage** the new secret. No send changes. If you stage the wrong one, stage again or **discard** it.
+3. **Promote** once the vendor accepts both secrets. A send on the wire finishes on the old secret; the next
+   send uses the new one. A send that read the connection just before the promote is held for 60 seconds
+   (`connection_changed`), not failed, and goes out on the new secret.
+4. Watch the first sends: `yuzu_server_outbound_retries_total{reason="auth_failed"}` and the connection's
+   requests. Only when they succeed, revoke the old secret at the vendor.
+
+What to expect and what to do when it goes wrong:
+
+| Situation | What happens | Do |
+|---|---|---|
+| The vendor already refused the old secret before the promote (no overlap) | requests that met the `401`, and those queued behind them, keep retry times up to 15 minutes out, and the leader holds the connection for as long; a promote releases neither | wait for the time to pass, or cancel a request that must not wait. A request still ends `expired` at its own expiry |
+| The wrong secret was promoted | the vendor's `401` holds the connection and its requests 15 minutes at a time | stage the right secret and promote it; requests held meanwhile follow the row above |
+| `409 next_unusable` on a promote | the staged credential is damaged, sealed for another destination, or fails the write rules | stage it again; the current credential is untouched. Another server replica that has not seen a KEK rotation can answer this for a healthy credential (tracked in #10580) |
+| `409 changed` | another call moved `revision` or `next_revision`, or a replace dropped the staged credential | read the connection and decide again |
+| `503` | a KEK rotation or re-wrap is running, or the store or the audit log is unavailable | retry |
+| A request in `needs_resolution` | a promote does not send it again; `send_again` makes a new wire key and still asks for the duplicate-risk confirmation | resolve it as usual ([How to decide](#how-to-decide-delivered-or-not-delivered)) |
+
+The old secret is not kept in the connection row after a promote. Keep it in your own vault until the first
+sends on the new one succeed: to go back, stage it and promote it. Dead row versions, the write-ahead log and
+database backups hold the old sealed value until they are removed and for as long as its key version exists.
+Revoking a client secret at the vendor may not revoke the tokens the vendor already issued. No definition
+looks a record up today; a lookup made after a credential change would not prove that a request was not applied if
+an empty answer came back, because the new credential may belong to a vendor account that cannot see the first
+account's records.
+
 ## Alerts and what to do
 
 These alerts are shipped in `docs/prometheus/yuzu-alerts.yml` (the group `yuzu-outbound`) and fire
@@ -719,8 +753,9 @@ when it began.
   `yuzu_server_outbound_credential_unavailable_total` and
   `yuzu_server_outbound_credential_binding_mismatch_total` tell which; the connection's own record
   tells which connection.
-- **Do.** Correct the credential on the connection, or the destination it is bound to. Held
-  requests are sent again when the hold ends or the credential opens, unless they expire first.
+- **Do.** Correct the credential on the connection, or the destination it is bound to. To change a
+  working secret without a gap, stage and promote it ([A vendor secret is to be changed](#a-vendor-secret-is-to-be-changed)).
+  Held requests are sent again when the hold ends or the credential opens, unless they expire first.
 
 ### Retention is not deleting
 

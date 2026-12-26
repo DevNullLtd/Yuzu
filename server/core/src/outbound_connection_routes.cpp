@@ -6,6 +6,7 @@
 
 #include <charconv>
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <optional>
 #include <string>
@@ -36,6 +37,9 @@ static_assert(resolve_body_cap("POST", "/api/v1/outbound/connections").max_body_
 static_assert(resolve_body_cap("PUT", "/api/v1/outbound/connections/1").max_body_bytes ==
                   ob::kConnectionBodyMaxBytes,
               "the PUT must resolve to the same row");
+static_assert(resolve_body_cap("POST", "/api/v1/outbound/connections/1/credential/stage")
+                      .max_body_bytes == ob::kConnectionBodyMaxBytes,
+              "the credential routes must resolve to the same row");
 
 constexpr std::int64_t kRetryAfterMs = 5000;
 const std::string kTargetType{ob::kConnectionTargetType};
@@ -51,6 +55,9 @@ constexpr Action kUpdate{"outbound.connection.update", "Write"};
 constexpr Action kDelete{"outbound.connection.delete", "Delete"};
 constexpr Action kPause{"outbound.connection.pause", "Write"};
 constexpr Action kResume{"outbound.connection.resume", "Write"};
+constexpr Action kStage{"outbound.connection.credential.stage", "Write"};
+constexpr Action kPromote{"outbound.connection.credential.promote", "Write"};
+constexpr Action kDiscard{"outbound.connection.credential.discard", "Write"};
 
 std::string ok_json(json data) {
     json out;
@@ -458,7 +465,11 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                      refuse_error(req, res, kUpdate, target, done.error(), body->spec.slug);
                      return;
                  }
-                 succeed(req, res, kUpdate, target, detail_text, 200, reread(current->id));
+                 // A replace that drops a staged credential says so on its success row.
+                 succeed(req, res, kUpdate, target,
+                         done->staged_dropped ? detail_text + std::string{ob::kStagedDroppedNote}
+                                              : detail_text,
+                         200, reread(current->id));
              });
 
     sink.Delete(R"(/api/v1/outbound/connections/([0-9]+))", [this, write_gate, store_ready,
@@ -515,6 +526,70 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         succeed(req, res, action, target, detail_text, 200, reread(current->id));
     };
 
+    // Stage, promote and discard differ in the body and in one store call. The numbers passed to
+    // the store are the BODY's, never those of the read made here: that read only names the
+    // connection in the audit row and judges a staged credential against the stored scheme, and
+    // the store compares the caller's numbers against the row it locks.
+    const auto credential_op = [this, target_of, refuse, refuse_error, succeed,
+                                reread](const httplib::Request& req, httplib::Response& res,
+                                        const Action& action, ob::CredentialOp op) {
+        const std::string raw = req.matches[1].str();
+        const std::string target = audit_target(raw);
+        if (req.body.size() > ob::kConnectionBodyMaxBytes) {
+            rest_error(res, 413, "request body too large");
+            return;
+        }
+        // Known residual, as for a create: `req.body` is the HTTP library's buffer and holds the
+        // plaintext credential of a stage until the request ends. parse_credential_body zeroes the
+        // parsed credential strings it builds.
+        auto parsed = ob::parse_credential_body(req.body, op);
+        if (!parsed) {
+            refuse(req, res, action, target, "bad_body", {}, 400, parsed.error().message, true,
+                   false, {});
+            return;
+        }
+        const auto current = target_of(req, res, action, raw);
+        if (!current)
+            return;
+        std::optional<ob::CredentialInput> credential;
+        if (parsed->credential) {
+            credential = parsed->credential->input();
+            if (const auto fault = ob::validate_credential(current->spec, credential)) {
+                refuse_error(req, res, action, target, *fault, current->spec.slug);
+                return;
+            }
+        }
+        const auto detail_text = ob::credential_audit_detail(
+            detail::ensure_correlation_id(res), current->spec,
+            op == ob::CredentialOp::Discard ? std::nullopt
+                                            : std::optional<std::int64_t>{parsed->revision},
+            parsed->next_revision);
+        if (!detail::audit_attempted(deps_.audit_fn, req, res, action.verb, kTargetType, target,
+                                     detail_text))
+            return;
+        const auto done = [&] {
+            switch (op) {
+            case ob::CredentialOp::Stage:
+                // parse_credential_body always reads a credential for a stage.
+                if (!credential)
+                    return ob::OutboundConnectionStore::Result<void>{
+                        std::unexpected(ob::ConnectionError::CredentialRequired)};
+                return deps_.store->stage(current->id, parsed->revision, parsed->next_revision,
+                                          *credential);
+            case ob::CredentialOp::Promote:
+                return deps_.store->promote(current->id, parsed->revision, parsed->next_revision);
+            case ob::CredentialOp::Discard:
+                break;
+            }
+            return deps_.store->discard(current->id, parsed->next_revision);
+        }();
+        if (!done) {
+            refuse_error(req, res, action, target, done.error(), current->spec.slug);
+            return;
+        }
+        succeed(req, res, action, target, detail_text, 200, reread(current->id));
+    };
+
     sink.Post(R"(/api/v1/outbound/connections/([0-9]+)/pause)",
               [this, write_gate, store_ready, set_flag](const httplib::Request& req,
                                                         httplib::Response& res) {
@@ -543,6 +618,51 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                   if (store_ready(res))
                       set_flag(req, res, kResume, false);
               });
+
+    // The next credential of a connection (stage, promote, discard). Each is a mutation under
+    // the same gates, with its step-up label written out at its own call.
+    sink.Post(R"(/api/v1/outbound/connections/([0-9]+)/credential/stage)",
+              [this, write_gate, store_ready, credential_op](const httplib::Request& req,
+                                                             httplib::Response& res) {
+                  const auto session =
+                      write_gate(req, res, kStage, audit_target(req.matches[1].str()));
+                  if (!session)
+                      return;
+                  if (deps_.step_up_fn &&
+                      !deps_.step_up_fn(req, res, *session,
+                                        "POST /api/v1/outbound/connections/{id}/credential/stage"))
+                      return;
+                  if (store_ready(res))
+                      credential_op(req, res, kStage, ob::CredentialOp::Stage);
+              });
+    sink.Post(
+        R"(/api/v1/outbound/connections/([0-9]+)/credential/promote)",
+        [this, write_gate, store_ready, credential_op](const httplib::Request& req,
+                                                       httplib::Response& res) {
+            const auto session = write_gate(req, res, kPromote, audit_target(req.matches[1].str()));
+            if (!session)
+                return;
+            if (deps_.step_up_fn &&
+                !deps_.step_up_fn(req, res, *session,
+                                  "POST /api/v1/outbound/connections/{id}/credential/promote"))
+                return;
+            if (store_ready(res))
+                credential_op(req, res, kPromote, ob::CredentialOp::Promote);
+        });
+    sink.Post(
+        R"(/api/v1/outbound/connections/([0-9]+)/credential/discard)",
+        [this, write_gate, store_ready, credential_op](const httplib::Request& req,
+                                                       httplib::Response& res) {
+            const auto session = write_gate(req, res, kDiscard, audit_target(req.matches[1].str()));
+            if (!session)
+                return;
+            if (deps_.step_up_fn &&
+                !deps_.step_up_fn(req, res, *session,
+                                  "POST /api/v1/outbound/connections/{id}/credential/discard"))
+                return;
+            if (store_ready(res))
+                credential_op(req, res, kDiscard, ob::CredentialOp::Discard);
+        });
 }
 
 } // namespace yuzu::server

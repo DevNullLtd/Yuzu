@@ -23,6 +23,15 @@
 /// pause flag and the allowed list are stored data that the sender checks itself, on the one
 /// snapshot it passes in.
 ///
+/// Next credential: column `connection.next_credential` holds a second SecretCodec envelope, the
+/// credential staged to replace the current one, or NULL when none is staged (a CHECK ties it to
+/// `next_staged_at`, and another to a scheme other than none). It has the same plaintext layout and
+/// destination binding as `credential` and is registered with the codec as its own column, so a KEK
+/// re-wrap and the retire guard cover it. Its envelope names its own column, so promote opens it
+/// and seals it again for `credential`. stage, promote and discard compare the numbers the caller
+/// read (`revision`, `next_revision`) against the row, never numbers read inside the call. Staging
+/// does not move `revision`, so no send is disturbed by it.
+///
 /// Logs name ids, slugs and fault names; never a host, a header, a user name or a secret.
 
 #include <cstddef>
@@ -85,10 +94,10 @@ class OutboundConnectionStore {
 public:
     template <class T> using Result = std::expected<T, ConnectionError>;
 
-    /// Migrates the schema and registers the credential column with `codec`. is_open() is false
-    /// when the pool gives no connection, the migration fails or the registration fails. The caller
-    /// runs `codec.init()` after this returns and before any credential is sealed or opened. All
-    /// three references must outlive the store.
+    /// Migrates the schema and registers the two credential columns with `codec`. is_open() is
+    /// false when the pool gives no connection, the migration fails or a registration fails. The
+    /// caller runs `codec.init()` after this returns and before any credential is sealed or
+    /// opened. All three references must outlive the store.
     OutboundConnectionStore(pg::PgPool& pool, pg::SecretCodec& codec,
                             const DefinitionCatalogue& catalogue);
 
@@ -126,11 +135,42 @@ public:
     /// path are unchanged (CredentialRequired otherwise), and, for that scheme, when the client
     /// authentication does not move from `form` to `basic` (`form` takes any visible ASCII, and
     /// `basic` takes unreserved characters only). Scheme none drops it.
-    [[nodiscard]] Result<void> update(std::int64_t id, std::int64_t revision,
-                                      const ConnectionSpec& spec,
-                                      const std::optional<CredentialInput>& credential);
+    ///
+    /// A staged next credential is kept exactly when the stored credential is kept. Otherwise it is
+    /// dropped, `next_revision` moves, and the result says so (`staged_dropped`).
+    [[nodiscard]] Result<UpdateResult> update(std::int64_t id, std::int64_t revision,
+                                              const ConnectionSpec& spec,
+                                              const std::optional<CredentialInput>& credential);
     [[nodiscard]] Result<void> set_paused(std::int64_t id, bool paused);
     [[nodiscard]] Result<void> remove(std::int64_t id);
+
+    /// Stage `credential` as the next credential of connection `id`, sealed for the destination
+    /// the row names. `revision` and `next_revision` are the numbers the caller read: `Changed`
+    /// when either differs from the row, even when the row is otherwise as the caller expects. A
+    /// staged credential already there is replaced. The credential is checked for the row's scheme
+    /// (the faults of validate_credential, `CredentialNotWanted` for scheme none). Seals under the
+    /// KEK operation lock, like create and update: `StoreUnavailable` while a KEK operation runs.
+    /// Moves `next_revision`; `revision` and the current credential stay. Works on a paused
+    /// connection. `NotFound` when the row is gone.
+    [[nodiscard]] Result<void> stage(std::int64_t id, std::int64_t revision,
+                                     std::int64_t next_revision, const CredentialInput& credential);
+
+    /// Make the staged credential the current one: it is opened (no database connection is held
+    /// while it is), checked against the row's destination and scheme, sealed again for the
+    /// `credential` column and written in one transaction that moves both numbers and drops the
+    /// staged value. `Changed` when `revision` or `next_revision` differs from the row (compared
+    /// again inside the transaction); `NextMissing` when nothing is staged; `NextUnusable` when the
+    /// staged value does not decrypt, was sealed for another destination or is not valid for the
+    /// row (one answer for every cause; the codec audits a decrypt failure and a binding mismatch
+    /// calls the sink, as for open_credential). `StoreUnavailable` while a KEK operation runs. The
+    /// old credential is overwritten. Works on a paused connection.
+    [[nodiscard]] Result<void> promote(std::int64_t id, std::int64_t revision,
+                                       std::int64_t next_revision);
+
+    /// Drop the staged credential without opening it, so it also clears a damaged one. `Changed`
+    /// when `next_revision` differs from the row, `NextMissing` when nothing is staged. Moves
+    /// `next_revision`. Seals nothing, so it does not wait for a KEK operation.
+    [[nodiscard]] Result<void> discard(std::int64_t id, std::int64_t next_revision);
 
     /// Open the credential of the connection the caller holds, for one send. The row is read again
     /// and must equal `snapshot` (the specification, the pause flag and the revision), else
@@ -145,6 +185,10 @@ public:
     [[nodiscard]] Result<OpenedCredential> open_credential(const Connection& snapshot) const;
 
 private:
+    /// The counter, the log line and the sink call of a credential that decrypted but was sealed
+    /// for another destination than the row of `snapshot` names.
+    void report_binding_mismatch(const Connection& snapshot) const;
+
     pg::PgPool& pool_;
     pg::SecretCodec& codec_;
     const DefinitionCatalogue& catalogue_;

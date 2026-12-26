@@ -217,6 +217,11 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     {"DELETE", R"(/api/v1/outbound/connections/([0-9]+))",                       StepUpClass::kRequired, step_up_detail::kNoReason, "DELETE /api/v1/outbound/connections/{id}"},
     {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/pause)",                 StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/pause"},
     {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/resume)",                StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/resume"},
+    // The next credential (stage, promote, discard): a stage stores a secret and a promote changes
+    // the credential every later send uses.
+    {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/credential/stage)",      StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/credential/stage"},
+    {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/credential/promote)",    StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/credential/promote"},
+    {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/credential/discard)",    StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/credential/discard"},
     // Outbound requests (outbound_request_routes.cpp): a submit can cause an external write.
     // The reads have no row.
     {"POST",   R"(/api/v1/outbound/requests)",                                   StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests"},

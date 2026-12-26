@@ -106,6 +106,39 @@ struct WipeCredential {
     return v;
 }
 
+/// An integer in [0, int64 max], or nullopt.
+[[nodiscard]] std::optional<std::int64_t> non_negative_integer(const json& value) {
+    if (!value.is_number_integer())
+        return std::nullopt;
+    if (value.is_number_unsigned()) {
+        const auto v = value.get<std::uint64_t>();
+        if (v > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::nullopt;
+        return static_cast<std::int64_t>(v);
+    }
+    const auto v = value.get<std::int64_t>();
+    if (v < 0)
+        return std::nullopt;
+    return v;
+}
+
+/// The `credential` object of a body as wiping buffers, or a fault. The caller's strings are not
+/// wiped here (WipeCredential does that when the read ends).
+[[nodiscard]] std::expected<BodyCredential, BodyFault> read_credential(const json& object) {
+    constexpr std::string_view kShape =
+        "credential must be an object with a string secret and an optional string user";
+    if (!object.is_object() || !only_keys(object, {"user", "secret"}))
+        return std::unexpected(BodyFault{kShape});
+    const auto* secret = string_at(object, "secret");
+    if (secret == nullptr || (object.contains("user") && string_at(object, "user") == nullptr))
+        return std::unexpected(BodyFault{kShape});
+    BodyCredential credential;
+    credential.secret = buffer_of(*secret);
+    if (const auto* user = string_at(object, "user"))
+        credential.user = buffer_of(*user);
+    return credential;
+}
+
 [[nodiscard]] std::string host_port(const std::string& host, std::uint16_t port) {
     const bool v6 = host.find(':') != std::string::npos;
     return (v6 ? "[" + host + "]" : host) + ":" + std::to_string(port);
@@ -356,18 +389,58 @@ std::expected<ConnectionRequest, BodyFault> parse_connection_body(std::string_vi
     }
 
     if (const auto it = doc.find("credential"); it != doc.end()) {
-        constexpr std::string_view kShape =
-            "credential must be an object with a string secret and an optional string user";
-        if (!it->is_object() || !only_keys(*it, {"user", "secret"}))
-            return refuse(kShape);
-        const auto* secret = string_at(*it, "secret");
-        if (secret == nullptr || (it->contains("user") && string_at(*it, "user") == nullptr))
-            return refuse(kShape);
-        BodyCredential credential;
-        credential.secret = buffer_of(*secret);
-        if (const auto* user = string_at(*it, "user"))
-            credential.user = buffer_of(*user);
-        out.credential.emplace(std::move(credential));
+        auto credential = read_credential(*it);
+        if (!credential)
+            return std::unexpected(credential.error());
+        out.credential.emplace(std::move(*credential));
+    }
+    return out;
+}
+
+std::expected<CredentialRequest, BodyFault> parse_credential_body(std::string_view body,
+                                                                  CredentialOp op) {
+    auto parsed = parse_strict(body, kConnectionBodyMaxBytes);
+    if (!parsed)
+        return refuse("the body is not one JSON object with unique keys");
+    json& doc = *parsed;
+    const WipeCredential wipe{doc};
+    if (!doc.is_object())
+        return refuse("the body is not one JSON object with unique keys");
+
+    const bool stage = op == CredentialOp::Stage;
+    const bool has_revision = op != CredentialOp::Discard;
+    for (const auto& item : doc.items()) {
+        const std::string_view key = item.key();
+        if (key != "next_revision" && !(has_revision && key == "revision") &&
+            !(stage && key == "credential"))
+            return refuse("the body holds an unknown field");
+    }
+
+    CredentialRequest out;
+    if (has_revision) {
+        const auto it = doc.find("revision");
+        const auto revision = it == doc.end()
+                                  ? std::nullopt
+                                  : positive_integer(*it, std::numeric_limits<std::int64_t>::max());
+        if (!revision)
+            return refuse("revision is required and must be a positive integer");
+        out.revision = *revision;
+    }
+    {
+        const auto it = doc.find("next_revision");
+        const auto next = it == doc.end() ? std::nullopt : non_negative_integer(*it);
+        if (!next)
+            return refuse("next_revision is required and must be an integer from 0");
+        out.next_revision = *next;
+    }
+    if (stage) {
+        const auto it = doc.find("credential");
+        if (it == doc.end())
+            return refuse("credential is required");
+        auto credential = read_credential(*it);
+        if (!credential)
+            return std::unexpected(credential.error());
+        out.credential.emplace(std::move(*credential));
     }
     return out;
 }
@@ -420,7 +493,14 @@ Refusal refusal_of(ConnectionError error) noexcept {
         return caller(409, "the connection limit is reached");
     case E::Changed:
         return caller(409, "the connection has changed since it was read",
-                      "read the connection and resend with its revision");
+                      "read the connection and resend with its current revision numbers");
+    case E::NextMissing:
+        return caller(409, "no staged credential",
+                      "read the connection to see whether a credential is staged");
+    case E::NextUnusable:
+        // One answer for every cause, so a caller learns nothing about why. Not a caller fault:
+        // the stored value is what failed, so the audit result is "failure".
+        return {409, "the staged credential cannot be used; stage it again", {}, false, false};
     case E::NotFound:
         return caller(404, "no such outbound connection");
     case E::StoreUnavailable:
@@ -495,6 +575,9 @@ nlohmann::json connection_view(const Connection& c, const DefinitionCatalogue& c
               {"has_credential", c.spec.auth != AuthScheme::None},
               {"paused", c.paused},
               {"revision", c.revision},
+              {"has_next_credential", c.next_staged_at.has_value()},
+              {"next_staged_at", c.next_staged_at ? json(*c.next_staged_at) : json(nullptr)},
+              {"next_revision", c.next_revision},
               {"allowed_definitions", std::move(allowed)},
               {"created_at", c.created_at},
               {"updated_at", c.updated_at}};
@@ -529,6 +612,17 @@ std::string connection_audit_detail(std::string_view cid, const ConnectionSpec& 
     if (before != nullptr)
         out += " added=" + difference(spec.allowed, before->allowed) +
                " removed=" + difference(before->allowed, spec.allowed);
+    return out;
+}
+
+std::string credential_audit_detail(std::string_view cid, const ConnectionSpec& spec,
+                                    std::optional<std::int64_t> revision,
+                                    std::int64_t next_revision) {
+    std::string out = "cid=" + std::string{cid} + " slug=" + audit_token(spec.slug) +
+                      " auth=" + std::string{name(spec.auth)};
+    if (revision)
+        out += " revision=" + std::to_string(*revision);
+    out += " next_revision=" + std::to_string(next_revision);
     return out;
 }
 

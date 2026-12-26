@@ -16,14 +16,15 @@ role may be granted it, and there is no further administrator check.
 | Operation | Allows |
 |---|---|
 | `Read` | list and read connections, and read their health (REST and MCP). With RBAC disabled this read needs an administrator session |
-| `Write` | create, replace, pause, resume |
+| `Write` | create, replace, pause, resume, and stage, promote or discard a next credential |
 | `Delete` | delete |
 
 The health read and the panel also need `OutboundRequest:Read`, because the queue counts cover every
 submitter's requests; it too is held by `Administrator` by default.
 
-A `Write` holder cannot read a stored credential, and cannot move one to another destination without
-supplying it again. A `Write` holder can widen the allowed definitions of a connection that already
+A `Write` holder cannot read a stored credential (the current or the staged one), and cannot move one to
+another destination without supplying it again. Staging a credential seals it for the connection's own
+destination, and a promote makes it current for that destination only. A `Write` holder can widen the allowed definitions of a connection that already
 holds a credential.
 
 A service-scoped API token is refused. An MCP-tier token can read over REST or MCP and is refused
@@ -46,13 +47,16 @@ Base path `/api/v1/outbound/connections`. Errors use the standard A4 envelope; r
 | `DELETE /api/v1/outbound/connections/{id}` | delete |
 | `POST /api/v1/outbound/connections/{id}/pause` | set the pause flag |
 | `POST /api/v1/outbound/connections/{id}/resume` | clear it |
+| `POST /api/v1/outbound/connections/{id}/credential/stage` | seal a next credential beside the current one ([Rotating a credential](#rotating-a-credential)) |
+| `POST /api/v1/outbound/connections/{id}/credential/promote` | make the staged credential the current one |
+| `POST /api/v1/outbound/connections/{id}/credential/discard` | remove the staged credential |
 
 Every write needs MFA step-up for a session with an enrolled factor. **An API token is not asked for
 MFA** (as on every step-up route), so an administrator's API token can write a connection and its
 credential with no second factor. A cookie session's write must be same-site.
 
-A create or replace body is at most 96 KiB and needs a `Content-Length` (`411` without one). Pause
-and resume have no body and must still send `Content-Length: 0`.
+A create, replace, stage, promote or discard body is at most 96 KiB and needs a `Content-Length` (`411` without
+one). Pause and resume have no body and must still send `Content-Length: 0`.
 
 ### Fields
 
@@ -153,14 +157,69 @@ credential and moves the revision like any other replace. Limits to know when yo
 
 A read and a write reply return `id`, `slug`, `host`, `port`, `path_prefix`, `auth_scheme`,
 `api_key_header`, `quota_group` (`""` when none), `oauth` (for `oauth2_client_credentials` only),
-`has_credential`, `paused`, `revision`,
+`has_credential`, `has_next_credential`, `next_staged_at` (seconds since the epoch, `null` when nothing is
+staged), `next_revision` (an integer from 0), `paused`, `revision`,
 `allowed_definitions` (each with
 `available`, false once this build no longer ships it), `created_at` and `updated_at` (seconds since
 the epoch). No secret, user name or sealed value is returned. If a write was stored but cannot be
 read back, `data` holds only `id`.
 
-`revision` moves with each replace. A replace that states a stale one is refused `409`; read the
-connection again. Pause and resume do not move it.
+`revision` moves with each replace and each promote. A replace that states a stale one is refused `409`; read the
+connection again. Pause, resume, stage and discard do not move it. `next_revision` moves with each stage, discard and
+promote, and with each replace that drops a staged credential; it never goes back.
+
+### Rotating a credential
+
+Rotate a vendor secret in four steps, so the connection is never without a credential that works.
+All three calls need `OutboundConnection:Write` and a fresh MFA proof for a session with an enrolled
+factor, answer with the connection (so the new `next_revision` is in the reply) and reply
+`404` for an id that does not exist. They work on a paused connection.
+
+1. **Read the connection.** Note `revision` and `next_revision`.
+2. **Stage the new secret.** `POST /api/v1/outbound/connections/{id}/credential/stage` with
+   `{"revision": <revision>, "next_revision": <next_revision>, "credential": {"user": "...", "secret": "..."}}`
+   (`user` as in the [fields table](#fields): the client id for `oauth2_client_credentials`, optional for
+   `basic`, absent for the header schemes). The credential is checked by the rules of a create. The
+   connection shows `has_next_credential: true` and `next_staged_at`. Staging changes no send: requests keep
+   going out on the current credential. Staging again overwrites the staged one.
+3. **Make the vendor accept the new secret** (most vendors accept both for a while), then promote:
+   `POST /api/v1/outbound/connections/{id}/credential/promote` with
+   `{"revision": <revision>, "next_revision": <the number the stage answered with>}`. The staged credential becomes
+   the current one and the stored old one is overwritten. A send already on the wire finishes on the old
+   secret; the next send uses the new one. A send that read the connection just before the promote is held
+   for 60 seconds and goes out on the new one (it is not failed, and no attempt row is written).
+4. **Watch the first sends, then revoke the old secret at the vendor.** The old secret is not kept in the
+   row after the promote; keep it in your own vault until the first sends on the new one have succeeded,
+   because going back means staging it again and promoting it. Revoking a client secret may not revoke
+   tokens the vendor already issued.
+
+`POST .../credential/discard` with `{"next_revision": <number>}` removes a staged credential that
+should not be promoted.
+
+| Answer | Meaning |
+|---|---|
+| `409` `changed` | the `revision` or `next_revision` stated is not the row's: another call moved it. Read the connection again |
+| `409` `next_missing` | nothing is staged ("no staged credential") |
+| `409` `next_unusable` | the staged credential cannot be used ("the staged credential cannot be used; stage it again"): it is damaged, sealed for another destination, or fails the rules. One answer for every cause |
+| `400` | a body that does not parse, an unknown key, a `next_revision` that is not an integer from 0, a credential the scheme does not take or fails its rules |
+| `503` | a KEK rotation or re-wrap is running (stage and promote only: a discard seals nothing), the store is unavailable or the audit log is unavailable: retry |
+
+What an operator should know:
+
+- **A replace can drop the staged credential.** A replace that keeps the stored credential keeps the staged
+  one. A replace that carries a credential, or moves the connection to `none`, discards the staged credential and
+  writes `staged_credential=dropped` in its audit row; a change of destination or scheme needs the credential
+  again, so it takes that form. A stage or promote
+  that states the earlier `next_revision` answers `changed`.
+- **A wrong promote.** The vendor's `401` holds the connection for 15 minutes at a time, and requests
+  already held keep their retry times, up to 15 minutes out; a promote does not release them, and a
+  request still ends `expired` at its own expiry ([runbook](../outbound-runbook.md#a-credential-was-refused)).
+  Stage the right secret and promote it.
+- **Another replica after a KEK rotation.** A server process that has not seen a KEK rotation made through
+  another process can answer `next_unusable` for a healthy staged credential; the known gap is tracked in #10580.
+- **The old secret in backups.** After a promote the old sealed value is not in the row, but dead row versions, the
+  write-ahead log and database backups hold it, still sealed, while the key version that sealed it exists.
+- **No MCP tool.** MCP never stages, promotes or discards.
 
 ### The host check
 
@@ -185,9 +244,9 @@ later; a sender must judge every address again when it sends.
 | `401` | not authenticated, or MFA step-up required |
 | `403` | missing permission, service-scoped or MCP-tier token, cross-site cookie write |
 | `404` | no such connection |
-| `409` | slug taken, connection limit reached, or a stale `revision` |
+| `409` | slug taken, connection limit reached, a stale `revision` or `next_revision` (`changed`), no staged credential to promote or discard (`next_missing`), or a staged credential that cannot be used (`next_unusable`) |
 | `411` / `413` | no declared body length / body over 96 KiB |
-| `503` | store unavailable or failed, a KEK operation running during a credential write, the audit log unavailable, or too many host lookups in progress; retry. After a failed store write, read the connection to see whether it was applied |
+| `503` | store unavailable or failed, a KEK operation running during a credential write (create, replace with a credential, stage or promote), the audit log unavailable, or too many host lookups in progress; retry. After a failed store write, read the connection to see whether it was applied |
 
 ### Health
 
@@ -288,12 +347,13 @@ arguments and answers the same body as the health route: per connection the queu
 circuit and one health word (see [Health](#health)); it needs `OutboundConnection:Read` and
 `OutboundRequest:Read`, and the circuit is the leader's and reads `unavailable` on another replica.
 MCP has no tool that creates, changes, pauses or deletes
-a connection (recorded in the ADR-1005 exception ledger).
+a connection, or stages, promotes or discards a credential (recorded in the ADR-1005 exception ledger). The MCP
+projection does not show the staged credential.
 
 ## Audit
 
-Writes are audited as `outbound.connection.create`, `.update`, `.delete`, `.pause` and `.resume`
-(`target_type` `OutboundConnection`): an `attempted` row first (if it cannot be stored, `503` and no
+Writes are audited as `outbound.connection.create`, `.update`, `.delete`, `.pause`, `.resume` and
+`outbound.connection.credential.stage`, `.promote` and `.discard` (`target_type` `OutboundConnection`): an `attempted` row first (if it cannot be stored, `503` and no
 change), then `success`, `denied` or `failure`. A request refused for its body, values,
 destination or id before that writes one `denied` or `failure` row; the permission, same-site and
 step-up gates write their own rows, and a `413` or a store that is not open writes none. The detail
@@ -302,7 +362,9 @@ fingerprint of the full URL, scheme name, whether the credential was set, kept o
 of definitions, the quota group (`quota_group=<name>`, empty when there is none) and, on a replace, up to eight added and eight removed. For an
 `oauth2_client_credentials` connection it also holds the token endpoint's origin with a fingerprint
 of its full URL and the client authentication style. It never holds a secret, a user name, the path
-prefix in clear, a scope or an extra field. If a success row is lost the reply keeps its status, with
+prefix in clear, a scope or an extra field. The detail of a stage, promote or discard row holds the correlation id, slug,
+authentication scheme, `revision` and `next_revision`, and never a user name or a secret; a replace that dropped a
+staged credential adds `staged_credential=dropped` to its success row. If a success row is lost the reply keeps its status, with
 `Sec-Audit-Failed: true` and `audit_persisted: false`. Successful REST reads write no row; each MCP
 call writes its `mcp.<tool>` row.
 
@@ -310,7 +372,7 @@ call writes its `mcp.<tool>` row.
 
 - Public HTTPS destinations only; no private-network approval and no proxy.
 - The host check at write time is advisory, as above.
-- No MCP create or replace, and API tokens skip MFA.
+- No MCP create, replace or credential stage, promote or discard, and API tokens skip MFA.
 - The circuit state in the health read and the panel is the leader's, a snapshot of the moment it is
   read; another replica shows it as unavailable. See [Panel](#panel).
 - No test call. Requests are submitted through [outbound requests](outbound-requests.md). This
@@ -319,7 +381,9 @@ call writes its `mcp.<tool>` row.
 - OAuth access tokens are held in the server's memory only, per connection and per process; a
   restart or a change of leader costs one token call per connection (see
   [OAuth 2.0 client credentials](../outbound-connections.md#oauth-20-client-credentials)).
-- **The plaintext credential stays in memory after a write.** A create or replace body arrives as
+- A staged credential is not tried against the vendor before the promote, there is no expiry for it and no
+  automatic promotion or fallback between the two credentials.
+- **The plaintext credential stays in memory after a write.** A create, replace or stage body arrives as
   the HTTP library's request buffer, which the server does not wipe, and the JSON parser may have
   copied it while reading. The server copies the user name and secret into wiping buffers and zeroes
   the parsed `credential` strings, but cannot wipe the library's buffer. Anyone who can read this

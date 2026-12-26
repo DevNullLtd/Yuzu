@@ -82,6 +82,12 @@ backoff below). A **denial** ends it
 | The intent audit row could not be stored | hold `audit_unavailable` |
 | An exception before the intent (nothing was sent) | hold `internal_error` |
 
+A promote, a replace or any other write that moves the connection's `revision` between the read and the
+credential open ends in the `connection_changed` hold: the request waits 60 seconds, is read again and
+opens the credential of the new revision. No attempt row is written. Staging or discarding a next credential
+does not move the revision and holds nothing; a send that already holds an OAuth token opens no credential and
+goes out with that token ([credential rotation](outbound-connections.md#credential-rotation)).
+
 The submitter check is "the submitter still holds `OutboundRequest:Execute` (with RBAC enforcement
 off, its account's role is still admin) and, for a local user, has an active account". A grant row survives a deactivation, so the local account must also still exist
 and be active. A submitter whose id contains a colon

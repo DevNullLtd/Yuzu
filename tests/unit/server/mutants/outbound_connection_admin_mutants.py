@@ -75,7 +75,9 @@ MUTANTS = [
     ("11-lost-row-not-reported", "outbound_connection_routes.cpp", [
         ('data["audit_persisted"] = false;', "static_cast<void>(data);")]),
     ("12-unknown-field-accepted", "outbound_connection_admin.cpp", [
-        ('return refuse("the body holds an unknown field");', "continue;")]),
+        ('            !(replace && key == "revision"))\n'
+         '            return refuse("the body holds an unknown field");',
+         '            !(replace && key == "revision"))\n            continue;')]),
     ("13-added-and-removed-swapped", "outbound_connection_admin.cpp", [
         ('" added=" + difference(spec.allowed, before->allowed)',
          '" added=" + difference(before->allowed, spec.allowed)')]),
@@ -93,6 +95,32 @@ MUTANTS = [
         ("audit_token(spec.quota_group)", "std::string{}")]),
     ("19-quota-group-audit-text-unneutralised", "outbound_connection_admin.cpp", [
         ("audit_token(spec.quota_group)", "spec.quota_group")]),
+    # The next credential: stage, promote and discard.
+    ("20-promote-compares-the-routes-own-read", "outbound_connection_routes.cpp", [
+        ("return deps_.store->promote(current->id, parsed->revision, parsed->next_revision);",
+         "return deps_.store->promote(current->id, current->revision, current->next_revision);")]),
+    ("21-stage-compares-the-routes-own-read", "outbound_connection_routes.cpp", [
+        ("return deps_.store->stage(current->id, parsed->revision, parsed->next_revision,",
+         "return deps_.store->stage(current->id, current->revision, current->next_revision,")]),
+    ("22-discard-compares-the-routes-own-read", "outbound_connection_routes.cpp", [
+        ("return deps_.store->discard(current->id, parsed->next_revision);",
+         "return deps_.store->discard(current->id, current->next_revision);")]),
+    ("23-staged-drop-not-noted", "outbound_connection_routes.cpp", [
+        ("done->staged_dropped ?", "false && done->staged_dropped ?")]),
+    ("24-promote-step-up-row-removed", "step_up_policy.hpp", [
+        ('    {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/credential/promote)",    '
+         'StepUpClass::kRequired, step_up_detail::kNoReason, '
+         '"POST /api/v1/outbound/connections/{id}/credential/promote"},\n', "")]),
+    ("25-next-revision-not-in-view", "outbound_connection_admin.cpp", [
+        ('              {"next_revision", c.next_revision},\n', "")]),
+    ("26-unusable-staged-credential-is-a-caller-fault", "outbound_connection_admin.cpp", [
+        ('stage it again", {}, false, false};', 'stage it again", {}, false, true};')]),
+    ("27-discard-body-takes-a-revision", "outbound_connection_admin.cpp", [
+        ('!(has_revision && key == "revision")', '!(key == "revision")')]),
+    ("28-negative-next-revision-accepted", "outbound_connection_admin.cpp", [
+        ("    if (v < 0)\n", "    if (v < -1)\n")]),
+    ("29-stage-credential-key-refused", "outbound_connection_admin.cpp", [
+        ('!(stage && key == "credential")', "false")]),
 ]
 
 

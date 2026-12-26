@@ -129,6 +129,42 @@ of waiting for another write, so it cannot hold that up), and a connection crede
 refused while a rotation or re-wrap runs. See
 [outbound connections](../outbound-connections.md).
 
+## Behaviour change: an outbound connection can hold a staged credential (REST)
+
+Administrators can stage a next credential on an outbound connection and make it current in one step
+(`POST /api/v1/outbound/connections/{id}/credential/stage`, `.../credential/promote` and
+`.../credential/discard`). See [outbound connections](outbound-connections.md#rotating-a-credential) and
+[the connection reference](../outbound-connections.md#credential-rotation).
+This build is supported in a fresh deployment only, where every writer runs it (see "Deployment contract
+(hard cutover)" in the Forensics section of this page). What it does:
+
+- **Schema version 4 of `outbound_connection_store`.** The `connection` table has the columns
+  `next_credential` (sealed with the same envelope encryption as `credential`, in its own registered
+  column), `next_staged_at` and `next_revision`. The server refuses to start if it cannot register
+  `next_credential` with the secret codec. KEK rotation and re-wrap cover both columns, and a database
+  backup holds both sealed; restore a dump together with the matching KEK files, as for every secret
+  column.
+- **Nothing changes until an operator calls a route.** Stage, promote and discard need
+  `OutboundConnection:Write` (no new securable, role or setting) and MFA step-up on a browser session. **An API
+  token is not asked for MFA**, so an administrator's API token can stage and promote a credential with no
+  second factor. There is no MCP tool and no second approver.
+- **Three step-up rows.** The step-up table classifies the three routes `kRequired`, so the central check gates 55
+  routes (53 ordinary rows and the 2 factor-credential rows).
+- **The connection view gains three fields.** `has_next_credential`, `next_staged_at` (`null` when nothing is
+  staged) and `next_revision`. A client that checks these fields should tolerate fields it does not know. The MCP
+  reads do not change.
+- **A replace can drop a staged credential.** A `PUT` that carries a credential, or that moves the connection to `none`, discards the staged credential, moves `next_revision` and writes
+  `staged_credential=dropped` in its audit row. A `PUT` that keeps the stored credential keeps the staged one.
+- **A promote overwrites the old credential.** It is not kept in the row; dead row versions, the write-ahead log and
+  backups still hold it, sealed. Keep the old secret in your own vault until the first sends on the new one have
+  succeeded, and revoke it at the vendor afterwards.
+- **A send that read the connection before a promote is held 60 seconds** and goes out on the new credential; it
+  is not failed. A send already on the wire finishes on the credential it started with.
+- **New audit actions** `outbound.connection.credential.stage`, `.promote` and `.discard`.
+- **Three new OpenAPI operations.** The document gains `postOutboundConnectionsByIdCredentialStage`,
+  `postOutboundConnectionsByIdCredentialPromote` and `postOutboundConnectionsByIdCredentialDiscard`, all typed. No existing
+  `operationId` changed, so a generated client only gains three methods.
+
 ## Behaviour change: outbound requests can be submitted and read (REST and MCP)
 
 Administrators can now submit and read outbound requests: `POST`, `GET` list and `GET` one on
@@ -4042,7 +4078,7 @@ the session store it uses to end the account's sessions the same way.
 
 ## ⚠️ Breaking: the OpenAPI document is larger and typed, every operation has an `operationId`, and there is a `/swagger` page
 
-**What changed.** `GET /api/v1/openapi.json` now gives 334 of its 336 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
+**What changed.** `GET /api/v1/openapi.json` now gives 337 of its 339 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
 
 **Who is affected.** Anyone who generates a client from the document (typed return types, renamed methods and a changed security-scheme model can break generated code), anyone who compares or hash-pins the document byte for byte, and any agentic worker that reads `yuzu://openapi` into its context.
 

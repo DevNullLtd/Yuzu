@@ -9551,8 +9551,8 @@ public:
 
         // OutboundConnectionStore (#9381, ADR-0077): born on Postgres, authoritative, fail-closed.
         // Same order as the block above: its own SecretCodec (constructed only), then the store
-        // (migrates `outbound_connection_store` and registers connection.credential), then
-        // SecretCodec::init(). Nothing sends a request yet.
+        // (migrates `outbound_connection_store` and registers connection.credential and
+        // connection.next_credential), then SecretCodec::init(). Nothing sends a request yet.
         if (pg_pool_ && !startup_failed_) {
             outbound_secret_codec_ = std::make_unique<pg::SecretCodec>(*auth_key_provider_);
             outbound_connection_store_ = std::make_unique<outbound::OutboundConnectionStore>(
