@@ -237,6 +237,10 @@ point, and only one of them wants everything. Refusals are counted as
 `yuzu_server_dispatch_target_rejected_total{route="result_set_parent"}` and audited as
 `result_set.create|denied`.
 
+On an approval-gated MCP call, a `parent_id` of the wrong type or over 64 bytes fails the input
+schema first: it is audited `mcp.<tool>|denied` and counted as `yuzu_mcp_tool_args_invalid_total`,
+with no `result_set.create` row.
+
 **The generic `POST /api/v1/result-sets` route and MCP `create_result_set` apply the same
 malformed/empty-`parent_id` refusal (#4307) but are NOT dispatch surfaces** — unlike the three
 async producers above, they never call `command_dispatch_fn`, so their `RESULT_SET_BAD_PARENT`

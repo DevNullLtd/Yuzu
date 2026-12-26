@@ -44545,9 +44545,11 @@ struct SchemaGateHarness {
     yuzu::test::TagStorePg tag_bundle; // SKIPs the case when no PG DSN (ADR-0050)
     yuzu::server::TagStore& tags = *tag_bundle;
     yuzu::test::ApprovalManagerPg appr;
+    yuzu::MetricsRegistry metrics;
     McpTestServer ts;
 
     explicit SchemaGateHarness(const std::string& tier) {
+        ts.metrics_for_test = &metrics;
         REQUIRE(tags.set_tag("agent-1", "role", "web", "server").has_value());
         ts.tag_store_for_test = &tags;
         ts.approval_manager_for_test = appr.get();
@@ -44583,6 +44585,13 @@ TEST_CASE("MCP 2405: an inventory condition the handler refuses cannot mint an a
     REQUIRE(ok.contains("error"));
     CHECK(ok["error"]["code"] == yuzu::server::mcp::kApprovalRequired);
     CHECK(h.appr->pending_count() == 1);
+
+    // Every condition is parsed, not only the first.
+    auto second = h.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":304,"params":{"name":"create_result_set_from_inventory_query","arguments":{"conditions":[{"plugin":"os_info","field":"x","op":"==","value":"y"},{"plugin":"os_info","field":"x","op":">","value":true}]}}})");
+    REQUIRE(second.contains("error"));
+    CHECK(second["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    CHECK(h.appr->pending_count() == 1);
 }
 
 TEST_CASE("MCP 2405: too many inventory conditions cannot mint an approval ticket",
@@ -44600,6 +44609,18 @@ TEST_CASE("MCP 2405: too many inventory conditions cannot mint an approval ticke
     REQUIRE(body.contains("error"));
     CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
     CHECK(h.appr->pending_count() == 0);
+
+    // Exactly the cap is accepted and reaches the ticket mint.
+    const nlohmann::json at_cap(yuzu::server::kMaxInventoryConditions, one);
+    auto ok = h.call(nlohmann::json{
+        {"jsonrpc", "2.0"},
+        {"method", "tools/call"},
+        {"id", 305},
+        {"params",
+         {{"name", "create_result_set_from_inventory_query"},
+          {"arguments", {{"conditions", at_cap}}}}}}.dump());
+    REQUIRE(ok.contains("error"));
+    CHECK(ok["error"]["code"] == yuzu::server::mcp::kApprovalRequired);
 }
 
 TEST_CASE("MCP 2405: an empty parent_id cannot mint a result-set approval ticket",
@@ -44614,6 +44635,13 @@ TEST_CASE("MCP 2405: an empty parent_id cannot mint a result-set approval ticket
              {"create_result_set_from_instruction_result",
               {{"parent_id", ""}, {"instruction_id", "def-1"}}}}) {
         CAPTURE(tool);
+        const auto dispatch_rejects = [&h] {
+            return h.metrics
+                .counter("yuzu_server_dispatch_target_rejected_total",
+                         {{"route", "result_set_parent"}, {"reason", "parent_id_empty"}})
+                .value();
+        };
+        const auto before = dispatch_rejects();
         auto body = h.call(nlohmann::json{{"jsonrpc", "2.0"},
                                           {"method", "tools/call"},
                                           {"id", 301},
@@ -44633,7 +44661,22 @@ TEST_CASE("MCP 2405: an empty parent_id cannot mint a result-set approval ticket
         // The handler's own audit row is still written, ahead of the ticket.
         REQUIRE_FALSE(h.ts.audit_log.empty());
         CHECK(h.ts.audit_log.back() == "result_set.create|denied");
-        CHECK(h.ts.audit_details.back().starts_with("reason=parent_id_empty"));
+        const std::string detail =
+            tool == "create_result_set" ? "reason=parent_id_empty"
+            : tool == "create_result_set_from_inventory_query"
+                ? "reason=parent_id_empty source_kind=inventory_query"
+            : tool == "create_result_set_from_echo_query"
+                ? "reason=parent_id_empty source_kind=echo_query"
+                : "reason=parent_id_empty source_kind=instruction_result";
+        CHECK(h.ts.audit_details.back() == detail);
+        // The direct create has no dispatch counter, as in its handler.
+        CHECK(dispatch_rejects() - before == (tool == "create_result_set" ? 0.0 : 1.0));
+        CHECK(h.metrics.counter("yuzu_mcp_tool_args_invalid_total", {{"tool", tool}}).value() ==
+              1.0);
+        const auto remediation = body["error"]["data"]["remediation"].get<std::string>();
+        CHECK(remediation.find("supply the intended parent set id") != std::string::npos);
+        CHECK(remediation.find("no approval ticket was created or consumed") != std::string::npos);
+        CHECK(remediation.find("omit") == std::string::npos);
     }
 }
 

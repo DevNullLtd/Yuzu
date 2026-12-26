@@ -11729,8 +11729,9 @@ McpServer::HandlerFn McpServer::build_handler(
 
                     // Every result-set creator refuses an empty parent_id in its handler, so
                     // refuse it here too, before a ticket is minted or consumed. The message,
-                    // audit row and counter are the handler's: omitting parent_id widens the
-                    // call, so the refusal has to say how far.
+                    // audit row and counter are the handler's: omitting parent_id can widen the
+                    // call, so the refusal has to say how far. Like the schema gate, this runs
+                    // before the handler's permission check.
                     if (tool_name.starts_with("create_result_set") && args.contains("parent_id") &&
                         args["parent_id"].is_string() &&
                         args["parent_id"].get_ref<const std::string&>().empty()) {

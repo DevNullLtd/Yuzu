@@ -180,8 +180,9 @@ namespace detail {
     if (depth > kTicketRedactMaxDepth)
         return false;
     if (node.is_object()) {
-        // An unretained key (the agent's resume token) is ERASED: a marker would bind the token,
-        // and no stored copy may hold it, so every slice of one read carries the same subject.
+        // An unretained key (for example the agent's resume token) is ERASED: a marker would
+        // bind the token, and no stored copy may hold it, so every slice of one read carries the
+        // same subject.
         // The exception is `mark_unretained` (`create_result_set`), which keeps a marker. At any
         // depth, so a bundle step and a definition run are covered like a direct
         // `execute_instruction`.
