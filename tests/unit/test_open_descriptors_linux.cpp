@@ -1121,6 +1121,7 @@ TEST_CASE("LX-18 EACCES then ENOENT: the refusal is the cause, the vanished one 
     CHECK(p.outcome == ProcessOutcome::partial_enumeration_error);
     CHECK(p.error == EACCES);
     CHECK(p.refused == 1);
+    CHECK(p.unlisted == 1);
     CHECK(p.vanished == 1);
     CHECK(numbers(p) == std::vector<std::uint64_t>{5});
 }

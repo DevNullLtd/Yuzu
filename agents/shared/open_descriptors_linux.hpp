@@ -221,6 +221,7 @@ inline ProcessDescriptors assemble_linux_descriptors(std::uint32_t pid, const Li
             } else {
                 errors.note(link.err);
                 note_cut(partial_enumeration_error);
+                ++out.unlisted;
             }
             continue;
         }
@@ -231,6 +232,7 @@ inline ProcessDescriptors assemble_linux_descriptors(std::uint32_t pid, const Li
             } else { // a failed call, or an answer without the type or the inode
                 errors.note(st.err != 0 ? st.err : EIO);
                 note_cut(partial_enumeration_error);
+                ++out.unlisted;
             }
             continue;
         }

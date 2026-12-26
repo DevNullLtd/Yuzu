@@ -150,7 +150,7 @@ build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
             continue;
         }
         ++summary.processes;
-        summary.descriptors_unread += p.vanished + p.refused; // a stalled handle is a row of kind other
+        summary.descriptors_unread += p.vanished + p.unlisted; // a refused query or a stall keeps its row
         if (p.vanished != 0)
             causes.add_failure(cause::kDescriptorsVanished);
         if (p.refused != 0)

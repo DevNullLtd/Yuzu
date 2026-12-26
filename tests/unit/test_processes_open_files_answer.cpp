@@ -642,14 +642,17 @@ TEST_CASE("open_files answer: every way a listing falls short is a cause and mak
     list.not_read = 2;
     list.processes[1].vanished = 1;
     list.processes[1].stalled = 3;
+    list.processes[1].refused = 2;  // a refused query keeps its row
+    list.processes[1].unlisted = 1; // a refused duplicate gives none
     const auto out = answer(list, {}, hashes);
     REQUIRE(out.rows.size() == 2);
     const auto summary = summary_of(out);
     CHECK(summary[16] == "1");  // processes read
     CHECK(summary[17] == "3");  // processes unread: the refused one and the two never reached
     CHECK(summary[18] == "1");  // descriptors read
-    CHECK(summary[19] == "1");  // descriptors unread: the vanished one; stalled handles are rows
-    CHECK(summary[15] == "process_refused,descriptors_vanished,handles_stalled,processes_not_read");
+    CHECK(summary[19] == "2");  // descriptors unread: the vanished one and the unlisted one
+    CHECK(summary[15] ==
+          "process_refused,descriptors_vanished,descriptors_refused,handles_stalled,processes_not_read");
 }
 
 TEST_CASE("open_files answer: an endpoint no handle is tied to is a row of its own", "[processes][agent]") {

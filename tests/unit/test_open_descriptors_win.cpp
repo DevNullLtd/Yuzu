@@ -746,12 +746,14 @@ void check_ended(const ProcessDescriptors& p, const Fixture& fx, ProcessOutcome 
 
 /// Rows, the three counts and the outcome of a process that was read.
 void check_read(const ProcessDescriptors& p, ProcessOutcome outcome, std::size_t rows,
-                std::size_t vanished = 0, std::size_t refused = 0, std::size_t stalled = 0) {
+                std::size_t vanished = 0, std::size_t refused = 0, std::size_t stalled = 0,
+                std::size_t unlisted = 0) {
     CHECK(p.outcome == outcome);
     CHECK(p.rows.size() == rows);
     CHECK(p.vanished == vanished);
     CHECK(p.refused == refused);
     CHECK(p.stalled == stalled);
+    CHECK(p.unlisted == unlisted);
 }
 
 } // namespace
@@ -854,7 +856,7 @@ TEST_CASE("race W8: a refused duplicate gives no row, is counted and reaches the
         PidEnumeration{{kPid}, 0, false}, EndpointJoin{}, DescriptorBudget{},
         [&fx](std::uint32_t, DescriptorBudget&, EndpointJoin&) { return fx.run(); });
     REQUIRE(list.processes.size() == 1);
-    check_read(list.processes[0], ProcessOutcome::partial_enumeration_error, 1, 0, 1);
+    check_read(list.processes[0], ProcessOutcome::partial_enumeration_error, 1, 0, 1, 0, 1);
     CHECK(list.processes[0].error == 5);
     CHECK(list.refused == 1);
 }
@@ -865,7 +867,7 @@ TEST_CASE("one refused duplicate among three makes the process partial and keeps
     fx.entries = handle_entries(3);
     fx.answers[8] = {kWinAccessDenied, false, {}};
     const auto p = fx.run();
-    check_read(p, ProcessOutcome::partial_enumeration_error, 2, 0, 1);
+    check_read(p, ProcessOutcome::partial_enumeration_error, 2, 0, 1, 0, 1);
     CHECK(p.rows[0].number == 4);
     CHECK(p.rows[1].number == 12);
     CHECK(p.error == static_cast<int>(kWinAccessDenied));

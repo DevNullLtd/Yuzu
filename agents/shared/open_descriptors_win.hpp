@@ -577,6 +577,7 @@ assemble_windows_descriptors(std::uint32_t pid, std::optional<std::uint64_t> lis
         if (got.duplicate_err != 0) {
             errors.note(got.duplicate_err);
             note_cut(partial_enumeration_error);
+            ++out.unlisted;
             continue;
         }
         OpenDescriptor row;

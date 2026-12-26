@@ -106,6 +106,7 @@ struct ProcessDescriptors {
     int error{0};                 ///< first failing call's errno (Windows: Win32 code), 0 if none
     std::size_t vanished{0};      ///< descriptors that closed or changed under the read: no row
     std::size_t refused{0};       ///< reads the OS refused
+    std::size_t unlisted{0};      ///< descriptors an OS call failed for, vanished ones apart: no row
     std::vector<OpenDescriptor> rows;
     /// Into OpenDescriptorList::endpoints: what the OS attributes to the pid and not to one handle
     /// (Windows; empty elsewhere).
