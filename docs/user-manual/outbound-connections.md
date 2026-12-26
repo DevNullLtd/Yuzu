@@ -363,7 +363,7 @@ of definitions, the quota group (`quota_group=<name>`, empty when there is none)
 `oauth2_client_credentials` connection it also holds the token endpoint's origin with a fingerprint
 of its full URL and the client authentication style. It never holds a secret, a user name, the path
 prefix in clear, a scope or an extra field. The detail of a stage, promote or discard row holds the correlation id, slug,
-authentication scheme, `revision` and `next_revision`, and never a user name or a secret; a replace that dropped a
+authentication scheme, `revision` (not on a discard) and `next_revision`, and never a user name or a secret; a replace that dropped a
 staged credential adds `staged_credential=dropped` to its success row. If a success row is lost the reply keeps its status, with
 `Sec-Audit-Failed: true` and `audit_persisted: false`. Successful REST reads write no row; each MCP
 call writes its `mcp.<tool>` row.

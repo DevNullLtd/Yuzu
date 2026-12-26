@@ -26,8 +26,9 @@
 /// lost success row keeps the 2xx, sets
 /// `Sec-Audit-Failed` and `audit_persisted: false`. The success row of a replace that dropped a
 /// staged credential ends with ` staged_credential=dropped`. A stage, promote or discard row names
-/// the connection, scheme, revision and next_revision, never a user name or secret; the body's
-/// numbers are the ones the store compares.
+/// the connection, the scheme and the numbers of the body (revision and next_revision, for a
+/// discard next_revision only), never a user name or secret; those numbers are the ones the store
+/// compares.
 ///
 /// Every response is `Cache-Control: no-store, private`. Errors are the A4 envelope.
 
