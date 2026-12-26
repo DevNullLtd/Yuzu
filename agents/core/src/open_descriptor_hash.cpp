@@ -458,13 +458,23 @@ private:
 constexpr std::size_t kMaxNameUnits = 32768;
 
 /// Why the agent's own handle (the attribute-only reopen) is not hashed, from what the handle says about itself
-/// and before any data-right open or cache lookup; nothing when it may be. In this order: a volume that is not
-/// NTFS is `unverifiable_filesystem` (a remote volume was refused by the reopen); a name that is not the file's
-/// default data stream is `named_stream`; and, when the request carries the object id the listing saw, a file
-/// whose index or volume is another one, or a request that carries no index (0), is `descriptor_reused`. A query that fails, or a name that does
-/// not fit, is `failed` with its code.
+/// and before any data-right open or cache lookup; nothing when it may be. In this order: a request that carries
+/// no file index (0), or a file whose index or volume is not the one the listing saw, is `descriptor_reused`; a
+/// volume that is not NTFS is `unverifiable_filesystem` (a remote volume was refused by the reopen); a name that
+/// is not the file's default data stream is `named_stream`. A query that fails, or a name that does not fit, is
+/// `failed` with its code.
 [[nodiscard]] std::optional<DescriptorHashRead> refuse_own_handle(HANDLE own, std::uint64_t expected_object_id,
                                                          std::uint64_t expected_object_dev) {
+    // A listing that read no file index names no file to compare: the handle is refused, never hashed unchecked.
+    if (expected_object_id == 0)
+        return refusal(sh::DescriptorHashOutcome::descriptor_reused);
+    BY_HANDLE_FILE_INFORMATION file{};
+    if (!::GetFileInformationByHandle(own, &file))
+        return refusal(sh::DescriptorHashOutcome::failed, static_cast<int>(::GetLastError()));
+    const std::uint64_t index = (std::uint64_t{file.nFileIndexHigh} << 32) | file.nFileIndexLow;
+    if (!sh::same_listed_object(index, file.dwVolumeSerialNumber, expected_object_id, expected_object_dev))
+        return refusal(sh::DescriptorHashOutcome::descriptor_reused);
+
     wchar_t volume[MAX_PATH + 1] = {};
     if (!::GetVolumeInformationByHandleW(own, nullptr, 0, nullptr, nullptr, nullptr, volume,
                                          static_cast<DWORD>(std::size(volume))))
@@ -487,15 +497,6 @@ constexpr std::size_t kMaxNameUnits = 32768;
     if (!sh::names_default_stream(name))
         return refusal(sh::DescriptorHashOutcome::named_stream);
 
-    // A listing that read no file index names no file to compare: the handle is refused, never hashed unchecked.
-    if (expected_object_id == 0)
-        return refusal(sh::DescriptorHashOutcome::descriptor_reused);
-    BY_HANDLE_FILE_INFORMATION file{};
-    if (!::GetFileInformationByHandle(own, &file))
-        return refusal(sh::DescriptorHashOutcome::failed, static_cast<int>(::GetLastError()));
-    const std::uint64_t index = (std::uint64_t{file.nFileIndexHigh} << 32) | file.nFileIndexLow;
-    if (!sh::same_listed_object(index, file.dwVolumeSerialNumber, expected_object_id, expected_object_dev))
-        return refusal(sh::DescriptorHashOutcome::descriptor_reused);
     return std::nullopt;
 }
 
