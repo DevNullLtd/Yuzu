@@ -68,7 +68,8 @@
  * a firmlink pair verified. A walk that would start at or below one is refused: the share's own row reads
  * network_mount (fstype_not_allowed for a bare or unlisted fuse mount) and any other mount's behind_network_mount. A
  * share strictly below a walk root is pruned (Unit::network). Paths compare in one folded spelling
- * (detail::plan_spelling).
+ * (detail::plan_spelling). A macOS share at the Data volume's mount point is spelled `/` too: the system volume reaches
+ * that volume through its firmlinks, so no walk of any root is planned.
  *
  * PRUNING. A unit's prune set is its network spellings and every in-scope mount point strictly BELOW its walk root,
  * refused and dropped mounts included, never an ancestor. The walk never lists them and reports nothing for them: the
@@ -523,7 +524,8 @@ struct NetworkSpelling {
 };
 
 /// THE ONE set of the places a search never opens: every network and strict-network mount of the table, as listed and,
-/// on macOS, in its other spelling (under the Data volume, or root-relative). The plan refuses a walk that would start
+/// on macOS, in its other spelling (under the Data volume, or root-relative; `/` for a share at the Data volume's mount
+/// point). The plan refuses a walk that would start
 /// at or below any of them, prunes those below a walk root and the macOS firmlink read is given them.
 [[nodiscard]] inline std::vector<NetworkSpelling> network_spellings(const yuzu::shared::MountTable& table, Os os) {
     std::vector<NetworkSpelling> out;
@@ -532,8 +534,11 @@ struct NetworkSpelling {
             !(yuzu::shared::is_network_mount_fstype(e.fstype) || yuzu::shared::is_strict_network_fstype(e.fstype)))
             continue;
         std::vector<std::string> both{std::string{yuzu::shared::detail::without_trailing_separators(e.mount_point)}};
-        if (os == Os::macos)
+        if (os == Os::macos) {
             yuzu::shared::add_macos_data_volume_aliases(both);
+            if (detail::plan_spelling(os, both.front()) == detail::plan_spelling(os, detail::kMacosDataVolume))
+                both.emplace_back("/");
+        }
         for (std::size_t i = 0; i < both.size(); ++i)
             out.push_back({std::move(both[i]), &e, i != 0});
     }

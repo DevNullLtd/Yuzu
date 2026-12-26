@@ -453,6 +453,41 @@ TEST_CASE("file_search volumes: no firmlink probe when the mount at '/' or at th
     CHECK_FALSE(fsr::firmlink_probe_for("/", no_data.table()));
 }
 
+TEST_CASE("file_search volumes: a share at the Data volume's mount point closes every walk of the system volume",
+          "[file_search][file_search_volumes][firmlinks]") {
+    using fsr::Reason;
+    using Rows = std::vector<std::pair<std::string, Reason>>;
+    const std::string data = "/System/Volumes/Data";
+    const std::string vm = "/System/Volumes/VM";
+    for (const std::string point : {data, std::string{"/system/volumes/DATA/"}}) {
+        CAPTURE(point);
+        Mounts m;
+        m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1")
+            .add(point, "nfs4", "9:9", "/", "server:/share")
+            .add(vm, "apfs", "1:6", "/", "/dev/disk3s6");
+        const std::string share = point == data ? data : "/system/volumes/DATA";
+        const Rows all = point == data
+                             ? Rows{{"/", Reason::behind_network_mount}, {share, Reason::network_mount},
+                                    {vm, Reason::behind_network_mount}}
+                             : Rows{{"/", Reason::behind_network_mount}, {vm, Reason::behind_network_mount},
+                                    {share, Reason::network_mount}};
+        for (const auto& table : {m.table(), with_firmlinks(m, {kLinks[1]}), with_firmlinks(m, kLinks)}) {
+            CAPTURE(table.firmlinks.has_value());
+            const auto rows = [&](const std::string& root) {
+                const VolumePlan p = build_plan(table, root, Os::macos);
+                REQUIRE(p.valid);
+                CHECK(p.units.empty());
+                return rows_of(p);
+            };
+            CHECK(rows("/") == all);
+            CHECK(rows("*") == all);
+            CHECK(rows("/Users") == Rows{{"/", Reason::behind_network_mount}});
+            CHECK(rows(data) == Rows{{share, Reason::network_mount}});
+            CHECK(rows(data + "/Users") == Rows{{share, Reason::network_mount}});
+        }
+    }
+}
+
 TEST_CASE("file_search volumes: a network mount on a firmlinked directory is pruned from the data tree under its data spelling",
           "[file_search][file_search_volumes][firmlinks]") {
     Mounts m = boot_container();
