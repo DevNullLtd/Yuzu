@@ -502,8 +502,8 @@ opener (`PosixFs::open_checked_detail`: no link followed at any hop, the opened 
 and the same reads and stats, with dataless materialisation switched off for the worker's thread from before the first
 libproc call to after the last read (a switch that fails is `failed` before anything is asked); on Windows, the system
 handle snapshot, the process binding, the one duplicate and the one attribute-only reopen on a probe thread (D2 update),
-the checks of the agent's own handle (the volume is NTFS, the name is the file's default data stream and, when the
-request carries an object id, the file's index is that id), then the held-file
+the checks of the agent's own handle (a request with no object id is refused; the file's index is that id; the name is
+the file's default data stream; the volume is NTFS), then the held-file
 hash body, which makes its own data reopen from that handle (`FILE_READ_DATA`, full sharing), takes the stamp, asks the
 cache, reads in 64 KiB chunks and takes the stamp again.
 
@@ -518,7 +518,7 @@ Windows the file index of a disk file; it is judged on the pinned descriptor bef
 memory, a pipe or a directory is another object, not a miss; a request that carries 0 is refused as `descriptor_reused` on
 Windows and is not checked on macOS and Linux; one exception on Windows, where the reopen judges what the duplicate names
 before the agent holds a handle to compare: a file on a remote device is `unverifiable_filesystem` whatever the
-identity, and an object that is not a file on a disk is `not_regular` when the request carries 0), anonymous memory (`memfd`), a named stream or a named fork of a file
+identity or stream name, and an object that is not a file on a disk is `not_regular` when the request carries 0), anonymous memory (`memfd`), a named stream or a named fork of a file
 (`named_stream`: on Windows the agent's own handle's name carries a `:stream` part, and on macOS the path carries a
 named-fork component), anything that is not a regular file (`not_regular`: a directory, pipe, socket or device is never
 opened for its data), a filesystem whose stamp is not trusted (`unverifiable_filesystem`), a file over the request's limit
