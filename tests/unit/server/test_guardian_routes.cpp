@@ -863,6 +863,31 @@ TEST_CASE("update_baseline_from_form is gated on GuaranteedState:Write",
     CHECK(h.baselines->get_members("bl1").size() == 1); // members untouched
 }
 
+TEST_CASE("update_baseline_from_form without Read refuses before the form can be shown again",
+          "[pg][guardian_routes][baseline][update][rbac]") {
+    // Every refusal of a save re-renders the edit form with the stored name and members, so a
+    // caller who holds Write but not Read, and so could never open the form, must be refused
+    // before any of that is built.
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    h.denied = {"GuaranteedState:Read"};
+
+    // A stale token would normally earn the re-rendered form with the stored contents.
+    auto res = h.sink.dispatch("POST",
+                               "/fragments/guardian/baseline/bl1?name=Renamed&expected_updated_at=1",
+                               "", "application/x-www-form-urlencoded");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 403);
+    CHECK(res->body.find("BL1") == std::string::npos);
+    CHECK(res->body.find("GuardOne") == std::string::npos);
+    CHECK(res->body.find("<form") == std::string::npos);
+    auto bl = h.baselines->get_baseline("bl1");
+    REQUIRE(bl.has_value());
+    CHECK(bl->name == "BL1");
+    CHECK(h.baselines->get_members("bl1").size() == 1);
+}
+
 TEST_CASE("create_baseline_from_form rejects an unknown member Guard name",
           "[pg][guardian_routes][baseline][create]") {
     Harness h;

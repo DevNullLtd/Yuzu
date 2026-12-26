@@ -3289,6 +3289,10 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                      return;
                  if (deny_cross_origin_(req, res, "guaranteed_state.baseline.update", id)) return;
                  if (!perm_fn_(req, res, "GuaranteedState", "Write")) return;
+                 // Every refusal re-renders the edit form, which shows the stored name and
+                 // members, so the save needs the Read the form's own GET needs: a caller who
+                 // could never open the form must not get its contents back from a failed save.
+                 if (!perm_fn_(req, res, "GuaranteedState", "Read")) return;
                  update_baseline_from_form(req, res, id);
              });
 }
