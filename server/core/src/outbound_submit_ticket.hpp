@@ -71,13 +71,15 @@ inline constexpr std::size_t kSubjectNameClip = 48;
 
 // --- the arguments --------------------------------------------------------------------------
 
-/// The parsed arguments of `submit_outbound_request`. The caller key is mandatory on this surface.
+/// The parsed arguments of `submit_outbound_request`. The caller key is mandatory on this surface;
+/// the ordering key is optional and, when given, is part of what an approval covers.
 struct SubmitArguments {
     std::int64_t connection_id = 0;
     std::string pack;
     std::string definition_id;
     VariableValues variables;
     std::string caller_key;
+    std::optional<std::string> ordering_key;
     std::optional<std::chrono::seconds> ttl; ///< nullopt = kMcpMaxTtl
     std::optional<std::string> approval_id;  ///< control-plane: not part of the request
 };
@@ -90,8 +92,8 @@ struct ArgumentFault {
 
 /// The arguments of a tools/call, or why not. Beyond the input schema (which the approval gate
 /// has already enforced for a supervised caller), this refuses an unknown key, a non-string
-/// variable value, more than kMcpMaxVariables variables, a lifetime over kMcpMaxTtl and a caller
-/// key the request store would refuse. Never throws.
+/// variable value, more than kMcpMaxVariables variables, a lifetime over kMcpMaxTtl, and a caller
+/// key or an ordering key the request store would refuse. Never throws.
 [[nodiscard]] std::expected<SubmitArguments, ArgumentFault>
 parse_submit_arguments(const nlohmann::json& arguments);
 
@@ -123,7 +125,10 @@ inline constexpr std::string_view kSubjectHeader = "outbound_submit v1";
 
 /// The subject text for `args` with the payload digest the dry run returned. One value per line;
 /// control and non-ASCII bytes in any shown name are folded to '_', a name over kSubjectNameClip
-/// bytes is cut and ends in "..."; no value of a variable and no caller key appears. Deterministic:
+/// bytes is cut and ends in "..."; no value of a variable, no caller key and no ordering key
+/// appears (an ordering key shows only as `ordering_key: present`, and is bound twice: through the
+/// payload digest and in the binding line). A subject without an ordering key is the same text as
+/// before ordering keys existed. Deterministic:
 /// the same arguments and digest give the same text, which is what the re-call is matched against.
 /// nullopt when the binding digest cannot be computed (the digest provider failed).
 [[nodiscard]] std::optional<std::string> build_ticket_subject(const SubmitArguments& args,
@@ -131,21 +136,26 @@ inline constexpr std::string_view kSubjectHeader = "outbound_submit v1";
 
 // --- the operator tools' ticket subject ------------------------------------------------------
 
-/// First line of the subject of `cancel_outbound_request` and `resolve_outbound_request`.
+/// First line of the subject of `cancel_outbound_request`, `resolve_outbound_request`,
+/// `replay_outbound_request` and `preview_outbound_request`.
 inline constexpr std::string_view kOperatorSubjectHeader = "outbound_operator v1";
 
-/// True for the two tools whose ticket carries an operator subject.
+/// True for the four tools whose ticket carries an operator subject.
 [[nodiscard]] constexpr bool is_operator_tool(std::string_view tool_name) noexcept {
-    return tool_name == "cancel_outbound_request" || tool_name == "resolve_outbound_request";
+    return tool_name == "cancel_outbound_request" || tool_name == "resolve_outbound_request" ||
+           tool_name == "replay_outbound_request" || tool_name == "preview_outbound_request";
 }
 
 /// The subject text of an operator tool's ticket (what an approver reads and what the ticket is
-/// matched with). It shows the request id, the action, the expected attempt number and the duplicate
-/// confirmation. `note` and `external_ref` appear only as present or absent and a length in bytes;
-/// the ticket binds their exact bytes through one SHA-256 digest line, so a call that changes either
-/// does not match. `approval_id` is control-plane and is not part of the subject. Deterministic:
-/// the same arguments give the same text. nullopt when `arguments` is not an object or the digest
-/// provider fails.
+/// matched with). It shows the request id, the action (`replay` and `preview` for those tools), the
+/// expected attempt number and the duplicate confirmation. `note` and `external_ref` appear only as
+/// present or absent and a length in bytes; `preview_token` appears as present or absent. The
+/// ticket binds the exact bytes of all three through one SHA-256 digest line, so a call that
+/// changes any of them does not match (a call with another preview token is another approval). A
+/// call with no preview token adds no token field to the binding and no `preview_token` line to
+/// the subject.
+/// `approval_id` is control-plane and is not part of the subject. Deterministic: the same arguments
+/// give the same text. nullopt when `arguments` is not an object or the digest provider fails.
 [[nodiscard]] std::optional<std::string>
 build_operator_ticket_subject(std::string_view tool_name, const nlohmann::json& arguments);
 
@@ -246,6 +256,8 @@ inline constexpr ApproverPermission kApproverPermissions[] = {
     {"mcp.submit_outbound_request", "OutboundRequest", "Execute"},
     {"mcp.cancel_outbound_request", "OutboundRequest", "Write"},
     {"mcp.resolve_outbound_request", "OutboundRequest", "Write"},
+    {"mcp.replay_outbound_request", "OutboundRequest", "Write"},
+    {"mcp.preview_outbound_request", "OutboundRequest", "Write"},
 };
 
 /// The row of `definition_id`, or nullptr when a ticket of it needs no permission beyond

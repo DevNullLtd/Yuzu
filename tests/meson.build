@@ -811,6 +811,7 @@ agent_test_exe = executable(
     'unit/test_agent_logging_local_dispatcher.cpp',  # agent_logging plugin: a UTF-8 agent.data_dir is read and named as UTF-8 text
     'unit/test_echo_local_dispatcher.cpp',        # #1567/#1846: real echo plugin via LocalDispatcher + KvStore-backed StandalonePluginContext, unguarded on every OS
     'unit/test_sync_source_app_usage.cpp',       # Wave 7b PR7b.3: app_usage daily-sync source
+    'unit/test_sync_source_protection.cpp',      # protection daily-sync source: row schema, parser, report, bounded collection
     'unit/test_execution_artifacts_parsers.cpp',   # Wave 7b PR7b.1: pure binary parsers over REAL CAPTURE fixtures + mutation fuzz
     'unit/test_execution_artifacts_local_dispatcher.cpp',  # Wave 7b PR7b.1: real plugin via LocalDispatcher, unguarded on every OS
     'unit/test_execution_artifacts_win_local.cpp',  # Wave 7b PR7b.1: Windows leg shape assertions, unguarded TU
@@ -2406,8 +2407,11 @@ if build_server
       'unit/server/test_outbound_quota_groups.cpp', # outbound REST engine (PR 2.1): quota group holds, learned budgets, tickets, bounds (pure, no PG)
       'unit/server/test_outbound_audit_reconciler.cpp', # outbound REST engine (PR 1.7): audit_owed reconciler over a fake store (no PG)
       'unit/server/test_outbound_resolution_service.cpp', # outbound REST engine (PR 1.9): operator cancel and resolve service over a fake store (no PG)
+      'unit/server/test_outbound_replay_preview.cpp', # outbound REST engine (PR 2.4): the preview of a request's next send over a fixture catalogue (pure, no PG)
       'unit/server/test_outbound_request_store_resolution.cpp', # outbound REST engine (PR 1.9): cancel, resolve, attempts, gauges, [pg][outbound_resolution]
       'unit/server/test_outbound_request_store_claim.cpp', # outbound REST engine (PR 1.6): claim, intent, settle, reclaim, [pg][outbound_claim]
+      'unit/server/test_outbound_request_store_ordering.cpp', # outbound REST engine (PR 2.3): ordering key claim rule, release, caps, [pg][outbound_ordering]
+      'unit/server/test_outbound_ordering_property.cpp', # outbound REST engine (PR 2.3): ordering rule under random fault schedules, [pg][outbound_ordering_property]
       'unit/server/test_outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store, [pg][outbound_request] (some cases need no PG)
       'unit/server/test_outbound_request_retention.cpp', # outbound REST engine (PR 1.10): row and tombstone retention, [pg][outbound_retention] (some cases need no PG)
       'unit/server/test_outbound_connection_admin.cpp', # outbound REST engine (PR 1.4): body reading, views, destination check, audit detail (pure, no PG)
@@ -2911,8 +2915,10 @@ if build_server
       'unit/server/test_software_licensing_store.cpp',
       'unit/server/test_software_licensing_ingestion.cpp',
       'unit/server/test_app_usage_store.cpp',       # Wave 7b PR7b.2
+      'unit/server/test_protection_store.cpp',      # protection daily-sync source: Postgres store
       'unit/server/test_certificate_inventory.cpp',  # slice-2 PR 2a-2a: store, ingest seam, lint
       'unit/server/test_app_usage_ingestion.cpp',   # Wave 7b PR7b.2
+      'unit/server/test_protection_ingestion.cpp',  # protection daily-sync source: parser and ingest seam
       'unit/server/test_app_usage_routes.cpp',      # Wave 7b PR7b.2
       'unit/server/test_device_inventory_store.cpp',
       'unit/server/test_device_ci_write_pause.cpp', # #7730: write pause + ingest-seam gate
@@ -4220,8 +4226,9 @@ test('macOS Endpoint Security app packaging',
   _python3_test,
   args: [files('test_macos_app_packaging.py')],
   suite: 'agent',
-  # 159 cases: 45 s measured on a Mac at load average 6, and 86 s with 157 cases at load average 22; the
-  # bound leaves room for a loaded CI runner.
+  # 45 s measured on a Mac at load average 6 with 159 cases, and 86 s with 157 cases at load average 22.
+  # #10962 added 14 cases, harness self-tests that spend about 15 s in deliberate timeouts. The bound
+  # leaves room for a loaded CI runner.
   timeout: 240,
 )
 # The user-session bridge's Objective-C++ targets must carry the project's deployment target (their
@@ -5739,6 +5746,33 @@ test('outbound REST engine retention lexical gate (PR 1.10)',
   timeout: 60,
 )
 
+# Outbound REST engine (PR 2.3): the ordering key gate. The blocking states have one live spelling
+# (the constant the claim and the read of `blocked_by` use; migration 5 keeps its own frozen copy,
+# equal to it today); the claim holds the ordering predicate over the same connection, submitter and
+# key with a strictly earlier position; the prune and payload-drop expressions let no keyed `dead`
+# request through while the texts migrations 3 and 4 applied are unchanged; the key's value reaches
+# no log line or audit detail; and the ordering sequence is created with CACHE 1 and probed for it
+# at open. Lexical; carries its own mutation self-tests.
+test('outbound REST engine ordering key lexical gate (PR 2.3)',
+  _python3_test,
+  args: [files('test_outbound_ordering_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# Outbound REST engine (PR 2.4): the replay gate. The preview includes no transport, credential or
+# store header and names no `open_credential`, `inject_credential` or `send(`; the replay UPDATE
+# moves only a `dead` request that still holds its payload, raises the generation and never assigns
+# the ordering position; the replay route has a fresh-MFA step-up row; the credential header of a
+# preview carries only the fixed `[credential]` text; and the replay audit action has one spelling.
+# Lexical; carries its own mutation self-tests.
+test('outbound REST engine replay lexical gate (PR 2.4)',
+  _python3_test,
+  args: [files('test_outbound_replay_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # The outbound circuit breaker (PR 2.2): the breaker files are a pure leaf (no I/O, no clock read,
 # no thread), its defaults and names are pinned, and the sender admits each send through it before
 # the send intent and leaves open connections out of the claim. Lexical; carries its own mutation
@@ -6365,6 +6399,19 @@ test('DEX Apps wiring lexical gate (#7520, #7519)',
 test('agent decommission cascade wiring lexical gate (#5675)',
   _python3_test,
   args: [files('test_decommission_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# AM-12 wiring pin for the `protection` daily-sync source: both ReportInventory handlers call the
+# ingest helper behind an open-store guard and nack a throw, the store's replace and delete take the
+# per-agent advisory lock once each (the touch never), boot refuses a store that does not open and
+# readiness reports it, and the agent looks the antivirus and bitlocker plugins up and registers
+# the source once. Every unit test builds its own seam, so none sees a production seam left
+# unconnected. Carries its own in-memory mutation self-test. No build required. Suite 'docs'.
+test('protection source wiring lexical gate (AM-12)',
+  _python3_test,
+  args: [files('test_protection_wiring_lexical.py')],
   suite: 'docs',
   timeout: 60,
 )

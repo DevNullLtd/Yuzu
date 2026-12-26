@@ -28,7 +28,7 @@
 ///     (ADR-3018 Decision 9, amended Wave 7 PR7.2; Decision 11): ONE SCOPED
 ///     securable, `Decommission:Delete` — a device-level erasure grant that
 ///     authorizes for the cascade's WHOLE blast radius, not the individual
-///     securables that govern each store's READ. It erases TEN per-agent stores:
+///     securables that govern each store's READ. It erases ELEVEN per-agent stores:
 ///     the original five — `InventoryStore`, `SoftwareInventoryStore`,
 ///     `DeviceInventoryStore` (ADR-0016, read-gated by `Inventory`),
 ///     `AppPerfDailyStore` (DEX behavioural PII, read-gated by `GuaranteedState`),
@@ -42,7 +42,8 @@
 ///     `guardian_agent_rule_status`, read-gated by `GuaranteedState`; the device's pending census
 ///     evidence is retired, while its Guardian event log and DEX observations are not erased and
 ///     expire by retention, which is 30 days by default; rows written while the retention
-///     setting is 0 or below never expire), plus the agent's management-group memberships (#6352,
+///     setting is 0 or below never expire), plus `ProtectionStore` (the endpoint protection and
+///     disk encryption record; no read route ships), plus the agent's management-group memberships (#6352,
 ///     public key `management_group_memberships`, read-gated by `ManagementGroup`: every group,
 ///     static and dynamic and root, in one transaction of two statements over the groups it locked
 ///     at its start; the enrolment row is NOT touched, so the same

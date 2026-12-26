@@ -63,9 +63,13 @@ inline constexpr std::string_view kSyncDefinitionId = "__sync__.now";
 inline constexpr std::size_t kMaxIdLen = 256;
 /// A scope DSL expression is a few atoms; the 4 KiB body cap is the outer bound.
 inline constexpr std::size_t kMaxExpressionLen = 1024;
-/// The one source a fan-out may request (the per-device route accepts more; a herd of
-/// `all` is not what the Software page asks for).
+/// The source a run asks for unless the request names another, and the only one a fan-out may
+/// request (the per-device route accepts more; a herd of `all` is not what the Software page
+/// asks for).
 inline constexpr std::string_view kSource = "installed_software";
+/// The one other source a run may name, and only for one agent id (the per-device route's
+/// `source=protection`).
+inline constexpr std::string_view kProtectionSource = "protection";
 /// Audit wording for a caller-supplied expression: bounded, field delimiters defanged.
 inline constexpr std::size_t kAuditTokenMax = 128;
 
@@ -81,6 +85,8 @@ struct Selector {
     /// `"last_synced_before"`: epoch seconds. Only devices whose last accepted installed-software
     /// report is OLDER than this are asked (a device that never reported counts as older).
     std::optional<std::int64_t> last_synced_before{};
+    /// `"source"` in the body: `installed_software` (the default) or `protection`.
+    std::string source{kSource};
 };
 
 [[nodiscard]] inline bool token_ok(std::string_view s, std::size_t max_len) {
@@ -93,8 +99,9 @@ struct Selector {
 }
 
 /// Parse a request body into the selector it names, or the caller-facing 400 message. `source`
-/// is optional and may only be `installed_software` (anything else is refused); it selects
-/// nothing, so it is checked here and not carried.
+/// is optional: `installed_software` (the default), or `protection` for one agent id with no
+/// `last_synced_before` (the freshness read is the installed-software one); anything else is
+/// refused.
 ///
 /// `scope` is `__all__`, `group:<id>` or an agent id; `scope_expression` is a scope DSL
 /// expression. They are ALTERNATIVES (supplying both is refused, mirroring
@@ -110,11 +117,14 @@ struct Selector {
     if (!body.is_object())
         return std::unexpected("body must be a JSON object");
 
+    std::string source{kSource};
     if (const auto it = body.find("source"); it != body.end()) {
         if (!it->is_string())
             return std::unexpected("source must be a string");
-        if (it->get_ref<const std::string&>() != kSource)
-            return std::unexpected("source must be installed_software");
+        const auto& named = it->get_ref<const std::string&>();
+        if (named != kSource && named != kProtectionSource)
+            return std::unexpected("source must be installed_software or protection");
+        source = named;
     }
 
     bool confirm = false;
@@ -187,6 +197,13 @@ struct Selector {
     // empty id.
     if (sel.arm == DispatchArm::Group && sel.expr.size() == kGroupScopePrefix.size())
         return std::unexpected("group scope needs an id: group:<id>");
+    if (source == kProtectionSource) {
+        if (sel.arm != DispatchArm::Ids)
+            return std::unexpected("source protection needs one agent id as scope");
+        if (synced_before)
+            return std::unexpected("last_synced_before applies to installed_software only");
+    }
+    sel.source = std::move(source);
     sel.confirm = confirm;
     sel.last_synced_before = synced_before;
     return sel;
@@ -585,6 +602,7 @@ template <class VersionFn, class SupportsFn>
 /// `delay_max_s` is the spread window the run was admitted with (0 = immediate).
 [[nodiscard]] inline std::string audit_detail(const Selector& sel, const Counts& c, std::int64_t delay_max_s) {
     return "scope=" + audit_token(sel.expr) + " arm=" + std::string(dispatch_arm_label(sel.arm)) +
+           " source=" + sel.source +
            " requested=" + std::to_string(c.requested) +
            " reached=" + std::to_string(c.reached) +
            " skipped_offline=" + std::to_string(c.skipped_offline) +
@@ -607,14 +625,15 @@ template <class VersionFn, class SupportsFn>
 /// here; the Runner sets it on the answer a joining request receives.
 [[nodiscard]] inline nlohmann::json summary_json(const Counts& c, const std::string& command_id,
                                                  std::int64_t requested_at, const std::string& execution_id,
-                                                 std::int64_t delay_max_s) {
+                                                 std::int64_t delay_max_s,
+                                                 std::string_view source = kSource) {
     nlohmann::json out = {{"requested", c.requested},
                           {"agents_reached", c.reached}, // the name /api/command and the per-device route use
                           {"skipped_offline", c.skipped_offline},
                           {"skipped_version", c.skipped_version},
                           {"skipped_fresh", c.skipped_fresh},
                           {"command_id", command_id},
-                          {"source", std::string(kSource)},
+                          {"source", std::string(source)},
                           {"requested_at", requested_at},
                           {"delay_max_s", delay_max_s},
                           {"estimated_completion_at", requested_at + delay_max_s},

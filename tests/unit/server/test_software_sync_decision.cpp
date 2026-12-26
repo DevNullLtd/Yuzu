@@ -122,6 +122,28 @@ TEST_CASE("sync request: ambiguous; empty or mistyped selectors are refused", "[
     CHECK_FALSE(ss::parse_request(json::parse("{not json", nullptr, false)).has_value()); // discarded
 }
 
+TEST_CASE("sync request: source protection is for one agent id and no freshness filter",
+          "[server][software_sync]") {
+    const auto one = ss::parse_request(json::parse(R"({"scope":"host-01","source":"protection"})"));
+    REQUIRE(one.has_value());
+    CHECK(one->arm == DispatchArm::Ids);
+    CHECK(one->source == "protection");
+    // The default is installed_software, named or not.
+    CHECK(ss::parse_request(json::parse(R"({"scope":"host-01"})"))->source == "installed_software");
+    CHECK(ss::parse_request(json::parse(R"({"scope":"__all__","source":"installed_software"})"))->source ==
+          "installed_software");
+    const char* refused[] = {
+        R"({"scope":"__all__","source":"protection"})",                          // a fan-out is installed_software only
+        R"({"scope":"group:finance","source":"protection"})",
+        R"({"scope_expression":"ostype == \"linux\"","source":"protection"})",
+        R"({"scope":"host-01","source":"protection","last_synced_before":5})",   // the freshness read is installed_software's
+    };
+    for (const char* b : refused) {
+        INFO(b);
+        CHECK_FALSE(ss::parse_request(json::parse(b)).has_value());
+    }
+}
+
 TEST_CASE("sync request: id and expression length bounds are inclusive", "[server][software_sync]") {
     const std::string id_ok(ss::kMaxIdLen, 'a'), id_long(ss::kMaxIdLen + 1, 'a');
     const std::string ex_ok(ss::kMaxExpressionLen, 'a'), ex_long(ss::kMaxExpressionLen + 1, 'a');
@@ -489,12 +511,12 @@ TEST_CASE("sync audit detail carries scope; arm, the counts and the spread", "[s
     const ss::Counts c{.requested = 12, .reached = 7, .skipped_offline = 3, .skipped_version = 2,
                        .skipped_fresh = 0};
     CHECK(ss::audit_detail(sel, c, 0) ==
-          "scope=group:finance arm=group requested=12 reached=7 skipped_offline=3 skipped_version=2 "
+          "scope=group:finance arm=group source=installed_software requested=12 reached=7 skipped_offline=3 skipped_version=2 "
           "skipped_fresh=0 delay_max_s=0");
     const ss::Counts fresh{.requested = 12, .reached = 5, .skipped_offline = 3, .skipped_version = 2,
                            .skipped_fresh = 2};
     CHECK(ss::audit_detail(sel, fresh, 3600) ==
-          "scope=group:finance arm=group requested=12 reached=5 skipped_offline=3 skipped_version=2 "
+          "scope=group:finance arm=group source=installed_software requested=12 reached=5 skipped_offline=3 skipped_version=2 "
           "skipped_fresh=2 delay_max_s=3600");
     // A hostile expression cannot forge a second field or a new line.
     sel = {DispatchArm::Scope, "x\nrequested=0"};
@@ -554,6 +576,7 @@ TEST_CASE("sync summary: counts only; never a per-device list", "[server][softwa
     for (const auto& [k, v] : j.items())
         CHECK_FALSE(v.is_array());
     // A run that could not be tracked says so with null, never an empty string.
+    CHECK(ss::summary_json({}, "c", 5, "", 0, "protection")["source"] == "protection");
     const auto untracked = ss::summary_json({}, "", 5, "", 0);
     CHECK(untracked["execution_id"].is_null());
     CHECK(untracked["estimated_completion_at"] == 5);

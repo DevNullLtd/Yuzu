@@ -62,7 +62,9 @@ schema change.
     sets it in the statement that settles a request (a denial release and a reclaim to
     `needs_resolution` also set it) and clears it once that attempt's outcome audit row is stored,
     so a failed audit write after an effect never causes a second send of that request. A request
-    that settles to `retry_wait` is sent again by design. That is the sender's release, not this one.
+    that settles to `retry_wait` is sent again by design, once its row is stored: the sender does
+    not claim a `retry_wait` request that still owes its row (ADR-0079, Decision 13). That is the
+    sender's release, not this one.
 
 ## Consequences
 
@@ -96,9 +98,8 @@ tracked in #10780 and #10950.
    `needs_resolution` is never selected by either stage, at any age. An ended request whose audit row
    is still owed (`audit_owed` or `submit_audit_owed`) is not selected by the delete stage until the
    flag clears, but the payload drop does not wait for the flag: the values are not the evidence the
-   flag protects. `dead` is dropped and pruned like the others; the rule for an ordered key's
-   blocking head is a later decision and will amend the two expressions that select rows
-   (`kPrunableAtSql` and `kPayloadDroppableAtSql`). Migrations 3 and 4 build their indexes from
+   flag protects. `dead` is dropped and pruned like the others, except a `dead` request that has an
+   ordering key (see "Update: ordering key"). Migrations 3 and 4 build their indexes from
    frozen literal copies of those expressions, not from the constants, so amending a constant does
    not change the text of an applied migration (the runner refuses a stored version whose text
    differs).
@@ -175,3 +176,154 @@ Accepted limits: the identity fields and the payload digest stay on a request fo
 ended, 150 days longer than its variable values; a request id is readable for 180 days; removed values and deleted rows remain in database backups and write-ahead log until those expire, and PostgreSQL keeps the earlier version of an updated row until vacuum reclaims it; a caller
 key is stored in the clear on the request and then on its record, so a caller key must not carry
 personal data; a request whose audit row stays owed is not deleted.
+
+## Update: ordering key
+
+An optional `ordering_key` on a request asks that requests sharing it are sent in the order they were
+queued. The guarantee: Yuzu does not start sending a keyed request until every earlier request of its key
+(same connection, same submitter) has ended. `delivered`, `cancelled`, `expired` and `abandoned` have
+ended; `pending`, `sending`, `retry_wait`, `needs_resolution` and `dead` have not. Arrival order at the
+vendor is not promised while an earlier ambiguous attempt may still be in flight (the delayed-former-sender
+residual of ADR-0079), and two submitters' requests for one record are not ordered against each other.
+
+1. **Sequence under the enqueue lock.** A request with a key takes `ordering_seq` from the sequence
+   `request_ordering_seq` in the same insert, inside the transaction that holds the enqueue advisory lock to
+   its commit, so a larger number is always a later commit. `created_at` is not used: it is the transaction's
+   start time and can invert against commit order. That holds only while the sequence is created with `CACHE 1`
+   (migration 5 does so): with a larger cache, sessions take blocks of numbers ahead and hand them out of commit
+   order. The store checks the cache size when it opens and refuses to start if it has been changed. An
+   unkeyed request has neither a key nor a number (a check constraint ties the two columns together), so a
+   request submitted without a key behaves as before.
+   The sequence is owned by the column `request.ordering_seq`, so a dump of the table can carry it. A
+   restore of the request table alone, or a manual change of the sequence, can still leave the sequence behind
+   the stored numbers: the next keyed submit would then collide with a stored number, or take a place before
+   requests that were queued earlier. So at start, after the schema check and before it reports open, the store
+   takes the enqueue lock and, when the sequence's next number is not greater than the highest stored
+   `ordering_seq`, moves the sequence forward so that the next number is one past it, and logs one warning
+   with the next number before and after (numbers only). The sequence is never moved backward. If that step
+   fails, the store does not open. That transaction waits up to 15 seconds for the enqueue lock (a request
+   waits 2 seconds), because a refusal to open costs a restart; the statement bound is raised with it, since
+   it also counts the lock wait.
+   The start-time repair cannot see a restore or a manual change made while a replica is running. So the
+   keyed insert takes its position as the larger of `nextval` and one more than the highest stored
+   `ordering_seq` (read from the unique index on that column, under the enqueue lock that is held to
+   commit), so a position is always above every committed one: it cannot collide with a stored position or
+   fall into a gap below a queued request. When the second number was the larger, the same transaction
+   moves the sequence forward to the position it took and logs one warning with the numbers. A restore
+   that has not committed yet is invisible to it, and requests stored earlier are not renumbered, so the
+   operator procedure is to stop every replica before restoring the table or setting the sequence back.
+   The server's role needs `USAGE`, `SELECT` and `UPDATE` on the sequence (it owns it when it ran the migration) and
+   a read-write connection, because the repair and the guard call `setval`.
+   Over MCP the number is taken when the approved submit is stored, not when the ticket was created.
+2. **Claim predicate.** The claim statement skips a keyed request while any request of the same connection,
+   submitter and key with a smaller `ordering_seq` is in one of the blocking states, which one constant
+   (`kOrderingBlockingStatesSql`) spells for the claim and for the read view. Migration 5 builds the
+   partial index `request_ordering_block_idx` that serves the probe from a frozen copy of that text,
+   which a test pins equal to the constant today. The claim lock already serialises claimers, so no
+   second claimer passes the check at the same time. A blocked request is still `pending` or `retry_wait`
+   and still expires at its own `expires_at`: a key blocked for longer than its requests' lifetimes loses
+   its later requests.
+3. **Scope is connection, submitter and key.** The submitter is the root principal that submitted (never an
+   approver). A token acts as the account that minted it, so the key scope is that account, shared by every
+   token the account mints: two integrations that use one account's tokens share their keys. That is a design
+   choice, documented for operators. A connection-wide scope was rejected: any account that may submit could stall another account's
+   key by queuing a request that ends `dead`. The cost is accepted and documented: requests for one record
+   from two principals are not ordered against each other.
+4. **`dead` holds the key, and an operator cancels or replays it.** Skipping a request that failed or whose
+   outcome is unknown would break the order, so `dead` blocks. A request that expires unsent releases the
+   key, because its lifetime is the bound the caller chose for how long it may wait. An operator can
+   also send a `dead` head again by replay (a replay keeps its place in the order). The
+   operator cancel (same permission, step-up and audit as for a queued request) also accepts a `dead` request
+   that has an ordering key and moves it to `cancelled` with the reason `operator_cancelled`, keeping the
+   `outcome` of the failure; the transition table gains `dead -> cancelled` and the store enforces it only
+   when `ordering_key IS NOT NULL`, so an unkeyed `dead` request stays uncancellable (it blocks nothing).
+   `needs_resolution` is released by the existing resolve actions, and `send_again` keeps the request's
+   `ordering_seq`, so it stays the head.
+5. **Retention never prunes a blocking head.** Both selecting expressions, `kPrunableAtSql` and
+   `kPayloadDroppableAtSql`, select `dead` only when `ordering_key IS NULL`. A keyed `dead` request keeps its
+   row and its variable values at any age until it is cancelled, or replayed and then ends, then ages like
+   the other ended states. The expressions stay row-local, so they remain valid index expressions.
+   Migration 5 drops and recreates `request_prune_idx` and `request_payload_drop_idx` for the new
+   expressions; migrations 3 and 4 keep their frozen literal text.
+6. **An unreleased keyed `dead` request counts toward its own submitter's queue cap only.** The
+   per-submitter cap counts `dead` rows with an ordering key as it counts the four queued states; the
+   global count cap and the body-byte cap count the four queued states only, as before, so the queue
+   gauges, the 80 percent alert and their texts stay true. Without a count, a holder of the submit
+   permission could add unprunable rows without limit, one fresh key per rejected request; counting them
+   against the submitter's own cap bounds that without letting one submitter's rows take room from the
+   others. A design limit: the rows are bounded per submitter, not globally. The per-submitter queue
+   index is recreated in migration 5 to match.
+7. **The key is part of the payload digest.** It is appended to the digest input only when present, so every
+   unkeyed digest, stored row and dedup record is byte-identical to before. The same caller key with a
+   different ordering key is a `key_conflict`, and an MCP approval is bound to the key. A submit with an
+   ordering key must also carry a caller key (MCP already requires one; REST refuses the body with the reason
+   `ordering_key_needs_caller_key`): a repeat of a submit whose answer was lost then finds the first request
+   instead of queuing a second one behind later requests of the key. The view shows
+   `has_ordering_key` and, for a waiting request, `blocked_by` (the id of the earliest blocking request,
+   always the same submitter's); the key value is never shown, and the live `success` submit audit row says `ordered=true` or
+   `ordered=false`, never the key.
+8. **Migration 5** creates the sequence and adds the nullable `ordering_key` and `ordering_seq` columns,
+   their checks (key charset and length; both or neither), the unique index on `ordering_seq` and the
+   blocking-state partial index, and recreates the three indexes above. A request submitted without a key has no
+   key and no number. The store's probe refuses to open a schema without the two columns, the sequence, the named
+   check that both or neither of the key and the number are set (validated), the unique index on
+   `ordering_seq`, the claim index (valid, four columns, a predicate present) or the three recreated
+   indexes with the ordering predicate. It does not probe the key's character and length check, nor
+   which predicate the claim index has; the C++ validators refuse a bad key before the insert.
+
+Alternatives rejected:
+
+- **A connection-wide key scope.** Rejected for the stall risk in item 3.
+- **`dead` does not block until replay exists.** Smaller, but it gives up the rule that a later request is not
+  sent ahead of one that failed; with a key blocked on `dead`, the order stays right and an operator decides.
+- **A separate "release" verb.** More surface (a route, a tool, a permission decision) for the same effect as
+  cancelling a request that will not be sent; the cancel already carries the right permission, step-up and
+  audit.
+- **Ordering by `created_at`.** It is the transaction's start time, so a request that starts earlier can
+  commit later.
+- **Showing the key value in the view.** The caller key is never shown, and the ordering key is held to the
+  same rule.
+
+Accepted limits: a key blocked by `dead` or `needs_resolution` stays blocked until an operator acts, and its
+later requests expire at their lifetime; an unreleased keyed `dead` request keeps its row and its variable
+values at any age and holds its submitter's share of the queue cap; no metric or alert names a blocked key; ordering is within one
+connection and one submitter only.
+
+## Update (2026-12-26): replay and preview of a `dead` request
+
+An operator can send a `dead` request again, and can see what the next send would be first. The
+decisions below hold for the replay and the preview.
+
+1. **Replay moves `dead` to `pending`.** The transition table allows `dead -> pending`, and the replay
+   makes that move. The store makes it one guarded update: the request must be `dead`, at the attempt
+   number the caller read, with its variables still held, and it must not owe the sender's outcome row.
+   The generation rises by one (so the vendor sees a new idempotency key), the reason is
+   `operator_replayed`, and the queue caps are checked in the same transaction under the enqueue lock.
+   The request keeps its `ordering_key` and `ordering_seq`, so a keyed request keeps its place and is
+   sent before the requests queued after it.
+2. **The lifetime restarts.** A replay gives the request a full default lifetime (24 hours), as `send_again`
+   does; the lifetime it was submitted with is not kept. A replayed request on a paused connection waits at
+   most that lifetime, then ends `expired`, cannot be replayed and releases its key.
+3. **The preview token is required.** A replay carries the token of a preview read just before. The token
+   binds the request id, its attempt number, the next generation, the payload digest, the pack digest the
+   request stored and the connection's id and revision, never a rendered value. It is a staleness check, not
+   a secret. `send_again` accepts the token optionally. A pack that changed since the request was submitted
+   is refused by the preview itself, not by the token.
+4. **No second confirmation.** A `dead` request had no effect in its current generation: every send whose
+   outcome is unknown goes to `needs_resolution`, which keeps its own action and its duplicate-risk
+   confirmation. The token is the confirmation of a replay. The one extra guard, `effect_unknown`, reads
+   the attempt of the request's latest claim only. It does not read the attempts of earlier claims: when an
+   operator sent the request again earlier, that decision already carried the duplicate-risk confirmation,
+   and refusing every older ambiguous attempt would send the operator to a new submit with the same risk
+   and no place in the order. The operator is told to read the earlier attempts in the audit rows first.
+5. **The preview is a masked read.** It renders what the next send would be, with personal values replaced
+   by a stand-in and the credential header named without a value; it opens no credential and sends nothing.
+   A preview served over REST writes no audit row by design, because personal values are masked and the
+   credential is never opened; other values are shown in clear to a holder of `OutboundRequest:Write`, the
+   permission the preview needs. The MCP twin writes the generic row every MCP call writes.
+6. **Retention and ordering follow the replay.** A replayed request is not ended while it is sent again,
+   so its retention windows restart at its last end, and no count limit is set on replays. A keyed
+   `dead` request holds its key until it is cancelled, or replayed and it then ends.
+
+ADR-0079 decision 4 says that a `dead` request can be sent again, and its decision 13 names the replay
+among the operator changes that write a request's owed row first.

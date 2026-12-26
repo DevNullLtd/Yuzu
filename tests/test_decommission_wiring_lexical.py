@@ -34,7 +34,7 @@ SRC = ROOT / "server" / "core" / "src"
 _RAW_OPEN = re.compile(r'"([^ ()\\\t\v\f\n"]{0,16})\(')
 # A struct member of the shape `Type* name{nullptr};`.
 _FIELD = re.compile(r"\b\w+\s*\*\s*(\w+)\s*\{\s*nullptr\s*\}\s*;")
-_MIN_FIELDS = 10  # the tenth store (management_group_memberships, #6352) joined a nine-store cascade
+_MIN_FIELDS = 11  # the cascade has eleven stores
 
 
 def strip_comments(text: str) -> str:
@@ -174,13 +174,19 @@ class DecommissionWiring(unittest.TestCase):
         cases = {
             "the ninth store is not wired": mutated(
                 "server.cpp", ".guaranteed_state = guaranteed_state_store_.get(),", ""),
-            "the tenth store is not wired": mutated(
+            "the last store is not wired": mutated(
                 "server.cpp",
                 ".management_group_memberships = mgmt_group_store_.get(),", ""),
             "the first store is not wired": mutated(
                 "server.cpp", ".inventory = inventory_store_.get(),", ""),
             "a store is wired from a literal null": mutated(
                 "server.cpp", ".app_usage = app_usage_store_.get(),", ".app_usage = nullptr,"),
+            "the protection store is wired from a literal null": mutated(
+                "server.cpp", ".protection = protection_store_.get(),", ".protection = nullptr,"),
+            "the protection store is not wired": mutated(
+                "server.cpp", ".protection = protection_store_.get(),", ""),
+            "the protection store is not registered": mutated(
+                "agent_decommission.cpp", "stores.protection", "stores.inventory", count=-1),
             "a field the struct lacks is initialised": mutated(
                 "server.cpp", ".guaranteed_state = guaranteed_state_store_.get(),",
                 ".guaranteed_state = guaranteed_state_store_.get(), "
@@ -190,7 +196,7 @@ class DecommissionWiring(unittest.TestCase):
                 "// .guaranteed_state = guaranteed_state_store_.get(),"),
             "a struct field is not registered": mutated(
                 "agent_decommission.cpp", "stores.guaranteed_state", "stores.inventory", count=-1),
-            "the tenth struct field is not registered": mutated(
+            "the last struct field is not registered": mutated(
                 "agent_decommission.cpp", "stores.management_group_memberships",
                 "stores.inventory", count=-1),
             "a new struct field is never wired": mutated(

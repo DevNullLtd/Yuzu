@@ -122,6 +122,7 @@ struct SubmitRefusal {
     switch (error) {
     case RequestError::BadSubmitter:
     case RequestError::BadCallerKey:
+    case RequestError::BadOrderingKey:
     case RequestError::BadTtl:
     case RequestError::BadId:
     case RequestError::UnknownDefinition:

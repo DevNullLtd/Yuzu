@@ -8,6 +8,7 @@
 
 #include "outbound_pack.hpp"
 #include "outbound_render.hpp"
+#include "outbound_replay_preview.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <spdlog/sinks/ostream_sink.h>
@@ -142,6 +143,9 @@ public:
     RequestResult<bool> late_result = true; ///< what record_late_result answers
     RequestResult<bool> mark_result = true; ///< what mark_audit_written answers
     std::int64_t owed = 0;                  ///< what count_audit_owed answers
+    std::int64_t oldest_age = 0;            ///< what oldest_audit_owed_age_seconds answers
+    std::optional<Err> oldest_error;        ///< empty: oldest_audit_owed_age_seconds answers
+    int oldest_reads = 0;                   ///< how many times it was asked
     std::string secret = kSecret;           ///< the credential bytes open_credential gives
     int connection_reads = 0;
     int credential_opens = 0;
@@ -229,6 +233,12 @@ public:
         return mark_result;
     }
     RequestResult<std::int64_t> count_audit_owed() const override { return owed; }
+    RequestResult<std::int64_t> oldest_audit_owed_age_seconds() const override {
+        ++const_cast<FakeBackend*>(this)->oldest_reads;
+        if (oldest_error)
+            return std::unexpected(*oldest_error);
+        return oldest_age;
+    }
     std::expected<Connection, ConnectionError> connection(std::int64_t id) const override {
         ++const_cast<FakeBackend*>(this)->connection_reads;
         if (const auto found = by_id.find(id); found != by_id.end())
@@ -618,6 +628,78 @@ TEST_CASE("sender: every send-time refusal and hold, in order, with no send and 
         CHECK(rig.rows[0].result == (row.hold ? "held" : "denied"));
         CHECK(rig.backend.marked.size() == (row.hold ? 0U : 1U));
     }
+}
+
+TEST_CASE("sender and preview: each refusal of the preview is the refusal the sender gives for the "
+          "same row, connection and catalogue, and a good row passes both",
+          "[outbound_sender][outbound_preview_parity]") {
+    // One row, one connection and one catalogue go to the preview and to the sender. For each
+    // check that both have, the refusal is the same one, by name. A check added to one and not to
+    // the other, or reordered, fails here.
+    struct Row {
+        const char* name;
+        std::function<void(Rig&)> arrange;
+        std::optional<SendRefusal> refusal; ///< empty: both accept
+    };
+    const std::vector<Row> rows{
+        {"a good row", [](Rig&) {}, std::nullopt},
+        {"connection removed",
+         [](Rig& r) { r.backend.conn = std::unexpected(ConnectionError::NotFound); },
+         SendRefusal::ConnectionRemoved},
+        {"definition not allowed",
+         [](Rig& r) {
+             r.backend.conn->spec.allowed = {{"example_api", "ping"}};
+         },
+         SendRefusal::DefinitionNotAllowed},
+        {"definition no longer shipped",
+         [](Rig& r) {
+             r.backend.queue[0].definition_id = "gone";
+             r.backend.conn->spec.allowed.push_back({"example_api", "gone"});
+         },
+         SendRefusal::DefinitionNotShipped},
+        {"pack digest changed",
+         [](Rig& r) { r.backend.queue[0].pack_digest_hex = std::string(64, '0'); },
+         SendRefusal::PackChanged},
+        {"connection fails the write-time rules",
+         [](Rig& r) { r.backend.conn->spec.host = "10.0.0.1"; }, SendRefusal::ConnectionInvalid},
+        {"a required variable missing",
+         [](Rig& r) { r.backend.queue[0].variables = std::string{}; }, SendRefusal::RenderFault},
+    };
+    for (const auto& row : rows) {
+        INFO(row.name);
+        Rig rig;
+        row.arrange(rig);
+        const RequestRecord record = rig.backend.queue[0];
+        const Connection* connection = rig.backend.conn ? &*rig.backend.conn : nullptr;
+        const auto preview = build_preview(PreviewInput{record, connection, rig.catalogue, false});
+        CHECK(rig.tick() == 1);
+        if (!row.refusal) {
+            CHECK(preview.has_value());
+            CHECK(rig.transport.sends == 1);
+            CHECK(rig.backend.releases.empty());
+            continue;
+        }
+        REQUIRE_FALSE(preview.has_value());
+        const std::string name{send_refusal_name(*row.refusal)};
+        CHECK(preview_refusal_name(preview.error()) == name);
+        CHECK(rig.transport.sends == 0);
+        CHECK(rig.counter(kRefused, "reason", name.c_str()) == 1.0);
+    }
+
+    // The one difference by design: a paused connection is a hold for the sender and a state the
+    // preview reports, so the replayed request waits and is not refused.
+    Rig paused;
+    paused.backend.conn->paused = true;
+    const RequestRecord record = paused.backend.queue[0];
+    const auto preview =
+        build_preview(PreviewInput{record, &*paused.backend.conn, paused.catalogue, false});
+    REQUIRE(preview.has_value());
+    CHECK(preview->paused);
+    CHECK(paused.tick() == 1);
+    CHECK(paused.transport.sends == 0);
+    REQUIRE(paused.backend.releases.size() == 1);
+    CHECK(paused.backend.releases[0].to == S::RetryWait);
+    CHECK(paused.counter(kRefused, "reason", "connection_paused") == 1.0);
 }
 
 TEST_CASE("sender: a federated submitter is denied, dead, with one audit row, and is not sent",
@@ -2562,6 +2644,37 @@ TEST_CASE("sender: the metrics are seeded at zero before any tick, and the audit
     CHECK(rig.metrics.serialize().find("yuzu_server_outbound_audit_owed 1") != std::string::npos);
 }
 
+TEST_CASE("sender: the oldest-owed gauge is seeded at zero, is set from the backend's read, and "
+          "keeps its last value when the read fails",
+          "[outbound_sender][metrics]") {
+    Rig rig;
+    const std::string name = "yuzu_server_outbound_audit_owed_oldest_seconds";
+    // Read from the serialised registry, never through gauge(): a lookup creates a missing series
+    // at 0, so it would pass with the seed deleted.
+    CHECK(rig.metrics.serialize().find(name + " 0") != std::string::npos);
+    CHECK(rig.metrics.serialize().find("# TYPE " + name + " gauge") != std::string::npos);
+
+    rig.backend.queue.clear();
+    rig.backend.oldest_age = 95;
+    rig.tick();
+    CHECK(rig.backend.oldest_reads == 1);
+    CHECK(rig.metrics.serialize().find(name + " 95") != std::string::npos);
+    // The read fails: the gauge keeps 95 (it is not zeroed, and the new age is not taken).
+    rig.backend.oldest_age = 7;
+    rig.backend.oldest_error = Err::Unavailable;
+    rig.tick();
+    CHECK(rig.backend.oldest_reads == 2);
+    CHECK(rig.metrics.serialize().find(name + " 95") != std::string::npos);
+    // The read answers again, and 0 is a value like any other.
+    rig.backend.oldest_error.reset();
+    rig.tick();
+    CHECK(rig.metrics.serialize().find(name + " 7") != std::string::npos);
+    rig.backend.oldest_age = 0;
+    rig.tick();
+    CHECK(rig.metrics.serialize().find(name + " 0") != std::string::npos);
+    CHECK(rig.metrics.serialize().find(name + " 7") == std::string::npos);
+}
+
 TEST_CASE("sender: the retry delay follows the claim's attempt number, grows and stops at the cap",
           "[outbound_sender]") {
     // One fresh Rig per attempt number, so each row has its own sender and no other attempt's
@@ -2650,6 +2763,9 @@ public:
     }
     RequestResult<std::int64_t> count_audit_owed() const override {
         return inner_.count_audit_owed();
+    }
+    RequestResult<std::int64_t> oldest_audit_owed_age_seconds() const override {
+        return inner_.oldest_audit_owed_age_seconds();
     }
     std::expected<Connection, ConnectionError> connection(std::int64_t id) const override {
         return inner_.connection(id);
