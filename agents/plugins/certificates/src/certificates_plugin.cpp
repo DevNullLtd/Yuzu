@@ -1,12 +1,9 @@
 /**
  * certificates_plugin.cpp — Certificate inventory plugin for Yuzu
  *
- * Enumerates and manages certificates in system stores.
+ * Finds the certificates of a device and removes one of them.
  *
  * Actions:
- *   "list"    — List certificates in system stores (pipe-delimited).
- *   "details" — Get details for a specific certificate by thumbprint.
- *   "delete"  — Delete a certificate by thumbprint from a given store.
  *   "discover" — Every certificate in the OS stores of the device and, on Linux, in the UEFI Secure Boot and MOK
  *               variables, with every decoded data point, as typed pipe-delimited rows (certificates_discover.hpp,
  *               certificates_firmware.hpp; ADR-3010).
@@ -19,21 +16,23 @@
  *               D11): one row per binding, with the source it was read from.
  *   "walk"    — `discover`'s stores and `scan`'s places first, then every local disk (certificates_walk.hpp; ADR-3010 D12),
  *               under approval, one walk at a time per device, paced by the file search's slice governor.
+ *   "delete"  — Remove the one certificate a `discover` row names by its occurrence id (certificates_delete.hpp;
+ *               ADR-3010 D2): found again in this call, removed by the one act of the place that holds it, one trailer
+ *               row for the answer.
  *
  * Output is pipe-delimited via write_output().
  *
  * Platform implementations:
- *   Windows — CryptoAPI (CertOpenStore, CertEnumCertificatesInStore, etc.)
- *   Linux   — PEM files in /etc/ssl/certs/ parsed in-process via libcrypto
- *             (cert_x509.hpp) -- no subprocess.
- *   macOS   — System.keychain / SystemRootCertificates.keychain read via a
- *             bounded, in-process SecItem query in agent-core
- *             (yuzu/agent/keychain_read.hpp; cert_x509.hpp's DER
- *             parse backs the result); the login keychain still reads
- *             via a `security find-certificate` subprocess routed through
- *             the per-user launchd/Aqua session, as a pre-split argv
- *             through the bounded runner (rung 2, #3406 -- see
- *             build_login_keychain_read_argv()).
+ *   Windows — CryptoAPI (CertOpenStore, CertEnumCertificatesInStore, etc.), through agent-core's bounded reads
+ *             and its one bounded delete.
+ *   Linux   — PEM files in the system trust directories parsed in-process via libcrypto (cert_x509.hpp) -- no
+ *             subprocess; delete removes a file through confined_fs.
+ *   macOS   — System.keychain / SystemRootCertificates.keychain read via a bounded, in-process SecItem query in
+ *             agent-core (yuzu/agent/keychain_read.hpp; cert_x509.hpp's DER parse backs the result); the login
+ *             keychain reads via a `security find-certificate` subprocess routed through the per-user launchd/Aqua
+ *             session, as a pre-split argv through the bounded runner (rung 2, #3406 -- see
+ *             build_login_keychain_read_argv()); delete runs one `security delete-certificate` argv through the
+ *             same runner.
  */
 
 #include <yuzu/plugin.hpp>
@@ -1887,15 +1886,15 @@ bool device_refuses_call(std::string_view action) {
 }
 
 /// What a slice of `discover`, of `scan` and of `walk` shares: the action's stop predicate and, on macOS, the console
-/// user's login keychain, read through the same session hop `list` makes (`scan` never reads a keychain): the console
+/// user's login keychain (`scan` never reads a keychain), read through the launchctl/sudo session hop: the console
 /// owner is resolved and re-confirmed, and the argv runs through the bounded runner (pre-split, no shell, rung 2).
 yuzu::certificates_discover::PlatformCtx slice_platform(std::chrono::steady_clock::time_point deadline) {
     namespace cd = yuzu::certificates_discover;
     cd::PlatformCtx platform;
     platform.stop = [deadline] { return std::chrono::steady_clock::now() >= deadline; };
 #ifdef __APPLE__
-    // The console user's login keychain, through the same session hop `list` makes (`scan` never reads a keychain): the console owner is
-    // resolved and re-confirmed, and the argv runs through the bounded runner (pre-split, no shell, rung 2).
+    // The console user's login keychain, through the launchctl/sudo session hop: the console owner is resolved and
+    // re-confirmed, and the argv runs through the bounded runner (pre-split, no shell, rung 2).
     platform.login_keychain = [deadline]() -> cd::LoginKeychain {
         cd::LoginKeychain lk;
         auto cu = resolve_console_user(deadline);
@@ -2229,55 +2228,14 @@ int run_action(const ActionDescriptor& action, YuzuPluginContext* plugin_ctx, yu
 
 // ── ABI4 capability declarations (#2204) ────────────────────────────────────
 //
-// Windows enumerates/deletes via CryptoAPI natively (rung 1). Linux (WP-B)
-// enumerates PEM files from /etc/ssl/certs via native filesystem I/O and
-// parses every field (subject/issuer/dates/serial/thumbprint/key usage)
-// in-process via libcrypto (cert_x509.hpp) — no subprocess of any
-// kind, rung 1 for list/details/delete alike; the openssl-subprocess
-// mechanism this replaced, and the /bin/sh -c governed-shell rung it used
-// to run under, are gone. macOS list/details are a genuine HYBRID: reading
-// System.keychain/SystemRootCertificates.keychain promotes to rung 1
-// (SecItemCopyMatching, a direct Security-framework API call — no
-// subprocess at all), but the SAME call also still reads the login
-// keychain by default via the launchctl/sudo session hop — since #3406 a
-// PRE-SPLIT argv through the bounded runner (rung 2; the former
-// "/bin/sh -c" wrapping, whose only shell dependency was `~user` tilde
-// expansion, is gone — see build_login_keychain_read_argv()) — so
-// list/details declare rung 2 overall, the rung reflecting the DEEPEST
-// interpreter either call path intentionally invokes, not the shallowest
-// (no interpreter remains on any path here). macOS delete (System/MY only,
-// login unsupported — see below) is unchanged: a direct
-// `/usr/bin/security delete-certificate` argv call through the bounded
-// subprocess runner, rung 2, and also rejects SystemRootCertificates.keychain
-// outright (sealed under System Integrity Protection) — a genuine, permanent
-// capability limitation, not merely an error path.
+// Each leg declares the rung of the DEEPEST interpreter its call path intentionally invokes, not the shallowest. Windows
+// reads and deletes through CryptoAPI natively (rung 1); Linux reads files in process through libcrypto (rung 1); macOS
+// reads System.keychain and SystemRootCertificates.keychain through the in-process SecItem query (rung 1 on its own) and
+// the login keychain through the launchctl/sudo session hop, a PRE-SPLIT argv through the bounded runner (rung 2, #3406,
+// see build_login_keychain_read_argv()), so the actions that reach that hop declare rung 2 there. macOS delete runs one
+// `/usr/bin/security delete-certificate` argv through the bounded subprocess runner (rung 2) and acts on the System keychain
+// only: SystemRootCertificates.keychain is sealed under System Integrity Protection.
 const YuzuActionDescriptor kActionDescriptors[] = {
-    {
-        /* .action      = */ "list",
-        /* .linux_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "libcrypto X509 (in-process PEM parse)", nullptr},
-        /* .macos_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 2, "SecItem (System/root, in-process) + security find-certificate "
-                                    "argv via subprocess runner (login)",
-         "System.keychain and SystemRootCertificates.keychain are read natively via "
-         "SecItemCopyMatching (rung 1); the login keychain still requires the launchctl/sudo "
-         "session hop, run as a pre-split argv through the bounded subprocess runner"},
-        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "CryptoAPI (CertEnumCertificatesInStore)",
-                              nullptr},
-    },
-    {
-        /* .action      = */ "details",
-        /* .linux_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 1, "libcrypto X509 (in-process PEM parse)", nullptr},
-        /* .macos_leg   = */
-        {YUZU_SUPPORT_SUPPORTED, 2, "SecItem (System/root, in-process) + security find-certificate "
-                                    "argv via subprocess runner (login)",
-         "System.keychain and SystemRootCertificates.keychain are read natively via "
-         "SecItemCopyMatching (rung 1); the login keychain still requires the launchctl/sudo "
-         "session hop, run as a pre-split argv through the bounded subprocess runner"},
-        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "CryptoAPI (CertEnumCertificatesInStore)",
-                              nullptr},
-    },
     {
         /* .action      = */ "discover",
         /* .linux_leg   = */
@@ -2474,7 +2432,7 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"list", "details", "delete", "discover", "protocols", "scan", "walk", nullptr};
+        static const char* acts[] = {"discover", "protocols", "scan", "walk", "delete", nullptr};
         return acts;
     }
 
@@ -2493,7 +2451,7 @@ public:
         g_heartbeat.bind(
             [c = ctx_](const char* key, const std::string& value) { return yuzu_ctx_storage_set(c, key, value.c_str()) == 0; },
             [c = ctx_](const char* key) { (void)yuzu_ctx_storage_delete(c, key); });
-        // A failed draw does not fail the plugin: list, details and delete need no key. `discover`, `scan` and `protocols`
+        // A failed draw does not fail the plugin: delete needs no key. `discover`, `scan`, `walk` and `protocols`
         // retry the draw on each call and answer internal_error/key_unavailable while there is none.
         (void)discover_key();
         return {};
@@ -2520,50 +2478,6 @@ public:
     }
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
-
-        if (action == "list") {
-            auto store = params.get("store", "all");
-            auto days_str = params.get("expiring_within_days", "0");
-            int expiring_days = 0;
-            if (!days_str.empty()) {
-                expiring_days = std::atoi(std::string{days_str}.c_str());
-            }
-
-#ifdef _WIN32
-            list_certs_win(ctx, store, expiring_days);
-#elif defined(__linux__)
-            list_certs_linux(ctx, store, expiring_days);
-#elif defined(__APPLE__)
-            list_certs_macos(ctx, store, expiring_days);
-#endif
-            return 0;
-        }
-
-        if (action == "details") {
-            auto thumbprint = params.get("thumbprint");
-            if (thumbprint.empty()) {
-                ctx.write_output("error|thumbprint parameter required");
-                return 1;
-            }
-            if (!is_valid_thumbprint(thumbprint)) {
-                ctx.write_output("error|invalid thumbprint format (expected 40 hex characters)");
-                return 1;
-            }
-
-#ifdef _WIN32
-            details_cert_win(ctx, thumbprint);
-#elif defined(__linux__)
-            details_cert_linux(ctx, thumbprint);
-#elif defined(__APPLE__)
-            // store defaults to "all" here (unset -> legacy unfiltered
-            // behaviour, extended to include the login keychain when a
-            // console user is available) -- Windows/Linux details_cert_*
-            // don't take a store filter, so the param is only read on this
-            // branch to avoid an unused-variable warning on those platforms.
-            details_cert_macos(ctx, thumbprint, params.get("store", "all"));
-#endif
-            return 0;
-        }
 
         for (const ActionDescriptor& paged : kPagedActions)
             if (action == paged.label)

@@ -16,8 +16,7 @@
  *    a coverage state or reason outside the closed tables, or a cursor that does not lead to the end fails
  *    the live-host case.
  *  - refusals: an invalid `where` that reads anything, an exit code other than 1, or a forged cursor that is
- *    believed fail the refusal case; list and details keep their own contract (the unknown-action and details
- *    error lines are unchanged).
+ *    believed fail the refusal case; `list` and `details` answer as unknown actions.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -158,7 +157,7 @@ TEST_CASE("certificates plugin: discover is declared on all three legs and liste
     std::vector<std::string> actions;
     for (const char* const* a = d->actions; *a != nullptr; ++a)
         actions.emplace_back(*a);
-    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "protocols", "scan", "walk"});
+    CHECK(actions == std::vector<std::string>{"discover", "protocols", "scan", "walk", "delete"});
     const YuzuActionDescriptor* found = nullptr;
     for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
         if (std::string_view{d->action_descriptors[i].action} == "discover")
@@ -181,23 +180,18 @@ TEST_CASE("certificates plugin: discover is declared on all three legs and liste
         CHECK(std::string_view(leg->fallback).find("no system OpenPGP keyring location is read") != std::string_view::npos);
 }
 
-TEST_CASE("certificates plugin: list, details and an unknown action keep their contract beside discover",
+TEST_CASE("certificates plugin: list, details and any other name are unknown actions",
           "[certificates_discover][dispatcher]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
         return;
     }
-    const auto unknown = run(*plugin, "no_such_action");
-    CHECK(unknown.rc == 1);
-    CHECK(captured_rows(unknown.captured) == std::vector<std::string>{"unknown action: no_such_action"});
-    const auto no_thumbprint = run(*plugin, "details");
-    CHECK(no_thumbprint.rc == 1);
-    CHECK(captured_rows(no_thumbprint.captured) == std::vector<std::string>{"error|thumbprint parameter required"});
-    const auto bad = run(*plugin, "details", {{"thumbprint", "xyz"}});
-    CHECK(bad.rc == 1);
-    CHECK(captured_rows(bad.captured) ==
-          std::vector<std::string>{"error|invalid thumbprint format (expected 40 hex characters)"});
+    for (const char* name : {"no_such_action", "list", "details"}) {
+        const auto r = run(*plugin, name);
+        CHECK(r.rc == 1);
+        CHECK(captured_rows(r.captured) == std::vector<std::string>{std::string("unknown action: ") + name});
+    }
 }
 
 TEST_CASE("certificates plugin: an invalid request or a forged cursor is refused, with exit code 1 and no read",
@@ -424,7 +418,7 @@ TEST_CASE("certificates plugin: scan is declared on all three legs and its text 
     std::vector<std::string> actions;
     for (const char* const* a = d->actions; *a != nullptr; ++a)
         actions.emplace_back(*a);
-    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "protocols", "scan", "walk"});
+    CHECK(actions == std::vector<std::string>{"discover", "protocols", "scan", "walk", "delete"});
     const YuzuActionDescriptor* found = nullptr;
     for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
         if (std::string_view{d->action_descriptors[i].action} == "scan")
@@ -655,7 +649,7 @@ TEST_CASE("certificates plugin: walk is declared constrained on all three legs a
     std::vector<std::string> actions;
     for (const char* const* a = d->actions; *a != nullptr; ++a)
         actions.emplace_back(*a);
-    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "protocols", "scan", "walk"});
+    CHECK(actions == std::vector<std::string>{"discover", "protocols", "scan", "walk", "delete"});
     const YuzuActionDescriptor* found = nullptr;
     for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
         if (std::string_view{d->action_descriptors[i].action} == "walk")
