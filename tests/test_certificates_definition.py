@@ -77,30 +77,28 @@ def _int_constant(path: Path, name: str) -> int:
 def _definitions() -> list:
     docs = [d for d in yaml.safe_load_all(_text(DEFINITION)) if d]
     assert [d["metadata"]["id"] for d in docs] == [
-        "security.certificates.list", "security.certificates.details",
-        "security.certificates.delete", DISCOVER_ID,
-        PROTOCOLS_ID, SCAN_ID, WALK_ID], "certificates.yaml defines list, details, delete, discover, protocols, scan, walk"
+        DELETE_ID, DISCOVER_ID, PROTOCOLS_ID, SCAN_ID, WALK_ID], "certificates.yaml defines delete, discover, protocols, scan, walk"
     return docs
 
 
 def _definition() -> dict:
-    return _definitions()[3]
+    return _definitions()[1]
 
 
 def _protocols() -> dict:
-    return _definitions()[4]
+    return _definitions()[2]
 
 
 def _delete_definition() -> dict:
-    return next(d for d in _definitions() if d["metadata"]["id"] == DELETE_ID)
+    return _definitions()[0]
 
 
 def _scan_definition() -> dict:
-    return _definitions()[5]
+    return _definitions()[3]
 
 
 def _walk_definition() -> dict:
-    return _definitions()[6]
+    return _definitions()[4]
 
 
 def _row_shapes() -> dict:
@@ -297,11 +295,11 @@ class CertificatesDiscoverContract(unittest.TestCase):
         self.assertEqual(doc["status"]["phase"], "active")
         self.assertEqual(spec["permissions"]["executeRoles"], ["endpoint-admin", "endpoint-operator", "security-admin"])
 
-    def test_the_other_definitions_are_untouched_in_identity(self):
+    def test_the_five_definitions_are_the_five_actions_in_order(self):
         docs = _definitions()
         self.assertEqual([d["spec"]["execution"]["action"] for d in docs],
-                         ["list", "details", "delete", "discover", "protocols", "scan", "walk"])
-        self.assertEqual(docs[2]["spec"]["approval"]["mode"], "role-gated")
+                         ["delete", "discover", "protocols", "scan", "walk"])
+        self.assertEqual(docs[0]["spec"]["approval"]["mode"], "role-gated")
 
     def test_approval_mode_matches_the_catalogue_gate(self):
         fragment = _text(FRAGMENT)
@@ -1108,19 +1106,39 @@ def seeds_result_set_from_certificates(doc: dict) -> bool:
 
 class CertificatesChartNeedsForensicsRead(unittest.TestCase):
     """9410: the issuer chart reads stored certificates results, which are served only with a global
-    Forensics:Read. The list definition owns the chart and the demo pack ships it, so both say so."""
+    Forensics:Read. The discover definition owns the chart and the demo pack ships it, so both say so."""
 
-    def test_the_list_definition_and_the_demo_pack_state_the_requirement(self):
-        listing = _definitions()[0]
-        self.assertEqual(listing["metadata"]["id"], "security.certificates.list")
-        self.assertIn("pie", listing["spec"]["visualization"]["type"], "the list definition carries the chart")
+    def test_the_discover_definition_and_the_demo_pack_state_the_requirement(self):
+        discover = _definition()
+        self.assertEqual(discover["metadata"]["id"], DISCOVER_ID)
+        chart = discover["spec"]["visualization"]
+        self.assertEqual(chart["type"], "pie", "the discover definition carries the chart")
         pack = next(d for d in yaml.safe_load_all(_text(CONTENT / "packs" / "visualization-demo-pack.yaml")) if d)
-        for label, text in (("list definition", listing["metadata"]["description"]),
+        for label, text in (("discover definition", discover["metadata"]["description"]),
                             ("demo pack", pack["metadata"]["description"])):
             with self.subTest(source=label):
                 words = _words(text)
                 self.assertIn("global forensics:read", words)
                 self.assertIn("sees that chart empty", words)
+
+    def test_the_chart_counts_the_issuer_column_of_the_cert_rows(self):
+        columns = [c["name"] for c in _definition()["spec"]["result"]["columns"]]
+        chart = _definition()["spec"]["visualization"]
+        shape = _row_shapes()["cert"]
+        # field 0 is the row kind, field N the Nth column after it: the issuer is the column the cert row names `issuer`
+        self.assertEqual(chart["whereField"], 0)
+        self.assertEqual(chart["whereEquals"], "cert")
+        self.assertEqual(columns[chart["labelField"]], f"field_{shape.index('issuer') + 1}")
+        self.assertEqual(chart["processor"], "single_series")
+
+    def test_the_sets_and_the_demo_pack_reference_definitions_that_exist(self):
+        ids = {d["metadata"]["id"] for d in _definitions()}
+        for rel in ("definitions/security_response_set.yaml", "definitions/visualization_demo_set.yaml",
+                    "packs/visualization-demo-pack.yaml"):
+            text = _text(CONTENT / rel)
+            for ref in re.findall(r"security\.certificates\.\w+", text):
+                with self.subTest(file=rel, ref=ref):
+                    self.assertIn(ref, ids)
 
 
 class CertificatesNeverSeedsAResultSet(unittest.TestCase):
@@ -1142,7 +1160,7 @@ class CertificatesNeverSeedsAResultSet(unittest.TestCase):
 
     def test_the_detector_flags_the_bad_shapes_and_passes_the_good_ones(self):
         bad = (
-            {"spec": {"resultSet": {"source": "security.certificates.list"}}},
+            {"spec": {"resultSet": {"source": "security.certificates.discover"}}},
             {"spec": {"execution": {"plugin": "certificates"}, "from_result_set": "x"}},
             {"steps": [{"result-set": {"definition": "security.certificates.discover"}}]},
         )
@@ -1150,7 +1168,7 @@ class CertificatesNeverSeedsAResultSet(unittest.TestCase):
             self.assertTrue(seeds_result_set_from_certificates(doc), doc)
         good = (
             {"spec": {"execution": {"plugin": "certificates"}}},
-            {"contents": {"instructionDefinitions": ["security.certificates.list"]}},
+            {"contents": {"instructionDefinitions": ["security.certificates.delete"]}},
             {"spec": {"resultSet": {"source": "device.os_info.os_name"}}},
         )
         for doc in good:

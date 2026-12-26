@@ -1,286 +1,26 @@
-## Certificate Inventory and Management Definitions
-## Enumerates and manages certificates in system stores.
-## Windows: CryptoAPI (MY, ROOT, CA, Trust stores)
-## Linux: PEM files in /etc/ssl/certs/ parsed in-process via libcrypto
-##        (cert_x509.hpp); no subprocess
-## macOS: System.keychain and SystemRootCertificates.keychain read in-process
-##        via SecItemCopyMatching, plus the current console user's login
-##        keychain (store=login/all) via a bounded pre-split argv `launchctl
-##        asuser <uid> sudo -n -u <user> -- security find-certificate` (the
-##        LaunchDaemon has no login keychain of its own); delete uses
-##        `security delete-certificate` through the bounded subprocess runner.
-##
-## `security.certificates.protocols` (plugin action `protocols`) reports what a device is configured to speak
-## (TLS, SSH, IPsec and VPN settings, each scoped to the source it was read from) and the certificate each
-## service is configured to present, resolved to the id discover reports (ADR-3010). Read-only, key-free,
-## one source at a time under an agent-sealed cursor.
+## Certificate Definitions
+## `security.certificates.discover`, `protocols`, `scan`, `walk` and `delete` are the five actions of the
+## certificates plugin, one definition each.
 ##
 ## `security.certificates.discover` (plugin action `discover`) is the on-demand, filterable discovery
 ## of every certificate in the stores of one device, with every data point the certificate holds, the
 ## places it was found and the exact bytes (ADR-3010): Windows system stores of every location, Linux
 ## trust directories and p11-kit source files, macOS keychains and trust settings, and SSH and OpenPGP
 ## public keys. It is read-only, parses and returns no private key; one call is one slice, continued by
-## the cursor row.
+## the cursor row. It carries the certificates-by-issuer chart.
+##
+## `security.certificates.protocols` (plugin action `protocols`) reports what a device is configured to speak
+## (TLS, SSH, IPsec and VPN settings, each scoped to the source it was read from) and the certificate each
+## service is configured to present, resolved to the id discover reports (ADR-3010). Read-only, key-free,
+## one source at a time under an agent-sealed cursor.
+##
+## `security.certificates.delete` (plugin action `delete`) removes the one certificate a discover row names by
+## its occ_id, found again in the same call, from a system store, the System keychain or a trust directory file
+## that holds that certificate alone.
+##
 ## Every row any certificates action stores is readable only with a global Forensics:Read (the plugin's
 ## catalogue rows all carry StoredRowTier::ForensicsRead), so no definition or set under content/ may
 ## seed a result set from this plugin (tests/test_certificates_definition.py pins that).
-
----
-apiVersion: yuzu.io/v1alpha1
-kind: InstructionDefinition
-metadata:
-  id: security.certificates.list
-  displayName: List Certificates
-  version: 1.1.0
-  description: >
-    Enumerate certificates in system certificate stores. On Windows this
-    queries the CryptoAPI stores (MY, ROOT, CA, Trust). On Linux it parses
-    PEM files in /etc/ssl/certs/. On macOS it reads System.keychain and
-    SystemRootCertificates.keychain, plus the current console user's login
-    keychain when one is logged in. Results can be filtered by store name
-    and by expiration window. The certificates-by-issuer chart reads the
-    stored certificates results, which are served only with a global
-    Forensics:Read: a reader without it sees that chart empty.
-  tags: [security, certificates, compliance, inventory]
-
-spec:
-  type: question
-  platforms: [windows, linux, darwin]
-
-  execution:
-    plugin: certificates
-    action: list
-    concurrency: per-device
-
-  parameters:
-    type: object
-    properties:
-      store:
-        type: string
-        displayName: Certificate Store
-        description: >
-          Filter by store name. On Windows: MY, ROOT, CA, Trust, or "all"
-          for all stores. On macOS: "login" (the current console user's
-          login keychain -- returns not_available|no console session
-          when nobody is logged in at the console, or
-          not_available|<reason> when the console user could not be
-          determined, e.g. the directory lookup timed out; the two are
-          deliberately distinct, a degraded lookup is never reported as
-          an empty console), "System"
-          (/Library/Keychains/System.keychain), "root"
-          (SystemRootCertificates.keychain), or "all" (System and root,
-          plus login when a console user is present). Ignored on Linux,
-          which always enumerates every available certificate. Defaults
-          to "all".
-        default: "all"
-      expiring_within_days:
-        type: int32
-        displayName: Expiring Within Days
-        description: >
-          Only return certificates expiring within this many days. Set to
-          0 to return all certificates regardless of expiry. Useful for
-          compliance audits of soon-to-expire certificates.
-        default: 0
-        validation:
-          minimum: 0
-
-  result:
-    columns:
-      - name: subject
-        type: string
-        description: >-
-          The certificate's Subject distinguished name, rendered by the OS's own name printer (CryptoAPI simple display name on Windows, OpenSSL/libcrypto's default name rendering on Linux and macOS System/root reads, the `security find-certificate` subprocess's `subject=` line on the macOS login keychain). Values: free text (distinguished name).
-        example: "Logitech Inc"
-        platforms: [windows, linux, darwin]
-      - name: issuer
-        type: string
-        description: >-
-          The certificate's Issuer distinguished name, rendered the same way as subject. Values: free text (distinguished name).
-        example: "DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1"
-        platforms: [windows, linux, darwin]
-      - name: thumbprint
-        type: string
-        description: >-
-          SHA-1 fingerprint of the certificate's DER encoding, uppercase hex with no separators -- the identifier `details`/`delete` match against (the request parameter is case-insensitive, this column is always uppercase). "(unknown)" when the row's identity could not be established (a failed/timed-out per-block parse) and "(skipped)" for a Linux file that could not be read at all. Values: 40 uppercase hex characters, or "(unknown)"/"(skipped)".
-        example: "FBD3B2C0991549EC5FB12FA1A994D2E0C32D8057"
-        platforms: [windows, linux, darwin]
-      - name: not_before
-        type: string
-        description: 'Validity-period start date, YYYY-MM-DD (no time-of-day). Values: date (YYYY-MM-DD), or "(unknown)" when the source date could not be parsed.'
-        example: "2025-01-09"
-        platforms: [windows, linux, darwin]
-      - name: not_after
-        type: string
-        description: >-
-          Validity-period end date, YYYY-MM-DD. Also the field `expiring_within_days` filters on. Values: date (YYYY-MM-DD), or "(unknown)" when the source date could not be parsed.
-        example: "2026-01-09"
-        platforms: [windows, linux, darwin]
-      - name: serial
-        type: string
-        description: >-
-          Certificate serial number as hex text, via the OS's own serial renderer (Windows: little-endian byte reversal; Linux/macOS: `i2a_ASN1_INTEGER` or the openssl `-serial` line). Values: free text (hex).
-        example: "09CFB6DE3AB5124757FFEFDF3759BBF2"
-        platforms: [windows, linux, darwin]
-      - name: store
-        type: string
-        description: 'Which store/keychain/directory the row was read from. Values: Windows: MY, ROOT, CA, Trust. macOS: System.keychain, SystemRootCertificates.keychain, login.keychain-db. Linux: the literal path "/etc/ssl/certs" for every row..'
-        example: "ROOT"
-        platforms: [windows, linux, darwin]
-      - name: key_usage
-        type: string
-        description: >-
-          Comma-separated X.509 Key Usage extension names, or "(none)" when the extension is absent, empty, or could not be read. Values: comma-separated usage names, or "(none)".
-        example: "Digital Signature"
-        platforms: [windows, linux, darwin]
-    aggregation:
-      groupBy: [store, issuer]
-      operations: [count]
-
-  visualization:
-    # Best demoed with `expiring_within_days: 90` to focus the chart on
-    # certs that need renewal attention. With the default expiry filter
-    # of 0 the same chart shows top issuers across the entire estate.
-    type: pie
-    processor: single_series
-    title: Certificates by issuer
-    labelField: 1       # issuer — typically a CA distinguished name
-    maxCategories: 8    # collapse the long tail into "Other"
-    valueLabel: Certificates
-
-  readablePayload: "List certificates (store=${store}, expiring within ${expiring_within_days} days)"
-
-  gather:
-    ttlSeconds: 120
-
-  approval:
-    mode: auto
-
-  permissions:
-    executeRoles: [endpoint-admin, endpoint-operator, security-admin]
-    authorRoles: [content-author]
-
-  compatibility:
-    minAgentVersion: 0.1.0
-    requiredPlugins: [certificates]
-
-status:
-  phase: active
-
----
-apiVersion: yuzu.io/v1alpha1
-kind: InstructionDefinition
-metadata:
-  id: security.certificates.details
-  displayName: Certificate Details
-  version: 1.1.0
-  description: >
-    Retrieve full details for a specific certificate identified by its
-    SHA-1 thumbprint. Searches all available certificate stores on the
-    device.
-  tags: [security, certificates, diagnostics]
-
-spec:
-  type: question
-  platforms: [windows, linux, darwin]
-
-  execution:
-    plugin: certificates
-    action: details
-    concurrency: per-device
-
-  parameters:
-    type: object
-    required: [thumbprint]
-    properties:
-      thumbprint:
-        type: string
-        displayName: Certificate Thumbprint
-        description: >
-          SHA-1 thumbprint (hex string, no colons) of the certificate
-          to retrieve. Case-insensitive.
-      store:
-        type: string
-        displayName: Certificate Store
-        description: >
-          On macOS, restrict the search to one store: "login" (the
-          current console user's login keychain -- returns
-          not_available|no console session when nobody is logged in at
-          the console, or not_available|<reason> when the console user
-          could not be determined; in the latter case the search result
-          is PARTIAL and never a definitive status|not_found, because
-          the login keychain was not opened), "System" (/Library/Keychains/System.keychain),
-          "root" (SystemRootCertificates.keychain), or "all" (System
-          and root, plus login when a console user is present). Ignored
-          on Windows and Linux, which always search every store.
-          Defaults to "all".
-        default: "all"
-
-  result:
-    columns:
-      - name: subject
-        type: string
-        description: >-
-          The certificate's Subject distinguished name, rendered by the OS's own name printer (CryptoAPI simple display name on Windows, OpenSSL/libcrypto's default name rendering on Linux and macOS System/root reads, the `security find-certificate` subprocess's `subject=` line on the macOS login keychain). Values: free text (distinguished name).
-        example: "CN=com.apple.systemdefault, O=System Identity"
-        platforms: [windows, linux, darwin]
-      - name: issuer
-        type: string
-        description: >-
-          The certificate's Issuer distinguished name, rendered the same way as subject. Values: free text (distinguished name).
-        example: "CN=com.apple.systemdefault, O=System Identity"
-        platforms: [windows, linux, darwin]
-      - name: thumbprint
-        type: string
-        description: >-
-          SHA-1 fingerprint of the certificate's DER encoding, uppercase hex with no separators -- always equal to the request's `thumbprint` parameter (canonicalized to uppercase) on a matching row. Values: 40 uppercase hex characters.
-        example: "0C24DA5DE02640D8924F5C7BCB7D5F734815228D"
-        platforms: [windows, linux, darwin]
-      - name: not_before
-        type: string
-        description: 'Validity-period start date, YYYY-MM-DD (no time-of-day). Values: date (YYYY-MM-DD), or "(unknown)" when the source date could not be parsed.'
-        example: "2026-07-18"
-        platforms: [windows, linux, darwin]
-      - name: not_after
-        type: string
-        description: 'Validity-period end date, YYYY-MM-DD. Values: date (YYYY-MM-DD), or "(unknown)" when the source date could not be parsed.'
-        example: "2046-07-13"
-        platforms: [windows, linux, darwin]
-      - name: serial
-        type: string
-        description: >-
-          Certificate serial number as hex text, via the OS's own serial renderer (Windows: little-endian byte reversal; Linux/macOS: `i2a_ASN1_INTEGER` or the openssl `-serial` line). Values: free text (hex).
-        example: "076C11D1"
-        platforms: [windows, linux, darwin]
-      - name: store
-        type: string
-        description: 'Which store/keychain/directory the matching row was found in. Values: Windows: MY, ROOT, CA, Trust. macOS: System.keychain, SystemRootCertificates.keychain, login.keychain-db. Linux: the literal path "/etc/ssl/certs"..'
-        example: "System.keychain"
-        platforms: [windows, linux, darwin]
-      - name: key_usage
-        type: string
-        description: >-
-          Comma-separated X.509 Key Usage extension names, or "(none)" when the extension is absent, empty, or could not be read. Values: comma-separated usage names, or "(none)".
-        example: "Digital Signature, Key Encipherment, Data Encipherment"
-        platforms: [windows, linux, darwin]
-
-  readablePayload: "Get certificate details (thumbprint=${thumbprint})"
-
-  gather:
-    ttlSeconds: 60
-
-  approval:
-    mode: auto
-
-  permissions:
-    executeRoles: [endpoint-admin, endpoint-operator, security-admin]
-    authorRoles: [content-author]
-
-  compatibility:
-    minAgentVersion: 0.1.0
-    requiredPlugins: [certificates]
-
-status:
-  phase: active
 
 ---
 apiVersion: yuzu.io/v1alpha1
@@ -494,6 +234,8 @@ metadata:
     found in several places is one cert row with several occ rows (join on id and occ_id). On by
     default on every OS, dispatched under Security:Read with no approval; what it stores is
     readable only with a global Forensics:Read, as is every certificates action's stored result.
+    The certificates-by-issuer chart reads the stored cert rows of a discover result, which are served only with a
+    global Forensics:Read: a reader without it sees that chart empty.
     Certificate subjects, SSH principals and OpenPGP user ids (names and e-mail addresses) and store
     paths can name people and machines; the answer is personal data to the extent they do.
   tags: [security, certificates, inventory, compliance, forensics]
@@ -741,6 +483,18 @@ spec:
         - row_kind
       operations:
         - count
+
+  visualization:
+    # One pie over the cert rows of a discover answer (field 0 is the row kind, field 5 the issuer). Best demoed
+    # with a narrowing `where` filter; with none, the same chart shows the top issuers of the whole estate.
+    type: pie
+    processor: single_series
+    title: Certificates by issuer
+    whereField: 0
+    whereEquals: cert
+    labelField: 5       # issuer: typically a CA distinguished name
+    maxCategories: 8    # collapse the long tail into "Other"
+    valueLabel: Certificates
 
   readablePayload: "Discover certificates (sources=${source_kinds}, where=${where})"
 
