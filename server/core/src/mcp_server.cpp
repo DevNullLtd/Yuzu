@@ -51,6 +51,7 @@
 #include "openapi_spec_access.hpp"      // openapi_spec_json() (discover_routes tool)
 #include "outbound_url_policy.hpp"       // url_audit_detail: audit rows never carry a destination URL in full
 #include "outbound_submit_ticket.hpp" // submit_outbound_request: the approval gate's own checks and ticket subject
+#include "guardian_baseline_ops.hpp" // baseline_id_is_wellformed: the one 12-hex check
 #include "guardian_order_json.hpp"       // UP-14: the shared JSON of a device's ordering block (REST twin)
 #include "guardian_rule_body_shape.hpp" // SG-5: the one rule type table and value sets
 #include "guardian_rule_spec.hpp"        // #2146 Batch B1: derive_rule_spec / dangerous_enforce_in_spec (create/update)
@@ -2234,7 +2235,7 @@ static const ToolDef kTools[] = {
      "service-scoped API token are refused. A degraded store is an internal error with "
      "retry_after_ms, never not-found or a partial detail; the same retryable error is also "
      "answered when the Baseline is edited or re-deployed while the detail is being read (the "
-     "check compares updated_at and deployed_at at one-second resolution); an unknown baseline_id is an "
+     "check compares updated_at, which moves forward on every write, and deployed_at); an unknown baseline_id is an "
      "invalid-params error (not found). Mirrors GET "
      "/api/v1/guaranteed-state/baselines/{baseline_id}.",
      R"({"type":"object","properties":{"baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$","minLength":12,"maxLength":12}},"required":["baseline_id"],"additionalProperties":false})",
@@ -8265,7 +8266,8 @@ std::span<const ToolRecord> registered_tool_records() {
         std::vector<ToolRecord> all;
         for (const auto span : {discovery_tool_records(), hardware_tool_records(),
                                 containment_tool_records(), crypto_tool_records(),
-                                dex_tool_records(), outbound_tool_records()})
+                                dex_tool_records(), outbound_tool_records(),
+                                guardian_baseline_tool_records()})
             all.insert(all.end(), span.begin(), span.end());
         return all;
     }();
@@ -10401,10 +10403,10 @@ McpServer::HandlerFn McpServer::build_handler(
             // rows. They go through the session-bound writer (`ToolDeps::audit_as_session_fn`,
             // the one REST binds its session-bound rows to) with the session this call resolved
             // at the top of the handler and the role taken from it ONCE, here, so every row of
-            // one call carries the same principal and role. server.cpp binds the writer only
-            // where the runtime-config store is open (the DEX score policy tools' deps, whose
-            // tripwire pins that wiring); with none wired (that deployment, tests) they use
-            // mg_audit, whose row re-resolves the session. Any exception from the writer is
+            // one call carries the same principal and role. server.cpp binds the writer
+            // unconditionally (the DEX score policy tools and the Guardian Baseline write tools
+            // share it; the score policy tripwire pins that wiring); with none wired (tests) they
+            // use mg_audit, whose row re-resolves the session. Any exception from the writer is
             // caught like mg_audit's.
             auto mg_audit_bound = [&, role = auth::role_to_string(auth::effective_role(*session))](
                                       const char* action, const char* result_status,
@@ -22194,11 +22196,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 const std::string baseline_id = param_str(args, "baseline_id");
                 // A Baseline id is 12 lowercase hex characters (server-generated). Checked before
-                // anything is audited, so an attacker-shaped id never reaches an audit row.
-                const bool id_ok = baseline_id.size() == 12 &&
-                                   std::all_of(baseline_id.begin(), baseline_id.end(), [](char c) {
-                                       return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-                                   });
+                // anything is audited, so a caller-supplied id never reaches an audit row.
+                const bool id_ok = guardian::baseline_id_is_wellformed(baseline_id);
                 // Defence in depth, same posture as REST GET
                 // /guaranteed-state/baselines/{baseline_id}. Unreachable while this tool's
                 // service-scope class stays `denied`: the generic default-deny gate refuses a
@@ -25146,7 +25145,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // top of the handler (the role taken from it once), so a credential revoked
                 // mid-call still leaves rows that name the principal who made the request; the
                 // re-resolving `audit_fn` would stamp a blank one. With no session writer wired
-                // (a deployment without the runtime-config store, tests) the rows fall back to it.
+                // (tests) the rows fall back to it.
                 const auto domain_row = [&, role = auth::role_to_string(auth::effective_role(*session))](
                                             const char* result, const std::string& why) -> bool {
                     const std::string row_detail = why + " cid=" + cid;
@@ -26045,9 +26044,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 // The domain row of the call's own verb, target the device, written AS the session
                 // this call resolved at the top of the handler (so a credential revoked mid-call still
                 // leaves rows that name the principal who made the request). `why` is a closed token
-                // (or a closed token plus one), never caller text. With no session writer wired (a
-                // deployment without the runtime-config store, tests) the rows fall back to
-                // `audit_fn`.
+                // (or a closed token plus one), never caller text. With no session writer wired
+                // (tests) the rows fall back to `audit_fn`.
                 const std::string verb(spec.audit_verb);
                 const auto domain_row = [&, role = auth::role_to_string(auth::effective_role(*session))](
                                             const char* result, const std::string& why) -> bool {

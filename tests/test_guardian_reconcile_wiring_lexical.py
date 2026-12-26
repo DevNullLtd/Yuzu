@@ -265,7 +265,8 @@ Invariants over the WRITERS (baseline_store.cpp):
      deployed_snapshot). Where it calls it, the call comes AFTER `lease.reset()` (the hook must
      not run with the pool lease held), is not under a constant-false `if`, and is not the body
      of a conditional: update_baseline and delete_baseline fire unconditionally (brace depth 1),
-     and create_baseline fires only inside `if (lifecycle == kBaselineDeployed) { ... }` (a
+     and create_baseline_atomic (the one insert; create_baseline delegates to it) fires only inside
+     `if (lifecycle == kBaselineDeployed) { ... }` (a
      draft create, which is all the routes ever do, stays silent). A write outside every
      BaselineStore method is red too. The runtime half (the hook fires once per committed
      update, delete and deployed create, never on a failed one, holds no lease, cannot break the
@@ -715,9 +716,11 @@ def flow_problems(src):
 
 # Writers of baseline_store.baselines that may skip the post-mutation hook, each with the reason.
 # set_members and set_assignment only stamp `updated_at`: neither touches `lifecycle` or
-# `deployed_snapshot`. create_baseline is not allowlisted: it must fire the hook when it commits
+# `deployed_snapshot`. create_baseline_atomic is not allowlisted: it must fire the hook when it commits
 # a DEPLOYED baseline (a route-created one is always a draft, guardian_routes.cpp
 # create_baseline_from_form, and a draft create stays silent), and the sweep pins that shape.
+# The writers that run in one transaction: the commit is the return of pool_.with_txn_for.
+_TXN_WRITERS = ("update_baseline_atomic", "create_baseline_atomic")
 BASELINE_WRITER_ALLOWLIST = {
     "set_members": "stamps updated_at only, never lifecycle or deployed_snapshot",
     "set_assignment": "stamps updated_at only, never lifecycle or deployed_snapshot",
@@ -793,25 +796,41 @@ def baseline_writer_problems(src):
                     out.append(f"BaselineStore::{name} has an unconditional `return` between its write and "
                                f"notify_baseline_mutation(): the notify is unreachable (bw)")
                     break
-            if not re.search(r"\blease ?\. ?reset\( ?\) ?;", before):
+            if name in _TXN_WRITERS:
+                # A transactional writer: no lease of its own, the commit is the return of
+                # `pool_.with_txn_for(...)`. The hook must come after that whole call has closed.
+                txn = re.search(r"\bpool_ ?\. ?with_txn_for ?\(", body)
+                txn_end = match_close(body, txn.end() - 1, "(", ")") if txn else -1
+                if txn_end < 0 or txn_end > nm.start():
+                    out.append(f"BaselineStore::{name} calls notify_baseline_mutation() before "
+                               "its pool_.with_txn_for(...) call has returned: the hook would run before the "
+                               "commit, or with the connection held (bw)")
+            elif not re.search(r"\blease ?\. ?reset\( ?\) ?;", before):
                 out.append(f"BaselineStore::{name} calls notify_baseline_mutation() before lease.reset(): the hook "
                            f"would run with the pool lease held (bw)")
             if under_dead_condition(t, braces, lo + nm.start()):
                 out.append(f"BaselineStore::{name} calls notify_baseline_mutation() under a dead condition (bw)")
             depth = before.count("{") - before.count("}")
             head = before[max(before.rfind(";"), before.rfind("{"), before.rfind("}")) + 1:]
-            if re.search(r"\b(?:if|else|for|while|switch)\b|\?", head):
+            if name == "update_baseline_atomic":
+                # A draft's edit changes nothing an agent enforces, so the hook fires only for a
+                # deployed row, and only through this one guard.
+                if not re.fullmatch(r"\s*if ?\( ?out ?\. ?deployed ?\) ?", head):
+                    out.append("BaselineStore::update_baseline_atomic must fire the hook only under "
+                               "`if (out.deployed)` (a draft's edit stays silent, a deployed one changes "
+                               "the deployed set) (bw)")
+            elif re.search(r"\b(?:if|else|for|while|switch)\b|\?", head):
                 out.append(f"BaselineStore::{name} calls notify_baseline_mutation() as the body of a conditional "
                            f"statement (bw)")
-            if name == "create_baseline":
+            if name == "create_baseline_atomic":
                 if depth != 2 or not re.search(r"\bif ?\( ?lifecycle ?== ?kBaselineDeployed ?\) ?\{ ?(?:[^{}]*;)? ?$", before):
-                    out.append("BaselineStore::create_baseline must fire the hook only inside "
+                    out.append("BaselineStore::create_baseline_atomic must fire the hook only inside "
                                "`if (lifecycle == kBaselineDeployed) { ... }` (a draft create stays silent, a "
                                "deployed one changes the deployed set) (bw)")
             elif depth != 1:
                 out.append(f"BaselineStore::{name} calls notify_baseline_mutation() inside a branch: it must fire on "
                            f"every committed {name} (bw)")
-    for name in ("create_baseline", "update_baseline", "delete_baseline"):
+    for name in ("create_baseline_atomic", "update_baseline", "delete_baseline"):
         if name not in writers:
             out.append(f"BaselineStore::{name} no longer writes baseline_store.baselines where expected (bw)")
     return out
@@ -2330,11 +2349,12 @@ def _in_fn(fn_marker, old, new):
 
 
 UPD = "std::expected<void, std::string> BaselineStore::update_baseline"
-CRE = "std::expected<std::string, std::string> BaselineStore::create_baseline"
+CRE = "BaselineStore::create_baseline_atomic("
+CRE_BLOCK = "    if (lifecycle == kBaselineDeployed) {\n        notify_baseline_mutation();\n    }\n"
 LEASE_NOTIFY = "lease.reset(); // no pool lease held while the hook runs\n    notify_baseline_mutation();"
 BASELINE_WRITER_MUTATIONS = [
-    ("a return before the deployed block makes create_baseline's notify unreachable",
-     _in_fn(CRE, "    if (lifecycle == kBaselineDeployed) {\n        lease.reset();", "    return id;\n    if (lifecycle == kBaselineDeployed) {\n        lease.reset();"), "(bw)"),
+    ("a return before the deployed block makes create_baseline_atomic's notify unreachable",
+     _in_fn(CRE, CRE_BLOCK, "    return id;\n" + CRE_BLOCK), "(bw)"),
     ("a return before the notify makes update_baseline's notify unreachable",
      _in_fn(UPD, LEASE_NOTIFY, "lease.reset();\n    return {};\n    notify_baseline_mutation();"), "(bw)"),
     ("update_baseline announces the change before the write",
@@ -2347,15 +2367,20 @@ BASELINE_WRITER_MUTATIONS = [
      _in_fn(UPD, LEASE_NOTIFY, "lease.reset();\n    if (b.lifecycle == kBaselineDeployed) notify_baseline_mutation();"), "(bw)"),
     ("update_baseline fires the hook inside a nested block",
      _in_fn(UPD, LEASE_NOTIFY, "lease.reset();\n    { notify_baseline_mutation(); }"), "(bw)"),
-    ("a deployed create_baseline no longer fires the hook",
-     _in_fn(CRE, "    if (lifecycle == kBaselineDeployed) {\n        lease.reset(); // no pool lease held while the hook runs\n        notify_baseline_mutation();\n    }\n", ""), "(bw)"),
-    ("create_baseline fires the hook for every create (drafts too)",
-     _in_fn(CRE, "    if (lifecycle == kBaselineDeployed) {\n        lease.reset(); // no pool lease held while the hook runs\n        notify_baseline_mutation();\n    }\n",
-            "    lease.reset();\n    notify_baseline_mutation();\n"), "(bw)"),
-    ("create_baseline fires the hook before releasing the lease",
-     _in_fn(CRE, "        lease.reset(); // no pool lease held while the hook runs\n        notify_baseline_mutation();", "        notify_baseline_mutation();"), "(bw)"),
-    ("create_baseline fires on the wrong condition",
-     _in_fn(CRE, "if (lifecycle == kBaselineDeployed) {\n        lease.reset();", "if (lifecycle == kBaselineDraft) {\n        lease.reset();"), "(bw)"),
+    ("a deployed create_baseline_atomic no longer fires the hook",
+     _in_fn(CRE, CRE_BLOCK, ""), "(bw)"),
+    ("create_baseline_atomic fires the hook for every create (drafts too)",
+     _in_fn(CRE, CRE_BLOCK, "    notify_baseline_mutation();\n"), "(bw)"),
+    ("create_baseline_atomic announces the change before the transaction returns",
+     _in_fn(CRE, "    const bool ok = pool_.with_txn_for(", CRE_BLOCK + "    const bool ok = pool_.with_txn_for("), "(bw)"),
+    ("create_baseline_atomic fires on the wrong condition",
+     _in_fn(CRE, "if (lifecycle == kBaselineDeployed) {\n        notify", "if (lifecycle == kBaselineDraft) {\n        notify"), "(bw)"),
+    ("update_baseline_atomic fires the hook for every edit, drafts included",
+     _in_fn("BaselineStore::update_baseline_atomic", "    if (out.deployed)\n        notify_baseline_mutation();",
+            "    notify_baseline_mutation();"), "(bw)"),
+    ("update_baseline_atomic announces the change before the transaction returns",
+     _in_fn("BaselineStore::update_baseline_atomic", "    const bool ok = pool_.with_txn_for(",
+            "    if (out.deployed)\n        notify_baseline_mutation();\n    const bool ok = pool_.with_txn_for("), "(bw)"),
     ("update_baseline stops firing the hook", _upd_without_notify, "(bw)"),
     ("delete_baseline stops firing the hook", _delete_without_notify, "(bw)"),
     ("a new writer function that is not allowlisted",
@@ -2374,8 +2399,9 @@ static void raw_write(PGconn* c) {
 }
 """, "(bw)"),
     ("set_members starts rewriting the deployed snapshot",
-     _sub("UPDATE baseline_store.baselines SET updated_at = $1::bigint ",
-          "UPDATE baseline_store.baselines SET deployed_snapshot = '[]', updated_at = $1::bigint "), "(bw)"),
+     _sub("UPDATE baseline_store.baselines SET updated_at = GREATEST($1::bigint, updated_at + 1) ",
+          "UPDATE baseline_store.baselines SET deployed_snapshot = '[]', "
+          "updated_at = GREATEST($1::bigint, updated_at + 1) "), "(bw)"),
     ("update_baseline no longer writes the table",
      _sub("UPDATE baseline_store.baselines SET name = $1", "UPDATE baseline_store.baseline_x SET name = $1"), "(bw)"),
 ]

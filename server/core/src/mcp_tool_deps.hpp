@@ -26,11 +26,14 @@
 //        "attempted" audit row BEFORE calling the closure and refuses to run without an
 //        audit sink ("no audit row, no mutation");
 //   (ii) a pure forward of the REST twin's shared audit-first apply function (today
-//        `apply_dex_score_policy`), which itself writes "attempted" before touching the
-//        store and fails closed when that row is refused. The audit sink is injected per
-//        request by the handler, which refuses to call the closure without one. The dex
-//        closure is this shape, not literally (i): the guarantee is kept, the handler is
-//        just not the one writing the row.
+//        `apply_dex_score_policy`, and `guardian::create_baseline` / `update_baseline`
+//        for the Guardian Baseline write closure), which itself writes "attempted"
+//        before touching the store and fails closed when that row is refused. The audit
+//        sink is injected per request by the handler, which refuses to call the closure
+//        without one; the Baseline closure also answers AuditRefused itself when it is
+//        handed an empty attempt hook, so a caller that forgot it changes nothing. These
+//        closures are this shape, not literally (i): the guarantee is kept, the handler
+//        is just not the one writing the row.
 // Either way there is one write path and one audit-row shape shared with REST. Nothing
 // else here dispatches, pushes a tag or mutates a store.
 //
@@ -66,6 +69,7 @@
 #include "crypto_widget_catalogue.hpp" // crypto_widgets::Access / WidgetGate
 #include "dex_api.hpp"            // DexApi's usage types (the abstract seam, no store)
 #include "dex_score_policy_writer.hpp"  // DexScorePolicyProvider::ReadFn, the write request / result / audit hook
+#include "guardian_baseline_ops_types.hpp" // BaselineWriteMode / BaselineWriteInput / BaselineOpResult / BaselineView (store-free)
 #include "hardware_ci_page_model.hpp" // hardware_ci_page::Reader
 #include "device_removals_epoch_bump.hpp" // device_removals_epoch_bump::EpochBumpFn (store-free)
 #include "device_removals_page_model.hpp" // device_removals_page::Reader (the removals feed)
@@ -260,6 +264,25 @@ struct ToolDeps {
             const outbound::Actor&, const outbound::ResolveCommand&)>;
     OutboundCancelFn outbound_cancel_fn;
     OutboundResolveFn outbound_resolve_fn;
+
+    // Guardian Baseline create / update (mcp_tools_guardian_baseline.cpp): shape (ii) above. The
+    // write closure is a pure forward of guardian::create_baseline / update_baseline, the same
+    // functions the REST twin and the dashboard form call, with the stores already bound; the
+    // handler passes the caller's username as the actor and the per-request writer of the
+    // `attempted` audit row as `attempt` (the operation calls it after its reads and before its
+    // first write, and a false answer means nothing was written). The handler refuses to call it
+    // without an audit sink. The read closure is guardian::read_baseline_view over the same
+    // stores. Both are EMPTY when the deployment has no Baseline store, and a handler then answers
+    // an internal error.
+    using GuardianBaselineWriteFn = std::function<guardian::BaselineOpResult(
+        guardian::BaselineWriteMode mode, const std::string& baseline_id,
+        const guardian::BaselineWriteInput& input, const std::string& actor,
+        std::function<bool()> attempt)>;
+    using GuardianBaselineReadFn =
+        std::function<std::expected<std::optional<guardian::BaselineView>, std::string>(
+            const std::string& baseline_id)>;
+    GuardianBaselineWriteFn guardian_baseline_write_fn;
+    GuardianBaselineReadFn guardian_baseline_read_fn;
 };
 
 } // namespace yuzu::server::mcp

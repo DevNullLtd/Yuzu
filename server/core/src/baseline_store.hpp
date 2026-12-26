@@ -72,8 +72,9 @@
 ///    behavior pinned by the pre-migration store's own doc comment).
 ///  - **`get_members_checked()`** is a degrade-distinguishable twin of the
 ///    plain `get_members()` for the ONE call site that writes a live-member
-///    read into a DURABLE enforced snapshot (the deploy handler,
-///    `guardian_routes.cpp`) — a lease timeout there must abort the deploy,
+///    read into a DURABLE enforced snapshot (`guardian::deploy_baseline`,
+///    `guardian_baseline_ops.cpp`, which writes it with `mark_deployed`): a
+///    lease timeout there must abort the deploy,
 ///    never persist `deployed_snapshot = "[]"` (a durable disarm). Every other
 ///    `get_members()` caller is render-only / deny-or-benign (dashboard
 ///    fragments, the "drifted from deployed" diff) and keeps the plain
@@ -94,6 +95,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -107,6 +109,19 @@ namespace yuzu::server {
 inline constexpr const char* kBaselineDraft = "draft";
 inline constexpr const char* kBaselineDeployed = "deployed";
 
+/// Start of the refusal text of a write whose Baseline row is absent (an unknown id, or a row
+/// deleted since the caller read it). The shared operations read it to tell an absent row from a
+/// store fault; every producer in this store builds its text from it.
+inline constexpr std::string_view kBaselineRowGonePrefix = "not found: baseline_id";
+/// Start of the refusal text of a write whose `expected_updated_at` no longer matches the row: it
+/// changed since the caller read it. Nothing was written.
+inline constexpr std::string_view kBaselineStalePrefix = "precondition failed:";
+/// Start of the refusal text of an update whose transaction ended without reporting completion
+/// (its commit was not confirmed): the row may or may not carry the change. A refusal whose cause
+/// is known to have changed nothing (a stale token, an absent row, a name collision, a failed
+/// statement, a transaction that never began) never starts with it.
+inline constexpr std::string_view kBaselineOutcomeUnconfirmedPrefix = "outcome unconfirmed:";
+
 // Disposition of a management group within a Baseline's assignment.
 inline constexpr const char* kAssignInclude = "include";
 inline constexpr const char* kAssignExclude = "exclude";
@@ -119,8 +134,9 @@ struct Baseline {
     // JSON array of member rule_ids captured at the last deploy — the set the
     // fleet ACTUALLY enforces (see deployed_member_rule_ids()), distinct from the
     // live member set which may have been edited since (those draft edits enforce
-    // only after a Push-gated re-deploy rewrites this). Written by deploy_baseline
-    // (guardian_routes.cpp) as nlohmann::json(get_members_checked()).dump(); the
+    // only after a Push-gated re-deploy rewrites this). Written by mark_deployed, called from
+    // guardian::deploy_baseline (guardian_baseline_ops.cpp) with
+    // nlohmann::json(get_members_checked()).dump(); the
     // detail renderer diffs it against live members to flag "members changed —
     // re-deploy to apply" (baseline_members_drifted). Empty until first deploy.
     std::string deployed_snapshot;
@@ -156,6 +172,22 @@ public:
     // supplied duplicate id) is reported with `kConflictPrefix` so REST handlers
     // map it to HTTP 409 via is_conflict_error() — see store_errors.hpp.
     std::expected<std::string, std::string> create_baseline(const Baseline& b);
+    // create_baseline_atomic is the Baseline create's one write: in ONE transaction on one lease
+    // it inserts the row and, when `members` is not empty, stores the member set (duplicates
+    // collapse, blanks are dropped). Any failure rolls the whole transaction back, so a refused or
+    // failed create stores neither the row nor any member: a name or id collision is a
+    // kConflictPrefix error, a statement the database refused an "insert failed" or "insert member
+    // failed" error, and a transaction that never began (no connection, or BEGIN failed) a plain
+    // "transaction did not start" error: nothing was stored. Only a transaction that reached its
+    // commit and did not confirm it is a kBaselineOutcomeUnconfirmedPrefix error: the row may or
+    // may not exist. The mutation hook fires after the commit, with no lease held, only when the
+    // Baseline is created deployed. create_baseline above is this with no members.
+    // `created_updated_at` (optional out-param) receives the `updated_at` the new row was stored
+    // with, so the caller can answer with the token its own write produced rather than one read
+    // back later, which a second write may already have moved.
+    std::expected<std::string, std::string>
+    create_baseline_atomic(const Baseline& b, const std::vector<std::string>& members,
+                           std::int64_t* created_updated_at = nullptr);
     // `store_ok` (optional out-param, same contract as get_baseline_by_name below)
     // disambiguates a transient STORE FAULT (pool/lease/query error — set false)
     // from a genuine NOT-FOUND (set true), so a caller gating a Guardian deploy/
@@ -185,19 +217,66 @@ public:
     // deployed_snapshot, deployed_by/at, updated_by) of an existing Baseline.
     // Members + assignment are managed by their own methods. Unknown id is a
     // non-conflict error; a name collision is a kConflictPrefix error.
+    //
+    // NOT FOR PRODUCTION USE. It writes every scalar column from the caller's copy of the row,
+    // not only the columns a caller changed. Production code uses
+    // update_baseline_atomic (an edit), mark_deployed (a deploy) or delete_baseline; no
+    // production .cpp calls this, and tests/test_baseline_store_update_baseline_lexical.py keeps
+    // it that way. It stays for the store's own tests and for test fixtures that put a row into
+    // a chosen state (a stored snapshot of any text, a lifecycle).
     std::expected<void, std::string> update_baseline(const Baseline& b);
+    // Narrow writers: each writes only the columns its action owns. update_baseline above
+    // writes every scalar column; update_baseline_atomic and mark_deployed write a fixed subset.
+    //
+    // `updated_at` moves strictly forward on every write of this store, so it is a version token.
+    // update_baseline_atomic is the Baseline update's one write: in ONE transaction on one
+    // lease it (1) locks the row and reads the name it holds at that moment, (2) refuses a stale
+    // `expected_updated_at` (when set) against the locked row, (3) updates `updated_by`,
+    // `updated_at`, and `name` / `description` when each is given (the same statement repeats the
+    // token compare), (4) replaces the member set when `members` is given, and (5) answers the
+    // new `updated_at`, the name the row held before this update, and whether the row is
+    // deployed. Any failure rolls the whole transaction back, so nothing is half applied: a stale
+    // token is a kBaselineStalePrefix error, a missing row a kBaselineRowGonePrefix error, a name
+    // collision a kConflictPrefix error, and a transaction that never began (no connection, or
+    // BEGIN failed) a plain "transaction did not start" error: nothing was changed. Only a
+    // transaction that reached its commit and did not confirm it is a
+    // kBaselineOutcomeUnconfirmedPrefix error: the row may or may not carry the change. It never
+    // touches lifecycle or the deploy columns. The mutation hook fires after the commit only when
+    // the row is deployed (a draft's edit changes nothing an agent enforces). `updated_at` is whole
+    // epoch seconds and moves strictly forward on every write (`GREATEST(now, old + 1)`), so two
+    // writes in one second still carry different tokens.
+    struct AtomicUpdateResult {
+        std::int64_t updated_at{0};
+        bool deployed{false};
+        std::string prev_name; ///< the name the row held when this update's write took the row
+    };
+    std::expected<AtomicUpdateResult, std::string>
+    update_baseline_atomic(const std::string& baseline_id, const std::optional<std::string>& name,
+                           const std::optional<std::string>& description,
+                           const std::string& updated_by,
+                           const std::optional<std::vector<std::string>>& members,
+                           std::optional<std::int64_t> expected_updated_at = std::nullopt);
+    // mark_deployed writes `lifecycle` (deployed), `deployed_snapshot`, `deployed_by`,
+    // `deployed_at` (now), `updated_by` (the same principal) and `updated_at`. It never
+    // touches name or description. An unknown id is a non-conflict "not found:" error, and a
+    // committed deploy fires the mutation hook.
+    std::expected<void, std::string> mark_deployed(const std::string& baseline_id,
+                                                   const std::string& deployed_snapshot,
+                                                   const std::string& deployed_by);
     // Deletes the Baseline and (via ON DELETE CASCADE) its member + assignment
     // rows. Unknown id is a non-conflict error.
     std::expected<void, std::string> delete_baseline(const std::string& baseline_id);
 
-    /// Post-mutation hook (#5513). Called by update_baseline, delete_baseline and a deployed
-    /// create_baseline after the change COMMITTED and the pool lease was released: a deploy
-    /// writes the new `deployed_snapshot`, a delete tears the Baseline down, and either changes
-    /// the deployed member set the heartbeat reconcile pushes. The hook exists so a reconcile
-    /// that is already running can be told BEFORE the caller's own policy-generation bump (a
-    /// separate lease, up to its write timeout) and fan-out run. It fires on every committed
-    /// update, including edits that leave the deployed set unchanged (a rename, a draft edit):
-    /// the store does not read the old row, and an extra invalidation only costs a reload.
+    /// Post-mutation hook (#5513). Called by update_baseline, update_baseline_atomic,
+    /// mark_deployed, delete_baseline and a deployed create_baseline_atomic after the change
+    /// COMMITTED and the pool lease was released: a deploy writes the new `deployed_snapshot`, a
+    /// delete tears the Baseline down, and either changes the deployed member set the heartbeat
+    /// reconcile pushes. The hook exists so a reconcile that is already running can be told BEFORE
+    /// the caller's own policy-generation bump (a separate lease, up to its write timeout) and
+    /// fan-out run. update_baseline and delete_baseline fire on every committed change (the store
+    /// does not read the old row, and an extra invalidation only costs a reload).
+    /// update_baseline_atomic, the one write behind the REST, MCP and dashboard updates, fires
+    /// only when the row it wrote is deployed: a draft's edit changes nothing an agent enforces.
     /// Contract: called on the MUTATING thread with no pool lease held; must be cheap and
     /// non-blocking; an exception is caught and logged, never propagated (the mutation is
     /// already durable); may be empty (the default). Set once during single-threaded wiring,
@@ -214,7 +293,9 @@ public:
     // ── Member Guards (M:N) ────────────────────────────────────────────────
     // Replace the ENTIRE member set in one transaction (the create/edit form
     // posts the whole list). Duplicate rule_ids in `rule_ids` are de-duplicated.
-    // The baseline must exist (enforced by the join table's FK).
+    // The baseline must exist (enforced by the join table's FK). For the store's tests and fixtures:
+    // no production source calls it (update_baseline_atomic and create_baseline_atomic replace the
+    // members inside their own transaction); tests/test_baseline_store_update_baseline_lexical.py.
     std::expected<void, std::string> set_members(const std::string& baseline_id,
                                                   const std::vector<std::string>& rule_ids);
     // Member rule_ids for a Baseline, sorted for a stable UI order.
@@ -225,12 +306,24 @@ public:
     // Degrade-distinguishable twin of get_members(): std::unexpected on a
     // store-not-open / lease-timeout / query-error degrade, never a silent
     // empty vector. The ONLY caller that may write this read's result into a
-    // DURABLE enforced state (deploy_baseline's deployed_snapshot write,
-    // guardian_routes.cpp) MUST use this, not get_members() — a degrade
+    // DURABLE enforced state (guardian::deploy_baseline's deployed_snapshot write,
+    // guardian_baseline_ops.cpp) MUST use this, not get_members(): a degrade
     // there must abort the deploy, never persist an empty snapshot (a
     // durable fleet-wide disarm of that Baseline).
     std::expected<std::vector<std::string>, std::string>
     get_members_checked(const std::string& baseline_id) const;
+    /// A Baseline row with its member rule_ids (sorted), as one consistent read.
+    struct BaselineWithMembers {
+        Baseline baseline;
+        std::vector<std::string> members;
+    };
+    /// The Baseline row and its members read in ONE statement on one lease, so the two cannot
+    /// come from different moments (two reads can straddle a write). `std::nullopt` inside the
+    /// value is a genuine not-found; `std::unexpected` is a degrade (store not open, lease
+    /// timeout, query error), never a not-found and never an empty member list. Backs the
+    /// read-back after a REST or MCP write (`guardian::read_baseline_view`).
+    std::expected<std::optional<BaselineWithMembers>, std::string>
+    get_baseline_with_members(const std::string& baseline_id) const;
     // Which Baselines list this Guard as a member? (Reverse lookup the deploy /
     // reconciliation slice needs to recompute affected agents when a Guard
     // changes.) Returns baseline_ids.
@@ -300,7 +393,8 @@ public:
     std::size_t member_count(const std::string& baseline_id) const;
     /// Degrade-distinguishable twin of member_count(): `std::unexpected` on a degrade, never 0.
     /// member_count() delegates here and keeps its zero-on-degrade contract.
-    std::expected<std::size_t, std::string> member_count_checked(const std::string& baseline_id) const;
+    std::expected<std::size_t, std::string>
+    member_count_checked(const std::string& baseline_id) const;
 
 private:
     pg::PgPool& pool_;

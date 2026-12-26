@@ -2596,6 +2596,7 @@ if build_server
       'unit/server/test_workflow_execution_list_routes.cpp', # GET /api/v1/workflow-executions via TestRouteSink (no PG)
       'unit/server/test_workflow_execute_twins.cpp', # #2146 batch B: POST /api/v1/workflows/{id}/execute + the shared sequence (no PG)
       'unit/server/test_guardian_baseline_model.cpp', # pure shared Baseline read model
+      'unit/server/test_guardian_baseline_ops.cpp', # shared Baseline write sequences: pure parse + Postgres-backed statuses and hook order
       'unit/server/test_guardian_api.cpp', # ADR-0031 WS-A4: the ninth per-family in-process API seam (Guardian read)
       'unit/server/test_spark_fleet_tags.cpp',
       'unit/server/test_guardian_journal_fleet_tags.cpp',
@@ -2655,6 +2656,8 @@ if build_server
       'unit/server/test_rest_mgmt_group_audit_first.cpp', # #7074: REST group create, add member and remove member store their `attempted` audit row first
       'unit/server/test_rest_mgmt_group_audit_real_auth.cpp', # #7074: the same routes through the production AuthRoutes + AuditStore wiring (no stub in the identity path)
       'unit/server/test_mgmt_group_agent_known.cpp', # #6967/#7074: add member flags an unknown agent id (pure classification, no PG)
+      'unit/server/test_rest_guardian_baseline_writes.cpp', # POST/PUT /api/v1/guaranteed-state/baselines over stub gates: statuses, bodies, attempted/closing audit rows, bounds, step-up, same-site
+      'unit/server/test_rest_guardian_baseline_writes_real_gate_authz.cpp', # the same two routes over the real gates: global-only Write, service-scoped refusal, tiers, engine principal
       'unit/server/test_rest_guardian_baselines_real_gate_authz.cpp', # GET /api/v1/guaranteed-state/baselines[/{id}] over the real gates: global-only Read, service-scoped refusal, fail-closed detail audit
       'unit/server/test_rest_rbac_role_reads.cpp', # PR-0b: GET /rbac/roles + /rbac/roles/{role}/permissions fail closed (503) and 404 an unknown role
       'unit/server/test_rest_management_group_detail_degrade.cpp', # #1762 governance round-1: GET /management-groups/{id} fails closed on a degraded member read
@@ -2676,6 +2679,7 @@ if build_server
       'unit/server/test_mcp_tools_containment.cpp', # Seam PR2: list_quarantined_devices registry tool (gate, scope, degrade, audit, byte identity with the REST body)
       'unit/server/test_mcp_tools_crypto.cpp',     # #6558 PR2: the seven /crypto MCP tools (gate, confinement, audit-first layout write, retry hints, unwired providers)
       'unit/server/test_mcp_tools_dex.cpp',        # #6087: get/set/reset_dex_score_policy registry tools (gates, tiers, approval, If-Match/dry_run, audit-first, audit_persisted, retry hints, unwired providers)
+      'unit/server/test_mcp_tools_guardian_baseline.cpp', # create/update_guardian_baseline registry tools (tier, service scope, RBAC, bounds, rule ids, conflict, attempted-first audit, audit_persisted, retry hints, unwired closures)
       'unit/server/test_revocation_source_degrade_wiring_lexical.cpp', # #7153: LEXICAL check (not behaviour) that server.cpp pre-seeds the CRL source degrade reasons (dns_busy included) and increments the counter under the reason it is handed, and that the service spells dns_busy for both lookup refusals, scanned from the sources at test run time
       'unit/server/test_delivery_pool_metrics_wiring_lexical.cpp', # #7153: LEXICAL pin (not behaviour) that server.cpp registers the delivery pool metrics once and publishes each store under its own label from its own accessors, and that the OIDC resolver pool publisher is registered once and published once on the same tick and `bounded_resolve` counts through `note_outcome` once, scanned from server.cpp and bounded_resolver.hpp at test run time
       'unit/server/test_hw_ci_detail_wiring_lexical.cpp', # #7163: LEXICAL pin (not behaviour) that the hw_ci_detail_fn closure in server.cpp is the one handed to the REST routes and the MCP tools, and that CiRead::WithSections selects get_device_ci_with_sections, scanned from server.cpp at test run time
@@ -7675,6 +7679,23 @@ test('guardian/spark log-injection tripwire (#4665)',
 test('dex score-policy single-writer tripwire (#6086)',
   _python3_test,
   args: [files('test_dex_score_policy_key_writer_tripwire.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# BaselineStore::update_baseline writes every scalar column from the caller's copy of the row:
+# it is for the store's own tests and fixtures, and no production source may call it.
+test('baseline store update_baseline test-only lexical gate',
+  _python3_test,
+  args: [files('test_baseline_store_update_baseline_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# A members-replacing Baseline update must carry the version token on the REST and MCP twins.
+test('baseline member precondition wiring lexical gate',
+  _python3_test,
+  args: [files('test_baseline_member_precondition_wiring_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )

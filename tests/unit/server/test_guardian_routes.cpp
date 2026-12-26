@@ -28,6 +28,7 @@
  *     Push fix.
  */
 
+#include "baseline_commit_fault.hpp"
 #include "baseline_store.hpp"
 #include "guardian_api_local.hpp" // make_local_guardian_api (#7553)
 #include "guardian_model.hpp"
@@ -38,17 +39,20 @@
 #include "pg/pg_raii.hpp"
 #include "test_route_sink.hpp"
 #include "url_attr_scan.hpp"
+#include "web_utils.hpp"
 
 #include "../test_helpers.hpp"
 
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
 
+#include <atomic>
 #include <catch2/catch_test_macros.hpp>
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
 #include <ctime>
 #include <stdexcept>
 #include <memory>
@@ -159,11 +163,19 @@ struct Harness {
     std::unique_ptr<GuaranteedStateStore> store;
     std::unique_ptr<BaselineStore> baselines;
 
+    // Count of the BaselineStore post-mutation hook firing (update, delete, and a
+    // deployed create), so a test can pin how often each fragment action fires it.
+    int baseline_mutations{0};
+
     std::string session_user{"alice"};
     // When >= 0, only the first `auth_live_calls` look-ups counted in `auth_calls` resolve: a
     // credential that stops resolving part-way through a request.
     int auth_live_calls{-1};
     int auth_calls{0};
+    // Runs on each look-up with its 1-based count, before it answers: lets a test make another
+    // writer's change land at a chosen point of a request (the Baseline update resolves its actor
+    // after its read and before its write).
+    std::function<void(int)> on_auth_call;
     auth::Role session_role{auth::Role::admin};
     // Non-empty simulates a service-scoped API token session (SEC-2: the
     // fleet-wide/identity-bearing Guardian fragments blanket-deny these —
@@ -210,7 +222,10 @@ struct Harness {
     // degrade path (the nullable-dependency default `register_routes` itself
     // documents) — cpp-safety flagged this path as untested in the #4252 Gate 3
     // review.
-    explicit Harness(bool with_metrics = true, bool with_push = true) {
+    // `with_baseline_store=false` registers the routes with no BaselineStore wired (a null
+    // pointer), while `baselines` still exists for the test's own assertions.
+    explicit Harness(bool with_metrics = true, bool with_push = true,
+                     bool with_baseline_store = true) {
         if (yuzu::test::pg_admin_dsn_env() == nullptr) {
             SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
         }
@@ -231,10 +246,13 @@ struct Harness {
         REQUIRE(bl_pool->valid());
         baselines = std::make_unique<BaselineStore>(*bl_pool);
         REQUIRE(baselines->is_open());
+        baselines->set_on_baseline_mutation([this] { ++baseline_mutations; });
 
         auto auth_fn = [this](const httplib::Request&,
                               httplib::Response&) -> std::optional<auth::Session> {
             ++auth_calls;
+            if (on_auth_call)
+                on_auth_call(auth_calls);
             if (session_user.empty() || (auth_live_calls >= 0 && auth_calls > auth_live_calls))
                 return std::nullopt;
             auth::Session s;
@@ -289,7 +307,7 @@ struct Harness {
 
         routes.set_list_read_fn(list_read_fn);
         routes.register_routes(sink, auth_fn, perm_fn, audit_fn, emit_fn, store.get(),
-                               baselines.get(), agents_json_fn,
+                               with_baseline_store ? baselines.get() : nullptr, agents_json_fn,
                                with_push ? GuardianRoutes::PushFn{push_fn} : GuardianRoutes::PushFn{},
                                with_metrics ? &metrics : nullptr,
                                [this](const httplib::Request&, httplib::Response& res,
@@ -617,7 +635,10 @@ TEST_CASE("editing a deployed Baseline does not change what the fleet enforces u
     const std::size_t pushes_after_deploy = h.pushes.size();
 
     // Edit members to {g1, g2} via the Write-gated update handler (no re-deploy).
-    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1?name=BL1&guards=GuardOne&guards=GuardTwo",
+    const auto edit_token = h.baselines->get_baseline("bl1")->updated_at;
+    auto res = h.sink.dispatch("POST",
+                               "/fragments/guardian/baseline/bl1?name=BL1&guards=GuardOne&guards=GuardTwo"
+                               "&expected_updated_at=" + std::to_string(edit_token),
                                "", "application/x-www-form-urlencoded");
     REQUIRE(res != nullptr);
     CHECK(res->status == 200);
@@ -840,6 +861,31 @@ TEST_CASE("update_baseline_from_form is gated on GuaranteedState:Write",
     REQUIRE(bl.has_value());
     CHECK(bl->name == "BL1");                          // rename did not happen
     CHECK(h.baselines->get_members("bl1").size() == 1); // members untouched
+}
+
+TEST_CASE("update_baseline_from_form without Read refuses before the form can be shown again",
+          "[pg][guardian_routes][baseline][update][rbac]") {
+    // Every refusal of a save re-renders the edit form with the stored name and members, so a
+    // caller who holds Write but not Read, and so could never open the form, must be refused
+    // before any of that is built.
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    h.denied = {"GuaranteedState:Read"};
+
+    // A stale token would normally earn the re-rendered form with the stored contents.
+    auto res = h.sink.dispatch("POST",
+                               "/fragments/guardian/baseline/bl1?name=Renamed&expected_updated_at=1",
+                               "", "application/x-www-form-urlencoded");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 403);
+    CHECK(res->body.find("BL1") == std::string::npos);
+    CHECK(res->body.find("GuardOne") == std::string::npos);
+    CHECK(res->body.find("<form") == std::string::npos);
+    auto bl = h.baselines->get_baseline("bl1");
+    REQUIRE(bl.has_value());
+    CHECK(bl->name == "BL1");
+    CHECK(h.baselines->get_members("bl1").size() == 1);
 }
 
 TEST_CASE("create_baseline_from_form rejects an unknown member Guard name",
@@ -2867,7 +2913,9 @@ TEST_CASE("Guardian form writes do nothing when the caller no longer resolves",
     post(std::string(kBaselinesPath) + "?name=BL2");
     CHECK(h.baselines->list_baselines().size() == 1);
 
-    post("/fragments/guardian/baseline/bl1?name=Renamed");
+    // The edit save needs its version token to get as far as resolving the caller.
+    post("/fragments/guardian/baseline/bl1?name=Renamed&expected_updated_at=" +
+         std::to_string(h.baselines->get_baseline("bl1")->updated_at));
     CHECK(h.baseline_named("BL1").has_value());
 
     post("/fragments/guardian/baseline/bl1/deploy");
@@ -2981,4 +3029,1441 @@ TEST_CASE("dashboard guard create writes one denied audit row per refusal and no
         CHECK(h.audit_count(verb, "denied") == 0);
         CHECK(h.audit_count(verb, "success") == 1);
     }
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// Characterization of the four Baseline fragment actions (create, update,
+// deploy, delete): one case per branch of each handler, pinning the response
+// status, the full body, the HX-Trigger header, the audit rows, and the store
+// state left behind. These pin the CURRENT behaviour, including the parts that
+// read oddly (each is flagged "as it stands"); a later change to how the four
+// actions are built must leave them green unchanged.
+// ═════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+constexpr const char* kFormType = "application/x-www-form-urlencoded";
+constexpr const char* kCreateVerb = "guaranteed_state.baseline.create";
+constexpr const char* kUpdateVerb = "guaranteed_state.baseline.update";
+constexpr const char* kDeployVerb = "guaranteed_state.baseline.deploy";
+constexpr const char* kDeleteVerb = "guaranteed_state.baseline.delete";
+
+std::unique_ptr<httplib::Response> post_form(Harness& h, const std::string& path) {
+    return h.sink.dispatch("POST", path, "", kFormType);
+}
+
+// A baseline edit save as the form posts it: the query plus the Baseline's current version
+// token (the edit save needs one). An id that is not stored gets token 0.
+std::unique_ptr<httplib::Response> post_update(Harness& h, const std::string& id,
+                                               const std::string& query) {
+    const auto bl = h.baselines->get_baseline(id);
+    return post_form(h, "/fragments/guardian/baseline/" + id + "?" + query +
+                            "&expected_updated_at=" + std::to_string(bl ? bl->updated_at : 0));
+}
+
+// The two out-of-band list refreshes the update / deploy / delete actions append, rebuilt from
+// the read routes AFTER the action ran (so they carry the post-action state).
+std::string lists_oob(Harness& h) {
+    auto b = h.sink.Get(kBaselinesPath);
+    auto g = h.sink.Get("/fragments/guardian/guards");
+    REQUIRE(b != nullptr);
+    REQUIRE(g != nullptr);
+    return "<div id=\"guardian-baselines\" hx-swap-oob=\"innerHTML\">" + b->body +
+           "</div><div id=\"guardian-guards\" hx-swap-oob=\"innerHTML\">" + g->body + "</div>";
+}
+
+std::string baselines_oob(Harness& h) {
+    auto b = h.sink.Get(kBaselinesPath);
+    REQUIRE(b != nullptr);
+    return "<div id=\"guardian-baselines\" hx-swap-oob=\"innerHTML\">" + b->body + "</div>";
+}
+
+std::string modal_panel(const std::string& msg) {
+    return "<div class=\"gs-modal-card\"><div class=\"gs-modal-body\"><div class=\"empty-state\">" +
+           msg + "</div></div><div class=\"gs-modal-footer\"><button type=\"button\" "
+           "class=\"btn btn-secondary\" onclick=\"guardianCloseModal()\">Close</button></div></div>";
+}
+
+std::string form_banner(const std::string& msg) {
+    return "<div class=\"gs-error-banner gs-banner err\">" + html_escape(msg) + "</div>";
+}
+
+std::string create_form_body(Harness& h) {
+    auto f = h.sink.Get("/fragments/guardian/baseline-form");
+    REQUIRE(f != nullptr);
+    return f->body;
+}
+
+std::string edit_form_body(Harness& h, const std::string& id) {
+    auto f = h.sink.Get("/fragments/guardian/baseline/" + id + "/edit");
+    REQUIRE(f != nullptr);
+    return f->body;
+}
+
+std::string created_card(const std::string& name, std::size_t members) {
+    return "<div class=\"gs-modal-card\">"
+           "<div class=\"gs-modal-header\"><h3>Baseline created</h3>"
+           "<button type=\"button\" class=\"gs-modal-close\" onclick=\"guardianCloseModal()\" "
+           "aria-label=\"Close\">&times;</button></div>"
+           "<div class=\"gs-modal-body\"><div class=\"kv\">"
+           "<div class=\"k\">Name</div><div>" + html_escape(name) + "</div>"
+           "<div class=\"k\">Member Guards</div><div>" + std::to_string(members) + "</div>"
+           "<div class=\"k\">Lifecycle</div><div>draft</div></div>"
+           "<div class=\"mock-note\">Created as a draft. Assign it to management groups and deploy it "
+           "from the Baseline's detail panel.</div></div>"
+           "<div class=\"gs-modal-footer\">"
+           "<button type=\"button\" class=\"btn btn-secondary\" "
+           "hx-get=\"/fragments/guardian/baseline-form\" hx-target=\"#guardian-modal-content\" "
+           "hx-swap=\"innerHTML\">Create another</button>"
+           "<button type=\"button\" class=\"btn btn-secondary\" onclick=\"guardianCloseModal()\">"
+           "Close</button></div></div>";
+}
+
+// A Baseline seeded with a description and a distinct creator, so a test can see which fields an
+// action leaves alone.
+void seed_described(Harness& h, const std::string& id, const std::string& name,
+                    const std::string& description, const std::vector<std::string>& members) {
+    Baseline b;
+    b.baseline_id = id;
+    b.name = name;
+    b.description = description;
+    b.created_by = "seed-creator";
+    b.updated_by = "seed-creator";
+    REQUIRE(h.baselines->create_baseline(b));
+    if (!members.empty())
+        REQUIRE(h.baselines->set_members(id, members));
+}
+
+// Runs raw SQL against the Baseline store's clone (to make one store call fail on purpose).
+void baseline_db_exec(Harness& h, const std::string& sql) {
+    yuzu::server::pg::PgConn conn{PQconnectdb(h.bl_db_pg->dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult r{PQexec(conn.get(), sql.c_str())};
+    REQUIRE(r.ok());
+}
+
+void refuse_writes_on_baselines(Harness& h, const std::string& event) {
+    baseline_db_exec(h,
+                     "CREATE FUNCTION baseline_store.yuzu_test_refuse() RETURNS trigger "
+                     "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'yuzu_test_refused'; END $$");
+    baseline_db_exec(h, "CREATE TRIGGER yuzu_test_refuse_trg BEFORE " + event +
+                            " ON baseline_store.baselines FOR EACH ROW "
+                            "EXECUTE FUNCTION baseline_store.yuzu_test_refuse()");
+}
+
+void drop_member_table(Harness& h) {
+    baseline_db_exec(h, "DROP TABLE baseline_store.baseline_rules");
+}
+
+std::uint64_t generation(Harness& h) {
+    auto g = h.store->current_policy_generation();
+    REQUIRE(g.has_value());
+    return *g;
+}
+
+const std::string kReDeployToast =
+    std::string(R"({"guardianModalClose":true,"showToast":{"message":"Saved )") +
+    "\xE2\x80\x94" + R"( Re-deploy to apply to agents","level":"warning"}})";
+constexpr const char* kSavedToast =
+    R"({"guardianModalClose":true,"showToast":{"message":"Baseline saved","level":"success"}})";
+constexpr const char* kDeployedToast = R"({"showToast":{"message":"Baseline deployed","level":"success"}})";
+constexpr const char* kDeployDegradedToast =
+    R"json({"showToast":{"message":"Baseline saved; fleet fan-out deferred - a store read degraded, reconcile will converge","level":"warning"}})json";
+constexpr const char* kDeployNotPushedToast =
+    R"json({"showToast":{"message":"Baseline saved; fleet fan-out not sent - push not wired or failed","level":"warning"}})json";
+constexpr const char* kDeletedToast =
+    R"({"guardianModalClose":true,"showToast":{"message":"Baseline deleted","level":"success"}})";
+constexpr const char* kDeleteDegradedToast =
+    R"json({"guardianModalClose":true,"showToast":{"message":"Baseline deleted; fleet fan-out deferred - a store read degraded, reconcile will converge","level":"warning"}})json";
+constexpr const char* kDeleteNotPushedToast =
+    R"json({"guardianModalClose":true,"showToast":{"message":"Baseline deleted; the fleet push did not run, so agents were not re-converged","level":"warning"}})json";
+
+} // namespace
+
+// ── create ────────────────────────────────────────────────────────────────
+
+TEST_CASE("baseline create (fragment): success pins body, toast, audit row and stored fields",
+          "[pg][guardian_routes][baseline][create][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_guard("g2", "GuardTwo");
+    h.session_user = "carol";
+    const auto gen_before = generation(h);
+
+    auto res = post_form(h, std::string(kBaselinesPath) +
+                                "?name=BL1&description=Pilot+set&guards=GuardOne&guards=GuardTwo");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("HX-Trigger") ==
+          R"({"showToast":{"message":"Baseline created","level":"success"}})");
+    CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+
+    auto bl = h.baseline_named("BL1");
+    REQUIRE(bl.has_value());
+    CHECK(bl->baseline_id.size() == 12);
+    CHECK(bl->description == "Pilot set");
+    CHECK(bl->lifecycle == kBaselineDraft);
+    CHECK(bl->created_by == "carol");
+    CHECK(bl->updated_by == "carol");
+    CHECK(bl->deployed_by.empty());
+    CHECK(bl->deployed_at == 0);
+    CHECK(bl->deployed_snapshot.empty());
+    CHECK(h.baselines->get_members(bl->baseline_id) == std::vector<std::string>{"g1", "g2"});
+
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == kCreateVerb);
+    CHECK(h.audit_log[0].result == "success");
+    CHECK(h.audit_log[0].target_id == bl->baseline_id);
+    CHECK(h.audit_log[0].detail == "BL1 (members=2, draft)");
+
+    // A draft create fires no store mutation hook, pushes nothing and leaves the generation alone.
+    CHECK(h.baseline_mutations == 0);
+    CHECK(h.pushes.empty());
+    CHECK(generation(h) == gen_before);
+
+    CHECK(res->body == created_card("BL1", 2) + baselines_oob(h));
+}
+
+TEST_CASE("baseline create (fragment): a name with markup is escaped in the card",
+          "[pg][guardian_routes][baseline][create][characterization]") {
+    Harness h;
+    auto res = post_form(h, std::string(kBaselinesPath) + "?name=%3Cb%3Eone%3C%2Fb%3E");
+    REQUIRE(res != nullptr);
+    CHECK(res->body == created_card("<b>one</b>", 0) + baselines_oob(h));
+    CHECK(res->body.find("<b>one</b>") == std::string::npos);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].detail == "<b>one</b> (members=0, draft)");
+}
+
+TEST_CASE("baseline create (fragment): a repeated Guard counts once in the card, the audit row and the store",
+          "[pg][guardian_routes][baseline][create][characterization]") {
+    // The member count in the card and the audit detail is the number of distinct Guards stored:
+    // the store collapses a repeated rule id to one row and the count says so.
+    // (httplib drops a pair repeated byte for byte, so the second spelling is percent-encoded.)
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    auto res = post_form(h, std::string(kBaselinesPath) +
+                                "?name=BL1&guards=GuardOne&guards=&guards=Guard%4Fne");
+    REQUIRE(res != nullptr);
+    auto bl = h.baseline_named("BL1");
+    REQUIRE(bl.has_value());
+    CHECK(h.baselines->get_members(bl->baseline_id).size() == 1);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].detail == "BL1 (members=1, draft)");
+    CHECK(res->body == created_card("BL1", 1) + baselines_oob(h));
+}
+
+TEST_CASE("baseline create (fragment): a missing name re-renders the form, writes nothing, audits nothing",
+          "[pg][guardian_routes][baseline][create][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    auto res = post_form(h, std::string(kBaselinesPath) + "?name=&guards=GuardOne");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body == form_banner("Name is required.") + create_form_body(h));
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    CHECK(h.baselines->list_baselines().empty());
+    CHECK(h.audit_log.empty());
+    CHECK(h.audit_attempts == 0);
+}
+
+TEST_CASE("baseline create (fragment): unknown Guard names are listed together and nothing is written",
+          "[pg][guardian_routes][baseline][create][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    auto res = post_form(h, std::string(kBaselinesPath) +
+                                "?name=BL1&guards=GuardOne&guards=Nope+A&guards=Nope+B");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body ==
+          form_banner("Unknown Guard(s): Nope A, Nope B. Pick from the dropdown.") +
+              create_form_body(h));
+    CHECK(h.baselines->list_baselines().empty());
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("baseline create (fragment): a duplicate name is an inline banner, one row, no audit row",
+          "[pg][guardian_routes][baseline][create][characterization]") {
+    Harness h;
+    REQUIRE(post_form(h, std::string(kBaselinesPath) + "?name=Dupe") != nullptr);
+    h.audit_log.clear();
+
+    auto res = post_form(h, std::string(kBaselinesPath) + "?name=Dupe&description=second");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body ==
+          form_banner("Create failed: baseline name 'Dupe' already exists") + create_form_body(h));
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    CHECK(h.baselines->list_baselines().size() == 1);
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("baseline create (fragment): with no Baseline store wired the form carries the banner",
+          "[pg][guardian_routes][baseline][create][characterization]") {
+    Harness h{/*with_metrics=*/true, /*with_push=*/true, /*with_baseline_store=*/false};
+    auto res = post_form(h, std::string(kBaselinesPath) + "?name=BL1");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body == form_banner("Baseline store unavailable.") + create_form_body(h));
+    CHECK(h.baselines->list_baselines().empty());
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("baseline create (fragment): a store degraded after open shows the raw store error",
+          "[pg][guardian_routes][baseline][create][degraded][characterization]") {
+    // As it stands: the banner carries the store's own error text after "Create failed: ", and no
+    // audit row is written for the failure.
+    Harness h;
+    h.bl_db_pg->drop_now();
+    auto res = post_form(h, std::string(kBaselinesPath) + "?name=BL1");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(has(res->body, "<div class=\"gs-error-banner gs-banner err\">Create failed: "));
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    CHECK(h.audit_log.empty());
+    CHECK(h.baseline_mutations == 0);
+}
+
+TEST_CASE("baseline create (fragment): members failing leave no Baseline and write no audit row",
+          "[pg][guardian_routes][baseline][create][partial][characterization]") {
+    // One transaction: the Baseline row goes with its members, so a member failure leaves nothing
+    // behind and the same form can be sent again.
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    drop_member_table(h);
+
+    auto res = post_form(h, std::string(kBaselinesPath) + "?name=BL1&guards=GuardOne");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(has(res->body, "<div class=\"gs-error-banner gs-banner err\">Create failed: "));
+    CHECK_FALSE(has(res->body, "Baseline created"));
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    CHECK_FALSE(h.baseline_named("BL1").has_value());
+    CHECK(h.audit_log.empty());
+    CHECK(h.baseline_mutations == 0);
+}
+
+TEST_CASE("baseline create (fragment): a refused commit says the outcome is not confirmed",
+          "[pg][guardian_routes][baseline][create][partial]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    yuzu::test::install_baseline_commit_fault(h.bl_db_pg->dsn(), "INSERT");
+    auto res = post_form(h, std::string(kBaselinesPath) + "?name=BL1&guards=GuardOne");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(has(res->body, "Create failed: the outcome is not confirmed. Check the Baselines list to "
+                         "see whether it was created before trying again."));
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    CHECK(h.audit_log.empty());
+    CHECK(h.baseline_mutations == 0);
+}
+
+TEST_CASE("baseline create (fragment): the stored name is the trimmed one",
+          "[pg][guardian_routes][baseline][create][name]") {
+    Harness h;
+    auto res = post_form(h, std::string(kBaselinesPath) + "?name=++Padded++");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    auto bl = h.baseline_named("Padded");
+    REQUIRE(bl.has_value());
+    CHECK(bl->name == "Padded");
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].detail == "Padded (members=0, draft)");
+    CHECK(res->body == created_card("Padded", 0) + baselines_oob(h));
+
+    // The same name with different padding is the same name.
+    h.audit_log.clear();
+    auto again = post_form(h, std::string(kBaselinesPath) + "?name=Padded+");
+    REQUIRE(again != nullptr);
+    CHECK(again->body == form_banner("Create failed: baseline name 'Padded' already exists") +
+                             create_form_body(h));
+    CHECK(h.baselines->list_baselines().size() == 1);
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("baseline create (fragment): names the REST and MCP twins refuse are refused here too",
+          "[pg][guardian_routes][baseline][create][name]") {
+    Harness h;
+    struct Case {
+        std::string query_name;
+        std::string message;
+    };
+    const std::vector<Case> cases{
+        {"+++", "name must not be blank"},
+        {"Core%09x", "name must not contain control characters"},
+        {"Core%0A", "name must not contain control characters"},
+        {"Co%7Fre", "name must not contain control characters"},
+        {"%FF%FE", "name must be valid UTF-8"},
+        {std::string(201, 'n'), "name must be 1 to 200 bytes"},
+        {"+" + std::string(201, 'n') + "+", "name must be 1 to 200 bytes"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.message);
+        auto res = post_form(h, std::string(kBaselinesPath) + "?name=" + c.query_name);
+        REQUIRE(res != nullptr);
+        CHECK(res->body == form_banner(c.message) + create_form_body(h));
+        CHECK(res->get_header_value("HX-Trigger").empty());
+    }
+    CHECK(h.baselines->list_baselines().empty());
+    CHECK(h.audit_log.empty());
+    // 200 bytes after trimming is accepted.
+    auto ok = post_form(h, std::string(kBaselinesPath) + "?name=+" + std::string(200, 'n') + "+");
+    REQUIRE(ok != nullptr);
+    CHECK(h.baseline_named(std::string(200, 'n')).has_value());
+}
+
+TEST_CASE("baseline create (fragment): a caller that stops resolving after validation creates nothing",
+          "[pg][guardian_routes][baseline][create][characterization]") {
+    Harness h;
+    h.auth_live_calls = 1; // the mutation guard resolves; the handler's own look-up does not
+    auto res = post_form(h, std::string(kBaselinesPath) + "?name=BL1");
+    REQUIRE(res != nullptr);
+    CHECK(h.auth_calls == 2);
+    CHECK(res->status == 200); // the credential gate owns any 401; this stub writes none
+    CHECK(res->body.empty());
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    CHECK(h.baselines->list_baselines().empty());
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("baseline create (fragment): a caller that stops resolving does not stop a validation banner",
+          "[pg][guardian_routes][baseline][create][characterization]") {
+    // The caller is resolved only after the name and members validate, so a refusal banner is
+    // written without a second look-up.
+    Harness h;
+    h.auth_live_calls = 1;
+    auto res = post_form(h, std::string(kBaselinesPath) + "?name=");
+    REQUIRE(res != nullptr);
+    CHECK(h.auth_calls == 1);
+    h.auth_live_calls = -1; // the read route below resolves the caller again
+    CHECK(res->body == form_banner("Name is required.") + create_form_body(h));
+}
+
+TEST_CASE("baseline create (fragment): a lost audit row sets Sec-Audit-Failed and the create still stands",
+          "[pg][guardian_routes][baseline][create][audit][characterization]") {
+    Harness h;
+    h.audit_ok = false;
+    auto res = post_form(h, std::string(kBaselinesPath) + "?name=BL1");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(res->get_header_value("HX-Trigger") ==
+          R"({"showToast":{"message":"Baseline created","level":"success"}})");
+    CHECK(h.audit_attempts == 1);
+    CHECK(h.audit_log.empty());
+    CHECK(h.baseline_named("BL1").has_value());
+    CHECK(res->body == created_card("BL1", 0) + baselines_oob(h));
+}
+
+TEST_CASE("baseline create (fragment): an audit sink that throws is treated as a lost row",
+          "[pg][guardian_routes][baseline][create][audit][characterization]") {
+    Harness h;
+    h.audit_throws = true;
+    auto res = post_form(h, std::string(kBaselinesPath) + "?name=BL1");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(h.baseline_named("BL1").has_value());
+}
+
+// ── update ────────────────────────────────────────────────────────────────
+
+TEST_CASE("baseline update (fragment): a draft rename and member replace pins body, toast, audit, fields",
+          "[pg][guardian_routes][baseline][update][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_guard("g2", "GuardTwo");
+    seed_described(h, "bl1", "BL1", "keep this text", {"g1"});
+    h.session_user = "bob";
+
+    auto res = post_update(h, "bl1", "name=Renamed&guards=GuardTwo");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("HX-Trigger") == kSavedToast);
+    CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+
+    auto bl = h.baselines->get_baseline("bl1");
+    REQUIRE(bl.has_value());
+    CHECK(bl->name == "Renamed");
+    CHECK(bl->description == "keep this text"); // the form has no description field
+    CHECK(bl->lifecycle == kBaselineDraft);
+    CHECK(bl->created_by == "seed-creator");
+    CHECK(bl->updated_by == "bob");
+    CHECK(bl->deployed_by.empty());
+    CHECK(bl->deployed_at == 0);
+    CHECK(bl->deployed_snapshot.empty());
+    CHECK(h.baselines->get_members("bl1") == std::vector<std::string>{"g2"});
+
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == kUpdateVerb);
+    CHECK(h.audit_log[0].result == "success");
+    CHECK(h.audit_log[0].target_id == "bl1");
+    CHECK(h.audit_log[0].detail == "Renamed (members=1)");
+
+    CHECK(h.baseline_mutations == 0); // a draft's edit changes nothing an agent enforces: no hook
+    CHECK(h.pushes.empty());
+    CHECK(res->body == lists_oob(h));
+}
+
+TEST_CASE("baseline update (fragment): an absent guards field clears every member",
+          "[pg][guardian_routes][baseline][update][characterization]") {
+    // As it stands (the edit form always posts its chips): a post with no `guards` is a replace
+    // with the empty set.
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_guard("g2", "GuardTwo");
+    h.seed_baseline("bl1", "BL1", {"g1", "g2"});
+
+    auto res = post_update(h, "bl1", "name=BL1");
+    REQUIRE(res != nullptr);
+    CHECK(res->get_header_value("HX-Trigger") == kSavedToast);
+    CHECK(h.baselines->get_members("bl1").empty());
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].detail == "BL1 (members=0)");
+    CHECK(res->body == lists_oob(h));
+}
+
+TEST_CASE("baseline update (fragment): a deployed Baseline keeps its deploy state and asks for a re-deploy",
+          "[pg][guardian_routes][baseline][update][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_guard("g2", "GuardTwo");
+    seed_described(h, "bl1", "BL1", "desc", {"g1"});
+    h.session_user = "deployer";
+    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy") != nullptr);
+    auto before = h.baselines->get_baseline("bl1");
+    REQUIRE(before.has_value());
+    REQUIRE(before->lifecycle == kBaselineDeployed);
+    h.audit_log.clear();
+    h.pushes.clear();
+    h.baseline_mutations = 0;
+    const auto gen_before = generation(h);
+    h.session_user = "editor";
+
+    auto res = post_update(h, "bl1", "name=BL1b&guards=GuardOne&guards=GuardTwo");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("HX-Trigger") == kReDeployToast);
+
+    auto after = h.baselines->get_baseline("bl1");
+    REQUIRE(after.has_value());
+    CHECK(after->name == "BL1b");
+    CHECK(after->description == "desc");
+    CHECK(after->lifecycle == kBaselineDeployed);
+    CHECK(after->deployed_snapshot == before->deployed_snapshot);
+    CHECK(after->deployed_snapshot == R"(["g1"])");
+    CHECK(after->deployed_by == "deployer");
+    CHECK(after->deployed_at == before->deployed_at);
+    CHECK(after->updated_by == "editor");
+    CHECK(h.baselines->get_members("bl1").size() == 2);
+
+    // The update does not move what the fleet enforces: no push, no generation bump.
+    CHECK(h.pushes.empty());
+    CHECK(generation(h) == gen_before);
+    CHECK(h.baseline_mutations == 1);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "success");
+    CHECK(h.audit_log[0].detail == "BL1b (members=2)");
+    CHECK(res->body == lists_oob(h));
+}
+
+TEST_CASE("baseline update (fragment): a missing name re-renders the edit form and changes nothing",
+          "[pg][guardian_routes][baseline][update][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    auto res = post_update(h, "bl1", "name=&guards=GuardOne");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body == form_banner("Name is required.") + edit_form_body(h, "bl1"));
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    CHECK(h.baselines->get_baseline("bl1")->name == "BL1");
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("baseline update (fragment): an unknown id re-renders the edit form with a not-found banner",
+          "[pg][guardian_routes][baseline][update][characterization]") {
+    Harness h;
+    auto res = post_update(h, "nope", "name=X");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body == form_banner("Baseline not found.") + edit_form_body(h, "nope"));
+    CHECK(h.baselines->list_baselines().empty());
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("baseline update (fragment): unknown Guard names leave the name and members untouched",
+          "[pg][guardian_routes][baseline][update][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    auto res = post_update(h, "bl1", "name=Renamed&guards=Ghost");
+    REQUIRE(res != nullptr);
+    CHECK(res->body ==
+          form_banner("Unknown Guard(s): Ghost. Pick from the dropdown.") + edit_form_body(h, "bl1"));
+    CHECK(h.baselines->get_baseline("bl1")->name == "BL1");
+    CHECK(h.baselines->get_members("bl1") == std::vector<std::string>{"g1"});
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("baseline update (fragment): renaming onto another Baseline's name is a banner, members kept",
+          "[pg][guardian_routes][baseline][update][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "Taken", {});
+    h.seed_baseline("bl2", "Mine", {"g1"});
+    auto res = post_update(h, "bl2", "name=Taken");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body ==
+          form_banner("Save failed: baseline name 'Taken' already exists") + edit_form_body(h, "bl2"));
+    CHECK(h.baselines->get_baseline("bl2")->name == "Mine");
+    CHECK(h.baselines->get_members("bl2") == std::vector<std::string>{"g1"}); // not reached
+    CHECK(h.audit_log.empty());
+    CHECK(h.baseline_mutations == 0);
+}
+
+TEST_CASE("baseline update (fragment): the name is trimmed and the shared name rules apply",
+          "[pg][guardian_routes][baseline][update][name]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "Taken", {});
+    h.seed_baseline("bl2", "Mine", {"g1"});
+    // Padding around the name is removed: the trimmed name is what is stored and audited.
+    auto ok = post_update(h, "bl2", "name=++Renamed++&guards=GuardOne");
+    REQUIRE(ok != nullptr);
+    CHECK(ok->get_header_value("HX-Trigger") == kSavedToast);
+    CHECK(h.baselines->get_baseline("bl2")->name == "Renamed");
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].detail == "Renamed (members=1)");
+    // Padding does not make a taken name a free one.
+    auto clash = post_update(h, "bl2", "name=+Taken&guards=GuardOne");
+    REQUIRE(clash != nullptr);
+    CHECK(clash->body == form_banner("Save failed: baseline name 'Taken' already exists") +
+                             edit_form_body(h, "bl2"));
+    // A control byte is refused with the same text the REST and MCP twins give.
+    auto ctrl = post_update(h, "bl2", "name=Re%09named&guards=GuardOne");
+    REQUIRE(ctrl != nullptr);
+    CHECK(ctrl->body ==
+          form_banner("name must not contain control characters") + edit_form_body(h, "bl2"));
+    CHECK(h.baselines->get_baseline("bl2")->name == "Renamed");
+}
+
+TEST_CASE("baseline update (fragment): a refused row write shows the store error and keeps the members",
+          "[pg][guardian_routes][baseline][update][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    refuse_writes_on_baselines(h, "UPDATE");
+
+    auto res = post_update(h, "bl1", "name=Renamed");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(has(res->body, "<div class=\"gs-error-banner gs-banner err\">Save failed: update failed: "));
+    CHECK(has(res->body, "yuzu_test_refused"));
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    CHECK(h.baselines->get_baseline("bl1")->name == "BL1");
+    CHECK(h.baselines->get_members("bl1") == std::vector<std::string>{"g1"});
+    CHECK(h.audit_log.empty());
+    CHECK(h.baseline_mutations == 0);
+}
+
+TEST_CASE("baseline update (fragment): a refused commit says the outcome is not confirmed and writes no audit row",
+          "[pg][guardian_routes][baseline][update][fault]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    // Every statement of the save succeeds and its commit is refused: the form must not say the
+    // save failed outright, because the change may or may not be stored.
+    yuzu::test::install_baseline_commit_fault(h.bl_db_pg->dsn());
+
+    auto res = post_update(h, "bl1", "name=Renamed&guards=GuardOne");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body ==
+          form_banner("Save failed: the outcome is not confirmed. Reload the Baseline to see "
+                      "whether the change was stored before saving again.") +
+              edit_form_body(h, "bl1"));
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    CHECK(h.audit_log.empty());
+    CHECK(h.baseline_mutations == 0);
+    // The refused commit kept nothing.
+    CHECK(h.baselines->get_baseline("bl1")->name == "BL1");
+    CHECK(h.baselines->get_members("bl1") == std::vector<std::string>{"g1"});
+}
+
+TEST_CASE("baseline update (fragment): members failing to save roll the whole edit back, no audit row",
+          "[pg][guardian_routes][baseline][update][partial][characterization]") {
+    // The name and the members are written in one transaction: when the member replace fails
+    // nothing is stored, the banner says the save failed, and no audit row is written.
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    drop_member_table(h);
+
+    auto res = post_update(h, "bl1", "name=Renamed&guards=GuardOne");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(has(res->body, "<div class=\"gs-error-banner gs-banner err\">Save failed: "));
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    CHECK(h.baselines->get_baseline("bl1")->name == "BL1");
+    CHECK(h.audit_log.empty());
+    CHECK(h.baseline_mutations == 0);
+}
+
+TEST_CASE("baseline update (fragment): a caller that stops resolving after validation saves nothing",
+          "[pg][guardian_routes][baseline][update][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    h.auth_live_calls = 1;
+    auto res = post_update(h, "bl1", "name=Renamed");
+    REQUIRE(res != nullptr);
+    CHECK(h.auth_calls == 2);
+    CHECK(res->status == 200);
+    CHECK(res->body.empty());
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    CHECK(h.baselines->get_baseline("bl1")->name == "BL1");
+    CHECK(h.baselines->get_members("bl1") == std::vector<std::string>{"g1"});
+    CHECK(h.audit_log.empty());
+    CHECK(h.baseline_mutations == 0);
+}
+
+TEST_CASE("baseline update (fragment): with no Baseline store wired the edit form carries the banner",
+          "[pg][guardian_routes][baseline][update][characterization]") {
+    Harness h{/*with_metrics=*/true, /*with_push=*/true, /*with_baseline_store=*/false};
+    h.seed_baseline("bl1", "BL1", {});
+    auto res = post_update(h, "bl1", "name=Renamed");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body == form_banner("Baseline store unavailable.") + edit_form_body(h, "bl1"));
+    CHECK(h.baselines->get_baseline("bl1")->name == "BL1");
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("baseline update (fragment): a store degraded after open reads as not found",
+          "[pg][guardian_routes][baseline][update][degraded][characterization]") {
+    // As it stands: unlike deploy, update does not tell a store fault from an absent Baseline.
+    Harness h;
+    h.seed_baseline("bl1", "BL1", {});
+    h.bl_db_pg->drop_now();
+    auto res = post_update(h, "bl1", "name=Renamed");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body == form_banner("Baseline not found.") + edit_form_body(h, "bl1"));
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("baseline update (fragment): a lost audit row sets Sec-Audit-Failed and the update still stands",
+          "[pg][guardian_routes][baseline][update][audit][characterization]") {
+    Harness h;
+    h.seed_baseline("bl1", "BL1", {});
+    h.audit_ok = false;
+    auto res = post_update(h, "bl1", "name=Renamed");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(res->get_header_value("HX-Trigger") == kSavedToast);
+    CHECK(h.baselines->get_baseline("bl1")->name == "Renamed");
+    CHECK(h.audit_attempts == 1);
+    CHECK(res->body == lists_oob(h));
+}
+
+// ── update: the version token the edit form carries ────────────────────────
+
+namespace {
+constexpr const char* kBaselineChangedText =
+    "This Baseline changed since you opened it. Reload it and try again.";
+
+// Another writer moves the Baseline on after the form was built: the name and the members change
+// and the version token with them.
+void change_baseline_elsewhere(Harness& h, const std::string& id, const std::string& name,
+                               const std::vector<std::string>& members) {
+    REQUIRE(
+        h.baselines->update_baseline_atomic(id, name, std::nullopt, "other-writer", std::nullopt));
+    REQUIRE(h.baselines->set_members(id, members));
+}
+} // namespace
+
+TEST_CASE("baseline edit form: carries the Baseline's updated_at as a hidden field",
+          "[pg][guardian_routes][baseline][update][version]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    const auto bl = h.baselines->get_baseline("bl1");
+    REQUIRE(bl.has_value());
+    const std::string body = edit_form_body(h, "bl1");
+    CHECK(body.find("<input type=\"hidden\" name=\"expected_updated_at\" value=\"" +
+                    std::to_string(bl->updated_at) + "\">") != std::string::npos);
+    // The create form has no Baseline to version.
+    CHECK(create_form_body(h).find("expected_updated_at") == std::string::npos);
+}
+
+TEST_CASE("baseline edit form: a Baseline whose members cannot be read is not offered for editing",
+          "[pg][guardian_routes][baseline][update][version]") {
+    // The Baseline row reads fine but the member read faults. The form must not render with a
+    // valid token and an empty member list: a save of it would replace the stored members with
+    // nothing.
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    REQUIRE(h.baselines->get_baseline("bl1").has_value());
+    drop_member_table(h);
+    const std::string body = edit_form_body(h, "bl1");
+    CHECK(body.find("Baseline temporarily unavailable") != std::string::npos);
+    CHECK(body.find("expected_updated_at") == std::string::npos);
+    CHECK(body.find("<form") == std::string::npos);
+    CHECK(body.find("BL1") == std::string::npos);
+}
+
+TEST_CASE("baseline edit form: a Baseline that does not exist is not offered for editing",
+          "[pg][guardian_routes][baseline][update][version]") {
+    Harness h;
+    const std::string body = edit_form_body(h, "nope");
+    CHECK(body.find("Baseline not found") != std::string::npos);
+    CHECK(body.find("expected_updated_at") == std::string::npos);
+    CHECK(body.find("<form") == std::string::npos);
+}
+
+TEST_CASE("baseline update (fragment): a form with the current token saves",
+          "[pg][guardian_routes][baseline][update][version]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_guard("g2", "GuardTwo");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    const auto token = h.baselines->get_baseline("bl1")->updated_at;
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1?name=Renamed&guards=GuardTwo"
+                            "&expected_updated_at=" + std::to_string(token));
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("HX-Trigger") == kSavedToast);
+    CHECK(h.baselines->get_baseline("bl1")->name == "Renamed");
+    CHECK(h.baselines->get_members("bl1") == std::vector<std::string>{"g2"});
+    CHECK(h.audit_log.size() == 1);
+}
+
+TEST_CASE("baseline update (fragment): a form with a stale token is refused and writes nothing",
+          "[pg][guardian_routes][baseline][update][version]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_guard("g2", "GuardTwo");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    const auto stale = h.baselines->get_baseline("bl1")->updated_at;
+    change_baseline_elsewhere(h, "bl1", "ElsewhereName", {"g1", "g2"});
+    const auto current = h.baselines->get_baseline("bl1");
+    REQUIRE(current.has_value());
+    REQUIRE(current->updated_at != stale);
+
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1?name=FormName&guards=GuardOne"
+                            "&expected_updated_at=" + std::to_string(stale));
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    // The banner, then the form rebuilt from what is stored now (it carries the new token).
+    CHECK(res->body == form_banner(kBaselineChangedText) + edit_form_body(h, "bl1"));
+    CHECK(res->body.find("value=\"" + std::to_string(current->updated_at) + "\"") !=
+          std::string::npos);
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    const auto after = h.baselines->get_baseline("bl1");
+    REQUIRE(after.has_value());
+    CHECK(after->name == "ElsewhereName");
+    CHECK(after->updated_by == "other-writer");
+    CHECK(after->updated_at == current->updated_at);
+    CHECK(h.baselines->get_members("bl1") == std::vector<std::string>{"g1", "g2"});
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("baseline update (fragment): a token that goes stale between the read and the write writes nothing",
+          "[pg][guardian_routes][baseline][update][version]") {
+    // The compare is part of the write itself, not only of the first read.
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    const auto token = h.baselines->get_baseline("bl1")->updated_at;
+    // The hook runs on the server's request thread: it records what happened and the assertions
+    // run on this thread.
+    std::atomic<bool> moved{false};
+    std::atomic<bool> renamed{false};
+    h.on_auth_call = [&](int n) {
+        if (n == 2 && !moved) { // the update's own actor look-up: after its read, before its write
+            moved = true;
+            renamed = h.baselines
+                          ->update_baseline_atomic("bl1", "Interleaved", std::nullopt,
+                                                   "other-writer", std::nullopt)
+                          .has_value();
+        }
+    };
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1?name=FormName&guards=GuardOne"
+                            "&expected_updated_at=" + std::to_string(token));
+    REQUIRE(res != nullptr);
+    CHECK(moved);
+    CHECK(renamed);
+    CHECK(res->body == form_banner(kBaselineChangedText) + edit_form_body(h, "bl1"));
+    CHECK(h.baselines->get_baseline("bl1")->name == "Interleaved");
+    CHECK(h.audit_log.empty());
+}
+
+TEST_CASE("baseline update (fragment): a form without the token is refused and writes nothing",
+          "[pg][guardian_routes][baseline][update][version]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_guard("g2", "GuardTwo");
+    h.seed_baseline("bl1", "BL1", {"g1", "g2"});
+    const auto before = h.baselines->get_baseline("bl1");
+    REQUIRE(before.has_value());
+    // With guards, with the guards field absent (which would clear the members), and with no name.
+    for (const char* q : {"name=FormName&guards=GuardOne", "name=FormName", ""}) {
+        auto res = post_form(h, std::string("/fragments/guardian/baseline/bl1?") + q);
+        REQUIRE(res != nullptr);
+        INFO("query: " << q);
+        CHECK(res->status == 200);
+        // The banner, then the form rebuilt from what is stored, with its token.
+        CHECK(res->body == form_banner(kBaselineChangedText) + edit_form_body(h, "bl1"));
+        CHECK(res->body.find("name=\"expected_updated_at\" value=\"" +
+                             std::to_string(before->updated_at) + "\"") != std::string::npos);
+        CHECK(res->get_header_value("HX-Trigger").empty());
+    }
+    const auto after = h.baselines->get_baseline("bl1");
+    REQUIRE(after.has_value());
+    CHECK(after->name == "BL1");
+    CHECK(after->updated_at == before->updated_at);
+    CHECK(h.baselines->get_members("bl1") == std::vector<std::string>{"g1", "g2"});
+    CHECK(h.audit_log.empty());
+    CHECK(h.baseline_mutations == 0);
+}
+
+TEST_CASE("baseline update (fragment): a malformed token is refused and writes nothing",
+          "[pg][guardian_routes][baseline][update][version]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    for (const char* bad : {"", "abc", "-1", "+5", "1.5", "12abc", "%2012", "99999999999999999999"}) {
+        auto res = post_form(h, std::string("/fragments/guardian/baseline/bl1?name=FormName"
+                                            "&guards=GuardOne&expected_updated_at=") + bad);
+        REQUIRE(res != nullptr);
+        INFO("token: " << bad);
+        CHECK(res->status == 200);
+        CHECK(res->body == form_banner(kBaselineChangedText) + edit_form_body(h, "bl1"));
+        CHECK(res->get_header_value("HX-Trigger").empty());
+    }
+    CHECK(h.baselines->get_baseline("bl1")->name == "BL1");
+    CHECK(h.baselines->get_members("bl1") == std::vector<std::string>{"g1"});
+    CHECK(h.audit_log.empty());
+}
+
+// ── deploy ────────────────────────────────────────────────────────────────
+
+TEST_CASE("baseline deploy (fragment): success pins body, toast, audit row, fields, push and generation",
+          "[pg][guardian_routes][baseline][deploy][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_guard("g2", "GuardTwo");
+    seed_described(h, "bl1", "BL1", "keep this text", {"g2", "g1"});
+    h.session_user = "dana";
+    h.push_result = 3;
+    const auto gen_before = generation(h);
+
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("HX-Trigger") == kDeployedToast);
+    CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+
+    auto bl = h.baselines->get_baseline("bl1");
+    REQUIRE(bl.has_value());
+    CHECK(bl->name == "BL1");
+    CHECK(bl->description == "keep this text");
+    CHECK(bl->lifecycle == kBaselineDeployed);
+    CHECK(bl->deployed_snapshot == R"(["g1","g2"])"); // the live members, ordered by rule id
+    CHECK(bl->deployed_by == "dana");
+    CHECK(bl->updated_by == "dana");
+    CHECK(bl->created_by == "seed-creator");
+    CHECK(bl->deployed_at > 0);
+
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == kDeployVerb);
+    CHECK(h.audit_log[0].result == "success");
+    CHECK(h.audit_log[0].target_id == "bl1");
+    CHECK(h.audit_log[0].detail == "BL1 deployed fleet-wide (agents=3, members=2)");
+
+    REQUIRE(h.pushes.size() == 1);
+    CHECK(h.pushes[0].scope.empty());
+    CHECK(h.pushes[0].full_sync == true);
+    CHECK(generation(h) == gen_before + 1);
+    CHECK(h.baseline_mutations == 1);
+    CHECK(res->body == lists_oob(h));
+}
+
+TEST_CASE("baseline deploy (fragment): an empty Baseline deploys an empty snapshot",
+          "[pg][guardian_routes][baseline][deploy][characterization]") {
+    // As it stands: a Baseline with no members deploys, snapshots "[]" and pushes.
+    Harness h;
+    h.seed_baseline("bl1", "BL1", {});
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    REQUIRE(res != nullptr);
+    CHECK(res->get_header_value("HX-Trigger") == kDeployedToast);
+    auto bl = h.baselines->get_baseline("bl1");
+    REQUIRE(bl.has_value());
+    CHECK(bl->lifecycle == kBaselineDeployed);
+    CHECK(bl->deployed_snapshot == "[]");
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].detail == "BL1 deployed fleet-wide (agents=1, members=0)");
+    CHECK(h.pushes.size() == 1);
+}
+
+TEST_CASE("baseline deploy (fragment): a re-deploy refreshes the snapshot and the deploying principal",
+          "[pg][guardian_routes][baseline][deploy][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_guard("g2", "GuardTwo");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    h.session_user = "first";
+    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy") != nullptr);
+    REQUIRE(h.baselines->set_members("bl1", {"g1", "g2"}));
+    h.session_user = "second";
+    h.audit_log.clear();
+
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    REQUIRE(res != nullptr);
+    auto bl = h.baselines->get_baseline("bl1");
+    REQUIRE(bl.has_value());
+    CHECK(bl->deployed_snapshot == R"(["g1","g2"])");
+    CHECK(bl->deployed_by == "second");
+    CHECK(bl->updated_by == "second");
+    CHECK(h.pushes.size() == 2);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].detail == "BL1 deployed fleet-wide (agents=1, members=2)");
+}
+
+TEST_CASE("baseline deploy (fragment): every push outcome has its own toast and audit result",
+          "[pg][guardian_routes][baseline][deploy][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+
+    SECTION("-1: the push did not run") {
+        h.push_result = -1;
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+        REQUIRE(res != nullptr);
+        CHECK(res->get_header_value("HX-Trigger") == kDeployNotPushedToast);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "success");
+        CHECK(h.audit_log[0].detail == "BL1 deployed fleet-wide (push not wired/failed, members=1)");
+        CHECK(res->body == lists_oob(h));
+    }
+    SECTION("-2: a store read degraded") {
+        h.push_result = -2;
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+        REQUIRE(res != nullptr);
+        CHECK(res->get_header_value("HX-Trigger") == kDeployDegradedToast);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "degraded");
+        CHECK(h.audit_log[0].detail ==
+              "BL1 deployed fleet-wide (a store read degraded - fan-out deferred to reconcile, "
+              "members=1)");
+        CHECK(res->body == lists_oob(h));
+    }
+    SECTION("zero agents reached is still a success") {
+        h.push_result = 0;
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+        REQUIRE(res != nullptr);
+        CHECK(res->get_header_value("HX-Trigger") == kDeployedToast);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "success");
+        CHECK(h.audit_log[0].detail == "BL1 deployed fleet-wide (agents=0, members=1)");
+    }
+    // In every outcome the Baseline is persisted as deployed and the generation was bumped.
+    auto bl = h.baselines->get_baseline("bl1");
+    REQUIRE(bl.has_value());
+    CHECK(bl->lifecycle == kBaselineDeployed);
+    CHECK(h.pushes.size() == 1);
+}
+
+TEST_CASE("baseline deploy (fragment): no push function wired audits success with the not-wired detail",
+          "[pg][guardian_routes][baseline][deploy][characterization]") {
+    Harness h{/*with_metrics=*/true, /*with_push=*/false};
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    const auto gen_before = generation(h);
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    REQUIRE(res != nullptr);
+    CHECK(res->get_header_value("HX-Trigger") == kDeployNotPushedToast);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "success");
+    CHECK(h.audit_log[0].detail == "BL1 deployed fleet-wide (push not wired/failed, members=1)");
+    CHECK(generation(h) == gen_before + 1);
+    CHECK(res->body == lists_oob(h));
+}
+
+TEST_CASE("baseline deploy (fragment): an unknown id is a modal panel and a denied audit row",
+          "[pg][guardian_routes][baseline][deploy][characterization]") {
+    Harness h;
+    auto res = post_form(h, "/fragments/guardian/baseline/nope/deploy");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body == modal_panel("Baseline not found."));
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == kDeployVerb);
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].target_id == "nope");
+    CHECK(h.audit_log[0].detail == "no such baseline");
+    CHECK(h.pushes.empty());
+}
+
+TEST_CASE("baseline deploy (fragment): with no Baseline store wired it is a panel and a denied row",
+          "[pg][guardian_routes][baseline][deploy][characterization]") {
+    Harness h{/*with_metrics=*/true, /*with_push=*/true, /*with_baseline_store=*/false};
+    h.seed_baseline("bl1", "BL1", {});
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    REQUIRE(res != nullptr);
+    CHECK(res->body == modal_panel("Baseline store unavailable."));
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].detail == "baseline store unavailable");
+    CHECK(h.baselines->get_baseline("bl1")->lifecycle == kBaselineDraft);
+    CHECK(h.pushes.empty());
+}
+
+TEST_CASE("baseline deploy (fragment): a baseline read that degrades is its own panel and degraded row",
+          "[pg][guardian_routes][baseline][deploy][degraded][characterization]") {
+    Harness h;
+    h.seed_baseline("bl1", "BL1", {});
+    h.bl_db_pg->drop_now();
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body ==
+          modal_panel("Deploy failed: baseline store degraded, could not read the baseline. Retry."));
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "degraded");
+    CHECK(h.audit_log[0].target_id == "bl1");
+    CHECK(h.audit_log[0].detail == "baseline read degraded");
+    CHECK(h.pushes.empty());
+}
+
+TEST_CASE("baseline deploy (fragment): a member read that degrades aborts before any write",
+          "[pg][guardian_routes][baseline][deploy][degraded][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    drop_member_table(h);
+    const auto gen_before = generation(h);
+
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body == modal_panel("Deploy failed: baseline store degraded, could not read the "
+                                   "current member set. Retry."));
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "degraded");
+    CHECK(h.audit_log[0].detail.rfind("member read degraded: ", 0) == 0);
+    auto bl = h.baselines->get_baseline("bl1");
+    REQUIRE(bl.has_value());
+    CHECK(bl->lifecycle == kBaselineDraft);
+    CHECK(bl->deployed_snapshot.empty());
+    CHECK(h.pushes.empty());
+    CHECK(generation(h) == gen_before);
+}
+
+TEST_CASE("baseline deploy (fragment): a refused row write is a failure row, no push, no generation bump",
+          "[pg][guardian_routes][baseline][deploy][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    refuse_writes_on_baselines(h, "UPDATE");
+    const auto gen_before = generation(h);
+
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(has(res->body, "<div class=\"gs-modal-card\"><div class=\"gs-modal-body\">"
+                         "<div class=\"empty-state\">Deploy failed: "));
+    CHECK(has(res->body, "yuzu_test_refused"));
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "failure");
+    CHECK(h.audit_log[0].target_id == "bl1");
+    CHECK(h.audit_log[0].detail.rfind("update failed: ", 0) == 0);
+    CHECK(h.baselines->get_baseline("bl1")->lifecycle == kBaselineDraft);
+    CHECK(h.pushes.empty());
+    CHECK(generation(h) == gen_before);
+}
+
+TEST_CASE("baseline deploy (fragment): a caller that stops resolving after the reads deploys nothing",
+          "[pg][guardian_routes][baseline][deploy][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    h.auth_live_calls = 1;
+    const auto gen_before = generation(h);
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    REQUIRE(res != nullptr);
+    CHECK(h.auth_calls == 2);
+    CHECK(res->status == 200);
+    CHECK(res->body.empty());
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    CHECK(h.baselines->get_baseline("bl1")->lifecycle == kBaselineDraft);
+    CHECK(h.audit_log.empty());
+    CHECK(h.pushes.empty());
+    CHECK(generation(h) == gen_before);
+    CHECK(h.baseline_mutations == 0);
+}
+
+TEST_CASE("baseline deploy (fragment): a lost audit row sets Sec-Audit-Failed and the deploy still stands",
+          "[pg][guardian_routes][baseline][deploy][audit][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    h.audit_ok = false;
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(res->get_header_value("HX-Trigger") == kDeployedToast);
+    CHECK(h.baselines->get_baseline("bl1")->lifecycle == kBaselineDeployed);
+    CHECK(h.pushes.size() == 1);
+    CHECK(h.audit_attempts == 1);
+    CHECK(res->body == lists_oob(h));
+}
+
+TEST_CASE("baseline fragment routes: /deploy and /delete never reach the update handler",
+          "[pg][guardian_routes][baseline][deploy][delete][update][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    seed_described(h, "bl1", "BL1", "desc", {"g1"});
+
+    SECTION("a deploy post carrying update fields renames and re-members nothing") {
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?name=Hijacked&guards=");
+        REQUIRE(res != nullptr);
+        auto bl = h.baselines->get_baseline("bl1");
+        REQUIRE(bl.has_value());
+        CHECK(bl->name == "BL1");
+        CHECK(h.baselines->get_members("bl1") == std::vector<std::string>{"g1"});
+        CHECK(bl->lifecycle == kBaselineDeployed);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].action == kDeployVerb);
+    }
+    SECTION("deploy is gated on Push alone: Write denied does not stop it") {
+        h.denied = {"GuaranteedState:Write"};
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 200);
+        CHECK(h.baselines->get_baseline("bl1")->lifecycle == kBaselineDeployed);
+    }
+    SECTION("deploy is not reachable with Push denied even when Write is granted") {
+        h.denied = {"GuaranteedState:Push"};
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?name=Hijacked");
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 403);
+        CHECK(h.baselines->get_baseline("bl1")->name == "BL1");
+        CHECK(h.baselines->get_baseline("bl1")->lifecycle == kBaselineDraft);
+    }
+    SECTION("delete is gated on Delete alone: Write denied does not stop it") {
+        h.denied = {"GuaranteedState:Write"};
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete");
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 200);
+        CHECK_FALSE(h.baselines->get_baseline("bl1").has_value());
+    }
+    SECTION("a delete post carrying update fields renames nothing and is not an update") {
+        h.denied = {"GuaranteedState:Delete"};
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete?name=Hijacked");
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 403);
+        CHECK(h.baselines->get_baseline("bl1")->name == "BL1");
+    }
+    SECTION("the bare route is the update, gated on Write alone") {
+        h.denied = {"GuaranteedState:Push", "GuaranteedState:Delete"};
+        auto res = post_update(h, "bl1", "name=Renamed");
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 200);
+        CHECK(h.baselines->get_baseline("bl1")->name == "Renamed");
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].action == kUpdateVerb);
+    }
+}
+
+// ── delete ────────────────────────────────────────────────────────────────
+
+TEST_CASE("baseline delete (fragment): a draft is removed with a success toast and no push",
+          "[pg][guardian_routes][baseline][delete][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    const auto gen_before = generation(h);
+
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("HX-Trigger") == kDeletedToast);
+    CHECK_FALSE(h.baselines->get_baseline("bl1").has_value());
+    CHECK(h.baselines->get_members("bl1").empty());
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == kDeleteVerb);
+    CHECK(h.audit_log[0].result == "success");
+    CHECK(h.audit_log[0].target_id == "bl1");
+    CHECK(h.audit_log[0].detail == "BL1 (draft)");
+    CHECK(h.pushes.empty());
+    CHECK(generation(h) == gen_before);
+    CHECK(h.baseline_mutations == 1);
+    CHECK(res->body == lists_oob(h));
+}
+
+TEST_CASE("baseline delete (fragment): a deployed Baseline bumps the generation and pushes once",
+          "[pg][guardian_routes][baseline][delete][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy") != nullptr);
+    h.audit_log.clear();
+    h.pushes.clear();
+    h.baseline_mutations = 0;
+    h.push_result = 2;
+    const auto gen_before = generation(h);
+
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete");
+    REQUIRE(res != nullptr);
+    CHECK(res->get_header_value("HX-Trigger") == kDeletedToast);
+    REQUIRE(h.pushes.size() == 1);
+    CHECK(h.pushes[0].scope.empty());
+    CHECK(h.pushes[0].full_sync == true);
+    CHECK(generation(h) == gen_before + 1);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "success");
+    CHECK(h.audit_log[0].detail == "BL1 (was deployed; reconciled agents=2)");
+    CHECK(h.baseline_mutations == 1);
+    CHECK(res->body == lists_oob(h));
+}
+
+TEST_CASE("baseline delete (fragment): the deployed push outcomes carry their full toasts",
+          "[pg][guardian_routes][baseline][delete][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy") != nullptr);
+    h.audit_log.clear();
+
+    SECTION("-1: the push did not run") {
+        h.push_result = -1;
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete");
+        REQUIRE(res != nullptr);
+        CHECK(res->get_header_value("HX-Trigger") == kDeleteNotPushedToast);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "success");
+        CHECK(h.audit_log[0].detail ==
+              "BL1 (was deployed; push not wired or failed; fleet not re-converged)");
+    }
+    SECTION("-2: a store read degraded") {
+        h.push_result = -2;
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete");
+        REQUIRE(res != nullptr);
+        CHECK(res->get_header_value("HX-Trigger") == kDeleteDegradedToast);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "degraded");
+        CHECK(h.audit_log[0].detail ==
+              "BL1 (was deployed; a store read degraded - fan-out deferred to reconcile)");
+    }
+    CHECK_FALSE(h.baselines->get_baseline("bl1").has_value());
+}
+
+TEST_CASE("baseline delete (fragment): an unknown id is a modal panel and a denied audit row",
+          "[pg][guardian_routes][baseline][delete][characterization]") {
+    Harness h;
+    auto res = post_form(h, "/fragments/guardian/baseline/nope/delete");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body == modal_panel("Baseline not found."));
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == kDeleteVerb);
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].target_id == "nope");
+    CHECK(h.audit_log[0].detail == "no such baseline");
+    CHECK(h.pushes.empty());
+}
+
+TEST_CASE("baseline delete (fragment): with no Baseline store wired it is a panel and a denied row",
+          "[pg][guardian_routes][baseline][delete][characterization]") {
+    Harness h{/*with_metrics=*/true, /*with_push=*/true, /*with_baseline_store=*/false};
+    h.seed_baseline("bl1", "BL1", {});
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete");
+    REQUIRE(res != nullptr);
+    CHECK(res->body == modal_panel("Baseline store unavailable."));
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].detail == "baseline store unavailable");
+    CHECK(h.baselines->get_baseline("bl1").has_value());
+}
+
+TEST_CASE("baseline delete (fragment): a store degraded after open reads as not found",
+          "[pg][guardian_routes][baseline][delete][degraded][characterization]") {
+    // As it stands: unlike deploy, delete does not tell a store fault from an absent Baseline, and
+    // writes the same `denied` row.
+    Harness h;
+    h.seed_baseline("bl1", "BL1", {});
+    h.bl_db_pg->drop_now();
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->body == modal_panel("Baseline not found."));
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].detail == "no such baseline");
+    CHECK(h.pushes.empty());
+}
+
+TEST_CASE("baseline delete (fragment): a refused row delete is a failure row and no push",
+          "[pg][guardian_routes][baseline][delete][characterization]") {
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy") != nullptr);
+    h.audit_log.clear();
+    h.pushes.clear();
+    refuse_writes_on_baselines(h, "DELETE");
+    const auto gen_before = generation(h);
+
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(has(res->body, "<div class=\"gs-modal-card\"><div class=\"gs-modal-body\">"
+                         "<div class=\"empty-state\">Delete failed: "));
+    CHECK(has(res->body, "yuzu_test_refused"));
+    CHECK(res->get_header_value("HX-Trigger").empty());
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "failure");
+    CHECK(h.audit_log[0].detail.rfind("delete failed: ", 0) == 0);
+    CHECK(h.baselines->get_baseline("bl1").has_value());
+    CHECK(h.pushes.empty());
+    CHECK(generation(h) == gen_before);
+}
+
+TEST_CASE("baseline delete (fragment): the caller is not resolved a second time",
+          "[pg][guardian_routes][baseline][delete][characterization]") {
+    // As it stands: unlike create, update and deploy, delete reads no session in the handler, so a
+    // credential that stops resolving after the mutation guard does not stop it.
+    Harness h;
+    h.seed_baseline("bl1", "BL1", {});
+    h.auth_live_calls = 1;
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete");
+    REQUIRE(res != nullptr);
+    CHECK(h.auth_calls == 1);
+    CHECK(res->get_header_value("HX-Trigger") == kDeletedToast);
+    CHECK_FALSE(h.baselines->get_baseline("bl1").has_value());
+    CHECK(h.audit_log.size() == 1);
+}
+
+TEST_CASE("baseline delete (fragment): a lost audit row sets Sec-Audit-Failed and the delete still stands",
+          "[pg][guardian_routes][baseline][delete][audit][characterization]") {
+    Harness h;
+    h.seed_baseline("bl1", "BL1", {});
+    h.audit_ok = false;
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(res->get_header_value("HX-Trigger") == kDeletedToast);
+    CHECK_FALSE(h.baselines->get_baseline("bl1").has_value());
+    CHECK(h.audit_attempts == 1);
+    CHECK(res->body == lists_oob(h));
 }

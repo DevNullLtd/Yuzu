@@ -26,6 +26,7 @@
 /// inactive fieldset's value shadowing the active one in the POST — independent of
 /// how the bundled htmx serialises disabled controls.
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -70,6 +71,10 @@ struct BaselineFormEdit {
     std::string baseline_id;
     std::string name;
     std::vector<std::string> selected; ///< member guard NAMES to pre-chip
+    /// The Baseline's `updated_at` version token when the form was built. Rendered as the hidden
+    /// `expected_updated_at` field so the save is applied only if the Baseline still carries it.
+    /// Unset (the Baseline could not be read) renders no field.
+    std::optional<std::int64_t> updated_at;
 };
 
 /// HTML for the "New Baseline" / "Edit Baseline" modal card. `guard_names` seeds a

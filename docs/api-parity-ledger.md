@@ -235,7 +235,7 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | devices | 24 | 16 | 8 |
 | inventory | 6 | 5 | 1 |
 | dex | 32 | 25 | 7 |
-| guardian | 18 | 12 | 6 |
+| guardian | 18 | 14 | 4 |
 | echo | 12 | 3 | 9 |
 | auto-preflight | 4 | 1 | 3 |
 | auto-deploy | 6 | 3 | 3 |
@@ -256,11 +256,11 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | enrollment | 21 | 4 | 17 |
 | crypto | 5 | 5 | 0 |
 | other | 87 | 38 | 49 |
-| **Total** | **361** | **169** | **192** |
+| **Total** | **361** | **171** | **190** |
 
-Registered `/api/vN/*` routes: 335. OpenAPI `paths` entries: 334. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 271.
+Registered `/api/vN/*` routes: 337. OpenAPI `paths` entries: 336. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 273.
 
-Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 192. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 61.
+Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 190. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 59.
 
 <!-- END GENERATED -->
 

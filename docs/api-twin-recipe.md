@@ -415,7 +415,7 @@ so the record is not a single point of truth: keep the two in step. (A confined 
    in `tests/unit/server/test_mcp_dispatch_coverage.cpp`, and a new `mcp_tool*.hpp` sets
    `kToolHeaderFiles` there, in the same change. The seam-closure CI gate
    (`scripts/ci/check-seam-closure.py`, "MCP registry lane") additionally include-closure-checks every
-   `mcp_tools_*.cpp`, the three shared `mcp_tool*.hpp` headers and the seven store-free `*_types.hpp`
+   `mcp_tools_*.cpp`, the three shared `mcp_tool*.hpp` headers and the nine store-free `*_types.hpp`
    headers against its store-header patterns, pins the file count (`MCP_REGISTRY_EXPECTED_TU_COUNT`, with
    `EXPECTED_MCP_REGISTRY_TU_COUNT` and `EXPECTED_MCP_REGISTRY_CPPS` in its self-test — and
    `MCP_REGISTRY_HEADERS` / `MCP_REGISTRY_TYPES_HEADERS` for a new shared or types header — which also
@@ -729,6 +729,33 @@ the dashboard SSE drawer, legacy `/events`). Only relevant if your twin involves
 held-open streaming response. If it does: lease from the existing `StreamBudget` instance, never a
 parallel counter — httplib is thread-per-connection, so an unleased stream silently pins a worker
 nobody is counting against the shared cap.
+
+### Preconditions on writes
+
+A twin whose write can lose to a concurrent write carries a version precondition. The Guardian
+Baseline `PUT` and `update_guardian_baseline` are the reference (`guardian_baseline_ops.hpp`).
+
+- **A stale precondition is `412`, never `409`.** `409` stays for name and state conflicts (a name
+  already taken). A missing precondition that the route requires is `428`. Both use the A4
+  envelope, and neither carries `retry_after_ms`: repeating the request as sent cannot succeed.
+  The older DEX score-policy and instruction routes answer `409` for a stale token (and `428` when
+  the header is missing); they predate this rule and are not changed here, so a client of both
+  families handles the two codes.
+- **When a write replaces a whole set (a member list), the precondition is REQUIRED**, an empty
+  replacement included. Otherwise a caller that never read the set silently replaces what another
+  client changed, and a required precondition cannot be added after release without breaking
+  callers. For a write that touches only scalar fields it is optional, and the doc says that the last
+  write wins when it is omitted. A create has no precondition and ignores the header.
+- **The token is the row's `updated_at`**, advanced by at least one second on every write (so it is
+  monotonic and can run slightly ahead of the wall clock), returned as the `ETag` header and in the
+  response and read bodies. Treat the `ETag` as opaque: it comes from a read after the commit, so it
+  can describe a later version than the write that returned it. The compare runs inside the SQL of
+  the first write, not as a read followed by a compare.
+- **MCP carries it as the string `if_match`.** A stale or missing value is `-32602`, so a caller
+  tells it from a name conflict only by the message; there is no machine-readable reason code.
+- **One shared operation** decides the precondition for REST, MCP and the dashboard, and a refusal
+  made before the `attempted` audit row writes one `denied` closing row (`precondition failed`,
+  `precondition required`) and spends no `attempted` row.
 
 ---
 

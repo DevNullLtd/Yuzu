@@ -2646,7 +2646,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"2a921aab22752b47\"";
+    static const std::string kOperationIdChecksum = "\"acdcb994f13ee850\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));
@@ -4141,6 +4141,30 @@ TEST_CASE("openapi documents: the Guardian Baseline detail schema names every ke
         const json& get =
             spec["paths"].at("/guaranteed-state/baselines/{baseline_id}").at("get");
         CHECK(get.at("operationId") == "getGuaranteedStateBaselinesByBaselineId");
+        // The detail answer carries the version token as an ETag header, and so do the writes.
+        CHECK(get.at("responses").at("200").at("headers").contains("ETag"));
+        const json& baseline_paths = spec["paths"];
+        CHECK(baseline_paths.at("/guaranteed-state/baselines")
+                  .at("post")
+                  .at("responses")
+                  .at("201")
+                  .at("headers")
+                  .contains("ETag"));
+        CHECK(baseline_paths.at("/guaranteed-state/baselines/{baseline_id}")
+                  .at("put")
+                  .at("responses")
+                  .at("200")
+                  .at("headers")
+                  .contains("ETag"));
+        // The size cap is not claimed to act before the body is read.
+        for (const char* method : {"post", "put"}) {
+            const json& op = (std::string(method) == "post"
+                                  ? baseline_paths.at("/guaranteed-state/baselines")
+                                  : baseline_paths.at("/guaranteed-state/baselines/{baseline_id}"))
+                                 .at(method);
+            const std::string d = op.at("responses").at("413").at("description");
+            CHECK(d.find("before the body is read") == std::string::npos);
+        }
         const json& schema = get.at("responses")
                                  .at("200")
                                  .at("content")

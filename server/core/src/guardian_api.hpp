@@ -63,10 +63,12 @@
 /// WS-A4 row for the full disclosure):
 ///   - The four RULE MUTATORS (`POST`/`PUT`/`DELETE /guaranteed-state/rules[/{id}]`,
 ///     `POST /guaranteed-state/push`) and the four BASELINE-mutator dashboard
-///     actions (no public REST/MCP twin for the mutators). They keep direct
-///     `GuaranteedStateStore*`/`BaselineStore*` access in `guardian_routes.cpp`,
-///     unaffected by this seam. (The Baseline READS are the seam's last two
-///     methods above.)
+///     actions (create, update, deploy, delete). The rule mutators keep direct
+///     `GuaranteedStateStore*` access in `guardian_routes.cpp`. The four Baseline
+///     actions run their store sequences through the shared operations in
+///     `guardian_baseline_ops.{hpp,cpp}` (called from `guardian_routes.cpp`, and
+///     the place any REST or MCP twin of them calls), not through this seam.
+///     (The Baseline READS are the seam's last two methods above.)
 ///   - `GET /api/v1/guaranteed-state/alerts` — a permanently-empty stub
 ///     (`res.set_content(list_json("[]", 0), ...)`), no MCP twin, no data
 ///     source to route through a seam. Left untouched.

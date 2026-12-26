@@ -820,7 +820,7 @@ STORE_DEFINITION_FREE_TUS = [
 # out of them into its own enforced file is the "WS-A4 per-family carve-out sub-tasks
 # (#6558)" table in docs/presentation-core-split-delivery-matrix.md.
 MCP_REGISTRY_TU_GLOB = "mcp_tools_*.cpp"
-MCP_REGISTRY_EXPECTED_TU_COUNT = 6
+MCP_REGISTRY_EXPECTED_TU_COUNT = 7
 MCP_REGISTRY_REGISTRY_HEADER = "server/core/src/mcp_tool_registry.hpp"
 MCP_REGISTRY_HEADERS = [
     "server/core/src/mcp_tool_deps.hpp",
@@ -831,6 +831,7 @@ MCP_REGISTRY_TYPES_HEADERS = [
     "server/core/src/collation_gate_types.hpp",
     "server/core/src/device_inventory_types.hpp",
     "server/core/src/discover_catalog_types.hpp",
+    "server/core/src/guardian_baseline_ops_types.hpp",
     "server/core/src/inventory_types.hpp",
     "server/core/src/offline_endpoint_types.hpp",
     "server/core/src/quarantine_types.hpp",

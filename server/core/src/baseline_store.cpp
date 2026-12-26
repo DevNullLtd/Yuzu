@@ -59,6 +59,12 @@ std::string format_conflict(std::string_view detail) {
     return std::string(kConflictPrefix) + " " + std::string(detail);
 }
 
+// The refusal text of a write whose row is absent. It starts with kBaselineRowGonePrefix, which
+// the shared operations read to tell an absent row from a store fault.
+std::string row_gone_text(const std::string& baseline_id) {
+    return std::string(kBaselineRowGonePrefix) + " '" + baseline_id + "'";
+}
+
 // Same treatment as CustomPropertiesStore/RbacStore/TagStore (ADR-0041/0045/0050):
 // scrub invalid UTF-8 to U+FFFD, then replace any embedded NUL the scrub leaves
 // behind — PostgreSQL TEXT can't store NUL and libpq's text-format bind
@@ -76,6 +82,47 @@ std::string sanitize_pg_text(std::string_view s) {
         pos += 3;
     }
     return out;
+}
+
+// Replace a Baseline's member rows inside an open transaction: delete the current set, then insert
+// the new one with ONE statement. Each id is sanitised first, then blanks and duplicates are
+// dropped (two raw values that sanitise to the same string must collapse to one row, not a
+// primary-key refusal on the second). The ids travel as one text[] parameter, so the statement
+// text never carries one. Returns an empty string on success, else the refusal text.
+std::string replace_member_rows(PGconn* c, const std::string& baseline_id,
+                                const std::vector<std::string>& rule_ids) {
+    pg::PgResult del = pg::exec_params(
+        c, "DELETE FROM baseline_store.baseline_rules WHERE baseline_id = $1",
+        std::vector<std::string>{baseline_id});
+    if (del.status() != PGRES_COMMAND_OK)
+        return "delete failed: " + std::string(PQerrorMessage(c));
+    std::unordered_set<std::string> seen;
+    std::string array_literal = "{";
+    for (const auto& raw_rule_id : rule_ids) {
+        const std::string rule_id = sanitize_pg_text(raw_rule_id);
+        if (rule_id.empty() || !seen.insert(rule_id).second)
+            continue; // skip blanks + de-dup
+        if (array_literal.size() > 1)
+            array_literal += ',';
+        array_literal += '"';
+        for (const char ch : rule_id) {
+            if (ch == '"' || ch == '\\')
+                array_literal += '\\';
+            array_literal += ch;
+        }
+        array_literal += '"';
+    }
+    array_literal += '}';
+    if (seen.empty())
+        return {}; // nothing to insert
+    pg::PgResult ins = pg::exec_params(
+        c,
+        "INSERT INTO baseline_store.baseline_rules (baseline_id, rule_id) "
+        "SELECT $1::text, unnest($2::text[])",
+        std::vector<std::string>{baseline_id, array_literal});
+    if (ins.status() != PGRES_COMMAND_OK)
+        return "insert member failed: " + std::string(PQerrorMessage(c));
+    return {};
 }
 
 // ── Postgres schema (ADR-0055): the FINAL column set of the legacy SQLite
@@ -196,14 +243,16 @@ std::string BaselineStore::generate_id() const {
 // ── Baseline CRUD ──────────────────────────────────────────────────────────
 
 std::expected<std::string, std::string> BaselineStore::create_baseline(const Baseline& b) {
+    return create_baseline_atomic(b, {});
+}
+
+std::expected<std::string, std::string>
+BaselineStore::create_baseline_atomic(const Baseline& b, const std::vector<std::string>& members,
+                                       std::int64_t* created_updated_at) {
     if (!open_)
         return std::unexpected("database not open");
     if (b.name.empty())
         return std::unexpected("baseline name cannot be empty");
-    auto lease = pool_.try_acquire_for(kWriteTimeout);
-    if (!lease)
-        return std::unexpected("no database connection: " + pool_.last_error());
-    PGconn* conn = lease.get();
 
     const std::string id = sanitize_pg_text(b.baseline_id.empty() ? generate_id() : b.baseline_id);
     const int64_t now = now_epoch();
@@ -213,36 +262,65 @@ std::expected<std::string, std::string> BaselineStore::create_baseline(const Bas
                                 std::string(kBaselineDraft) + "' or '" +
                                 std::string(kBaselineDeployed) + "'");
 
-    pg::PgResult res = pg::exec_params(
-        conn,
-        "INSERT INTO baseline_store.baselines "
-        "(baseline_id, name, description, lifecycle, deployed_snapshot, created_by, updated_by, "
-        " deployed_by, created_at, updated_at, deployed_at) "
-        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::bigint,$10::bigint,$11::bigint)",
-        std::vector<std::string>{id, sanitize_pg_text(b.name), sanitize_pg_text(b.description),
-                                 lifecycle, sanitize_pg_text(b.deployed_snapshot),
-                                 sanitize_pg_text(b.created_by), sanitize_pg_text(b.updated_by),
-                                 sanitize_pg_text(b.deployed_by), std::to_string(now),
-                                 std::to_string(now), std::to_string(b.deployed_at)});
-    if (res.status() != PGRES_COMMAND_OK) {
-        const char* sqlstate_p = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
-        const std::string sqlstate = sqlstate_p ? sqlstate_p : "";
-        if (sqlstate == "23505") {
-            const char* constraint_p = PQresultErrorField(res.get(), PG_DIAG_CONSTRAINT_NAME);
-            const std::string constraint = constraint_p ? constraint_p : "";
-            const bool name_collision = constraint.find("_name_key") != std::string::npos;
-            return std::unexpected(format_conflict(
-                name_collision ? ("baseline name '" + b.name + "' already exists")
-                                : ("baseline_id '" + id + "' already exists")));
+    std::string error;
+    // Set only where the callback hands the transaction back to be committed. A failure with no
+    // statement error and this still false never ran a statement: no connection was leased or
+    // BEGIN failed, so nothing was stored.
+    bool reached_commit = false;
+    const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* c) -> bool {
+        pg::PgResult res = pg::exec_params(
+            c,
+            "INSERT INTO baseline_store.baselines "
+            "(baseline_id, name, description, lifecycle, deployed_snapshot, created_by, "
+            " updated_by, deployed_by, created_at, updated_at, deployed_at) "
+            "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::bigint,$10::bigint,$11::bigint)",
+            std::vector<std::string>{id, sanitize_pg_text(b.name), sanitize_pg_text(b.description),
+                                     lifecycle, sanitize_pg_text(b.deployed_snapshot),
+                                     sanitize_pg_text(b.created_by), sanitize_pg_text(b.updated_by),
+                                     sanitize_pg_text(b.deployed_by), std::to_string(now),
+                                     std::to_string(now), std::to_string(b.deployed_at)});
+        if (res.status() != PGRES_COMMAND_OK) {
+            const char* sqlstate_p = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
+            const std::string sqlstate = sqlstate_p ? sqlstate_p : "";
+            if (sqlstate == "23505") {
+                const char* constraint_p = PQresultErrorField(res.get(), PG_DIAG_CONSTRAINT_NAME);
+                const std::string constraint = constraint_p ? constraint_p : "";
+                const bool name_collision = constraint.find("_name_key") != std::string::npos;
+                error = format_conflict(name_collision
+                                            ? ("baseline name '" + b.name + "' already exists")
+                                            : ("baseline_id '" + id + "' already exists"));
+            } else {
+                error = "insert failed: " + std::string(PQresultErrorMessage(res.get()));
+            }
+            return false;
         }
-        return std::unexpected("insert failed: " + std::string(PQresultErrorMessage(res.get())));
+        if (!members.empty()) {
+            error = replace_member_rows(c, id, members);
+            if (!error.empty())
+                return false;
+        }
+        reached_commit = true;
+        return true;
+    });
+    if (!ok) {
+        if (!error.empty())
+            return std::unexpected(error);
+        // No statement named a cause. Before the commit point nothing ran (no connection, or
+        // BEGIN failed): nothing was stored, and the caller may retry. After it, the COMMIT did
+        // not confirm (or the transaction was found aborted and rolled back): the row may exist,
+        // so the answer says so rather than "nothing was stored".
+        if (!reached_commit)
+            return std::unexpected("transaction did not start (see the pool log)");
+        return std::unexpected(std::string(kBaselineOutcomeUnconfirmedPrefix) +
+                               " the transaction did not report completion");
     }
     // A DEPLOYED create changes the deployed set (the Guardian routes only ever create drafts,
     // so this is a latent path); a draft create must stay silent.
     if (lifecycle == kBaselineDeployed) {
-        lease.reset(); // no pool lease held while the hook runs
         notify_baseline_mutation();
     }
+    if (created_updated_at)
+        *created_updated_at = now;
     return id;
 }
 
@@ -362,7 +440,8 @@ std::expected<void, std::string> BaselineStore::update_baseline(const Baseline& 
         conn,
         "UPDATE baseline_store.baselines SET name = $1, description = $2, lifecycle = $3, "
         "deployed_snapshot = $4, updated_by = $5, deployed_by = $6, deployed_at = $7::bigint, "
-        "updated_at = $8::bigint WHERE baseline_id = $9 RETURNING baseline_id",
+        "updated_at = GREATEST($8::bigint, updated_at + 1) WHERE baseline_id = $9 "
+        "RETURNING baseline_id",
         std::vector<std::string>{sanitize_pg_text(b.name), sanitize_pg_text(b.description),
                                  b.lifecycle, sanitize_pg_text(b.deployed_snapshot),
                                  sanitize_pg_text(b.updated_by), sanitize_pg_text(b.deployed_by),
@@ -375,7 +454,154 @@ std::expected<void, std::string> BaselineStore::update_baseline(const Baseline& 
         return std::unexpected("update failed: " + std::string(PQresultErrorMessage(res.get())));
     }
     if (PQntuples(res.get()) == 0)
-        return std::unexpected("not found: baseline_id '" + b.baseline_id + "'");
+        return std::unexpected(row_gone_text(b.baseline_id));
+    lease.reset(); // no pool lease held while the hook runs
+    notify_baseline_mutation();
+    return {};
+}
+
+std::expected<BaselineStore::AtomicUpdateResult, std::string>
+BaselineStore::update_baseline_atomic(const std::string& baseline_id_in,
+                                      const std::optional<std::string>& name,
+                                      const std::optional<std::string>& description,
+                                      const std::string& updated_by,
+                                      const std::optional<std::vector<std::string>>& members,
+                                      std::optional<std::int64_t> expected_updated_at) {
+    if (!open_)
+        return std::unexpected("database not open");
+    if (name && name->empty())
+        return std::unexpected("baseline name cannot be empty");
+    const std::string baseline_id = sanitize_pg_text(baseline_id_in);
+
+    std::string error;
+    AtomicUpdateResult out;
+    // Set only where the callback hands the transaction back to be committed. A failure with no
+    // statement error and this still false never ran a statement: no connection was leased or
+    // BEGIN failed, so nothing was changed.
+    bool reached_commit = false;
+    const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* c) -> bool {
+        // Lock the row first and read what it holds at this moment: the rest of the transaction
+        // runs against exactly that state, so a concurrent write or delete either waits behind
+        // this lock or has already committed. A row that is absent is gone; a token that no
+        // longer matches the locked row is stale.
+        pg::PgResult locked = pg::exec_params(
+            c,
+            "SELECT name, updated_at FROM baseline_store.baselines WHERE baseline_id = $1 "
+            "FOR UPDATE",
+            std::vector<std::string>{baseline_id});
+        if (locked.status() != PGRES_TUPLES_OK) {
+            error = "update failed: " + std::string(PQresultErrorMessage(locked.get()));
+            return false;
+        }
+        if (PQntuples(locked.get()) == 0) {
+            error = row_gone_text(baseline_id);
+            return false;
+        }
+        out.prev_name = text_col(locked.get(), 0, 0);
+        const std::int64_t held = to_i64(PQgetvalue(locked.get(), 0, 1));
+        if (expected_updated_at && *expected_updated_at != held) {
+            error = std::string(kBaselineStalePrefix) + " baseline_id '" + baseline_id +
+                    "' changed since it was read";
+            return false;
+        }
+        // The write itself carries the token compare as well, so the guard does not rest on the
+        // lock above alone.
+        std::vector<std::string> params{sanitize_pg_text(updated_by), std::to_string(now_epoch()),
+                                        baseline_id};
+        std::string sql = "UPDATE baseline_store.baselines SET updated_by = $1, "
+                          "updated_at = GREATEST($2::bigint, updated_at + 1)";
+        if (name) {
+            params.push_back(sanitize_pg_text(*name));
+            sql += ", name = $" + std::to_string(params.size());
+        }
+        if (description) {
+            params.push_back(sanitize_pg_text(*description));
+            sql += ", description = $" + std::to_string(params.size());
+        }
+        sql += " WHERE baseline_id = $3";
+        if (expected_updated_at) {
+            params.push_back(std::to_string(*expected_updated_at));
+            sql += " AND updated_at = $" + std::to_string(params.size()) + "::bigint";
+        }
+        sql += " RETURNING updated_at, lifecycle";
+        pg::PgResult res = pg::exec_params(c, sql.c_str(), params);
+        if (res.status() != PGRES_TUPLES_OK) {
+            const char* sqlstate_p = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
+            const std::string sqlstate = sqlstate_p ? sqlstate_p : "";
+            error = sqlstate == "23505"
+                        ? format_conflict("baseline name '" + name.value_or("") +
+                                          "' already exists")
+                        : "update failed: " + std::string(PQresultErrorMessage(res.get()));
+            return false;
+        }
+        if (PQntuples(res.get()) == 0) {
+            // The locked row took no write (a trigger removed or skipped it): gone, or changed
+            // since the caller read it, told apart inside the same transaction.
+            pg::PgResult exists = pg::exec_params(
+                c, "SELECT 1 FROM baseline_store.baselines WHERE baseline_id = $1",
+                std::vector<std::string>{baseline_id});
+            if (exists.status() != PGRES_TUPLES_OK)
+                error = "existence probe failed: " +
+                        std::string(PQresultErrorMessage(exists.get()));
+            else if (PQntuples(exists.get()) > 0)
+                error = std::string(kBaselineStalePrefix) + " baseline_id '" + baseline_id +
+                        "' changed since it was read";
+            else
+                error = row_gone_text(baseline_id);
+            return false;
+        }
+        out.updated_at = std::strtoll(PQgetvalue(res.get(), 0, 0), nullptr, 10);
+        out.deployed = std::string_view{PQgetvalue(res.get(), 0, 1)} == kBaselineDeployed;
+        if (members) {
+            error = replace_member_rows(c, baseline_id, *members);
+            if (!error.empty())
+                return false;
+        }
+        reached_commit = true;
+        return true;
+    });
+    if (!ok) {
+        if (!error.empty())
+            return std::unexpected(error);
+        // No statement named a cause. Before the commit point nothing ran (no connection, or
+        // BEGIN failed): nothing was changed, and the caller may retry. After it, the COMMIT did
+        // not confirm (or the transaction was found aborted and rolled back): the row may carry
+        // the change, so the answer says so rather than "nothing was changed".
+        if (!reached_commit)
+            return std::unexpected("transaction did not start (see the pool log)");
+        return std::unexpected(std::string(kBaselineOutcomeUnconfirmedPrefix) +
+                               " the transaction did not report completion");
+    }
+    if (out.deployed)
+        notify_baseline_mutation();
+    return out;
+}
+
+std::expected<void, std::string> BaselineStore::mark_deployed(const std::string& baseline_id,
+                                                              const std::string& deployed_snapshot,
+                                                              const std::string& deployed_by) {
+    if (!open_)
+        return std::unexpected("database not open");
+    auto lease = pool_.try_acquire_for(kWriteTimeout);
+    if (!lease)
+        return std::unexpected("no database connection: " + pool_.last_error());
+    PGconn* conn = lease.get();
+    const int64_t now = now_epoch();
+
+    // Only the columns a deploy owns; RETURNING carries the affected-row test (CLAUDE.md #1033).
+    const std::string by = sanitize_pg_text(deployed_by);
+    pg::PgResult res = pg::exec_params(
+        conn,
+        "UPDATE baseline_store.baselines SET lifecycle = $1, deployed_snapshot = $2, "
+        "deployed_by = $3, deployed_at = $4::bigint, updated_by = $3, "
+        "updated_at = GREATEST($4::bigint, updated_at + 1) WHERE baseline_id = $5 "
+        "RETURNING baseline_id",
+        std::vector<std::string>{kBaselineDeployed, sanitize_pg_text(deployed_snapshot), by,
+                                 std::to_string(now), sanitize_pg_text(baseline_id)});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::unexpected("update failed: " + std::string(PQresultErrorMessage(res.get())));
+    if (PQntuples(res.get()) == 0)
+        return std::unexpected(row_gone_text(baseline_id));
     lease.reset(); // no pool lease held while the hook runs
     notify_baseline_mutation();
     return {};
@@ -395,7 +621,7 @@ std::expected<void, std::string> BaselineStore::delete_baseline(const std::strin
     if (res.status() != PGRES_TUPLES_OK)
         return std::unexpected("delete failed: " + std::string(PQresultErrorMessage(res.get())));
     if (PQntuples(res.get()) == 0)
-        return std::unexpected("not found: baseline_id '" + baseline_id + "'");
+        return std::unexpected(row_gone_text(baseline_id));
     lease.reset(); // no pool lease held while the hook runs
     notify_baseline_mutation();
     return {};
@@ -445,7 +671,7 @@ BaselineStore::set_members(const std::string& baseline_id_in,
         // rows here, same result) — no window remains.
         pg::PgResult touch = pg::exec_params(
             c,
-            "UPDATE baseline_store.baselines SET updated_at = $1::bigint "
+            "UPDATE baseline_store.baselines SET updated_at = GREATEST($1::bigint, updated_at + 1) "
             "WHERE baseline_id = $2 RETURNING baseline_id",
             std::vector<std::string>{std::to_string(now_epoch()), baseline_id});
         if (touch.status() != PGRES_TUPLES_OK) {
@@ -456,34 +682,11 @@ BaselineStore::set_members(const std::string& baseline_id_in,
             not_found = true;
             return false;
         }
-        pg::PgResult del = pg::exec_params(
-            c, "DELETE FROM baseline_store.baseline_rules WHERE baseline_id = $1",
-            std::vector<std::string>{baseline_id});
-        if (del.status() != PGRES_COMMAND_OK) {
-            error = "delete failed: " + std::string(PQerrorMessage(c));
-            return false;
-        }
-        // Sanitize BEFORE de-duping: two distinct raw values that sanitize to
-        // the same string must collapse to one insert, not a mid-transaction
-        // PK violation on the second.
-        std::unordered_set<std::string> seen;
-        for (const auto& raw_rule_id : rule_ids) {
-            const std::string rule_id = sanitize_pg_text(raw_rule_id);
-            if (rule_id.empty() || !seen.insert(rule_id).second)
-                continue; // skip blanks + de-dup
-            pg::PgResult ins = pg::exec_params(
-                c,
-                "INSERT INTO baseline_store.baseline_rules (baseline_id, rule_id) VALUES ($1, $2)",
-                std::vector<std::string>{baseline_id, rule_id});
-            if (ins.status() != PGRES_COMMAND_OK) {
-                error = "insert member failed: " + std::string(PQerrorMessage(c));
-                return false;
-            }
-        }
-        return true;
+        error = replace_member_rows(c, baseline_id, rule_ids);
+        return error.empty();
     });
     if (not_found)
-        return std::unexpected("not found: baseline_id '" + baseline_id + "'");
+        return std::unexpected(row_gone_text(baseline_id));
     if (!ok)
         return std::unexpected(error.empty() ? "transaction failed" : error);
     return {};
@@ -512,6 +715,36 @@ BaselineStore::get_members_checked(const std::string& baseline_id) const {
     for (int i = 0; i < n; ++i)
         out.push_back(text_col(res.get(), i, 0));
     return out;
+}
+
+std::expected<std::optional<BaselineStore::BaselineWithMembers>, std::string>
+BaselineStore::get_baseline_with_members(const std::string& baseline_id) const {
+    if (!open_)
+        return std::unexpected("database not open");
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return std::unexpected("no database connection: " + pool_.last_error());
+    // One statement is one snapshot: the row and its members come from the same moment. A
+    // Baseline with no member comes back as one row whose rule_id is NULL.
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT b.baseline_id, b.name, b.description, b.lifecycle, b.deployed_snapshot, "
+        "b.created_by, b.updated_by, b.deployed_by, b.created_at, b.updated_at, b.deployed_at, "
+        "r.rule_id FROM baseline_store.baselines b LEFT JOIN baseline_store.baseline_rules r "
+        "ON r.baseline_id = b.baseline_id WHERE b.baseline_id = $1 ORDER BY r.rule_id",
+        std::vector<std::string>{sanitize_pg_text(baseline_id)});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::unexpected("query failed: " + std::string(PQresultErrorMessage(res.get())));
+    const int n = PQntuples(res.get());
+    if (n == 0)
+        return std::optional<BaselineWithMembers>{};
+    BaselineWithMembers out;
+    out.baseline = read_baseline_row(res.get(), 0);
+    constexpr int kMemberCol = 11;
+    for (int i = 0; i < n; ++i)
+        if (!PQgetisnull(res.get(), i, kMemberCol))
+            out.members.push_back(text_col(res.get(), i, kMemberCol));
+    return std::optional<BaselineWithMembers>{std::move(out)};
 }
 
 std::vector<std::string>
@@ -585,7 +818,7 @@ BaselineStore::set_assignment(const std::string& baseline_id_in,
         // clear() report success against a since-deleted baseline.
         pg::PgResult touch = pg::exec_params(
             c,
-            "UPDATE baseline_store.baselines SET updated_at = $1::bigint "
+            "UPDATE baseline_store.baselines SET updated_at = GREATEST($1::bigint, updated_at + 1) "
             "WHERE baseline_id = $2 RETURNING baseline_id",
             std::vector<std::string>{std::to_string(now_epoch()), baseline_id});
         if (touch.status() != PGRES_TUPLES_OK) {
@@ -617,7 +850,7 @@ BaselineStore::set_assignment(const std::string& baseline_id_in,
         return true;
     });
     if (not_found)
-        return std::unexpected("not found: baseline_id '" + baseline_id + "'");
+        return std::unexpected(row_gone_text(baseline_id));
     if (!ok)
         return std::unexpected(error.empty() ? "transaction failed" : error);
     return {};
