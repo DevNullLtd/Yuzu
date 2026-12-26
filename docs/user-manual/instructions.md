@@ -763,10 +763,11 @@ request is redeemed, and by the Approvals page when it decides which buttons to 
   read (`GET /api/v1/account-persons`) gives `shadowed: true` when a hand-set person exists beside a live
   link and the two differ: the link person is the one shown, and both count.
 - **One administrator can remap.** An administrator can set or clear the person of any account, their own
-  accounts included, and no second person approves that change (an owner ruling on the four-eyes person mapping). Authority changes stay visible instead: every set and clear is an audit row
+  accounts included, and over REST and the dashboard no second person approves that change (an owner ruling on the four-eyes person mapping; the MCP tools `set_account_person` and `clear_account_person` are approval-gated at the supervised tier). Authority changes stay visible instead: every set and clear is an audit row
   (`account_person.set`, `account_person.cleared`) written in the same transaction as the change, and every
-  change a SCIM link makes to an identity's person is a row in the append-only table
-  `account_person_store.link_change_history`. Reviewing those rows is the detective control today; an alert on
+  change a SCIM link makes to an identity's person is a row in the table
+  `account_person_store.link_change_history`, which only a database trigger writes (the server has no update or
+  delete path on it, but a database role with write privilege can still change it). Reviewing those rows is the detective control today (owner: the deployment's security administrator; cadence: each access review period; a documented default, not enforced by the product); an alert on
   them is planned (step P10 of the four-eyes work, no date). The query that reconstructs who counted as the
   same person on a date is in the [audit log guide](audit-log.md#reconstructing-who-counted-as-the-same-person-four-eyes).
 - **A residual that stays open.** A local account set by hand to `scim:X` and an SSO identity that is never set
@@ -779,10 +780,10 @@ request is redeemed, and by the Approvals page when it decides which buttons to 
 | The mapping | Approve | Reject |
 |---|---|---|
 | Could not be read (a database fault) | `503`, retryable (`retry_after_ms` `5000`); the ticket is unchanged and still pending. An MCP redemption of an approved ticket answers a retryable store error and the ticket is not consumed. | `503`, retryable, when the submitter's mapping could not be read. An unreadable excluded reviewer does not stop a reject. |
-| Can never be decided: two SCIM link rows spell one principal name with different users (`ambiguous_link`), a name that splits at more than 32 `#` characters (`too_many_splits`), or a name over 2048 bytes or holding a NUL byte (`name_invalid`) | `409`, not retryable (`retry_after_ms` null); the ticket is unchanged and still pending. An MCP redemption answers `mapping_undecidable` with no retry hint and the approved ticket is not consumed. Reject the request, or ask an administrator to correct the account links. | Proceeds. The audit row records `person_mapping_undecidable=<cause>` when the submitter comparison was the undecidable one. |
+| Can never be decided: two SCIM link rows spell one principal name with different users (`ambiguous_link`), a name that splits at more than 32 `#` characters (`too_many_splits`), or a name over 2048 bytes or holding a NUL byte (`name_invalid`) | `409`, not retryable (`retry_after_ms` null); the ticket is unchanged and still pending. An MCP redemption answers `mapping_undecidable` with no retry hint and the approved ticket is not consumed (an approved ticket cannot be rejected). For the `409` approve, reject the request. Only the `ambiguous_link` cause is fixed by an administrator correcting the SCIM links; `too_many_splits` and `name_invalid` come from the account name itself, which no link change alters, so the remedy is to reject, and a request from a principal whose own account name cannot be resolved can never be approved. | Proceeds. The audit row records `person_mapping_undecidable=<cause>` when the submitter comparison was the undecidable one. |
 
-An agentic worker should stop on the `409`, not retry it: only a change to the link data, or rejecting the
-request, resolves it. The Approvals page shows no button when the submitter's mapping could not be read, and
+An agentic worker should stop on the `409`, not retry it: only correcting an ambiguous link, or rejecting
+the request, resolves it. The Approvals page shows no button when the submitter's mapping could not be read, and
 hides Approve while keeping Reject (with a hint saying why) when only Approve is held by the mapping: an excluded
 reviewer's mapping that could not be read, or a mapping that can never be decided.
 

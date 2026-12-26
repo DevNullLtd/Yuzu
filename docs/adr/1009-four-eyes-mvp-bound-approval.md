@@ -103,7 +103,7 @@ planning document that is not in this repository; the `met` rows describe the tr
 | 5. Dormant half used or removed before the first tag | breached since v0.15.0; extended by owner (N3 B), removal deadline 2027-02-28 | P1 records the breach. P6 gives `submit_bound` and the excluded-roots refusal production callers; P7 gives the held `consume_ticket` one. `kGuardianDeploy` per N3. |
 | 5. Tripwire edits need a non-author maintainer review | recorded exception (N4 B) | P6 and P7 edit the allow-list. P5 does not. |
 | Held-path denial observer | open (P7) | |
-| Excluded roots through one resolver, one commit | met (P3); proof amended for SAML and engine (N5 A) | `same_human_root` (`human_root.hpp`), `reviewer_is_excluded` (`approval_manager.cpp`) and the approvals page's `viewer_is_excluded` (`approvals_fragment_routes.cpp`) all decide from the one `HumanRootResolver`. An unmapped account keeps the raw-name comparison on existing unbound tickets; D4's refusal of an unmapped account is P6 (bound requests). |
+| Excluded roots through one resolver, one commit | met (P3); proof amended for SAML and engine (N5 A) | Every production decision (the approve path, the reject path, the redemption re-check and the continuation cover in `approval_manager.cpp`, and the approvals page in `approvals_fragment_routes.cpp`) resolves the reviewer, the submitter and the excluded roots through the one `HumanRootResolver` and decides with `match_review_roots` (`human_root.hpp`) over `compare_human_roots`, via `review_roots` in `approval_manager.cpp`. The rule is the person-set rule: two accounts are one human when any person id of one equals any person id of the other (a SCIM link's `scim:<id>` and a hand-set person both count), and an unmapped account is compared by account name (existing unbound tickets keep that comparison; D4's refusal of an unmapped account is P6, bound requests). `same_human_root` and `match_any_human_root` (`human_root.hpp`) and `reviewer_is_excluded` (`approval_manager.cpp`) have no production caller: tests only. |
 | Mint bounds: dedupe, per-submitter cap, sweep does not hold the mutex across a lock wait | open (P5, P6) | Sweep in P5; dedupe and cap in P6. |
 | Audit evidence: spend row on the held connection with its own wall-clock time; decision row carries the digest | open (P6, P7) | |
 | Transaction contract (`PQTRANS_INTRANS`) | open (P7) | |
@@ -517,9 +517,13 @@ keep them green and extend them to the new surface. Test names are the case titl
   retry after a lost commit acknowledgement reconciles from the redeemer's own record`, in
   `test_approval_manager_bound.cpp`.
 - **Excluded roots** (`up-4`): MUST be resolved through the ADR-0033 section 7 human-root table,
-  never raw strings, and `same_human_root` (which `approve()`, `reviewer_is_excluded` and the
-  page's `viewer_is_excluded` now share) and the mapping from a session to its root MUST change in
-  one commit. Proof: `approve: every real session spelling of an excluded human is refused`, in
+  never raw strings, and the one decision path (`compare_human_roots`, reached through
+  `review_roots` in `approval_manager.cpp` and `match_review_roots` in `human_root.hpp`, which
+  `approve()`, the reject path, the redemption re-check, the continuation cover and the page's
+  `viewer_is_excluded` share, under the person-set rule: any person id of one account equal to any of
+  the other makes them one human) and the mapping from a session to its root MUST change in one
+  commit. `same_human_root`, `match_any_human_root` and `reviewer_is_excluded` have no production
+  caller (tests only). Proof: `approve: every real session spelling of an excluded human is refused`, in
   `test_approval_manager_bound.cpp`, which MUST exercise the actual session-to-root resolution
   (a local account, its `oidc:` and `saml:` identities, a token's owner, an engine's owner) end to
   end through the approve route, not only an equality helper.

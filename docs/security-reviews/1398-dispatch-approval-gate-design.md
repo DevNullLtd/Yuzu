@@ -227,7 +227,7 @@ diff against a documented list, not a silent addition:
    consumed the ticket, a window of 24 hours from its first use that also ends with the
    approval's own 7-day lifetime (whichever comes first), an UNBOUND ticket
    reviewed by a different human than its submitter (`ApprovalManager::
-   covers_continuation`: one read-only lookup refuses equal account names, then one read of the person mapping refuses a reviewer the mapping places on the submitter's person, so a mapping set after the ticket was spent still ends the cover; a mapping that cannot be read is a retryable store error, never a cover), and a row that is `ReadOnly`/`None`
+   covers_continuation`: one read-only lookup refuses equal account names, then one read of the person mapping refuses a reviewer the mapping places on the submitter's person, so a mapping set after the ticket was spent still ends the cover; a mapping that cannot be read is a retryable store error, never a cover; one that can never be decided is the same uniform refusal as any other, counted as `cover`/`undecidable`, with the cause on the MCP audit row only), and a row that is `ReadOnly`/`None`
    and gated `None` or `AdminOrApproval` (a mutating or `AlwaysApproval` row is
    never covered). Nothing is consumed on such a call, and the flag is deliberately
    not `approval_ticket_just_consumed`, so the burned-approval counter never sees

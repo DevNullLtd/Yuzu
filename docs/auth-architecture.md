@@ -1115,7 +1115,7 @@ by each handler.
   un-enrolled accounts and API/MCP tokens pass (except on the two
   `kFactorCredential` rows, which refuse every non-local session); engine
   principals are denied.
-  "High-risk" names these 51 routes; it is not a completeness claim. Other
+  "High-risk" names these 53 routes (51 ordinary rows and the 2 `kFactorCredential` rows); it is not a completeness claim. Other
   mutating routes and all MCP tools are not MFA-step-up gated in this release:
   73 REST rows are still `kPendingRuling` (among them CA revoke and
   issue-code-signing, and `PUT /api/config/*`), and MCP is governed by the MCP tier
@@ -1195,7 +1195,7 @@ gate applied.
   starts at `0` ("never assigned") and the trigger assigns a value from the next enrolment change, so an enrolled account in a database an earlier build
   wrote (unsupported) reads generation `0`, is refused `503` (audit `reason=mfa_proof_unavailable`), and
   must have its factor cleared with `yuzu-server --mfa-reset <user>` (under `--mfa-enforcement=required`, or `admin-only` for an administrator, the user enrols again at next sign-in).
-- **Decisions are not re-checked under the row lock.** The approve and reject decision, the 49 ordinary
+- **Decisions are not re-checked under the row lock.** The approve and reject decision, the 51 ordinary
   step-up routes and the JIT elevation routes compare the generation once, at the gate read; only the
   factor-changing operations (Settings disable, recovery-code regeneration, the sign-in stamp) compare it
   again under the `auth.users` row lock. A clear that commits between the gate read and the decision lets

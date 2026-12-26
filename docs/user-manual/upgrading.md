@@ -53,7 +53,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 * **The server refuses to start** when that schema cannot be opened, or when any of its tables, its sequence, its functions or its four triggers is missing or a trigger is not `ENABLE ALWAYS`. A restart does not repair it: see [Account-to-person store: link triggers](server-admin.md#account-to-person-store-link-triggers) for what the log says and the repair. A restore made with `pg_restore --disable-triggers` causes it.
 * **Approve and reject have two new answers.** `503` (`retry_after_ms` `5000`, retryable) when the person mapping could not be read (on approve, and on reject when the submitter's mapping is the one that could not be read), with the ticket unchanged. `409` with `retry_after_ms` null (not retryable) when the mapping can never be decided (an ambiguous SCIM link, a name that splits at more than 32 `#` characters, or an invalid name): approve is refused for good and the request should be rejected, which goes ahead. An MCP redemption in the same state answers `mapping_undecidable` with no retry hint and the approved ticket is not consumed; an unreadable mapping is the retryable store error. A client that retried every failure unchanged must stop on the `409`.
 * **The Approvals page** hides Approve and keeps Reject, with a hint, when the person mapping holds back only Approve; it shows neither button when the submitter's mapping cannot be read.
-* **New administrator surface:** `GET` and `PUT /api/v1/account-persons`, `POST /api/v1/account-persons/clear`, the three MCP tools and the Person column of the Users and roles page. One administrator can set or clear any account's person, their own accounts included; no second person approves it.
+* **New administrator surface:** `GET` and `PUT /api/v1/account-persons`, `POST /api/v1/account-persons/clear`, the three MCP tools and the Person column of the Users and roles page. One administrator can set or clear any account's person, their own accounts included; over REST and the dashboard no second person approves it (the MCP set and clear tools are approval-gated at the supervised tier).
 
 **Mixed builds and rollback.** A build without this change compares account names only, so during a rolling upgrade, or after a rollback, two servers can decide one request differently. Run one build at a time. After a rollback the schema and the four triggers stay in the database and keep recording link changes; an older build ignores them. Do not drop the `account_person_store` schema while the triggers exist: a plain `DROP SCHEMA` is refused, and `DROP SCHEMA account_person_store CASCADE` removes the triggers with it and discards every administrator-set person and the history.
 
@@ -4369,7 +4369,9 @@ principal and not an engine principal. The existing rule that the reviewer canno
   - **Known limitation, unchanged by this release:** "differ from the submitter" means a different account name.
     One person holding a local and an SSO identity (or two SSO identities) counts as two reviewers. Resolving
     identities to one person is a planned follow-up; see "Who can approve" in
-    [Instructions](instructions.md#who-can-approve).
+    [Instructions](instructions.md#who-can-approve). The four-eyes person mapping later
+    addresses this for accounts an administrator maps to one person (see [Who counts as the same
+    person](instructions.md#who-counts-as-the-same-person)); unmapped accounts are still compared by name.
   - **A non-admin cannot enrol itself** under `--mfa-enforcement=optional` or `admin-only` (login enrols only the
     accounts the mode protects, and the Settings enrolment routes are administrator-only). The seeded `Operator`
     role holds `Approval:Approve`, so with RBAC enforcement on, every such approver is refused `mfa_not_enrolled`
