@@ -52,6 +52,7 @@
 #include <cstdint>
 #include <iterator>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -289,7 +290,7 @@ struct MountTable {
     /// The mount points a mount-table read treats as network for a layer, each once: where a mount that is not a network
     /// one covers a network or strict-network mount (an autofs trigger excepted) or an overlay. `entries` holds the
     /// covering mount only when the reader's keep rule takes it (overlay_backing reads these beside the entries).
-    std::vector<std::string> covered_network;
+    std::set<std::string> covered_network;
 };
 
 namespace detail {

@@ -32,7 +32,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -123,7 +122,6 @@ template <typename Take>
 struct KeptMounts {
     shared::MountTable table;
     std::unordered_map<std::string, std::size_t> at; // mount point -> its index in table.entries
-    std::unordered_set<std::string> covered;         // the points of table.covered_network
     std::size_t overlay_bytes{0};                    // options kept for overlays other than the root's
 };
 
@@ -152,12 +150,11 @@ struct KeptMounts {
     };
     // Records a covered point, once; false when the bound is full.
     const auto cover = [&kept, max_kept](const std::string& point) {
-        if (kept.covered.contains(point))
+        if (kept.table.covered_network.contains(point))
             return true;
         if (kept.table.entries.size() + kept.table.covered_network.size() >= max_kept)
             return false;
-        kept.covered.insert(point);
-        kept.table.covered_network.push_back(point);
+        kept.table.covered_network.insert(point);
         return true;
     };
     for (auto& e : batch.entries) {

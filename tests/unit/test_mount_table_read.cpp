@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -196,7 +197,7 @@ TEST_CASE("keep_mounts: a kept entry holds no super-options but an overlay's, ne
     CHECK(kept.table.entries[0].super_options == "rw,lowerdir=/x");
     CHECK(kept.table.entries[1].super_options.empty()); // `/` is not an overlay: its options are dropped
     CHECK(kept.table.entries.size() == 3);
-    CHECK(kept.table.covered_network == std::vector<std::string>{"/a", "/"});
+    CHECK(kept.table.covered_network == std::set<std::string>{"/", "/a"});
 }
 
 TEST_CASE("keep_mounts: overlay options past the table's byte budget are dropped, the root overlay's never",
@@ -253,7 +254,7 @@ TEST_CASE("keep_mounts: an overlay at the full option budget is covered and a la
 
 TEST_CASE("keep_mounts: a covered network mount point is recorded once and the last entry holds the point",
           "[mount_table_read]") {
-    const std::vector<std::string> at_n{"/n"};
+    const std::set<std::string> at_n{"/n"};
     for (const std::string network : {"nfs4", "fuse"}) { // a listed type, and one only the strict reading names
         CAPTURE(network);
         KeptMounts replaced;
@@ -311,7 +312,7 @@ TEST_CASE("keep_mounts: a covered autofs trigger leaves no covered point and tak
 
 TEST_CASE("keep_mounts: a covered overlay keeps its mount point, and a layer below it is not local",
           "[mount_table_read][overlay]") {
-    const std::vector<std::string> at_o{"/o"};
+    const std::set<std::string> at_o{"/o"};
     const auto overlay = [](const std::string& point) {
         MountEntry e = mount(point, "overlay");
         e.super_options = "rw,lowerdir=/var/l,upperdir=/u,workdir=/w";
