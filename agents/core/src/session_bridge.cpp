@@ -1982,6 +1982,7 @@ void SessionBridge::Impl::fail_standing_start_locked(const standing::RunKey& key
     auto& run = standing_runs[key];
     ++run.attempts;
     run.next_attempt_at = standing::next_attempt_at(run.attempts, now_w);
+    run.start_failed = true;
 }
 
 /// Every live slice of `collector` (every collector when it is empty) is not to be trusted from this
@@ -2210,6 +2211,7 @@ bool SessionBridge::Impl::start_standing(const standing::RunKey& key, bool helpe
         standing_live[{channel.get(), run_id}] = std::move(slice);
         auto& run = standing_runs[key];
         run.live = true;
+        run.start_failed = false;
         run.cancel_sent = false;
         run.slice_end_w = end_w;
         return true;

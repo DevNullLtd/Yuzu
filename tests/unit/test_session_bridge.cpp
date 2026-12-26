@@ -4025,6 +4025,17 @@ TEST_CASE("standing result: on, one session collecting, rows after a slice", "[s
     CHECK(rows.status == YUZU_RESULT_STATUS_OK); // a slice running behind it is not a gap
 }
 
+TEST_CASE("standing result: a session whose helper could not be started reads not_reachable",
+          "[session_bridge][standing]") {
+    Harness h;
+    h.backend->setup = [](Pipe& p, std::size_t) {
+        p.send_outcome = [](const wire::Frame&) { return ChannelStatus::closed; };
+    };
+    REQUIRE(h.tick_on().rc == 0);
+    const auto rows = tick_result_when(h, [](const RouteReply& r) { return has_line(r, "session|1|not_reachable"); });
+    CHECK(rows.status == YUZU_RESULT_STATUS_CONSTRAINED); // never OK/FULL while a session is not collected
+}
+
 TEST_CASE("standing result: the days window and its bounds", "[session_bridge][standing]") {
     Harness h{one_user(), {}, [](yuzu::test::FakeJournalStore& store) {
                   for (const char* day : {"20270115", "20270114", "20270113", "20270112"})

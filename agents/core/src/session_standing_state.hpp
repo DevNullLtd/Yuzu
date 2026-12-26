@@ -564,6 +564,7 @@ struct RunState {
     std::int64_t slice_end_w{0};      ///< wall second the live slice must end
     std::uint32_t attempts{0};        ///< slices in a row that did not end whole
     std::int64_t next_attempt_at{0};  ///< wall second a new slice may start
+    bool start_failed{false};         ///< the last start did not reach the helper: waiting is not the whole story
 };
 
 /// Folds held at once. One more is dropped and counted; its marker stays, so it reads as slice_lost.
@@ -650,7 +651,11 @@ struct Plan {
                 status = SessionStatus::store_failed;
             } else if (run != runs.end() &&
                        !stream::attempt_due(run->second.next_attempt_at, now_w)) {
-                status = failed;
+                // A start that did not reach the helper is not "waiting": the session is not being
+                // collected, and the answer must not read whole while it is not.
+                status = failed == SessionStatus::waiting && run->second.start_failed
+                             ? SessionStatus::not_reachable
+                             : failed;
             } else {
                 // Not `collecting` yet: a start can be refused or fail, and a refusal reads as the
                 // write result that caused it. The bridge plans again once the starts are done, and
