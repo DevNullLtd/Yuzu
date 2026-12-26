@@ -1948,6 +1948,7 @@
       "server/core/src/capability_decls/plugin_action_catalogue_b.hpp"
     ],
     "changelog": [
+      "changelog.d/10952-processes-stat-read-exit.fixed.md",
       "changelog.d/2026-12-16-processes-detail-and-filters.added.md",
       "changelog.d/2026-12-16-processes-filter-refusals.changed.md",
       "changelog.d/2026-12-17-processes-list-cut-names.changed.md",
