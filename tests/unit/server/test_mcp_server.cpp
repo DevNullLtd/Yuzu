@@ -6188,7 +6188,9 @@ TEST_CASE("MCP recall: a ticket whose person mapping became undecidable says whi
               std::string::npos);
         CHECK(text.find("approval was NOT consumed") != std::string::npos);
         CHECK(text.find("have another reviewer approve it") != std::string::npos);
-        CHECK(text.find("Repairing an ambiguous account link") != std::string::npos);
+        CHECK(text.find(". The cause is an ambiguous account link, which has no supported repair "
+                        "in this release (docs/user-manual/server-admin.md, \"An ambiguous "
+                        "account link\")") != std::string::npos);
         // "call again without approval_id" mints a fresh ticket, beside the unconsumed one.
         auto again = ts.call(mint_call);
         REQUIRE(again);
@@ -6206,9 +6208,32 @@ TEST_CASE("MCP recall: a ticket whose person mapping became undecidable says whi
     SECTION("the requester side, ambiguous link") {
         resolver.undecidable = {{submitter, UnresolvedCause::kAmbiguousLink}};
         const auto text = remediation_of();
-        CHECK(text.find("ask an administrator to correct the account links") != std::string::npos);
-        CHECK(text.find("Repairing an ambiguous account link") != std::string::npos);
-        CHECK(text.find("granted by an account") == std::string::npos);
+        CHECK(text ==
+              "this will NOT clear on retry and the approval was NOT consumed. An account link "
+              "behind it is ambiguous, which has no supported repair in this release "
+              "(docs/user-manual/server-admin.md, \"An ambiguous account link\"; "
+              "list_account_persons shows the affected account). Do not submit the same request "
+              "again: a request from a principal whose account link is ambiguous cannot be "
+              "approved");
+    }
+    SECTION("an excluded reviewer's side, ambiguous link") {
+        {
+            auto lease = appr_bundle.pool().acquire();
+            REQUIRE(lease);
+            REQUIRE(yuzu::server::pg::exec_params(
+                        lease.get(),
+                        "UPDATE approval_manager.approvals SET excluded_roots = $1 WHERE id = $2",
+                        std::vector<std::string>{R"(["zed"])", approval_id})
+                        .status() == PGRES_COMMAND_OK);
+        }
+        resolver.undecidable = {{"zed", UnresolvedCause::kAmbiguousLink}};
+        const auto text = remediation_of();
+        CHECK(text ==
+              "this will NOT clear on retry and the approval was NOT consumed. An account link "
+              "behind it is ambiguous, which has no supported repair in this release "
+              "(docs/user-manual/server-admin.md, \"An ambiguous account link\"; "
+              "list_account_persons shows the affected account). Do not submit the same request "
+              "again: a request that excludes such an account cannot be approved");
     }
     SECTION("the requester side, a name that cannot be resolved") {
         resolver.undecidable = {{submitter, UnresolvedCause::kNameInvalid},
@@ -6216,7 +6241,7 @@ TEST_CASE("MCP recall: a ticket whose person mapping became undecidable says whi
         const auto text = remediation_of();
         CHECK(text.find("no account link edit changes that") != std::string::npos);
         CHECK(text.find("can never be approved") != std::string::npos);
-        CHECK(text.find("correct the account links") == std::string::npos);
+        CHECK(text.find("no supported repair") == std::string::npos);
     }
     REQUIRE(appr.get(approval_id)->consumed_at == 0);
 }

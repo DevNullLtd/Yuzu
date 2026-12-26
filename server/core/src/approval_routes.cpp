@@ -401,10 +401,10 @@ void handle_review(const Deps& deps, const httplib::Request& req, httplib::Respo
         // refusal the request itself caused and not the retryable 503 of a read that failed: the
         // request conflicts with the state of the mapping. When the reviewer's own account is the
         // undecidable side and the request side is otherwise approvable, another reviewer may
-        // approve. Otherwise an ambiguous link is resolved by correcting the link data or by
-        // rejecting the ticket, and a name cause only by rejecting it (no link edit changes a
-        // name). No retry hint (retry_after_ms null), so an
-        // agentic worker stops instead of looping; the ticket is unchanged and still pending.
+        // approve. Otherwise the ticket is rejected: an ambiguous link has no supported repair in
+        // this release, and a name cause is the name's own fault. No retry hint (retry_after_ms
+        // null), so an agentic worker stops instead of looping; the ticket is unchanged and still
+        // pending.
         const bool blocked_reviewer =
             decision_note.undecidable_side == UndecidableSide::kReviewerBlocked;
         const bool reviewer_side =
@@ -424,15 +424,14 @@ void handle_review(const Deps& deps, const httplib::Request& req, httplib::Respo
             else
                 spdlog::debug("approval {} refused again: id={} reviewer={} cause={} "
                               "person_mapping_undecidable",
-                              verb, audit_id, ::yuzu::log_token(reviewer),
-                              decision_note.undecidable_cause);
+                              verb, audit_id, log_safe(reviewer), decision_note.undecidable_cause);
             nlohmann::json trigger = {
                 {"showToast", {{"message", result.error()}, {"level", "error"}}}};
             res.set_header("HX-Trigger",
                            trigger.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
-            // The remediation follows the side and the cause: only an ambiguous link can be
-            // corrected by an administrator; a name that is too long or has too many '#' splits is
-            // the name's own fault and no link edit changes it.
+            // The remediation follows the side and the cause. Neither cause has a repair in the
+            // product: an ambiguous link has no supported repair in this release, and a name that
+            // is too long or has too many '#' splits is the name's own fault.
             const bool link_cause = decision_note.undecidable_cause == "ambiguous_link";
             std::string remediation;
             if (reviewer_side) {
@@ -443,16 +442,17 @@ void handle_review(const Deps& deps, const httplib::Request& req, httplib::Respo
                                     "reviewer whose account resolves may approve, and rejecting is "
                                     "also possible";
                 if (link_cause)
-                    remediation += ". The cause is an ambiguous account link, which an "
-                                   "administrator can repair (docs/user-manual/server-admin.md, "
-                                   "\"Repairing an ambiguous account link\")";
+                    remediation += ". The cause is an ambiguous account link, which has no "
+                                   "supported repair in this release "
+                                   "(docs/user-manual/server-admin.md, \"An ambiguous account "
+                                   "link\")";
                 remediation += "; the approval ticket is unchanged and still pending";
             } else if (link_cause) {
                 remediation =
                     "this will NOT clear on retry: an account link behind this decision is "
-                    "ambiguous. Reject the request, or ask an administrator to correct the "
-                    "account links (docs/user-manual/server-admin.md, \"Repairing an ambiguous "
-                    "account link\"); the approval ticket is unchanged and still pending";
+                    "ambiguous, which has no supported repair in this release "
+                    "(docs/user-manual/server-admin.md, \"An ambiguous account link\"). Reject "
+                    "the request; the approval ticket is unchanged and still pending";
             } else {
                 remediation =
                     "this will NOT clear on retry: an account name behind this decision cannot be "
@@ -476,7 +476,7 @@ void handle_review(const Deps& deps, const httplib::Request& req, httplib::Respo
             else
                 spdlog::debug("approval {} refused again: id={} reviewer={} "
                               "person_mapping_unreadable",
-                              verb, audit_id, ::yuzu::log_token(reviewer));
+                              verb, audit_id, log_safe(reviewer));
             nlohmann::json trigger = {
                 {"showToast", {{"message", result.error()}, {"level", "error"}}}};
             res.set_header("HX-Trigger",

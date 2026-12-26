@@ -5763,9 +5763,10 @@ static const ToolDef kTools[] = {
      "means that account's link data is ambiguous or its name cannot be resolved: that account cannot "
      "approve, and a request with it as submitter or excluded reviewer cannot be approved (REST "
      "answers 409; redeeming an approved ticket is refused as undecidable) while rejecting still "
-     "works. An ambiguous link clears when the conflicting link row is removed (this tool cannot; "
-     "see docs/user-manual/server-admin.md, \"Repairing an ambiguous account link\"); a name that "
-     "cannot be resolved never clears. Empty or partial results: an account that is not listed has no person on record and "
+     "works. An ambiguous link does not clear on retry or by waiting and has no supported repair "
+     "in this release (see docs/user-manual/server-admin.md, \"An ambiguous account link\"); "
+     "reject the affected pending requests. A name that cannot be resolved never clears. Empty or "
+     "partial results: an account that is not listed has no person on record and "
      "compares by its account name, but only when truncated is false; when truncated is true the list "
      "stopped at limit, neither this tool nor the REST route pages past 1000 principals, so an account "
      "missing from it proves nothing. The data is read in one consistent transaction when the call "
@@ -13382,11 +13383,11 @@ McpServer::HandlerFn McpServer::build_handler(
                         // never answer. Unlike kStoreError this is PERMANENT: no retry_after_ms
                         // (the envelope carries null), and the text says so. The ticket is
                         // untouched. The text says only which side is the undecidable one (the
-                        // approver, the request, or for a name cause an excluded reviewer),
+                        // approver, the request, or an excluded reviewer),
                         // never which account.
                         if (kind == ConsumeFailure::kMappingUndecidable) {
-                            // Only an ambiguous link is something an account link edit can
-                            // correct; for every other cause the account name is the problem.
+                            // An ambiguous link has no supported repair in this release; every
+                            // other cause is the account name itself.
                             const bool ambiguous =
                                 consumed.error().mapping_cause == "ambiguous_link";
                             std::string remediation;
@@ -13400,17 +13401,24 @@ McpServer::HandlerFn McpServer::build_handler(
                                     "without approval_id) and have another reviewer approve it";
                                 if (ambiguous)
                                     remediation +=
-                                        ", or ask an administrator to correct the account links "
-                                        "(docs/user-manual/server-admin.md, \"Repairing an "
-                                        "ambiguous account link\")";
+                                        ". The cause is an ambiguous account link, which has no "
+                                        "supported repair in this release "
+                                        "(docs/user-manual/server-admin.md, \"An ambiguous "
+                                        "account link\")";
                             } else if (ambiguous) {
                                 remediation =
                                     "this will NOT clear on retry and the approval was NOT "
-                                    "consumed. An account link behind it is ambiguous: ask an "
-                                    "administrator to correct the account links "
-                                    "(docs/user-manual/server-admin.md, \"Repairing an ambiguous "
-                                    "account link\"; list_account_persons shows the affected "
-                                    "account). Do not submit a new request until that is corrected";
+                                    "consumed. An account link behind it is ambiguous, which has "
+                                    "no supported repair in this release "
+                                    "(docs/user-manual/server-admin.md, \"An ambiguous account "
+                                    "link\"; list_account_persons shows the affected account). "
+                                    "Do not submit the same request again: ";
+                                remediation +=
+                                    side == yuzu::server::UndecidableSide::kExcluded
+                                        ? "a request that excludes such an account cannot be "
+                                          "approved"
+                                        : "a request from a principal whose account link is "
+                                          "ambiguous cannot be approved";
                             } else if (side == yuzu::server::UndecidableSide::kExcluded) {
                                 remediation =
                                     "this will NOT clear on retry and the approval was NOT "

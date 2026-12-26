@@ -938,7 +938,10 @@ TEST_CASE("account_person: the boot check refuses a link trigger that is not ENA
     }
 }
 
-TEST_CASE("account_person: the documented repair SQL clears an ambiguous link and is recorded",
+// docs/user-manual/server-admin.md, "An ambiguous account link", says not to delete link rows:
+// this pins the hazard (the name then resolves to the remaining person) and the history row.
+TEST_CASE("account_person: deleting one row of an ambiguous pair changes who the name is and is "
+          "recorded",
           "[account_person][pg]") {
     YUZU_REQUIRE_PG_DB(db);
     Fx fx(db.dsn());
@@ -948,15 +951,6 @@ TEST_CASE("account_person: the documented repair SQL clears an ambiguous link an
     REQUIRE(fx.scim.upsert_saml_link("a#b", "c", b));
     const auto before = fx.root("saml:a#b#c");
     REQUIRE(before.cause == UnresolvedCause::kAmbiguousLink);
-    // The two statements of docs/user-manual/server-admin.md, "Repairing an ambiguous account
-    // link".
-    const std::string find =
-        "SELECT l.entity_id, l.name_id, l.scim_id, r.active AS scim_user_active, "
-        "to_timestamp(l.linked_at) AS linked "
-        "FROM scim_store.saml_identity_links l "
-        "LEFT JOIN scim_store.scim_resources r ON r.scim_id = l.scim_id "
-        "WHERE 'saml:' || l.entity_id || '#' || l.name_id = 'saml:a#b#c'";
-    CHECK(scalar(fx.pool, "SELECT count(*) FROM (" + find + ") q") == "2");
     exec(fx.pool,
          "DELETE FROM scim_store.saml_identity_links WHERE entity_id = 'a#b' AND name_id = 'c'");
     const auto after = fx.root("saml:a#b#c");
@@ -965,24 +959,6 @@ TEST_CASE("account_person: the documented repair SQL clears an ambiguous link an
     CHECK(after.version > before.version);
     CHECK(scalar(fx.pool, "SELECT op FROM account_person_store.link_change_history "
                           "WHERE principal = 'saml:a#b#c' ORDER BY id DESC LIMIT 1") == "delete");
-}
-
-// The same section sends an `oidc:` name (a row the server did not write) to identity_links.
-TEST_CASE("account_person: the documented repair SQL works on the OIDC link table too",
-          "[account_person][pg]") {
-    YUZU_REQUIRE_PG_DB(db);
-    Fx fx(db.dsn());
-    const std::string a = fx.scim_id("ofix-a");
-    const std::string b = fx.scim_id("ofix-b");
-    REQUIRE(fx.scim.upsert_link("a", "b#c", a));
-    REQUIRE(fx.scim.upsert_link("a#b", "c", b));
-    CHECK(scalar(fx.pool, "SELECT count(*) FROM scim_store.identity_links l "
-                          "LEFT JOIN scim_store.scim_resources r ON r.scim_id = l.scim_id "
-                          "WHERE 'oidc:' || l.iss || '#' || l.sub = 'oidc:a#b#c'") == "2");
-    exec(fx.pool, "DELETE FROM scim_store.identity_links WHERE iss = 'a#b' AND sub = 'c'");
-    CHECK(fx.root("oidc:a#b#c").person_id == scim_person_id(a));
-    CHECK(scalar(fx.pool, "SELECT op FROM account_person_store.link_change_history "
-                          "WHERE principal = 'oidc:a#b#c' ORDER BY id DESC LIMIT 1") == "delete");
 }
 
 TEST_CASE("account_person: an ambiguous name or an invalid name is permanent, a failed read is not",

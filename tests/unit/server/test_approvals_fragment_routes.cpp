@@ -1583,7 +1583,8 @@ TEST_CASE("approvals_fragment_routes: the page and the tab follow the person map
         CHECK(tab->body.find("/approve\"") == std::string::npos);
         CHECK(tab->body.find("/reject\"") != std::string::npos);
     }
-    SECTION("an undecidable viewer on an unapprovable row is promised no other reviewer") {
+    SECTION("an undecidable viewer is promised no other reviewer when the request side cannot "
+            "be read") {
         h.auth_username = "oidc:" + std::string(3000, 'q') + "#s";
         rename_table(mgr.pool(), "principal_version", "pv_gone");
         // The submitter's mapping cannot be read, so nothing is known about the request side.
@@ -1596,5 +1597,25 @@ TEST_CASE("approvals_fragment_routes: the page and the tab follow the person map
         CHECK(tab->body.find("Another reviewer whose account resolves") == std::string::npos);
         CHECK(tab->body.find("so you cannot approve this request") != std::string::npos);
         rename_table(mgr.pool(), "pv_gone", "principal_version");
+    }
+    SECTION("an undecidable viewer on an unapprovable row is promised no other reviewer") {
+        // Every mapping reads: only the broken digest stops another reviewer.
+        h.auth_username = "oidc:" + std::string(3000, 'q') + "#s";
+        {
+            auto lease = mgr.pool().acquire();
+            REQUIRE(lease);
+            REQUIRE(pg::exec_params(lease.get(),
+                                    "UPDATE approval_manager.approvals SET request_digest = 'x'",
+                                    std::vector<std::string>{})
+                        .status() == PGRES_COMMAND_OK);
+        }
+        auto page = h.sink.Get("/fragments/approvals?view=page");
+        REQUIRE(page);
+        CHECK(page->body.find("data-approve-hold=\"undecidable_viewer_only\"") !=
+              std::string::npos);
+        auto tab = h.sink.Get("/fragments/approvals");
+        REQUIRE(tab);
+        CHECK(tab->body.find("Another reviewer whose account resolves") == std::string::npos);
+        CHECK(tab->body.find("/reject\"") != std::string::npos);
     }
 }

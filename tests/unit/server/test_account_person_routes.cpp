@@ -622,7 +622,8 @@ TEST_CASE("account person MCP twins: redeeming an approval whose person mapping 
     CHECK(remediation.find("NOT consumed") != std::string::npos);
     // The APPROVER's account is the undecidable side here, so the requester is not blamed.
     CHECK(remediation.find("have another reviewer approve it") != std::string::npos);
-    CHECK(remediation.find("correct the account links") != std::string::npos);
+    CHECK(remediation.find("which has no supported repair in this release") != std::string::npos);
+    CHECK(remediation.find("An ambiguous account link") != std::string::npos);
     CHECK(remediation.find("Do not submit") == std::string::npos);
     untouched();
 

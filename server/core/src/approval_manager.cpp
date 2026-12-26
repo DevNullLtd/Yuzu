@@ -2147,7 +2147,7 @@ std::expected<void, std::string> ApprovalManager::set_review_status(const std::s
                           redact_id(id));
         count_person_mapping_refusal("approve", "undecidable");
         // The cause rides back to the caller so it can word its remediation for the right cause
-        // (a name no link edit can fix is not told to edit links); the ticket is unchanged.
+        // (an ambiguous link and an unresolvable name read differently); the ticket is unchanged.
         if (note != nullptr) {
             note->undecidable_cause = std::string(cause_name);
             note->undecidable_side = side;
@@ -2156,6 +2156,18 @@ std::expected<void, std::string> ApprovalManager::set_review_status(const std::s
             side == UndecidableSide::kReviewer          ? kReviewerPersonUndecidableMessage
             : side == UndecidableSide::kReviewerBlocked ? kBlockedReviewerPersonUndecidableMessage
                                                         : kPersonMappingUndecidableMessage});
+    }
+    if (match.submitter == RootMatch::kUnknown) {
+        if (warn_now("submitter_unreadable"))
+            spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} could not "
+                         "be read; refusing the review",
+                         redact_id(id));
+        else
+            spdlog::debug("ApprovalManager::set_review_status: the person mapping for {} still "
+                          "could not be read; refusing the review",
+                          redact_id(id));
+        count_person_mapping_refusal(approving ? "approve" : "reject", "unreadable");
+        return std::unexpected(std::string{kPersonMappingUnreadableMessage});
     }
     std::string undecidable_cause;
     if (match.submitter == RootMatch::kUndecidable || match.excluded == RootMatch::kUndecidable) {
@@ -2170,18 +2182,6 @@ std::expected<void, std::string> ApprovalManager::set_review_status(const std::s
             spdlog::debug("ApprovalManager::set_review_status: the person mapping for {} still "
                           "can never be decided; the rejection proceeds",
                           redact_id(id));
-    }
-    if (match.submitter == RootMatch::kUnknown) {
-        if (warn_now("submitter_unreadable"))
-            spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} could not "
-                         "be read; refusing the review",
-                         redact_id(id));
-        else
-            spdlog::debug("ApprovalManager::set_review_status: the person mapping for {} still "
-                          "could not be read; refusing the review",
-                          redact_id(id));
-        count_person_mapping_refusal(approving ? "approve" : "reject", "unreadable");
-        return std::unexpected(std::string{kPersonMappingUnreadableMessage});
     }
 
     if (status == "approved") {

@@ -367,7 +367,8 @@ TEST_CASE("human root routes: an approve against a permanently undecidable submi
     const auto remediation = body["error"]["remediation"].get<std::string>();
     CHECK(remediation.find("NOT clear on retry") != std::string::npos);
     // An ambiguous link is something an administrator can correct.
-    CHECK(remediation.find("correct the account links") != std::string::npos);
+    CHECK(remediation.find("which has no supported repair in this release") != std::string::npos);
+    CHECK(remediation.find("Reject the request;") != std::string::npos);
     CHECK(fx.status_of(id) == "pending");
     CHECK(fx.audit_results.back() == "denied");
     CHECK(fx.audit_details.back() == "person_mapping_undecidable");
@@ -432,7 +433,8 @@ TEST_CASE("human root routes: an undecidable REVIEWER is told so, and another re
     CHECK(remediation.find("another reviewer whose account resolves may approve") !=
           std::string::npos);
     CHECK(remediation.find("rejecting is also possible") != std::string::npos);
-    CHECK(remediation.find("Repairing an ambiguous account link") != std::string::npos);
+    CHECK(remediation.find("has no supported repair in this release") != std::string::npos);
+    CHECK(remediation.find("An ambiguous account link") != std::string::npos);
     CHECK(remediation.find("Reject the request") == std::string::npos);
     CHECK(fx.status_of(id) == "pending");
     CHECK(fx.audit_details.back() == "person_mapping_undecidable");
@@ -467,7 +469,7 @@ TEST_CASE("human root routes: an unreadable mapping stays retryable for both ver
     const auto name_body = nlohmann::json::parse(a->body, nullptr, false);
     const auto name_remediation = name_body["error"]["remediation"].get<std::string>();
     CHECK(name_remediation.find("no account link edit changes that") != std::string::npos);
-    CHECK(name_remediation.find("correct the account links") == std::string::npos);
+    CHECK(name_remediation.find("no supported repair") == std::string::npos);
     exec(fx.mgr.pool(), "ALTER TABLE account_person_store.pv_gone RENAME TO principal_version");
     CHECK(fx.status_of(id) == "pending");
 }
@@ -490,7 +492,7 @@ TEST_CASE("human root routes: an undecidable reviewer is promised no other revie
     CHECK(a->status == 409);
     CHECK(error_of(a) == kReviewerPersonUndecidableMessage);
     CHECK(remediation_of(a).find("another reviewer") != std::string::npos);
-    CHECK(remediation_of(a).find("Repairing an ambiguous account link") == std::string::npos);
+    CHECK(remediation_of(a).find("no supported repair") == std::string::npos);
 
     // The frozen request no longer matches its digest: nobody can approve it.
     const auto broken = fx.submit("ivan", {"zoe"});
@@ -530,6 +532,10 @@ TEST_CASE("human root routes: redemption refuses a ticket whose mapping became p
           "[server][routes][approval_routes][pg][account_person]") {
     Fx fx;
     const auto id = fx.submit(kAmbiguousPrincipal);
+    // A second ticket whose APPROVER becomes the undecidable account.
+    const auto by_reviewer = fx.submit("leo9");
+    REQUIRE(fx.decide("approve", by_reviewer, session_of(kAmbiguousPrincipal, "oidc"))->status ==
+            200);
     // Approved while the principal was still unambiguous.
     auto ok = fx.decide("approve", id, session_of("mia", "local"));
     REQUIRE(ok);
@@ -541,6 +547,13 @@ TEST_CASE("human root routes: redemption refuses a ticket whose mapping became p
     CHECK(pooled.error().kind == ConsumeFailure::kMappingUndecidable);
     CHECK(std::string(consume_denial_reason(pooled.error().kind)) == "mapping_undecidable");
     CHECK_FALSE(pooled.error().binding_check_unevaluated);
+    auto reviewed = fx.mgr->consume_ticket(by_reviewer, "leo9", ApprovalOrigin::kInstruction, {});
+    REQUIRE_FALSE(reviewed.has_value());
+    CHECK(reviewed.error().kind == ConsumeFailure::kMappingUndecidable);
+    CHECK(reviewed.error().mapping_side == UndecidableSide::kReviewer);
+    CHECK(reviewed.error().message ==
+          "the approving reviewer's account cannot be resolved to a person, so this approval "
+          "cannot be redeemed; request a new approval");
 
     // The held path on a SIZE-1 pool answers the same.
     pg::PgPool one{{.conninfo = fx.mgr.dsn(), .size = 1}};
