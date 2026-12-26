@@ -22,6 +22,7 @@
 #include <certificates_delete.hpp>
 
 #include "certificates_pem_fixtures.hpp"
+#include "secret_wipe_probe.hpp"
 #include "test_helpers.hpp"
 
 #ifndef _WIN32
@@ -609,6 +610,32 @@ TEST_CASE("delete_file_object refuses a read that did not finish", "[certificate
         const auto answer = cx::delete_file_object(file_item(id_of(kReal), "a.pem"), w.ops());
         CHECK(answer.reason == "place_unreadable");
         CHECK(w.unlinks.empty());
+    }
+}
+
+TEST_CASE("delete_file_object leaves no unwiped block of the file it read, whatever the answer", "[certificates_delete][wipe]") {
+    struct Case {
+        const char* what;
+        std::string file;
+        rd::ReadStatus status;
+    };
+    const std::vector<Case> cases = {
+        {"the act", kReal, rd::ReadStatus::ok},
+        {"a refusal after the whole read", kReal + pem_block("PRIVATE KEY"), rd::ReadStatus::ok},
+        {"a read that did not finish", kReal, rd::ReadStatus::changed},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        yuzu::test::WipeProbe probe;
+        {
+            World w;
+            w.file = c.file;
+            w.read_status = c.status;
+            (void)act_on(w, id_of(kReal));
+        }
+        CHECK(yuzu::test::WipeProbe::every_record_zero());
+        if (c.status == rd::ReadStatus::ok)
+            CHECK(yuzu::test::WipeProbe::count() > 0); // a read that was made left blocks, all wiped
     }
 }
 
