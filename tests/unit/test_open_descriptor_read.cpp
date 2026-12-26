@@ -298,7 +298,7 @@ TEST_CASE("a real Windows listing of this process names its File handles, and re
     // A synchronous pipe end with a read pending on another thread: a query on it waits.
     const std::wstring pipe_name = L"\\\\.\\pipe\\" + path.filename().wstring();
     Handle server{::CreateNamedPipeW(pipe_name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1,
-                                           512, 512, 0, nullptr)};
+                                     512, 512, 0, nullptr)};
     REQUIRE(server);
     const Handle client{::CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                                       OPEN_EXISTING, 0, nullptr)};
