@@ -318,16 +318,32 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
         // carries an UPDATE ... SET in place of the DELETE; the cap, the cutoff and the statement's
         // place in the pass are the delete's, except that the update-mode subselect also takes
         // FOR UPDATE SKIP LOCKED: a row another transaction holds is skipped this pass and taken
-        // on a later one, so a held row cannot stall the pass for the whole lock wait. The delete
-        // statement carries no row-lock clause.
+        // on a later one, so a held row cannot stall the pass for the whole lock wait.
+        //
+        // The delete repeats the age test outside the subselect, so a row that another
+        // transaction rewrote while the delete waited for it is judged again on its new version
+        // (a replayed request is `pending` again, and its timestamp is then NULL). Without the
+        // repeat, a delete planned as a Tid Scan removed such a row on PostgreSQL 16.10 and 17.6
+        // and kept it on 16.11, 16.15 and 18.4 (observed). The update statement does not repeat
+        // it: its subselect locks the rows it returns, and PostgreSQL's documented READ COMMITTED
+        // behaviour tests the subselect's condition again on a row that changed before the lock
+        // was granted (no test here covers that case).
+        //
+        // The repeat is written `(<test>) IS TRUE`, not as the bare comparison, so that it stays
+        // a filter on the row and is not taken as an index condition on the outer table, where a
+        // low row estimate can make that plan far slower. A NULL timestamp is not due, so such a
+        // row is kept.
         const std::string verb =
             update_mode ? "UPDATE " + q(spec.target_table) + " SET " + q(spec.update_set_sql)
                         : "DELETE FROM " + q(spec.target_table);
         const char* const row_lock = update_mode ? " FOR UPDATE SKIP LOCKED" : "";
+        const std::string outer_cutoff =
+            update_mode ? std::string{} : " AND ((" + q(spec.ts_column) + ") < $1::bigint) IS TRUE";
         pg::PgResult del = pg::exec_params(
             conn,
             (verb + " WHERE ctid IN (SELECT ctid FROM " + q(spec.target_table) + " WHERE " +
-             q(spec.ts_column) + " < $1::bigint LIMIT $2::integer" + row_lock + ") RETURNING 1")
+             q(spec.ts_column) + " < $1::bigint LIMIT $2::integer" + row_lock + ")" + outer_cutoff +
+             " RETURNING 1")
                 .c_str(),
             std::vector<std::string>{std::to_string(cutoff), std::to_string(spec.cap_per_pass)});
         if (del.status() != PGRES_TUPLES_OK)

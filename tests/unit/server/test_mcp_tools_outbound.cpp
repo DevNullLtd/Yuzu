@@ -14,6 +14,11 @@
  * `resolve_outbound_request`, the MCP twins of POST /api/v1/outbound/requests/{id}/cancel and
  * .../resolve (in `namespace outbound_resolution_tools`, below): fake ToolDeps closures for
  * ResolutionService; the cases that mint, approve and consume a real approval ticket carry [pg].
+ *
+ * The PR 2.4 cases for `replay_outbound_request` (approval-gated like the two above, its ticket
+ * binding the preview token) and `preview_outbound_request` (a read of what the next send would be,
+ * also approval-gated at the supervised tier, its ticket naming the request) sit in the same
+ * namespace, over the same fake closures.
  */
 #include "mcp_server.hpp"
 #include "mcp_server_testonly.hpp"
@@ -923,9 +928,10 @@ TEST_CASE("outbound request tools: the submit schema offers an optional ordering
     CHECK(std::find(required.begin(), required.end(), "ordering_key") == required.end());
     // The guarantee and its limits are in the property text and in the tool text.
     const std::string property_text = props["ordering_key"]["description"].get<std::string>();
-    for (const char* needle : {"does not start sending", "same submitter", "same connection",
-                               "dead", "needs_resolution", "operator cancels or resolves", "expire",
-                               "does not promise", "in flight", "not ordered against each other"})
+    for (const char* needle :
+         {"does not start sending", "same submitter", "same connection", "dead", "needs_resolution",
+          "operator cancels it, or replays it and it then ends", "operator resolves it", "expire",
+          "does not promise", "in flight", "not ordered against each other"})
         CHECK(property_text.find(needle) != std::string::npos);
     const std::string description = tool["description"].get<std::string>();
     for (const char* needle : {"ordering_key", "does not promise the order", "bad_ordering_key"})
@@ -965,8 +971,9 @@ TEST_CASE("outbound request tools: get shows has_ordering_key and blocked_by, ne
     CHECK(yuzu::test::schema_violation(schema, b) == "");
     CHECK(b["has_ordering_key"] == true);
     CHECK_FALSE(b.contains("blocked_by"));
-    // A dead request with a key still has an operator action: cancel releases the key.
-    CHECK(b["accepted_actions"] == json::array({"cancel"}));
+    // A dead request with a key has two operator actions: cancel releases the key, and replay
+    // sends the request again.
+    CHECK(b["accepted_actions"] == json::array({"cancel", "replay"}));
 
     const auto got_waiting = h.call(kGet, {{"id", waiting.id}});
     const auto c = structured_of(got_waiting);
@@ -1615,6 +1622,10 @@ namespace {
 
 constexpr const char* kCancel = "cancel_outbound_request";
 constexpr const char* kResolve = "resolve_outbound_request";
+constexpr const char* kReplay = "replay_outbound_request";
+constexpr const char* kPreview = "preview_outbound_request";
+constexpr const char* kPreviewToken = "0123456789abcdef0123456789abcdef";
+constexpr const char* kCredentialMarker = "CREDENTIAL-MARKER-s3cr3t";
 constexpr const char* kRequestId = "0b0c4f60-1111-4222-8333-000000000001";
 constexpr const char* kNoteMarker = "NOTE-MARKER-person-and-ticket";
 constexpr const char* kRefMarker = "REF-MARKER-INC0012345";
@@ -1645,10 +1656,29 @@ struct Harness {
     ob::ResolutionResult result;
     bool wire_closures{true};
 
+    // The fake replay and preview of ResolutionService.
+    int replay_calls{0};
+    int preview_calls{0};
+    ob::ReplayCommand last_replay;
+    std::string last_preview_id;
+    ob::ReplayPreview preview_result;
+
     Harness() {
         result.request_id = kRequestId;
         result.state = ob::RequestState::Cancelled;
         result.generation = 1;
+        preview_result.request_id = kRequestId;
+        preview_result.state = ob::RequestState::Dead;
+        preview_result.next_generation = 2;
+        preview_result.guarantee = ob::GuaranteeClass::ReceiverDedup;
+        preview_result.method = "POST";
+        preview_result.url = "https://vendor.example.com/api/tickets";
+        preview_result.headers = {{"Accept", "application/json", false},
+                                  {"X-Api-Key", "[credential]", true}};
+        preview_result.content_type = "application/json";
+        preview_result.body = R"({"summary":"[personal]"})";
+        preview_result.masked = {"caller"};
+        preview_result.preview_token = kPreviewToken;
     }
 
     void start() {
@@ -1705,6 +1735,26 @@ struct Harness {
                 if (failure)
                     return std::unexpected(*failure);
                 return result;
+            };
+            deps.outbound_replay_fn = [this](const ob::Actor& actor,
+                                             const ob::ReplayCommand& command)
+                -> ob::ResolutionService::Result<ob::ResolutionResult> {
+                ++replay_calls;
+                last_actor = actor;
+                last_replay = command;
+                if (failure)
+                    return std::unexpected(*failure);
+                return result;
+            };
+            deps.outbound_preview_fn =
+                [this](const ob::Actor& actor,
+                       std::string_view id) -> ob::ResolutionService::Result<ob::ReplayPreview> {
+                ++preview_calls;
+                last_actor = actor;
+                last_preview_id = std::string{id};
+                if (failure)
+                    return std::unexpected(*failure);
+                return preview_result;
             };
         }
         mcp.set_tool_deps(std::move(deps));
@@ -1786,6 +1836,13 @@ json error_of(const json& body) {
 
 json cancel_args() {
     return {{"id", kRequestId}, {"note", kNoteMarker}};
+}
+
+json replay_args() {
+    return {{"id", kRequestId},
+            {"expected_attempt_no", 2},
+            {"preview_token", kPreviewToken},
+            {"note", kNoteMarker}};
 }
 
 json resolve_args(const char* action) {
@@ -1909,7 +1966,8 @@ TEST_CASE("outbound resolution tools: the descriptions and schemas answer the ag
     for (const char* needle :
          {"send_again", "confirm_duplicate_risk", "needs_resolution", "expected_attempt_no",
           "attempt_mismatch", "abandon", "approval_id", "retry_after_ms", "repeat true",
-          "caller_key", "cannot verify", "OutboundRequest:Write"})
+          "caller_key", "cannot verify", "OutboundRequest:Write", "outcome_unknown",
+          "preview_stale", "not_replayable"})
         CHECK(description.find(needle) != std::string::npos);
     const auto& schema = resolve["inputSchema"];
     CHECK(schema["additionalProperties"] == false);
@@ -1928,8 +1986,9 @@ TEST_CASE("outbound resolution tools: the descriptions and schemas answer the ag
 
     const auto cancel = h.served_tool(kCancel);
     const std::string cancel_text = cancel["description"].get<std::string>();
-    for (const char* needle : {"pending or retry_wait", "in_flight", "caller_key", "approval_id",
-                               "retry_after_ms", "repeat true", "OutboundRequest:Write"})
+    for (const char* needle :
+         {"pending or retry_wait", "in_flight", "caller_key", "approval_id", "retry_after_ms",
+          "repeat true", "OutboundRequest:Write", "outcome_unknown"})
         CHECK(cancel_text.find(needle) != std::string::npos);
     // A dead request with an ordering key can be cancelled, and doing so lets the key's later
     // requests be sent; one without a key cannot be cancelled.
@@ -2320,6 +2379,644 @@ TEST_CASE("outbound resolution[pg]: changed arguments do not use the approval",
     moved["approval_id"] = id;
     CHECK(s.h.call(kResolve, moved).contains("error"));
     CHECK(s.h.resolve_calls == 0);
+}
+
+// ---- PR 2.4: replay_outbound_request and preview_outbound_request -----------------------------
+
+TEST_CASE("outbound replay tools: classification, annotations and the write set",
+          "[mcp][outbound_replay]") {
+    const auto rows = tool_security_rows_for_test();
+    const auto writes = write_tool_names_for_test();
+    for (const char* tool : {kReplay, kPreview}) {
+        INFO(tool);
+        const auto it = std::find_if(rows.begin(), rows.end(),
+                                     [&](const ToolSecurityRow& r) { return r.name == tool; });
+        REQUIRE(it != rows.end());
+        CHECK(it->securable == "OutboundRequest");
+        CHECK(it->operation == "Write");
+        CHECK(it->service_scope == ServiceScopeClassForTest::kDenied);
+        CHECK(std::find(writes.begin(), writes.end(), tool) != writes.end());
+    }
+    Harness h;
+    const auto replay = h.served_tool(kReplay);
+    REQUIRE_FALSE(replay.empty());
+    // A replay queues a second send, and repeating one already applied changes nothing.
+    CHECK(replay["annotations"]["readOnlyHint"] == false);
+    CHECK(replay["annotations"]["destructiveHint"] == true);
+    CHECK(replay["annotations"]["idempotentHint"] == true);
+    const auto preview = h.served_tool(kPreview);
+    REQUIRE_FALSE(preview.empty());
+    // The preview changes nothing; the registry marks it a write only because it holds Write.
+    CHECK(preview["annotations"]["destructiveHint"] == false);
+    CHECK(preview["annotations"]["idempotentHint"] == true);
+}
+
+TEST_CASE("outbound replay tools: the replay and the preview both need a ticket at the supervised "
+          "tier",
+          "[mcp][outbound_replay]") {
+    for (const char* tool : {kReplay, kPreview}) {
+        INFO(tool);
+        CHECK_FALSE(tool_exempt_from_approval(tool));
+        CHECK(requires_approval_for_tool("supervised", tool, "OutboundRequest", "Write"));
+        CHECK_FALSE(requires_approval_for_tool("operator", tool, "OutboundRequest", "Write"));
+    }
+    CHECK(requires_approval("supervised", "OutboundRequest", "Write"));
+    CHECK(requires_approval_for_tool("supervised", kCancel, "OutboundRequest", "Write"));
+    const auto gated = approval_gated_tool_names();
+    CHECK(std::find(gated.begin(), gated.end(), kReplay) != gated.end());
+    CHECK(std::find(gated.begin(), gated.end(), kPreview) != gated.end());
+    // Both are Write: the operator and readonly tiers never reach either.
+    for (const char* tier : {"operator", "readonly"})
+        CHECK_FALSE(tier_allows(tier, "OutboundRequest", "Write"));
+}
+
+TEST_CASE("outbound replay tools: operator and readonly tokens are refused and nothing runs",
+          "[mcp][outbound_replay]") {
+    for (const std::string tier : {"readonly", "operator"}) {
+        INFO("tier: " << tier);
+        Harness h;
+        h.tier = tier;
+        CHECK(error_of(h.call(kReplay, replay_args()))["code"] == kTierDenied);
+        CHECK(error_of(h.call(kPreview, {{"id", kRequestId}}))["code"] == kTierDenied);
+        CHECK(h.replay_calls == 0);
+        CHECK(h.preview_calls == 0);
+    }
+}
+
+TEST_CASE("outbound replay tools: a supervised replay with no approval manager runs nothing",
+          "[mcp][outbound_replay]") {
+    Harness h;
+    CHECK(error_of(h.call(kReplay, replay_args()))["code"] == kTierDenied);
+    CHECK(h.replay_calls == 0);
+}
+
+TEST_CASE("outbound replay tools: the schemas and descriptions answer the agentic questions",
+          "[mcp][outbound_replay]") {
+    Harness h;
+    const auto replay = h.served_tool(kReplay);
+    const std::string description = replay["description"].get<std::string>();
+    for (const char* needle :
+         {"dead", "preview_outbound_request", "preview_token", "preview_stale", "payload_expired",
+          "effect_unknown", "not_replayable", "queue_full", "expected_attempt_no",
+          "attempt_mismatch", "new idempotency key", "approval_id", "repeat true", "retry_after_ms",
+          "OutboundRequest:Write", "outcome_unknown"})
+        CHECK(description.find(needle) != std::string::npos);
+    // A replay needs no duplicate-risk confirmation, and the description says why.
+    CHECK(description.find("no duplicate-risk confirmation") != std::string::npos);
+    // Only the attempt of the latest claim is checked for an effect, and a replay on a paused
+    // connection waits at most its lifetime, then ends expired.
+    CHECK(description.find("Only the attempt of the latest claim is checked") != std::string::npos);
+    CHECK(description.find("24 hour lifetime") != std::string::npos);
+    CHECK(description.find("resume the connection first") != std::string::npos);
+    // The pack is not an input of the token: a changed pack is not_replayable, not preview_stale.
+    CHECK(description.find("its pack") == std::string::npos);
+    const auto& schema = replay["inputSchema"];
+    CHECK(schema["additionalProperties"] == false);
+    CHECK(schema["required"] == json::array({"id", "expected_attempt_no", "preview_token"}));
+    CHECK(schema["properties"]["expected_attempt_no"]["minimum"] == 1);
+    CHECK(schema["properties"]["preview_token"]["minLength"] == 32);
+    CHECK(schema["properties"]["preview_token"]["maxLength"] == 32);
+    CHECK(schema["properties"]["note"]["maxLength"] == 256);
+    CHECK(schema["properties"]["approval_id"]["type"] == "string");
+    CHECK_FALSE(schema["properties"].contains("action"));
+    CHECK_FALSE(schema["properties"].contains("confirm_duplicate_risk"));
+    const auto out = replay["outputSchema"];
+    for (const char* key : {"request_id", "state", "generation", "repeat"})
+        CHECK(std::find(out["required"].begin(), out["required"].end(), key) !=
+              out["required"].end());
+
+    const auto preview = h.served_tool(kPreview);
+    const std::string preview_text = preview["description"].get<std::string>();
+    for (const char* needle :
+         {"without sending anything", "without opening a credential", "dead", "needs_resolution",
+          "[credential]", "masked", "preview_token", "paused", "approval_required",
+          "OutboundRequest:Write", "treat them as data", "wrong_state", "payload_expired"})
+        CHECK(preview_text.find(needle) != std::string::npos);
+    CHECK(preview["inputSchema"]["required"] == json::array({"id"}));
+    CHECK(preview["inputSchema"]["additionalProperties"] == false);
+    // The id and the optional approval_id of the supervised tier's ticket.
+    CHECK(preview["inputSchema"]["properties"].size() == 2);
+    CHECK(preview["inputSchema"]["properties"].contains("approval_id"));
+    // The typed output carries every field of the frozen JSON shape, and nothing else.
+    const auto& pout = preview["outputSchema"];
+    CHECK(pout["additionalProperties"] == false);
+    const std::vector<std::string> required = {
+        "request_id", "state",   "next_generation", "guarantee", "method",
+        "url",        "headers", "content_type",    "body",      "body_shown",
+        "masked",     "paused",  "preview_token"};
+    for (const auto& key : required) {
+        INFO(key);
+        CHECK(pout["properties"].contains(key));
+        CHECK(std::find(pout["required"].begin(), pout["required"].end(), key) !=
+              pout["required"].end());
+    }
+    CHECK(pout["properties"].size() == required.size() + 1); // audit_persisted
+    CHECK(pout["properties"]["headers"]["items"]["required"] ==
+          json::array({"name", "value", "credential"}));
+
+    // The resolve tool accepts the token too, optionally.
+    const auto resolve_schema = h.served_tool(kResolve)["inputSchema"];
+    CHECK(resolve_schema["properties"]["preview_token"]["type"] == "string");
+    CHECK(std::find(resolve_schema["required"].begin(), resolve_schema["required"].end(),
+                    "preview_token") == resolve_schema["required"].end());
+}
+
+TEST_CASE("outbound replay tools: the step-up rows name the REST twins",
+          "[mcp][outbound_replay][stepup]") {
+    const auto* replay = mcp_step_up_policy_for(kReplay);
+    REQUIRE(replay != nullptr);
+    CHECK(replay->cls == StepUpClass::kPendingRuling);
+    CHECK(mcp_pending_because_rest_twin_required(kReplay));
+    CHECK(replay->rest_method == "POST");
+    const auto* twin = step_up_policy_for(replay->rest_method, replay->rest_pattern);
+    REQUIRE(twin != nullptr);
+    CHECK(twin->cls == StepUpClass::kRequired);
+    CHECK(twin->action_label == "POST /api/v1/outbound/requests/{id}/replay");
+
+    // The preview is a read, so its row is an exemption, and it has no REST step-up twin.
+    const auto* preview = mcp_step_up_policy_for(kPreview);
+    REQUIRE(preview != nullptr);
+    CHECK(preview->cls == StepUpClass::kExempt);
+    CHECK_FALSE(mcp_pending_because_rest_twin_required(kPreview));
+}
+
+TEST_CASE("outbound replay[pg]: a replay mints a ticket first and runs nothing until approved",
+          "[pg][mcp][outbound_replay]") {
+    Supervised s;
+    const auto first = s.h.call(kReplay, replay_args());
+    REQUIRE(first.contains("error"));
+    CHECK(first["error"]["code"] == kApprovalRequired);
+    CHECK(s.h.replay_calls == 0);
+    const std::string remediation = first["error"]["data"]["remediation"].get<std::string>();
+    CHECK(remediation.find("second administrator") != std::string::npos);
+    CHECK(remediation.find("SAME arguments") != std::string::npos);
+    REQUIRE_FALSE(s.h.perm_calls.empty());
+    CHECK(s.h.perm_calls.front() == "OutboundRequest:Write");
+    CHECK(s.pending() == 1);
+}
+
+TEST_CASE("outbound replay[pg]: a token without the permission mints no ticket",
+          "[pg][mcp][outbound_replay]") {
+    Supervised s;
+    s.h.perm_result = false;
+    CHECK(s.h.call(kReplay, replay_args()).contains("error"));
+    CHECK(s.pending() == 0);
+    CHECK(s.h.replay_calls == 0);
+}
+
+TEST_CASE(
+    "outbound replay[pg]: an approved replay_outbound_request reaches the service as the MCP actor",
+    "[pg][mcp][outbound_replay]") {
+    Supervised s;
+    s.h.result.state = ob::RequestState::Pending;
+    s.h.result.generation = 3;
+    const auto out = structured_of(s.approved_call(kReplay, replay_args()));
+    CHECK(out["request_id"] == kRequestId);
+    CHECK(out["state"] == "pending");
+    CHECK(out["generation"] == 3);
+    CHECK(out["repeat"] == false);
+    CHECK_FALSE(out.contains("audit_persisted"));
+    CHECK(yuzu::test::schema_violation(s.h.served_tool("replay_outbound_request")["outputSchema"],
+                                       out) == "");
+
+    REQUIRE(s.h.replay_calls == 1);
+    CHECK(s.h.last_replay.id == kRequestId);
+    CHECK(s.h.last_replay.expected_attempt_no == 2);
+    CHECK(s.h.last_replay.preview_token == kPreviewToken);
+    CHECK(s.h.last_replay.note == std::string{kNoteMarker});
+    CHECK(s.h.last_actor.principal == "alice");
+    CHECK(s.h.last_actor.surface == ob::SubmitSurface::Mcp);
+    CHECK(s.h.last_actor.token_id == "tok-1");
+    CHECK(s.h.last_actor.approval_id.has_value());
+    CHECK(s.h.last_actor.attribution.principal_class == "agent");
+    CHECK(s.h.last_actor.attribution.source_ip == "203.0.113.9");
+
+    // The generic audit row names the request and the action, never the note or the token.
+    bool named = false;
+    const auto rows = s.h.audit_rows_of("replay_outbound_request");
+    REQUIRE_FALSE(s.h.audit_rows_of("replay_outbound_request").empty());
+    for (const auto& row : rows) {
+        CHECK(row.find(kNoteMarker) == std::string::npos);
+        CHECK(row.find(kPreviewToken) == std::string::npos);
+        named = named || (row.find(std::string{"request_id="} + kRequestId) != std::string::npos &&
+                          row.find("action=replay") != std::string::npos);
+    }
+    CHECK(named);
+
+    // The ticket was spent: the same call again is refused and the service is not asked again.
+    auto args = replay_args();
+    args["approval_id"] = s.h.last_actor.approval_id.value();
+    CHECK(s.h.call(kReplay, args).contains("error"));
+    CHECK(s.h.replay_calls == 1);
+}
+
+TEST_CASE("outbound replay[pg]: a repeat is success and a lost outcome row is reported",
+          "[pg][mcp][outbound_replay]") {
+    Supervised s;
+    s.h.result.state = ob::RequestState::Pending;
+    s.h.result.generation = 2;
+    s.h.result.repeat = true;
+    s.h.result.audit_persisted = false;
+    const auto out = structured_of(s.approved_call(kReplay, replay_args()));
+    CHECK(out["repeat"] == true);
+    CHECK(out["audit_persisted"] == false);
+    CHECK(yuzu::test::schema_violation(s.h.served_tool(kReplay)["outputSchema"], out) == "");
+}
+
+TEST_CASE("outbound replay[pg]: the stored ticket subject holds neither the note nor the token",
+          "[pg][mcp][outbound_replay]") {
+    Supervised s;
+    const std::string id = s.mint(kReplay, replay_args());
+    REQUIRE_FALSE(id.empty());
+    const auto stored = s.appr->get(id);
+    REQUIRE(stored.has_value());
+    CHECK(stored->scope_expression.rfind("outbound_operator v1", 0) == 0);
+    CHECK(stored->scope_expression.find(kRequestId) != std::string::npos);
+    CHECK(stored->scope_expression.find("action: replay") != std::string::npos);
+    CHECK(stored->scope_expression.find("preview_token: present") != std::string::npos);
+    CHECK(stored->scope_expression.find(kPreviewToken) == std::string::npos);
+    CHECK(stored->scope_expression.find(kNoteMarker) == std::string::npos);
+}
+
+TEST_CASE("outbound replay[pg]: a changed preview token, note or attempt number does not use the "
+          "approval",
+          "[pg][mcp][outbound_replay]") {
+    Supervised s;
+    const std::string id = s.mint(kReplay, replay_args());
+    REQUIRE_FALSE(id.empty());
+    REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+    for (const auto& [key, value] :
+         {std::pair<const char*, json>{"preview_token", "ffffffffffffffffffffffffffffffff"},
+          {"note", "other note"},
+          {"expected_attempt_no", 3},
+          {"id", "0b0c4f60-1111-4222-8333-000000000002"}}) {
+        INFO(key);
+        auto changed = replay_args();
+        changed[key] = value;
+        changed["approval_id"] = id;
+        CHECK(s.h.call(kReplay, changed).contains("error"));
+        CHECK(s.h.replay_calls == 0);
+    }
+    // A resolve call is another tool: the replay's approval does not cover it.
+    json as_resolve = resolve_args("abandon");
+    as_resolve["approval_id"] = id;
+    CHECK(s.h.call(kResolve, as_resolve).contains("error"));
+    CHECK(s.h.resolve_calls == 0);
+}
+
+TEST_CASE("outbound replay[pg]: schema violations mint no ticket", "[pg][mcp][outbound_replay]") {
+    Supervised s;
+    const auto without = [](const char* key) {
+        auto args = replay_args();
+        args.erase(key);
+        return args;
+    };
+    const auto with = [](const char* key, json value) {
+        auto args = replay_args();
+        args[key] = std::move(value);
+        return args;
+    };
+    const std::vector<json> bad{without("preview_token"),
+                                without("expected_attempt_no"),
+                                without("id"),
+                                with("preview_token", "not-hex"),
+                                with("preview_token", ""),
+                                with("preview_token", std::string(65, 'a')),
+                                with("expected_attempt_no", 0),
+                                with("extra", 1),
+                                with("action", "send_again"),
+                                with("confirm_duplicate_risk", true)};
+    for (const auto& args : bad) {
+        INFO(args.dump());
+        CHECK(error_of(s.h.call(kReplay, args))["code"] == kInvalidParams);
+    }
+    CHECK(s.pending() == 0);
+    CHECK(s.h.replay_calls == 0);
+}
+
+TEST_CASE("outbound replay[pg]: every refusal of the service maps to a fixed answer",
+          "[pg][mcp][outbound_replay]") {
+    struct Case {
+        ob::ResolutionError error;
+        std::optional<ob::RequestState> current;
+        std::optional<ob::PreviewRefusal> refusal;
+        int code;
+        int hint_ms; // 0: none
+    };
+    for (const auto& c :
+         {Case{ob::ResolutionError::NotFound, std::nullopt, std::nullopt, kInvalidParams, 0},
+          Case{ob::ResolutionError::WrongState, ob::RequestState::Delivered, std::nullopt,
+               kInvalidParams, 0},
+          Case{ob::ResolutionError::AttemptMismatch, ob::RequestState::Dead, std::nullopt,
+               kInvalidParams, 0},
+          Case{ob::ResolutionError::PreviewStale, ob::RequestState::Dead, std::nullopt,
+               kInvalidParams, 0},
+          Case{ob::ResolutionError::PayloadExpired, ob::RequestState::Dead, std::nullopt,
+               kInvalidParams, 0},
+          Case{ob::ResolutionError::EffectUnknown, ob::RequestState::Dead, std::nullopt,
+               kInvalidParams, 0},
+          Case{ob::ResolutionError::NotReplayable, ob::RequestState::Dead,
+               ob::PreviewRefusal::PackChanged, kInvalidParams, 0},
+          Case{ob::ResolutionError::QueueFull, std::nullopt, std::nullopt, kInternalError, 30000},
+          Case{ob::ResolutionError::Unavailable, std::nullopt, std::nullopt, kInternalError,
+               5000}}) {
+        INFO(std::string{ob::resolution_error_name(c.error)});
+        Supervised s;
+        ob::ResolutionFailure failure{c.error, c.current};
+        failure.refusal = c.refusal;
+        s.h.failure = failure;
+        const auto e = error_of(s.approved_call(kReplay, replay_args()));
+        CHECK(e["code"] == c.code);
+        CHECK(e["message"] == std::string{ob::resolution_error_message(c.error)});
+        const auto& data = e["data"];
+        if (c.hint_ms > 0) {
+            REQUIRE(data.contains("retry_after_ms"));
+            CHECK(data["retry_after_ms"] == c.hint_ms);
+        } else {
+            CHECK((!data.contains("retry_after_ms") || data["retry_after_ms"].is_null() ||
+                   data["retry_after_ms"] == -1));
+        }
+        // A refusal with no fixed remediation (a request that was not found) answers null.
+        if (c.current || c.refusal) {
+            const std::string remediation = data["remediation"].get<std::string>();
+            if (c.current)
+                CHECK(remediation.find(std::string{ob::state_name(*c.current)}) !=
+                      std::string::npos);
+            if (c.refusal)
+                CHECK(remediation.find(std::string{ob::preview_refusal_name(*c.refusal)}) !=
+                      std::string::npos);
+        }
+        CHECK(e.dump().find(kNoteMarker) == std::string::npos);
+        CHECK(e.dump().find(kPreviewToken) == std::string::npos);
+    }
+}
+
+TEST_CASE("outbound replay[pg]: an unknown outcome is an internal error with no retry hint on "
+          "replay, cancel and resolve",
+          "[pg][mcp][outbound_replay][outcome_unknown]") {
+    // The commit of a matched change is not confirmed: waiting does not help, so no retry_after_ms
+    // (null, not 0), and the text says to read the request. Not the plain unavailable answer,
+    // which promises that nothing was changed.
+    const auto check = [](const json& e) {
+        CHECK(e["code"] == kInternalError);
+        CHECK(e["message"] == "it is not known whether the change was made");
+        const auto& data = e["data"];
+        CHECK((!data.contains("retry_after_ms") || data["retry_after_ms"].is_null()));
+        CHECK(data["remediation"] ==
+              "read the request: its state, reason and generation show whether the change was "
+              "made; the same call can then be made again (a supervised MCP token needs a new "
+              "approval for it, because the first call used its ticket), and answers a repeat when "
+              "the change was made and the request has not moved on");
+        CHECK(e.dump().find("nothing was changed") == std::string::npos);
+        CHECK(e.dump().find(kNoteMarker) == std::string::npos);
+    };
+    const ob::ResolutionFailure unknown{ob::ResolutionError::OutcomeUnknown, std::nullopt};
+    {
+        Supervised s;
+        s.h.failure = unknown;
+        check(error_of(s.approved_call(kReplay, replay_args())));
+        bool failure_row = false;
+        for (const auto& row : s.h.audit_rows_of(kReplay))
+            failure_row = failure_row || row.find("reason=outcome_unknown") != std::string::npos;
+        CHECK(failure_row);
+    }
+    {
+        Supervised s;
+        s.h.failure = unknown;
+        check(error_of(s.approved_call(kCancel, cancel_args())));
+    }
+    {
+        Supervised s;
+        s.h.failure = unknown;
+        check(error_of(s.approved_call(kResolve, resolve_args("abandon"))));
+    }
+}
+
+TEST_CASE("outbound replay[pg]: an engine principal is refused after the ticket",
+          "[pg][mcp][outbound_replay]") {
+    Supervised s;
+    s.h.engine = true;
+    CHECK(error_of(s.approved_call(kReplay, replay_args()))["code"] == kPermissionDenied);
+    CHECK(s.h.replay_calls == 0);
+}
+
+TEST_CASE("outbound replay[pg]: unwired closures answer an internal error and change nothing",
+          "[pg][mcp][outbound_replay]") {
+    Supervised s;
+    s.h.wire_closures = false;
+    CHECK(error_of(s.approved_call(kReplay, replay_args()))["code"] == kInternalError);
+    CHECK(s.h.replay_calls == 0);
+}
+
+TEST_CASE("outbound replay[pg]: the permission is checked again by the handler",
+          "[pg][mcp][outbound_replay]") {
+    Supervised s;
+    const std::string id = s.mint(kReplay, replay_args());
+    REQUIRE_FALSE(id.empty());
+    REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+    s.h.perm_result = false; // the grant is gone between the approval and the call
+    auto args = replay_args();
+    args["approval_id"] = id;
+    CHECK(s.h.call(kReplay, args).contains("error"));
+    CHECK(s.h.replay_calls == 0);
+}
+
+TEST_CASE("outbound replay[pg]: a resolve send_again with a preview token binds it in its ticket",
+          "[pg][mcp][outbound_replay]") {
+    Supervised s;
+    auto args = resolve_args("send_again");
+    args["preview_token"] = kPreviewToken;
+    const std::string id = s.mint(kResolve, args);
+    REQUIRE_FALSE(id.empty());
+    REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+    auto other = args;
+    other["preview_token"] = "ffffffffffffffffffffffffffffffff";
+    other["approval_id"] = id;
+    CHECK(s.h.call(kResolve, other).contains("error"));
+    CHECK(s.h.resolve_calls == 0);
+    args["approval_id"] = id;
+    s.h.result.state = ob::RequestState::Pending;
+    (void)structured_of(s.h.call(kResolve, args));
+    REQUIRE(s.h.resolve_calls == 1);
+    CHECK(s.h.last_command.preview_token == std::string{kPreviewToken});
+    CHECK(s.h.last_command.confirm_duplicate_risk);
+}
+
+// ---- the preview: a read that still needs a ticket at the supervised tier -------------------
+
+TEST_CASE(
+    "outbound preview[pg]: the first call mints a ticket and shows nothing, the approved call "
+    "shows the preview",
+    "[pg][mcp][outbound_replay][preview]") {
+    Supervised s;
+    const json args{{"id", kRequestId}};
+    const std::string id = s.mint(kPreview, args);
+    REQUIRE_FALSE(id.empty());
+    // The mint asked the service for nothing and rendered nothing.
+    CHECK(s.h.preview_calls == 0);
+    CHECK(s.pending() == 1);
+    // The ticket's subject names the request and the action, never a rendered value.
+    const auto ticket = s.appr->get_checked(id);
+    REQUIRE(ticket.has_value());
+    REQUIRE(ticket->has_value());
+    CHECK((*ticket)->definition_id == "mcp.preview_outbound_request");
+    CHECK((*ticket)->scope_expression.find("action: preview") != std::string::npos);
+    CHECK((*ticket)->scope_expression.find(kRequestId) != std::string::npos);
+    // The permission was checked before the ticket was minted.
+    REQUIRE_FALSE(s.h.perm_calls.empty());
+    CHECK(s.h.perm_calls.front() == "OutboundRequest:Write");
+    // The same arguments, not approved yet: refused, still nothing rendered.
+    auto pending_args = args;
+    pending_args["approval_id"] = id;
+    CHECK(s.h.call(kPreview, pending_args).contains("error"));
+    CHECK(s.h.preview_calls == 0);
+    // Approved by a second administrator: the call runs once.
+    REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+    const auto reply = s.h.call(kPreview, pending_args);
+    const auto out = structured_of(reply);
+    REQUIRE(s.h.preview_calls == 1);
+    CHECK(s.h.last_preview_id == kRequestId);
+    CHECK(s.h.last_actor.principal == "alice");
+    CHECK(s.h.last_actor.surface == ob::SubmitSurface::Mcp);
+    CHECK(s.h.last_actor.token_id == "tok-1");
+    CHECK(s.h.last_actor.approval_id == id);
+    CHECK(s.h.perm_calls.back() == "OutboundRequest:Write");
+    CHECK(s.h.replay_calls == 0);
+    CHECK(s.h.resolve_calls == 0);
+
+    CHECK(yuzu::test::schema_violation(s.h.served_tool("preview_outbound_request")["outputSchema"],
+                                       out) == "");
+    // The generic MCP audit row of the read is stored (a lost one is reported in the body).
+    REQUIRE_FALSE(s.h.audit_rows_of("preview_outbound_request").empty());
+    CHECK_FALSE(out.contains("audit_persisted"));
+    CHECK(out["request_id"] == kRequestId);
+    CHECK(out["state"] == "dead");
+    CHECK(out["next_generation"] == 2);
+    CHECK(out["guarantee"] == "receiver_dedup");
+    CHECK(out["method"] == "POST");
+    CHECK(out["url"] == "https://vendor.example.com/api/tickets");
+    CHECK(out["content_type"] == "application/json");
+    CHECK(out["body"] == R"({"summary":"[personal]"})");
+    CHECK(out["body_shown"] == true);
+    CHECK(out["masked"] == json::array({"caller"}));
+    CHECK(out["paused"] == false);
+    CHECK(out["preview_token"] == kPreviewToken);
+    REQUIRE(out["headers"].size() == 2);
+    CHECK(out["headers"][1] ==
+          json{{"name", "X-Api-Key"}, {"value", "[credential]"}, {"credential", true}});
+}
+
+TEST_CASE("outbound preview[pg]: an approval covers one request only",
+          "[pg][mcp][outbound_replay][preview]") {
+    Supervised s;
+    const std::string id = s.mint(kPreview, {{"id", kRequestId}});
+    REQUIRE_FALSE(id.empty());
+    REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+    CHECK(s.h.call(kPreview, {{"id", "0b0c4f60-1111-4222-8333-000000000002"}, {"approval_id", id}})
+              .contains("error"));
+    CHECK(s.h.preview_calls == 0);
+}
+
+TEST_CASE("outbound preview[pg]: the credential header never shows a value and the audit row names "
+          "the request only",
+          "[pg][mcp][outbound_replay][preview][negative]") {
+    Supervised s;
+    s.h.preview_result.headers = {{"Authorization", kCredentialMarker, true}};
+    s.h.preview_result.body = "BODY-CONTENT-MARKER";
+    const auto out = structured_of(s.approved_call(kPreview, {{"id", kRequestId}}));
+    CHECK(out["headers"][0]["value"] == "[credential]");
+    CHECK(out.dump().find(kCredentialMarker) == std::string::npos);
+    const auto rows = s.h.audit_rows_of(kPreview);
+    REQUIRE_FALSE(rows.empty());
+    bool named = false;
+    for (const auto& row : rows) {
+        CHECK(row.find("BODY-CONTENT-MARKER") == std::string::npos);
+        CHECK(row.find(kCredentialMarker) == std::string::npos);
+        CHECK(row.find(kPreviewToken) == std::string::npos);
+        named = named || row.find(std::string{"request_id="} + kRequestId) != std::string::npos;
+    }
+    CHECK(named);
+}
+
+TEST_CASE("outbound preview[pg]: bad arguments are invalid params, mint no ticket and the "
+          "service is not asked",
+          "[pg][mcp][outbound_replay][preview]") {
+    // Arguments are checked before the approval gate mints a ticket, as for cancel and resolve;
+    // with no approval manager a supervised call would be refused first.
+    Supervised s;
+    const std::vector<json> bad{json::object(),
+                                json{{"id", 5}},
+                                json{{"id", ""}},
+                                json{{"id", "abc;def"}},
+                                json{{"id", std::string(65, 'a')}},
+                                json{{"id", kRequestId}, {"extra", 1}},
+                                json{{"id", kRequestId}, {"approval_id", ""}},
+                                json{{"id", kRequestId}, {"approval_id", 7}}};
+    for (const auto& args : bad) {
+        INFO(args.dump());
+        CHECK(error_of(s.h.call(kPreview, args))["code"] == kInvalidParams);
+    }
+    CHECK(s.pending() == 0);
+    CHECK(s.h.preview_calls == 0);
+}
+
+TEST_CASE("outbound preview[pg]: every refusal of the service maps to a fixed answer",
+          "[pg][mcp][outbound_replay][preview]") {
+    for (const auto error :
+         {ob::ResolutionError::NotFound, ob::ResolutionError::WrongState,
+          ob::ResolutionError::PayloadExpired, ob::ResolutionError::NotReplayable,
+          ob::ResolutionError::Unavailable}) {
+        INFO(std::string{ob::resolution_error_name(error)});
+        Supervised s;
+        ob::ResolutionFailure failure{error, ob::RequestState::Delivered};
+        if (error == ob::ResolutionError::NotReplayable)
+            failure.refusal = ob::PreviewRefusal::ConnectionRemoved;
+        s.h.failure = failure;
+        const auto e = error_of(s.approved_call(kPreview, {{"id", kRequestId}}));
+        CHECK(e["code"] ==
+              (error == ob::ResolutionError::Unavailable ? kInternalError : kInvalidParams));
+        CHECK(e["message"] == std::string{ob::resolution_error_message(error)});
+        if (error == ob::ResolutionError::NotReplayable)
+            CHECK(e["data"]["remediation"].get<std::string>().find("connection_removed") !=
+                  std::string::npos);
+        if (error == ob::ResolutionError::Unavailable)
+            CHECK(e["data"]["retry_after_ms"] == 5000);
+    }
+}
+
+TEST_CASE("outbound preview[pg]: an engine principal, a missing grant and unwired closures change "
+          "nothing",
+          "[pg][mcp][outbound_replay][preview]") {
+    {
+        Supervised s;
+        s.h.engine = true;
+        CHECK(error_of(s.approved_call(kPreview, {{"id", kRequestId}}))["code"] ==
+              kPermissionDenied);
+        CHECK(s.h.preview_calls == 0);
+    }
+    {
+        // No grant: refused at the gate, before any ticket is minted.
+        Supervised s;
+        s.h.perm_result = false;
+        CHECK(s.h.call(kPreview, {{"id", kRequestId}}).contains("error"));
+        CHECK(s.pending() == 0);
+        CHECK(s.h.preview_calls == 0);
+    }
+    {
+        // The grant is gone between the approval and the call: the handler checks again.
+        Supervised s;
+        const std::string id = s.mint(kPreview, {{"id", kRequestId}});
+        REQUIRE_FALSE(id.empty());
+        REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+        s.h.perm_result = false;
+        CHECK(s.h.call(kPreview, {{"id", kRequestId}, {"approval_id", id}}).contains("error"));
+        CHECK(s.h.preview_calls == 0);
+    }
+    {
+        Supervised s;
+        s.h.wire_closures = false;
+        CHECK(error_of(s.approved_call(kPreview, {{"id", kRequestId}}))["code"] == kInternalError);
+    }
 }
 
 } // namespace outbound_resolution_tools

@@ -181,6 +181,54 @@ changes on upgrade:
   `yuzu_server_outbound_operator_actions_total`.
 - **Two new OpenAPI operations.** The document gains `postOutboundRequestsByIdCancel` and `postOutboundRequestsByIdResolve`, both typed. No existing `operationId` changed, so a generated client only gains two methods.
 
+## Behaviour change: operators can send a dead outbound request again and preview a send (REST and MCP)
+
+Administrators can send a `dead` outbound request again (`POST /api/v1/outbound/requests/{id}/replay`,
+MCP `replay_outbound_request`) and read what the next send would be before they do
+(`GET /api/v1/outbound/requests/{id}/preview`, MCP `preview_outbound_request`). See
+[outbound requests](outbound-requests.md#preview-and-replay) and the
+[operator runbook](../outbound-runbook.md#a-dead-request-is-to-be-sent-again).
+This build is supported in a fresh deployment only, where every writer runs it (see "Deployment contract
+(hard cutover)" in the Forensics section of this page). What it does:
+
+- **Nothing is sent unless an operator calls them.** The routes and tools act only when called, and they use
+  the existing `OutboundRequest:Write` grant: no new securable, role or setting.
+- **A replay needs MFA step-up on a browser session** and a supervised MCP token needs an approval ticket
+  (for the preview as well). It needs no duplicate-risk confirmation, because a `dead` request had no effect
+  in its current generation; it sends with a new idempotency key. Its `effect_unknown` check covers only
+  the attempt of the request's latest claim: if an operator sent the request again earlier, read the
+  earlier attempts in the audit rows and search the vendor before you replay.
+- **A replay on a paused connection waits at most its 24 hour lifetime**, then the request ends
+  `expired`, cannot be replayed and releases its ordering key. The replay is accepted on a paused connection
+  and the answer does not say that the request is held: resume the connection first. A pause after the
+  preview leaves the preview token valid.
+- **The preview masks personal values** with no way to show them, and names the credential header without
+  a value. It needs `OutboundRequest:Write`, not `Read`, because it shows rendered values.
+- **`send_again` accepts an optional `preview_token`**, checked when it is given: a stale token is
+  `409` `preview_stale` and a request that fails a check the preview runs (a deleted connection, a changed
+  pack) is `422` `not_replayable`.
+- **A cancel ends a request only as the call read it.** It matches the state and attempt number it read, so a request that another operator moved on during the call
+  (for example a `dead` head that was replayed meanwhile) answers `409` `wrong_state` and nothing changes.
+  This holds inside one call only: a cancel made after a replay reads a queued request and ends it, and
+  the replay is not sent. Read the request before you cancel it. An operator change that matched nothing is
+  tried once more when a fresh read shows the request is still one the action takes (after the sender's
+  owed row is written, if one is owed), and only while it has the generation first read. The outcome audit row
+  of a change made from a second read can carry `changed_from` and `changed_attempt_no`.
+- **An uncertain commit answers `outcome_unknown`.** When the commit of a cancel, resolve or replay fails
+  after the change matched, the call answers `503` `outcome_unknown` with no `Retry-After` header and a
+  null `retry_after_ms` (over MCP an internal error whose `retry_after_ms` is null), and the audit row is
+  `failure` with `reason=outcome_unknown`. Read the request to see whether the change was made, then repeat
+  the call. A client that retries only on `Retry-After` does not repeat this answer by itself. Every other
+  `503` answer of these actions means that nothing was changed.
+- **A `dead` request's get view lists `replay`** in `accepted_actions` (a keyed one lists `cancel` and
+  `replay`), and a replayed request carries the reason `operator_replayed`. A client that checks these
+  fields should tolerate values it does not know: `accepted_actions`, the reasons and the refusal
+  reasons can gain values, and a generated client with strict enums fails on them.
+- **The counter** `yuzu_server_outbound_operator_actions_total` has the `action` values `replay` and
+  `preview`, and `yuzu_server_outbound_audit_failures_total` counts `outbound.request.replay`.
+- **Two OpenAPI operations** (`getOutboundRequestsByIdPreview` and `postOutboundRequestsByIdReplay`, with
+  the schema `OutboundRequestPreview`).
+
 ## Behaviour change: new `outbound_request_store` schema
 
 The server creates the `outbound_request_store` schema (tables `request` and `attempt`) at its first
@@ -3994,7 +4042,7 @@ the session store it uses to end the account's sessions the same way.
 
 ## ⚠️ Breaking: the OpenAPI document is larger and typed, every operation has an `operationId`, and there is a `/swagger` page
 
-**What changed.** `GET /api/v1/openapi.json` now gives 332 of its 334 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
+**What changed.** `GET /api/v1/openapi.json` now gives 334 of its 336 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
 
 **Who is affected.** Anyone who generates a client from the document (typed return types, renamed methods and a changed security-scheme model can break generated code), anyone who compares or hash-pins the document byte for byte, and any agentic worker that reads `yuzu://openapi` into its context.
 

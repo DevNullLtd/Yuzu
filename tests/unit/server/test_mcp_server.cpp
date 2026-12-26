@@ -45432,6 +45432,13 @@ TEST_CASE("MCP 2405: every served schema compiles and the gated set is fully cov
         {"resolve_outbound_request",
          nlohmann::json::parse(
              R"({"id":"0b0c4f60-1111-4222-8333-000000000001","action":"abandon","expected_attempt_no":1})")},
+        // PR 2.4: replay_outbound_request and preview_outbound_request are OutboundRequest:Write,
+        // gated the same way (the preview is read-only but is not on kApprovalExemptTools).
+        {"replay_outbound_request",
+         nlohmann::json::parse(
+             R"({"id":"0b0c4f60-1111-4222-8333-000000000001","expected_attempt_no":1,"preview_token":"0123456789abcdef0123456789abcdef"})")},
+        {"preview_outbound_request",
+         nlohmann::json::parse(R"({"id":"0b0c4f60-1111-4222-8333-000000000001"})")},
     };
 
     // Tether: the gated set derived from security rows + requires_approval()
@@ -60357,9 +60364,12 @@ TEST_CASE("MCP cancel_execution: the exempt list is closed, in the metric seedin
     CHECK_FALSE(tool_exempt_from_approval("record_execution_rerun"));
     CHECK_FALSE(tool_exempt_from_approval("execute_instruction"));
     // The other two names are the file search job create and cancel (owner ruling 2026-12-11);
-    // the closed list is exactly these three.
+    // the closed list is exactly these three. The outbound request preview and replay are not on
+    // it: both need an approval ticket at the supervised tier.
     CHECK(tool_exempt_from_approval("create_file_search_job"));
     CHECK(tool_exempt_from_approval("cancel_file_search_job"));
+    CHECK_FALSE(tool_exempt_from_approval("preview_outbound_request"));
+    CHECK_FALSE(tool_exempt_from_approval("replay_outbound_request"));
     CHECK(kApprovalExemptTools.size() == 3);
     // The pair itself is still approval-gated for every other tool; only the named tool is exempt.
     CHECK(requires_approval("supervised", "Execution", "Execute"));

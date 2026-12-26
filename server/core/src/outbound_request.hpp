@@ -110,7 +110,8 @@ state_from_name(std::string_view text) noexcept {
 }
 
 /// A state that ends a request. The table has two moves out of them, both from dead: dead ->
-/// pending (replay, a later PR) and dead -> cancelled (the operator release of a keyed head).
+/// pending (the operator replay, PR 2.4) and dead -> cancelled (the operator release of a keyed
+/// head).
 [[nodiscard]] constexpr bool is_terminal(RequestState state) noexcept {
     switch (state) {
     case RequestState::Delivered:
@@ -152,9 +153,9 @@ constexpr std::uint16_t bit(RequestState s) noexcept {
 /// retry_wait -> sending, sending -> delivered/retry_wait/needs_resolution/dead (PR 1.6, 1.7);
 /// pending/retry_wait -> expired (this PR, expire_due); pending/retry_wait -> dead (1.6);
 /// pending/retry_wait -> cancelled (1.9); needs_resolution -> delivered/pending/abandoned (1.9);
-/// dead -> pending (replay, a later PR); dead -> cancelled is the operator release of a keyed head
-/// (2.3; the store allows it only for a request that carries an ordering key). A claimed request
-/// never expires: it finishes its attempt first (sending -> expired is absent on purpose).
+/// dead -> pending (the operator replay, PR 2.4); dead -> cancelled is the operator release of a
+/// keyed head (2.3; the store allows it only for a request that carries an ordering key). A claimed
+/// request never expires: it finishes its attempt first (sending -> expired is absent on purpose).
 inline constexpr TransitionRow kTransitions[] = {
     {RequestState::Pending,
      detail::bit(RequestState::Sending) | detail::bit(RequestState::Expired) |
@@ -217,7 +218,10 @@ enum class RequestError : std::uint8_t {
     NotFound,
     DbError,
     /// The enqueue transaction was sent but whether it committed is not known. The request may
-    /// exist: the caller reads it by its caller key, never resubmits without the same key.
+    /// exist: the caller reads it by its caller key, never resubmits without the same key. An
+    /// operator change (cancel, delivered, send again, abandon, replay) answers it too, when its
+    /// statement matched and the commit then failed: the caller reads the request to see whether
+    /// the change was made.
     OutcomeUnknown,
     kCount,
 };
@@ -474,12 +478,21 @@ inline constexpr std::string_view kReadFailed = "read_failed";
 inline constexpr std::string_view kPaced = "paced";
 inline constexpr std::string_view kClaimLostBeforeIntent = "claim_lost_before_intent";
 inline constexpr std::string_view kClaimLostAfterIntent = "claim_lost_after_intent";
-/// Written by an operator action (PR 1.9), never by the sender.
+/// Written by an operator action (PR 1.9, replay PR 2.4), never by the sender.
 inline constexpr std::string_view kOperatorCancelled = "operator_cancelled";
 inline constexpr std::string_view kOperatorDelivered = "operator_delivered";
 inline constexpr std::string_view kOperatorResend = "operator_resend";
+inline constexpr std::string_view kOperatorReplayed = "operator_replayed";
 inline constexpr std::string_view kOperatorAbandoned = "operator_abandoned";
 } // namespace reason
+
+/// The two attempt results (the `result` text of an attempt row) with which the sender ends an
+/// attempt whose effect on the vendor is unknown. The sender writes them and the resolution
+/// service's check of an earlier attempt reads them, so both use these.
+namespace attempt_result {
+inline constexpr std::string_view kAmbiguous = "ambiguous";
+inline constexpr std::string_view kException = "exception";
+} // namespace attempt_result
 
 /// Longest `external_ref` the store accepts (the column's own bound, in bytes here).
 inline constexpr std::size_t kMaxExternalRefBytes = 256;
