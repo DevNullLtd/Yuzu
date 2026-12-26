@@ -192,10 +192,11 @@ TEST_CASE("keep_mounts: a kept entry holds no super-options but an overlay's, ne
     again.entries = {mount("/a", "overlay"), mount("/", "ext4")};
     again.entries[0].super_options = "rw,lowerdir=/x";
     again.entries[1].super_options = "rw,lowerdir=/x";
-    REQUIRE(keep_mounts(kept, std::move(again), {}, 4));
+    REQUIRE(keep_mounts(kept, std::move(again), {}, 5)); // three points and the two covered overlays
     CHECK(kept.table.entries[0].super_options == "rw,lowerdir=/x");
     CHECK(kept.table.entries[1].super_options.empty()); // `/` is not an overlay: its options are dropped
-    CHECK(kept.table.entries.size() == 3);               // and the bound counts the same mount points
+    CHECK(kept.table.entries.size() == 3);
+    CHECK(kept.table.covered_network == std::vector<std::string>{"/a", "/"});
 }
 
 TEST_CASE("keep_mounts: overlay options past the table's byte budget are dropped, the root overlay's never",
@@ -306,6 +307,38 @@ TEST_CASE("keep_mounts: a covered autofs trigger leaves no covered point and tak
     CHECK(share.table.covered_network.empty());
     REQUIRE(share.table.entries.size() == 1);
     CHECK(share.table.entries[0].fstype == "nfs4");
+}
+
+TEST_CASE("keep_mounts: a covered overlay keeps its mount point, and a layer below it is not local",
+          "[mount_table_read][overlay]") {
+    const std::vector<std::string> at_o{"/o"};
+    const auto overlay = [](const std::string& point) {
+        MountEntry e = mount(point, "overlay");
+        e.super_options = "rw,lowerdir=/var/l,upperdir=/u,workdir=/w";
+        return e;
+    };
+    MountEntry reader = overlay("/r"); // an overlay whose layer is below /o
+    reader.super_options = "rw,lowerdir=/o/lower,upperdir=/u,workdir=/w";
+    const MountKeep not_tmpfs = [](const MountEntry& e) { return e.fstype != "tmpfs"; };
+    for (const char* over : {"ext4", "tmpfs"}) { // the covering entry is kept (replace) or refused (erase)
+        CAPTURE(over);
+        KeptMounts kept;
+        MountTable t;
+        t.entries = {overlay("/o"), mount("/o", over)};
+        REQUIRE(keep_mounts(kept, std::move(t), not_tmpfs, 4));
+        CHECK(kept.table.covered_network == at_o);
+        CHECK(overlay_backing(reader, kept.table) == OverlayBacking::network);
+    }
+    KeptMounts full; // the point counts against the bound
+    MountTable t;
+    t.entries = {overlay("/o"), mount("/o")};
+    CHECK_FALSE(keep_mounts(full, std::move(t), {}, 1));
+
+    KeptMounts share; // a share over an overlay is kept as the point's entry
+    MountTable two;
+    two.entries = {overlay("/o"), mount("/o", "nfs4")};
+    REQUIRE(keep_mounts(share, std::move(two), {}, 1));
+    CHECK(share.table.covered_network.empty());
 }
 
 TEST_CASE("keep_mounts: the covered network points count against the bound on every path", "[mount_table_read]") {

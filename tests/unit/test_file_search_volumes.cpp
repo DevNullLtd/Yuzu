@@ -2023,6 +2023,28 @@ TEST_CASE("file_search volumes: an overlay layer on a local disk mounted over an
 }
 #endif
 
+#if !defined(_WIN32)
+TEST_CASE("file_search volumes: an overlay layer below a mount point where an overlay was covered is not local",
+          "[file_search][file_search_volumes][overlay]") {
+    using fsr::Reason;
+    Mounts m;
+    add_overlay(m, "/", "rw,lowerdir=/mnt/o/lower,upperdir=/u,workdir=/w");
+    m.add("/home", "ext4", "8:2");
+    add_overlay(m, "/mnt/o", kLocalLayers, "0:42");
+    m.add("/mnt/o", "ext4", "8:3");
+    // `/` keeps the covering entry; `/home` refuses it
+    for (const std::string root : {std::string{"/"}, std::string{"/home"}}) {
+        CAPTURE(root);
+        const auto table = read_kept(m, root, Os::linux_os);
+        REQUIRE(table);
+        const VolumePlan p = build_plan(*table, root, Os::linux_os);
+        REQUIRE(p.valid);
+        CHECK(p.units.empty());
+        CHECK(reason_at(p, root) == (root == "/" ? Reason::network_mount : Reason::behind_network_mount));
+    }
+}
+#endif
+
 TEST_CASE("file_search volumes: a named Data root has a row for a refused volume mounted on a firmlinked directory",
           "[file_search][file_search_volumes][firmlinks]") {
     Mounts m = boot_container();

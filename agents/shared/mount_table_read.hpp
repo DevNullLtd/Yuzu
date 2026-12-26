@@ -130,8 +130,8 @@ struct KeptMounts {
 /// THE keep-and-bound rule of a mount-table read, applied to one parsed batch: an entry `keep` accepts (an empty
 /// `keep` accepts all) is kept, the last entry of a mount point replacing an earlier one (an overmount shadows what it
 /// covers, and one `keep` refuses removes the entry it covers), and the malformed-line count is added up. A network or
-/// strict-network entry that is covered by one that is not leaves its mount point in table.covered_network, once; an
-/// autofs trigger leaves none (the mount over it decides by its own type). false
+/// strict-network entry, or an overlay, that is covered by a mount that is not a network one leaves its mount point in
+/// table.covered_network, once; an autofs trigger leaves none (the mount over it decides by its own type). false
 /// when the entries and the covered points together would pass `max_kept`, so a batch of more than `max_kept` DISTINCT
 /// mount points does: the read has then failed, and what `kept` holds is never to be used. Pure: no read, no OS call.
 [[nodiscard]] inline bool keep_mounts(KeptMounts& kept, shared::MountTable batch, const MountKeep& keep,
@@ -145,11 +145,12 @@ struct KeptMounts {
     const auto network_typed = [](const shared::MountEntry& m) {
         return shared::is_network_mount_fstype(m.fstype) || shared::is_strict_network_fstype(m.fstype);
     };
-    // Which covered entries leave their point as evidence: the network types, but for an autofs trigger.
+    // Which covered entries leave their point: the network types (but for an autofs trigger) and overlays, whose
+    // layer list is not kept once covered, so a layer below the point is treated as not local.
     const auto leaves_point = [&network_typed](const shared::MountEntry& m) {
-        return m.fstype != "autofs" && network_typed(m);
+        return m.fstype == "overlay" || (m.fstype != "autofs" && network_typed(m));
     };
-    // Records a covered network mount point, once; false when the bound is full.
+    // Records a covered point, once; false when the bound is full.
     const auto cover = [&kept, max_kept](const std::string& point) {
         if (kept.covered.contains(point))
             return true;
