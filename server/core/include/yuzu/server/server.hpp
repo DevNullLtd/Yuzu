@@ -452,15 +452,19 @@ struct Config {
     std::uint32_t guardian_reconcile_max_per_s{1000};  // --guardian-reconcile-max-per-s
 
     // Account lockout — `/auth-and-authz` skill gap matrix P0 #2, SOC 2
-    // CC6.3. After `auth_lockout_threshold` consecutive failed local-password
-    // attempts the account is locked for `auth_lockout_window_secs`. The
-    // counter resets on a successful login or an admin unlock. Threshold 0
-    // disables the feature. The lock is temporary/auto-expiring so it cannot
-    // be weaponised to permanently DoS a legitimate principal; OIDC and the
+    // CC6.3. Two tiers (#10879): after `auth_lockout_threshold` failed
+    // local-password attempts from one source that source is locked out of the
+    // account, and after `auth_lockout_account_threshold` attempts in all the
+    // account refuses every source it does not recognise, each for
+    // `auth_lockout_window_secs`. A successful login gives back that source's
+    // attempts; an admin unlock clears both tiers. Threshold 0 disables both.
+    // The locks are temporary/auto-expiring so they cannot be weaponised to
+    // permanently DoS a legitimate principal; OIDC and the
     // MFA code-verification path (own per-account budget, see below) are out of
     // scope. See docs/auth-architecture.md.
-    int auth_lockout_threshold{5};     // consecutive failures before lock; 0 disables
-    int auth_lockout_window_secs{900}; // lock duration, default 15 min
+    int auth_lockout_threshold{5};     // consecutive failures per (account, source); 0 disables
+    int auth_lockout_window_secs{900}; // lock duration, both tiers, default 15 min
+    int auth_lockout_account_threshold{100}; // failures per account before unrecognised sources are refused
     // WP03 perf-F1: concurrent PBKDF2 slots one source address may hold on the unauthenticated
     // login lane (/login, recovery code behind a pending token). Keyed on the TCP peer address:
     // behind a proxy/LB/NAT every user shares it, so raise it there. See server-admin.md.

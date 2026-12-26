@@ -9,7 +9,8 @@
 /// site, or the limiter and the PBKDF2 budget would disagree about who a client is. The unit
 /// tests call these same functions, so they exercise the production glue.
 ///
-/// Only the LOGIN bucket and the PBKDF2 budget use the trust-resolved key. The API and probe
+/// The LOGIN bucket, the PBKDF2 budget and the per-source password lockout (its lock, address
+/// recognition and `auth.lockout.*` detail) use the trust-resolved key. The API and probe
 /// buckets use `canonical_peer_key` (the same /64 collapse, no trust logic, no header read) and
 /// every audit `source_ip` is the raw TCP peer (`req.remote_addr`).
 

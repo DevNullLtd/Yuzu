@@ -745,8 +745,9 @@ TEST_CASE("password routes: a wrong current password is lockout-accounted like /
     CHECK(h.has_audit("user.password_change", "denied", "wrong_current"));
     auto st = h.db->lockout_status("fred");
     REQUIRE(st.has_value());
-    CHECK(st->locked);
-    CHECK(h.metrics.counter("yuzu_auth_lockout_applied_total").value() == 1.0);
+    CHECK(st->locked_sources.size() == 1); // this source; the account threshold is far off
+    CHECK(h.metrics.counter("yuzu_auth_lockout_applied_total", {{"scope", "source"}}).value() ==
+          1.0);
 
     // Locked: even the CORRECT current password is refused, with the same
     // wire answer (no lock-state oracle) and PBKDF2 skipped.
@@ -755,7 +756,8 @@ TEST_CASE("password routes: a wrong current password is lockout-accounted like /
     CHECK(locked->status == 403);
     CHECK(error_message_of(*locked) == "current password is incorrect");
     CHECK(h.has_audit("user.password_change", "denied", "account_locked"));
-    CHECK(h.metrics.counter("yuzu_auth_lockout_blocked_total").value() == 1.0);
+    CHECK(h.metrics.counter("yuzu_auth_lockout_blocked_total", {{"scope", "source"}}).value() ==
+          1.0);
     CHECK(h.stored_hash("fred") == before);
 
     // An admin unlock (lockout cleared) lets the right password through, and
@@ -765,7 +767,8 @@ TEST_CASE("password routes: a wrong current password is lockout-accounted like /
     auto ok = h.change(kOld, kNew);
     REQUIRE(ok);
     CHECK(ok->status == 200);
-    CHECK(h.db->lockout_status("fred")->failed_count == 0);
+    // The success gives back its own source's attempt only; the slip made elsewhere stays.
+    CHECK(h.db->lockout_status("fred")->failed_count == 1);
 }
 
 TEST_CASE("password routes: a store fault or mid-verify credential change is a 503, never a strike",
@@ -1272,6 +1275,70 @@ TEST_CASE("password routes: self change for an account with no row answers wrong
     CHECK(h.has_audit("user.password_change", "denied", "wrong_current"));
 }
 
+TEST_CASE("password routes: self change keeps only the source making it recognised",
+          "[pg][rest][password][lockout]") {
+    PasswordRoutesHarness h(/*lockout_threshold=*/3);
+    h.wire();
+    h.seed("alice", kOld, Role::admin);
+    auto mine = h.auth_mgr.authenticate("alice", kOld);
+    REQUIRE(mine.has_value());
+    REQUIRE(h.db->mark_source_known("alice", "elsewhere", h.db->get_user("alice")->hash_hex)
+                .has_value());
+    for (int i = 0; i < 3; ++i)
+        REQUIRE(h.db->reserve_password_attempt("alice", "guesser", {3, 100, 3600}).has_value());
+
+    h.sink.peer_addr = "198.51.100.9";
+    auto res = h.change_with_cookie(*mine, kOld, kNew);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+
+    yuzu::server::pg::PgConn c{PQconnectdb(h.db.dsn().c_str())};
+    yuzu::server::pg::PgResult r{PQexec(
+        c.get(), "SELECT string_agg(source || ':' || failed_count || ':' || "
+                 "(known_at IS NOT NULL)::text, ',') FROM auth.login_source_attempts")};
+    REQUIRE(r.ok());
+    CHECK(std::string(PQgetvalue(r.get(), 0, 0)) == "198.51.100.9:0:true");
+    // Under an account lock the source that made the change is still admitted.
+    REQUIRE(h.db->reserve_password_attempt("alice", "stranger", {1, 1, 3600}).has_value());
+    CHECK(h.db->reserve_password_attempt("alice", "198.51.100.9", {1, 1, 3600})->reserved);
+}
+
+TEST_CASE("password routes: a self change never recognises unattributed and keeps one source",
+          "[pg][rest][password][lockout]") {
+    PasswordRoutesHarness h;
+    h.wire();
+    h.seed("alice", kOld, Role::admin);
+    auto rows = [&](const char* where) {
+        yuzu::server::pg::PgConn c{PQconnectdb(h.db.dsn().c_str())};
+        const std::string sql =
+            std::string("SELECT count(*) FROM auth.login_source_attempts WHERE ") + where;
+        yuzu::server::pg::PgResult r{PQexec(c.get(), sql.c_str())};
+        REQUIRE(r.ok());
+        return std::string(PQgetvalue(r.get(), 0, 0));
+    };
+    auto change = [&](const std::string& keep) {
+        CredentialChangeRequest req;
+        req.kind = CredentialChangeRequest::Kind::kSelf;
+        req.username = "alice";
+        req.expected_current_hash_hex = h.db->get_user("alice")->hash_hex;
+        req.new_salt_hex = "ab";
+        req.new_hash_hex = "cd" + keep;
+        req.keep_source = keep;
+        req.audit_template.principal = "alice";
+        REQUIRE(h.auth_mgr.commit_password_change(req).result == CredentialChangeResult::kOk);
+    };
+    change("unattributed");
+    CHECK(rows("TRUE") == "0");
+    for (int i = 0; i < 16; ++i)
+        REQUIRE(h.db->mark_source_known("alice", "k" + std::to_string(i),
+                                        h.db->get_user("alice")->hash_hex)
+                    .has_value());
+    // The self change forgets the other 16 and keeps the one making it.
+    change("198.51.100.9");
+    CHECK(rows("TRUE") == "1");
+    CHECK(rows("source = '198.51.100.9' AND known_at IS NOT NULL") == "1");
+}
+
 TEST_CASE("password routes: under sso-only a DISARMED break-glass session cannot guess or lock",
           "[pg][rest][password][lockout]") {
     // #5342 Gate 7 (C8): the self route runs /login's sso-only gate. Arm,
@@ -1360,6 +1427,32 @@ TEST_CASE("password routes: admin reset succeeds, revokes the target's sessions,
     h.check_every_row_names("root");
     CHECK(h.changes("admin", "ok") == 1.0);
     h.check_never_echoed(*res, kNew);
+}
+
+TEST_CASE("password routes: admin reset forgets every source address, and one locked address "
+          "alone counts as a lockout cleared",
+          "[pg][rest][password][lockout]") {
+    yuzu::test::ApiTokenStorePg tokens;
+    PasswordRoutesHarness h;
+    h.token_store = tokens.get();
+    h.wire();
+    h.as_admin();
+    h.seed("lena", kOld, Role::user);
+    REQUIRE(h.db->mark_source_known("lena", "home", h.db->get_user("lena")->hash_hex)
+                .has_value());
+    for (int i = 0; i < 3; ++i)
+        REQUIRE(h.db->reserve_password_attempt("lena", "A", {3, 100, 3600}).has_value());
+    REQUIRE_FALSE(h.db->lockout_status("lena")->locked);
+
+    auto res = h.reset("lena", kNew);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    CHECK(data_of(*res)["lockout_cleared"] == true);
+    CHECK(h.db->lockout_status("lena")->locked_sources.empty());
+    // With the account at its threshold, the formerly recognised address is refused like any
+    // other.
+    REQUIRE(h.db->reserve_password_attempt("lena", "B", {1, 1, 3600}).has_value());
+    CHECK_FALSE(h.db->reserve_password_attempt("lena", "home", {1, 1, 3600})->reserved);
 }
 
 TEST_CASE("password routes: admin reset of a never-locked account reports lockout_cleared:false "
