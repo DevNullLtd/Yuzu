@@ -26,6 +26,7 @@
 #include <fs_read.hpp>
 #include <macos_console_user.hpp>
 
+#include <yuzu/agent/confined_fs_rules.hpp>
 #include <yuzu/agent/subprocess_runner.hpp>
 #include <yuzu/agent/win_cert_store_delete.hpp>
 
@@ -296,6 +297,22 @@ inline constexpr Answer kDeadlineExceeded{"refused", "deadline_exceeded"};
     return ops.unlink_unchanged(dir, name, *read.stamp);
 }
 
+/// What the outcome of agent-core's confined unlink means. Removed is `ok`. An entry that was captured and put back (larger
+/// than the file read, or not the file stamped) and a name that is gone are `place_changed`. An entry set aside and not put
+/// back is `capture_orphaned`, the one answer that says the directory was changed; any other error is `delete_failed`.
+[[nodiscard]] inline Answer unlink_answer(const ::yuzu::agent::confined_fs::UnlinkOutcome& out) {
+    namespace cfs = ::yuzu::agent::confined_fs;
+    if (out.status == cfs::EntryStatus::Deleted)
+        return kDeleted;
+    if (out.status == cfs::EntryStatus::Skipped)
+        return kPlaceChanged;
+    if (out.reason == cfs::Reason::CaptureOrphaned)
+        return {"failed", "capture_orphaned"};
+    if (out.os_error == ENOENT)
+        return kPlaceChanged;
+    return {"failed", "delete_failed"};
+}
+
 #ifndef _WIN32
 // ---- the unlink: the file the read stamped, under a directory held open ----
 
@@ -325,18 +342,10 @@ inline constexpr Answer kDeadlineExceeded{"refused", "deadline_exceeded"};
         return kPlaceChanged;
 
     const cfs::UnlinkOutcome out = cfs::unlink_at(dir_fd, name, cfs::UnlinkKind::File, expect.size);
-    if (out.status == cfs::EntryStatus::Deleted)
-        return kDeleted;
-    if (out.status == cfs::EntryStatus::Skipped) // the file is larger than the one read: it was put back
-        return kPlaceChanged;
-    if (out.reason == cfs::Reason::CaptureOrphaned) {
-        spdlog::warn("certificates delete: the file was set aside by the unlink and could not be put back (errno {})", out.os_error);
-        return {"failed", "capture_orphaned"};
-    }
-    if (out.os_error == ENOENT)
-        return kPlaceChanged;
-    spdlog::warn("certificates delete: the unlink failed (errno {})", out.os_error);
-    return {"failed", "delete_failed"};
+    const Answer answer = unlink_answer(out);
+    if (answer.status == "failed")
+        spdlog::warn("certificates delete: the unlink did not complete ({}, errno {})", answer.reason, out.os_error);
+    return answer;
 }
 #endif // !_WIN32
 

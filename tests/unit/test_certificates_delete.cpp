@@ -39,9 +39,11 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace cd = yuzu::certificates_discover;
@@ -614,6 +616,33 @@ TEST_CASE("delete_file_object carries the answer of the unlink", "[certificates_
     CHECK(w.unlinks.size() == 1);
 }
 
+TEST_CASE("unlink_answer maps every outcome of the confined unlink", "[certificates_delete][unlink_answer]") {
+    namespace cfs = yuzu::agent::confined_fs;
+    using St = cfs::EntryStatus;
+    using Re = cfs::Reason;
+    struct Case {
+        const char* what;
+        cfs::UnlinkOutcome out;
+        std::string_view status, reason;
+    };
+    const std::vector<Case> cases = {
+        {"removed", {St::Deleted, Re::None, 0, 10}, "ok", ""},
+        {"put back: larger than the file read", {St::Skipped, Re::ByteCap, 0, 0}, "refused", "place_changed"},
+        {"put back: not the file stamped", {St::Skipped, Re::StampMismatch, 0, 0}, "refused", "place_changed"},
+        {"set aside and not put back", {St::Failed, Re::CaptureOrphaned, EEXIST, 0}, "failed", "capture_orphaned"},
+        {"set aside and not put back, no errno", {St::Failed, Re::CaptureOrphaned, 0, 0}, "failed", "capture_orphaned"},
+        {"the name is gone", {St::Failed, Re::OsError, ENOENT, 0}, "refused", "place_changed"},
+        {"any other error", {St::Failed, Re::OsError, EACCES, 0}, "failed", "delete_failed"},
+        {"a name the primitive refuses", {St::Failed, Re::InvalidName, 0, 0}, "failed", "delete_failed"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        const auto answer = cx::unlink_answer(c.out);
+        CHECK(answer.status == c.status);
+        CHECK(answer.reason == c.reason);
+    }
+}
+
 // ---- the System keychain and a Windows system store ----
 
 namespace {
@@ -1076,6 +1105,108 @@ TEST_CASE("linux_delete_targets keeps exactly the trust roots of the plan, each 
     auto again = cx::linux_delete_targets(plan_of(), stopped.ops());
     CHECK(again.front().act(file_item(id_of(kReal), stopped.path), [] { return true; }).reason == "deadline_exceeded");
     CHECK(stopped.unlinks.empty());
+}
+
+TEST_CASE("every reason an answer carries is in kDeleteReasons, and every reason in it is carried", "[certificates_delete][run]") {
+    namespace cfs = yuzu::agent::confined_fs;
+    namespace win = ya::win;
+    std::set<std::string> carried; // owned: a run_delete result's reason dies with the result
+    const auto note = [&](std::string_view status, std::string_view reason) {
+        if (status != "ok")
+            carried.emplace(reason);
+    };
+    const auto note_answer = [&](const cx::Answer& a) { note(a.status, a.reason); };
+
+    // what the file act answers by itself
+    for (const cx::Answer& a : {cx::kMultipleObjects, cx::kOtherContent, cx::kPlaceUnreadable, cx::kPlaceChanged, cx::kDeadlineExceeded})
+        note_answer(a);
+    // the unlink, the store delete and the keychain delete
+    using St = cfs::EntryStatus;
+    for (const cfs::UnlinkOutcome& o : {cfs::UnlinkOutcome{St::Skipped, cfs::Reason::ByteCap, 0, 0},
+                                        cfs::UnlinkOutcome{St::Failed, cfs::Reason::CaptureOrphaned, 0, 0},
+                                        cfs::UnlinkOutcome{St::Failed, cfs::Reason::OsError, EACCES, 0}})
+        note_answer(cx::unlink_answer(o));
+    for (const auto status : {ya::BoundedStatus::TimedOut, ya::BoundedStatus::Busy, ya::BoundedStatus::Completed}) {
+        for (const std::uint32_t open_error : {0u, win::kStoreAbsentError, win::kStoreNameRefusedError, 5u}) {
+            for (const bool found : {false, true}) {
+                win::CertStoreDelete r;
+                r.status = status;
+                r.open_error = open_error;
+                r.found = found;
+                note_answer(cx::store_delete_answer(r));
+            }
+        }
+    }
+    using H = cx::CommandEnd::How;
+    for (const auto& [end, present] : std::vector<std::pair<cx::CommandEnd, std::optional<bool>>>{
+             {{H::exited, 0}, true}, {{H::exited, 0}, std::nullopt}, {{H::exited, 1}, std::nullopt}, {{H::uncertain, -1}, std::nullopt}}) {
+        Keychain k;
+        k.end = end;
+        k.present = present;
+        note_answer(cx::delete_keychain_item(keychain_item_of(kReal), k.ops()));
+    }
+    {
+        cd::Item whole_less = keychain_item_of(kReal);
+        whole_less.der_len = 0;
+        Keychain k;
+        note_answer(cx::delete_keychain_item(std::move(whole_less), k.ops()));
+    }
+    // what run_delete answers by itself
+    const std::string other = std::string(32, '1');
+    ChunkSpec gapped = spec_of({}, true);
+    gapped.gaps.push_back({sc::CoverageState::partial, "unreadable_file"});
+    const auto note_call = [&](const Call& c) { note(c.result.status, c.result.reason); };
+    note_call(run_call("not hex", one_item(), cx::kDeleted));
+    note_call(run_call(other, one_item(), cx::kDeleted));
+    note_call(run_call(other, {std::move(gapped)}, cx::kDeleted));
+    note_call(run_call(kOneOcc, one_item(), cx::kDeleted, {}, false));
+    {
+        Call c; // an item of another kind
+        cx::DeleteEnv env;
+        env.make_targets = [&] {
+            Script s;
+            s.chunks = one_item();
+            auto t = s.target("only");
+            t.source.read = [read = t.source.read](const std::string& position, std::size_t items, std::size_t bytes) {
+                cd::Chunk chunk = read(position, items, bytes);
+                for (auto& it : chunk.items)
+                    it.kind = sc::Kind::crl;
+                return chunk;
+            };
+            t.act = [](const cd::Item&, const std::function<bool()>&) { return cx::kDeleted; };
+            std::vector<cx::DeleteTarget> v;
+            v.push_back(std::move(t));
+            return v;
+        };
+        const auto result = cx::run_delete(request_of(kOneOcc), env, [&](std::string_view) {});
+        note(result.status, result.reason);
+    }
+    {
+        int asks = 0; // the stop is asked right before the act
+        cx::DeleteEnv env;
+        env.make_targets = [&] {
+            Script s;
+            s.chunks = one_item();
+            std::vector<cx::DeleteTarget> v;
+            v.push_back(s.target("only"));
+            v.back().act = [](const cd::Item&, const std::function<bool()>&) { return cx::kDeleted; };
+            return v;
+        };
+        env.stop = [&] { return ++asks > 2; };
+        const auto result = cx::run_delete(request_of(kOneOcc), env, [&](std::string_view) {});
+        note(result.status, result.reason);
+    }
+
+    const std::set<std::string> vocabulary(cx::kDeleteReasons.begin(), cx::kDeleteReasons.end());
+    CHECK(vocabulary.size() == cx::kDeleteReasons.size()); // no reason listed twice
+    for (const std::string& reason : carried) {
+        INFO("an answer carries " << reason);
+        CHECK(vocabulary.contains(reason));
+    }
+    for (const std::string& reason : vocabulary) {
+        INFO("the vocabulary lists " << reason);
+        CHECK(carried.contains(reason));
+    }
 }
 
 #ifndef _WIN32
