@@ -271,7 +271,7 @@ namespace detail {
         return std::nullopt;
     const json j = json::parse(text, nullptr, false);
     if (!j.is_object() || j.size() != 4 || !j.contains("v") || !j["v"].is_number_integer() ||
-        j["v"].get<int>() != kDayRecordVersion)
+        j["v"] != kDayRecordVersion)
         return std::nullopt;
     const auto count_ok = [&j](const char* field, std::size_t max) {
         return j.contains(field) && j[field].is_object() && j[field].size() <= max;
@@ -347,7 +347,7 @@ struct Wanted {
 [[nodiscard]] inline std::optional<Wanted> wanted_from_json(std::string_view text) {
     const auto j = nlohmann::json::parse(text, nullptr, false);
     if (!j.is_object() || j.size() != 2 || !j.contains("v") || !j["v"].is_number_integer() ||
-        j["v"].get<int>() != 1 || !j.contains("since") || !j["since"].is_number_integer())
+        j["v"] != 1 || !j.contains("since") || !j["since"].is_number_integer())
         return std::nullopt;
     const auto since = j["since"].get<std::int64_t>();
     if (since < 0 || since > kMaxStoredTime)

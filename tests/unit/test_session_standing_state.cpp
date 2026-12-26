@@ -194,7 +194,9 @@ TEST_CASE("day record: strict JSON, each malformed form unreadable, over the byt
              "{\"v\":1,\"ms\":{},\"gaps\":{\"made_up\":1},\"open\":{}}",
              "{\"v\":1,\"ms\":{},\"gaps\":{},\"open\":{\"x\":1}}",
              "{\"v\":1,\"ms\":{},\"gaps\":{},\"open\":{\"007\":1}}",
-             "{\"v\":1,\"ms\":{},\"gaps\":{},\"open\":{\"3\":-1}}"})
+             "{\"v\":1,\"ms\":{},\"gaps\":{},\"open\":{\"3\":-1}}",
+             // 2^32 + 1 is not version 1, whatever an int narrowing would make of it
+             "{\"v\":4294967297,\"ms\":{},\"gaps\":{},\"open\":{}}"})
         CHECK_FALSE(standing::day_record_from_json(bad));
 
     // Over the byte cap, though every value is fine.
@@ -268,7 +270,8 @@ TEST_CASE("switch record: strict JSON", "[session_bridge][standing]") {
     for (const std::string bad : {"", "{}", "[]", "{\"v\":2,\"since\":1}", "{\"v\":1}",
                                   "{\"v\":1,\"since\":-1}", "{\"v\":1,\"since\":\"1\"}",
                                   "{\"v\":1,\"since\":1,\"x\":1}",
-                                  "{\"v\":1,\"since\":253402300800}"})
+                                  "{\"v\":1,\"since\":253402300800}",
+                                  "{\"v\":4294967297,\"since\":1}"})
         CHECK_FALSE(standing::wanted_from_json(bad));
 }
 
