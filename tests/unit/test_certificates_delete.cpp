@@ -701,6 +701,185 @@ TEST_CASE("store_delete_answer maps every shape of the store delete", "[certific
     }
 }
 
+// ---- run_delete: one call, one trailer ----
+
+namespace {
+
+/// One call of run_delete over one scripted source holding `kId` in "store", and what it did.
+struct Call {
+    std::vector<std::string> rows;
+    cd::SliceResult result;
+    int makes = 0;
+    int acts = 0;
+    std::optional<cd::Item> acted_on;
+};
+
+cx::Request request_of(const std::string& occurrence) {
+    return cx::parse_delete_request([&](std::string_view name) { return name == "occurrence" ? occurrence : std::string(); });
+}
+
+/// `source`: the chunks the one target reads; `answer`: what its act says; `busy`: the admission's reason.
+Call run_call(const std::string& occurrence, std::vector<ChunkSpec> source, cx::Answer answer, std::string_view busy = {},
+              bool with_act = true) {
+    Call c;
+    cx::DeleteEnv env;
+    env.busy_reason = [busy] { return busy; };
+    env.make_targets = [&] {
+        ++c.makes;
+        Script s;
+        s.chunks = std::move(source);
+        std::vector<cx::DeleteTarget> targets;
+        targets.push_back(s.target("only"));
+        if (with_act)
+            targets.back().act = [&c, answer](const cd::Item& item, const std::function<bool()>&) {
+                ++c.acts;
+                cd::Item copy = item_of(item.id, item.occ.store_or_path, 0);
+                c.acted_on = std::move(copy);
+                return answer;
+            };
+        return targets;
+    };
+    c.result = cx::run_delete(request_of(occurrence), env, [&](std::string_view row) { c.rows.emplace_back(row); });
+    return c;
+}
+
+const std::string kOneOcc = occ_of(item_of(kId, "store", 0));
+
+std::vector<ChunkSpec> one_item() {
+    return {spec_of({{kId, "store", 0}}, true)};
+}
+
+} // namespace
+
+TEST_CASE("run_delete answers ok with one trailer when the act removed the occurrence", "[certificates_delete][run]") {
+    const Call c = run_call(kOneOcc, one_item(), cx::kDeleted);
+    REQUIRE(c.rows.size() == 1);
+    CHECK(c.rows.front() == "delete|ok|-|seq=0|q=" + kOneOcc.substr(0, 8) + "|as_of=-|coverage=complete|gaps=0|not_attempted=0");
+    CHECK(c.result.exit_code == 0);
+    CHECK(c.result.status == "ok");
+    CHECK(c.acts == 1);
+    REQUIRE(c.acted_on.has_value());
+    CHECK(c.acted_on->id == kId);
+}
+
+TEST_CASE("run_delete exits non-zero for every answer but ok", "[certificates_delete][run]") {
+    for (const cx::Answer a : {cx::Answer{"refused", "other_content"}, cx::Answer{"failed", "delete_failed"},
+                               cx::Answer{"failed", "delete_unverified"}, cx::Answer{"refused", "place_changed"}}) {
+        INFO(a.status << " " << a.reason);
+        const Call c = run_call(kOneOcc, one_item(), a);
+        REQUIRE(c.rows.size() == 1);
+        CHECK(c.rows.front().starts_with(std::string("delete|") + std::string(a.status) + "|" + std::string(a.reason) + "|"));
+        CHECK(c.result.exit_code == 1);
+        CHECK(c.result.status == a.status);
+        CHECK(c.result.reason == a.reason);
+    }
+}
+
+TEST_CASE("run_delete is admitted before the request is read and builds no target for a busy call", "[certificates_delete][run]") {
+    for (const char* why : {"action_in_progress", "device_busy"}) {
+        INFO(why);
+        const Call c = run_call("not an occurrence", one_item(), cx::kDeleted, why); // a bad request and a busy call: busy
+        REQUIRE(c.rows.size() == 1);
+        CHECK(c.rows.front() == std::string("delete|busy|") + why + "|seq=0|q=00000000|as_of=-|coverage=partial|gaps=0|not_attempted=0");
+        CHECK(c.result.exit_code == 1);
+        CHECK(c.makes == 0);
+        CHECK(c.acts == 0);
+    }
+}
+
+TEST_CASE("run_delete refuses a bad occurrence before it builds any target", "[certificates_delete][run]") {
+    for (const std::string& bad : {std::string(), std::string(31, 'a'), std::string(32, 'A')}) {
+        const Call c = run_call(bad, one_item(), cx::kDeleted);
+        REQUIRE(c.rows.size() == 1);
+        CHECK(c.rows.front() == "delete|invalid|bad_occurrence|seq=0|q=00000000|as_of=-|coverage=partial|gaps=0|not_attempted=0");
+        CHECK(c.result.exit_code == 1);
+        CHECK(c.makes == 0);
+    }
+}
+
+TEST_CASE("run_delete says whether an occurrence that is not there was looked for in whole sources", "[certificates_delete][run]") {
+    const std::string other = std::string(32, '1');
+    {
+        INFO("every source read to its end");
+        const Call c = run_call(other, one_item(), cx::kDeleted);
+        REQUIRE(c.rows.size() == 1);
+        CHECK(c.rows.front() == "delete|refused|no_deletable_occurrence|seq=0|q=11111111|as_of=-|coverage=complete|gaps=0|not_attempted=0");
+        CHECK(c.acts == 0);
+    }
+    {
+        INFO("a source that did not answer");
+        ChunkSpec down;
+        down.ok = false;
+        down.failure = {sc::CoverageState::inaccessible, "permission_denied"};
+        const Call c = run_call(other, {down}, cx::kDeleted);
+        REQUIRE(c.rows.size() == 1);
+        CHECK(c.rows.front() == "delete|refused|lookup_incomplete|seq=0|q=11111111|as_of=-|coverage=partial|gaps=1|not_attempted=0");
+        CHECK(c.result.exit_code == 1);
+        CHECK(c.acts == 0);
+    }
+}
+
+TEST_CASE("run_delete refuses an item that is not a certificate, and a place with nothing to act with", "[certificates_delete][run]") {
+    {
+        INFO("an item of another kind");
+        // the scripted source builds x509 items; the kind check is on the item the lookup returns
+        Call c;
+        cx::DeleteEnv env;
+        env.make_targets = [&] {
+            Script s;
+            s.chunks = one_item();
+            auto t = s.target("only");
+            t.source.read = [read = t.source.read](const std::string& position, std::size_t items, std::size_t bytes) {
+                cd::Chunk chunk = read(position, items, bytes);
+                for (auto& it : chunk.items)
+                    it.kind = sc::Kind::crl;
+                return chunk;
+            };
+            t.act = [&c](const cd::Item&, const std::function<bool()>&) {
+                ++c.acts;
+                return cx::kDeleted;
+            };
+            std::vector<cx::DeleteTarget> v;
+            v.push_back(std::move(t));
+            return v;
+        };
+        c.result = cx::run_delete(request_of(kOneOcc), env, [&](std::string_view row) { c.rows.emplace_back(row); });
+        REQUIRE(c.rows.size() == 1);
+        CHECK(c.rows.front().starts_with("delete|refused|not_a_certificate|"));
+        CHECK(c.acts == 0);
+    }
+    {
+        INFO("a target with no act");
+        const Call c = run_call(kOneOcc, one_item(), cx::kDeleted, {}, false);
+        REQUIRE(c.rows.size() == 1);
+        CHECK(c.rows.front().starts_with("delete|refused|no_deletable_occurrence|"));
+    }
+}
+
+TEST_CASE("run_delete asks the stop once more right before the act", "[certificates_delete][run]") {
+    int asks = 0;
+    cx::DeleteEnv env;
+    int acts = 0;
+    env.make_targets = [&] {
+        Script s;
+        s.chunks = one_item();
+        std::vector<cx::DeleteTarget> v;
+        v.push_back(s.target("only"));
+        v.back().act = [&acts](const cd::Item&, const std::function<bool()>&) {
+            ++acts;
+            return cx::kDeleted;
+        };
+        return v;
+    };
+    env.stop = [&] { return ++asks > 2; }; // the lookup asks twice (before the source, before its read); the third ask is the last look
+    std::vector<std::string> rows;
+    const auto result = cx::run_delete(request_of(kOneOcc), env, [&](std::string_view row) { rows.emplace_back(row); });
+    REQUIRE(rows.size() == 1);
+    CHECK(rows.front().starts_with("delete|refused|deadline_exceeded|"));
+    CHECK(result.exit_code == 1);
+    CHECK(acts == 0);
+}
+
 #ifndef _WIN32
 // ---- the real unlink, over a TempDir ----
 

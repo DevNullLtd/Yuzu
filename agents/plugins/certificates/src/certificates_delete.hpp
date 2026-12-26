@@ -411,4 +411,54 @@ struct KeychainOps {
     return r.enum_error != 0 ? Answer{"failed", "delete_failed"} : kPlaceChanged;
 }
 
+// ---- the action: admission, the request, the lookup, one act, one trailer ----
+
+struct DeleteEnv {
+    /// The governor's admission (slot first, then the device load): the `busy` reason, or empty when the call may run.
+    std::function<std::string_view()> busy_reason;
+    /// The places `delete` may act on, built after the call was admitted and the request was read.
+    std::function<std::vector<DeleteTarget>()> make_targets;
+    std::function<bool()> stop;
+};
+
+/// One call of `delete`. Admission comes first (a refused call reads and builds nothing), then the request, the lookup of
+/// the occurrence in this call, the kind check, the stop, and the one act of the target that holds the occurrence. Every
+/// call writes exactly one row, the trailer, whose status is the answer: `ok` (the occurrence was removed, exit 0),
+/// `refused`, `failed`, `invalid` or `busy` (exit 1). Its counts say whether the places read before the occurrence was
+/// found, or before the lookup ended, were all read to their end.
+[[nodiscard]] inline cd::SliceResult run_delete(const Request& req, const DeleteEnv& env, const cd::RowWriter& write) {
+    cd::SliceResult out;
+    const std::string q8 = req.invalid.empty() ? req.occurrence.substr(0, 8) : std::string(8, '0');
+    const auto finish = [&](std::string_view status, std::string_view reason, const sc::TrailerCounts& counts = {}) {
+        write(sc::trailer_row("delete", status, reason, 0, q8, std::nullopt, counts));
+        out.status = std::string(status);
+        out.reason = std::string(reason);
+        out.exit_code = status == kDeleted.status ? 0 : 1;
+        return out;
+    };
+
+    if (env.busy_reason) {
+        if (const std::string_view why = env.busy_reason(); !why.empty())
+            return finish("busy", why);
+    }
+    if (!req.invalid.empty())
+        return finish("invalid", req.invalid);
+
+    const std::vector<DeleteTarget> targets = env.make_targets();
+    const Lookup found = find_occurrence(targets, req.occurrence, env.stop);
+    const sc::TrailerCounts counts{found.whole, found.incomplete_sources, 0};
+    out.slice_gap = !found.whole;
+    if (!found.item)
+        return finish("refused", found.whole ? "no_deletable_occurrence" : "lookup_incomplete", counts);
+    if (found.item->kind != sc::Kind::x509)
+        return finish("refused", "not_a_certificate", counts);
+    const DeleteTarget& target = targets[found.target];
+    if (!target.act)
+        return finish("refused", "no_deletable_occurrence", counts);
+    if (env.stop && env.stop()) // the last look at the clock before the one act
+        return finish(kDeadlineExceeded.status, kDeadlineExceeded.reason, counts);
+    const Answer answer = target.act(*found.item, env.stop);
+    return finish(answer.status, answer.reason, counts);
+}
+
 } // namespace yuzu::certificates_delete
