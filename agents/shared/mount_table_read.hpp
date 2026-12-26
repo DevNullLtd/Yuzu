@@ -32,6 +32,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -122,13 +123,16 @@ template <typename Take>
 struct KeptMounts {
     shared::MountTable table;
     std::unordered_map<std::string, std::size_t> at; // mount point -> its index in table.entries
+    std::unordered_set<std::string> covered;         // the points of table.covered_network
     std::size_t overlay_bytes{0};                    // options kept for overlays other than the root's
 };
 
 /// THE keep-and-bound rule of a mount-table read, applied to one parsed batch: an entry `keep` accepts (an empty
 /// `keep` accepts all) is kept, the last entry of a mount point replacing an earlier one (an overmount shadows what it
-/// covers, and one `keep` refuses removes the entry it covers), and the malformed-line count is added up. false when the batch would make more than `max_kept` DISTINCT
-/// mount points: the read has then failed, and what `kept` holds is never to be used. Pure: no read, no OS call.
+/// covers, and one `keep` refuses removes the entry it covers), and the malformed-line count is added up. A network or
+/// strict-network entry that is covered by one that is not leaves its mount point in table.covered_network, once. false
+/// when the entries and the covered points together would pass `max_kept`, so a batch of more than `max_kept` DISTINCT
+/// mount points does: the read has then failed, and what `kept` holds is never to be used. Pure: no read, no OS call.
 [[nodiscard]] inline bool keep_mounts(KeptMounts& kept, shared::MountTable batch, const MountKeep& keep,
                                       std::size_t max_kept) {
     kept.table.malformed += batch.malformed;
@@ -137,18 +141,34 @@ struct KeptMounts {
         if (gone.fstype == "overlay" && gone.mount_point != "/")
             kept.overlay_bytes -= gone.super_options.size();
     };
+    const auto network_typed = [](const shared::MountEntry& m) {
+        return shared::is_network_mount_fstype(m.fstype) || shared::is_strict_network_fstype(m.fstype);
+    };
+    // Records a covered network mount point, once; false when the bound is full.
+    const auto cover = [&kept, max_kept](const std::string& point) {
+        if (kept.covered.contains(point))
+            return true;
+        if (kept.table.entries.size() + kept.table.covered_network.size() >= max_kept)
+            return false;
+        kept.covered.insert(point);
+        kept.table.covered_network.push_back(point);
+        return true;
+    };
     for (auto& e : batch.entries) {
         const auto it = kept.at.find(e.mount_point);
         if (keep && !keep(e)) {
             // A later mount the rule refuses still covers the earlier one at its mount point: drop what it shadows.
             if (it != kept.at.end()) {
                 const std::size_t gone = it->second;
+                const bool was_network = network_typed(kept.table.entries[gone]);
                 release(kept.table.entries[gone]);
                 kept.table.entries.erase(kept.table.entries.begin() + static_cast<std::ptrdiff_t>(gone));
                 kept.at.erase(it);
                 for (auto& [point, index] : kept.at)
                     if (index > gone)
                         --index;
+                if (was_network && !cover(e.mount_point))
+                    return false;
             }
             continue;
         }
@@ -164,10 +184,12 @@ struct KeptMounts {
         else if (!overlay || e.mount_point != "/")
             std::string().swap(e.super_options);
         if (it != kept.at.end()) {
+            if (network_typed(kept.table.entries[it->second]) && !network_typed(e) && !cover(e.mount_point))
+                return false;
             kept.table.entries[it->second] = std::move(e);
             continue;
         }
-        if (kept.table.entries.size() >= max_kept)
+        if (kept.table.entries.size() + kept.table.covered_network.size() >= max_kept)
             return false;
         kept.at.emplace(e.mount_point, kept.table.entries.size());
         kept.table.entries.push_back(std::move(e));

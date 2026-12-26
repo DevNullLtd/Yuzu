@@ -250,6 +250,62 @@ TEST_CASE("keep_mounts: an overlay at the full option budget is covered and a la
     CHECK(kept.table.entries[1].super_options == "rw,lowerdir=/x");
 }
 
+TEST_CASE("keep_mounts: a covered network mount point is recorded once and the last entry holds the point",
+          "[mount_table_read]") {
+    const std::vector<std::string> at_n{"/n"};
+    for (const std::string network : {"nfs4", "fuse"}) { // a listed type, and one only the strict reading names
+        CAPTURE(network);
+        KeptMounts replaced;
+        MountTable t;
+        t.entries = {mount("/n", network), mount("/n", "ext4")};
+        REQUIRE(keep_mounts(replaced, std::move(t), {}, 4));
+        CHECK(replaced.table.covered_network == at_n);
+        REQUIRE(replaced.table.entries.size() == 1);
+        CHECK(replaced.table.entries[0].fstype == "ext4");
+
+        KeptMounts erased;
+        const MountKeep not_tmpfs = [](const MountEntry& e) { return e.fstype != "tmpfs"; };
+        MountTable over;
+        over.entries = {mount("/n", network), mount("/n", "tmpfs")};
+        REQUIRE(keep_mounts(erased, std::move(over), not_tmpfs, 4));
+        CHECK(erased.table.covered_network == at_n);
+        CHECK(erased.table.entries.empty());
+    }
+    KeptMounts twice; // nfs, ext4, nfs, ext4 at one point stays inside a bound of two
+    MountTable t;
+    t.entries = {mount("/n", "nfs4"), mount("/n"), mount("/n", "nfs4"), mount("/n")};
+    REQUIRE(keep_mounts(twice, std::move(t), {}, 2));
+    CHECK(twice.table.covered_network == at_n);
+
+    KeptMounts shares; // a share over a share covers nothing
+    MountTable two;
+    two.entries = {mount("/n", "nfs4"), mount("/n", "cifs")};
+    REQUIRE(keep_mounts(shares, std::move(two), {}, 2));
+    CHECK(shares.table.covered_network.empty());
+}
+
+TEST_CASE("keep_mounts: the covered network points count against the bound on every path", "[mount_table_read]") {
+    const auto batch = [](std::vector<MountEntry> entries) {
+        MountTable t;
+        t.entries = std::move(entries);
+        return t;
+    };
+    KeptMounts replace; // a replace at capacity has no room for the covered point
+    REQUIRE(keep_mounts(replace, batch({mount("/n", "nfs4"), mount("/a")}), {}, 2));
+    CHECK_FALSE(keep_mounts(replace, batch({mount("/n")}), {}, 2));
+
+    const MountKeep not_tmpfs = [](const MountEntry& e) { return e.fstype != "tmpfs"; };
+    KeptMounts erase; // an erase at capacity trades the entry for the point, and the next new point is refused
+    REQUIRE(keep_mounts(erase, batch({mount("/n", "nfs4"), mount("/a")}), not_tmpfs, 2));
+    REQUIRE(keep_mounts(erase, batch({mount("/n", "tmpfs")}), not_tmpfs, 2));
+    CHECK(erase.table.covered_network.size() == 1);
+    CHECK_FALSE(keep_mounts(erase, batch({mount("/b")}), not_tmpfs, 2));
+
+    KeptMounts insert; // one entry and one covered point fill a bound of two
+    REQUIRE(keep_mounts(insert, batch({mount("/n", "nfs4"), mount("/n")}), {}, 2));
+    CHECK_FALSE(keep_mounts(insert, batch({mount("/b")}), {}, 2));
+}
+
 // ---- the strict stream reader ----
 
 TEST_CASE("read_strict_network_mounts_stream: an overlay listed in an earlier chunk than its NFS backing mount is reported",

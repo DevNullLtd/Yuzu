@@ -286,6 +286,9 @@ struct MountTable {
     /// The firmlinks of macOS that were read AND verified (verified_firmlinks), set only by a reader that made that
     /// bounded read; absent otherwise. Absent is never "no firmlinks": the plan reads it as "not known".
     std::optional<std::vector<Firmlink>> firmlinks;
+    /// The mount points at which a network or strict-network mount is covered by a mount that is not one, each once.
+    /// `entries` holds the covering mount; these stay as evidence of what a layer there can rest on (overlay_backing).
+    std::vector<std::string> covered_network;
 };
 
 namespace detail {
