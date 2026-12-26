@@ -545,33 +545,24 @@ TEST_CASE("delete_file_object refuses a file that holds more than the one certif
 }
 
 TEST_CASE("delete_file_object refuses a file that is not the occurrence read now", "[certificates_delete]") {
-    {
-        INFO("another certificate in the place");
+    struct Case {
+        const char* what;
+        std::optional<std::string> file; // none: no file at the place
+        std::string_view reason;
+    };
+    const std::vector<Case> cases = {
+        {"another certificate in the place", kExpired, "place_changed"},
+        {"an empty file", std::string(), "place_changed"},
+        {"no file", std::nullopt, "place_changed"},
+        {"a block that does not decode", pem_block("CERTIFICATE", "not base64 !!"), "place_unreadable"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
         World w;
-        w.file = kExpired;
+        w.file = c.file;
         const auto answer = act_on(w, id_of(kReal));
         CHECK(answer.status == "refused");
-        CHECK(answer.reason == "place_changed");
-        CHECK(w.unlinks.empty());
-    }
-    {
-        INFO("an empty file");
-        World w;
-        w.file = std::string();
-        CHECK(act_on(w, id_of(kReal)).reason == "place_changed");
-        CHECK(w.unlinks.empty());
-    }
-    {
-        INFO("no file");
-        World w;
-        CHECK(act_on(w, id_of(kReal)).reason == "place_changed");
-        CHECK(w.unlinks.empty());
-    }
-    {
-        INFO("a block that does not decode");
-        World w;
-        w.file = pem_block("CERTIFICATE", "not base64 !!");
-        CHECK(act_on(w, id_of(kReal)).status == "refused");
+        CHECK(answer.reason == c.reason);
         CHECK(w.unlinks.empty());
     }
 }
