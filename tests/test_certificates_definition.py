@@ -1357,6 +1357,18 @@ class CertificatesDeleteDefinition(unittest.TestCase):
                 self.assertEqual(column["platforms"], ALL_OS)
         self.assertIn('"delete"', _text(DELETE))
 
+    def test_the_readme_states_the_same_reasons_under_the_same_statuses(self):
+        text = _text(README)
+        line = next(l for l in text.splitlines() if l.startswith("- **Delete reasons.**"))
+        listed = re.findall(r"`(\w+)`", line[:line.index("; the `busy` answer")])
+        self.assertEqual(listed, _delete_reasons(), "the README list is the header's kDeleteReasons, in order")
+        section = text[text.index("### Delete answers"):text.index("### Diagrams")]
+        table = {}
+        for status, reasons in re.findall(r"^\| `(\w+)` \| ((?:`[\w-]+`(?:, )?)+) \|", section, re.M):
+            table.setdefault(status, []).extend(re.findall(r"`([\w-]+)`", reasons))
+        expected = {s: (r or ["-"]) for s, r in DELETE_STATUS_REASONS.items()}
+        self.assertEqual(table, expected)
+
     def test_the_description_states_what_is_and_is_not_removed(self):
         text = _words(_delete_definition()["metadata"]["description"])
         for phrase in ("only when it holds that one certificate and nothing else", "is not in a place delete acts on",
