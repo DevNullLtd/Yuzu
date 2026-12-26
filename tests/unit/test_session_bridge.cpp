@@ -3722,7 +3722,7 @@ TEST_CASE("standing: a slice that does not return is told to stop although the w
     REQUIRE(h.tick_on().rc == 0);
     const auto pipe = h.backend->pipe(0);
     const auto run = run_of(pipe, 0);
-    g_wall_back = 100'000; // a backward step: the wall deadline is now far ahead
+    g_wall_back = 100'000; // a backward step: the wall deadline is far ahead
     advance(1000s);        // the monotonic clock is past the slice and its grace
     h.bridge->poke();
     CHECK(wait_cancel(pipe, run));
