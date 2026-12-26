@@ -6975,14 +6975,17 @@ TEST_CASE("#10476 valve spent by AGE through the engine while a late success is 
     // (#4415 skips a HEALTHY rule, and this Service rule reads Unknown on a host with no system
     // bus, where it is rebuilt instead). So the host-independent assertions always run and the
     // skip-dependent ones run only when the verdict is known. Never SKIP the whole case.
-    auto& rt = r.runtime(); // once, outside the poll
+    auto& rt = r.runtime();     // once, outside the poll
+    bool verdict_known = false; // read ONCE, from the status the poll accepted
     REQUIRE(yuzu::test::spin_until(
         [&] {
             const auto st = rt.status_for_rule("r1");
-            return st.has_value() && (st->last_compliant.has_value() || st->in_unknown);
+            if (!st.has_value() || !(st->last_compliant.has_value() || st->in_unknown))
+                return false;
+            verdict_known = !st->in_unknown;
+            return true;
         },
         std::chrono::seconds(30)));
-    const bool verdict_known = !rt.status_for_rule("r1")->in_unknown;
     r.push(); // at (or past) the bound: a forced Reapply, a fresh application
     CHECK(r.runtime().application_fence_for_test().first == epoch_before.first + 1);
     CHECK(r.f.engine->valve_forced_reapplies() == 1);

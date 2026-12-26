@@ -1687,8 +1687,8 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): the safety valve's AGE bound ap
 }
 
 TEST_CASE("GuardianArmAckLedger::decide_retry(): a Committed-only hold is never valve-bounded, "
-          "a push STRICTLY PAST the age bound is forced too, and a delta that CARRIES an omitted "
-          "wedge restarts both the age and the count - "
+          "a retained wedge pushed STRICTLY PAST the age bound is forced with no Suppress spent, "
+          "and a delta that CARRIES an omitted wedge restarts both the age and the count - "
           "deliberate, owner-accepted behaviour, pinned as current (#10476)",
           "[spark][ack][5459][10476]") {
     std::chrono::steady_clock::time_point now{std::chrono::hours{1}};
@@ -1709,7 +1709,7 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): a Committed-only hold is never 
     SECTION("a push strictly past the bound (the server's 300 s cadence) is forced, not only one "
             "at it") {
         // An age check narrowed to equality would pass every exact-bound probe above and still
-        // Suppress here (#10476 adversarial review).
+        // Suppress here (#10476).
         Rig5459 f;
         f.ledger.set_clock_for_test([&now] { return now; });
         auto w = f.wedge("r1", "/a");
@@ -1739,18 +1739,20 @@ TEST_CASE("GuardianArmAckLedger::decide_retry(): a Committed-only hold is never 
         REQUIRE(f.ledger.wedge_suppress_count_for_test() == 1);
 
         now += kWedgeSuppressMaxAge - std::chrono::nanoseconds{1}; // one ns short of the bound
-        // A DIFFERENT valid digest: a real successive delta carries different content, and the
-        // restart must not depend on the two applications sharing an identity.
-        const std::string digest2(64, 'b');
+        // Both a re-push of the SAME content (same digest) and a successive delta with DIFFERENT
+        // content (another valid digest) restart the budget: the restart must not depend on the
+        // two applications sharing, or not sharing, an identity.
+        const bool same_digest = GENERATE(true, false);
+        const std::string digest2 = same_digest ? f.digest : std::string(64, 'b');
         f.ledger.begin_delta_application(1, digest2, 1, {"r2"}); // omits r1: its wedge is carried
         REQUIRE(f.ledger.failed_receipt_count_for_test() == 1);
         CHECK(f.ledger.wedge_suppress_count_for_test() == 0); // the count restarted
-        // young either way; the later steps prove the restart
+        // Young either way; the later steps prove the restart.
         CHECK(f.ledger.decide_retry(1, digest2, false, *f.rt) == RD::Suppress);
         CHECK_FALSE(f.ledger.last_valve_force().has_value());
 
         now += kWedgeSuppressMaxAge - std::chrono::nanoseconds{1};
-        // a full bound minus 1 ns after the NEW opening
+        // A full bound minus 1 ns after the NEW opening.
         CHECK(f.ledger.decide_retry(1, digest2, false, *f.rt) == RD::Suppress);
         now += std::chrono::nanoseconds{1};
         CHECK(f.ledger.decide_retry(1, digest2, false, *f.rt) == RD::Reapply);
