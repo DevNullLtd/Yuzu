@@ -960,8 +960,8 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | Definition ID | Action | Type | Platforms | Parameters | Result Columns |
 |---|---|---|---|---|---|
 | `crossplatform.process.list` | list | Q | WLM | pid:int64, name:string | pid:int64, name:string |
-| `crossplatform.process.list_hashed` | list_hashed | Q | WLM | pid:int64, name:string, path:string, sha256:string | proc rows: pid, name, sha256, path |
-| `crossplatform.process.list_tree` | list_tree | Q | WLM | pid:int64, name:string, path:string, sha256:string | proc rows: pid, ppid, name, sha256, path |
+| `crossplatform.process.list_hashed` | list_hashed | Q | WLM | pid:int64, name:string, path:string, sha256:string | proc rows: row_kind, pid, name, sha256, path |
+| `crossplatform.process.list_tree` | list_tree | Q | WLM | pid:int64, name:string, path:string, sha256:string | proc rows: row_kind, pid, ppid, name, sha256, path |
 | `crossplatform.process.detail` | detail | Q | WLM | pid:int64, name:string, user:string, min_age:int64 | row_kind:string, then 34 columns: the process fields and the summary row's counts (see `agents/plugins/processes/README.md`) |
 | `crossplatform.process.open_files` | open_files | Q | WLM | pid:int64, path:string, sha256:string, kind:string | row_kind:string, then 21 columns: the descriptor fields and the summary row's counts (see `agents/plugins/processes/README.md`) |
 | `crossplatform.process.query` | query | Q | WLM | name:string (req) | found:bool, pid:int64, name:string |
