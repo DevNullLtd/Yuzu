@@ -1345,7 +1345,7 @@ void scenario_rotation_under_load(ConnectionSide& side, bool oauth, bool gated) 
 TEST_CASE("credential rotation: staging and discarding change no send, no revision and no token",
           "[outbound_sender][outbound_credential_rotation]") {
     const bool oauth = GENERATE(false, true);
-    INFO(oauth ? "oauth2_client_credentials" : "basic");
+    INFO((oauth ? "oauth2_client_credentials" : "basic"));
     ModelSide side;
     scenario_staging_changes_no_send(side, oauth);
 }
@@ -1353,7 +1353,7 @@ TEST_CASE("credential rotation: staging and discarding change no send, no revisi
 TEST_CASE("credential rotation: stage then promote switches whole credentials between two sends",
           "[outbound_sender][outbound_credential_rotation]") {
     const bool oauth = GENERATE(false, true);
-    INFO(oauth ? "oauth2_client_credentials" : "basic");
+    INFO((oauth ? "oauth2_client_credentials" : "basic"));
     ModelSide side;
     scenario_rotate_in_sequence(side, oauth);
 }
@@ -1361,7 +1361,7 @@ TEST_CASE("credential rotation: stage then promote switches whole credentials be
 TEST_CASE("credential rotation: a promote while a send is on the wire does not touch that send",
           "[outbound_sender][outbound_credential_rotation]") {
     const bool oauth = GENERATE(false, true);
-    INFO(oauth ? "oauth2_client_credentials" : "basic");
+    INFO((oauth ? "oauth2_client_credentials" : "basic"));
     ModelSide side;
     scenario_promote_on_the_wire(side, oauth);
 }
@@ -1370,7 +1370,7 @@ TEST_CASE("credential rotation: a promote between the snapshot and the open hold
           "and fails nothing",
           "[outbound_sender][outbound_credential_rotation]") {
     const bool oauth = GENERATE(false, true);
-    INFO(oauth ? "oauth2_client_credentials" : "basic");
+    INFO((oauth ? "oauth2_client_credentials" : "basic"));
     ModelSide side;
     scenario_promote_between_snapshot_and_open(side, oauth);
 }
@@ -1386,7 +1386,7 @@ TEST_CASE("credential rotation: a stage or discard between the snapshot and the 
           "nothing",
           "[outbound_sender][outbound_credential_rotation]") {
     const bool oauth = GENERATE(false, true);
-    INFO(oauth ? "oauth2_client_credentials" : "basic");
+    INFO((oauth ? "oauth2_client_credentials" : "basic"));
     ModelSide side;
     scenario_stage_and_discard_between_snapshot_and_open(side, oauth);
 }
@@ -1395,7 +1395,7 @@ TEST_CASE("credential rotation: an update with a credential between the snapshot
           "holds the send and drops the staged one",
           "[outbound_sender][outbound_credential_rotation]") {
     const bool oauth = GENERATE(false, true);
-    INFO(oauth ? "oauth2_client_credentials" : "basic");
+    INFO((oauth ? "oauth2_client_credentials" : "basic"));
     ModelSide side;
     scenario_update_between_snapshot_and_open(side, oauth);
 }
@@ -1411,7 +1411,7 @@ TEST_CASE("credential rotation: under load, with the promote committing while a 
           "wire, no request fails and every send carries one whole credential",
           "[outbound_sender][outbound_credential_rotation]") {
     const bool oauth = GENERATE(false, true);
-    INFO(oauth ? "oauth2_client_credentials" : "basic");
+    INFO((oauth ? "oauth2_client_credentials" : "basic"));
     ModelSide side;
     scenario_rotation_under_load(side, oauth, true);
 }
@@ -1420,7 +1420,7 @@ TEST_CASE("credential rotation: under load, with the promote landing wherever th
           "it, no request fails and every send carries the credential of its own snapshot",
           "[outbound_sender][outbound_credential_rotation]") {
     const bool oauth = GENERATE(false, true);
-    INFO(oauth ? "oauth2_client_credentials" : "basic");
+    INFO((oauth ? "oauth2_client_credentials" : "basic"));
     ModelSide side;
     scenario_rotation_under_load(side, oauth, false);
 }
@@ -1433,7 +1433,7 @@ TEST_CASE("credential rotation[pg]: staging and discarding change no send, no re
           "token",
           "[pg][outbound_credential_rotation]") {
     const bool oauth = GENERATE(false, true);
-    INFO(oauth ? "oauth2_client_credentials" : "basic");
+    INFO((oauth ? "oauth2_client_credentials" : "basic"));
     yuzu::test::AdminStoreFixture fx;
     StoreSide side(*fx.store);
     scenario_staging_changes_no_send(side, oauth);
@@ -1443,7 +1443,7 @@ TEST_CASE("credential rotation[pg]: stage then promote switches whole credential
           "sends",
           "[pg][outbound_credential_rotation]") {
     const bool oauth = GENERATE(false, true);
-    INFO(oauth ? "oauth2_client_credentials" : "basic");
+    INFO((oauth ? "oauth2_client_credentials" : "basic"));
     yuzu::test::AdminStoreFixture fx;
     StoreSide side(*fx.store);
     scenario_rotate_in_sequence(side, oauth);
@@ -1453,7 +1453,7 @@ TEST_CASE("credential rotation[pg]: a promote while a send is on the wire does n
           "send",
           "[pg][outbound_credential_rotation]") {
     const bool oauth = GENERATE(false, true);
-    INFO(oauth ? "oauth2_client_credentials" : "basic");
+    INFO((oauth ? "oauth2_client_credentials" : "basic"));
     yuzu::test::AdminStoreFixture fx;
     StoreSide side(*fx.store);
     scenario_promote_on_the_wire(side, oauth);
@@ -1463,7 +1463,7 @@ TEST_CASE("credential rotation[pg]: a promote between the snapshot and the open 
           "60 s and fails nothing",
           "[pg][outbound_credential_rotation]") {
     const bool oauth = GENERATE(false, true);
-    INFO(oauth ? "oauth2_client_credentials" : "basic");
+    INFO((oauth ? "oauth2_client_credentials" : "basic"));
     yuzu::test::AdminStoreFixture fx;
     StoreSide side(*fx.store);
     scenario_promote_between_snapshot_and_open(side, oauth);
@@ -1481,7 +1481,7 @@ TEST_CASE("credential rotation[pg]: a stage or discard between the snapshot and 
           "nothing",
           "[pg][outbound_credential_rotation]") {
     const bool oauth = GENERATE(false, true);
-    INFO(oauth ? "oauth2_client_credentials" : "basic");
+    INFO((oauth ? "oauth2_client_credentials" : "basic"));
     yuzu::test::AdminStoreFixture fx;
     StoreSide side(*fx.store);
     scenario_stage_and_discard_between_snapshot_and_open(side, oauth);
@@ -1491,7 +1491,7 @@ TEST_CASE("credential rotation[pg]: an update with a credential between the snap
           "holds the send and drops the staged one",
           "[pg][outbound_credential_rotation]") {
     const bool oauth = GENERATE(false, true);
-    INFO(oauth ? "oauth2_client_credentials" : "basic");
+    INFO((oauth ? "oauth2_client_credentials" : "basic"));
     yuzu::test::AdminStoreFixture fx;
     StoreSide side(*fx.store);
     scenario_update_between_snapshot_and_open(side, oauth);
@@ -1509,7 +1509,7 @@ TEST_CASE("credential rotation[pg]: under load, with the promote committing whil
           "the wire, no request fails and every send carries one whole credential",
           "[pg][outbound_credential_rotation]") {
     const bool oauth = GENERATE(false, true);
-    INFO(oauth ? "oauth2_client_credentials" : "basic");
+    INFO((oauth ? "oauth2_client_credentials" : "basic"));
     yuzu::test::AdminStoreFixture fx;
     StoreSide side(*fx.store);
     scenario_rotation_under_load(side, oauth, true);
@@ -1519,7 +1519,7 @@ TEST_CASE("credential rotation[pg]: under load, with the promote landing whereve
           "it, no request fails and every send carries the credential of its own snapshot",
           "[pg][outbound_credential_rotation]") {
     const bool oauth = GENERATE(false, true);
-    INFO(oauth ? "oauth2_client_credentials" : "basic");
+    INFO((oauth ? "oauth2_client_credentials" : "basic"));
     yuzu::test::AdminStoreFixture fx;
     StoreSide side(*fx.store);
     scenario_rotation_under_load(side, oauth, false);
