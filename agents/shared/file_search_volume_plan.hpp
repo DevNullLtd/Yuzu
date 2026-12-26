@@ -283,8 +283,9 @@ struct Unit {
     /// The network_spellings strictly below walk_root (also in `prune`). A walk compares these in the plan's folded
     /// spelling at every hop; every other prune entry it compares byte for byte.
     std::vector<std::string> network;
-    /// The `prune` entries that exist only in walk_root's spelling: the table spells the mount otherwise. On a
-    /// case-sensitive volume such a path can be a local directory of its own, so a walk reports it as a gap.
+    /// The `prune` entries the table does not list in that spelling: walk_root's spelling of a mount the table spells
+    /// otherwise, or, on a macOS Data tree with no verified firmlink, the Data spelling of a refused local mount. Either
+    /// can be a local directory of its own, so a walk reports it as a gap.
     std::vector<std::string> respelled;
     /// Paths of this tree the walk leaves to another tree because a verified firmlink reaches them there (macOS
     /// data volume); empty for every other tree. Covered by the units hash, so a cursor ends when it changes.
@@ -884,8 +885,9 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
                 if (!planned)
                     refused.push_back({listed, m.fstype.substr(0, kMaxFstypeBytes), Reason::fstype_not_allowed});
             }
-        // The walk compares these byte for byte with the paths it builds below walk_root. Only the typed root's unit
-        // is respelled: every other walks from the table's spelling, where another case can name another directory.
+        // The walk compares these byte for byte with the paths it builds below walk_root. Only the typed root's unit has
+        // its entries re-spelled here: every other walks from the table's spelling, where another case can name another
+        // directory. The block below adds Data spellings to a data unit's list whatever the root.
         if (e == containing)
             for (std::string& pruned : u.prune) {
                 std::string walked = detail::respelled_below(pruned, u.walk_root);

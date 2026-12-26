@@ -1128,7 +1128,7 @@ private:
     static constexpr std::size_t kMaxHeld = yuzu::shared::file_search::kMaxPositionDepth;
 
     std::unordered_set<std::string> mounts_; // network_mounts and options.respelled, collapsed (kept_spelling): the hop and entry tests
-    std::vector<std::string> judged_;        // the same, in the spelling open_checked judges a path in
+    std::vector<std::string> judged_;        // network_mounts alone, in the spelling open_checked judges a path in
     std::unordered_set<std::string> folded_; // options.folded_mounts, judged: the hop and entry tests of the walk
     std::unordered_set<std::string> respelled_; // options.respelled: listed as a gap, never entered (also in mounts_)
     AccessLog log_;
