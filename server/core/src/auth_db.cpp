@@ -23,6 +23,7 @@
 #include "acquire_retry.hpp"
 #include "auth_lock_bounds.hpp" // kAuthRecheckLockTimeout: the write budget the owners stay below
 #include "auth_db_sql_helpers.hpp" // one copy of the soft-delete / role-write statements (#4966)
+#include "client_key.hpp"           // kUnattributed: never a recognised source (#10879)
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "pg/secret_codec.hpp"
@@ -523,6 +524,21 @@ const std::vector<pg::PgMigration>& migrations() {
          "SET LOCAL lock_timeout = '3s'; "
          "ALTER TABLE users ADD COLUMN idp_admin_group TEXT, "
          "ADD COLUMN idp_admin_asserted_at TIMESTAMPTZ;"},
+        // v6 (#10879): the per-(user, source) password-attempt tier. `source` is the resolved
+        // login client key. `known_at` is the last completed password sign-in from it. The
+        // account-wide columns on `users` are the account threshold, counted in a window that
+        // starts at `failed_login_window_started_at`.
+        {6,
+         "SET LOCAL lock_timeout = '3s'; "
+         "ALTER TABLE users ADD COLUMN IF NOT EXISTS failed_login_window_started_at TIMESTAMPTZ; "
+         "CREATE TABLE IF NOT EXISTS login_source_attempts ("
+         "  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+         "  source TEXT NOT NULL,"
+         "  failed_count INTEGER NOT NULL DEFAULT 0,"
+         "  last_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),"
+         "  locked_until TIMESTAMPTZ,"
+         "  known_at TIMESTAMPTZ,"
+         "  PRIMARY KEY (user_id, source));"},
     };
     return kMigrations;
 }
@@ -1568,6 +1584,48 @@ std::expected<void, AuthDBError> AuthDB::set_identity_source(const std::string& 
     return {};
 }
 
+// ── The users row lock of the password-attempt writes (#8215, #10879) ────────
+
+namespace {
+/// The row-lock wait of the password reserve / refund. SHORT on purpose: the pool's per-connection
+/// `lock_timeout` is 10 s, and a long wait on a contended `auth.users` row pins a PBKDF2 slot AND
+/// an httplib worker for that long. Healthy holders keep the row for a few short statements; a
+/// stalled writer, or enough concurrent attempts on one name queueing behind each other, can
+/// reach 150 ms. It is transaction-local (set_config, true).
+constexpr std::chrono::milliseconds kPasswordAttemptLockWait{150};
+
+bool set_password_lock_wait(PGconn* conn) {
+    pg::PgResult r = pg::exec_params(
+        conn, "SELECT set_config('lock_timeout', $1, true)",
+        std::vector<std::string>{std::to_string(kPasswordAttemptLockWait.count()) + "ms"});
+    return r.status() == PGRES_TUPLES_OK;
+}
+
+AuthDBError lock_wait_error(const pg::PgResult& res) {
+    return sqlstate_of(res) == "55P03" ? AuthDBError::RowLockTimeout : AuthDBError::WriteFailed;
+}
+
+/// Bound the lock wait and lock the account's row. `nullopt`: failed (`err` set). An empty
+/// string: no such active account, or `pinned_hash` is no longer its password hash.
+std::optional<std::string> lock_user_row(PGconn* conn, const std::string& username,
+                                         AuthDBError& err, const std::string* pinned_hash = nullptr) {
+    if (!set_password_lock_wait(conn)) {
+        err = AuthDBError::WriteFailed;
+        return std::nullopt;
+    }
+    pg::PgResult res =
+        pinned_hash ? pg::exec_params(conn, auth_sql::kLockUserRowByHashSql,
+                                      std::vector<std::string>{username, *pinned_hash})
+                    : pg::exec_params(conn, auth_sql::kLockUserRowSql,
+                                      std::vector<std::string>{username});
+    if (res.status() != PGRES_TUPLES_OK) {
+        err = lock_wait_error(res);
+        return std::nullopt;
+    }
+    return PQntuples(res.get()) > 0 ? col_str(res.get(), 0, 0) : std::string{};
+}
+} // namespace
+
 std::expected<void, AuthDBError> AuthDB::reactivate_user(const std::string& username) {
     if (!is_valid_username(username)) {
         return std::unexpected(AuthDBError::InvalidUsername);
@@ -1576,18 +1634,26 @@ std::expected<void, AuthDBError> AuthDB::reactivate_user(const std::string& user
     // soft-deleted row. See the .hpp doc comment for the full semantics
     // contract (clears lockout state; leaves MFA/provisioning_source/role
     // untouched).
-    auto lease = impl_->pool.try_acquire_for(kWriteTimeout);
-    if (!lease)
-        return std::unexpected(AuthDBError::WriteFailed);
-    pg::PgResult res = pg::exec_params(
-        lease.get(),
-        "UPDATE auth.users SET is_active = TRUE, updated_at = now(), failed_login_count = 0, "
-        "last_failed_login_at = NULL, locked_until = NULL, mfa_failed_count = 0, mfa_locked_until = NULL, mfa_last_attempt_at = NULL WHERE username = $1 RETURNING id",
-        std::vector<std::string>{username});
-    if (res.status() != PGRES_TUPLES_OK)
-        return std::unexpected(AuthDBError::WriteFailed);
-    if (PQntuples(res.get()) == 0)
-        return std::unexpected(AuthDBError::UserNotFound);
+    AuthDBError err = AuthDBError::WriteFailed;
+    const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        // The UPDATE takes the users row lock the source-row delete needs.
+        pg::PgResult res = pg::exec_params(
+            conn,
+            "UPDATE auth.users SET is_active = TRUE, updated_at = now(), failed_login_count = 0, "
+            "last_failed_login_at = NULL, locked_until = NULL, mfa_failed_count = 0, "
+            "mfa_locked_until = NULL, mfa_last_attempt_at = NULL WHERE username = $1 RETURNING id",
+            std::vector<std::string>{username});
+        if (res.status() != PGRES_TUPLES_OK)
+            return false;
+        if (PQntuples(res.get()) == 0) {
+            err = AuthDBError::UserNotFound;
+            return false;
+        }
+        std::string msg;
+        return auth_sql::delete_source_rows_in_txn(conn, username, msg).has_value();
+    });
+    if (!committed)
+        return std::unexpected(err);
     spdlog::info("User reactivated: {}", username);
     return {};
 }
@@ -1641,6 +1707,16 @@ AuthDB::lockout_status(const std::string& username) {
         out.failed_count = static_cast<int>(to_i64(col(res.get(), 0, 0)));
         out.locked_until = col_str(res.get(), 0, 1);
         out.locked = to_bool(col(res.get(), 0, 2));
+        pg::PgResult src = pg::exec_params(
+            lease.get(),
+            "SELECT s.source FROM auth.login_source_attempts s JOIN auth.users u "
+            "ON u.id = s.user_id WHERE u.username = $1 AND u.is_active = TRUE "
+            "AND s.locked_until > now() ORDER BY s.source",
+            std::vector<std::string>{username});
+        if (src.status() != PGRES_TUPLES_OK)
+            return std::unexpected(AuthDBError::QueryFailed);
+        for (int i = 0; i < PQntuples(src.get()); ++i)
+            out.locked_sources.push_back(col_str(src.get(), i, 0));
     }
     // No active row → zero-initialised (not-locked) status; anti-enumeration.
     return out;
@@ -1701,57 +1777,47 @@ AuthDB::record_failed_login(const std::string& username, int threshold, int wind
     return out;
 }
 
-// ── Password attempt reservation (#8215, PR A) ───────────────────────────────
-
-namespace {
-/// The row-lock wait of the password reserve / refund. SHORT on purpose: the pool's per-connection
-/// `lock_timeout` is 10 s, and a long wait on a contended `auth.users` row pins a PBKDF2 slot AND
-/// an httplib worker for that long. Healthy holders keep the row for microseconds (one SELECT FOR
-/// UPDATE, one UPDATE; measured microseconds), so 150 ms is orders of magnitude above a healthy
-/// hold and it only fires behind a stalled writer. It is transaction-local (set_config, true).
-constexpr std::chrono::milliseconds kPasswordAttemptLockWait{150};
-} // namespace
+// ── Password attempt reservation (#8215, #10879) ─────────────────────────────
 
 std::expected<AuthDB::PasswordReservation, AuthDBError>
-AuthDB::reserve_password_attempt(const std::string& username, int threshold, int window_secs) {
-    if (threshold <= 0 || window_secs <= 0)
+AuthDB::reserve_password_attempt(const std::string& username, const std::string& source,
+                                 const PasswordLockoutPolicy& policy) {
+    if (policy.source_threshold <= 0 || policy.window_secs <= 0 ||
+        policy.account_threshold < policy.source_threshold || source.empty())
         return std::unexpected(AuthDBError::WriteFailed); // misconfigured: refuse, never fail open
     if (!is_valid_username(username))
         return std::unexpected(AuthDBError::InvalidUsername);
-    // ONE statement is the authority (kReservePasswordAttemptSql): the row lock serialises
-    // concurrent reservations (across replicas too) and `reserved` comes from the PRE-update
-    // state read under that lock. It runs in a one-statement transaction only so the row-lock
-    // wait can be bounded by a transaction-scoped lock_timeout (set_config, bound parameter, as
-    // recheck_role_locked does); a single un-retried bounded acquire, so nothing here retries.
-    // An empty lease is StoreBusy; a lock_timeout expiry (SQLSTATE 55P03) is RowLockTimeout, so the
-    // 503's degrade label tells a stalled row from an exhausted pool. Both fail the login CLOSED.
+    // The users row lock serialises every reservation for one account (across replicas too), and
+    // the one statement that follows it decides from the state read under that lock. A single
+    // un-retried bounded acquire, so nothing here retries. An empty lease is StoreBusy; a
+    // lock_timeout expiry (SQLSTATE 55P03) is RowLockTimeout, so the 503's degrade label tells a
+    // stalled row from an exhausted pool. Both fail the login CLOSED.
     AuthDBError err = AuthDBError::StoreBusy;
     std::optional<PasswordReservation> got;
     const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
-        pg::PgResult set_lt = pg::exec_params(
-            conn, "SELECT set_config('lock_timeout', $1, true)",
-            std::vector<std::string>{std::to_string(kPasswordAttemptLockWait.count()) + "ms"});
-        if (set_lt.status() != PGRES_TUPLES_OK) {
-            err = AuthDBError::WriteFailed;
+        const auto user_id = lock_user_row(conn, username, err);
+        if (!user_id)
             return false;
-        }
-        pg::PgResult res = pg::exec_params(
-            conn, auth_sql::kReservePasswordAttemptSql,
-            std::vector<std::string>{std::to_string(threshold), std::to_string(window_secs),
-                                     username});
-        if (res.status() != PGRES_TUPLES_OK) {
-            err = sqlstate_of(res) == "55P03" ? AuthDBError::RowLockTimeout : AuthDBError::WriteFailed;
-            return false;
-        }
         PasswordReservation r;
-        if (PQntuples(res.get()) > 0) { // zero rows: no such active user, nothing to spend
+        if (!user_id->empty()) { // no such active user: nothing to spend, nothing written
+            pg::PgResult res = pg::exec_params(
+                conn, auth_sql::kReservePasswordAttemptSql,
+                std::vector<std::string>{*user_id, source,
+                                         std::to_string(policy.source_threshold),
+                                         std::to_string(policy.account_threshold),
+                                         std::to_string(policy.window_secs),
+                                         std::to_string(kKnownSourceLifeDays)});
+            if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1) {
+                err = lock_wait_error(res);
+                return false;
+            }
             r.failed_count = static_cast<int>(to_i64(col(res.get(), 0, 0)));
-            r.reserved = to_bool(col(res.get(), 0, 1));
-            r.locked = to_bool(col(res.get(), 0, 2));
-            // THIS statement armed the lock: `reserved` is NOT was_locked, so a locked answer with
-            // reserved set was armed here. Never `count == threshold`: the SQL arms on `>=`, and an
-            // operator who lowers the threshold below an existing count would arm with no row.
-            r.just_locked = r.reserved && r.locked;
+            r.account_count = static_cast<int>(to_i64(col(res.get(), 0, 1)));
+            r.reserved = to_bool(col(res.get(), 0, 2));
+            if (!r.reserved)
+                r.refused = to_bool(col(res.get(), 0, 3)) ? LockScope::kSource : LockScope::kAccount;
+            r.source_armed = to_bool(col(res.get(), 0, 4));
+            r.account_armed = to_bool(col(res.get(), 0, 5));
         }
         got = r;
         return true;
@@ -1764,29 +1830,63 @@ AuthDB::reserve_password_attempt(const std::string& username, int threshold, int
     return *got;
 }
 
-std::expected<void, AuthDBError>
-AuthDB::refund_password_attempt(const std::string& username, int count, int threshold) {
+std::expected<AuthDB::PasswordRefund, AuthDBError>
+AuthDB::refund_password_attempt(const std::string& username, const std::string& source, int count,
+                                const PasswordLockoutPolicy& policy) {
     if (!is_valid_username(username))
         return std::unexpected(AuthDBError::InvalidUsername);
-    if (count <= 0 || threshold <= 0)
-        return {}; // nothing was reserved (unknown name) or lockout is off
+    PasswordRefund out;
+    if (count <= 0 || policy.source_threshold <= 0)
+        return out; // nothing was reserved (unknown name) or lockout is off
     AuthDBError err = AuthDBError::StoreBusy;
     const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
-        pg::PgResult set_lt = pg::exec_params(
-            conn, "SELECT set_config('lock_timeout', $1, true)",
-            std::vector<std::string>{std::to_string(kPasswordAttemptLockWait.count()) + "ms"});
-        if (set_lt.status() != PGRES_TUPLES_OK) {
-            err = AuthDBError::WriteFailed;
+        const auto user_id = lock_user_row(conn, username, err);
+        if (!user_id)
             return false;
-        }
+        if (user_id->empty())
+            return true;
         pg::PgResult res = pg::exec_params(
             conn, auth_sql::kRefundPasswordAttemptSql,
-            std::vector<std::string>{std::to_string(count), std::to_string(threshold), username});
-        if (res.status() != PGRES_COMMAND_OK) {
-            err = sqlstate_of(res) == "55P03" ? AuthDBError::RowLockTimeout : AuthDBError::WriteFailed;
+            std::vector<std::string>{*user_id, source, std::to_string(count),
+                                     std::to_string(policy.source_threshold),
+                                     std::to_string(policy.account_threshold)});
+        if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1) {
+            err = lock_wait_error(res);
             return false;
         }
+        out.source_locked = to_bool(col(res.get(), 0, 0));
+        out.account_locked = to_bool(col(res.get(), 0, 1));
         return true;
+    });
+    if (!committed)
+        return std::unexpected(err);
+    return out;
+}
+
+std::expected<void, AuthDBError> AuthDB::mark_source_known(const std::string& username,
+                                                           const std::string& source,
+                                                           const std::string& verified_hash_hex) {
+    if (!is_valid_username(username))
+        return std::unexpected(AuthDBError::InvalidUsername);
+    // `unattributed` is one key shared by every request whose address could not be resolved.
+    if (source.empty() || source == client_key::kUnattributed)
+        return {};
+    AuthDBError err = AuthDBError::StoreBusy;
+    const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        const auto user_id = lock_user_row(conn, username, err, &verified_hash_hex);
+        if (!user_id)
+            return false;
+        if (user_id->empty())
+            return true;
+        err = AuthDBError::WriteFailed;
+        pg::PgResult mark = pg::exec_params(conn, auth_sql::kMarkKnownSourceSql,
+                                            std::vector<std::string>{*user_id, source});
+        if (mark.status() != PGRES_COMMAND_OK)
+            return false;
+        pg::PgResult trim = pg::exec_params(
+            conn, auth_sql::kTrimKnownSourcesSql,
+            std::vector<std::string>{*user_id, std::to_string(kKnownSourcesPerUser)});
+        return trim.status() == PGRES_COMMAND_OK;
     });
     if (!committed)
         return std::unexpected(err);
@@ -1798,19 +1898,21 @@ std::expected<void, AuthDBError> AuthDB::clear_failed_logins(const std::string& 
         return std::unexpected(AuthDBError::InvalidUsername);
     }
     // Plain single acquire: no #2396 retry (see
-    // acquire_with_retry SCOPE). clear_failed_logins fails OPEN at the caller,
-    // so a blip here is logged and the login proceeds — nothing to ride out.
-    // An empty lease still reports StoreBusy (empty lease == StoreBusy).
-    auto lease = impl_->pool.try_acquire_for(kWriteTimeout);
-    if (!lease)
-        return std::unexpected(AuthDBError::StoreBusy);
-    pg::PgResult res = pg::exec_params(
-        lease.get(),
-        "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, locked_until = NULL "
-        "WHERE username = $1 AND is_active = TRUE",
-        std::vector<std::string>{username});
-    if (res.status() != PGRES_COMMAND_OK)
-        return std::unexpected(AuthDBError::WriteFailed);
+    // acquire_with_retry SCOPE).
+    AuthDBError err = AuthDBError::StoreBusy;
+    const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        err = AuthDBError::WriteFailed;
+        pg::PgResult res = pg::exec_params(
+            conn,
+            "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, "
+            "locked_until = NULL WHERE username = $1 AND is_active = TRUE",
+            std::vector<std::string>{username});
+        std::string msg;
+        return res.status() == PGRES_COMMAND_OK &&
+               auth_sql::unlock_source_rows_in_txn(conn, username, msg);
+    });
+    if (!committed)
+        return std::unexpected(err);
     return {};
 }
 
@@ -1891,17 +1993,23 @@ std::expected<void, AuthDBError> AuthDB::refund_mfa_attempt(const std::string& u
 std::expected<void, AuthDBError> AuthDB::clear_account_lockouts(const std::string& username) {
     if (!is_valid_username(username))
         return std::unexpected(AuthDBError::InvalidUsername);
-    auto lease = impl_->pool.try_acquire_for(kWriteTimeout);
-    if (!lease)
-        return std::unexpected(AuthDBError::StoreBusy);
-    pg::PgResult res = pg::exec_params(
-        lease.get(),
-        "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, "
-        "locked_until = NULL, mfa_failed_count = 0, mfa_locked_until = NULL, "
-        "mfa_last_attempt_at = NULL WHERE username = $1 AND is_active = TRUE",
-        std::vector<std::string>{username});
-    if (res.status() != PGRES_COMMAND_OK)
-        return std::unexpected(AuthDBError::WriteFailed);
+    AuthDBError err = AuthDBError::StoreBusy;
+    const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        err = AuthDBError::WriteFailed;
+        // The users UPDATE takes the row lock the source-row write needs. Recognised addresses
+        // are kept: an unlock is not a credential change.
+        pg::PgResult res = pg::exec_params(
+            conn,
+            "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, "
+            "locked_until = NULL, mfa_failed_count = 0, mfa_locked_until = NULL, "
+            "mfa_last_attempt_at = NULL WHERE username = $1 AND is_active = TRUE",
+            std::vector<std::string>{username});
+        std::string msg;
+        return res.status() == PGRES_COMMAND_OK &&
+               auth_sql::unlock_source_rows_in_txn(conn, username, msg);
+    });
+    if (!committed)
+        return std::unexpected(err);
     return {};
 }
 

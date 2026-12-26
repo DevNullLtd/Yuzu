@@ -325,10 +325,12 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // and this tool's input schema also carries additionalProperties:false, so it passes with or
     // without the entry. The input schema itself is pinned in test_rbac_enforcement_read_mcp.cpp.
     {"get_rbac_enforcement", "Infrastructure", "Read", true},
-    // The outbound connection reads: twins of GET /api/v1/outbound/connections[/{id}]. MCP has
-    // no tool that changes a connection.
+    // The outbound connection reads: twins of GET /api/v1/outbound/connections[/{id}] and of
+    // GET /api/v1/outbound/connections/health. MCP has no tool that changes a connection. The
+    // health read also needs OutboundRequest:Read, which its handler checks itself.
     {"list_outbound_connections", "OutboundConnection", "Read", true},
     {"get_outbound_connection", "OutboundConnection", "Read", true},
+    {"list_outbound_connection_health", "OutboundConnection", "Read", true},
     // The outbound request surface (PR 1.8): twins of POST and GET
     // /api/v1/outbound/requests[/{id}]. The submit is Execute, which makes it a write tool and, at
     // the supervised tier, approval-gated.
@@ -339,6 +341,10 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // tools, so at the supervised tier each is approval-gated; the operator tier is refused.
     {"cancel_outbound_request", "OutboundRequest", "Write", false},
     {"resolve_outbound_request", "OutboundRequest", "Write", false},
+    // PR 2.4: twins of GET /api/v1/outbound/requests/{id}/preview and POST .../replay. Both hold
+    // Write, so both are write tools, and at the supervised tier each is approval-gated.
+    {"preview_outbound_request", "OutboundRequest", "Write", false},
+    {"replay_outbound_request", "OutboundRequest", "Write", false},
 };
 
 } // namespace yuzu::server::twin_table

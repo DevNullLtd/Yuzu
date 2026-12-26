@@ -22,8 +22,9 @@
  *    back from the published file, so two first-boot writers end with one key. A key drawn here sets
  *    `created` and logs one warning line, `tag key created`, with no key material.
  *  - ROTATE is the only call that replaces an existing file: a new key, generation (old + 1) mod 4
- *    (0 when the old file does not decode). Tags made under an earlier key then answer `mismatch`. No
- *    code in this build calls it.
+ *    (0 when the old file does not decode). Tags made under an earlier key then answer `mismatch`. It
+ *    logs one warning line of its own, `tag key rotated`, with no key material, and never `tag key
+ *    created`. No code in this build calls it.
  *  - Every refusal is fail closed. An unsupported platform answers `unsupported` before any file
  *    operation.
  *

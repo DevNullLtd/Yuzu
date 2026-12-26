@@ -70,7 +70,7 @@ that header.
   `software_inventory_store.run_retention_prune_changes`, SAM-14, and
   `device_inventory_store.run_retention_prune_removals`, #8842, and
   `file_search_job_store.run_retention_prune`, #9229, and
-  `outbound_request_store.run_retention_prune`, PR 1.10), the app_perf rollup upsert,
+  `outbound_request_store.run_retention_prune`), the app_perf rollup upsert,
   and the must-run-per-replica / shared-PG-writing passes the sweep added: cert reloader, catalogue rollup, software-title normalisation (`software_normalization_job.run_tick`), provisional-MFA cleanup, OTA watchdog, MCP
   projector, MCP bridge sweep + session gc, the Guardian reconcile claim sweep
   `guardian_reconcile_gate.sweep` (#5513), store-worker delivery pools, the HA WS-8
@@ -100,7 +100,7 @@ database-stamped `removed_at`, 90 days, Decline). The pass also advances the rem
 `file_search_job_store.run_retention_prune` (#9229), adopts it on the same thread (keyed on the replica-stamped
 settle time of a device row, 90 days, Decline, an adapting cap of at most 5,000 device rows a pass); it sets both
 optional slots to one statement that removes a terminal job row once it has no device row left. An eighth,
-`outbound_request_store.run_retention_prune` (PR 1.10), adopts it on the same thread with two passes (ended requests, then their dedup records; both keyed on a database-stamped time, 30 days, Decline, caps of 1,000 and 5,000 rows); it sets neither optional slot, because a row trigger of the store writes the dedup record inside the delete. See [clock-guarded retention](clock-guarded-retention.md). The
+`outbound_request_store.run_retention_prune` adopts it on the same thread with three passes, in this order (the variable values of ended requests, then the ended requests themselves, then their dedup records; all keyed on a database-stamped time, Decline, windows of 30, 180 and 30 days, caps of 1,000, 1,000 and 5,000 rows); the first pass runs the helper's update mode (`update_set_sql`, which empties the values instead of deleting the row), and none of the three sets an optional slot, because a row trigger of the store writes the dedup record inside the delete. See [clock-guarded retention](clock-guarded-retention.md). The
 `concurrency_claims` reconciler gained the same advisory lock, but **not** the shared
 clock — its clock authority stays replica-local and its part-3 sanitiser is
 floors-only, so it is **DisabledUntilFixed**, not ReplicaSafe, until the

@@ -36,6 +36,12 @@ plugin under it.
   one exported function per call.
 - It is never bounded in plugin text: a detached thread in an unloadable plugin is a
   use-after-unload.
+- The macOS file tag attribute calls (`fgetxattr` and `fsetxattr` on the descriptor the walk holds, ADR-3019 D10)
+  have no exported function of their own: `read_walk_stamp` and `hash_walk_file` are the exported functions that
+  bound them, so each call runs on the worker that opened the descriptor, under the volume's slot and the outer
+  wait of those two functions (D6). `mac_file_tag.hpp` is internal to agent core, `walk_read.cpp` is its one
+  includer under `agents/`, and no other file there spells either call
+  (`tests/test_bounded_os_call_lexical.py`, item (w)).
 
 Considered and rejected:
 
@@ -150,8 +156,8 @@ call together.
 - The `CONSTRAINED` rule above covers reporting actions. A dispatched Echo collect reports the
   events it recorded and sets no status; the skip shows in `echo.status` health and in `snapshot`.
 - The return code follows each plugin's existing convention: an unanswered read returns 1 in
-  `users`, `network_config` and `device_identity.domain`, and 0 in `shares` and
-  `filesystem_posture`.
+  `users`, `network_config` and `device_identity` `domain` and `ou`, and 0 in `shares`,
+  `filesystem_posture` and `device_identity.site`.
 - Completeness is separate from the deadline. An agent-core read that stopped at an entry cap or a
   page bound is `Completed` with `truncated` or `no_progress` set, and it is partial: reporting
   actions write the rows and mark them `CONSTRAINED` + `PARTIAL`, and Echo skips the tick and keeps
@@ -265,6 +271,8 @@ call together.
 | `read_local_group_members` | `win_account_enum.hpp` | `kGroupMembersDeadline` | 5000 ms | `g_members_slot` | all pages, up to 16,384 members |
 | `read_adapters` | `win_adapter_list.hpp` | `kAdapterListDeadline` | 5000 ms | `g_adapter_slot` | the adapter list |
 | `read_join_info` | `win_join_info.hpp` | `kJoinInfoDeadline` | 5000 ms | `g_join_slot` | one call |
+| `read_computer_dn` | `win_directory_read.hpp` | `kComputerDnDeadline` | 5000 ms | `g_dn_slot` | the size probe and the fill of one `GetComputerObjectNameW` read, up to 4,096 characters |
+| `read_directory_site` | `win_directory_read.hpp` | `kDirectorySiteDeadline` | 5000 ms | `g_site_slot` | one `DsGetSiteNameW` call |
 | `read_etw_sessions` | `win_etw_sessions.hpp` | `kEtwSessionsDeadline` | 5000 ms | `g_etw_slot` | the caller-token check, the logger-limit query and one session query (up to 256 sessions) |
 | `read_ntfs_volume` | `win_ntfs_enum.hpp` | `kNtfsVolumeDeadline` | 5000 ms | `g_volume_slot` | the volume open and the four control calls of one volume's facts |
 | `read_usn_enum_page` | `win_ntfs_enum.hpp` | `kUsnEnumDeadline` | 60000 ms | `g_usn_slot` | one `FSCTL_GET_NTFS_VOLUME_DATA` call for the serial and one `FSCTL_ENUM_USN_DATA` call into a 1 MiB buffer; one such page spanning 2,894,239 MFT record slots, with 6,292 records, ran past 5000 ms twice (the figures are at the constant in the header) |
@@ -604,6 +612,12 @@ Measurement for `read_tag_ea_bounded` and `write_tag_ea_bounded` (2026-12-15, on
 
 Measurement for `open_walk_tag_key` (2026-12-22, one Windows 11 host, MSVC debug build, a local NTFS volume with real-time antivirus protection on, an elevated administrator token): 40 consecutive opens through `open_walk_tag_key`, deadline 10,000 ms, each create in a fresh directory, then the reopen of the key it made. Idle, a create took a median of 27 ms, 76 ms at the 95th percentile and 93 ms at the slowest; under load (six spinning threads and a 128 MiB write and read loop on the same volume) a create took a median of 60 ms, 138 ms at the 95th percentile and 147 ms at the slowest. A reopen took 1.3 ms at the slowest idle and 1.7 ms at the slowest under load. Every open answered ready. `kWalkTagKeyDeadline` holds only if the worst healthy time is 2,500 ms or less (4x, D6): 4 x 147 ms is 588 ms, and the 10,000 ms deadline is about 68 times the slowest healthy create, so the constant stays at 10,000 ms. Not measured: a release build, the agent's service account, a rotating disk and ReFS; a host that measures a healthy open over 2,500 ms raises the constant.
 
+Measurement for the macOS tag attribute calls and `open_walk_tag_key` (2026-12-23, one Mac, macOS 27.3.1, arm64, 10 cores, debug build, an ordinary user (not root), a local APFS volume, a warm cache, a load average of about 8 on the 10 cores from other builds; a throwaway program built at `-O0` over the unit's own header, not committed): three runs, each of 200 sequential reads and 200 sequential writes of the 50-byte tag on a held descriptor through the descriptor calls, timed as the walk makes them (the descriptor's volume facts, `fstat`, `fstatfs` and `fgetattrlist`, included), every write a different value so every write set; every write answered `written` and every read `value`. A read (the volume facts, one `fgetxattr` and the stamp) took 0.008 ms at the fastest and at the median in each run, 0.009 to 0.022 ms at the 99th percentile and 0.009 to 0.034 ms at the slowest; a write (the volume facts, the comparison read, two stamps, one `fsetxattr` and the stamp after it) took 0.016 to 0.035 ms at the fastest, 0.017 to 0.036 ms at the median, 0.020 to 0.053 ms at the 99th percentile and 0.031 to 0.069 ms at the slowest. `kWalkTagCallDeadline` holds only if the worst healthy time is 1,250 ms or less (4x, D6): the 5000 ms constant is more than 72,000 times the slowest call, so it stays. Forty opens through `open_walk_tag_key`, each create in a fresh directory and then the reopen of the key it made: a create took 3.4 ms at the fastest, a median of 4.3 ms and 24.5 ms at the slowest; a reopen took 0.088, 0.136 and 0.231 ms; every open answered ready. 4 x 24.5 ms is 98 ms and the 10,000 ms deadline is about 400 times the slowest healthy create, so `kWalkTagKeyDeadline` stays. Not measured: a network volume, a release build, HFS+, a cold cache, root, a read-only volume and a pass under a saturating load of this process's own making; a host that measures a healthy call over 1,250 ms, or a healthy create over 2,500 ms, raises the constant.
+
+A tag set on macOS that lands late is a recorded limit: a set already entered completes and can land after the caller was told `TimedOut`. It moves the change time only (the walk's stamp holds the device, file id, size and modification time the hash read), so the next hash of that file reads the stored bytes, finds them equal and sets nothing, and a set that did not land is made then. Past the outer wait's end the worker starts no confirming hash, and its answer is a `timeout` that drops the digest.
+
+Measurement for `read_directory_site` (2026-12-23, one Windows 11 host that is not joined to a domain, MSVC debug build, an elevated administrator token and the LocalSystem account): 25 consecutive runs of the plugin's `site` action per account, whole-process wall time including process start, with `device_name` as the baseline for the process cost; every run answered, `N/A`, the answer for a host in no site. As administrator, `site` took 22 ms at the fastest, 23 ms at the median and 36 ms at the slowest; as LocalSystem, 21, 22 and 25 ms; the baseline took 20, 23 and 73 ms as administrator and 19, 22 and 25 ms as LocalSystem. The read is not timed apart from the process. `kDirectorySiteDeadline` holds only if the worst healthy time is 1,250 ms or less (4x, D6): the slowest run is under 3% of that bar, and the 5000 ms deadline is about 140 times the slowest run, so the constant stays at 5000 ms. `read_computer_dn` is not measured: the `ou` action makes no directory call on a host that is not joined (it answers `N/A` after the join-status read), so its 25 runs timed that read and not the call to `GetComputerObjectNameW`, and the 5000 ms of `kComputerDnDeadline` is not shown against a worst healthy time. Not measured: a host joined to a domain, where each call reaches a domain controller, a slow or unreachable controller, a release build and a standard-user token; a host that measures a healthy call over 1,250 ms raises the constants.
+
 The walk reads of the Imprint baseline (`yuzu::agent`, `walk_read.hpp`, ADR-3019) run on the same driver on
 every OS. Each takes the caller's stop flag: once it is set, the wait ends within `kGiveUpGrace` (2000 ms) and
 the call reads `TimedOut`. The page, stamp and hash reads below have one slot per volume each, keyed by the volume's walk root, so a call that never returns holds its own volume's slot only; past 384 distinct (read, root) pairs the later roots share one slot per read. Windows holds four slots for a root (page, stamp, hash and the handle hash inside it), so 96 roots fit before slots are shared; the other systems hold three, 128 roots.
@@ -611,9 +625,9 @@ the call reads `TimedOut`. The page, stamp and hash reads below have one slot pe
 | Function (`yuzu::agent`) | Constant | Deadline | Slot | One deadline covers |
 |---|---|---|---|---|
 | `read_walk_page` | `kWalkPageDeadline` | 60000 ms | one per volume | one directory acquired hop by hop (Windows: the volume root and each directory below it) and one page of at most the caller's cap of names |
-| `read_walk_stamp` | `kWalkStampDeadline`, plus `kFileEaDeadline` when the volume carries a key and reads tags (Windows) | 10000 ms, plus 5000 ms | one per volume | the no-follow open of one entry and its stamp; no byte of the file is read; with a key and tag reads, one `read_tag_ea_bounded` on the held handle after the stamp, and the tag's lead from it |
-| `hash_walk_file` | the caller's deadline plus `kWalkStampDeadline`, plus `kFileEaDeadline` and the caller's deadline again when the volume carries a key (Windows) | Imprint: `handle_hash_deadline(size)` times 100/50 (its duty percent), at most 3590000 ms, plus 10000 ms | one per volume | the open, the two stamps and the reads of one file; on Windows the reads are `hash_file_handle_bounded` under a second per-volume slot of its own, whose own ceiling applies; with a key, after a hash that answered `hashed` and unless the stop flag is set, one `write_tag_ea_bounded` on the same handle, and, when that set a tag, the file is hashed once more on the same handle and the answer carries the second hash's digest and stamp |
-| `open_walk_tag_key` | `kWalkTagKeyDeadline` | 10000 ms | `g_tag_key_slot` | one `TagKey::open_or_create` of the agent's data directory on the worker: it opens the key file, creates it only when absent and wraps or unwraps it; the answer carries the key in a control block made in agent core, so the last reference may be dropped on any thread; the measured worst healthy time is in the paragraph "Measurement for `open_walk_tag_key`" above |
+| `read_walk_stamp` | `kWalkStampDeadline`, plus `kWalkTagCallDeadline` (the same 5000 ms as `kFileEaDeadline`) when the volume carries a key and reads tags (Windows, macOS) | 10000 ms, plus 5000 ms | one per volume | the no-follow open of one entry and its stamp; no byte of the file is read; with a key and tag reads, one tag attribute read on the held handle or descriptor after the stamp (Windows: `read_tag_ea_bounded`; macOS: the descriptor's volume facts (`fstat`, `fstatfs`, `fgetattrlist`), one `fgetxattr` and the stamp after it), and the tag's lead from it |
+| `hash_walk_file` | the caller's deadline plus `kWalkStampDeadline`, plus `kWalkTagCallDeadline` and the caller's deadline again when the volume carries a key (Windows, macOS) | Imprint: `handle_hash_deadline(size)` times 100/50 (its duty percent), at most 3590000 ms, plus 10000 ms | one per volume | the open, the two stamps and the reads of one file; on Windows the reads are `hash_file_handle_bounded` under a second per-volume slot of its own, whose own ceiling applies; with a key, after a hash that answered `hashed` and unless the stop flag is set, one tag attribute write on the same handle or descriptor (Windows: `write_tag_ea_bounded`; macOS: the descriptor's volume facts, the comparison read (`fgetxattr`), the stamps and one `fsetxattr`), and, when that set a tag, the file is hashed once more on the same handle and the answer carries the second hash's digest and stamp; on macOS the second hash gets the caller's deadline or what is left of the outer wait, whichever is less, and none starts past the outer wait's end |
+| `open_walk_tag_key` | `kWalkTagKeyDeadline` | 10000 ms | `g_tag_key_slot` | one `TagKey::open_or_create` of the agent's data directory on the worker: it opens the key file, creates it only when absent and, on Windows, wraps or unwraps it (macOS: owner and mode `0600`, no wrap); the answer carries the key in a control block made in agent core, so the last reference may be dropped on any thread; the measured worst healthy time is in the paragraphs "Measurement for `open_walk_tag_key`" and "Measurement for the macOS tag attribute calls" above and below the table |
 | `read_walk_mounts` (Linux, macOS) | `kWalkMountsDeadline` | 10000 ms | `g_mounts_slot` | the whole mount table |
 | `read_free_space` | `kWalkSpaceDeadline` | 5000 ms | `g_space_slot` | one free-space query of the volume holding one directory |
 | `walk_thread_scope` | none | none | none | the calling thread's priority and cloud-file settings; no file or device is read |
@@ -676,8 +690,6 @@ cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is 
 - The account-name lookups of agent-core's process enumerator (`agents/core/src/process_enum.cpp`:
   `LookupAccountSidW` on Windows, `getpwuid_r` on Linux and macOS). `enumerate_processes()` runs them on its
   caller's thread with no deadline; `read_account_names` does not bound them.
-- `device_identity.ou` (`GetComputerObjectNameA`), which the daily sync runs right after the
-  bounded `domain` read.
 - Reads of a fixed local path no operator or caller named, on the plugin's action thread with no deadline.
   The `os_info` plugin makes these: the `/etc/localtime` link read (Linux and macOS), and on Linux
   `/etc/os-release`, `/etc/timezone`, `/proc/version`, `/proc/uptime`, `/proc/stat` and the `statx` of `/` for
@@ -685,9 +697,19 @@ cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is 
   `/var/db/.AppleSetupDone` stat. They are files of the kernel or the base system, not network mounts, so the
   residual is the one #4875 tracks for a hang on a local filesystem. `os-release`, `timezone` and `proc/stat`
   go through the byte-capped shared readers (`read_file`, `read_file_no_follow`); the `proc/version`,
-  `proc/uptime` and `SystemVersion.plist` reads are plain stream reads with no byte cap. A new fixed-path
-  read of the same kind joins this entry only when the file belongs to the kernel or the base system and no
-  path comes from a caller; any other path needs its own agent-core function (D1).
+  `proc/uptime` and `SystemVersion.plist` reads are plain stream reads with no byte cap. The `hardware`
+  plugin's reads of the attributes under `/sys/class/dmi/id` are of this kind: the directory is the
+  kernel's, each attribute name is a literal, no path comes from a caller, and each is one no-follow read
+  capped at 256 bytes (`read_file_no_follow_at`); `model_name` reads `sys_vendor`, `product_name` and
+  `product_version` this way. A new fixed-path read of the same kind joins this entry only when the file
+  belongs to the kernel or the base system and no path comes from a caller; any other path needs its own
+  agent-core function (D1).
+- The `device_identity` reads of `/etc/sssd/sssd.conf` on Linux, on the plugin's action thread with no
+  deadline. `domain` reads it through `read_file_no_follow`, capped at 64 KiB, with links refused; `ou` reads
+  it with a plain stream, with no byte cap and following links. The path is fixed and no caller names it, but
+  the file is the sssd daemon's configuration, not a file of the kernel or the base system, so the fixed-path
+  entry above does not cover it. The residual is the one #4875 tracks for a hang on a local filesystem. A
+  further read of this file joins this entry only while the path stays fixed.
 - The frozen plugin-local `bounded_call` sites (the gate's table; a wrapper definition counts):
 
 | File under `agents/plugins/` | Sites |

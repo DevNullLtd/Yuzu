@@ -63,13 +63,16 @@ inline constexpr std::string_view kRegisteredAppsPlugin = "installed_apps";
 /// when set (`plugin.<key>=0`), so with no kill the effective settings and their version are
 /// unchanged. `action` is the kill-switch action the key reads (empty = the plugin-wide switch);
 /// the collector key appears twice (plugin-wide and `sweep`, the walk the daily sync calls) and
-/// readers OR the entries of one key together. Sorted by key.
+/// readers OR the entries of one key together. The `antivirus` and `bitlocker` keys carry the
+/// plugin-wide switches the protection source reads. Sorted by key.
 struct KillCarried {
     std::string_view key;
     std::string_view plugin;
     std::string_view action;
 };
-inline constexpr std::array<KillCarried, 6> kKillCarried = {{
+inline constexpr std::array<KillCarried, 8> kKillCarried = {{
+    {"antivirus", "antivirus", ""},
+    {"bitlocker", "bitlocker", ""},
     {"components", "components", ""},
     {"components", "components", "sweep"},
     {"components_java", "components", "java"},
