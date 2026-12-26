@@ -1146,6 +1146,8 @@ chaos_cooldown() {
         chaos_all_labels "$out/post-$t" || break
     done
     {   echo "trials started=$t first_fired=$fired_first first_void=$void"
+        # CAUTION: a "held" is the counter read BEFORE the rows read; a replay landing between them is scored a hold
+        # (cooldown-152619 trial 12). See "Harness limits" in docs/ha-spikes/ws9696-chaos-remaining.md.
         echo "second replay, measured gap < 60 s (inside the cooldown): held=$n_short_hold fired=$n_short_fire (a fire here means the cooldown did NOT hold) unresolved=$n_short_void"
         echo "second replay, measured gap >= 60 s: held=$n_long_hold fired=$n_long_fire unresolved=$n_long_void (a hold here is not a cooldown result: the evidence was every session unknown)"
         echo "per-trial rows: trials.csv; per-gateway metrics before and after each trial: pre-N.<gateway>, post-N.<gateway> (every trigger label)"
@@ -1196,6 +1198,8 @@ chaos_degraded_read() {
                 route_back "$a" && back=$((SECONDS - t0))
             else sleep 40; fi
             chaos_all_labels "$out/post-$arm$w" || break 2
+            # CAUTION: post-$arm$w is taken when the row is back, BEFORE a later full replay, so this delta undercounts
+            # (degraded-read-112112 arm B: 1 recorded, 5 of 6 real). See "Harness limits" in docs/ha-spikes/ws9696-chaos-remaining.md.
             full_after="$(chaos_trig_sum "$out/post-$arm$w" server_lost_state)"; full_before="$(chaos_trig_sum "$out/pre-$arm$w" server_lost_state)"
             local all_d=$(( $(chaos_trig_sum "$out/post-$arm$w" "") - $(chaos_trig_sum "$out/pre-$arm$w" "") )) proven=0
             { [ $((f1 - f0)) -gt 0 ] && [ $((d1 - d0)) -gt 0 ]; } && proven=1

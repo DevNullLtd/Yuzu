@@ -49,8 +49,8 @@ makes the evidence test pass on purpose, so only the cooldown can hold a replay 
 replay, delete them again at a chosen nominal gap, then record whether a second full replay started. The
 harness records `measured_gap`: the time from the first replay's end until it SAW the outcome (the counter rose,
 or the rows were back), not the time of the second drop, and it bins on that. It is measured to about 2 s of
-polling, and the values are not spread over the four nominal gaps: they cluster at 35 to 52 s (every nominal 5
-and 20 s trial, and one 50 s trial) and at 60 to 62 s (every 35 s trial and the other 50 s trials), consistent
+polling, and the values are not spread over the four nominal gaps: they cluster at 35 to 52 s (every valid nominal 5
+and 20 s trial) and at 60 to 62 s (every 35 s and 50 s trial), consistent
 with a replay being decided on the 30 s heartbeat verdict [inferred, not verified]. So the four nominal gaps are
 not four test points, and binning fires by the time they were seen makes "fires sit at 60 s or more"
 partly circular.
@@ -65,7 +65,7 @@ partly circular.
 
 The harness classified trial 12 as a hold; that was wrong. The run's own counters show gateway-1's
 `server_lost_state` went 83 to 85 across trial 12 (two full replays, the first and the second), the same as in
-every trial recorded as a fire, and the one-per-trial rises of the seven holds (68, 69, 73, 74, 80, 81, 86). The
+every trial recorded as a fire, and the one-per-trial rises of the seven holds (68, 69, 74, 75, 80, 81, 86 at the end of the seven hold trials). The
 harness reads the counter, then the rows, and the second replay landed between the two reads. The run's printed
 summary (7 held at 60 s or more, 1 hold) is therefore wrong on that point and is corrected here; the run files
 are not edited. Trial 13's void follows from it: its first drop came about 10 s after trial 12's unrecorded
@@ -90,7 +90,7 @@ proven degraded only if both `yuzu_server_gateway_route_write_failed_total{op="s
 |---|---|---|
 | Windows proven degraded | 6 of 6 | 6 of 6 |
 | Full replay (`server_lost_state`, gateway-1) inside the window, as the harness recorded it | 0 of 6 | 1 of 6 (window 5) |
-| Full replay on gateway-1 between this window's snapshot and the next window's | 0 of 6 | 5 of 5 windows with a next snapshot (B1 to B5); B6's next snapshot is another run's, 97 to 98 |
+| Full replay on gateway-1 from this window's start snapshot to the next window's start snapshot | 0 of 6 | 5 of 5 windows with a next snapshot (B1 to B5); B6's next snapshot is another run's, 97 to 98 |
 | Deleted row replayed after the fault was undone | n/a | 6 of 6, in 5 to 27 s |
 
 Per-window failed lookups were 84 to 93 and degraded batches 84 to 93.
@@ -154,7 +154,7 @@ Found in review and not fixed here; this is a lab harness run by hand, one run a
   rows, so a replay landing between the two is recorded as a hold (trial 12), and the degraded-read snapshot is
   taken when the row is back, before a later full replay. Neither raises a harness failure. A fix would re-read
   the counter after declaring a hold, and take the degraded-read delta from one window's start to the next.
-  Neither is done here and no run was repeated; the corrections above come from reading the runs' own counter
+  Neither is done here, no issue is filed for them yet (filing needs the project owner's go), and no run was repeated; the corrections above come from reading the runs' own counter
   snapshots.
 - **Order of the end-of-run markers.** The `INVALID` marker is removed before `COMPLETE` is written, so a kill
   in between leaves neither.
