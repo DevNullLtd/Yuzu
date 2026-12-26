@@ -7771,11 +7771,14 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/upgrading.md#product-packs-migrate-to-postgres-productpackstore-adr-0054"
       - alert: YuzuProductPackCompensationPartial
         # #3481: install()'s best-effort compensating rollback (undoing
-        # already-installed sibling-store content after a late persist or
-        # duplicate-item-id failure) did not fully succeed at least once — a
+        # already-installed sibling-store content after a late persist,
+        # duplicate-item-id, later database error or later authorization
+        # refusal, #10614) did not fully succeed at least once — a
         # sibling delete itself failed (referential-integrity refusal outside
-        # the bundle's own dependency chain) or compensate_fn threw. Either
-        # way this is a KNOWN, NOT auto-retried gap (see the changelog
+        # the bundle's own dependency chain), compensate_fn threw, or an
+        # undo met a database error and the items after it were not tried
+        # ("NOT TRIED" log lines). In every case
+        # this is a KNOWN, NOT auto-retried gap (see the changelog
         # fragment and product_pack_store.hpp) — a residual orphan needs
         # manual/operator cleanup via that sibling store's own DELETE route
         # (no bulk reconciliation sweep exists). RELIES ON THE PRE-SEED in
@@ -7798,9 +7801,10 @@ groups:
             it OR was never attempted because the transaction's true outcome
             couldn't be confirmed. READ THE PAIRED spdlog::error LINE FIRST —
             it distinguishes the two shapes. If it names a specific kind/item
-            id ("compensation FAILED for <kind> '<item_id>'"), that item is a
-            confirmed orphan: delete it directly through that sibling store's
-            own route (DELETE /api/instructions/{id}, /api/policies/{id} or
+            id ("compensation FAILED for <kind> '<item_id>'" or "compensation
+            NOT TRIED for <kind> '<item_id>'"; one attempt can log several),
+            each item named is a confirmed orphan: delete it directly
+            through that sibling store's own route (DELETE /api/instructions/{id}, /api/policies/{id} or
             /api/policy-fragments/{id}, /api/workflows/{id}); delete the
             schedules, workflows and fragments that name an orphan definition first,
             because its DELETE answers 409 while they exist. If it instead
@@ -10449,6 +10453,35 @@ groups:
             flag is off, another server turned four-eyes on: start this one with the flag too, or
             turn four-eyes off deliberately with --four-eyes-acknowledge-disable.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+      - alert: YuzuFourEyesAutomationRefused
+        # Four-eyes P2 (owner ruling D2 A): while four-eyes is enforcing, a schedule, a schedule's
+        # outbox delivery, a policy remediation, a policy check or an /auto Deploy run whose action
+        # changes a device stops before it sends anything (four_eyes_automation.hpp). The counter
+        # is pre-seeded at 0 for every automation and reason at boot, so the first refusal is an
+        # increase. The alert is active for about 15 minutes after each refusal and then clears; a
+        # schedule refused less often than every 15 minutes makes it fire and clear in turn. Three
+        # labels name something to act on: schedule (a schedule to disable), policy_check (a policy
+        # to disable) and deployment (a deploy page to close, or a deployment to delete).
+        # schedule_delivery counts each queued occurrence once and policy_remediation counts manual
+        # remediate requests, so neither has anything to disable.
+        expr: |
+          sum by (instance, automation, reason) (increase(yuzu_four_eyes_automation_refused_total[15m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Four-eyes stopped a {{ $labels.automation }} automation on {{ $labels.instance }}"
+          description: >-
+            On {{ $labels.instance }} four-eyes refused a {{ $labels.automation }} run with
+            {{ $labels.reason }} in the last 15 minutes, before anything was sent. While four-eyes is
+            enforcing, schedules, policy remediation, policy checks and /auto Deploy runs that change a
+            device do not run. schedule with second_person_required: disable the schedule its audit
+            row names. policy_check with second_person_required: disable the policy its blocked rows or
+            policy.dispatch row name. deployment: close its deploy page, or delete the deployment.
+            schedule_delivery and policy_remediation: nothing to disable, it clears 15 minutes after
+            the last refusal. With four_eyes_state_unknown the state could not
+            be read: see YuzuFourEyesStateUnknown.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing"
       - alert: YuzuFourEyesStateUnknown
         # No read of the durable state has succeeded for more than 180 s. A server whose own flag is
         # off then enforces with four_eyes_state_unknown at every dispatch; a server whose flag is on
@@ -10684,9 +10717,9 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundRetentionPassFailed
-        # An outbound retention pass failed (the store call errored). Old requests and dedup
-        # tombstones are then not pruned until a pass succeeds; nothing is sent or lost because of
-        # it.
+        # An outbound retention pass failed (the store call errored). Variable values, old
+        # requests and dedup tombstones are then not removed or deleted until a pass succeeds;
+        # nothing is sent or lost because of it.
         expr: |
           sum by (job) (increase(yuzu_server_outbound_retention_passes_total{result="error"}[1h])) > 0
         for: 0m
@@ -10695,24 +10728,76 @@ groups:
         annotations:
           summary: "An outbound retention pass failed ({{ $labels.job }})"
           description: >-
-            An outbound retention pass ended in error in the last hour. Old requests and dedup
-            tombstones are not pruned until one succeeds. Check the database and the server log.
+            An outbound retention pass ended in error in the last hour. Variable values, old
+            requests and dedup tombstones are not removed or deleted until one succeeds. Check the
+            database and the server log.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundRetentionDeclined
-        # A retention pass declined to delete because the clock reading was not trusted
-        # (declined_clock) or the pass has no anchor yet (declined_bootstrap). Nothing is deleted
-        # on a declined pass, and the next pass with the same facts deletes. Informational: a
-        # declined pass is the guard working.
+        # A retention pass declined to run because the clock reading was not trusted
+        # (declined_clock) or the pass has no anchor yet (declined_bootstrap). A declined pass
+        # removes, deletes or changes no request row, and the next pass with the same
+        # facts runs. Informational: a declined pass is the guard working.
         expr: |
           sum by (job) (increase(yuzu_server_outbound_retention_passes_total{result=~"declined_.*"}[24h])) > 0
         for: 0m
         labels:
           severity: info
         annotations:
-          summary: "An outbound retention pass declined to delete ({{ $labels.job }})"
+          summary: "An outbound retention pass declined to run ({{ $labels.job }})"
           description: >-
-            An outbound retention pass declined to delete in the last 24 hours, because the clock
-            reading was not trusted or the pass has no anchor yet. Check the host and database
-            clocks if it repeats.
+            An outbound retention pass declined to run in the last 24 hours, so it removed or
+            deleted nothing, because the clock reading was not trusted or the pass has no anchor
+            yet. Check the host and database clocks if it repeats.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundRetentionPayloadsOverdue
+        # Ended requests that still hold their values more than a day past the 30 day payload
+        # window (31 days in all). The payload drop runs hourly and stops each tick at a cap,
+        # so this is the signal that it is not keeping up or is not running: a stalled or failing
+        # pass, a clock decline that does not clear, or requests ending faster than the drain
+        # ceiling (240 statements of 1,000 rows, or 5 minutes, per pass per hour). The value is
+        # a database count. Every replica reads it on its 30 second gauge refresh, so the largest
+        # value per job is used. Six hours of a non-zero count rides over the one hourly tick
+        # that was lost to a failed or declined pass.
+        expr: |
+          max by (job) (yuzu_server_outbound_retention_payloads_overdue) > 0
+        for: 6h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbound requests hold their values past the retention window ({{ $labels.job }})"
+          description: >-
+            {{ $value | printf "%.0f" }} ended outbound requests still hold their variable values
+            more than 31 days after they ended, and there has been at least one for 6 hours. The
+            drop runs hourly. Read the retention pass results (YuzuOutboundRetentionPassFailed,
+            YuzuOutboundRetentionDeclined, YuzuOutboundRetentionLockHeld) and the server log
+            first; if every pass succeeds, the backlog is larger than one tick's drain and the
+            runbook says what to do.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundRetentionLockHeld
+        # A retention pass waited on a database lock for longer than its bound and gave up
+        # (result="lock_held"): another session holds a lock on the table. The pass is rolled back
+        # whole, so it removes, deletes or changes no request row, and is retried on the next hourly
+        # tick. One occurrence is routine, and a second replica overlapping the first does not count
+        # here at all (that is result="skipped_lock", which is not read). A drain ends at its first
+        # failed pass, so one replica records at most one such result an hour for a target. The rule
+        # sums over replicas, so the per-hour reasoning holds per replica: with one blocked replica,
+        # at least five in six hours means nearly every hourly pass of that target on it is failing
+        # for the same reason, and with several blocked replicas the rule fires sooner (two replicas
+        # blocked three times each in six hours also fire it).
+        expr: |
+          sum by (job, target) (increase(yuzu_server_outbound_retention_passes_total{result="lock_held"}[6h])) >= 5
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbound retention is blocked by a held database lock ({{ $labels.job }}, {{ $labels.target }})"
+          description: >-
+            The outbound retention pass for {{ $labels.target }} was blocked by a held database
+            lock at least five times in the last six hours, counted across all replicas (one
+            replica records at most one such pass an hour), and those passes removed or deleted
+            nothing. A single blocked pass is routine and is not reported. Find the session that
+            holds the lock (the server log names the stage that was blocked) and end it.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"

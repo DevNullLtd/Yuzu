@@ -96,6 +96,7 @@
 #include "dispatch_caller.hpp"          // DispatchCaller, ApprovalProvenance
 #include "dispatch_confined_arms.hpp"   // ConfinedDispatchOutcome
 #include "dispatch_position.hpp"         // DispatchPosition (#3678)
+#include "four_eyes_automation.hpp"      // FourEyesRefusalFn (four-eyes P2)
 
 #include <yuzu/command_replay_horizon.hpp> // kMaxOutboxRedeliveryHorizonCommands (#3678)
 
@@ -162,6 +163,9 @@ public:
         DispatchFn dispatch_fn;                        // required
         ResolveCallerFn resolve_caller;                // required
         ArmingCheckFn arming_check;                    // required (fail-closed when unset)
+        // Four-eyes P2: the refusal a delivery of plugin.action meets while four-eyes is enforcing
+        // (four_eyes_automation.hpp). Unset = never asked; the chokepoint still refuses at send.
+        yuzu::server::FourEyesRefusalFn four_eyes_refusal;
         // Mirrors ScheduleRunner/QuarantineContainmentReconciler: a shutdown
         // request stops the loop starting the NEXT occurrence; one already
         // in flight completes. Unset = never stop.
@@ -232,7 +236,7 @@ private:
     /// Precondition (governance Gate 8 re-review, cpp-safety NICE): every
     /// caller MUST guard `d_.execution_tracker != nullptr` (and a non-empty
     /// execution_id) itself before calling — this method dereferences it
-    /// unconditionally. All 4 current call sites already do; this is not
+    /// unconditionally. Every current call site already does; this is not
     /// re-checked here so a caller's own guard stays the single source of
     /// truth for whether this occurrence has an execution row to bookkeep
     /// at all.
@@ -240,6 +244,16 @@ private:
                                              const std::string& principal,
                                              const std::string& occurrence_id,
                                              std::string_view context);
+    /// The `exec_not_cancelled=...` token a terminal audit row carries for `outcome` (with its
+    /// leading space), or empty when the execution row reached its end state. The ONE mapping,
+    /// shared by every terminal branch that cancels through `decline_or_cancel_exec`.
+    static std::string exec_not_cancelled_annotation(ExecCancelOutcome outcome);
+    /// Four-eyes P2: settle an occurrence four-eyes refused (`second_person_required`) as the
+    /// permanent `four_eyes_schedule_refused` failure: mark it failed, cancel its execution
+    /// row through `decline_or_cancel_exec`, and audit `denied`, all gated on owning the mark.
+    /// Called from the pre-send check and from the send's own chokepoint answer.
+    void refuse_for_four_eyes(const OutboxCommand& c, const std::string& lock_name,
+                              std::int64_t epoch);
     void count(const char* name);
     // Labeled companion to count(): the bare counter above stays a single
     // series (dashboards/alerts-in-waiting keep working unchanged), while this

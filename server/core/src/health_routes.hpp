@@ -266,7 +266,8 @@ namespace health {
 
 /// The per-source rate-limit gate for `/health` and `/api/health`, called by the
 /// pre-routing chokepoint in server.cpp with `api_rate_limiter_` (the `--rate-limit`
-/// limiter, default 100 requests/second per source). Only a request that carries a
+/// limiter, default 100 requests/second per source), or for a reserved source (#10879) with the
+/// reserved instance of the same rate. Only a request that carries a
 /// credential header (`request_carries_credential`) is charged. The check is on header
 /// presence, whether or not the credential is valid, and is coarse by design: a `Cookie`
 /// without a `yuzu_session=` value or a non-Bearer `Authorization` header is charged

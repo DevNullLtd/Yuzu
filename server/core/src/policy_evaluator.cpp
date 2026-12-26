@@ -361,13 +361,15 @@ PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
         d_.metrics->describe("yuzu_server_policy_instruction_pair_mismatch_total",
                              "Policy dispatches whose instruction definition resolves to a different "
                              "(plugin, action) than the pair the fragment's author was authorised "
-                             "for. One increment per dispatch call, counted even when the dispatch "
-                             "gate refuses the pair first.",
+                             "for. One increment per dispatch call (or per manual remediation that "
+                             "four-eyes stopped first), counted even when the dispatch gate refuses "
+                             "the pair first.",
                              "counter");
         d_.metrics->describe("yuzu_server_policy_snapshot_missing_total",
                              "Policy dispatches of a fragment that holds no authorised-pair snapshot "
                              "(no record of the actions its instructions were approved for). One "
-                             "increment per dispatch call.",
+                             "increment per dispatch call (or per manual remediation that four-eyes "
+                             "stopped first).",
                              "counter");
         d_.metrics->describe("yuzu_server_policy_instruction_missing_total",
                              "Policy dispatches whose instruction does not exist (deleted after the "
@@ -395,7 +397,7 @@ PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
     // continuously rather than only at boot.
 
     // G01: describe and pre-seed the refusal counter at 0, one series per reason, so a rate()
-    // over it exists before the first refusal. The ten labels are the lowercase tokens the
+    // over it exists before the first refusal. The twelve labels are the lowercase tokens the
     // `blocked` row, the audit detail and the log use too (`to_string`).
     if (d_.metrics) {
         d_.metrics->describe(
@@ -404,7 +406,8 @@ PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
             "per refused dispatch call (per policy and phase per attempt, not per target), "
             "whether or not an audit row is written. Reasons: unclassified, ambiguous, gated, "
             "destructive, reserved, unwired, dispatch_identifier_invalid, approval_required, "
-            "instruction_pair_mismatch, snapshot_missing.",
+            "instruction_pair_mismatch, snapshot_missing, fix_blocked_four_eyes, "
+            "check_blocked_four_eyes.",
             "counter");
         for (const auto reason :
              {PolicyDispatchDenialReason::Unclassified, PolicyDispatchDenialReason::Ambiguous,
@@ -413,7 +416,9 @@ PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
               PolicyDispatchDenialReason::DispatchIdentifierInvalid,
               PolicyDispatchDenialReason::ApprovalRequired,
               PolicyDispatchDenialReason::InstructionPairMismatch,
-              PolicyDispatchDenialReason::SnapshotMissing}) {
+              PolicyDispatchDenialReason::SnapshotMissing,
+              PolicyDispatchDenialReason::FixBlockedFourEyes,
+              PolicyDispatchDenialReason::CheckBlockedFourEyes}) {
             d_.metrics->counter("yuzu_server_policy_dispatch_denied_total",
                                 {{"reason", std::string(to_string(reason))}});
         }
@@ -726,6 +731,20 @@ private:
 /// How a definition's current pair compares with the fragment's authorised-pair snapshot.
 enum class SnapshotState { Match, Mismatch, Missing };
 
+/// Counts a snapshot that is not a match, by phase. The ONE count both compare sites use
+/// (dispatch_instruction and refuse_fix_for_four_eyes), so the two can never count differently.
+void count_snapshot_state(yuzu::MetricsRegistry* metrics, SnapshotState state,
+                          std::string_view phase) {
+    if (metrics == nullptr || state == SnapshotState::Match)
+        return;
+    metrics
+        ->counter(state == SnapshotState::Mismatch
+                      ? "yuzu_server_policy_instruction_pair_mismatch_total"
+                      : "yuzu_server_policy_snapshot_missing_total",
+                  {{"phase", std::string(phase)}})
+        .increment();
+}
+
 /// The snapshot is `{"<id>":{"plugin":"p","action":"a"}}`, two fields never a joined string (both
 /// parts may contain '.', so "a.b"+"c" and "a"+"b.c" would collide). The compare is two string
 /// equalities. No snapshot at all (empty, or not an object) is `Missing`; a snapshot that has no
@@ -810,13 +829,7 @@ PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
     std::string approved_action;
     const auto snapshot_state = compare_snapshot(snapshot, instruction_id, def.plugin, def.action,
                                                  &approved_plugin, &approved_action);
-    if (d_.metrics && snapshot_state != SnapshotState::Match)
-        d_.metrics
-            ->counter(snapshot_state == SnapshotState::Mismatch
-                          ? "yuzu_server_policy_instruction_pair_mismatch_total"
-                          : "yuzu_server_policy_snapshot_missing_total",
-                      {{"phase", std::string(phase)}})
-            .increment();
+    count_snapshot_state(d_.metrics, snapshot_state, phase);
 
     // G01: the action approval requirement is applied HERE, before anything is minted or
     // sent. This is the only place `dispatch_fn` is reached, so one refusal covers the check,
@@ -847,20 +860,31 @@ PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
     }
 
     // WP06 F4 (F1): the operator, after the gate and before the snapshot. A refused operator
-    // causes no status write: the snapshot refusal below is only ever written for a caller who
-    // was already authorised. The pair handed over is the one about to be dispatched.
+    // causes no status write (a four-eyes refusal of an authorised operator is the exception,
+    // answered after the snapshot below): the snapshot refusal below is only ever written for a
+    // caller who was already authorised. The pair handed over is the one about to be dispatched.
     // (These two results are NOT named `refused`: tests/test_policy_dispatch_wiring_lexical.py pins
     // that the first `return refused;` in this file is the gate's, ahead of dispatch_fn.)
+    bool caller_four_eyes = false;
     if (caller_authorize) {
         DispatchInstructionResult caller_result;
         if (!*caller_authorize) {
             caller_result.caller_refusal =
-                CallerRefusal{503, "operator authorization is not available"}; // unwired: fail closed
+                CallerRefusal{503, "operator authorization is not available",
+                              false}; // unwired: fail closed, not retryable
             return caller_result;
         }
         if (auto refusal = (*caller_authorize)(instruction_id, def.plugin, def.action)) {
-            caller_result.caller_refusal = std::move(*refusal);
-            return caller_result;
+            // Four-eyes P2: the dry run reads the four-eyes state again, so it can answer
+            // second_person_required for a fix refuse_fix_for_four_eyes admitted (the state
+            // changed in between). The route has checked that the refusal names this pair. It is
+            // answered below as the early refusal is, after the snapshot, which outranks it.
+            if (refusal->denial_reason !=
+                detail::to_string(detail::DispatchDenialReason::SecondPersonRequired)) {
+                caller_result.caller_refusal = std::move(*refusal);
+                return caller_result;
+            }
+            caller_four_eyes = true;
         }
     }
 
@@ -876,12 +900,68 @@ PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
         snapshot_result.approved_action = approved_action;
         return snapshot_result;
     }
+    if (caller_four_eyes) {
+        count_four_eyes_automation_refusal(d_.metrics, "policy_remediation",
+                                           detail::DispatchDenialReason::SecondPersonRequired);
+        DispatchInstructionResult four_eyes_result;
+        four_eyes_result.denied_plugin = def.plugin;
+        four_eyes_result.denied_action = def.action;
+        four_eyes_result.denial =
+            PolicyDispatchDenial{PolicyDispatchDenialReason::FixBlockedFourEyes};
+        return four_eyes_result;
+    }
+
+    // Four-eyes P2 (CA-M1, owner ruling 2026-12-20): while four-eyes is enforcing, a check or
+    // post-fix check whose action changes a device is refused HERE, after the snapshot (a tamper
+    // refusal wins) and before anything is minted or sent. A check that only reads is never
+    // refused (four_eyes_denial answers nullopt for it). The fix is not asked here: while
+    // enforcing, refuse_fix_for_four_eyes refuses it before any claim is taken. A state that
+    // could not be read holds the check: no status is written, and since the interval was
+    // already stamped, the policy's next due check (or a retried /evaluate) asks again.
+    if (phase == "check" || phase == "verify") {
+        if (const auto four_eyes = ask_four_eyes(d_.four_eyes_refusal, def.plugin, def.action)) {
+            count_four_eyes_automation_refusal(d_.metrics, "policy_check", *four_eyes);
+            DispatchInstructionResult four_eyes_result;
+            four_eyes_result.denied_plugin = def.plugin;
+            four_eyes_result.denied_action = def.action;
+            if (*four_eyes == detail::DispatchDenialReason::FourEyesStateUnknown)
+                four_eyes_result.four_eyes_held = true;
+            else
+                four_eyes_result.denial =
+                    PolicyDispatchDenial{PolicyDispatchDenialReason::CheckBlockedFourEyes};
+            return four_eyes_result;
+        }
+    }
 
     auto execid = gen_execution_id();
     if (send_started)
         *send_started = true; // UP-g8-1: past this point the instruction may have been sent
     auto outcome = d_.dispatch_fn(def.plugin, def.action, targets, /*scope_expr=*/"", parameters,
                                   execid);
+    // Four-eyes P2: the send gate reads the four-eyes state again, so it can refuse a pair the
+    // early check above (or refuse_fix_for_four_eyes) admitted, when the state changed in
+    // between. That refusal comes before any targeting (nothing was sent), and is answered
+    // exactly as the early one: a check or post-fix check is held or blocked with
+    // check_blocked_four_eyes, and a fix is blocked with fix_blocked_four_eyes or held.
+    if (outcome.sent == 0 && outcome.denied &&
+        (outcome.denied->reason == detail::DispatchDenialReason::SecondPersonRequired ||
+         outcome.denied->reason == detail::DispatchDenialReason::FourEyesStateUnknown)) {
+        if (send_started)
+            *send_started = false;
+        const auto reason = outcome.denied->reason;
+        count_four_eyes_automation_refusal(
+            d_.metrics, phase == "fix" ? "policy_remediation" : "policy_check", reason);
+        DispatchInstructionResult four_eyes_result;
+        four_eyes_result.denied_plugin = def.plugin;
+        four_eyes_result.denied_action = def.action;
+        if (reason == detail::DispatchDenialReason::FourEyesStateUnknown)
+            four_eyes_result.four_eyes_held = true;
+        else
+            four_eyes_result.denial = PolicyDispatchDenial{
+                phase == "fix" ? PolicyDispatchDenialReason::FixBlockedFourEyes
+                               : PolicyDispatchDenialReason::CheckBlockedFourEyes};
+        return four_eyes_result;
+    }
     return DispatchInstructionResult{.execution_id = execid,
                                      .outcome = std::move(outcome),
                                      .denial = std::nullopt,
@@ -893,7 +973,8 @@ PolicyEvaluator::DenialAudit
 PolicyEvaluator::record_denial_status(const std::string& policy_id, std::string_view phase,
                                       const std::vector<std::string>& targets,
                                       const DispatchInstructionResult& r, DispatchOrigin origin,
-                                      std::optional<int64_t> expected_gen) {
+                                      std::optional<int64_t> expected_gen,
+                                      std::optional<int64_t> unclaimed_stale_seconds) {
     DenialAudit audit;
     if (!r.denial)
         return audit;
@@ -933,11 +1014,25 @@ PolicyEvaluator::record_denial_status(const std::string& policy_id, std::string_
     if (d_.policy_store && !targets.empty()) {
         PolicyStore::MarkBlockedProgress progress;
         auto marked = d_.policy_store->mark_blocked(policy_id, targets, phase, r.denied_plugin,
-                                                    r.denied_action, token, expected_gen, &progress);
+                                                    r.denied_action, token, expected_gen, &progress,
+                                                    unclaimed_stale_seconds);
         if (marked) {
-            // Every target now carries this refusal (a fenced-out one belongs to a sibling): an
-            // earlier lost write for these agents no longer stands. Other agents' entries stay.
-            clear_unwritten(policy_id, targets);
+            if (marked->left_alone > 0)
+                spdlog::info("policy_evaluator: policy={} phase={} reason={}: {} device(s) left "
+                             "as they were (not non_compliant, a remediation in flight, or the "
+                             "retry cap reached)",
+                             policy_id, phase, token, marked->left_alone);
+            // Every written target now carries this refusal (a fenced-out one belongs to a
+            // sibling): an earlier lost write for these agents no longer stands. A target the
+            // unclaimed-only guard left alone was not written, so its entry stays, as do other
+            // agents' entries.
+            const std::set<std::string> alone(marked->left_alone_ids.begin(),
+                                              marked->left_alone_ids.end());
+            std::vector<std::string> written;
+            for (const auto& id : targets)
+                if (!alone.contains(id))
+                    written.push_back(id);
+            clear_unwritten(policy_id, written);
             changed = marked->changed;
             if (d_.metrics) {
                 // A target a sibling reclaimed is a real fence skip (the alert watches it); a
@@ -971,10 +1066,13 @@ PolicyEvaluator::record_denial_status(const std::string& policy_id, std::string_
                 const std::set<std::string> all(targets.begin(), targets.end());
                 unwritten.assign(all.begin(), all.end());
             }
-            const std::set<std::string> missed(unwritten.begin(), unwritten.end());
+            std::set<std::string> missed(unwritten.begin(), unwritten.end());
+            // A target an earlier chunk left alone was reached but not written: keep its entry.
+            const std::set<std::string> alone(progress.left_alone_ids.begin(),
+                                              progress.left_alone_ids.end());
             std::vector<std::string> reached;
             for (const auto& id : std::set<std::string>(targets.begin(), targets.end()))
-                if (!missed.contains(id))
+                if (!missed.contains(id) && !alone.contains(id))
                     reached.push_back(id);
             clear_unwritten(policy_id, reached);
             note_unwritten(policy_id, unwritten);
@@ -1043,8 +1141,10 @@ void PolicyEvaluator::emit_denial_audit(const DenialAudit& a) {
 void PolicyEvaluator::record_denial(const std::string& policy_id, std::string_view phase,
                                     const std::vector<std::string>& targets,
                                     const DispatchInstructionResult& r, DispatchOrigin origin,
-                                    std::optional<int64_t> expected_gen) {
-    emit_denial_audit(record_denial_status(policy_id, phase, targets, r, origin, expected_gen));
+                                    std::optional<int64_t> expected_gen,
+                                    std::optional<int64_t> unclaimed_stale_seconds) {
+    emit_denial_audit(record_denial_status(policy_id, phase, targets, r, origin, expected_gen,
+                                           unclaimed_stale_seconds));
 }
 
 std::expected<PolicyEvaluator::KickoffOutcome, std::string>
@@ -1161,7 +1261,10 @@ PolicyEvaluator::kickoff_check(const Policy& p, DispatchOrigin origin) {
             complete = write_error_verdicts(
                 p.id, targets, R"({"phase":"check","result":"instruction_missing"})", std::nullopt);
         }
-        return KickoffOutcome{.execution_id = {}, .denial = std::nullopt, .instruction_missing = true};
+        return KickoffOutcome{.execution_id = {},
+                              .denial = std::nullopt,
+                              .instruction_missing = true,
+                              .four_eyes_held = false};
     }
     if (dispatch_result->denial) {
         // Refused (G01): nothing was sent and no execution id exists, so there is no in-flight
@@ -1169,7 +1272,20 @@ PolicyEvaluator::kickoff_check(const Policy& p, DispatchOrigin origin) {
         record_denial(p.id, "check", targets, *dispatch_result, origin, std::nullopt);
         return KickoffOutcome{.execution_id = {},
                               .denial = dispatch_result->denial,
-                              .instruction_missing = false};
+                              .instruction_missing = false,
+                              .four_eyes_held = false};
+    }
+    if (dispatch_result->four_eyes_held) {
+        // Four-eyes P2 (CA-M1): the four-eyes state could not be read for a check that changes a
+        // device. Nothing was sent and no status is written; the policy's next due check (or a
+        // retried /evaluate) asks again.
+        spdlog::warn("policy_evaluator: check for policy {} held: the four-eyes state could not "
+                     "be read, so nothing was sent",
+                     p.id);
+        return KickoffOutcome{.execution_id = {},
+                              .denial = std::nullopt,
+                              .instruction_missing = false,
+                              .four_eyes_held = true};
     }
     if (dispatch_result->execution_id.empty())
         return KickoffOutcome{};
@@ -1191,7 +1307,10 @@ PolicyEvaluator::kickoff_check(const Policy& p, DispatchOrigin origin) {
                                       .verify_parameters_json = "",
                                       .verify_snapshot = ""});
     }
-    return KickoffOutcome{.execution_id = execid, .denial = std::nullopt, .instruction_missing = false};
+    return KickoffOutcome{.execution_id = execid,
+                          .denial = std::nullopt,
+                          .instruction_missing = false,
+                          .four_eyes_held = false};
 }
 
 void PolicyEvaluator::dispatch_due() {
@@ -1365,6 +1484,123 @@ PolicyEvaluator::remediate(const std::string& policy_id, const std::vector<std::
     return remediate_impl(policy_id, agent_ids, &caller);
 }
 
+namespace {
+/// The phase a four-eyes refusal of a fix is recorded under (see refuse_fix_for_four_eyes).
+constexpr std::string_view kFourEyesFixPhase = "fix";
+} // namespace
+
+std::optional<PolicyEvaluator::RemediateResult> PolicyEvaluator::refuse_fix_for_four_eyes(
+    const std::string& policy_id, const std::string& fix_instruction,
+    const std::vector<std::string>& targets, const RemediateCaller* caller,
+    const std::string& snapshot) {
+    if (!d_.four_eyes_refusal || !d_.instruction_store)
+        return std::nullopt;
+    // A failed read or a deleted instruction is left to the dispatch path, which reports both
+    // with its own answer (degraded, or `instruction_missing`); four-eyes plays no part in it.
+    auto def_result = d_.instruction_store->get_definition(fix_instruction);
+    if (!def_result || !*def_result)
+        return std::nullopt;
+    const auto& def = **def_result;
+    // The G01 dispatch seam first: a fix it refuses (gated, destructive, reserved, an approval
+    // mode other than auto, ...) is refused by the dispatch path under that reason, whether or
+    // not four-eyes enforces. Four-eyes would not lift it, so reporting it as fix_blocked_four_eyes
+    // would say it returns once four-eyes allows it, which is false. An unwired registry is that
+    // path's too.
+    if (!d_.capability_registry || !authorize_policy_dispatch(*d_.capability_registry, def.plugin,
+                                                              def.action, def.approval_mode))
+        return std::nullopt;
+    const auto four_eyes = d_.four_eyes_refusal(def.plugin, def.action);
+    if (!four_eyes)
+        return std::nullopt;
+    // WP06 F4: the authorised-pair snapshot is compared and COUNTED here, before every return
+    // below, as dispatch_instruction counts it before the gate and the operator: every exit of
+    // this function returns, so the dispatch seam's own count is never reached for the same
+    // request, and a repointed fix is counted once whether four-eyes is enforcing or not.
+    std::string approved_plugin;
+    std::string approved_action;
+    const auto snapshot_state = compare_snapshot(snapshot, fix_instruction, def.plugin, def.action,
+                                                 &approved_plugin, &approved_action);
+    count_snapshot_state(d_.metrics, snapshot_state, kFourEyesFixPhase);
+
+    RemediateResult out;
+    out.four_eyes = *four_eyes;
+    // The operator first, then the snapshot, then an unreadable four-eyes state (PR #10923
+    // review): a caller the fix is forbidden to, or a repointed fix, gets its own final answer
+    // even while the state cannot be read, and only a fix that would otherwise run is held
+    // with the retryable answer. A refusal of the operator for any other reason keeps its own
+    // answer, and an operator who may not run the fix causes no status write. While four-eyes is
+    // enforcing the dry run itself answers `second_person_required` for an operator who holds the
+    // grant, unless the kill switch was read as off for the fix on every OS (then it answers
+    // `kill_switched`). An operator caller with no authoriser wired fails closed (503, not
+    // retryable), as dispatch_instruction does.
+    if (caller && !caller->authorize) {
+        out.four_eyes.reset();
+        out.caller_refusal = CallerRefusal{503, "operator authorization is not available", false};
+        out.error = "operator not authorized for the fix instruction";
+        return out;
+    }
+    if (caller) {
+        if (auto refusal = caller->authorize(fix_instruction, def.plugin, def.action);
+            refusal &&
+            refusal->denial_reason !=
+                detail::to_string(detail::DispatchDenialReason::SecondPersonRequired) &&
+            refusal->denial_reason !=
+                detail::to_string(detail::DispatchDenialReason::FourEyesStateUnknown)) {
+            out.four_eyes.reset();
+            out.caller_refusal = std::move(*refusal);
+            out.error = "operator not authorized for the fix instruction";
+            return out;
+        }
+    }
+    if (snapshot_state == SnapshotState::Match &&
+        *four_eyes == detail::DispatchDenialReason::FourEyesStateUnknown) {
+        // A failed read of the four-eyes state, not a verdict on the fix: nothing is written.
+        count_four_eyes_automation_refusal(d_.metrics, "policy_remediation", *four_eyes);
+        out.degraded = true;
+        out.error = "the four-eyes state could not be read, so the fix was not sent; try again";
+        return out;
+    }
+    DispatchInstructionResult r;
+    r.denied_plugin = def.plugin;
+    r.denied_action = def.action;
+    // WP06 F4: the authorised-pair snapshot outranks four-eyes (owner ruling 2026-12-20). A fix
+    // whose definition no longer matches the pair the author was authorised for (or whose
+    // fragment has no snapshot) would not run once four-eyes allows it either, so it is refused
+    // under the snapshot reason (counted above) and its audit row names the approved pair,
+    // exactly as dispatch_instruction does.
+    if (snapshot_state != SnapshotState::Match) {
+        r.denial = PolicyDispatchDenial{snapshot_state == SnapshotState::Mismatch
+                                            ? PolicyDispatchDenialReason::InstructionPairMismatch
+                                            : PolicyDispatchDenialReason::SnapshotMissing};
+        r.approved_plugin = approved_plugin;
+        r.approved_action = approved_action;
+        out.four_eyes.reset();
+    } else {
+        count_four_eyes_automation_refusal(d_.metrics, "policy_remediation", *four_eyes);
+        r.denial = PolicyDispatchDenial{PolicyDispatchDenialReason::FixBlockedFourEyes};
+    }
+
+    // No claim is taken, so the `blocked` write is mark_blocked's UNCLAIMED-ONLY mode: it writes
+    // only a row that is `non_compliant` or already `blocked` (a compliant, unknown, error or
+    // unchecked device named in `agent_ids` keeps its status: nothing was sent), and its own
+    // statement leaves alone a row whose remediation claim is live
+    // (claim_remediation sets only the claim columns, never the status, so a row another
+    // remediation has just claimed is not yet `fixing`), or whose retry cap is reached (four-eyes
+    // allowing the fix would not make it run again). Such a row keeps the answer of the
+    // remediation that owns it. The guard is in the write, so a claim taken after this point is
+    // never overwritten either.
+    // record_denial writes the status rows and then the policy.dispatch audit row; no claim is
+    // held here, so there is nothing to release in between. The phase is the named constant so
+    // that the G01 gate's own fix refusal (below, in remediate_impl) stays the one literal site
+    // tests/test_policy_dispatch_wiring_lexical.py pins; this site is pinned by the [four_eyes]
+    // cases in test_policy_evaluator.cpp.
+    record_denial(policy_id, kFourEyesFixPhase, targets, r, DispatchOrigin::Operator,
+                  std::nullopt, d_.fixing_stale_seconds);
+    out.denial = r.denial;
+    out.error = "policy dispatch refused";
+    return out;
+}
+
 PolicyEvaluator::RemediateResult
 PolicyEvaluator::remediate_impl(const std::string& policy_id,
                                 const std::vector<std::string>& agent_ids,
@@ -1468,6 +1704,15 @@ PolicyEvaluator::remediate_impl(const std::string& policy_id,
         return out;
     }
 
+    // Four-eyes P2 (ADR-1009, owner ruling D2 A): while four-eyes is enforcing, a fix that changes
+    // a device is refused HERE, before `claim_remediation`, so no claim is taken and nothing is
+    // sent. The chokepoint would refuse the send anyway; this keeps the claim untouched and writes
+    // the typed `fix_blocked_four_eyes` status. A check or post-fix check that changes a device is
+    // refused at the dispatch seam instead (`check_blocked_four_eyes`); one that only reads runs.
+    if (auto refused = refuse_fix_for_four_eyes(policy_id, frag->fix_instruction, targets, caller,
+                                                frag->instruction_pairs))
+        return std::move(*refused);
+
     // HA WS-3 3.4: claim BEFORE dispatch via a durable per-(policy,agent) CAS
     // in PolicyStore, replacing the old process-local `remediating_`/
     // `ReservationGuard` reservation (ADR-2002 §6 finding 6a) — that guard
@@ -1569,13 +1814,22 @@ PolicyEvaluator::remediate_impl(const std::string& policy_id,
         out.error = "fix dispatch failed (unknown instruction or no agents)";
         return out;
     }
+    if (dispatch_result->four_eyes_held) {
+        // Four-eyes P2: the send gate could not read the four-eyes state. Nothing was sent or
+        // written; the claims are released unchanged, as refuse_fix_for_four_eyes answers it.
+        claim_guard.release("after a four-eyes state that could not be read");
+        out.four_eyes = detail::DispatchDenialReason::FourEyesStateUnknown;
+        out.degraded = true;
+        out.error = "the four-eyes state could not be read, so the fix was not sent; try again";
+        return out;
+    }
     if (dispatch_result->denial) {
-        // Refused (G01). Write `blocked` FIRST, fenced on this claim's generation while the
-        // claim is still held, then release: releasing first would leave a window in which a
-        // sibling replica or an operator reclaims the row and an unfenced write overwrites
-        // their `fixing`. Fenced, the write matches no row after a reclaim.
-        // The audit row is written after the release: AuditStore::log is synchronous and can
-        // wait on the pool, and the claim must not be held across it.
+        // Refused (G01), or by four-eyes at the send (fix_blocked_four_eyes). Write `blocked`
+        // FIRST, fenced on this claim's generation while the claim is still held, then release:
+        // releasing first would leave a window in which a sibling replica or an operator reclaims
+        // the row and an unfenced write overwrites their `fixing`. Fenced, the write matches no row
+        // after a reclaim. The audit row is written after the release: AuditStore::log is
+        // synchronous and can wait on the pool, and the claim must not be held across it.
         const auto pending = record_denial_status(policy_id, "fix", claimed, *dispatch_result,
                                                   DispatchOrigin::Operator, claim_gen);
         claim_guard.release("after a refused dispatch");
@@ -1583,6 +1837,8 @@ PolicyEvaluator::remediate_impl(const std::string& policy_id,
         // Not a store failure: `degraded` stays false. The message is neutral; the route
         // answers on `denial`.
         out.denial = dispatch_result->denial;
+        if (dispatch_result->denial->reason == PolicyDispatchDenialReason::FixBlockedFourEyes)
+            out.four_eyes = detail::DispatchDenialReason::SecondPersonRequired;
         out.error = "policy dispatch refused";
         return out;
     }
@@ -1894,6 +2150,15 @@ void PolicyEvaluator::collect_ready() {
                                   DispatchOrigin::Tick,
                                   f.claim_gen != 0 ? std::optional<int64_t>(f.claim_gen)
                                                    : std::nullopt);
+                } else if (result && result->four_eyes_held) {
+                    // Four-eyes P2 (CA-M1): the post-fix check changes a device and the four-eyes
+                    // state could not be read. Nothing is sent and nothing is written: the fix
+                    // ran and its claim was released above, so the targets stay `fixing` until
+                    // the stranded-fixing sweep returns them to `unknown` (fixing_stale_seconds)
+                    // and the next check scores them. Counted in the automation refusal counter.
+                    spdlog::warn("policy_evaluator: post-fix check for policy {} held: the "
+                                 "four-eyes state could not be read, so nothing was sent",
+                                 f.policy_id);
                 } else if (result && result->instruction_missing) {
                     // WP06 F4 (D3): the post-fix check's instruction was deleted. Named as such
                     // (not folded into dispatch_failed), batched and fenced on the claim.

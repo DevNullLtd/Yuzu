@@ -15,6 +15,7 @@
 #include <nlohmann/json.hpp>
 
 #include "body_cap_policy.hpp" // the pre-routing twin of kConnectionBodyMaxBytes
+#include "outbound_connection_health.hpp" // health_json
 #include "outbound_connection_store.hpp"
 #include "outbound_pack.hpp"
 #include "rest_a4_envelope_http.hpp"
@@ -318,6 +319,35 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             ok_json(json{{"connections", std::move(connections)}, {"total", list->size()}}),
             "application/json");
     });
+
+    // Per-connection queue depth, circuit state and health. Reads no connection store row itself:
+    // the closure builds the report. Two read permissions, the connection one first.
+    sink.Get("/api/v1/outbound/connections/health",
+             [this, unwired](const httplib::Request& req, httplib::Response& res) {
+                 (void)prepare(res);
+                 if (unwired(res)) {
+                     return;
+                 }
+                 if (!deps_.auth_fn(req, res)) {
+                     return;
+                 }
+                 if (!deps_.perm_fn(req, res, "OutboundConnection", "Read")) {
+                     return;
+                 }
+                 if (!deps_.perm_fn(req, res, "OutboundRequest", "Read")) {
+                     return;
+                 }
+                 if (!deps_.health_fn) {
+                     store_error(res, ob::ConnectionError::StoreUnavailable);
+                     return;
+                 }
+                 const auto report = deps_.health_fn();
+                 if (!report) {
+                     store_error(res, report.error());
+                     return;
+                 }
+                 res.set_content(ok_json(ob::health_json(*report)), "application/json");
+             });
 
     sink.Get(R"(/api/v1/outbound/connections/([0-9]+))",
              [this, read_gate](const httplib::Request& req, httplib::Response& res) {
