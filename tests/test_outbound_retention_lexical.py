@@ -69,11 +69,13 @@ store tests.
   7. The shared helper's capped delete repeats the age test outside the subselect
      (server/core/src/pg/pg_retention_guard.cpp, read for this one check). The statement's tail is
      `<subselect LIMIT><row_lock>)<outer_cutoff> RETURNING 1`, and `outer_cutoff` is empty in update
-     mode and ` AND (<ts_column>) < $1::bigint` otherwise. A request that an operator replays while
-     the delete waits for its row is `pending` again, and its timestamp is NULL; the repeat is what
-     keeps it on the PostgreSQL minors that plan the delete as a Tid Scan and do not test the ctid
-     match again. Only PostgreSQL 16.10 and 17.6 were seen to delete the row without the repeat, so a
-     run on a newer server cannot tell the text from its absence: this check can.
+     mode and ` AND ((<ts_column>) < $1::bigint) IS TRUE` otherwise. A request that an operator
+     replays while the delete waits for its row is `pending` again, and its timestamp is NULL; the
+     repeat is what keeps it on the PostgreSQL minors that plan the delete as a Tid Scan and do not
+     test the ctid match again. Only PostgreSQL 16.10 and 17.6 were seen to delete the row without
+     the repeat, so a run on a newer server cannot tell the text from its absence: this check can.
+     The repeat ends in `IS TRUE` so that it stays a filter on the row and is not taken as an index
+     condition on the outer table; the bare comparison, and `IS NOT FALSE`, are refused.
 
 The self-test mutates synthetic in-memory inputs only (it needs no real tree); the real-tree test
 runs the live checks over the tree this file sits in. The mutation suite
@@ -1184,7 +1186,7 @@ def _initialiser(toks, name):
 
 CAPPED_HEAD = " WHERE ctid IN (SELECT ctid FROM "
 CAPPED_TAIL = " < $1::bigint LIMIT $2::integer<row_lock>)<outer_cutoff> RETURNING 1"
-OUTER_CUTOFF = "<update_mode><std::string> AND (<q><spec>.<ts_column>) < $1::bigint"
+OUTER_CUTOFF = "<update_mode><std::string> AND ((<q><spec>.<ts_column>) < $1::bigint) IS TRUE"
 
 
 def guard_delete_problems(toks):
@@ -1213,8 +1215,8 @@ def guard_delete_problems(toks):
                      "delete must repeat the age test outside the subselect")
     init = _initialiser(toks, "outer_cutoff")
     if init is None or _render(init) != OUTER_CUTOFF:
-        found.append(f"{GUARD_CPP}: outer_cutoff is not empty in update mode and ` AND (<ts>) < "
-                     "$1::bigint` otherwise")
+        found.append(f"{GUARD_CPP}: outer_cutoff is not empty in update mode and ` AND ((<ts>) < "
+                     "$1::bigint) IS TRUE` otherwise")
     return found
 
 
@@ -1644,7 +1646,7 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
                     : "DELETE FROM " + q(spec.target_table);
     const char* const row_lock = update_mode ? " FOR UPDATE SKIP LOCKED" : "";
     const std::string outer_cutoff =
-        update_mode ? std::string{} : " AND (" + q(spec.ts_column) + ") < $1::bigint";
+        update_mode ? std::string{} : " AND ((" + q(spec.ts_column) + ") < $1::bigint) IS TRUE";
     pg::PgResult del = pg::exec_params(
         conn,
         (verb + " WHERE ctid IN (SELECT ctid FROM " + q(spec.target_table) + " WHERE " +
@@ -2384,7 +2386,7 @@ class SelfTest(unittest.TestCase):
                                           ' + ")" +\n         " RETURNING 1")')
         old_text = old_text.replace(
             '    const std::string outer_cutoff =\n'
-            '        update_mode ? std::string{} : " AND (" + q(spec.ts_column) + ") < $1::bigint";\n', "")
+            '        update_mode ? std::string{} : " AND ((" + q(spec.ts_column) + ") < $1::bigint) IS TRUE";\n', "")
         self.assertNotEqual(old_text, GOOD_GUARD_CPP)
         self.assertNotIn("outer_cutoff", old_text)
         m = dict(self.good)
@@ -2392,13 +2394,28 @@ class SelfTest(unittest.TestCase):
         self.assertTrue(problems(m), "the statement without the repeat must be a finding")
         # the pieces, one at a time
         self.check(gc, '")" + outer_cutoff +', '")" +')  # the repeat is declared but not used
-        self.check(gc, '" AND ("', '" AND NOT ("')
-        self.check(gc, '") < $1::bigint";', '") < $2::bigint";')
-        self.check(gc, '") < $1::bigint";', '") <= $1::bigint";')
-        self.check(gc, '" AND (" + q(spec.ts_column)', '" AND (" + q(spec.target_table)')
-        self.check(gc, 'update_mode ? std::string{} : " AND ("', 'false ? std::string{} : " AND ("')
-        self.check(gc, 'update_mode ? std::string{} : " AND ("', '" AND (" ? std::string{} : " AND ("')
-        self.check(gc, 'update_mode ? std::string{} : " AND ("', 'update_mode ? " AND (" : std::string{}; "')
+        self.check(gc, '" AND (("', '" AND NOT (("')
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") < $2::bigint) IS TRUE";')
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") <= $1::bigint) IS TRUE";')
+        self.check(gc, '" AND ((" + q(spec.ts_column)', '" AND ((" + q(spec.target_table)')
+        self.check(gc, 'update_mode ? std::string{} : " AND (("', 'false ? std::string{} : " AND (("')
+        self.check(gc, 'update_mode ? std::string{} : " AND (("',
+                   '" AND (" ? std::string{} : " AND (("')
+        self.check(gc, 'update_mode ? std::string{} : " AND (("',
+                   'update_mode ? " AND ((" : std::string{}; "')
+        # the form without `IS TRUE` (the bare comparison, which the planner may take as an index
+        # condition) is refused, and so is any other tail
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") < $1::bigint)";')
+        bare = GOOD_GUARD_CPP.replace('" AND ((" + q(spec.ts_column) + ") < $1::bigint) IS TRUE"',
+                                      '" AND (" + q(spec.ts_column) + ") < $1::bigint"')
+        self.assertNotEqual(bare, GOOD_GUARD_CPP)
+        self.assertNotIn("IS TRUE", bare)
+        m = dict(self.good)
+        m[gc] = bare
+        self.assertTrue(problems(m), "the repeat without IS TRUE must be a finding")
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") < $1::bigint) IS NOT FALSE";')
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") < $1::bigint) IS NOT TRUE";')
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") < $1::bigint) IS FALSE";')
         self.check(gc, '" RETURNING 1")', '" RETURNING 1 ")')
         self.check(gc, '" WHERE ctid IN (SELECT ctid FROM "', '" WHERE ctid = ANY (SELECT ctid FROM "')
         # a second capped statement is not accepted, and neither is none

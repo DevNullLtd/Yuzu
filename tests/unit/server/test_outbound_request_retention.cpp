@@ -1655,8 +1655,8 @@ TEST_CASE("request retention[pg]: a replay and a request pass that overlap on on
         // the delete as it was before the guard repeated the cutoff outside the subselect (the
         // repeat is pinned by the retention lexical gate). It is the statement on which the
         // versions above delete the replayed row; this check shows that the table and the
-        // settings give it the Tid Scan. With the repeat the planner may choose another join and
-        // the row is kept on every version.
+        // settings give it the Tid Scan. The pass below runs the guard's own statement, which
+        // repeats the cutoff, and the case checks that the row is kept.
         const std::string unrepeated =
             "DELETE FROM outbound_request_store.request WHERE ctid IN (SELECT ctid FROM "
             "outbound_request_store.request WHERE " +

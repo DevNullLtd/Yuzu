@@ -5,3 +5,4 @@
   Two of the prunes that use it age a column that a live update can move: the offline endpoint prune (a
   re-registration refreshes the last-seen time) and the outbound request prune (an operator's replay turns an
   old `dead` request back into a `pending` one). In the others, no update of an aged row moves its timestamp.
+  No PostgreSQL upgrade or setting is needed.

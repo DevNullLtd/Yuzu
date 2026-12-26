@@ -328,12 +328,17 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
         // it: its subselect locks the rows it returns, and PostgreSQL's documented READ COMMITTED
         // behaviour tests the subselect's condition again on a row that changed before the lock
         // was granted (no test here covers that case).
+        //
+        // The repeat is written `(<test>) IS TRUE`, not as the bare comparison, so that it stays
+        // a filter on the row and is not taken as an index condition on the outer table: the
+        // planner then reaches the outer rows as it did without the repeat. A NULL timestamp is
+        // not due, so such a row is kept.
         const std::string verb =
             update_mode ? "UPDATE " + q(spec.target_table) + " SET " + q(spec.update_set_sql)
                         : "DELETE FROM " + q(spec.target_table);
         const char* const row_lock = update_mode ? " FOR UPDATE SKIP LOCKED" : "";
         const std::string outer_cutoff =
-            update_mode ? std::string{} : " AND (" + q(spec.ts_column) + ") < $1::bigint";
+            update_mode ? std::string{} : " AND ((" + q(spec.ts_column) + ") < $1::bigint) IS TRUE";
         pg::PgResult del = pg::exec_params(
             conn,
             (verb + " WHERE ctid IN (SELECT ctid FROM " + q(spec.target_table) + " WHERE " +
