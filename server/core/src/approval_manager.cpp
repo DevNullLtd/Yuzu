@@ -1491,8 +1491,15 @@ ApprovalManager::consume_core(PGconn* held, const std::string& id, const std::st
                           redact_id(id));
         if (fault->undecidable) {
             count_person_mapping_refusal("redeem", "undecidable");
-            ConsumeError refusal{ConsumeFailure::kMappingUndecidable,
-                                 kPersonMappingUndecidableMessage};
+            const bool reviewer_side =
+                fault->mapping_side == UndecidableSide::kReviewer ||
+                fault->mapping_side == UndecidableSide::kReviewerBlocked;
+            // An approved ticket cannot be rejected, so the reviewer-side message does not offer it.
+            ConsumeError refusal{
+                ConsumeFailure::kMappingUndecidable,
+                reviewer_side ? "the approving reviewer's account cannot be resolved to a person, "
+                                "so this approval cannot be redeemed; request a new approval"
+                              : kPersonMappingUndecidableMessage};
             refusal.mapping_cause = fault->mapping_cause;
             refusal.mapping_side = fault->mapping_side;
             return refusal;
@@ -1983,7 +1990,7 @@ ApprovalManager::covers_continuation(const std::string& id, const std::string& p
         return std::unexpected(StoreReadError{"person mapping could not be read", {}});
     }
     if (match.submitter == RootMatch::kUndecidable) {
-        const std::string cause{unresolved_cause_name(match.submitter_cause)};
+        const std::string cause{unresolved_cause_name(match.side_cause)};
         count_person_mapping_refusal("cover", "undecidable");
         static RefusalLogThrottle undecidable_throttle;
         if (undecidable_throttle.should_warn(redact_id(id)))
@@ -2086,14 +2093,14 @@ std::expected<void, std::string> ApprovalManager::set_review_status(const std::s
     // withdraw through this store at all - this exemption does not reach them.
     // Fail CLOSED on an unreadable column: an unparseable list must not read as
     // "nobody is excluded".
+    // A reject reads them too, only so that its audit note names the same cause an approve
+    // would; nothing about an excluded root stops a reject.
     std::vector<std::string> excluded;
     bool excluded_unreadable = false;
-    if (status == "approved") {
-        if (auto roots = decode_excluded_roots(excluded_column))
-            excluded = std::move(*roots);
-        else
-            excluded_unreadable = true;
-    }
+    if (auto roots = decode_excluded_roots(excluded_column))
+        excluded = std::move(*roots);
+    else
+        excluded_unreadable = true;
 
     // Ownership rule (and, for approve, the excluded roots), decided by one mapping read of the
     // reviewer, the submitter and every excluded root (four-eyes P3: two accounts mapped to one
@@ -2120,6 +2127,16 @@ std::expected<void, std::string> ApprovalManager::set_review_status(const std::s
     if (approving && (match.submitter == RootMatch::kUndecidable ||
                       match.excluded == RootMatch::kUndecidable)) {
         const auto cause_name = unresolved_cause_name(match.side_cause);
+        // "Another reviewer may approve" is only true if the stored state could be approved.
+        auto side = match.undecidable_side;
+        if (side == UndecidableSide::kReviewer) {
+            Approval state;
+            state.excluded_roots_unreadable = excluded_unreadable;
+            state.request_json = request_json;
+            state.request_digest = request_digest;
+            if (!approval_state_is_approvable(state))
+                side = UndecidableSide::kReviewerBlocked;
+        }
         if (warn_now("approve_undecidable"))
             spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} can never "
                          "be decided ({}); refusing the approval",
@@ -2133,16 +2150,18 @@ std::expected<void, std::string> ApprovalManager::set_review_status(const std::s
         // (a name no link edit can fix is not told to edit links); the ticket is unchanged.
         if (note != nullptr) {
             note->undecidable_cause = std::string(cause_name);
-            note->undecidable_side = match.undecidable_side;
+            note->undecidable_side = side;
         }
-        return std::unexpected(std::string{match.undecidable_side == UndecidableSide::kReviewer
-                                               ? kReviewerPersonUndecidableMessage
-                                               : kPersonMappingUndecidableMessage});
+        return std::unexpected(std::string{
+            side == UndecidableSide::kReviewer          ? kReviewerPersonUndecidableMessage
+            : side == UndecidableSide::kReviewerBlocked ? kBlockedReviewerPersonUndecidableMessage
+                                                        : kPersonMappingUndecidableMessage});
     }
     std::string undecidable_cause;
-    if (match.submitter == RootMatch::kUndecidable) {
-        // A reject only (an approve returned above): it proceeds.
-        undecidable_cause = std::string(unresolved_cause_name(match.submitter_cause));
+    if (match.submitter == RootMatch::kUndecidable || match.excluded == RootMatch::kUndecidable) {
+        // A reject only (an approve returned above): it proceeds, and records the cause an
+        // approve of the same ticket by this reviewer would have recorded.
+        undecidable_cause = std::string(unresolved_cause_name(match.side_cause));
         if (warn_now("reject_undecidable"))
             spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} can never "
                          "be decided ({}); the rejection proceeds",

@@ -113,15 +113,23 @@ bool viewer_person_unknown(const ReviewRootMatch& m) { return m.submitter == Roo
 /// Why the person mapping withholds Approve while Reject stays (four-eyes P3), in the store's own
 /// order (a permanent answer ahead of a transient one): kUndecidable when the submitter or an
 /// excluded-root comparison can never be decided (the store refuses the approval for good and
-/// lets a reject through; kUndecidableViewer when the viewer's own account is the only side that
-/// cannot be decided, so another reviewer may approve), kUnknown when an excluded root's mapping could not be read for now.
-/// An UNREADABLE roots list names nobody and is covered by `state_unapprovable`.
-enum class ApproveHold { kNone, kUnknown, kUndecidable, kUndecidableViewer };
+/// lets a reject through; kUndecidableViewer when the viewer's own account is the only thing that
+/// stops the approval, so another reviewer may approve; kUndecidableViewerOnly when the viewer's
+/// account cannot be decided and the request side could not be read or the stored state cannot
+/// be approved, so nothing is promised about another reviewer), kUnknown when an excluded root's
+/// mapping could not be read for now. An UNREADABLE roots list names nobody; an unapprovable
+/// stored state is also covered by `state_unapprovable`.
+enum class ApproveHold { kNone, kUnknown, kUndecidable, kUndecidableViewer, kUndecidableViewerOnly };
 ApproveHold viewer_approve_hold(const Approval& a, const ReviewRootMatch& m) {
     if (m.submitter == RootMatch::kUndecidable ||
-        (!a.excluded_roots_unreadable && m.excluded == RootMatch::kUndecidable))
-        return m.undecidable_side == UndecidableSide::kReviewer ? ApproveHold::kUndecidableViewer
-                                                                : ApproveHold::kUndecidable;
+        (!a.excluded_roots_unreadable && m.excluded == RootMatch::kUndecidable)) {
+        if (m.undecidable_side == UndecidableSide::kReviewer && approval_state_is_approvable(a))
+            return ApproveHold::kUndecidableViewer;
+        if (m.undecidable_side == UndecidableSide::kReviewer ||
+            m.undecidable_side == UndecidableSide::kReviewerBlocked)
+            return ApproveHold::kUndecidableViewerOnly;
+        return ApproveHold::kUndecidable;
+    }
     if (!a.excluded_roots_unreadable && m.excluded == RootMatch::kUnknown)
         return ApproveHold::kUnknown;
     return ApproveHold::kNone;
@@ -136,6 +144,9 @@ constexpr const char* kApproveHoldUndecidableHint =
 constexpr const char* kApproveHoldUndecidableViewerHint =
     "Your account cannot be resolved to a person, so you cannot approve this request. Another "
     "reviewer whose account resolves may approve it. You can still reject it.";
+constexpr const char* kApproveHoldUndecidableViewerOnlyHint =
+    "Your account cannot be resolved to a person, so you cannot approve this request. You can "
+    "still reject it.";
 
 /// The stored state of `a` is one `approve()` would refuse whoever asks (#6062): the frozen
 /// request cannot be read, bounded or verified against its digest, or the excluded roots
@@ -334,6 +345,8 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                             row.approve_hold =
                                 hold == ApproveHold::kUndecidable         ? "undecidable"
                                 : hold == ApproveHold::kUndecidableViewer ? "undecidable_viewer"
+                                : hold == ApproveHold::kUndecidableViewerOnly
+                                    ? "undecidable_viewer_only"
                                 : hold == ApproveHold::kUnknown           ? "unknown"
                                                                           : "";
                         }
@@ -422,6 +435,8 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                                              ? kApproveHoldUndecidableHint
                                          : hold == ApproveHold::kUndecidableViewer
                                              ? kApproveHoldUndecidableViewerHint
+                                         : hold == ApproveHold::kUndecidableViewerOnly
+                                             ? kApproveHoldUndecidableViewerOnlyHint
                                              : kApproveHoldUnknownHint) +
                                         "</span> ";
                             // A scope clipped to kScopeAttrBytes cannot be read in full

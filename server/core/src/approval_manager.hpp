@@ -371,6 +371,12 @@ inline constexpr const char* kPersonMappingUndecidableMessage =
 inline constexpr const char* kReviewerPersonUndecidableMessage =
     "the reviewer's own account cannot be resolved to a person, so this reviewer cannot approve; "
     "another reviewer whose account resolves may approve, or the request can be rejected";
+/// The reviewer is the only permanent fault but something on the request side also stops an
+/// approval for now or for good (`UndecidableSide::kReviewerBlocked`): nothing is promised about
+/// another reviewer.
+inline constexpr const char* kBlockedReviewerPersonUndecidableMessage =
+    "the reviewer's own account cannot be resolved to a person, so this reviewer cannot approve; "
+    "the request can be rejected";
 inline constexpr const char* kBoundRequestUnreadableMessage =
     "this request's frozen content could not be read or verified; it cannot be approved";
 inline constexpr const char* kBoundRequestRequiredMessage =

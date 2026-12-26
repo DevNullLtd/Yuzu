@@ -472,6 +472,59 @@ TEST_CASE("human root routes: an unreadable mapping stays retryable for both ver
     CHECK(fx.status_of(id) == "pending");
 }
 
+TEST_CASE("human root routes: an undecidable reviewer is promised no other reviewer when the "
+          "request is not otherwise approvable, and a name cause gets no link advice",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    const std::string huge = "oidc:" + std::string(3000, 'q') + "#s";
+    const auto remediation_of = [](const std::unique_ptr<httplib::Response>& r) {
+        const auto body = nlohmann::json::parse(r->body, nullptr, false);
+        REQUIRE(body.is_object());
+        return body["error"]["remediation"].get<std::string>();
+    };
+
+    // A name cause on the reviewer side, the request approvable: another reviewer, no link advice.
+    const auto id = fx.submit("ivan");
+    auto a = fx.decide("approve", id, session_of(huge, "oidc"));
+    REQUIRE(a);
+    CHECK(a->status == 409);
+    CHECK(error_of(a) == kReviewerPersonUndecidableMessage);
+    CHECK(remediation_of(a).find("another reviewer") != std::string::npos);
+    CHECK(remediation_of(a).find("Repairing an ambiguous account link") == std::string::npos);
+
+    // The frozen request no longer matches its digest: nobody can approve it.
+    const auto broken = fx.submit("ivan", {"zoe"});
+    exec(fx.mgr.pool(), "UPDATE approval_manager.approvals SET request_digest = 'x' WHERE id = '" +
+                            broken + "'");
+    auto b = fx.decide("approve", broken, session_of(huge, "oidc"));
+    REQUIRE(b);
+    CHECK(b->status == 409);
+    CHECK(error_of(b) == kBlockedReviewerPersonUndecidableMessage);
+    CHECK(remediation_of(b).find("another reviewer") == std::string::npos);
+}
+
+TEST_CASE("human root routes: a reject records the same undecidable cause an approve reports",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    make_ambiguous(fx);
+    // Submitter: an ambiguous link. Excluded root: a name no link edit can fix, which wins.
+    std::string many = "oidc:";
+    for (int i = 0; i < 40; ++i)
+        many += "x#";
+    many += "y";
+    const auto id = fx.submit(kAmbiguousPrincipal, {many});
+    auto a = fx.decide("approve", id, session_of("kim", "local"));
+    REQUIRE(a);
+    CHECK(a->status == 409);
+    CHECK(nlohmann::json::parse(a->body)["error"]["remediation"].get<std::string>().find(
+              "no account link edit changes that") != std::string::npos);
+    auto r = fx.decide("reject", id, session_of("kim", "local"));
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(fx.audit_details.back().find("person_mapping_undecidable=too_many_splits") !=
+          std::string::npos);
+}
+
 TEST_CASE("human root routes: redemption refuses a ticket whose mapping became permanently "
           "undecidable, without retry and without consuming it",
           "[server][routes][approval_routes][pg][account_person]") {

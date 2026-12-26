@@ -11,6 +11,8 @@
 #include "json_extract.hpp" // extract_json_string
 #include "outbound_submit_ticket.hpp" // approver_permission_for (the extra approver permission table)
 #include "pg_error_class.hpp" // is_permanent_pg_error (store-failure classification)
+#include <yuzu/log_token.hpp>
+
 #include "refusal_log_throttle.hpp" // RefusalLogThrottle (repeated person-mapping refusals)
 #include "rest_a4_envelope.hpp" // detail::error_json_a4, make_correlation_id
 #include "rest_audit.hpp" // detail::emit_behavioral_audit (audit-before-mutate)
@@ -398,11 +400,17 @@ void handle_review(const Deps& deps, const httplib::Request& req, httplib::Respo
         // many '#' splits, an invalid name) refuses the APPROVE for good. 409, not the 400 of a
         // refusal the request itself caused and not the retryable 503 of a read that failed: the
         // request conflicts with the state of the mapping. When the reviewer's own account is the
-        // undecidable side, another reviewer may approve; otherwise only a change to the link
-        // data (or rejecting the ticket) resolves it. No retry hint (retry_after_ms null), so an
+        // undecidable side and the request side is otherwise approvable, another reviewer may
+        // approve. Otherwise an ambiguous link is resolved by correcting the link data or by
+        // rejecting the ticket, and a name cause only by rejecting it (no link edit changes a
+        // name). No retry hint (retry_after_ms null), so an
         // agentic worker stops instead of looping; the ticket is unchanged and still pending.
-        const bool reviewer_side = decision_note.undecidable_side == UndecidableSide::kReviewer;
+        const bool blocked_reviewer =
+            decision_note.undecidable_side == UndecidableSide::kReviewerBlocked;
+        const bool reviewer_side =
+            blocked_reviewer || decision_note.undecidable_side == UndecidableSide::kReviewer;
         if (result.error() == kReviewerPersonUndecidableMessage ||
+            result.error() == kBlockedReviewerPersonUndecidableMessage ||
             result.error() == kPersonMappingUndecidableMessage) {
             res.status = 409;
             (void)deps.audit_fn(req, audit_action, "denied", "approval", audit_id,
@@ -414,8 +422,10 @@ void handle_review(const Deps& deps, const httplib::Request& req, httplib::Respo
                     "approval {} refused: id={} reviewer={} reason=person_mapping_undecidable",
                     verb, audit_id, log_safe(reviewer));
             else
-                spdlog::debug("approval {} refused again: id={} person_mapping_undecidable", verb,
-                              audit_id);
+                spdlog::debug("approval {} refused again: id={} reviewer={} cause={} "
+                              "person_mapping_undecidable",
+                              verb, audit_id, ::yuzu::log_token(reviewer),
+                              decision_note.undecidable_cause);
             nlohmann::json trigger = {
                 {"showToast", {{"message", result.error()}, {"level", "error"}}}};
             res.set_header("HX-Trigger",
@@ -426,8 +436,12 @@ void handle_review(const Deps& deps, const httplib::Request& req, httplib::Respo
             const bool link_cause = decision_note.undecidable_cause == "ambiguous_link";
             std::string remediation;
             if (reviewer_side) {
-                remediation = "this will NOT clear on retry for this reviewer: another reviewer "
-                              "whose account resolves may approve, and rejecting is also possible";
+                remediation = blocked_reviewer
+                                  ? "this will NOT clear on retry for this reviewer: rejecting is "
+                                    "possible"
+                                  : "this will NOT clear on retry for this reviewer: another "
+                                    "reviewer whose account resolves may approve, and rejecting is "
+                                    "also possible";
                 if (link_cause)
                     remediation += ". The cause is an ambiguous account link, which an "
                                    "administrator can repair (docs/user-manual/server-admin.md, "
@@ -460,8 +474,9 @@ void handle_review(const Deps& deps, const httplib::Request& req, httplib::Respo
                     "approval {} refused: id={} reviewer={} reason=person_mapping_unreadable", verb,
                     audit_id, log_safe(reviewer));
             else
-                spdlog::debug("approval {} refused again: id={} person_mapping_unreadable", verb,
-                              audit_id);
+                spdlog::debug("approval {} refused again: id={} reviewer={} "
+                              "person_mapping_unreadable",
+                              verb, audit_id, ::yuzu::log_token(reviewer));
             nlohmann::json trigger = {
                 {"showToast", {{"message", result.error()}, {"level", "error"}}}};
             res.set_header("HX-Trigger",

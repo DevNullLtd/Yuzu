@@ -950,18 +950,6 @@ yuzu::test::PgTestTemplate mcp_rbac_tpl{"rbacstore", [](const std::string& dsn) 
 
 namespace {
 
-/// In-process MCP test fixture.
-///
-/// Builds the McpServer POST /mcp/v1/ handler via `McpServer::build_handler()`
-/// and dispatches synthesized httplib::Request objects to it directly. No
-/// httplib::Server, no listening socket, no acceptor thread.
-///
-/// Why: the prior fixture spun up an httplib::Server on a random port and
-/// drove it from a std::thread. That fixture deadlocked / SIGSEGV'd the
-/// `Sanitizers (TSan)` CI job (#438) — TSan's interceptors interact badly
-/// with httplib's acceptor-thread state machine, and the segfault happened
-/// before any test case body ran. In-process dispatch keeps the JSON-RPC
-/// surface fully exercised without any of that threading.
 /// A resolver the test can flip after a ticket was approved: a name in `undecidable` resolves as
 /// permanently unresolved with that cause, everything else as unmapped.
 struct FlippableRootResolver final : yuzu::server::HumanRootResolver {
@@ -983,6 +971,18 @@ struct FlippableRootResolver final : yuzu::server::HumanRootResolver {
     }
 };
 
+/// In-process MCP test fixture.
+///
+/// Builds the McpServer POST /mcp/v1/ handler via `McpServer::build_handler()`
+/// and dispatches synthesized httplib::Request objects to it directly. No
+/// httplib::Server, no listening socket, no acceptor thread.
+///
+/// Why: the prior fixture spun up an httplib::Server on a random port and
+/// drove it from a std::thread. That fixture deadlocked / SIGSEGV'd the
+/// `Sanitizers (TSan)` CI job (#438): TSan's interceptors interact badly
+/// with httplib's acceptor-thread state machine, and the segfault happened
+/// before any test case body ran. In-process dispatch keeps the JSON-RPC
+/// surface fully exercised without any of that threading.
 struct McpTestServer {
     // Mock state
     // NOTE (#4309): an EMPTY mock_tier is a state /mcp/v1/ can no longer reach in production

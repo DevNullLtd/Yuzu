@@ -287,11 +287,21 @@ enum class RootMatch : std::uint8_t {
 };
 
 /// Which side of a review is the undecidable one (`match_review_roots`). The request side
-/// (submitter, excluded) wins over the reviewer: kReviewer is reported only when the reviewer is
-/// the ONLY permanently unresolved root, because only then can another reviewer approve. When the
-/// request side is unresolved for more than one root, a cause no link edit can fix (a name) wins
+/// (submitter, excluded) wins over the reviewer, including an excluded root that is the
+/// reviewer's own account: a request-side permanent fault is reported whoever reviews. kReviewer
+/// ("another reviewer may approve") is reported only when the request side is otherwise
+/// approvable; when the reviewer is the only permanent fault but the request side could not be
+/// read, or the stored request state cannot be approved (the store and the page check that),
+/// it is kReviewerBlocked, which promises nothing about another reviewer. When the request side
+/// is permanently unresolved for more than one root, a cause no link edit can fix (a name) wins
 /// over an ambiguous link, so a repair is never suggested when it could not help.
-enum class UndecidableSide : std::uint8_t { kNone, kReviewer, kSubmitter, kExcluded };
+enum class UndecidableSide : std::uint8_t {
+    kNone,
+    kReviewer,
+    kReviewerBlocked,
+    kSubmitter,
+    kExcluded,
+};
 
 /// The permanent cause that makes the comparison of `a` and `b` undecidable, or kNone when there
 /// is none (the sides are decidable, or only transiently unresolved). `a`'s cause comes first.
@@ -433,15 +443,12 @@ review_names(const std::string& reviewer, const std::string& submitter,
     return names;
 }
 
-/// The two answers of one review decision. The causes name why an answer is kUndecidable (kNone
-/// otherwise); for `excluded` it is the first excluded root whose comparison was undecidable.
+/// The two answers of one review decision.
 struct ReviewRootMatch {
     RootMatch submitter{RootMatch::kUnknown}; ///< is the reviewer the submitter's human
     RootMatch excluded{RootMatch::kUnknown};  ///< is the reviewer one of the excluded roots
-    UnresolvedCause submitter_cause{UnresolvedCause::kNone};
-    UnresolvedCause excluded_cause{UnresolvedCause::kNone};
     /// Set only when `submitter` or `excluded` is kUndecidable; `side_cause` is that side's own
-    /// cause (see `UndecidableSide`).
+    /// permanent cause (see `UndecidableSide`), kNone otherwise.
     UndecidableSide undecidable_side{UndecidableSide::kNone};
     UnresolvedCause side_cause{UnresolvedCause::kNone};
 };
@@ -456,26 +463,25 @@ struct ReviewRootMatch {
     if (roots.size() != expected_size || roots.size() < 2)
         return out;
     out.submitter = compare_human_roots(roots[0], roots[1]);
-    if (out.submitter == RootMatch::kUndecidable)
-        out.submitter_cause = permanent_cause(roots[0], roots[1]);
     out.excluded = RootMatch::kDifferent;
     for (std::size_t i = 2; i < roots.size(); ++i) {
-        const auto m = compare_human_roots(roots[0], roots[i]);
-        if (m == RootMatch::kUndecidable && out.excluded != RootMatch::kUndecidable)
-            out.excluded_cause = permanent_cause(roots[0], roots[i]);
-        out.excluded = fold_root_match(out.excluded, m);
-        if (out.excluded == RootMatch::kSame) {
-            out.excluded_cause = UnresolvedCause::kNone;
+        out.excluded = fold_root_match(out.excluded, compare_human_roots(roots[0], roots[i]));
+        if (out.excluded == RootMatch::kSame)
             break;
-        }
     }
     if (out.submitter != RootMatch::kUndecidable && out.excluded != RootMatch::kUndecidable)
         return out;
+    bool request_side_unread = false;
     for (std::size_t i = 1; i < roots.size(); ++i) {
         const auto& r = roots[i];
-        if (r.principal == roots[0].principal || r.kind != HumanRootKind::kUnresolved ||
-            !unresolved_cause_is_permanent(r.cause))
+        // Only the submitter slot skips the reviewer's own name (the store refuses that review
+        // before this matters); an excluded root equal to the reviewer is a request-side root.
+        if ((i == 1 && r.principal == roots[0].principal) || r.kind != HumanRootKind::kUnresolved)
             continue;
+        if (!unresolved_cause_is_permanent(r.cause)) {
+            request_side_unread = true;
+            continue;
+        }
         const bool unfixable = r.cause != UnresolvedCause::kAmbiguousLink;
         if (out.undecidable_side == UndecidableSide::kNone || unfixable) {
             out.undecidable_side = i == 1 ? UndecidableSide::kSubmitter : UndecidableSide::kExcluded;
@@ -485,7 +491,8 @@ struct ReviewRootMatch {
             break;
     }
     if (out.undecidable_side == UndecidableSide::kNone) {
-        out.undecidable_side = UndecidableSide::kReviewer;
+        out.undecidable_side = request_side_unread ? UndecidableSide::kReviewerBlocked
+                                                   : UndecidableSide::kReviewer;
         out.side_cause = roots[0].cause;
     }
     return out;

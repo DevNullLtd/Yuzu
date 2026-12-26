@@ -220,7 +220,6 @@ TEST_CASE("human_root: match_review_roots carries the undecidable answer and its
 
     auto m = match_review_roots({reviewer, submitter_bad, other}, 3);
     CHECK(m.submitter == RootMatch::kUndecidable);
-    CHECK(m.submitter_cause == UnresolvedCause::kAmbiguousLink);
     CHECK(m.excluded == RootMatch::kDifferent);
     CHECK(m.undecidable_side == UndecidableSide::kSubmitter);
     CHECK(m.side_cause == UnresolvedCause::kAmbiguousLink);
@@ -228,14 +227,25 @@ TEST_CASE("human_root: match_review_roots carries the undecidable answer and its
     m = match_review_roots({reviewer, other, excluded_unread, excluded_bad}, 4);
     CHECK(m.submitter == RootMatch::kDifferent);
     CHECK(m.excluded == RootMatch::kUndecidable);
-    CHECK(m.excluded_cause == UnresolvedCause::kTooManySplits);
     CHECK(m.undecidable_side == UndecidableSide::kExcluded);
     CHECK(m.side_cause == UnresolvedCause::kTooManySplits);
 
-    // The reviewer side only when the reviewer is the ONLY permanently unresolved root.
+    // The reviewer side only when the reviewer is the ONLY permanently unresolved root, and
+    // "another reviewer may approve" only when the request side was read.
     const auto bad_reviewer = unresolved_with("kim", UnresolvedCause::kAmbiguousLink);
-    m = match_review_roots({bad_reviewer, other, excluded_unread}, 3);
+    m = match_review_roots({bad_reviewer, other, person("exo", "pe")}, 3);
     CHECK(m.undecidable_side == UndecidableSide::kReviewer);
+    CHECK(m.side_cause == UnresolvedCause::kAmbiguousLink);
+    m = match_review_roots({bad_reviewer, other, excluded_unread}, 3);
+    CHECK(m.undecidable_side == UndecidableSide::kReviewerBlocked);
+    CHECK(m.side_cause == UnresolvedCause::kAmbiguousLink);
+    m = match_review_roots(
+        {bad_reviewer, unresolved_with("sub", UnresolvedCause::kReadFailed)}, 2);
+    CHECK(m.undecidable_side == UndecidableSide::kReviewerBlocked);
+    // An excluded root that is the reviewer's own account is a request-side fault.
+    m = match_review_roots({bad_reviewer, other, bad_reviewer}, 3);
+    CHECK(m.excluded == RootMatch::kSame);
+    CHECK(m.undecidable_side == UndecidableSide::kExcluded);
     CHECK(m.side_cause == UnresolvedCause::kAmbiguousLink);
     // Both sides: the request side wins, with its own cause.
     m = match_review_roots({bad_reviewer, excluded_bad, other}, 3);
@@ -249,12 +259,12 @@ TEST_CASE("human_root: match_review_roots carries the undecidable answer and its
     // A transient excluded root alone stays a transient unknown.
     m = match_review_roots({reviewer, other, excluded_unread}, 3);
     CHECK(m.excluded == RootMatch::kUnknown);
-    CHECK(m.excluded_cause == UnresolvedCause::kNone);
+    CHECK(m.undecidable_side == UndecidableSide::kNone);
 
     // A match on one excluded root decides it whatever the others say.
     m = match_review_roots({reviewer, other, excluded_bad, person("kim2", "pk")}, 4);
     CHECK(m.excluded == RootMatch::kSame);
-    CHECK(m.excluded_cause == UnresolvedCause::kNone);
+    CHECK(m.side_cause == UnresolvedCause::kNone);
 
     // match_any_human_root folds the same way.
     CHECK(match_any_human_root(RawNameHumanRootResolver{}, "a", {"b"}) == RootMatch::kDifferent);
@@ -934,21 +944,43 @@ TEST_CASE("account_person: the documented repair SQL clears an ambiguous link an
     Fx fx(db.dsn());
     const std::string a = fx.scim_id("fix-a");
     const std::string b = fx.scim_id("fix-b");
-    REQUIRE(fx.scim.upsert_link("a", "b#c", a));
-    REQUIRE(fx.scim.upsert_link("a#b", "c", b));
-    const auto before = fx.root("oidc:a#b#c");
+    REQUIRE(fx.scim.upsert_saml_link("a", "b#c", a));
+    REQUIRE(fx.scim.upsert_saml_link("a#b", "c", b));
+    const auto before = fx.root("saml:a#b#c");
     REQUIRE(before.cause == UnresolvedCause::kAmbiguousLink);
     // The two statements of docs/user-manual/server-admin.md, "Repairing an ambiguous account
     // link".
-    CHECK(scalar(fx.pool, "SELECT count(*) FROM scim_store.identity_links "
-                          "WHERE 'oidc:' || iss || '#' || sub = 'oidc:a#b#c'") == "2");
-    exec(fx.pool, "SELECT iss, sub, scim_id, to_timestamp(linked_at) AS linked "
-                  "FROM scim_store.identity_links WHERE 'oidc:' || iss || '#' || sub = 'oidc:a#b#c'");
-    exec(fx.pool, "DELETE FROM scim_store.identity_links WHERE iss = 'a#b' AND sub = 'c'");
-    const auto after = fx.root("oidc:a#b#c");
+    const std::string find =
+        "SELECT l.entity_id, l.name_id, l.scim_id, r.active AS scim_user_active, "
+        "to_timestamp(l.linked_at) AS linked "
+        "FROM scim_store.saml_identity_links l "
+        "LEFT JOIN scim_store.scim_resources r ON r.scim_id = l.scim_id "
+        "WHERE 'saml:' || l.entity_id || '#' || l.name_id = 'saml:a#b#c'";
+    CHECK(scalar(fx.pool, "SELECT count(*) FROM (" + find + ") q") == "2");
+    exec(fx.pool,
+         "DELETE FROM scim_store.saml_identity_links WHERE entity_id = 'a#b' AND name_id = 'c'");
+    const auto after = fx.root("saml:a#b#c");
     CHECK(after.kind == HumanRootKind::kPerson);
     CHECK(after.person_id == scim_person_id(a));
     CHECK(after.version > before.version);
+    CHECK(scalar(fx.pool, "SELECT op FROM account_person_store.link_change_history "
+                          "WHERE principal = 'saml:a#b#c' ORDER BY id DESC LIMIT 1") == "delete");
+}
+
+// The same section sends an `oidc:` name (a row the server did not write) to identity_links.
+TEST_CASE("account_person: the documented repair SQL works on the OIDC link table too",
+          "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx(db.dsn());
+    const std::string a = fx.scim_id("ofix-a");
+    const std::string b = fx.scim_id("ofix-b");
+    REQUIRE(fx.scim.upsert_link("a", "b#c", a));
+    REQUIRE(fx.scim.upsert_link("a#b", "c", b));
+    CHECK(scalar(fx.pool, "SELECT count(*) FROM scim_store.identity_links l "
+                          "LEFT JOIN scim_store.scim_resources r ON r.scim_id = l.scim_id "
+                          "WHERE 'oidc:' || l.iss || '#' || l.sub = 'oidc:a#b#c'") == "2");
+    exec(fx.pool, "DELETE FROM scim_store.identity_links WHERE iss = 'a#b' AND sub = 'c'");
+    CHECK(fx.root("oidc:a#b#c").person_id == scim_person_id(a));
     CHECK(scalar(fx.pool, "SELECT op FROM account_person_store.link_change_history "
                           "WHERE principal = 'oidc:a#b#c' ORDER BY id DESC LIMIT 1") == "delete");
 }

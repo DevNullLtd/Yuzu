@@ -13381,16 +13381,18 @@ McpServer::HandlerFn McpServer::build_handler(
                         // '#' splits, an invalid name), so the redemption integrity re-check can
                         // never answer. Unlike kStoreError this is PERMANENT: no retry_after_ms
                         // (the envelope carries null), and the text says so. The ticket is
-                        // untouched. The text says only whether the APPROVER's side or the
-                        // request's side is the undecidable one, never which account.
+                        // untouched. The text says only which side is the undecidable one (the
+                        // approver, the request, or for a name cause an excluded reviewer),
+                        // never which account.
                         if (kind == ConsumeFailure::kMappingUndecidable) {
                             // Only an ambiguous link is something an account link edit can
                             // correct; for every other cause the account name is the problem.
                             const bool ambiguous =
                                 consumed.error().mapping_cause == "ambiguous_link";
                             std::string remediation;
-                            if (consumed.error().mapping_side ==
-                                yuzu::server::UndecidableSide::kReviewer) {
+                            const auto side = consumed.error().mapping_side;
+                            if (side == yuzu::server::UndecidableSide::kReviewer ||
+                                side == yuzu::server::UndecidableSide::kReviewerBlocked) {
                                 remediation =
                                     "this will NOT clear on retry and the approval was NOT "
                                     "consumed. It was granted by an account whose person mapping "
@@ -13409,6 +13411,13 @@ McpServer::HandlerFn McpServer::build_handler(
                                     "(docs/user-manual/server-admin.md, \"Repairing an ambiguous "
                                     "account link\"; list_account_persons shows the affected "
                                     "account). Do not submit a new request until that is corrected";
+                            } else if (side == yuzu::server::UndecidableSide::kExcluded) {
+                                remediation =
+                                    "this will NOT clear on retry and the approval was NOT "
+                                    "consumed. The account name of an excluded reviewer cannot be "
+                                    "resolved to a person, and no account link edit changes that. "
+                                    "Do not submit the same request again: a request that excludes "
+                                    "such an account can never be approved";
                             } else {
                                 remediation =
                                     "this will NOT clear on retry and the approval was NOT "
