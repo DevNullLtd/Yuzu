@@ -31,7 +31,7 @@
 #include <yuzu/agent/open_descriptor_hash.hpp> // hash_open_descriptor, new_descriptor_hash_action_token
 #include <yuzu/agent/open_descriptor_read.hpp> // yuzu::agent::read_open_descriptors
 #include <yuzu/agent/plugin_loader.hpp>
-#include <yuzu/agent/process_detail_read.hpp> // yuzu::agent::read_process_details
+#include <yuzu/agent/process_detail_read.hpp> // read_process_details, read_process_image_path
 #include <yuzu/plugin.hpp>
 #include <proc_access.hpp> // WP13 UP14: /proc refusal tally
 
@@ -631,13 +631,14 @@ void resolve_user_filter(yuzu::processes::Filters& filters) {
 // cut. `start_token` is the start time the row was read with: on Linux it is the stat start time,
 // and an image read for another start time is no answer. On macOS the start stamp is read again after the
 // image, through agent core's bounded detail read, and a pid whose stamp differs from the row's token is no answer.
+// The macOS image path is agent core's bounded read too: proc_pidpath has no timeout of its own.
 // `deadline` is shared by every row of one detail listing, so the reads together stay inside one
 // kProcessDetailDeadline; a row asked for after it has passed is no answer.
 yuzu::processes::ImageFact detail_row_image(std::uint32_t pid,
                                             [[maybe_unused]] std::optional<std::uint64_t> start_token,
                                             [[maybe_unused]] std::chrono::steady_clock::time_point deadline) {
-    yuzu::shared::ProcAccessTally tally; // the refusal is the row's filter being unevaluated
 #if defined(__linux__)
+    yuzu::shared::ProcAccessTally tally; // the refusal is the row's filter being unevaluated
     const auto before = read_stat_facts(pid);
     if (!start_token || before.start_ticks != start_token)
         return {};
@@ -650,7 +651,13 @@ yuzu::processes::ImageFact detail_row_image(std::uint32_t pid,
 #elif defined(__APPLE__)
     if (deadline <= std::chrono::steady_clock::now())
         return {};
-    yuzu::processes::ImageFact image{resolve_exe_path(pid, tally), false};
+    const auto path = yuzu::agent::read_process_image_path(
+        pid, std::min(std::chrono::duration_cast<std::chrono::milliseconds>(
+                          deadline - std::chrono::steady_clock::now()),
+                      yuzu::agent::kProcessImagePathDeadline));
+    if (path.status != yuzu::agent::BoundedStatus::Completed)
+        return {};
+    yuzu::processes::ImageFact image{path.path, false};
     const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
         deadline - std::chrono::steady_clock::now());
     if (left <= std::chrono::milliseconds::zero())
@@ -660,6 +667,7 @@ yuzu::processes::ImageFact detail_row_image(std::uint32_t pid,
         return {};
     return yuzu::processes::image_of_listed_process(std::move(image), start_token, now.list, pid);
 #else
+    yuzu::shared::ProcAccessTally tally; // the refusal is the row's filter being unevaluated
     return {resolve_exe_path(pid, tally), false};
 #endif
 }
@@ -669,7 +677,8 @@ yuzu::processes::ImageFact detail_row_image(std::uint32_t pid,
 // resolve_exe_path + hash_process_image): Linux (/proc), Windows (CreateToolhelp32Snapshot
 // + QueryFullProcessImageNameW) and macOS (yuzu::agent::enumerate_processes_checked, sysctl
 // KERN_PROC_ALL). `detail` reads through agent core's bounded
-// read_process_details and read_account_names. All are native in-process reads.
+// read_process_details, read_account_names and, for a cut name on macOS,
+// read_process_image_path. All are native in-process reads.
 // Rung 1 everywhere.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
