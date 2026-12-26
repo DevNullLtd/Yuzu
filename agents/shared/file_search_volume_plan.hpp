@@ -80,7 +80,9 @@
  * refused and dropped mounts included, never an ancestor. The walk never lists them and reports nothing for them: the
  * plan's rows are the one record of a pruned mount, a nested unit by its own volume row and a refused
  * mount by its own refused row (not_searched, or partial for firmlinks_only). So a mount point's own
- * directory name is not a match candidate.
+ * directory name is not a match candidate. The exception is a path in Unit::respelled: the walk never enters it and
+ * names it as a gap where its directory is listed (a root typed in another case; a macOS Data tree with no verified
+ * firmlinks).
  * The Data volume's tree also prunes its verified firmlink directories (DATA VOLUME).
  *
  * CAPS. At most kMaxVolumes volumes are planned, units first and then refused rows; the rest are counted
@@ -110,8 +112,10 @@
  * (Unit::firmlink_prune, byte order, also in its prune set) left to the walk of `/`, so every file is found once:
  * through the firmlink when a firmlink names its directory, through the Data tree otherwise. A pair that did not
  * verify prunes nothing. Without the list (never read, not read in time, or no pair verified) the Data volume stays
- * firmlinks_only. A root of the Data volume's own mount point prunes no firmlink directory: the volume is the containing
- * mount. The Data tree also prunes the Data spelling of a local mount that lies on a verified firmlink (NETWORK
+ * firmlinks_only under `/` and `*`; a root on the Data volume still walks its tree, which leaves out the Data spelling
+ * of every local mount of a type no search enters outside /System/Volumes (a gap, no row). A root of the Data volume's
+ * own mount point prunes no firmlink directory: the volume is the containing mount. With verified pairs the Data tree
+ * also prunes the Data spelling of a local mount that lies on a verified firmlink (NETWORK
  * SPELLINGS covers every share). A share's other spelling that the share's own row does not stand for (a Data
  * spelling on no verified firmlink, or a share listed outside the root) is a refused row too, since it can be a local
  * directory of its own.
@@ -868,6 +872,21 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
                 if (walked != pruned)
                     u.respelled.push_back(walked);
                 pruned = std::move(walked);
+            }
+        // With no verified pair, which directories the firmlinks join is not known: the Data tree leaves out the Data
+        // spelling of every local mount of a type no search enters, as a gap where it is listed and with no row.
+        if (data_unit && !has_verified_firmlinks)
+            for (const auto& m : table.entries) {
+                const std::string listed{yuzu::shared::detail::without_trailing_separators(m.mount_point)};
+                if (listed.size() <= 1 || listed.front() != '/' || network_typed(m) || in(listed, "/System/Volumes") ||
+                    yuzu::shared::is_searchable_local_fstype(m.fstype))
+                    continue;
+                const std::string alias = std::string{detail::kMacosDataVolume} + listed;
+                if (!strictly_in(alias, u.walk_root))
+                    continue;
+                const std::string walked = detail::respelled_below(alias, u.walk_root);
+                u.prune.push_back(walked);
+                u.respelled.push_back(walked);
             }
         for (auto* list : {&u.prune, &u.network, &u.respelled}) {
             std::ranges::sort(*list);

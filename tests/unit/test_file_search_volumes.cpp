@@ -488,6 +488,35 @@ TEST_CASE("file_search volumes: a share at the Data volume's mount point closes 
     }
 }
 
+TEST_CASE("file_search volumes: with no verified pair the data tree leaves out the Data spelling of a refused local mount",
+          "[file_search][file_search_volumes][firmlinks]") {
+    const std::string data = "/System/Volumes/Data";
+    Mounts m = boot_container();
+    m.add("/usr/local/disk", "exfat", "9:9", "/", "/dev/disk9s1").add("/mnt/apfs", "apfs", "9:8", "/", "/dev/disk8s1");
+    const std::string alias = data + "/usr/local/disk";
+    for (const std::string& root : {data, data + "/usr", std::string{"/System/Volumes"}, std::string{"/system/volumes/data/usr"}}) {
+        for (const auto& table : {m.table(), with_firmlinks(m, {})}) {
+            CAPTURE(root, table.firmlinks.has_value());
+            const std::string walked = root.starts_with("/system") ? root + "/local/disk" : alias;
+            const VolumePlan p = build_plan(table, root, Os::macos);
+            REQUIRE(p.valid);
+            const Unit& tree = unit_at(p, data);
+            CHECK(std::ranges::count(tree.prune, walked) == 1);
+            CHECK(std::ranges::count(tree.respelled, walked) == 1);
+            // a volume a search enters keeps its Data directory
+            CHECK(std::ranges::count(tree.prune, data + "/mnt/apfs") == 0);
+            CHECK(refused_at(p, "/usr/local/disk") == nullptr); // no row of its own
+        }
+    }
+    // a verified list, partial or full, keeps its own rule: pruned only on a verified pair, never as a gap
+    const Unit partial_tree = unit_at(build_plan(with_firmlinks(m, {kLinks[1]}), data, Os::macos), data);
+    CHECK(std::ranges::count(partial_tree.prune, alias) == 0);
+    CHECK(partial_tree.respelled.empty());
+    const Unit full_tree = unit_at(build_plan(with_firmlinks(m, kLinks), data, Os::macos), data);
+    CHECK(std::ranges::count(full_tree.prune, alias) == 1);
+    CHECK(full_tree.respelled.empty());
+}
+
 TEST_CASE("file_search volumes: a network mount on a firmlinked directory is pruned from the data tree under its data spelling",
           "[file_search][file_search_volumes][firmlinks]") {
     Mounts m = boot_container();

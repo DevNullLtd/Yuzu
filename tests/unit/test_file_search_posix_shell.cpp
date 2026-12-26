@@ -766,6 +766,35 @@ TEST_CASE("file_search posix: a directory skipped only through the typed root's 
     }
 }
 
+#if defined(__APPLE__)
+TEST_CASE("file_search posix: with no firmlink list the Data tree's leg never opens a refused mount's Data spelling",
+          "[file_search][file_search_shell][firmlinks]") {
+    yuzu::test::TempDir tmp;
+    fs::create_directories(tmp.path);
+    const std::string top = fs::canonical(tmp.path).string(); // under /private, which the Data volume holds
+    fs::create_directories(top + "/disk/inner");
+    const std::string data = "/System/Volumes/Data";
+    yuzu::file_search_test::Mounts m;
+    m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1")
+        .add(data, "apfs", "1:5", "/", "/dev/disk3s5")
+        .add(top + "/disk", "exfat", "9:9", "/", "/dev/disk9s1");
+    const VolumePlan plan = build_plan(m.table(), data + top, Os::macos);
+    REQUIRE(plan.units.size() == 1);
+    const Unit& unit = plan.units[0];
+    const std::string left_out = data + top + "/disk";
+    std::vector<std::string> log;
+    auto leg = fsw::make_search_leg(
+        unit.prune, [&log](const std::string& path) { log.push_back(path); }, {}, {}, unit.network, unit.respelled);
+    const auto listing = leg.ops.list(unit.walk_root, 100);
+    REQUIRE_FALSE(listing.error);
+    REQUIRE(listing.entries.size() == 1);
+    CHECK(listing.entries[0].gap == fsr::GapCause::other_device);
+    CHECK(leg.ops.list(left_out, 100).error);
+    CHECK(std::ranges::none_of(log, [&](const std::string& p) { return p.starts_with(left_out); }));
+    CHECK(os_make_leg(unit).ops.list(left_out, 100).error);
+}
+#endif
+
 // ---- the digest hook ----
 
 namespace {
