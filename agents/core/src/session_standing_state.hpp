@@ -139,8 +139,8 @@ inline constexpr std::array<std::string_view, 6> kForegroundReasons{
         return true;
     if (row.key == "unobserved")
         return std::ranges::find(kForegroundReasons, row.subject) != kForegroundReasons.end();
-    // An application is its executable's name: never a path.
-    return row.key == "foreground" && row.subject.find('/') == std::string::npos;
+    // An application is its executable's name: never a path, on either separator.
+    return row.key == "foreground" && row.subject.find_first_of("/\\") == std::string::npos;
 }
 
 /// Take one frame's rows (wire::sanitize_row of the frame). wire::sanitize_row returns the lines

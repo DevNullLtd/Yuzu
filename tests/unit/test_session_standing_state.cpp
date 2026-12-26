@@ -338,6 +338,16 @@ TEST_CASE("slice_end at midnight minus 301, 300, 299, 1 and 0 seconds", "[sessio
 
 // ── Unsettled-slice markers ──────────────────────────────────────────────────
 
+TEST_CASE("row_allowed_for: a foreground subject is a name, never a path on either separator",
+          "[session_bridge][standing]") {
+    const auto allowed = [](std::string_view subject) {
+        return standing::row_allowed_for("app_usage.foreground", {"foreground", std::string(subject), 1});
+    };
+    CHECK(allowed("notepad.exe"));
+    CHECK_FALSE(allowed("dir/notepad.exe"));
+    CHECK_FALSE(allowed("C:\\dir\\notepad.exe"));
+}
+
 TEST_CASE("markers: a slice that folds short of its length lists the rest as not_collected",
           "[session_bridge][standing]") {
     const std::int64_t t = kMidnight - 7200;
