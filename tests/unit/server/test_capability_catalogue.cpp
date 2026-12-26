@@ -60,6 +60,7 @@
 #include "dispatch_destructive_gate.hpp"
 #include "forensics_plugin_set.hpp"
 #include "live_model.hpp" // the live kind table the pairs below are read from
+#include "schedule_arming_check.hpp"
 #include "sensitive_instruction_params.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -835,6 +836,27 @@ TEST_CASE("capability catalogue: app_usage.foreground_switch requires one explic
     CHECK(verdict(false, false, 0) == DestructiveTargetingVerdict::RefuseUntargeted);
     CHECK(verdict(true, false, 2) == DestructiveTargetingVerdict::RefuseUntargeted);
     CHECK(verdict(true, true, 1) == DestructiveTargetingVerdict::RefuseUntargeted);
+}
+
+/// The schedule path dispatches by scope and never names the device, so a scheduled or queued
+/// `foreground_switch` is refused at arming (a definitive denial, not a held answer), whatever the
+/// store says; a Forensics read keeps the scheduled-read posture and reaches the store.
+TEST_CASE("capability catalogue: a scheduled foreground_switch is refused at arming",
+          "[server][dispatch][capability][schedule]") {
+    auto registry = build_registry(all_labeled_sources());
+    const auto sw = registry.classify("app_usage", "foreground_switch");
+    const auto rd = registry.classify("app_usage", "foreground");
+    REQUIRE(sw.has_value());
+    REQUIRE(rd.has_value());
+    CHECK(yuzu::server::forensics_write_names_one_device(*sw));
+    CHECK_FALSE(yuzu::server::forensics_write_names_one_device(*rd));
+    const auto armed = yuzu::server::schedule_arming_permitted(registry, nullptr, "alice", "app_usage",
+                                                               "foreground_switch", {{"state", "on"}});
+    REQUIRE(armed.has_value()); // a denial, never "unavailable: held and tried again"
+    CHECK_FALSE(*armed);
+    const auto read = yuzu::server::schedule_arming_permitted(registry, nullptr, "alice", "app_usage",
+                                                              "foreground", {});
+    CHECK_FALSE(read.has_value()); // the read reaches the store, which is absent here: held
 }
 
 /// Exact-row pin for the `files` rows. `search` and `package_files`: dispatched under the existing

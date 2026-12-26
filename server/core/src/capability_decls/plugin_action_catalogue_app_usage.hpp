@@ -26,8 +26,10 @@
 /// lowest tier `authz::min_risk_tier_for` allows a write, with
 /// `AdminOrApproval`: collection is OFF until an operator sends `state=on`, and
 /// the `Forensics` securable already requires one explicit device
-/// (`dispatch_destructive_gate.hpp`'s `kForensicsSecurable`), so a switch is
-/// never fleet-wide. A policy cannot dispatch it (`policy_dispatch.hpp` refuses
+/// (`dispatch_destructive_gate.hpp`'s `kForensicsSecurable`) on every
+/// interactive surface, and a schedule or queued occurrence is refused at its
+/// arming (`schedule_arming_permitted`, `forensics_write_names_one_device`),
+/// so a switch is never fleet-wide. A policy cannot dispatch it (`policy_dispatch.hpp` refuses
 /// every gated row). Its stored-row tier needs no flag: the plugin is already
 /// on the `Forensics` securable, so every `app_usage` row is Forensics-tier.
 ///

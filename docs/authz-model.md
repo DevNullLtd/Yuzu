@@ -390,7 +390,10 @@ DIFFERENT dispatch path from the three route handlers `requires_explicit_targets
 scheduled fire never reaches `evaluate_destructive_targeting` at all, so this rule neither narrows
 that path nor widens what any of those three route handlers themselves accept. An approved
 scheduled forensics read remains permitted by the schedule-approval posture alone (four-eyes at
-schedule-creation time), never by a broadcast exemption carved into this targeting gate. No other
+schedule-creation time), never by a broadcast exemption carved into this targeting gate. The
+exception is for reads only: a `Forensics` row that writes (`app_usage.foreground_switch`) names
+exactly one device, and a schedule or a queued occurrence dispatches by scope, so
+`schedule_arming_permitted` refuses it at the fire and at the delivery of every occurrence. No other
 surface may cite this exception; every other caller of a Forensics-classified row stays
 single-target, no exceptions.
 
