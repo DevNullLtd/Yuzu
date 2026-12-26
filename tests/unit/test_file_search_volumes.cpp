@@ -2047,6 +2047,21 @@ TEST_CASE("file_search volumes: a named Data root has a row for a refused volume
     }
 }
 
+TEST_CASE("file_search volumes: a root below nested refused volumes on the Data volume is refused by the innermost",
+          "[file_search][file_search_volumes][firmlinks]") {
+    const std::string root = "/System/Volumes/Data/mnt/outer/inner/sub";
+    for (const bool inner_first : {false, true}) {
+        CAPTURE(inner_first);
+        Mounts m = boot_container();
+        m.add(inner_first ? "/mnt/outer/inner" : "/mnt/outer", "exfat", "9:8", "/", "/dev/disk8s1")
+            .add(inner_first ? "/mnt/outer" : "/mnt/outer/inner", "exfat", "9:9", "/", "/dev/disk9s1");
+        const VolumePlan p = build_plan(m.table(), root, Os::macos);
+        CHECK(p.units.empty());
+        CHECK(rows_of(p) == std::vector<std::pair<std::string, fsr::Reason>>{
+                                {"/mnt/outer/inner", fsr::Reason::fstype_not_allowed}});
+    }
+}
+
 TEST_CASE("file_search volumes: a skipped other spelling that the share's row does not stand for has its own row",
           "[file_search][file_search_volumes][firmlinks]") {
     const std::string data = "/System/Volumes/Data";

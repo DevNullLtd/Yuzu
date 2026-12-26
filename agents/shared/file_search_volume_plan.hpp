@@ -717,16 +717,21 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
     // A root spelled through the Data volume can lie on a volume of a type no search enters, listed under its
     // root-relative path: refused when named as listed, so refused here too. The firmlink list is not consulted: a
     // pair on or under a mount is never verified, so the list cannot show that the two spellings are two directories.
+    // Of nested such volumes the innermost answers.
     const auto refused_under_data = [&](std::string_view walk_root) -> const MountEntry* {
+        const MountEntry* inner = nullptr;
+        std::size_t inner_size = 0;
         if (os == Os::macos && in(walk_root, detail::kMacosDataVolume))
             for (const auto& m : table.entries) {
                 const std::string listed{yuzu::shared::detail::without_trailing_separators(m.mount_point)};
                 if (listed.size() > 1 && !network_typed(m) && !yuzu::shared::is_searchable_local_fstype(m.fstype) &&
-                    !in(listed, "/System/Volumes") &&
-                    in(walk_root, std::string{detail::kMacosDataVolume} + listed))
-                    return &m;
+                    !in(listed, "/System/Volumes") && fold(listed).size() > inner_size &&
+                    in(walk_root, std::string{detail::kMacosDataVolume} + listed)) {
+                    inner = &m;
+                    inner_size = fold(listed).size();
+                }
             }
-        return nullptr;
+        return inner;
     };
 
     std::vector<const MountEntry*> candidates; // searchable so far
