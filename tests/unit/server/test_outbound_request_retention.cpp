@@ -437,17 +437,49 @@ private:
     bool held_ = false;
 };
 
-/// True once the scalar `sql` answers `want`, or false after ten seconds. Used to see that a
-/// session is waiting, so a case orders two calls by what the database shows, never by a sleep.
-bool wait_for_value(const Fixture& f, const std::string& sql, const std::string& want) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+/// A connection of its own that stays open, for a case that reads the database many times while
+/// two calls are in flight: no new connection per read, so the reads cost little of the store's
+/// own lock and statement bounds that run meanwhile.
+class Probe {
+public:
+    explicit Probe(const std::string& dsn) : conn_{PQconnectdb(dsn.c_str())} {
+        REQUIRE(PQstatus(conn_.get()) == CONNECTION_OK);
+    }
+    Probe(const Probe&) = delete;
+    Probe& operator=(const Probe&) = delete;
+    /// The first column of the rows `sql` returns, one row per line.
+    [[nodiscard]] std::string value(const std::string& sql) const {
+        PgResult res{PQexec(conn_.get(), sql.c_str())};
+        INFO(sql << " -> " << PQerrorMessage(conn_.get()));
+        REQUIRE(res.ok());
+        std::string out;
+        for (int i = 0; i < PQntuples(res.get()); ++i)
+            out += std::string{i ? "\n" : ""} + PQgetvalue(res.get(), i, 0);
+        return out;
+    }
+
+private:
+    PgConn conn_;
+};
+
+/// True once the scalar `sql` answers `want`, or false after `limit`. Used to see that a session is
+/// waiting, so a case orders two calls by what the database shows, never by a fixed delay. It reads
+/// every five milliseconds on the probe's one connection.
+bool wait_for_value(const Probe& probe, const std::string& sql, const std::string& want,
+                    std::chrono::milliseconds limit = std::chrono::seconds{10}) {
+    const auto deadline = std::chrono::steady_clock::now() + limit;
     while (std::chrono::steady_clock::now() < deadline) {
-        if (f.value(sql) == want)
+        if (probe.value(sql) == want)
             return true;
-        std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
     }
     return false;
 }
+
+/// Rows of filler in the overlap case's table: a few hundred rows inside the window, so that the
+/// table has the size and the statistics a table of this kind has (and the cases that look at the
+/// plan have something to plan over).
+constexpr int kFillerRows = 300;
 
 } // namespace
 
@@ -1548,6 +1580,11 @@ TEST_CASE("request retention[pg]: a replay and a request pass that overlap on on
     const std::string id = add(f, {.state = "dead", .age_days = 181, .key = "k-replay-prune"});
     add_attempt(f, id);
     add(f, {.age_days = 1, .key = "k-recent"});
+    // A table of the size and with the statistics a real one has, so that the planner chooses as it
+    // does there (the first section looks at the plan). The filler is inside the window: no pass
+    // selects it.
+    add_bulk_requests(f, kFillerRows, 1, "filler");
+    f.sql("ANALYZE outbound_request_store.request");
     f.settle("request");
     REQUIRE(f.requests("id = '" + id +
                        "' AND payload_dropped_at IS NULL AND ordering_key IS NULL "
@@ -1575,11 +1612,24 @@ TEST_CASE("request retention[pg]: a replay and a request pass that overlap on on
         "wait_event_type = 'Lock' AND wait_event = 'advisory'";
     const std::string id_text = "id = '" + id + "'";
 
+    // How long the case waits to see a call waiting. It is under the store's five second statement
+    // bound, so a wait that runs out fails the case at the wait, not as a later `Busy` answer. The
+    // store's own bounds on the held replay (two seconds on its lock wait, five on a statement) run
+    // meanwhile, and the case polls on one connection every five milliseconds to stay well inside
+    // them.
+    constexpr auto kWindow = std::chrono::seconds{4};
+    const std::string delete_waiting =
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND "
+        "wait_event_type = 'Lock' AND query LIKE 'DELETE FROM%'";
+
     SECTION("the replay holds the row first and the pass waits for it") {
         // The replay's UPDATE is stalled, inside its transaction and after it has locked the row,
         // by a trigger that waits for an advisory lock this case holds. The trigger lifts the lock
-        // wait bound of that one transaction (the store sets two seconds) so that a slow runner
-        // cannot turn the stall into a refusal; the statement bound still ends it.
+        // wait bound of that one transaction (the store sets two seconds). It cannot lift the
+        // statement bound (five seconds) of the UPDATE it runs in, which is armed when the
+        // statement starts; so the work between the stall and the release is kept to two waits
+        // (each reads on one connection every five milliseconds), one thread start and one row
+        // read.
         f.sql("CREATE FUNCTION outbound_request_store.stall_replay() RETURNS trigger AS $$ BEGIN "
               "IF OLD.state = 'dead' AND NEW.state = 'pending' THEN "
               "PERFORM set_config('lock_timeout', '0', true); "
@@ -1588,37 +1638,71 @@ TEST_CASE("request retention[pg]: a replay and a request pass that overlap on on
         f.sql("CREATE TRIGGER stall_replay BEFORE UPDATE ON outbound_request_store.request FOR "
               "EACH ROW EXECUTE FUNCTION outbound_request_store.stall_replay()");
 
+        // The plan that matters. A delete of the form `WHERE ctid IN (SELECT ctid ... LIMIT n)`
+        // that is planned as a Tid Scan removed a row that the replay had made `pending` while the
+        // delete waited for it, on PostgreSQL 16.10 and 17.6 (16.11, 16.15 and 18.4 kept it). On
+        // this table the planner chooses a hash join instead (seen on 16.10: the row survived), so
+        // the case would pass on those versions with or without the guard's repeat of the cutoff.
+        // The prune therefore runs on a pool whose sessions have hash and merge joins and
+        // sequential scans switched off (a database-level setting, seen by connections opened
+        // after it), which leaves the Tid Scan as the way to join on ctid.
+        f.sql("DO $$ BEGIN "
+              "EXECUTE format('ALTER DATABASE %I SET enable_hashjoin = off', current_database()); "
+              "EXECUTE format('ALTER DATABASE %I SET enable_mergejoin = off', current_database()); "
+              "EXECUTE format('ALTER DATABASE %I SET enable_seqscan = off', current_database()); "
+              "END $$");
+        // The guard builds its statement inside its own function, so the text below is a copy of
+        // the delete as it was before the guard repeated the cutoff outside the subselect (the
+        // repeat is pinned by the retention lexical gate). It is the statement on which the
+        // versions above delete the replayed row; this check shows that the table and the
+        // settings give it the Tid Scan. With the repeat the planner may choose another join and
+        // the row is kept on every version.
+        const std::string unrepeated =
+            "DELETE FROM outbound_request_store.request WHERE ctid IN (SELECT ctid FROM "
+            "outbound_request_store.request WHERE " +
+            std::string{kPrunableAtSql} + " < " + std::to_string(f.now_ms() - kRowRetentionMs) +
+            "::bigint LIMIT " + std::to_string(kRowPruneCapPerPass) + "::integer) RETURNING 1";
+        const std::string plan = f.value("EXPLAIN " + unrepeated);
+        INFO(plan);
+        REQUIRE(plan.find("Tid Scan") != std::string::npos);
+        PgPool steered_pool{{.conninfo = f.dsn(), .size = 2}};
+        REQUIRE(steered_pool.valid());
+        OutboundRequestRetention steered{steered_pool, *f.store};
+        steered.set_metrics(&f.metrics);
+
+        Probe probe{f.dsn()};
         Joiner
             joiner; // declared before the gate: the gate is released first, then the threads join
         AdvisoryGate gate{f.dsn(), "7240417::bigint"};
         start_replay(joiner);
         // The replay is inside its transaction, stalled at its UPDATE, with the row locked.
-        REQUIRE(wait_for_value(f, waiting_on_advisory, "1"));
+        REQUIRE(wait_for_value(probe, waiting_on_advisory, "1", kWindow));
         CHECK(replay_result.load() == -1);
 
-        joiner.threads.emplace_back([&] { pruned.store(f.retention->run_request_pass()); });
+        joiner.threads.emplace_back([&] { pruned.store(steered.run_request_pass()); });
         // The pass has selected the old row and its DELETE waits for the row the replay holds:
         // both calls are in flight at once, and neither has changed the row.
-        REQUIRE(wait_for_value(f,
-                               "SELECT count(*) FROM pg_stat_activity WHERE datname = "
-                               "current_database() AND wait_event_type = 'Lock' AND query LIKE "
-                               "'DELETE FROM%'",
-                               "1"));
+        REQUIRE(wait_for_value(probe, delete_waiting, "1", kWindow));
         CHECK(pruned.load() == -100);
         CHECK(replay_result.load() == -1);
-        CHECK(f.requests(id_text + " AND state = 'dead' AND generation = 1") == "1");
+        CHECK(probe.value("SELECT count(*) FROM outbound_request_store.request WHERE " + id_text +
+                          " AND state = 'dead' AND generation = 1") == "1");
 
         gate.release();
         joiner.join_all();
 
         // The replay won: the row is there, pending, one generation on, with its attempt record
-        // and without a tombstone; the pass deleted nothing and did not decline.
+        // and without a tombstone; the pass deleted nothing and did not decline. A replay that
+        // answers `Busy` here ran out of the store's own bound while the case waited: the machine
+        // was too slow for the window above.
+        INFO("replay answer " << replay_result.load() << " (Busy is "
+                              << 100 + static_cast<int>(RequestError::Busy) << ")");
         CHECK(replay_result.load() == 1);
         CHECK(replay_generation.load() == 2);
         CHECK(pruned.load() == 0);
         CHECK(f.requests(id_text + " AND state = 'pending' AND generation = 2 AND "
                                    "outcome_reason = 'operator_replayed'") == "1");
-        CHECK(f.requests() == "2");
+        CHECK(f.requests() == std::to_string(2 + kFillerRows));
         CHECK(f.attempts() == "1");
         CHECK(f.tombstones() == "0");
         CHECK(f.passes("request", "nothing_due") == 1);
@@ -1632,24 +1716,31 @@ TEST_CASE("request retention[pg]: a replay and a request pass that overlap on on
     SECTION("the pass deletes first and the replay finds nothing to replay") {
         // The replay is held at the first thing it does, the enqueue lock, so it is in flight but
         // has not looked at the row when the pass runs. The pass deletes the old row and writes
-        // its tombstone; the replay then answers not found and brings nothing back.
+        // its tombstone; the replay then answers not found and brings nothing back. The replay's
+        // wait for that lock is bounded at two seconds by the store and nothing can lift that
+        // bound from outside, so only the pass runs inside the window; every row check follows
+        // the release.
+        Probe probe{f.dsn()};
         Joiner joiner;
         AdvisoryGate gate{f.dsn(), "hashtextextended('outbound_request_store:enqueue', 0)"};
         start_replay(joiner);
-        REQUIRE(wait_for_value(f, waiting_on_advisory, "1"));
+        REQUIRE(wait_for_value(probe, waiting_on_advisory, "1", kWindow));
         CHECK(replay_result.load() == -1);
 
         CHECK(f.retention->run_request_pass() == 1);
-        CHECK(f.requests(id_text) == "0");
-        CHECK(f.tombstones("caller_key = 'k-replay-prune'") == "1");
 
         gate.release();
         joiner.join_all();
 
+        // A replay that answers `Busy` here ran out of the store's two second lock bound before
+        // the release: the machine was too slow for the window above.
+        INFO("replay answer " << replay_result.load() << " (Busy is "
+                              << 100 + static_cast<int>(RequestError::Busy) << ")");
         CHECK(replay_result.load() == 100 + static_cast<int>(RequestError::NotFound));
         CHECK(f.requests(id_text) == "0");
+        CHECK(f.tombstones("caller_key = 'k-replay-prune'") == "1");
         CHECK(f.requests("state = 'pending'") == "0");
-        CHECK(f.requests() == "1");
+        CHECK(f.requests() == std::to_string(1 + kFillerRows));
         CHECK(f.attempts() == "0");
         CHECK(f.tombstones() == "1");
     }

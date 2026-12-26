@@ -1391,16 +1391,53 @@ struct Joiner {
     ~Joiner() { join_all(); }
 };
 
-/// True once `n` sessions of the test database are waiting for a lock, or false after the bound.
-bool lock_waiters_reach(const Fixture& f, int n) {
+/// A connection of its own that stays open, for a case that reads the database many times while
+/// calls are in flight: no new connection per read, and so little use of the store's own lock and
+/// statement bounds that run meanwhile.
+class Probe {
+public:
+    explicit Probe(const std::string& dsn) : conn_{PQconnectdb(dsn.c_str())} {
+        REQUIRE(PQstatus(conn_.get()) == CONNECTION_OK);
+    }
+    Probe(const Probe&) = delete;
+    Probe& operator=(const Probe&) = delete;
+    /// The first column of the rows `sql` returns, one row per line.
+    [[nodiscard]] std::string value(const std::string& sql) const {
+        PgResult res{PQexec(conn_.get(), sql.c_str())};
+        INFO(sql << " -> " << PQerrorMessage(conn_.get()));
+        REQUIRE(res.ok());
+        std::string out;
+        for (int i = 0; i < PQntuples(res.get()); ++i)
+            out += std::string{i ? "\n" : ""} + PQgetvalue(res.get(), i, 0);
+        return out;
+    }
+
+private:
+    PgConn conn_;
+};
+
+/// True once the scalar `sql` answers `want`, or false after ten seconds or, when `ended` is given,
+/// as soon as `*ended` leaves -1 (the call it watches has answered, so what the poll waits for can
+/// no longer happen). It reads every five milliseconds on the probe's connection.
+bool wait_for_value(const Probe& probe, const std::string& sql, const std::string& want,
+                    const std::atomic<int>* ended = nullptr) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
     while (std::chrono::steady_clock::now() < deadline) {
-        if (f.value("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
-                    "AND wait_event_type = 'Lock'") == std::to_string(n))
+        if (probe.value(sql) == want)
             return true;
-        std::this_thread::yield();
+        if (ended != nullptr && ended->load() != -1)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
     }
     return false;
+}
+
+/// True once `n` sessions of the test database are waiting for a lock, or false after the bound.
+bool lock_waiters_reach(const Probe& probe, int n, const std::atomic<int>* ended = nullptr) {
+    return wait_for_value(probe,
+                          "SELECT count(*) FROM pg_stat_activity WHERE datname = "
+                          "current_database() AND wait_event_type = 'Lock'",
+                          std::to_string(n), ended);
 }
 
 } // namespace
@@ -1418,6 +1455,7 @@ TEST_CASE("request store[pg]: a cancel and a replay queued on one dead head both
     std::atomic<int> replays{0};
     std::atomic<int> cancels{0};
     std::atomic<int> faults{0};
+    Probe probe{f.db->dsn()};
     Joiner joiner; // declared before the hold: the hold is released first, then the threads join
     RowHold hold{f.db->dsn(), id};
     joiner.threads.emplace_back([&] {
@@ -1436,7 +1474,7 @@ TEST_CASE("request store[pg]: a cancel and a replay queued on one dead head both
     });
 
     // Both calls are waiting for the row, and neither has changed it.
-    REQUIRE(lock_waiters_reach(f, 2));
+    REQUIRE(lock_waiters_reach(probe, 2));
     CHECK(f.column(id, "state") == "dead");
     CHECK(f.column(id, "generation") == "1");
     CHECK(replays.load() + cancels.load() + faults.load() == 0);
@@ -1489,9 +1527,10 @@ TEST_CASE("resolution service[pg]: a cancel made after another operator's replay
           "replay unsent, and one made while the replay is being sent is in_flight",
           "[pg][outbound_request][outbound_resolution][outbound_replay][outbound_ordering]") {
     Fixture f;
-    // A cancel whose approval is made while the request is dead reaches the service after
-    // another operator has replayed it. The service reads the request as it is at that moment:
-    // the cancel is a fresh one on a queued request, not a repeat of the one that was approved.
+    // A cancel reaches the service after another operator has replayed the request. The service
+    // reads the request as it is at that moment, so the cancel is a fresh one on a queued
+    // request, not a repeat of an earlier one. The case calls the service directly: no approval
+    // ticket is minted or spent in it.
     const auto head = f.enqueue_ordered("k-late-cancel", "order-lc", 7);
     const auto follower = f.enqueue_ordered("k-late-cancel-next", "order-lc", 7);
     f.make_dead(head);
@@ -1606,14 +1645,18 @@ TEST_CASE(
     REQUIRE_FALSE(f.store->payload_dropped(id).value());
 
     std::atomic<int> replay_result{-1}; // -1 running; 0 not applied; 1 applied; 100 + error
-    Joiner joiner;                      // declared before the hold: released first, then joined
+    // The replay's wait for the row is bounded at two seconds by the store, and nothing outside it
+    // can lift that bound, so the connections the case needs are open before the replay starts and
+    // only the poll, the holder's update and its commit run inside the window.
+    Probe probe{f.db->dsn()};
+    Joiner joiner; // declared before the hold: released first, then joined
     RowHold hold{f.db->dsn(), id};
     joiner.threads.emplace_back([&] {
         const auto out = f.store->replay_dead(id, 1, kDefaultTtl);
         replay_result.store(!out ? 100 + static_cast<int>(out.error()) : out->applied ? 1 : 0);
     });
     // The replay waits for the row, and has changed nothing.
-    REQUIRE(lock_waiters_reach(f, 1));
+    REQUIRE(lock_waiters_reach(probe, 1));
     CHECK(replay_result.load() == -1);
     // The retention pass's own update, made by the holder while it holds the row: the variables go
     // and the drop is stamped.
@@ -1623,7 +1666,11 @@ TEST_CASE(
     hold.release();
     joiner.join_all();
 
-    // The replay read the row again after the wait: it found the drop and queued nothing.
+    // The replay read the row again after the wait: it found the drop and queued nothing. An
+    // answer of 100 plus `Busy` means the machine took longer than the store's two second lock
+    // bound between the replay starting to wait and the release.
+    INFO("replay answer " << replay_result.load() << " (Busy is "
+                          << 100 + static_cast<int>(Err::Busy) << ")");
     CHECK(replay_result.load() == 0);
     CHECK(f.column(id, "state") == "dead");
     CHECK(f.column(id, "generation") == "1");
@@ -1636,49 +1683,68 @@ TEST_CASE(
 }
 
 TEST_CASE("request store[pg]: a replay that waits on a held row past the lock bound is refused as "
-          "busy, changes nothing and does not stop an enqueue",
+          "busy and changes nothing, and an enqueue that waits behind it is not left stuck",
           "[pg][outbound_request][outbound_resolution][outbound_replay]") {
     Fixture f;
     const auto id = f.enqueue("k-held-past-bound");
     f.make_dead(id);
     const auto unrelated = f.new_request("k-unrelated-enqueue");
 
+    using Clock = std::chrono::steady_clock;
+    const auto since = [](Clock::time_point begin) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begin).count();
+    };
     std::atomic<int> replay_result{-1};  // -1 running; 0 not applied; 1 applied; 100 + error
     std::atomic<int> enqueue_result{-1}; // -1 running; 1 stored; 100 + error
+    std::atomic<std::int64_t> replay_ms{-1};
     std::atomic<std::int64_t> enqueue_ms{-1};
+    Probe probe{f.db->dsn()};
     Joiner joiner;
     RowHold hold{f.db->dsn(), id};
     joiner.threads.emplace_back([&] {
+        const auto begin = Clock::now();
         const auto out = f.store->replay_dead(id, 1, kDefaultTtl);
+        replay_ms.store(since(begin));
         replay_result.store(!out ? 100 + static_cast<int>(out.error()) : out->applied ? 1 : 0);
     });
     // The replay holds the enqueue lock and waits for the row.
-    REQUIRE(lock_waiters_reach(f, 1));
+    REQUIRE(lock_waiters_reach(probe, 1));
     joiner.threads.emplace_back([&] {
-        const auto begin = std::chrono::steady_clock::now();
+        const auto begin = Clock::now();
         const auto out = f.store->enqueue(unrelated);
-        enqueue_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now() - begin)
-                             .count());
+        enqueue_ms.store(since(begin));
         enqueue_result.store(out ? 1 : 100 + static_cast<int>(out.error()));
     });
-    // The store's own lock bound (two seconds) ends the replay while the row is still held.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
-    while (replay_result.load() == -1 && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::yield();
+    // The enqueue waits for the enqueue lock that the replay holds, while the replay still waits
+    // for the row: two sessions wait, one of them on an advisory lock. The replay's lock bound is
+    // two seconds, so the second wait is seen within that time or not at all; if the replay has
+    // answered first, the wait is given up and this fails, which means the machine was slower than
+    // the store's own bound.
+    REQUIRE(wait_for_value(probe,
+                           "SELECT count(*) FILTER (WHERE wait_event = 'advisory') || '/' || "
+                           "count(*) FROM pg_stat_activity WHERE datname = current_database() AND "
+                           "wait_event_type = 'Lock'",
+                           "1/2", &replay_result));
+    CHECK(replay_result.load() == -1);
+    // The store's own lock bound (two seconds) then ends the replay while the row is still held.
+    const auto deadline = Clock::now() + std::chrono::seconds{20};
+    while (replay_result.load() == -1 && Clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
     REQUIRE(replay_result.load() != -1);
     CHECK(replay_result.load() == 100 + static_cast<int>(Err::Busy));
+    // It was the lock bound that ended it, not the five second statement bound.
+    CHECK(replay_ms.load() < 4500);
     CHECK(f.column(id, "state") == "dead");
     CHECK(f.column(id, "generation") == "1");
     CHECK(f.column(id, "outcome_reason") == "rejected_by_vendor");
     hold.release();
     joiner.join_all();
 
-    // The other enqueue was stored, or refused as busy within its own bound; it never waited on
-    // the held row itself, so it is never stuck behind it.
+    // The other enqueue waited for the replay's enqueue lock, not for the held row. It was stored
+    // when the replay ended, or refused as busy within its own two second bound; it is not stuck.
     const bool stored = enqueue_result.load() == 1;
     CHECK((stored || enqueue_result.load() == 100 + static_cast<int>(Err::Busy)));
-    CHECK(enqueue_ms.load() < 5000);
+    CHECK(enqueue_ms.load() < 4500);
     CHECK(f.value("SELECT count(*) FROM outbound_request_store.request WHERE caller_key = "
                   "'k-unrelated-enqueue'") == (stored ? "1" : "0"));
     // With the row free, the same replay applies.

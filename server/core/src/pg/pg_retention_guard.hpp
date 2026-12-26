@@ -105,6 +105,14 @@
 /// one row logs a WARN and reports the count in
 /// `ClockGuardedPruneOutcome::every_pass_changed`.
 ///
+/// The capped DELETE (the default). The statement is `DELETE FROM <target> WHERE ctid IN (SELECT
+/// ctid FROM <target> WHERE <ts_column> < $1 LIMIT $2) AND (<ts_column>) < $1 RETURNING 1`. The
+/// outer statement repeats the age test, so a row that another transaction rewrote while the
+/// delete waited for its lock is judged again on its new version and is kept when that version
+/// is no longer due (for a store whose timestamp expression is NULL for a live row, a row that
+/// became live again). A delete planned as a Tid Scan without the repeat removed such a row on
+/// PostgreSQL 16.10 and 17.6 and kept it on 16.11, 16.15 and 18.4 (observed).
+///
 /// OPTIONAL update mode (`update_set_sql`, a VERB option, not a third statement slot). When
 /// non-empty, the ONE capped statement is `UPDATE <target> SET <update_set_sql> WHERE ctid IN
 /// (SELECT ctid FROM <target> WHERE <ts_column> < $1 LIMIT $2 FOR UPDATE SKIP LOCKED) RETURNING 1`

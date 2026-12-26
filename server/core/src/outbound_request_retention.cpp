@@ -133,7 +133,9 @@ pg::ClockGuardedPruneSpec payload_spec() {
 ///  - No lock wait bound of its own: the pool's bound applies. An operator's replay writes a `dead`
 ///    request that has no key, which a pass can select once it is old, so the delete can wait for
 ///    that row's lock (the payload drop skips a locked row instead). A replayed request is
-///    `pending`, has no timestamp and is not selected.
+///    `pending` and has no timestamp, so a later pass does not select it, and a delete that was
+///    already waiting for the row finds its new version not due and keeps it, because the helper's
+///    delete repeats the age test on the row it is about to remove.
 pg::ClockGuardedPruneSpec request_spec() {
     return pg::ClockGuardedPruneSpec{
         .store_label = kRequestStoreLabel,
