@@ -49,12 +49,14 @@ spec:
           On Linux and macOS the kernel cuts a long name (on Linux to 15
           bytes), so the agent reads the whole name from the process's image
           path when it can and matches against that. A process whose name may
-          have been cut, whose image path cannot be read, and whose cut name
-          ends with the start of this text ("systemd-resolve" for "resolved"),
-          is left out and makes the answer partial; on Linux, when the image
-          path of another user's process was refused, the provenance reads
-          processes:exe_unreadable,filter_unevaluated. Text that lies wholly
-          after the cut of such a name is not matched.
+          have been cut and does not contain this text, and whose image path
+          cannot be read or does not name it whole, is left out and makes the
+          answer partial; on Linux, when the image path of another user's
+          process was refused, the provenance reads
+          processes:exe_unreadable,filter_unevaluated. A Linux kernel thread
+          has no image: it is left out that way only when its cut name ends
+          with the start of this text, and text that lies wholly after its cut
+          is not matched.
         validation:
           maxLength: 256
 
@@ -139,14 +141,15 @@ spec:
           On Linux and macOS the kernel cuts a long name (on Linux to 15
           bytes), so the agent reads the whole name from the process's image
           path when it can and matches against that. A process whose name may
-          have been cut, whose image path cannot be read, and whose cut name
-          ends with the start of this text ("systemd-resolve" for
-          "systemd-resolved"), cannot be judged: beside a match the answer is
-          partial, and with no match it is the one row
+          have been cut and does not contain this text, and whose image path
+          cannot be read or does not name it whole, cannot be judged: beside a
+          match the answer is partial, and with no match it is the one row
           error|filter_unevaluated|name; beside a match on Linux, when the
           image path of another user's process was refused, the provenance
-          reads processes:exe_unreadable,filter_unevaluated. Text that lies
-          wholly after the cut of such a name is not matched.
+          reads processes:exe_unreadable,filter_unevaluated. A Linux kernel
+          thread has no image: it cannot be judged only when its cut name ends
+          with the start of this text, and text that lies wholly after its cut
+          is not matched.
         validation:
           minLength: 1
           maxLength: 256
@@ -245,12 +248,13 @@ spec:
           regard to ASCII case, e.g. "sshd". On Linux and macOS the kernel cuts
           a long name (on Linux to 15 bytes), so the agent reads the whole name
           from the process's image path when it can and matches against that.
-          A process whose name may have been cut, whose image path cannot be
-          read, and whose cut name ends with the start of this text
-          ("systemd-resolve" for "resolved"), is left out and counted as
-          unevaluated. Text that lies wholly after the cut of such a name is
-          not matched. On Windows the name is compared without regard to ASCII
-          case by the OS's own ordinal comparison.
+          A process whose name may have been cut and does not contain this text,
+          and whose image path cannot be read or does not name it whole, is
+          left out and counted as unevaluated. A Linux kernel thread has no
+          image: it is left out that way only when its cut name ends with the
+          start of this text, and text that lies wholly after its cut is not
+          matched. On Windows the name is compared without regard to ASCII case
+          by the OS's own ordinal comparison.
         validation:
           maxLength: 256
       user:
