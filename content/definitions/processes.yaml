@@ -777,7 +777,9 @@ spec:
         displayName: Path Filter
         description: >
           Only descriptors whose path contains this text, compared without
-          regard to ASCII case, e.g. "/var/log". A descriptor whose path
+          regard to ASCII case, e.g. "/var/log". The text is matched against
+          the path as the OS spells it and as the row shows it (CR, LF and NUL
+          as a space, a trailing `\` as `/`). A descriptor whose path
           could not be read is left out and makes the answer partial.
         validation:
           maxLength: 4096

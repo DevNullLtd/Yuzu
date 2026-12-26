@@ -28,14 +28,19 @@
 
 namespace yuzu::shared {
 
-[[nodiscard]] inline std::string row_field(std::string_view value) {
+/// The text a field carries: every rule above but the '|' escape, which the decoder undoes.
+[[nodiscard]] inline std::string row_field_text(std::string_view value) {
     std::string out;
     out.reserve(value.size());
     for (const char ch : value)
         out += (ch == '\r' || ch == '\n' || ch == '\0') ? ' ' : ch;
     if (!out.empty() && out.back() == '\\')
         out.back() = '/';
-    return yuzu::util::escape_pipes(out);
+    return out;
+}
+
+[[nodiscard]] inline std::string row_field(std::string_view value) {
+    return yuzu::util::escape_pipes(row_field_text(value));
 }
 
 } // namespace yuzu::shared

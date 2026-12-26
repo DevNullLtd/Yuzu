@@ -163,7 +163,7 @@ build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
             const std::string_view kind = descriptor_kind_token(d.kind);
             if (filters.kind && *filters.kind != kind)
                 continue;
-            // The name as shown, and the path filter's verdict on it.
+            // The name, and the path filter's verdict on it: the OS text or the text the row shows.
             DosPath shown;
             if (d.name)
                 shown = display(*d.name);
@@ -173,7 +173,7 @@ build_open_files_answer(yuzu::agent::BoundedStatus listing_status,
                 if (!d.name) {
                     verdict = FilterVerdict::unevaluated;
                 } else if (detail::contains(std::string_view{shown.text}, *filters.path) == FilterVerdict::yes ||
-                           detail::contains(std::string_view{row_path_text(shown.text)}, *filters.path) ==
+                           detail::contains(std::string_view{yuzu::shared::row_field_text(shown.text)}, *filters.path) ==
                                FilterVerdict::yes) {
                     verdict = FilterVerdict::yes;
                 } else if (!shown.mapped && !volume_map_complete &&

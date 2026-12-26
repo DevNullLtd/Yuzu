@@ -559,6 +559,19 @@ TEST_CASE("open_files answer: a drive-root path filter matches in the OS spellin
     }
 }
 
+TEST_CASE("open_files answer: a path filter matches the OS text and the folded text the row shows",
+          "[processes][agent]") {
+    using namespace std::string_literals;
+    const auto list = listing({process(4, {file(8, "/tmp/a\rb\nc\0d"s)})});
+    for (const std::string& wanted : {"a b c d"s, "a\rb\nc"s, "c\0d"s}) {
+        Hashes hashes;
+        const auto out = answer(list, filters_of({{"path", wanted}}), hashes);
+        INFO(wanted);
+        REQUIRE(out.rows.size() == 2); // the descriptor row and the summary
+        CHECK(out.rows[0].find("|/tmp/a b c d|") != std::string::npos);
+    }
+}
+
 TEST_CASE("open_files answer: a listing that did not read is one summary row with its cause",
           "[processes][agent]") {
     Hashes hashes;
