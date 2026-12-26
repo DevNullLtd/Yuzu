@@ -691,6 +691,76 @@ TEST_CASE("file_search volumes: a local mount under a bare or unlisted fuse moun
     CHECK(mount_points(p) == Strs{"/", "/mnt/l/disk"});
 }
 
+namespace {
+
+/// An ext4 root, a share at /mnt/net and an overlay at /o whose lower layer is `lower`.
+Mounts overlay_at_o(const std::string& lower, const std::string& share_type = "nfs4") {
+    Mounts m;
+    m.add("/", "ext4", "8:1").add("/mnt/net", share_type, "0:61", "/", "srv:/e");
+    add_overlay(m, "/o", "rw,lowerdir=" + lower + ",upperdir=/u,workdir=/w", "0:70");
+    return m;
+}
+
+} // namespace
+
+TEST_CASE("file_search volumes: a mount below any network-backed overlay is behind_network_mount",
+          "[file_search][file_search_volumes][overlay]") {
+    using fsr::Reason;
+    using Rows = std::vector<std::pair<std::string, Reason>>;
+    const Rows refused{{"/mnt/net", Reason::network_mount},
+                       {"/o", Reason::fstype_not_allowed},
+                       {"/o/disk", Reason::behind_network_mount},
+                       {"/o/disk2", Reason::behind_network_mount}};
+    for (const char* share : {"nfs4", "cifs", "fuse.sshfs"}) {
+        CAPTURE(share);
+        Mounts m = overlay_at_o("/mnt/net/lower", share);
+        m.add("/o/disk", "ext4", "8:2").add("/o/disk2", "ext4", "8:3");
+        const VolumePlan p = build_plan(m.table(), "/", Os::linux_os);
+        CHECK(mount_points(p) == Strs{"/"});
+        CHECK(rows_of(p) == refused);
+    }
+    Mounts stacked = overlay_at_o("/s/lower"); // the overlay at /o rests on the one at /s, which rests on the share
+    add_overlay(stacked, "/s", "rw,lowerdir=/mnt/net/lower,upperdir=/u2,workdir=/w2", "0:71");
+    stacked.add("/o/disk", "ext4", "8:2").add("/o/disk2", "ext4", "8:3");
+    const VolumePlan over = build_plan(stacked.table(), "/", Os::linux_os);
+    CHECK(mount_points(over) == Strs{"/"});
+    Rows with_s = refused;
+    with_s.emplace_back("/s", Reason::fstype_not_allowed);
+    CHECK(rows_of(over) == with_s);
+
+    for (const char* lower : {"/var/l", "relative"}) { // local, and unjudged: neither refuses what is below it
+        CAPTURE(lower);
+        Mounts m = overlay_at_o(lower);
+        m.add("/o/disk", "ext4", "8:2");
+        const VolumePlan p = build_plan(m.table(), "/", Os::linux_os);
+        CHECK(mount_points(p) == Strs{"/", "/o/disk"});
+    }
+}
+
+#if !defined(_WIN32)
+TEST_CASE("file_search volumes: a named root below a network-backed overlay plans no unit, as the reader keeps it",
+          "[file_search][file_search_volumes][overlay]") {
+    Mounts m = overlay_at_o("/mnt/net/lower");
+    m.add("/o/disk", "ext4", "8:2");
+    for (const std::string root : {std::string{"/o/disk"}, std::string{"/o/disk/sub"}}) {
+        CAPTURE(root);
+        std::size_t at = 0;
+        const auto table = yuzu::shared::fs_walk::read_mount_entries_stream(
+            [&](char* buf, std::size_t len) {
+                const std::size_t n = m.text.copy(buf, len, at);
+                at += n;
+                return static_cast<ssize_t>(n);
+            },
+            [&](const yuzu::shared::MountEntry& e) { return fsr::kept_for_plan(e, root, Os::linux_os); });
+        REQUIRE(table);
+        const VolumePlan p = build_plan(*table, root, Os::linux_os);
+        REQUIRE(p.valid);
+        CHECK(p.units.empty());
+        CHECK(rows_of(p) == std::vector<std::pair<std::string, fsr::Reason>>{{"/o/disk", fsr::Reason::behind_network_mount}});
+    }
+}
+#endif
+
 TEST_CASE("file_search volumes: an overlay that is not the root, and the overlay root on another OS, stay fstype_not_allowed",
           "[file_search][file_search_volumes][overlay]") {
     // a host with its own ext4 root and a container's merged directory under /var/lib/docker, bound twice

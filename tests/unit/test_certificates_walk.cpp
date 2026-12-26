@@ -574,6 +574,18 @@ TEST_CASE("walk plan: the overlay root of a container is walked, one over a netw
     CHECK(why->status.reason.view() == "fstype_not_allowed");
 }
 
+TEST_CASE("walk plan: a mount below a network-backed overlay that is not the root is a note, not a walked volume",
+          "[certificates_walk][plan][overlay]") {
+    auto merged = mount("/o", "overlay", 9);
+    merged.super_options = "rw,lowerdir=/mnt/nfs/l,upperdir=/u,workdir=/w";
+    const auto v = volumes_over({mount("/", "ext4", 1), mount("/mnt/nfs", "nfs4", 5), merged, mount("/o/disk", "ext4", 2)},
+                                fsr::Os::linux_os);
+    CHECK(unit_paths(v) == std::vector<std::string>{"/"});
+    const auto* why = note_named(v, "walk:/o/disk");
+    REQUIRE(why != nullptr);
+    CHECK(why->status.reason.view() == "behind_network_mount");
+}
+
 TEST_CASE("walk plan: a Linux /home is its own unit and is not pruned from itself; its mount point is pruned from /",
           "[certificates_walk][plan]") {
     const auto v = volumes_over({mount("/", "ext4", 1), mount("/home", "ext4", 2)}, fsr::Os::linux_os);

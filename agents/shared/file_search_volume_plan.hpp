@@ -57,6 +57,12 @@
  * overlay mount stays fstype_not_allowed (the merged directory of a container on its host is not a volume of the
  * host), and is_searchable_local_fstype does not list overlay.
  *
+ * MOUNTS BELOW AN OVERLAY (Linux). A mount strictly below an overlay that rests on a network mount, the one at `/` or
+ * any other, is behind_network_mount: reaching it goes through that overlay. An overlay that cannot be judged does not
+ * refuse what is below it. The plan makes one overlay_backing call per overlay; inside a call, the overlays it rests on
+ * are judged again (to a depth of four, each holder once per level), so an overlay that backs several is judged inside
+ * each of them.
+ *
  * NETWORK SPELLINGS. network_spellings is the one set of the places no walk opens: each network or strict-network
  * mount of the table as listed and, on macOS, in its other spelling under or outside the Data volume, whether or not
  * a firmlink pair verified. A walk that would start at or below one is refused: the share's own row reads
@@ -612,15 +618,29 @@ struct NetworkSpelling {
                    return in(path, link.system);
                });
     };
-    const auto overlay_root = by_point.find("/");
-    const bool root_over_network =
-        os == Os::linux_os && overlay_root != by_point.end() && overlay_root->second->fstype == "overlay" &&
-        yuzu::shared::overlay_backing(*overlay_root->second, table) == yuzu::shared::OverlayBacking::network;
+    // What each overlay rests on, one overlay_backing call per overlay entry.
+    std::unordered_map<const MountEntry*, yuzu::shared::OverlayBacking> backings;
+    const auto backing_of = [&](const MountEntry& m) {
+        const auto it = backings.find(&m);
+        return it != backings.end() ? it->second
+                                    : backings.emplace(&m, yuzu::shared::overlay_backing(m, table)).first->second;
+    };
+    // Whether a parent of the mount point `point` is an overlay that rests on a network mount (Linux).
+    const auto under_network_overlay = [&](std::string_view point) {
+        while (os == Os::linux_os && point.size() > 1) {
+            point = point.substr(0, std::max<std::size_t>(point.rfind('/'), 1));
+            const auto it = by_point.find(std::string{point});
+            if (it != by_point.end() && it->second->fstype == "overlay" &&
+                backing_of(*it->second) == yuzu::shared::OverlayBacking::network)
+                return true;
+        }
+        return false;
+    };
     // A walk that starts at or below either spelling of a network mount would open a directory on it, wherever the
-    // mount is listed; so would any mount beneath a root overlay that rests on one.
+    // mount is listed; so would any mount beneath an overlay that rests on one.
     const auto behind_network = [&](const MountEntry& m, std::string_view walk_root) {
         return std::ranges::any_of(network, [&](const NetworkSpelling& n) { return in(walk_root, n.path); }) ||
-               (root_over_network && strictly_in(m.mount_point, "/"));
+               under_network_overlay(yuzu::shared::detail::without_trailing_separators(m.mount_point));
     };
 
     // A root spelled through the Data volume can lie on a volume of a type no search enters, listed under its
@@ -658,7 +678,7 @@ struct NetworkSpelling {
             return e->hidden && e->fstype == "apfs" && !(apfs && apfs->bound && root_container && apfs->container == *root_container);
         };
         const bool overlay_root = os == Os::linux_os && e->fstype == "overlay" && mp == "/";
-        const auto backing = overlay_root ? yuzu::shared::overlay_backing(*e, table) : yuzu::shared::OverlayBacking::unjudged;
+        const auto backing = overlay_root ? backing_of(*e) : yuzu::shared::OverlayBacking::unjudged;
         if (yuzu::shared::is_network_mount_fstype(e->fstype) || (os == Os::windows && e->fstype == kWindowsRemoteDrive) ||
             backing == yuzu::shared::OverlayBacking::network)
             refuse(Reason::network_mount);
