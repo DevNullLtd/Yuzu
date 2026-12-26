@@ -244,7 +244,10 @@ turn the prune off. What this build does:
   `abandoned`) has its variable values removed 30 days after it ended and is deleted, with its
   attempt records, 180 days after it ended. A request in `pending`, `sending`, `retry_wait` or
   `needs_resolution` is never deleted, however old, and neither is an ended request whose audit row
-  is still owed.
+  is still owed. A `dead` request that has an ordering key counts as not ended: it keeps its variable
+  values and its row, at any age, until an operator cancels it, and its windows then run from the
+  cancel. Erasing the payload of such a held request therefore needs its key released by a cancel
+  first, and there is no age alert for a held key.
 - **Caller keys:** for a request submitted with a caller key, a record of the key, the payload
   digest, the final state and reason, the vendor reference and the request id is kept for another 30
   days after the request is deleted. A repeat of the same key and payload within 210 days of the
@@ -254,7 +257,7 @@ turn the prune off. What this build does:
   read of a deleted request by its id answers not found (`404` over REST).
 - **Payload digest:** the digest kept on the request row and the dedup record is a SHA-256 with no
   secret key, over the pack, its version and digest, the definition, the connection, the registry
-  version and the values. A reader of the database or of a backup who already holds a candidate set
+  version and the values, and the ordering key when the request has one. A reader of the database or of a backup who already holds a candidate set
   of values can check whether it matches, so for a short or guessable value the digest is not a
   pseudonym. This is a design limit: keep database and backup access to the people who may see the
   values themselves. Keying the digest is tracked in #10961.
@@ -291,7 +294,9 @@ There is nothing to configure and no switch. What this build does:
 
 - **Windows:** the variable values of an ended request are removed 30 days after it ended. The
   request, with its attempt records, is deleted 180 days after it ended. The dedup record of a keyed
-  request is kept 30 days after that. A request that has not ended is never changed or deleted.
+  request is kept 30 days after that. A request that has not ended is never changed or deleted; a
+  `dead` request that has an ordering key counts as not ended until an operator cancels it, so
+  erasing its payload needs its key released by a cancel first. There is no age alert for a held key.
 - **What a request keeps after its values are removed:** its state, outcome, reason, vendor
   reference, submitter, token id, caller key, connection, definition, payload digest and attempt
   records, until the request is deleted at 180 days. A request whose values were removed cannot be
@@ -354,6 +359,79 @@ There is nothing to configure and no switch. What this build does:
   until vacuum reclaims it. Apply your backup retention policy accordingly.
 
 See [outbound requests](../outbound-requests.md#retention).
+
+## Behaviour change: outbound requests can carry an ordering key
+
+A request can now be submitted with an optional `ordering_key` (REST and MCP `submit_outbound_request`).
+Requests that share a key, on the same connection and from the same submitter, are sent in the order they
+were queued: Yuzu does not start sending a keyed request until every earlier request of its key has ended
+(`delivered`, `cancelled`, `expired` or `abandoned`). A request that ended `dead` and one in
+`needs_resolution` hold the key until an operator acts. A request submitted without an ordering key behaves as before.
+There is nothing to configure and no switch. See [outbound requests](../outbound-requests.md#ordering-key)
+and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this build does:
+
+- **Guarantee and limits:** no arrival-order promise at the vendor while an earlier ambiguous attempt may
+  still be in flight; two submitters' requests for one record are not ordered against each other; a request
+  held back by its key keeps its own lifetime and ends `expired` if the key stays blocked past it.
+- **Schema:** the `outbound_request_store` schema is created at version 5 at the first start (migration 5,
+  in one transaction, after migration 4). It adds the sequence `request_ordering_seq`, the nullable columns
+  `ordering_key` and `ordering_seq` on `request` (with a check on the key's characters and length, and a check
+  that either both or neither are set), a unique index on `ordering_seq`, a partial index on the keyed
+  requests that are not ended, and it recreates the three indexes that depend on the new retention and cap
+  rules (`request_prune_idx`, `request_payload_drop_idx` and the per-submitter queue index). The indexes are
+  plain (not concurrent) builds, so writes to `request` wait until the migration commits; this release
+  supports fresh databases only (see "Deployment contract (hard cutover)" in the Forensics section of this
+  page), where the table is small. A request submitted without a key has no key and no sequence number and
+  behaves as before. The server checks at start that the two columns, the sequence (and that it hands out one number at a time,
+  with a cache of 1), the check that either both or neither are set, and the indexes exist and refuses to
+  start without them. The sequence is owned by the column `request.ordering_seq`. After that check the server
+  also makes sure that the sequence's next number is greater than the highest stored `ordering_seq`, and moves
+  the sequence forward when it is not (with one warning in the log that gives the next number before and
+  after). That repairs a database restored from a dump of the `request` table alone, or a sequence that was
+  changed by hand, at the next start; stop every replica before such a restore and start them after it. At
+  start the check waits up to about 15 seconds for the enqueue lock; if it cannot run, the server does not
+  start. The server also does not start when a keyed request is stored and the sequence has handed out the
+  largest number a position can hold, or a stored position is that number (the log says which); nothing is
+  repaired for you, and the repair is in the [operator
+  runbook](../outbound-runbook.md#retention-is-not-deleting). A replica that is running while the table is restored or the sequence is set back is guarded too:
+  a keyed submit takes the larger of the sequence's next number and one more than the highest stored
+  number, moves the sequence forward in the same transaction when the second was larger, and logs one
+  warning (`the ordering sequence was behind the stored requests while serving`). That guard reads the
+  committed rows only and does not replace stopping the replicas. The sequence is never moved backward.
+  The server's database role must be able to move the sequence: it owns the sequence when it ran the
+  migration, and otherwise needs `USAGE`, `SELECT` and `UPDATE` on `outbound_request_store.request_ordering_seq`;
+  the DSN must reach the read-write primary, because a read-only session cannot move it. It does not check the column's own
+  character and length check on the key; the server refuses a bad key before it is stored.
+- **Rollback and older builds:** the schema change is one-way. Migration 5 has no down-migration. A build
+  without migration 5 cannot be used with a version 5 database: it is not supported (see "Deployment
+  contract (hard cutover)" in the Forensics section of this page). Such a build does not refuse to start,
+  because the migration runner only logs a warning that the database is ahead of it, but it does not know
+  the key: it would send keyed requests without waiting for earlier ones and could delete a keyed `dead`
+  request. A mixed fleet, with some replicas on such a build, does the same and is not supported.
+- **Retention:** a `dead` request that has an ordering key keeps its row and its variable values at any age
+  until an operator cancels it; the other ended states, and a `dead` request without a key, are removed and
+  deleted at 30 and 180 days as before. Once cancelled, a keyed request ages like the other ended states.
+- **Queue caps:** a `dead` request that has an ordering key and has not been cancelled counts toward its
+  submitter's own cap (2,500) until an operator cancels it, and toward neither the global queue cap
+  (10,000) nor the 64 MiB body-byte cap, which still count only the four queued states. One submitter's
+  unreleased keyed `dead` requests therefore fill only that submitter's own cap. Cancel unreleased keyed
+  `dead` requests you no longer need.
+- **Cancel:** `POST /api/v1/outbound/requests/{id}/cancel` and the MCP tool `cancel_outbound_request` now
+  also accept a `dead` request that has an ordering key (it moves to `cancelled`, keeps its `outcome`, and
+  releases the key). The permission, MFA step-up, approval ticket and audit are unchanged. A `dead` request
+  without an ordering key is refused as before.
+- **API:** the submit body gains `ordering_key` and two new `400` codes, `bad_ordering_key` and
+  `ordering_key_needs_caller_key` (a body with an ordering key must also carry a caller key). The same caller key
+  with a different ordering key (or with none, or one where there was none) is a `key_conflict`; a request
+  without an ordering key has the payload digest it had before. The single get gains `has_ordering_key` and
+  `blocked_by`. These are additions: no route or tool is added, renamed or removed, and a field a client does
+  not read is ignored.
+- **Audit:** the live `success` row of `outbound.request.submit` gains `ordered=true` or `ordered=false` in its
+  detail (the `attempted` and `failure` rows and a reconciled row do not carry it). The
+  key itself is never written to an audit row, a log line, a metric or the view.
+- **Metrics and alerts:** none are added. A request held back by its key is still due, so it counts in
+  `yuzu_server_outbound_oldest_due_age_seconds`, and `YuzuOutboundSenderStalled` can fire when nothing else
+  is being claimed.
 
 ## Behaviour change: the outbound sender keeps a circuit breaker per connection
 

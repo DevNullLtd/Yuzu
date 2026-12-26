@@ -138,7 +138,8 @@ std::expected<SubmitBody, SubmitBodyFault> parse_submit_body(std::string_view bo
     for (const auto& item : doc.items()) {
         const std::string_view key = item.key();
         if (key != "connection_id" && key != "pack" && key != "definition_id" &&
-            key != "variables" && key != "caller_key" && key != "ttl_seconds")
+            key != "variables" && key != "caller_key" && key != "ordering_key" &&
+            key != "ttl_seconds")
             return fault("the body holds an unknown field");
     }
 
@@ -178,6 +179,21 @@ std::expected<SubmitBody, SubmitBodyFault> parse_submit_body(std::string_view bo
             return fault("caller_key must be a string");
         out.caller_key = *key;
     }
+    if (doc.contains("ordering_key")) {
+        const auto* key = string_at(doc, "ordering_key");
+        if (key == nullptr)
+            return std::unexpected(
+                ob::SubmitBodyFault{"ordering_key must be a string", "bad_ordering_key"});
+        out.ordering_key = *key;
+    }
+    // An ordering key without a caller key is refused: a repeat of a submit whose answer was lost
+    // carries no key to find the first request by, so it would queue a copy behind later requests
+    // of the same ordering key.
+    if (out.ordering_key && !out.caller_key)
+        return std::unexpected(ob::SubmitBodyFault{
+            "ordering_key needs a caller_key, so that a repeat of the submit finds the first "
+            "request",
+            "ordering_key_needs_caller_key"});
     if (const auto it = doc.find("ttl_seconds"); it != doc.end()) {
         // Wide enough that the service, not the parser, names an out-of-range lifetime.
         const auto ttl = integer_in(*it, std::numeric_limits<std::int32_t>::min(),
@@ -217,10 +233,13 @@ json request_view(const RequestRecord& r, std::string_view connection_slug) {
     v["generation"] = r.generation;
     v["pack_version"] = r.pack_version;
     v["has_caller_key"] = r.caller_key.has_value();
+    v["has_ordering_key"] = r.ordering_key.has_value();
+    if (r.blocked_by)
+        v["blocked_by"] = *r.blocked_by;
     v["payload_digest"] = r.payload_digest_hex.substr(0, kDigestPrefixChars);
     v["audit_pending"] = r.audit_owed;
     json actions = json::array();
-    for (const auto action : accepted_actions(r.state))
+    for (const auto action : accepted_actions(r.state, r.ordering_key.has_value()))
         actions.push_back(std::string{action});
     v["accepted_actions"] = std::move(actions);
     v["resolved_by_operator"] =
@@ -230,16 +249,20 @@ json request_view(const RequestRecord& r, std::string_view connection_slug) {
     return v;
 }
 
-std::vector<std::string_view> accepted_actions(RequestState state) {
+std::vector<std::string_view> accepted_actions(RequestState state, bool has_ordering_key) {
     switch (state) {
     case RequestState::Pending:
     case RequestState::RetryWait:
         return {"cancel"};
     case RequestState::NeedsResolution:
         return {"delivered", "send_again", "abandon"};
+    case RequestState::Dead:
+        // The operator release of a keyed head; an unkeyed dead request blocks nothing.
+        if (has_ordering_key)
+            return {"cancel"};
+        return {};
     case RequestState::Sending:
     case RequestState::Delivered:
-    case RequestState::Dead:
     case RequestState::Cancelled:
     case RequestState::Expired:
     case RequestState::Abandoned:
@@ -389,7 +412,7 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         }
         const auto body = ob::parse_submit_body(req.body);
         if (!body) {
-            refuse_audited(req, res, 400, body.error().message, "bad_body", {},
+            refuse_audited(req, res, 400, body.error().message, body.error().reason, {},
                            ob::kRefusedBadRequest);
             return;
         }
@@ -403,6 +426,7 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         submit.definition_id = body->definition_id;
         submit.variables = body->variables;
         submit.caller_key = body->caller_key;
+        submit.ordering_key = body->ordering_key;
         if (body->ttl_seconds)
             submit.ttl = std::chrono::seconds{*body->ttl_seconds};
         submit.surface = ob::SubmitSurface::Rest;

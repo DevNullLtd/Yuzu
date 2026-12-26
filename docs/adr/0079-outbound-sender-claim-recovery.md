@@ -39,12 +39,14 @@ may already have started to be sent again.
 5. **`audit_owed` is set by the settle statement, by a denial release and by a reclaim to
    `needs_resolution`, and cleared after the audit row for that outcome is stored.** An audit
    failure after an effect never causes a send that the settle would not have caused: the request
-   keeps the state the settle gave it. The flag is one boolean per request, not per attempt, so a
-   later attempt's stored audit row clears an earlier attempt's debt. It is therefore **advisory**
-   in 1.6 (owner approval given, no schema change): `attempt.result` keeps every outcome. Part 2's
-   reconciler works from the stored request columns and keeps the one-flag limit stated in
-   Decision 13: while the flag is set, the give-back to `retry_wait`, the reclaim of an
-   expired claim that sent nothing and the expiry of the request keep the stored reason.
+   keeps the state the settle gave it. The flag is one boolean per request, not per attempt, and the
+   sender does not claim a `retry_wait` request while its flag is set (Decision 13), so a later
+   attempt's stored audit row does not clear an earlier attempt's debt for a request that settled to
+   `retry_wait`. The one case the guard does not cover is a `pending` request that already has the
+   flag set (no current path leaves one), which is claimed; it is therefore **advisory** there
+   (owner approval given, no schema change): `attempt.result` keeps every outcome. Part 2's
+   reconciler works from the stored request columns, and while the flag is set the expiry of the
+   request keeps the stored reason.
 6. **The sender has its own job thread** (`outbound_request.deliver`, `FencedLeaderOnly`) so a send
    does not stall the schedule thread. Part 1 ran one worker on it; part 2 runs four (Decision 9).
 7. **Part 1's result table was one conservative table for every guarantee class.** Part 2 replaces
@@ -121,13 +123,20 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
     own thread. It writes the outcome row from stored columns only and clears the flag; it never
     changes a request and holds no transport, so no path from an audit failure leads to a second
     send. It is at least once: a stop between the row and the flag writes the row again, marked
-    `reconciled=true`. Decision 5's one-flag-per-request limit stands: if an earlier attempt ended
-    `retry_wait` and its audit write failed, the next claim can be held (`paced`,
-    `audit_unavailable`, claim lost) before a pass runs. A give-back to `retry_wait`, a reclaim
-    of an expired claim that sent nothing and the expiry of the request (`expired`) keep the stored
-    reason while the flag is set, so the
-    reconciler writes one row from the stored columns with the earlier attempt's reason; the
-    attempt number is the later claim's and the earlier attempt gets no row of its own. A later
+    `reconciled=true`. **The claim does not take a `retry_wait` request whose flag is set**
+    (`claim_next` skips it): the retry waits until the row is stored, by the sender's own write, by
+    the reconciler or by an operator cancel or resolve that writes it first. When the sender's own
+    write failed, the wait is at least until the reconciler's first pass after the request has been
+    unchanged for 10 seconds (passes run every 30 seconds), and lasts while the audit store cannot
+    take the row. A keyed request held this way holds its key, as any earlier request of the key
+    does. Nothing is sent twice and no request is left `sending`: settle, release and reclaim still
+    take a `sending` request out of that state. The wait is visible as `audit_pending` and
+    `blocked_by` on the single get, in `yuzu_server_outbound_audit_owed_oldest_seconds` and in the
+    alert `YuzuOutboundAuditOwedStale`. The guard reads `audit_owed` only (never `submit_audit_owed`), and only for
+    `retry_wait`: a `pending` request that already has the flag set is still claimed (a `pending`
+    request has no outcome row that could be built), and no current path leaves a pending request
+    owed. The expiry of a request that owes its row (`expired`) keeps the stored reason, so the
+    reconciler writes one row from the stored columns with that attempt's reason and number. A later
     claim that ends `dead` or `needs_resolution` writes its own reason, and the row describes that
     outcome. Delivered, dead and needs-resolution rows are never claimed again, so their rows are
     exact, and no send and no state change follows.

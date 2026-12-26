@@ -13,9 +13,9 @@ namespace {
 
 using Json = nlohmann::json;
 
-constexpr std::array<std::string_view, 7> kArgumentKeys = {
-    "connection_id", "pack",        "definition_id", "variables",
-    "caller_key",    "ttl_seconds", "approval_id"};
+constexpr std::array<std::string_view, 8> kArgumentKeys = {
+    "connection_id", "pack",         "definition_id", "variables",
+    "caller_key",    "ordering_key", "ttl_seconds",   "approval_id"};
 
 [[nodiscard]] bool known_key(std::string_view key) {
     for (const auto k : kArgumentKeys)
@@ -130,6 +130,16 @@ std::expected<SubmitArguments, ArgumentFault> parse_submit_arguments(const Json&
         return fault("bad_caller_key",
                      "caller_key must be 1 to 128 characters of letters, digits and . _ : -");
 
+    const auto ordering = arguments.find("ordering_key");
+    if (ordering != arguments.end()) {
+        if (!ordering->is_string())
+            return fault("bad_ordering_key", "ordering_key must be a string");
+        out.ordering_key = ordering->get<std::string>();
+        if (!valid_ordering_key(*out.ordering_key))
+            return fault("bad_ordering_key",
+                         "ordering_key must be 1 to 128 characters of letters, digits and . _ : -");
+    }
+
     const auto ttl = arguments.find("ttl_seconds");
     if (ttl != arguments.end()) {
         if (!ttl->is_number_integer())
@@ -184,6 +194,7 @@ SubmitRequest make_submit_request(const SubmitArguments& args, std::string_view 
     request.definition_id = args.definition_id;
     request.variables = args.variables;
     request.caller_key = args.caller_key;
+    request.ordering_key = args.ordering_key;
     request.ttl = ttl;
     request.surface = SubmitSurface::Mcp;
     if (!token_id.empty())
@@ -196,8 +207,15 @@ std::optional<std::string> build_ticket_subject(const SubmitArguments& args,
                                                 const Sha256Digest& payload_digest) {
     const std::string payload_hex = to_hex(payload_digest);
     const std::string ttl_text = std::to_string(requested_ttl(args).count());
-    const auto binding =
-        digest_fields({kSubjectHeader, payload_hex, std::string_view{args.caller_key}, ttl_text});
+    // The payload digest already covers an ordering key; it is also bound here, so the binding does
+    // not depend on the digest the caller passed in. Without a key the fields are the same as ever.
+    std::vector<std::string_view> binding_fields{kSubjectHeader, payload_hex,
+                                                 std::string_view{args.caller_key}, ttl_text};
+    if (args.ordering_key) {
+        binding_fields.emplace_back("ordering_key");
+        binding_fields.emplace_back(*args.ordering_key);
+    }
+    const auto binding = digest_fields(binding_fields);
     if (!binding)
         return std::nullopt;
 
@@ -208,6 +226,8 @@ std::optional<std::string> build_ticket_subject(const SubmitArguments& args,
     out += "\ndefinition_id: " + fold_for_subject(args.definition_id, kSubjectNameClip);
     out += "\nttl_seconds: " + ttl_text + " (counted from the creation of this approval)";
     out += "\ncaller_key: present";
+    if (args.ordering_key)
+        out += "\nordering_key: present";
     out += "\nvariables: " + std::to_string(args.variables.size());
     for (const auto& [name, value] : args.variables)
         out += "\n  " + fold_for_subject(name, kSubjectNameClip) + ": " +
