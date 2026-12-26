@@ -31,6 +31,7 @@ constexpr const char* kStaleMetric = "yuzu_server_outbound_stale_settlements_tot
 constexpr const char* kReclaimedMetric = "yuzu_server_outbound_reclaimed_total";
 constexpr const char* kStatusClassMetric = "yuzu_server_outbound_send_status_class_total";
 constexpr const char* kAuditOwedMetric = "yuzu_server_outbound_audit_owed";
+constexpr const char* kAuditOwedOldestMetric = "yuzu_server_outbound_audit_owed_oldest_seconds";
 constexpr const char* kRetriesMetric = "yuzu_server_outbound_retries_total";
 constexpr const char* kThrottledMetric = "yuzu_server_outbound_throttled_total";
 constexpr const char* kThrottleBeyondMetric = "yuzu_server_outbound_throttle_beyond_horizon_total";
@@ -1045,6 +1046,8 @@ private:
             (void)deps_.backend.mark_audit_written(rec_.id, rec_.attempt_no);
         } else {
             // The flag stays set; a failed audit write never causes a second send of this request.
+            // A `retry_wait` request that owes its row is not claimed again until the row is
+            // stored (by the reconciler, or by an operator action that writes it first).
             spdlog::warn("outbound_sender: request {}: the outcome audit row was not stored; "
                          "audit_owed stays set",
                          rec_.id);
@@ -1126,6 +1129,10 @@ SenderBackend::RequestResult<bool> StoreSenderBackend::mark_audit_written(std::s
 }
 SenderBackend::RequestResult<std::int64_t> StoreSenderBackend::count_audit_owed() const {
     return requests_.count_audit_owed();
+}
+SenderBackend::RequestResult<std::int64_t>
+StoreSenderBackend::oldest_audit_owed_age_seconds() const {
+    return requests_.oldest_audit_owed_age_seconds();
 }
 std::expected<Connection, ConnectionError> StoreSenderBackend::connection(std::int64_t id) const {
     return connections_.get(id);
@@ -1309,6 +1316,10 @@ void OutboundSender::seed_metrics() {
                 "counter");
     m->describe(kAuditOwedMetric, "Outbound requests whose outcome audit row is still owed",
                 "gauge");
+    m->describe(kAuditOwedOldestMetric,
+                "Age in seconds of the oldest owed outbound outcome audit row of a request that "
+                "is not being sent, 0 when none",
+                "gauge");
     for (std::size_t i = 0; i < kSendRefusalCount; ++i)
         m->counter(kRefusedMetric,
                    {{"reason", std::string{send_refusal_name(static_cast<SendRefusal>(i))}}});
@@ -1318,6 +1329,7 @@ void OutboundSender::seed_metrics() {
     for (const auto label : kStatusClasses)
         m->counter(kStatusClassMetric, {{"class", std::string{label}}});
     m->gauge(kAuditOwedMetric);
+    m->gauge(kAuditOwedOldestMetric);
     m->describe(kRetriesMetric, "Outbound requests sent back to retry_wait after a send, by reason",
                 "counter");
     m->describe(kThrottledMetric, "Outbound sends the vendor answered with a request to slow down",
@@ -1385,6 +1397,8 @@ void OutboundSender::housekeeping(const LeaderFence& first) {
     if (deps_.metrics) {
         if (const auto owed = deps_.backend.count_audit_owed())
             deps_.metrics->gauge(kAuditOwedMetric).set(static_cast<double>(*owed));
+        if (const auto oldest = deps_.backend.oldest_audit_owed_age_seconds())
+            deps_.metrics->gauge(kAuditOwedOldestMetric).set(static_cast<double>(*oldest));
     }
 }
 

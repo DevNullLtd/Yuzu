@@ -1015,23 +1015,37 @@ TEST_CASE("tag key store: rotation is the only call that replaces an existing fi
     CHECK_FALSE(fs.has_temp());
 }
 
-TEST_CASE("tag key store: a known key never appears in a reason string, or in a log line the capture sees",
-          "[tag_key][store][log]") {
-    // The first six bytes of the key in every spelling a log line could carry. Six bytes are two whole
-    // base64 groups, so the base64 of the prefix is a prefix of the base64 of the whole key.
-    const tk::Key injected = key_of(0xA0);
-    const std::string raw(reinterpret_cast<const char*>(injected.data()), 6);
+namespace {
+
+/// The first six bytes of `key` in every spelling a log line could carry. Six bytes are two whole base64
+/// groups, so the base64 of the prefix is a prefix of the base64 of the whole key.
+std::map<std::string, std::string> key_spellings(const tk::Key& key) {
+    const std::string raw(reinterpret_cast<const char*>(key.data()), 6);
     std::string lower;
     std::string upper;
     for (std::size_t i = 0; i < 6; ++i) {
         char two[3];
-        std::snprintf(two, sizeof two, "%02x", static_cast<unsigned>(injected[i]));
+        std::snprintf(two, sizeof two, "%02x", static_cast<unsigned>(key[i]));
         lower += two;
-        std::snprintf(two, sizeof two, "%02X", static_cast<unsigned>(injected[i]));
+        std::snprintf(two, sizeof two, "%02X", static_cast<unsigned>(key[i]));
         upper += two;
     }
-    const std::map<std::string, std::string> spellings{
-        {"raw", raw}, {"hex", lower}, {"HEX", upper}, {"base64", yuzu::shared::base64_encode(raw)}};
+    return {{"raw", raw}, {"hex", lower}, {"HEX", upper}, {"base64", yuzu::shared::base64_encode(raw)}};
+}
+
+std::size_t occurrences(const std::string& text, std::string_view needle) {
+    std::size_t n = 0;
+    for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + needle.size()))
+        ++n;
+    return n;
+}
+
+} // namespace
+
+TEST_CASE("tag key store: a known key never appears in a reason string, or in a log line the capture sees",
+          "[tag_key][store][log]") {
+    const tk::Key injected = key_of(0xA0);
+    const auto spellings = key_spellings(injected);
 
     yuzu::test::LogCapture capture;
     FakeFiles fs;
@@ -1061,6 +1075,44 @@ TEST_CASE("tag key store: a known key never appears in a reason string, or in a 
              r <= static_cast<int>(TagKeyReason::acl_unsupported_volume); ++r) {
             const std::string reason{ag::to_string(static_cast<TagKeyReason>(r))};
             CHECK(reason.find(needle) == std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("tag key store: a first boot logs one created line and a rotation logs one rotated line, never the key",
+          "[tag_key][store][log]") {
+    FakeFiles fs;
+    fs.next_key = key_of(0xA0);
+    std::string boot_logs;
+    {
+        yuzu::test::LogCapture capture;
+        REQUIRE(ag::TagKey::open_or_create_for_test(kDir, fs.ops()).created);
+        capture.stop();
+        boot_logs = capture.text();
+    }
+    fs.next_key = key_of(0xB0);
+    std::string rotate_logs;
+    {
+        yuzu::test::LogCapture capture;
+        REQUIRE(ag::TagKey::rotate_for_test(kDir, fs.ops()).created);
+        capture.stop();
+        rotate_logs = capture.text();
+    }
+    // agent-core is a shared library with its own spdlog state, so the capture reaches its log lines only on
+    // some toolchains (test_log_capture.hpp); the lexical gate (test_tag_key_custody_lexical.py) pins the two
+    // lines to their own functions wherever this case cannot see them.
+    if (occurrences(boot_logs, "tag key created") == 0)
+        SKIP("the spdlog default-logger swap does not reach agent core's own spdlog state on this toolchain "
+             "(test_log_capture.hpp)");
+    CHECK(occurrences(boot_logs, "tag key created") == 1);
+    CHECK(occurrences(boot_logs, "tag key rotated") == 0);
+    CHECK(occurrences(rotate_logs, "tag key rotated") == 1);
+    CHECK(occurrences(rotate_logs, "tag key created") == 0);
+    for (const auto& key : {key_of(0xA0), key_of(0xB0)}) {
+        for (const auto& [spelling, needle] : key_spellings(key)) {
+            CAPTURE(spelling);
+            CHECK(occurrences(boot_logs, needle) == 0);
+            CHECK(occurrences(rotate_logs, needle) == 0);
         }
     }
 }

@@ -7771,11 +7771,14 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/upgrading.md#product-packs-migrate-to-postgres-productpackstore-adr-0054"
       - alert: YuzuProductPackCompensationPartial
         # #3481: install()'s best-effort compensating rollback (undoing
-        # already-installed sibling-store content after a late persist or
-        # duplicate-item-id failure) did not fully succeed at least once — a
+        # already-installed sibling-store content after a late persist,
+        # duplicate-item-id, later database error or later authorization
+        # refusal, #10614) did not fully succeed at least once — a
         # sibling delete itself failed (referential-integrity refusal outside
-        # the bundle's own dependency chain) or compensate_fn threw. Either
-        # way this is a KNOWN, NOT auto-retried gap (see the changelog
+        # the bundle's own dependency chain), compensate_fn threw, or an
+        # undo met a database error and the items after it were not tried
+        # ("NOT TRIED" log lines). In every case
+        # this is a KNOWN, NOT auto-retried gap (see the changelog
         # fragment and product_pack_store.hpp) — a residual orphan needs
         # manual/operator cleanup via that sibling store's own DELETE route
         # (no bulk reconciliation sweep exists). RELIES ON THE PRE-SEED in
@@ -7798,9 +7801,10 @@ groups:
             it OR was never attempted because the transaction's true outcome
             couldn't be confirmed. READ THE PAIRED spdlog::error LINE FIRST —
             it distinguishes the two shapes. If it names a specific kind/item
-            id ("compensation FAILED for <kind> '<item_id>'"), that item is a
-            confirmed orphan: delete it directly through that sibling store's
-            own route (DELETE /api/instructions/{id}, /api/policies/{id} or
+            id ("compensation FAILED for <kind> '<item_id>'" or "compensation
+            NOT TRIED for <kind> '<item_id>'"; one attempt can log several),
+            each item named is a confirmed orphan: delete it directly
+            through that sibling store's own route (DELETE /api/instructions/{id}, /api/policies/{id} or
             /api/policy-fragments/{id}, /api/workflows/{id}); delete the
             schedules, workflows and fragments that name an orphan definition first,
             because its DELETE answers 409 while they exist. If it instead
@@ -10449,6 +10453,35 @@ groups:
             flag is off, another server turned four-eyes on: start this one with the flag too, or
             turn four-eyes off deliberately with --four-eyes-acknowledge-disable.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+      - alert: YuzuFourEyesAutomationRefused
+        # Four-eyes P2 (owner ruling D2 A): while four-eyes is enforcing, a schedule, a schedule's
+        # outbox delivery, a policy remediation, a policy check or an /auto Deploy run whose action
+        # changes a device stops before it sends anything (four_eyes_automation.hpp). The counter
+        # is pre-seeded at 0 for every automation and reason at boot, so the first refusal is an
+        # increase. The alert is active for about 15 minutes after each refusal and then clears; a
+        # schedule refused less often than every 15 minutes makes it fire and clear in turn. Three
+        # labels name something to act on: schedule (a schedule to disable), policy_check (a policy
+        # to disable) and deployment (a deploy page to close, or a deployment to delete).
+        # schedule_delivery counts each queued occurrence once and policy_remediation counts manual
+        # remediate requests, so neither has anything to disable.
+        expr: |
+          sum by (instance, automation, reason) (increase(yuzu_four_eyes_automation_refused_total[15m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Four-eyes stopped a {{ $labels.automation }} automation on {{ $labels.instance }}"
+          description: >-
+            On {{ $labels.instance }} four-eyes refused a {{ $labels.automation }} run with
+            {{ $labels.reason }} in the last 15 minutes, before anything was sent. While four-eyes is
+            enforcing, schedules, policy remediation, policy checks and /auto Deploy runs that change a
+            device do not run. schedule with second_person_required: disable the schedule its audit
+            row names. policy_check with second_person_required: disable the policy its blocked rows or
+            policy.dispatch row name. deployment: close its deploy page, or delete the deployment.
+            schedule_delivery and policy_remediation: nothing to disable, it clears 15 minutes after
+            the last refusal. With four_eyes_state_unknown the state could not
+            be read: see YuzuFourEyesStateUnknown.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing"
       - alert: YuzuFourEyesStateUnknown
         # No read of the durable state has succeeded for more than 180 s. A server whose own flag is
         # off then enforces with four_eyes_state_unknown at every dispatch; a server whose flag is on
@@ -10499,7 +10532,8 @@ groups:
           description: >-
             One or more outbound requests ended dead in the last 15 minutes. A dead request is not
             sent again. Read them with GET /api/v1/outbound/requests?state=dead for the reason, then
-            decide whether to submit a new request.
+            decide whether to submit a new request. A dead request that has an ordering key holds
+            its key: a new request on that key queues behind it, so cancel the dead request first.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundRequestExpiredUnsent
@@ -10624,7 +10658,12 @@ groups:
         # gauge keeps its last value, so this rule may not fire for that. It overlaps YuzuLeaderNoLeader on purpose (that one says why, this
         # one says the effect); the runbook says to check leadership first. The due-age gauge
         # counts only due, unexpired work, so a paused connection or an authentication hold does
-        # not raise it.
+        # not raise it. A request held back by its ordering key is due and does raise it, until the
+        # key is released or the waiting request expires (a keyed dead request holds its key until
+        # an operator cancels it). A retry_wait request that still owes its outcome audit row is
+        # due and counts too, although the claim skips it until the row is stored, so an audit
+        # store outage can fire this alert with that as the only cause (YuzuOutboundAuditOwedStale
+        # fires beside it and names it).
         expr: |
           max by (job) (yuzu_server_outbound_oldest_due_age_seconds) > 300
           and on (job)
@@ -10637,15 +10676,22 @@ groups:
           description: >-
             Outbound work has been due for {{ $value | printf "%.0f" }} seconds and nothing has been
             claimed for sending in 5 minutes. Check yuzu_server_leader_is_leader and
-            YuzuLeaderNoLeader first, then the server log for the sender.
+            YuzuLeaderNoLeader first, then the server log for the sender. If the leader and the
+            sender are healthy, look for a request held back by its ordering key (blocked_by on the
+            single get): a dead request that has an ordering key holds its key until it is cancelled.
+            A retry_wait request that owes its outcome audit row is due but is not claimed until
+            the row is stored (audit_pending on its single get, and YuzuOutboundAuditOwedStale);
+            see "An owed audit row is holding retries" in the runbook,
+            outbound-runbook.md#an-owed-audit-row-is-holding-retries.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundAuditOwed
         # The leader's reconcile pass runs every 30 seconds and writes the outcome audit row of a
         # request that settled; 15 minutes of an owed row means the audit store is failing. An
-        # owed row never causes a second send (a request waiting in retry_wait is still retried as
-        # usual), but the trail is incomplete. Only the replica that currently leads
-        # is read: a former leader's gauge is frozen at its last value.
+        # owed row never causes a second send, but the trail is incomplete, and a request waiting
+        # in retry_wait is not claimed again until its owed row is stored (see
+        # YuzuOutboundAuditOwedStale). Only the replica that currently leads is read: a former
+        # leader's gauge is frozen at its last value.
         expr: |
           max by (job) (
             yuzu_server_outbound_audit_owed
@@ -10660,8 +10706,36 @@ groups:
             {{ $value | printf "%.0f" }} outbound requests currently have an audit row that could
             not be written, and for at least the last 15 minutes there has been at least one.
             Check that the audit store is reachable and writable. The owed row does not cause a
-            second send; a request waiting in retry_wait is retried as usual.
+            second send, but a request waiting in retry_wait is not sent again until its owed row
+            is stored.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundAuditOwedStale
+        # The oldest request that owes its outcome audit row and is not being sent has been
+        # unchanged for more than 5 minutes, for 5 minutes. A request in retry_wait that owes its
+        # row is not claimed until the row is stored, so its retry is waiting, and a request with
+        # an ordering key holds its key meanwhile, as any earlier request of the key does. The
+        # reconciler writes the row on a pass (every 30 seconds) once the request has been
+        # unchanged for 10 seconds, so this fires when the audit store cannot take the row or the
+        # reconciler cannot build it. Only the replica that currently leads is read: a former
+        # leader's gauge is frozen at its last value.
+        expr: |
+          max by (job) (
+            yuzu_server_outbound_audit_owed_oldest_seconds
+            and on (job, instance) (yuzu_server_leader_is_leader == 1)
+          ) > 300
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "An outbound request has waited on its owed audit row ({{ $labels.job }})"
+          description: >-
+            The oldest outbound request whose outcome audit row is owed has waited
+            {{ $value | printf "%.0f" }} seconds. An owed request in retry_wait waits for that row
+            before it is retried, and a request with an ordering key holds its key meanwhile; the
+            runbook covers the other states. Check that the audit store is reachable and writable,
+            then read the request views for audit_pending and blocked_by.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#an-owed-audit-row-is-holding-retries"
 
       - alert: YuzuOutboundCredentialRefused
         # A credential was refused by the vendor (the connection is then held for 15 minutes) or

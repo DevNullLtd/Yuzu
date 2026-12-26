@@ -6,7 +6,9 @@
  * writes it inside a delete, the cascade of attempts, the prune index), the key answer from a
  * tombstone and the schema probe's refusals for each of those. It also covers migration 4 (the
  * payload-drop marker, its CHECK and its partial index), the pinned text of migration 3 and the
- * split of the gauge refresh: a write re-reads only the queued states.
+ * split of the gauge refresh: a write re-reads only the queued states. PR 2.3 adds migration 5 (the
+ * ordering key); its cases are in test_outbound_request_store_ordering.cpp, and this file holds the
+ * queue-cap cases for a keyed `dead` request and the upgrade of a store from before it.
  *
  * The [pg] cases skip when YUZU_TEST_POSTGRES_DSN is unset and fail when it is set but broken
  * (docs/postgres-store-playbook.md section 7). The case without that tag needs no database.
@@ -521,6 +523,8 @@ TEST_CASE("request store[pg]: a read that fails on a database error is counted",
     CHECK(degrades("query_error") == 2);
     CHECK(error_of(f.store->count_queue()) == Err::DbError);
     CHECK(degrades("query_error") == 3);
+    CHECK(error_of(f.store->oldest_audit_owed_age_seconds()) == Err::DbError);
+    CHECK(degrades("query_error") == 4);
     CHECK(degrades("store_not_open") == 0);
     CHECK(degrades("pool_acquire_timeout") == 0);
 }
@@ -536,6 +540,17 @@ TEST_CASE("request store: a closed store answers the per-connection count as una
     CHECK(metrics.counter(kDegrade, {{"reason", "store_not_open"}}).value() == 1);
     CHECK(error_of(store.count_by_connection()) == Err::Unavailable);
     CHECK(metrics.counter(kDegrade, {{"reason", "store_not_open"}}).value() == 2);
+}
+
+TEST_CASE("request store: a closed store answers the oldest-owed read as unavailable and counts it",
+          "[outbound_request]") {
+    PgPool pool{{.conninfo = "this is not a conninfo string"}};
+    OutboundRequestStore store{pool};
+    REQUIRE_FALSE(store.is_open());
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    CHECK(error_of(store.oldest_audit_owed_age_seconds()) == Err::Unavailable);
+    CHECK(metrics.counter(kDegrade, {{"reason", "store_not_open"}}).value() == 1);
 }
 
 TEST_CASE("request store[pg]: the per-connection count of an empty table is empty",
@@ -1232,9 +1247,9 @@ TEST_CASE("request store[pg]: migration v3 adds the tombstone, the trigger, the 
           "prune index",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    // The store is at its latest version (migration 4 follows migration 3).
+    // The store is at its latest version (migrations 4 and 5 follow migration 3).
     CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
-                  "'outbound_request_store'") == "4");
+                  "'outbound_request_store'") == "5");
     CHECK(f.value("SELECT count(*) FROM pg_indexes WHERE schemaname = 'outbound_request_store' "
                   "AND indexname IN ('request_prune_idx','dedup_tombstone_pruned_idx')") == "2");
     // The prune index is partial: a request that has not ended has no entry in it.
@@ -1261,7 +1276,8 @@ TEST_CASE("request store[pg]: migration v3 adds the tombstone, the trigger, the 
     const auto tombstone = [](const std::string& cols, const std::string& vals) {
         return "INSERT INTO outbound_request_store.dedup_tombstone (namespace_key, caller_key, "
                "payload_digest, request_id, state" +
-               cols + ") VALUES (decode(repeat('01', 32), 'hex'), 'k', decode(repeat('02', 32), "
+               cols +
+               ") VALUES (decode(repeat('01', 32), 'hex'), 'k', decode(repeat('02', 32), "
                "'hex'), gen_random_uuid(), 'delivered'" +
                vals + ")";
     };
@@ -1302,13 +1318,14 @@ TEST_CASE("request store[pg]: the prune expression selects exactly the ended req
     REQUIRE(f.count() == "11");
     // The five ended states, and nothing in a queued state and no row with an audit row owed.
     CHECK(f.count("(" + expr + ") IS NOT NULL") == "5");
-    for (const char* state : {"pending", "sending", "retry_wait", "needs_resolution", "owed-sender",
-                              "owed-submit"})
+    for (const char* state :
+         {"pending", "sending", "retry_wait", "needs_resolution", "owed-sender", "owed-submit"})
         CHECK(f.count("(" + expr + ") IS NOT NULL AND submitter = '" + state + "'") == "0");
     // The value is the last change in whole milliseconds since the epoch, on the database's clock.
     f.sql("UPDATE outbound_request_store.request SET updated_at = '2026-12-01 10:00:05.250+00' "
           "WHERE submitter = 'delivered'");
-    CHECK(f.value("SELECT " + expr + " FROM outbound_request_store.request WHERE submitter = "
+    CHECK(f.value("SELECT " + expr +
+                  " FROM outbound_request_store.request WHERE submitter = "
                   "'delivered'") == "1796119205250");
     // Clearing the flags makes the two held rows eligible, and nothing else changes.
     f.sql("UPDATE outbound_request_store.request SET audit_owed = false, "
@@ -1320,9 +1337,9 @@ TEST_CASE("request store[pg]: the prune index serves a range on the prune expres
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
     const std::string expr = kPrunableAtSql;
-    const std::string plan = plan_without_seqscan(
-        f.dsn(), "SELECT id FROM outbound_request_store.request WHERE (" + expr +
-                     ") IS NOT NULL AND (" + expr + ") < 1000");
+    const std::string plan =
+        plan_without_seqscan(f.dsn(), "SELECT id FROM outbound_request_store.request WHERE (" +
+                                          expr + ") IS NOT NULL AND (" + expr + ") < 1000");
     INFO(plan);
     CHECK(plan.find("request_prune_idx") != std::string::npos);
     const std::string tombstone_plan = plan_without_seqscan(
@@ -1431,22 +1448,22 @@ TEST_CASE("request store[pg]: a tombstone insert that fails fails the delete and
           "CHECK (false) NOT VALID");
     PgConn conn{PQconnectdb(f.dsn().c_str())};
     REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
-    PgResult refused{PQexec(conn.get(), ("DELETE FROM outbound_request_store.request WHERE id = '" +
-                                         out->id + "'")
-                                            .c_str())};
+    PgResult refused{PQexec(
+        conn.get(),
+        ("DELETE FROM outbound_request_store.request WHERE id = '" + out->id + "'").c_str())};
     REQUIRE_FALSE(refused.ok());
     // The error is the trigger's own fixed one: it quotes no value of the row (the database's
     // error for a failed insert would name the failing row), in any field a log line may carry.
     std::string text = PQresultErrorMessage(refused.get());
-    for (const int field : {PG_DIAG_MESSAGE_PRIMARY, PG_DIAG_MESSAGE_DETAIL, PG_DIAG_MESSAGE_HINT,
-                            PG_DIAG_CONTEXT}) {
+    for (const int field :
+         {PG_DIAG_MESSAGE_PRIMARY, PG_DIAG_MESSAGE_DETAIL, PG_DIAG_MESSAGE_HINT, PG_DIAG_CONTEXT}) {
         if (const char* part = PQresultErrorField(refused.get(), field))
             text += std::string{"\n"} + part;
     }
     INFO(text);
     CHECK(text.find("outbound request tombstone write failed") != std::string::npos);
-    CHECK(text.find("kept") == std::string::npos);        // the caller key
-    CHECK(text.find(out->id) == std::string::npos);       // the request id
+    CHECK(text.find("kept") == std::string::npos);  // the caller key
+    CHECK(text.find(out->id) == std::string::npos); // the request id
     CHECK(text.find(to_hex(make("kept").payload_digest)) == std::string::npos);
     CHECK(text.find("Failing row") == std::string::npos);
     // Nothing is half done: the request and its attempt are still there, and no tombstone exists.
@@ -1776,6 +1793,41 @@ std::string recorded_hash(const Fixture& f, int version) {
                    std::to_string(version));
 }
 
+/// The text of the prune and payload-drop expressions as migrations 3 and 4 applied them (the
+/// states list had `dead` in it, with no ordering key): what a store from before migration 5 holds
+/// in its indexes.
+constexpr const char* kPrunableAtSqlBeforeV5 =
+    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "AND NOT audit_owed AND NOT submit_audit_owed "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+constexpr const char* kPayloadDroppableAtSqlBeforeV5 =
+    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "AND payload_dropped_at IS NULL "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+
+/// Rewinds the database to what a build with migration 4 left: no ordering key, sequence number,
+/// sequence or ordering index, the three indexes migration 5 recreates as they were before it, the
+/// recorded version 4 and no recorded hash for version 5. Dropping the two columns takes with it
+/// every index that names them.
+void rewind_to_version_4(const Fixture& f) {
+    const std::string prunable = kPrunableAtSqlBeforeV5;
+    const std::string droppable = kPayloadDroppableAtSqlBeforeV5;
+    f.sql("ALTER TABLE outbound_request_store.request DROP COLUMN ordering_key;"
+          "ALTER TABLE outbound_request_store.request DROP COLUMN ordering_seq;"
+          "DROP SEQUENCE IF EXISTS outbound_request_store.request_ordering_seq;"
+          "CREATE INDEX request_prune_idx ON outbound_request_store.request ((" +
+          prunable + ")) WHERE (" + prunable +
+          ") IS NOT NULL;"
+          "CREATE INDEX request_payload_drop_idx ON outbound_request_store.request ((" +
+          droppable + ")) WHERE (" + droppable +
+          ") IS NOT NULL;"
+          "CREATE INDEX request_submitter_queue_idx ON outbound_request_store.request "
+          "(submitter) WHERE state IN ('pending','sending','retry_wait','needs_resolution');"
+          "UPDATE public.schema_meta SET version = 4 WHERE store = 'outbound_request_store';"
+          "DELETE FROM public.yuzu_schema_migrations WHERE store = 'outbound_request_store' AND "
+          "version = 5");
+}
+
 /// The text of one `request` insert that sets `payload_dropped_at`, in `state`.
 std::string insert_with_drop_marker(const std::string& state) {
     return "INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
@@ -1800,9 +1852,11 @@ TEST_CASE("request store[pg]: migration 3 is applied with the text its hash was 
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
     CHECK(recorded_hash(f, 3) == kMigration3Sha256);
-    // Migration 4 has its own recorded hash, and it is another one.
+    // Migrations 4 and 5 have their own recorded hashes, and they are other ones.
     CHECK(recorded_hash(f, 4).size() == 64);
     CHECK(recorded_hash(f, 4) != kMigration3Sha256);
+    CHECK(recorded_hash(f, 5).size() == 64);
+    CHECK(recorded_hash(f, 5) != recorded_hash(f, 4));
 }
 
 TEST_CASE("request store[pg]: migration v4 adds the payload drop marker, its check and its index",
@@ -1971,11 +2025,12 @@ TEST_CASE("request store[pg]: a request whose payload was dropped answers by id 
     CHECK(ended->size() == 1);
 }
 
-TEST_CASE("request store[pg]: migration 4 applied to a store that holds rows keeps them",
+TEST_CASE("request store[pg]: migrations 4 and 5 applied to a store that holds rows keep them",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    // Remove what migration 4 adds (the column, the check and the index) and its recorded version
-    // and hash, so the next open applies migration 4 to a store that holds rows.
+    // Remove what migrations 4 and 5 add (their columns, checks, sequence and indexes) and their
+    // recorded versions and hashes, so the next open applies both to a store that holds rows.
+    rewind_to_version_4(f);
     f.sql("DROP INDEX outbound_request_store.request_payload_drop_idx;"
           "ALTER TABLE outbound_request_store.request DROP CONSTRAINT "
           "request_payload_drop_needs_end;"
@@ -1990,14 +2045,15 @@ TEST_CASE("request store[pg]: migration 4 applied to a store that holds rows kee
     f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '40 days' "
           "WHERE state IN ('delivered', 'dead')");
     {
-        // Opening the store applies migration 4, and the probe then finds its objects.
+        // Opening the store applies migrations 4 and 5, and the probe then finds their objects.
         OutboundRequestStore upgraded{*f.pool};
         REQUIRE(upgraded.is_open());
     }
     CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
-                  "'outbound_request_store'") == "4");
+                  "'outbound_request_store'") == "5");
     CHECK(recorded_hash(f, 3) == kMigration3Sha256);
     CHECK(recorded_hash(f, 4).size() == 64);
+    CHECK(recorded_hash(f, 5).size() == 64);
     // Every existing row has its payload, and the aged ended ones are the drop pass's candidates.
     CHECK(f.count("payload_dropped_at IS NULL") == "4");
     CHECK(f.count("(" + std::string{kPayloadDroppableAtSql} + ") IS NOT NULL") == "3");
@@ -2039,4 +2095,126 @@ TEST_CASE("request store[pg]: a write refreshes the queued gauges and leaves the
     CHECK(depth("abandoned") == 0);
     CHECK(depth("pending") == 1);
     CHECK(f.metrics.gauge("yuzu_server_outbound_queue_bytes").value() == 40);
+}
+
+// --- PR 2.3: a keyed dead request counts toward its own submitter's queue cap only
+// ------------------------------------
+
+namespace {
+
+/// `n` keyed `dead` requests of `submitter`, each with its own ordering key and the next sequence
+/// number, `body_bytes` each: what an unreleased head that was rejected leaves in the table.
+std::string bulk_insert_keyed_dead(std::int64_t n, std::int64_t body_bytes,
+                                   const std::string& submitter) {
+    return "INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
+           "pack_digest, definition_id, submitter, namespace_key, payload_digest, variables, "
+           "body_bytes, state, outcome_reason, expires_at, ordering_key, ordering_seq) "
+           "SELECT 1, 'p', 1, decode(repeat('00', 32), 'hex'), 'd', '" +
+           submitter +
+           "', decode(repeat('01', 32), 'hex'), decode(repeat('02', 32), 'hex'), '\\x00', " +
+           std::to_string(body_bytes) +
+           ", 'dead', 'seeded', now() + interval '1 day', 'cap-' || g, "
+           "nextval('outbound_request_store.request_ordering_seq') FROM generate_series(1, " +
+           std::to_string(n) + ") g";
+}
+
+} // namespace
+
+TEST_CASE("request store[pg]: a keyed dead request does not count toward the global request cap",
+          "[pg][outbound_request][outbound_ordering]") {
+    // Four submitters, each at its own cap with unreleased keyed dead requests: as many rows as the
+    // global request cap, none of them queued work.
+    const std::vector<std::string> submitters{"alice", "carol", "frank", "erin"};
+    static_assert(4 * kMaxQueuedPerSubmitter >= kMaxQueuedRequests);
+    Fixture f;
+    for (const auto& who : submitters)
+        f.sql(bulk_insert_keyed_dead(kMaxQueuedPerSubmitter, 1, who));
+    // Each of them is refused for its own cap, and another submitter still fits.
+    for (const auto& who : submitters)
+        CHECK(error_of(f.store->has_room(who, 1)) == Err::QueueFull);
+    CHECK(f.store->has_room("bob", 1).value());
+    CHECK(f.store->enqueue(make("fits", "bob")).has_value());
+    // The control: the same number of queued requests does fill the global cap.
+    Fixture g;
+    for (const auto& who : submitters)
+        g.sql(bulk_insert(kMaxQueuedPerSubmitter, "pending", 1, who));
+    CHECK(error_of(g.store->has_room("bob", 1)) == Err::QueueFull);
+    CHECK(error_of(g.store->enqueue(make("full", "bob"))) == Err::QueueFull);
+}
+
+TEST_CASE("request store[pg]: a keyed dead request counts toward its own submitter's cap, and only "
+          "that submitter's, until released",
+          "[pg][outbound_request][outbound_ordering]") {
+    Fixture f;
+    f.sql(bulk_insert_keyed_dead(kMaxQueuedPerSubmitter, 1, "alice"));
+    CHECK(error_of(f.store->enqueue(make("mine"))) == Err::QueueFull);
+    CHECK(error_of(f.store->has_room("alice", 1)) == Err::QueueFull);
+    // Another submitter is not affected and still fits.
+    CHECK(f.store->has_room("bob", 1).value());
+    CHECK(f.store->enqueue(make("bobs", "bob")).has_value());
+    // Releasing one of her heads makes room for one more request of hers.
+    const std::string head =
+        f.value("SELECT id::text FROM outbound_request_store.request WHERE ordering_key = 'cap-1'");
+    REQUIRE(f.store->cancel(head).value().applied);
+    CHECK(f.store->enqueue(make("mine-now")).has_value());
+}
+
+TEST_CASE("request store[pg]: the per-submitter figure counts that submitter's own held rows "
+          "only, and the global figure counts queued rows only",
+          "[pg][outbound_request][outbound_ordering]") {
+    Fixture f;
+    // Bob holds one row fewer than his cap; Alice holds a full cap of unreleased keyed dead
+    // requests; Dave's queued requests stand one below the global cap.
+    f.sql(bulk_insert_keyed_dead(kMaxQueuedPerSubmitter - 1, 1, "bob"));
+    f.sql(bulk_insert_keyed_dead(kMaxQueuedPerSubmitter, 1, "alice"));
+    f.sql(bulk_insert(kMaxQueuedRequests - 1, "pending", 1, "dave"));
+    // Neither Alice's held rows nor Dave's queue move Bob's own figure, and the held rows add
+    // nothing to the global one.
+    CHECK(f.store->has_room("bob", 1).value());
+    CHECK(error_of(f.store->has_room("alice", 1)) == Err::QueueFull);
+    // One more held row of Bob's fills his own cap, and nothing else changes.
+    f.sql(bulk_insert_keyed_dead(1, 1, "bob"));
+    CHECK(error_of(f.store->has_room("bob", 1)) == Err::QueueFull);
+    CHECK(f.store->has_room("carol", 1).value());
+    // One more queued request fills the global cap for everyone.
+    f.sql(bulk_insert(1, "pending", 1, "dave"));
+    CHECK(error_of(f.store->has_room("carol", 1)) == Err::QueueFull);
+}
+
+TEST_CASE("request store[pg]: a keyed dead request's bytes do not count toward the byte cap",
+          "[pg][outbound_request][outbound_ordering]") {
+    // Bytes of a keyed dead request that would fill the byte cap if they counted.
+    Fixture f;
+    f.sql(bulk_insert_keyed_dead(1, kMaxQueuedBytes - 100, "other"));
+    CHECK(f.store->has_room("alice", 101).value());
+    CHECK(f.store->has_room("alice", static_cast<std::int32_t>(kMaxQueuedBytes / 2)).value());
+    // The control: the same bytes in a queued request are counted.
+    Fixture g;
+    g.sql(bulk_insert(1, "pending", kMaxQueuedBytes - 100, "other"));
+    CHECK(g.store->has_room("alice", 100).value());
+    CHECK(error_of(g.store->has_room("alice", 101)) == Err::QueueFull);
+    // The same bytes in an unkeyed dead request are not counted either.
+    Fixture h;
+    h.sql(bulk_insert(1, "dead", kMaxQueuedBytes - 100, "other"));
+    CHECK(h.store->has_room("alice", 101).value());
+}
+
+TEST_CASE("request store[pg]: an ended request that never blocked a key does not count toward "
+          "the caps",
+          "[pg][outbound_request][outbound_ordering]") {
+    Fixture f;
+    // The unkeyed dead request, and the keyed ones that ended in any other ended state.
+    f.sql(bulk_insert(kMaxQueuedRequests, "dead", 1, "alice"));
+    for (const char* state : {"delivered", "cancelled", "expired", "abandoned"})
+        f.sql("INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
+              "pack_digest, definition_id, submitter, namespace_key, payload_digest, variables, "
+              "body_bytes, state, outcome_reason, expires_at, ordering_key, ordering_seq) SELECT "
+              "1, 'p', 1, decode(repeat('00', 32), 'hex'), 'd', 'alice', decode(repeat('01', 32), "
+              "'hex'), decode(repeat('02', 32), 'hex'), '\\x00', 1, '" +
+              std::string{state} +
+              "', 'seeded', now() + interval '1 day', 'ended-' || g, "
+              "nextval('outbound_request_store.request_ordering_seq') FROM generate_series(1, 500) "
+              "g");
+    CHECK(f.store->has_room("alice", 1).value());
+    CHECK(f.store->enqueue(make("fits")).has_value());
 }

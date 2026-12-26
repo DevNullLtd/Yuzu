@@ -13,6 +13,8 @@
  *  - confirm: a confirming hash that is accepted with another digest or another stamp fails the confirm table.
  *  - waits: an outer wait that drops the tag call's allowance (stamp read with a tag read) or the stamp read, tag
  *    write and confirming hash it covers (hash with a key) fails the wait table.
+ *    The volume forms hold the per-OS rule over a WalkVolume: one that does not read the key or `read_tags`, or
+ *    that makes a Linux volume wait for a tag call, fails the volume table.
  *
  * TEST-EFFICIENCY JUSTIFICATION: pure value tests over a 50-byte tag; one HMAC per row.
  */
@@ -30,8 +32,12 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace ag = yuzu::agent;
 namespace ft = yuzu::shared::file_tag;
@@ -92,6 +98,24 @@ ag::win::FileEaResult read_of(const ft::TagBytes& tag, const FileStamp& stamp) {
     r.stamp = stamp;
     return r;
 }
+
+/// A key whose MAC or whose verify throws: the walk's rules must answer `failed` for it and never let it out
+/// (the rules are noexcept, and a throw from the key is an answer, not a crash).
+struct ThrowingKey {
+    bool throw_mac = false;
+    bool throw_verify = false;
+    [[nodiscard]] std::uint8_t generation() const noexcept { return 0; }
+    [[nodiscard]] std::array<unsigned char, 16> mac(std::span<const std::byte>) const {
+        if (throw_mac)
+            throw std::runtime_error("mac");
+        return {};
+    }
+    [[nodiscard]] ag::TagMacCheck verify(std::span<const std::byte>, std::span<const unsigned char, 16>) const {
+        if (throw_verify)
+            throw std::runtime_error("verify");
+        return ag::TagMacCheck::authentic_needs_continuity;
+    }
+};
 
 ft::TagBytes sealed(const ag::TagKey& key, const FileStamp& stamp) {
     const auto tag = ag::seal_walk_tag(key, kHex, stamp);
@@ -351,4 +375,425 @@ TEST_CASE("walk tag: the outer wait of a stamp read and of a hash covers the cal
     // no key: the deadline and the stamp read before it; a key: the tag write and the confirming hash on top
     for (const auto& row : {HashRow{false, deadline + stamp_read}, HashRow{true, deadline + stamp_read + tag_call + deadline}})
         CHECK(ag::walk_hash_wait(deadline, row.has_key) == row.wait);
+}
+
+TEST_CASE("walk tag: the outer wait of a volume holds the tag call's allowances where this build makes a tag call",
+          "[walk_tag][agent]") {
+    using std::chrono::milliseconds;
+    const milliseconds deadline{7000};
+    const milliseconds tag_call = ag::win::kFileEaDeadline;
+    const milliseconds stamp_read = ag::kWalkStampDeadline;
+#if defined(_WIN32) || defined(__APPLE__)
+    constexpr bool tags_here = true;
+#else
+    constexpr bool tags_here = false; // Linux keeps no key and makes no tag call, whatever the volume holds
+#endif
+    const auto key = std::make_shared<const ag::TagKey>(make_key(0, 1));
+    struct VolumeRow {
+        bool has_key;
+        bool read_tags;
+    };
+    // every volume a walk holds: with and without a key, with and without tag reads
+    for (const auto& row : {VolumeRow{false, false}, VolumeRow{false, true}, VolumeRow{true, false},
+                            VolumeRow{true, true}}) {
+        CAPTURE(row.has_key, row.read_tags);
+        ag::WalkVolume volume;
+        if (row.has_key)
+            volume.tag_key = key;
+        volume.read_tags = row.read_tags;
+        // a stamp read waits for the tag read only with a key and tag reads on; a hash waits for the tag write and
+        // the confirming hash with a key, whether or not tag reads are on
+        const milliseconds stamp = deadline + (tags_here && row.has_key && row.read_tags ? tag_call : milliseconds{0});
+        const milliseconds hash =
+            deadline + stamp_read + (tags_here && row.has_key ? tag_call + deadline : milliseconds{0});
+        CHECK(ag::walk_stamp_wait(volume, deadline) == stamp);
+        CHECK(ag::walk_hash_wait(volume, deadline) == hash);
+    }
+}
+
+TEST_CASE("walk tag: a key whose MAC throws seals nothing and gives no lead", "[walk_tag][agent]") {
+    const auto stamp = stamp_of();
+    // A fake that does not throw seals and, with a verify that accepts, is a lead: the seam is the template.
+    CHECK(ag::seal_walk_tag(ThrowingKey{}, kHex, stamp).has_value());
+    CHECK_FALSE(ag::seal_walk_tag(ThrowingKey{.throw_mac = true}, kHex, stamp).has_value());
+
+    // The lead rule over a verify that throws is `failed` with no digest, never a throw.
+    const auto good = make_key(0, 1);
+    const auto tag = sealed(good, stamp);
+    const auto lead = ag::walk_tag_lead_of(read_of(tag, stamp), stamp, ThrowingKey{.throw_verify = true});
+    CHECK(lead.kind == WalkTagKind::failed);
+    CHECK(lead.hex.empty());
+}
+
+namespace {
+
+/// A neutral attribute read holding `tag` over `stamp`.
+ag::WalkTagAttr attr_of(const ft::TagBytes& tag, const FileStamp& stamp) {
+    ag::WalkTagAttr a;
+    a.state = ag::WalkTagAttrState::value;
+    a.value.assign(reinterpret_cast<const char*>(tag.data()), tag.size());
+    a.stamp = stamp;
+    return a;
+}
+
+constexpr std::uint64_t kVolume = 0xA1B2C3D4E5F60718ULL; // a volume identity that is not the stamp's device number
+
+} // namespace
+
+TEST_CASE("walk tag: the lead of each attribute state", "[walk_tag][agent]") {
+    using ag::WalkTagAttrState;
+    const auto key = make_key(0, 1);
+    const auto stamp = stamp_of();
+    const auto binding = ag::tag_binding_of(stamp, kVolume);
+    const auto tag = ag::seal_walk_tag(key, kHex, binding);
+    REQUIRE(tag.has_value());
+
+    const auto lead_of = [&](ag::WalkTagAttr a) { return ag::walk_tag_lead_of(a, stamp, binding, key); };
+
+    auto value = attr_of(*tag, stamp);
+    CHECK(lead_of(value).kind == WalkTagKind::lead);
+    CHECK(lead_of(value).hex == kHex);
+
+    ag::WalkTagAttr none;
+    none.state = WalkTagAttrState::none;
+    CHECK(lead_of(none).kind == WalkTagKind::none);
+
+    ag::WalkTagAttr absent;
+    absent.state = WalkTagAttrState::absent;
+    CHECK(lead_of(absent).kind == WalkTagKind::absent);
+
+    CHECK(lead_of(ag::WalkTagAttr{}).kind == WalkTagKind::failed); // the default is a call that gave no answer
+
+    auto oversize = attr_of(*tag, stamp);
+    oversize.state = WalkTagAttrState::oversize;
+    oversize.value.clear();
+    const auto over = lead_of(oversize);
+    CHECK(over.kind == WalkTagKind::mismatch);
+    CHECK(over.hex.empty());
+
+    // a value that does not open is a mismatch, never a lead
+    auto cut = attr_of(*tag, stamp);
+    cut.value.resize(cut.value.size() - 1);
+    CHECK(lead_of(cut).kind == WalkTagKind::mismatch);
+}
+
+TEST_CASE("walk tag: a read whose stamp equals the held stamp gives the lead under a binding whose volume differs "
+          "from the stamp's device number",
+          "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    const auto stamp = stamp_of();
+    REQUIRE(stamp.dev != kVolume);
+    const auto binding = ag::tag_binding_of(stamp, kVolume);
+    const auto tag = ag::seal_walk_tag(key, kHex, binding);
+    REQUIRE(tag.has_value());
+    const auto lead = ag::walk_tag_lead_of(attr_of(*tag, stamp), stamp, binding, key);
+    CHECK(lead.kind == WalkTagKind::lead);
+    CHECK(lead.hex == kHex);
+    // the same tag judged under the stamp's own device number is not for this file: the binding decides
+    CHECK(ag::walk_tag_lead_of(attr_of(*tag, stamp), stamp, ag::tag_binding_of(stamp), key).kind ==
+          WalkTagKind::mismatch);
+}
+
+TEST_CASE("walk tag: a read whose stamp differs from the held stamp is failed whatever the binding",
+          "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    const auto stamp = stamp_of();
+    const auto binding = ag::tag_binding_of(stamp, kVolume);
+    const auto tag = ag::seal_walk_tag(key, kHex, binding);
+    REQUIRE(tag.has_value());
+    FileStamp moved = stamp;
+    moved.ctime_ns += 1; // a change time moves with the file's metadata, and it is part of the comparison
+    for (const auto& b : {binding, ag::tag_binding_of(stamp), ag::tag_binding_of(moved, kVolume)}) {
+        const auto lead = ag::walk_tag_lead_of(attr_of(*tag, moved), stamp, b, key);
+        CHECK(lead.kind == WalkTagKind::failed);
+        CHECK(lead.hex.empty());
+    }
+    // the device number is part of the stamp: a read stamp with another one is failed, not rewritten to match
+    FileStamp other_device = stamp;
+    other_device.dev = kVolume;
+    CHECK(ag::walk_tag_lead_of(attr_of(*tag, other_device), stamp, binding, key).kind == WalkTagKind::failed);
+    // an oversize read of a file that moved is failed too
+    auto oversize = attr_of(*tag, moved);
+    oversize.state = ag::WalkTagAttrState::oversize;
+    CHECK(ag::walk_tag_lead_of(oversize, stamp, binding, key).kind == WalkTagKind::failed);
+}
+
+TEST_CASE("walk tag: a binding made with a volume id changes the volume field only, and a value sealed under "
+          "another volume id is a mismatch",
+          "[walk_tag][agent]") {
+    const auto stamp = stamp_of();
+    const auto plain = ag::tag_binding_of(stamp);
+    const auto volume = ag::tag_binding_of(stamp, kVolume);
+    CHECK(volume.volume == kVolume);
+    CHECK(plain.volume == stamp.dev);
+    CHECK(volume.file_id == plain.file_id);
+    CHECK(volume.incarnation == plain.incarnation);
+    CHECK(volume.size == plain.size);
+    CHECK(volume.mtime_s == plain.mtime_s);
+    CHECK(volume.mtime_ns == plain.mtime_ns);
+
+    const auto key = make_key(0, 1);
+    const auto tag = ag::seal_walk_tag(key, kHex, volume);
+    REQUIRE(tag.has_value());
+    const auto under = [&](std::uint64_t id) {
+        return ag::walk_tag_lead_of(attr_of(*tag, stamp), stamp, ag::tag_binding_of(stamp, id), key).kind;
+    };
+    CHECK(under(kVolume) == WalkTagKind::lead);
+    CHECK(under(kVolume ^ 1) == WalkTagKind::mismatch);
+    CHECK(under(kVolume ^ (std::uint64_t{1} << 63)) == WalkTagKind::mismatch);
+    // the stamp form of the seal is the binding form with the device number
+    CHECK(ag::seal_walk_tag(key, kHex, stamp) == ag::seal_walk_tag(key, kHex, plain));
+}
+
+// ---- the tag leg: its order over fakes (no file, no clock, no thread) ------------------------------------------
+
+namespace {
+
+using ag::WalkHashKind;
+using ag::detail::WalkTagPhase;
+
+/// One run of the shared tag leg: a hash that answered ok for kHex over `first`, a write and a confirming hash
+/// the test scripts, and counters that say which of them the leg made.
+struct LegRun {
+    FileStamp first = stamp_of();
+    ag::WalkTagWrite wrote{WalkTagKind::written, {}};
+    ag::WalkTagConfirm again{WalkHashKind::ok, kHex, {}};
+    bool throw_write = false;
+    bool throw_confirm = false;
+    bool stop_before_write = false;
+    int writes = 0;
+    int confirms = 0;
+    std::string value; ///< the bytes handed to the write
+    std::vector<WalkTagPhase> phases;
+    ag::WalkHashRead out;
+
+    LegRun() {
+        wrote.stamp = first;
+        wrote.stamp.ctime_s += 1; // a set moves the change time
+        again.stamp = wrote.stamp;
+    }
+
+    template <class Key>
+    void run(const Key& key, const ft::Binding& binding) {
+        out = {};
+        out.kind = WalkHashKind::ok;
+        out.hex = kHex;
+        out.before = first;
+        out.after = first;
+        const std::atomic<bool> stop{stop_before_write};
+        ag::run_walk_tag_leg(
+            out, key, binding, &stop, [this](WalkTagPhase p) { phases.push_back(p); },
+            [this](std::string_view v) {
+                ++writes;
+                value.assign(v);
+                if (throw_write)
+                    throw std::runtime_error("write");
+                return wrote;
+            },
+            [this]() {
+                ++confirms;
+                if (throw_confirm)
+                    throw std::runtime_error("confirm");
+                return again;
+            });
+    }
+};
+
+} // namespace
+
+TEST_CASE("walk tag leg: a stop flag before the write makes no write and drops the digest", "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    LegRun leg;
+    leg.stop_before_write = true;
+    leg.run(key, ag::tag_binding_of(leg.first));
+    CHECK(leg.writes == 0);
+    CHECK(leg.confirms == 0);
+    CHECK(leg.out.kind == WalkHashKind::interrupted);
+    CHECK(leg.out.tag == WalkTagKind::interrupted);
+    CHECK(leg.out.hex.empty());
+    CHECK(leg.phases == std::vector<WalkTagPhase>{WalkTagPhase::before_write});
+}
+
+TEST_CASE("walk tag leg: a tag that cannot be sealed is failed and the digest stands", "[walk_tag][agent]") {
+    LegRun leg;
+    leg.run(ThrowingKey{.throw_mac = true}, ag::tag_binding_of(leg.first));
+    CHECK(leg.writes == 0);
+    CHECK(leg.out.tag == WalkTagKind::failed);
+    CHECK(leg.out.kind == WalkHashKind::ok);
+    CHECK(leg.out.hex == kHex);
+    CHECK(leg.out.before == leg.first);
+
+    // a digest that is not 64 lower-case hex digits is not sealed either
+    const auto key = make_key(0, 1);
+    LegRun bad;
+    bad.out.kind = WalkHashKind::ok;
+    bad.out.hex = "zz";
+    ag::run_walk_tag_leg(
+        bad.out, key, ag::tag_binding_of(bad.first), nullptr, [](WalkTagPhase) {},
+        [&bad](std::string_view) {
+            ++bad.writes;
+            return bad.wrote;
+        },
+        [&bad]() {
+            ++bad.confirms;
+            return bad.again;
+        });
+    CHECK(bad.writes == 0);
+    CHECK(bad.out.tag == WalkTagKind::failed);
+    CHECK(bad.out.hex == "zz");
+}
+
+TEST_CASE("walk tag leg: equal bytes are kept with no second hash", "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    LegRun leg;
+    leg.wrote = {WalkTagKind::kept, leg.first};
+    leg.run(key, ag::tag_binding_of(leg.first));
+    CHECK(leg.writes == 1);
+    CHECK(leg.confirms == 0);
+    CHECK(leg.out.tag == WalkTagKind::kept);
+    CHECK(leg.out.kind == WalkHashKind::ok);
+    CHECK(leg.out.hex == kHex);
+    CHECK(leg.out.before == leg.first); // the hash's own stamp: no set moved the file
+    CHECK(leg.out.after == leg.first);
+    CHECK(leg.phases == std::vector<WalkTagPhase>{WalkTagPhase::before_write});
+}
+
+TEST_CASE("walk tag leg: each refusal keeps the digest and the hash's own stamp", "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    for (const auto kind : {WalkTagKind::access_denied, WalkTagKind::read_only, WalkTagKind::ea_limit,
+                            WalkTagKind::unsupported, WalkTagKind::timeout, WalkTagKind::busy, WalkTagKind::failed}) {
+        CAPTURE(static_cast<int>(kind));
+        LegRun leg;
+        leg.wrote = {kind, {}};
+        leg.run(key, ag::tag_binding_of(leg.first));
+        CHECK(leg.writes == 1);
+        CHECK(leg.confirms == 0);
+        CHECK(leg.out.tag == kind);
+        CHECK(leg.out.kind == WalkHashKind::ok);
+        CHECK(leg.out.hex == kHex);
+        CHECK(leg.out.before == leg.first);
+    }
+}
+
+TEST_CASE("walk tag leg: a set tag is confirmed by a second hash whose stamp is the write's", "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    LegRun leg;
+    leg.run(key, ag::tag_binding_of(leg.first));
+    CHECK(leg.writes == 1);
+    CHECK(leg.confirms == 1);
+    CHECK(leg.out.tag == WalkTagKind::written);
+    CHECK(leg.out.kind == WalkHashKind::ok);
+    CHECK(leg.out.hex == kHex);
+    CHECK(leg.out.before == leg.wrote.stamp); // the stored stamp is the post-write one
+    CHECK(leg.out.after == leg.wrote.stamp);
+    CHECK_FALSE(leg.out.before == leg.first);
+    CHECK(leg.phases == std::vector<WalkTagPhase>{WalkTagPhase::before_write, WalkTagPhase::before_confirm});
+    CHECK(leg.value.size() == ft::kTagBytes); // the bytes handed to the write are a whole tag
+}
+
+TEST_CASE("walk tag leg: a confirming hash that is not the first answers its own kind", "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    const auto run = [&](WalkHashKind kind, std::string hex, bool moved) {
+        LegRun leg;
+        leg.again.kind = kind;
+        leg.again.hex = std::move(hex);
+        if (moved)
+            leg.again.stamp.size += 1;
+        leg.run(key, ag::tag_binding_of(leg.first));
+        return leg.out;
+    };
+    std::string other = kHex;
+    other[0] = '1';
+
+    const auto digest = run(WalkHashKind::ok, other, false);
+    CHECK(digest.kind == WalkHashKind::changed);
+    CHECK(digest.tag == WalkTagKind::changed);
+    CHECK(digest.hex.empty());
+    const auto stamp = run(WalkHashKind::ok, kHex, true);
+    CHECK(stamp.kind == WalkHashKind::changed);
+    CHECK(stamp.tag == WalkTagKind::changed);
+
+    const auto interrupted = run(WalkHashKind::interrupted, "", false);
+    CHECK(interrupted.kind == WalkHashKind::interrupted);
+    CHECK(interrupted.tag == WalkTagKind::interrupted);
+    CHECK(interrupted.hex.empty());
+
+    // a confirming hash that timed out drops the digest and leaves the tag as written: it is on the file
+    const auto timeout = run(WalkHashKind::timeout, "", false);
+    CHECK(timeout.kind == WalkHashKind::timeout);
+    CHECK(timeout.tag == WalkTagKind::written);
+    CHECK(timeout.hex.empty());
+    CHECK(timeout.before == FileStamp{});
+}
+
+TEST_CASE("walk tag leg: a write that moved the file or saw the stop flag drops the digest", "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    for (const auto& [wrote, want] : {std::pair{WalkTagKind::changed, WalkHashKind::changed},
+                                       std::pair{WalkTagKind::interrupted, WalkHashKind::interrupted}}) {
+        LegRun leg;
+        leg.wrote = {wrote, {}};
+        leg.run(key, ag::tag_binding_of(leg.first));
+        CHECK(leg.confirms == 0);
+        CHECK(leg.out.kind == want);
+        CHECK(leg.out.tag == wrote);
+        CHECK(leg.out.hex.empty());
+        CHECK(leg.out.after == FileStamp{});
+    }
+}
+
+TEST_CASE("walk tag leg: a write or a confirming hash that throws leaves the digest standing, tag failed",
+          "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    LegRun write;
+    write.throw_write = true;
+    write.run(key, ag::tag_binding_of(write.first));
+    CHECK(write.out.tag == WalkTagKind::failed);
+    CHECK(write.out.kind == WalkHashKind::ok);
+    CHECK(write.out.hex == kHex);
+    CHECK(write.confirms == 0);
+
+    LegRun confirm;
+    confirm.throw_confirm = true;
+    confirm.run(key, ag::tag_binding_of(confirm.first));
+    CHECK(confirm.out.tag == WalkTagKind::failed);
+    CHECK(confirm.out.kind == WalkHashKind::ok);
+    CHECK(confirm.out.hex == kHex);
+    CHECK(confirm.out.before == confirm.first);
+}
+
+TEST_CASE("walk tag leg: a binding whose volume differs from the write stamp's device number still confirms",
+          "[walk_tag][agent]") {
+    const auto key = make_key(0, 1);
+    LegRun leg;
+    REQUIRE(leg.wrote.stamp.dev != kVolume);
+    const auto binding = ag::tag_binding_of(leg.first, kVolume);
+    leg.run(key, binding);
+    CHECK(leg.out.tag == WalkTagKind::written);
+    CHECK(leg.out.kind == WalkHashKind::ok);
+    CHECK(leg.out.before == leg.wrote.stamp);
+    // the bytes written are sealed for the binding, not for the stamp's device number
+    ag::WalkTagAttr read;
+    read.state = ag::WalkTagAttrState::value;
+    read.value = leg.value;
+    read.stamp = leg.first;
+    CHECK(ag::walk_tag_lead_of(read, leg.first, binding, key).kind == WalkTagKind::lead);
+    CHECK(ag::walk_tag_lead_of(read, leg.first, ag::tag_binding_of(leg.first), key).kind == WalkTagKind::mismatch);
+}
+
+TEST_CASE("walk tag: the confirming hash's allowance is zero past the outer wait's end and never more than the "
+          "deadline",
+          "[walk_tag][agent]") {
+    using std::chrono::milliseconds;
+    // nothing left (or past the end): no hash starts
+    static_assert(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{0}) == milliseconds{0});
+    static_assert(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{-1}) == milliseconds{0});
+    static_assert(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{-60000}) == milliseconds{0});
+    // less left than the deadline: what is left
+    static_assert(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{1}) == milliseconds{1});
+    static_assert(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{6999}) == milliseconds{6999});
+    // as much as or more than the deadline: the deadline
+    static_assert(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{7000}) == milliseconds{7000});
+    static_assert(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{60000}) == milliseconds{7000});
+    CHECK(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{3000}) == milliseconds{3000});
+    CHECK(ag::walk_confirm_allowance(milliseconds{7000}, milliseconds{0}) == milliseconds::zero());
 }
