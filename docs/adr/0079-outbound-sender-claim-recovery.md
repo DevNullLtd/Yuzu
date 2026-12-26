@@ -81,7 +81,7 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
   nothing was sent; reclaim is conservative (an attempt row means a send may have started).
 - **Per-attempt audit rows are not throttled** (only the pre-send holds are). Under a long vendor
   outage this writes a `send_intent` row, an outcome row and an `attempt` row per retry; attempt
-  rows are deleted with their request by the retention prune, 30 days after the request ended
+  rows are deleted with their request by the retention prune, 180 days after the request ended
   (see ADR-0078, "Update: retention").
 - **The decrypt-failure audit row is throttled per detail** (5 minutes) by the sender hook, while
   ADR-0010 Decision 3 audits every decrypt failure. The counters are not throttled. See the note in
@@ -143,3 +143,48 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
 - A slow vendor can hold up to four workers when there are more connections than workers.
 - Shutdown still waits for the sends in flight, which now run side by side: the wait is the same
   about 31 seconds by design (not asserted on every path), not longer for more workers.
+
+## Update: per-connection circuit breaker
+
+15. **One circuit breaker per connection, in memory, on the leader.** Five consecutive failed sends
+    to a connection, each within 300 seconds of the one before, open it. The wait is 30 seconds,
+    doubling for each failed test up to 240 seconds; then one request is the test and a success
+    closes it. The constants are fixed: a per-connection setting would be a schema, REST and MCP
+    change with no caller yet. There is no manual reset. A failure is a failure before any byte was
+    written, a timeout or reset after the request may have been written, a transport throw, a 2xx
+    status line with the body cut by the deadline, or a complete 5xx answer that was not read as a
+    throttle. A throttle answer (429, or any answer read as a throttle) and a refusal by the sender's
+    own policy are neutral: they neither count nor reset a run. Any other answer, including 401, 403
+    and 404, is a success, because the vendor answered; a refused credential is already held by
+    Decision 10.
+16. **Where it sits.** The check follows the spacing check and precedes everything that reads the
+    connection, so a deferral writes no `send_intent` and no `attempt` row and no byte can leave. The
+    claim excludes the connections whose breaker is open, so those requests get no attempt number and
+    no due-time rewrite. A claim that reaches the check while the breaker is open (a rare race) is
+    given back unsent as `paced`. The test is a real queued request, claimed under the same one
+    in flight per connection rule as Decision 9.
+17. **State is not persisted and a handover starts it closed.** The attempt table has no connection
+    column and no time index, and a result string does not tell a local fault from a vendor one, so
+    seeding a new leader would be a schema change. A new leader sends up to five more requests to a
+    vendor that was already failing, as the spacing state of Decision 12 is lost. Every admission and
+    every claim carries the leader epoch: the first one under a higher epoch clears the table and
+    makes the results of earlier sends stale (a result that arrives before that call is counted and
+    that call empties it), and a lower epoch is let through untracked.
+18. **It fails open and holds no lock across work.** The breaker reduces load on a vendor; it is not
+    a safety control, so an internal failure admits the send and drops the signal. Its lock covers
+    short in-memory steps only, never a send, a store call, a log line, a metric or an audit write.
+    The table is bounded at 4096 connections. Opening and closing write the audit actions
+    `outbound.request.circuit_opened` and `outbound.request.circuit_closed` (throttled, principal
+    `system:outbound-sender`) and four metrics with no connection label.
+
+### Consequences of the circuit breaker
+
+- A request queued behind an open breaker is not sent and ends `expired` when its own expiry
+  passes; the queue holds it, and counts it toward the cap, until then.
+- One failing kind of request can pause the whole connection: the breaker is per connection, not
+  per definition. Each wait is at most four minutes, but a failed test opens the breaker again, so
+  the pauses repeat while the tested requests keep failing.
+- A failure of the local side before the first byte (a certificate or bind problem on the server)
+  counts like a vendor fault.
+- No read surface and no alert rule ship with it: the gauge, the audit rows and the log are the
+  signals. See `docs/outbound-circuit-breaker.md`.

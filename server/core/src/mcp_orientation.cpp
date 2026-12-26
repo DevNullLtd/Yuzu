@@ -379,8 +379,8 @@ constexpr std::string_view kRevocationSources[] = {
     "update_revocation_source", "remove_revocation_source", "reset_revocation_source_high_water"};
 
 // Outbound connections: the reads only. MCP has no tool that changes one.
-constexpr std::string_view kOutboundConnections[] = {"list_outbound_connections",
-                                                     "get_outbound_connection"};
+constexpr std::string_view kOutboundConnections[] = {
+    "list_outbound_connections", "get_outbound_connection", "list_outbound_connection_health"};
 
 // Outbound requests: submit one, list them, read one (PR 1.8); cancel one, or settle one whose send
 // outcome is unknown (PR 1.9). Submit, cancel and resolve are approval-gated at the supervised tier.
@@ -540,7 +540,8 @@ constexpr std::array<ToolFamily, 45> kFamilies{{
      kRevocationSources},
     {"Outbound connections",
      "read the configured outbound HTTPS destinations and what each "
-     "may be used for (creating and changing them is REST only)",
+     "may be used for, and each one's queue depth and health "
+     "(creating and changing them is REST only)",
      kOutboundConnections},
     {"Outbound requests", "queue a call to an external service through a connection, read the "
                           "queue, cancel a request that has not been sent, and settle one whose "

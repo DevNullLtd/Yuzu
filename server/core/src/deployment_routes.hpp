@@ -95,11 +95,30 @@ nlohmann::json deployment_row_json(const DeploymentRow& d);
 /// PURE: one device row of a deployment (frozen identity + current step).
 nlohmann::json deployment_device_json(const DeploymentDeviceRow& d);
 
-/// PURE: the detail object, `deployment_row_json` plus `devices[]`, `device_limit`
-/// and `truncated` (the grid holds fewer rows than the run's exact `total`).
+/// PURE: the detail object, `deployment_row_json` plus `devices[]`, `device_limit`,
+/// `truncated` (the grid holds fewer rows than the run's exact `total`) and `four_eyes_hold`
+/// (four-eyes P2: null, or `{reason, message}` when four-eyes holds the run's stage and execute
+/// steps). `four_eyes` has no default, so the REST and MCP twins cannot drift apart on it.
 nlohmann::json deployment_detail_json(const DeploymentRow& d,
                                       const std::vector<DeploymentDeviceRow>& devices,
-                                      int device_limit);
+                                      int device_limit,
+                                      const std::optional<detail::DispatchDenialReason>& four_eyes);
+
+/// Four-eyes P2 (OD-19): the hold a RUNNING deployment meets now (`deployment::four_eyes_hold`),
+/// or `nullopt` for a finished run, an unset seam, or a run with no device waiting to be staged
+/// or run. Asked at read time: a hold writes nothing to the run, so the cause is computed, never
+/// stored. Shared by REST, MCP and the detail page. `devices` is the grid the read returned; as
+/// `advance` does, it asks only when a row is `pending` or `staged` (the engine also needs
+/// the operator to see that device, and a deploy-page poll skips the rows the operator no longer
+/// sees, so after a visibility change this can report a hold until that page next polls, which
+/// with no page open is until one is opened or the run is deleted). A grid cut short of the
+/// run's `total` cannot show every row, so the hold is then asked anyway.
+[[nodiscard]] std::optional<detail::DispatchDenialReason>
+deployment_four_eyes_hold(const FourEyesRefusalFn& fn, const DeploymentRow& d,
+                          const std::vector<DeploymentDeviceRow>& devices);
+
+/// The operator text for a four-eyes hold, one wording for the page, REST and MCP.
+std::string deployment_four_eyes_message(detail::DispatchDenialReason reason);
 
 /// Outcome of the shared detail read. A store fault is NOT a miss: not-found and
 /// not-yours read identically (no existence oracle), a fault is a retryable error.
@@ -157,6 +176,13 @@ public:
                          DispatchFn dispatch_fn, PollFn poll_fn, AuditFn audit_fn,
                          PreflightRunStore* preflight_store, DeploymentRunStore* deploy_store);
 
+    /// Four-eyes P2 (OD-19): the seam `advance` and the detail read ask before a stage or execute
+    /// claim. Call after `register_routes` (which builds the engine deps). Unset = never asked.
+    void set_four_eyes_refusal(FourEyesRefusalFn fn, yuzu::MetricsRegistry* metrics) {
+        engine_.four_eyes_refusal = std::move(fn);
+        engine_.metrics = metrics;
+    }
+
 private:
     /// Deny a service-scoped API token on a `/auto` Deploy surface that scopes
     /// by `session->username` alone (the config form, result poll, delete, and
@@ -205,6 +231,8 @@ private:
     ExecVisibleFn exec_visible_fn_;
     PreflightRunStore* preflight_store_{nullptr};
     DeploymentRunStore* deploy_store_{nullptr};
+    /// Declared before engine_, which points at it (engine_.owed_reverts).
+    deployment::OwedClaimReverts owed_reverts_;
     deployment::EngineDeps engine_;
 
     /// The live session's dispatch identity — never `.system = true`: every
@@ -227,8 +255,18 @@ private:
     /// `caller` is the live session's dispatch identity (principal + role);
     /// `caller.principal` doubles as the owner-scoped `viewer` for the store
     /// reads below — the two were always the same value, now carried as one.
-    std::string advance_and_render(const std::string& deployment_id,
-                                   const yuzu::server::DispatchCaller& caller, int attempt);
+    /// `four_eyes_held`, when given, receives the four-eyes hold this tick met (four-eyes P2),
+    /// so the result poll can audit a held tick as `held`.
+    std::string
+    advance_and_render(const std::string& deployment_id, const yuzu::server::DispatchCaller& caller,
+                       int attempt,
+                       std::optional<detail::DispatchDenialReason>* four_eyes_held = nullptr);
+
+    /// The creation route's first tick: `advance_and_render`, plus a `deployment.advance`
+    /// `held` row when four-eyes held that tick, so a held deployment is audited from its
+    /// first tick and not only from the first poll of the deploy page (PR #10923 review).
+    std::string advance_first_tick(const httplib::Request& req, const std::string& deployment_id,
+                                   const yuzu::server::DispatchCaller& caller);
 };
 
 } // namespace yuzu::server

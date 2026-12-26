@@ -9,10 +9,11 @@
  * statvfs'ed, so a stalled network mount cannot hold a dispatch; sizes come from sysfs only.
  *
  * Reads are bounded by size and by count, not by a clock: sysfs and procfs attributes are answered by
- * the kernel without touching storage. The mount table is capped at kMountTableCap, the block device
- * listing at kMaxBlockDevices, each device's slaves/ listing at kMaxSlaves and each attribute at
- * kAttrCap. A read that reaches a cap, or fails with anything but ENOENT, is `unread`, never
- * `absent`: the builders turn it into a constrained answer.
+ * the kernel without touching storage. The mount table is read through the shared reader
+ * (mount_table_read.hpp) to its own bounds, the block device listing is capped at kMaxBlockDevices,
+ * each device's slaves/ listing at kMaxSlaves and each attribute at kAttrCap. A read that reaches a
+ * cap, or fails with anything but ENOENT, is `unread`, never `absent`: the builders turn it into a
+ * constrained answer.
  *
  * `smart` is NOT implemented on Linux. The mechanism could not be BOUND: the spike on 2026-09-03
  * could reach no Linux host with real storage (WSL2 exposes four `Virtual Disk` SCSI nodes, no
@@ -34,11 +35,13 @@
 #include "disk_actions_legs.hpp"
 #include "disk_actions_linux_parsers.hpp"
 
+#include <mount_table_read.hpp>
 #include <posix_secure_read.hpp>
 
 #include <cerrno>
 #include <cstddef>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -50,7 +53,6 @@ namespace {
 namespace ll = yuzu::disk_actions::linuxleg;
 namespace fs = std::filesystem;
 
-constexpr std::size_t kMountTableCap = 16u * 1024 * 1024;
 constexpr std::size_t kAttrCap = 4096;
 const fs::path kSysBlock = "/sys/class/block";
 
@@ -106,12 +108,7 @@ struct SysfsReader {
 
     ll::Listing blocks(std::size_t limit) const { return list(kSysBlock, limit); }
 
-    ll::RawRead mountinfo() const {
-        const auto r = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", kMountTableCap);
-        if (r.ok())
-            return {ll::RawRead::Kind::ok, r.data};
-        return {ll::RawRead::Kind::failed, {}};
-    }
+    std::optional<yuzu::shared::MountTable> mounts() const { return yuzu::shared::fs_walk::read_mount_table({}); }
 };
 
 ll::Snapshot read_snapshot() {

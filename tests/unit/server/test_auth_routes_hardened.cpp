@@ -35,6 +35,7 @@
 #include "session_store.hpp"
 #include "test_route_sink.hpp"
 #include "password_policy.hpp" // kMaxPasswordBytes
+#include "client_key_http.hpp" // admit_rate_limit (#10879)
 #include "test_pbkdf2_budget_fill.hpp"
 #include "test_joining_thread.hpp"
 #include "../../../server/core/src/totp.hpp"
@@ -331,6 +332,31 @@ TEST_CASE("sso-only: a non-break-glass user is rejected even while another is ar
     // UP-2: the sso-only denial is metric-only (yuzu_auth_local_disabled_total),
     // NEVER a per-attempt audit row — assert no audit row is written.
     CHECK(h.count_audits("auth.local_disabled") == 0);
+}
+
+TEST_CASE("sso-only: a completed break-glass sign-in writes no source row",
+          "[pg][auth][hardened][routes][lockout]") {
+    HardenedHarness h("sso-only", "admin");
+    h.cfg.auth_lockout_threshold = 3;
+    const auto secret = h.enroll_mfa("admin");
+    h.arm("admin");
+    h.sink.peer_addr = "198.51.100.6";
+    auto res = h.sink.Post("/login", form({{"username", "admin"}, {"password", "adminpassword1"}}),
+                           kFormCt);
+    REQUIRE(res);
+    REQUIRE(res->status == 202);
+    const auto pending = nlohmann::json::parse(res->body).at("mfa_pending_token").get<std::string>();
+    auto step2 = h.sink.Post("/login/mfa",
+                             form({{"mfa_pending_token", pending},
+                                   {"code", HardenedHarness::totp_next(secret)}}),
+                             kFormCt);
+    REQUIRE(step2);
+    REQUIRE(step2->status == 200);
+    yuzu::server::pg::PgConn c{PQconnectdb(h.auth_db.dsn().c_str())};
+    yuzu::server::pg::PgResult r{
+        PQexec(c.get(), "SELECT count(*) FROM auth.login_source_attempts")};
+    REQUIRE(r.ok());
+    CHECK(std::string(PQgetvalue(r.get(), 0, 0)) == "0");
 }
 
 TEST_CASE("sso-only: armed break-glass user WITHOUT MFA is HARD-DENIED, not offered enrollment",
@@ -1169,6 +1195,71 @@ TEST_CASE("break-glass gate: an armed read is never honoured more than 4.5 s aft
         CHECK(g.cause == SsoOnlyTransientCause::kStaleRead);
         CHECK_FALSE(g.last_not_armed_at.has_value());
     }
+}
+
+TEST_CASE("break-glass: an unseen reserved source signs in with the limiters at their cap and "
+          "every lane full (#10879)",
+          "[pg][auth][hardened][routes][client_key][rate_limiter][pbkdf2][10879]") {
+    namespace ck = yuzu::server::client_key;
+    const bool recovery = GENERATE(false, true);
+    INFO((recovery ? "recovery code" : "TOTP"));
+    HardenedHarness h("sso-only", "admin");
+    const auto mfa = enroll_with_codes(h, "admin");
+    h.arm("admin");
+
+    auto cfg = ck::TrustedProxyConfig::make({}, 0);
+    REQUIRE(cfg.has_value());
+    auto reserved = ck::ReservedSources::make({"10.9.0.0/24"});
+    REQUIRE(reserved.has_value());
+    cfg->set_reserved_sources(std::move(*reserved));
+    h.auth_routes->set_client_key_config(*cfg);
+
+    // Fill the limiter's key map (cap 3) and spend its overflow bucket. The clock is frozen.
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto frozen = [t0] { return t0; };
+    RateLimiter login(2, 3, frozen), api(2, 3, frozen),
+        login_res(2, ck::kReservedMaxBuckets, frozen), api_res(2, ck::kReservedMaxBuckets, frozen);
+    const ck::LimiterSet limiters{login, api, login_res, api_res};
+    const auto admit = [&](const std::string& peer) {
+        httplib::Request req;
+        req.remote_addr = peer;
+        return ck::admit_rate_limit(limiters, req, /*is_login=*/true, *cfg).admitted;
+    };
+    for (int i = 0; i < 5; ++i)
+        REQUIRE(admit("198.51.100." + std::to_string(i)));
+    REQUIRE(login.bucket_count() == 3);
+    REQUIRE_FALSE(admit("203.0.113.1")); // an unseen ordinary address: 429
+
+    // Every ordinary PBKDF2 slot is held too.
+    auto held = yuzu::test::fill_pbkdf2_budget(h.auth_routes->pbkdf2_budget());
+    // An ordinary source gets the generic 401: the lanes really are full.
+    h.sink.peer_addr = "203.0.113.1";
+    auto refused_res = h.sink.Post(
+        "/login", form({{"username", "admin"}, {"password", "adminpassword1"}}), kFormCt);
+    REQUIRE(refused_res);
+    CHECK(refused_res->status == 401);
+
+    // The unseen reserved address passes the limiter and both factors.
+    h.sink.peer_addr = "10.9.0.77";
+    REQUIRE(admit(h.sink.peer_addr));
+    const auto pending = login_step1(h);
+    REQUIRE(admit(h.sink.peer_addr));
+    const auto step2 = login_step2(
+        h, pending, recovery ? mfa.codes[0] : HardenedHarness::totp_next(mfa.secret));
+    CHECK(step2->status == 200);
+    CHECK(step2->get_header_value("Set-Cookie").find("yuzu_session=") != std::string::npos);
+
+    // The extra lane was released. With it taken and the ordinary lanes free, the reserved
+    // source falls back to them.
+    held.clear();
+    auto one = h.auth_routes->pbkdf2_budget().try_acquire(Pbkdf2Class::kReserved);
+    auto two = h.auth_routes->pbkdf2_budget().try_acquire(Pbkdf2Class::kReserved);
+    REQUIRE(one.ok());
+    REQUIRE(two.ok());
+    auto fallback = h.sink.Post(
+        "/login", form({{"username", "admin"}, {"password", "adminpassword1"}}), kFormCt);
+    REQUIRE(fallback);
+    CHECK(fallback->status == 202);
 }
 
 // T1 (and T7: both code shapes)

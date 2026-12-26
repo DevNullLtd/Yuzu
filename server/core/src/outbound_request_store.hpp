@@ -22,6 +22,12 @@
 /// answer there means "fenced out or stale", never an error. The `attempt` table holds one row per
 /// send intent and is written by the sender only.
 ///
+/// Dropping a payload: the retention pass (outbound_request_retention.hpp) empties `variables` of
+/// an ended request and sets `payload_dropped_at` (migration 4), leaving every other column, the
+/// `updated_at` included, as it was. A database CHECK lets `payload_dropped_at` be set only in an
+/// ended state, so a request whose payload is gone can never be `pending`, `retry_wait` or
+/// `sending`, and the sender can never claim it. The store has no write that drops a payload.
+///
 /// Deleting a request: a row trigger (`request_keep_tombstone`, BEFORE DELETE, one row at a time)
 /// copies the caller key, payload digest, request id, final state, outcome, reason and vendor
 /// reference of a keyed request in a terminal state into `dedup_tombstone`, in the same statement
@@ -39,6 +45,7 @@
 #include <chrono>
 #include <expected>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -60,15 +67,42 @@ namespace yuzu::server::outbound {
 /// the epoch of the database's clock: the last change (`updated_at`, authored by the database) of
 /// a row that has ended and owes no audit row, and NULL for every other row, so a request that has
 /// not ended, or whose audit row is still owed, is never selected, counted or deleted by the
-/// retention pass. The pass takes it as the guarded delete's timestamp; migration 3 builds the
-/// `request_prune_idx` partial index from the same text, so the index serves the pass's probe.
-/// The text is part of migration 3, whose hash the migration runner records: a later change (for
-/// example a rule for a blocking `dead` head) needs a new migration that recreates the index and
-/// leaves migration 3's text as it was applied.
+/// retention pass. The pass takes it as the guarded delete's timestamp. Migration 3 holds a frozen
+/// copy of this text and builds the `request_prune_idx` partial index from that copy, so the
+/// index serves the pass's probe. The copy is part of migration 3, whose hash the migration runner
+/// records: a later change to this text (for example a rule for a blocking `dead` head) needs a
+/// new migration that recreates the index, and leaves migration 3's text as it was applied. A
+/// test holds the copy equal to this text until such a change: the planner uses the index for a
+/// range on this expression only when the two expressions are equal.
 inline constexpr const char* kPrunableAtSql =
     "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
     "AND NOT audit_owed AND NOT submit_audit_owed "
     "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+
+/// The payload-drop timestamp of a `request` row, in the same form as kPrunableAtSql: the last
+/// change (`updated_at`) of a request that has ended and whose variables are still held
+/// (`payload_dropped_at` is NULL), and NULL for every other row. A request that has not ended is
+/// never selected, and a request whose payload was dropped is not selected again, so the drop
+/// pass ends. An owed audit row does not hold a payload back: the audit rows carry no variable
+/// values, and the row itself still waits for its flag in kPrunableAtSql. The pass takes it as the
+/// guarded update's timestamp; migration 4 holds a frozen copy of this text and builds the
+/// `request_payload_drop_idx` partial index from that copy. As for kPrunableAtSql, a later change
+/// needs a new migration that recreates the index.
+inline constexpr const char* kPayloadDroppableAtSql =
+    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "AND payload_dropped_at IS NULL "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+
+/// The count behind the gauge yuzu_server_outbound_retention_payloads_overdue: ended requests whose
+/// variables are still held (kPayloadDroppableAtSql is not NULL), not already empty, and that ended
+/// more than `$1` milliseconds ago (the caller binds kPayloadOverdueAfterMs). The two tests on the
+/// expression are the same text as migration 4's index predicate and a range on it, which is built to
+/// let the planner use `request_payload_drop_idx` and read only the rows past the threshold; the
+/// test on the length of `variables` is a filter on those rows. A test asserts only that the
+/// index is usable for this statement (its name appears in the plan with sequential scans
+/// disabled, on a small table); the plan on a large table is design, not observed. One bigint
+/// comes back.
+[[nodiscard]] std::string payload_overdue_count_sql();
 
 class OutboundRequestStore {
 public:
@@ -100,12 +134,20 @@ public:
     [[nodiscard]] Result<EnqueueOutcome> enqueue(const NewRequest& request);
 
     /// The request with `id` (a uuid), or NotFound. `with_variables` also reads the canonical
-    /// variable bytes, which can hold Personal-class values.
+    /// variable bytes, which can hold Personal-class values; they are empty once the request's
+    /// payload has been dropped.
     [[nodiscard]] Result<RequestRecord> get(std::string_view id, bool with_variables = false) const;
     /// Up to `limit` (at most kMaxRequestPage) requests in `state`, oldest first. Never variables.
     [[nodiscard]] Result<std::vector<RequestRecord>> list_by_state(RequestState state,
                                                                    std::size_t limit) const;
     [[nodiscard]] Result<QueueCounts> count_queue() const;
+    /// Read-only: the queued requests (pending, sending, retry_wait, needs_resolution) counted per
+    /// connection and state, in one statement, ordered by connection id. A connection with no
+    /// queued request has no row. Takes no lock and writes nothing; the answer is a snapshot that
+    /// can be out of date by the time the caller reads it. Unavailable when the store is closed or
+    /// the pool waited past its bound; DbError when the statement failed or an answer is not a
+    /// state and a whole count (a count is never guessed).
+    [[nodiscard]] Result<std::vector<ConnectionQueueCounts>> count_by_connection() const;
 
     /// Up to `limit` (clamped to 1..kMaxListPage) requests, newest first on (created_at_ms, id),
     /// that match `filter`, after `after` when given. Never variables. The rows and the cursor
@@ -154,9 +196,13 @@ public:
     /// per connection is ever `sending`: the claim takes a short transaction under a claim lock
     /// (Busy when that wait or a statement passes its bound). A `sending` row whose claim has
     /// expired still counts, because its sender may still be sending: the connection is used
-    /// again only after `reclaim_expired` has resolved it.
+    /// again only after `reclaim_expired` has resolved it. A request of a connection id in
+    /// `excluded_connections` is never claimed, so it keeps its `attempt_no` and its place; an
+    /// empty set excludes nothing. The caller names the connections it is holding work back for;
+    /// the store applies no policy of its own to them.
     [[nodiscard]] Result<std::optional<RequestRecord>>
-    claim_next(const LeaderFence& fence, std::chrono::seconds ttl = kClaimTtl);
+    claim_next(const LeaderFence& fence, std::chrono::seconds ttl = kClaimTtl,
+               std::span<const std::int64_t> excluded_connections = {});
     /// Makes the send intent durable: inserts the `attempt` row of this claim. true means the row
     /// was inserted and the send may follow; false means the token is not current, the claim has
     /// expired or the fence is lost, so nothing may be sent. This insert is the authoritative
@@ -198,11 +244,18 @@ public:
     [[nodiscard]] Result<AuditOwedPage> list_audit_owed(std::size_t limit,
                                                         std::chrono::seconds min_age) const;
 
-    /// Re-reads the queue counts and sets the depth and byte gauges, then the resolution gauges
-    /// (refresh_resolution_gauges). The store does this itself after the writes that change a
-    /// request's state; the retention pass calls it after it has deleted rows, because the gauges
-    /// of the ended states fall then. Does nothing without metrics, and keeps the old values when
-    /// the read fails.
+    /// Re-reads the queue counts and sets the depth gauges of all nine states and the byte gauge,
+    /// sets the resolution gauges (refresh_resolution_gauges), and sets the overdue-payload gauge
+    /// yuzu_server_outbound_retention_payloads_overdue (ended requests that still hold their
+    /// variables more than kPayloadOverdueAfter after they ended; each read is separate, and a
+    /// read that fails leaves its own gauge as it was: a store that is not open or a pool that
+    /// times out counts the read-degrade counter and logs nothing, and a query error counts it and
+    /// logs a line: a warning for the overdue read, an error for the others). The periodic refresh
+    /// (refresh_liveness_gauges) and the retention pass call it, the pass after it has deleted
+    /// rows, because the gauges of the ended states fall then. The writes of this store do not:
+    /// they refresh only the queued states (see refresh_queued_gauges), so the gauge of an ended
+    /// state follows an event at the next periodic refresh, not at once. Does nothing without
+    /// metrics, and keeps the old values when the read fails.
     void refresh_depth_gauges() const;
 
     // --- operator actions (PR 1.9). Each is ONE guarded UPDATE; every timestamp is the database's
@@ -256,10 +309,29 @@ public:
     void refresh_liveness_gauges() const;
 
 private:
+    /// What the store's own writes call after a state change: re-reads only the four queued states
+    /// (pending, sending, retry_wait, needs_resolution; the states that count toward the queue
+    /// cap), sets their depth gauges and the byte gauge, then the resolution gauges. The gauges of
+    /// the five ended states are left as they were, so a write never counts the ended rows, which
+    /// are many once they are kept for months. Does nothing without metrics, and keeps the old
+    /// values when the read fails.
+    void refresh_queued_gauges() const;
+
+    /// The per-state counts behind count_queue and refresh_queued_gauges: every state, or, when
+    /// `queued_only`, only the queued states (the ended states then read as 0).
+    [[nodiscard]] Result<QueueCounts> read_counts(bool queued_only) const;
+
     /// Sets the oldest-due-age gauge. Only `pending` and `retry_wait` requests whose
-    /// next_attempt_at has passed and whose expires_at has not count: a held connection's or a
-    /// paused connection's requests are dated in the future, and an expired one is not work.
+    /// next_attempt_at has passed and whose expires_at has not count: a paused connection's
+    /// requests and a request given back after a throttle or a refused credential are dated in
+    /// the future, and an expired one is not work. The queued requests of a connection held by a
+    /// quota group hold keep their due time and are counted.
     void refresh_due_gauge() const;
+
+    /// Sets yuzu_server_outbound_retention_payloads_overdue from payload_overdue_count_sql. A read
+    /// that fails keeps the old value. Called by refresh_depth_gauges only: the writes of this
+    /// store do not count the ended rows. No-op without set_metrics.
+    void refresh_payload_overdue_gauge() const;
 
     pg::PgPool& pool_;
     yuzu::MetricsRegistry* metrics_{nullptr};
