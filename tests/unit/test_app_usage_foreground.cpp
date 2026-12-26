@@ -360,6 +360,26 @@ TEST_CASE("foreground: a row is one line of three fields, whatever the name hold
     }
 }
 
+TEST_CASE("foreground: the daemon's list of reasons is the plugin's", "[app_usage][foreground]") {
+    REQUIRE(standing::kForegroundReasons.size() == kUnobservedCount);
+    for (std::size_t i = 0; i < kUnobservedCount; ++i)
+        CHECK(standing::kForegroundReasons[i] == kUnobservedNames[i]);
+}
+
+TEST_CASE("foreground: the daemon refuses a row kind or subject the collector never writes",
+          "[app_usage][foreground]") {
+    const auto taken = [](std::string_view row) {
+        standing::StagedSlice staged;
+        standing::stage_frame(staged, standing::wire::sanitize_row(row), "app_usage.foreground");
+        return !staged.poisoned;
+    };
+    CHECK(taken("foreground|notepad.exe|1000"));
+    CHECK(taken("unobserved|secure_desktop|1000"));
+    CHECK_FALSE(taken("keystrokes|notepad.exe|1000"));
+    CHECK_FALSE(taken("unobserved|made_up|1000"));
+    CHECK_FALSE(taken("foreground|c:/users/a/notepad.exe|1000"));
+}
+
 TEST_CASE("foreground: the slice clock", "[app_usage][foreground]") {
     constexpr std::int64_t kEndSeconds = 1'800'000'300;
     constexpr std::int64_t kEndMs = kEndSeconds * 1000;
@@ -394,7 +414,8 @@ TEST_CASE("foreground: a full slice passes the daemon's checks", "[app_usage][fo
 
     standing::StagedSlice staged;
     for (const auto& total : totals)
-        standing::stage_frame(staged, standing::wire::sanitize_row(slice_row(total.subject, total.ms)));
+        standing::stage_frame(staged, standing::wire::sanitize_row(slice_row(total.subject, total.ms)),
+                              "app_usage.foreground");
     CHECK_FALSE(staged.poisoned);
     CHECK(staged.rows.size() == 62);
     CHECK(staged.total_ms == 300'000);

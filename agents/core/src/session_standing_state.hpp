@@ -126,12 +126,30 @@ struct StagedSlice {
     bool poisoned{false};
 };
 
+/// The row grammar of a collector the host knows by name, so the daemon refuses a row kind or a
+/// subject the collector never writes instead of storing what a helper sends. A collector with no
+/// entry is bounded only by parse_slice_row. The reasons are `unobserved` subjects of
+/// `app_usage.foreground`; tests/unit/test_app_usage_foreground.cpp pins this list to the plugin's.
+inline constexpr std::array<std::string_view, 6> kForegroundReasons{
+    "no_foreground_window", "secure_desktop",           "access_denied",
+    "process_gone",         "immersive_host_unresolved", "subject_cap"};
+
+[[nodiscard]] inline bool row_allowed_for(std::string_view collector, const SliceRow& row) {
+    if (collector != "app_usage.foreground")
+        return true;
+    if (row.key == "unobserved")
+        return std::ranges::find(kForegroundReasons, row.subject) != kForegroundReasons.end();
+    // An application is its executable's name: never a path.
+    return row.key == "foreground" && row.subject.find('/') == std::string::npos;
+}
+
 /// Take one frame's rows (wire::sanitize_row of the frame). wire::sanitize_row returns the lines
 /// the server would read and a count of the ones it refused, so a frame is taken only when it
 /// reduced to exactly ONE line with nothing dropped: an embedded newline (two lines), a dropped line
 /// (a reserved key behind a newline), an empty frame or an oversize one all poison the slice BEFORE
 /// any surviving line is looked at.
-inline void stage_frame(StagedSlice& slice, const wire::SanitizedRows& frame) {
+inline void stage_frame(StagedSlice& slice, const wire::SanitizedRows& frame,
+                        std::string_view collector = {}) {
     if (slice.poisoned)
         return;
     if (frame.dropped != 0 || frame.lines.size() != 1 || slice.rows.size() >= kMaxSliceRows) {
@@ -139,7 +157,7 @@ inline void stage_frame(StagedSlice& slice, const wire::SanitizedRows& frame) {
         return;
     }
     auto row = parse_slice_row(frame.lines.front());
-    if (!row || slice.total_ms + row->ms > kSliceCeilingMs) {
+    if (!row || !row_allowed_for(collector, *row) || slice.total_ms + row->ms > kSliceCeilingMs) {
         slice.poisoned = true;
         return;
     }

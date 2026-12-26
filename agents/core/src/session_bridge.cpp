@@ -1415,7 +1415,7 @@ bool SessionBridge::Impl::stream_row(const Channel& channel, std::uint32_t id,
     if (const auto live = standing_live.find({&channel, id}); live != standing_live.end()) {
         // One frame is one row of the slice. A frame the stager refuses poisons the whole slice,
         // which is then refused at its end; every frame that is not taken counts against the helper.
-        standing::stage_frame(live->second.staged, wire::sanitize_row(text));
+        standing::stage_frame(live->second.staged, wire::sanitize_row(text), live->second.key.collector);
         if (!live->second.staged.poisoned)
             return true;
         count(BridgeEvent::row_dropped);
