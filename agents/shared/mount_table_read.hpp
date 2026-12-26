@@ -132,11 +132,18 @@ struct KeptMounts {
 [[nodiscard]] inline bool keep_mounts(KeptMounts& kept, shared::MountTable batch, const MountKeep& keep,
                                       std::size_t max_kept) {
     kept.table.malformed += batch.malformed;
+    // A covered entry gives the option bytes it holds back to the budget.
+    const auto release = [&kept](const shared::MountEntry& gone) {
+        if (gone.fstype == "overlay" && gone.mount_point != "/")
+            kept.overlay_bytes -= gone.super_options.size();
+    };
     for (auto& e : batch.entries) {
+        const auto it = kept.at.find(e.mount_point);
         if (keep && !keep(e)) {
             // A later mount the rule refuses still covers the earlier one at its mount point: drop what it shadows.
-            if (const auto it = kept.at.find(e.mount_point); it != kept.at.end()) {
+            if (it != kept.at.end()) {
                 const std::size_t gone = it->second;
+                release(kept.table.entries[gone]);
                 kept.table.entries.erase(kept.table.entries.begin() + static_cast<std::ptrdiff_t>(gone));
                 kept.at.erase(it);
                 for (auto& [point, index] : kept.at)
@@ -147,13 +154,16 @@ struct KeptMounts {
         }
         // A kept table holds no options but overlays' (the rule of a container's root filesystem reads its layers and
         // those of the overlays they rest on, shared::overlay_backing): the root overlay's always, any other's while
-        // the table's total is within kMaxOverlayOptionBytes. The strict rule reads them as parsed.
+        // the table's total is within kMaxOverlayOptionBytes (a covered overlay's
+        // bytes are returned to it). The strict rule reads them as parsed.
         const bool overlay = e.fstype == "overlay";
+        if (it != kept.at.end())
+            release(kept.table.entries[it->second]);
         if (overlay && e.mount_point != "/" && kept.overlay_bytes + e.super_options.size() <= kMaxOverlayOptionBytes)
             kept.overlay_bytes += e.super_options.size();
         else if (!overlay || e.mount_point != "/")
             std::string().swap(e.super_options);
-        if (const auto it = kept.at.find(e.mount_point); it != kept.at.end()) {
+        if (it != kept.at.end()) {
             kept.table.entries[it->second] = std::move(e);
             continue;
         }

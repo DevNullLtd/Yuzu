@@ -213,6 +213,43 @@ TEST_CASE("keep_mounts: overlay options past the table's byte budget are dropped
     CHECK(kept.table.entries[2].super_options.size() == 100'000);
 }
 
+TEST_CASE("keep_mounts: a covered overlay returns its option bytes to the budget, replaced or removed",
+          "[mount_table_read]") {
+    const auto overlay = [](const std::string& point, std::size_t bytes) {
+        MountEntry e = mount(point, "overlay");
+        e.super_options = std::string(bytes, 'x');
+        return e;
+    };
+    const MountKeep not_tmpfs = [](const MountEntry& e) { return e.fstype != "tmpfs"; };
+    KeptMounts kept;
+    MountTable t;
+    t.entries = {overlay("/a", 100), overlay("/b", 30), overlay("/", 500)};
+    REQUIRE(keep_mounts(kept, std::move(t), not_tmpfs, 8));
+    CHECK(kept.overlay_bytes == 130); // the root overlay's are not counted
+
+    MountTable replace;
+    replace.entries = {overlay("/a", 7), mount("/", "ext4")};
+    REQUIRE(keep_mounts(kept, std::move(replace), not_tmpfs, 8));
+    CHECK(kept.overlay_bytes == 37);
+
+    MountTable erase; // an entry the rule refuses covers the overlay
+    erase.entries = {mount("/a", "tmpfs")};
+    REQUIRE(keep_mounts(kept, std::move(erase), not_tmpfs, 8));
+    CHECK(kept.overlay_bytes == 30);
+}
+
+TEST_CASE("keep_mounts: an overlay at the full option budget is covered and a later overlay keeps its options",
+          "[mount_table_read]") {
+    KeptMounts kept;
+    MountTable t;
+    t.entries = {mount("/a", "overlay"), mount("/a", "ext4"), mount("/b", "overlay")};
+    t.entries[0].super_options = std::string(kMaxOverlayOptionBytes, 'x');
+    t.entries[2].super_options = "rw,lowerdir=/x";
+    REQUIRE(keep_mounts(kept, std::move(t), {}, 4));
+    REQUIRE(kept.table.entries.size() == 2);
+    CHECK(kept.table.entries[1].super_options == "rw,lowerdir=/x");
+}
+
 // ---- the strict stream reader ----
 
 TEST_CASE("read_strict_network_mounts_stream: an overlay listed in an earlier chunk than its NFS backing mount is reported",
