@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -2387,30 +2388,40 @@ bool reactivate(ScimStore* scim_store, ApiTokenStore* token_store, auth::AuthMan
 /// the pre-check heal can deactivate an account a concurrent request has just mapped (g11-1). Each
 /// undo re-reads the mapping first, which narrows those windows and cannot close them, because the
 /// read, the undo and the winner's mapping write are separate store calls. Holding this lock from
-/// step 1 to the response makes the sequence atomic against another create for the same userName
-/// in this process.
+/// step 1 until the handler returns makes the sequence atomic against another create for the same
+/// userName in this process.
 ///
 /// SCOPE: one process. Replicas sharing a database are not serialised by it; the unique constraint
 /// on the mapping and the guarded undo remain their only arbiter (ledger g12-1). PATCH, PUT and
 /// DELETE act on an existing mapping by scim_id and do not take it.
 ///
-/// A fixed stripe array bounds memory; two userNames sharing a stripe wait for each other, which
-/// costs latency only. A request locks exactly one stripe and never takes another lock while
-/// holding it, so the stripes cannot deadlock.
+/// BOUND: the wait is `kWait`. A holder parked behind a slow store (or an IdP retry storm for one
+/// userName) would otherwise pin one httplib worker per queued request with no limit, and the pool
+/// is shared with REST and SSE; a request that cannot take the stripe in time is answered 503 with
+/// nothing changed (`acquired()` is false). A fixed stripe array bounds memory; two userNames that
+/// share a stripe wait for each other, so the bound is also what limits that cross-user stall.
+///
+/// ORDER: the stripe is the outermost lock and is taken only here, before any pool lease, store
+/// lock or `kRecomputeMu`; no code that holds one of those waits for a stripe, and a request takes
+/// no second stripe, so the stripes cannot deadlock. Never take a stripe while holding another lock.
 class UserNameCreateLock {
 public:
+    static constexpr std::chrono::seconds kWait{5};
+
     explicit UserNameCreateLock(const std::string& username)
-        : guard_(stripe_for(username)) {}
+        : lock_(stripe_for(username), kWait) {}
     UserNameCreateLock(const UserNameCreateLock&) = delete;
     UserNameCreateLock& operator=(const UserNameCreateLock&) = delete;
 
+    [[nodiscard]] bool acquired() const noexcept { return lock_.owns_lock(); }
+
 private:
     static constexpr std::size_t kStripes = 64;
-    static std::mutex& stripe_for(const std::string& username) {
-        static std::array<std::mutex, kStripes> stripes;
+    static std::timed_mutex& stripe_for(const std::string& username) {
+        static std::array<std::timed_mutex, kStripes> stripes;
         return stripes[std::hash<std::string>{}(username) % kStripes];
     }
-    std::lock_guard<std::mutex> guard_;
+    std::unique_lock<std::timed_mutex> lock_;
 };
 
 } // namespace
@@ -2502,9 +2513,21 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             return;
         }
 
-        // One create at a time per userName on this process: step 1 through the response is
-        // atomic against another create for the same userName (ledger g11-1, g9-1, g10-6).
+        // One create at a time per userName on this process: step 1 until the handler returns
+        // is atomic against another create for the same userName (ledger g11-1, g9-1, g10-6). A
+        // wait past `kWait` answers 503 with nothing changed; the IdP retries.
         const UserNameCreateLock create_lock(input.user_name);
+        if (!create_lock.acquired()) {
+            spdlog::warn("SCIM: create for '{}' waited over {} s for the userName lock",
+                         ::yuzu::log_key_token(input.user_name),
+                         UserNameCreateLock::kWait.count());
+            send_scim_unavailable(res, "temporarily unable to provision (another create for this "
+                                       "userName is still running); retry");
+            audit(auth_mgr, audit_store, req, "scim.user.provisioned", "failure", input.user_name,
+                  "create serialisation timeout; nothing changed");
+            record_request(auth_mgr, "create", 503);
+            return;
+        }
 
         // Step 1 (unchanged): a LIVE scim_resource row means this identity
         // is provisioned RIGHT NOW — a re-POST for an already-provisioned

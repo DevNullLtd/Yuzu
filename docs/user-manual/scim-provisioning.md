@@ -710,7 +710,7 @@ outage-proof:
   described under #4068 above (it does run the provenance check).
 
 These gaps are tracked in #6837 and #6838 (list pagination in #2481, a concurrent revive
-race in #6946).
+race across replicas that share a database, #6946).
 
 **Known limits of the Group role recompute.** These are real gaps, tracked in
 #5673. Until then they are documented rather than engineered
@@ -962,13 +962,17 @@ and now also carry `Retry-After: 2`.
 | Account already deactivated but the SCIM mirror still reads active (#5214), after a `PATCH`/`PUT` or a `POST /Users` with `active:false` whose mirror write failed. Not covered. | `404`, plus the ADR-2001 D1 escalation, on every retry | none | `scim.user.provenance_denied` and the escalation | `yuzu_scim_provenance_denied_total` | Operator action; see "What this does not cover" above. |
 
 Also not covered: Yuzu runs no reconciliation sweep (#6838), and a concurrent revive race
-(#6946).
+across replicas that share a database (#6946).
 
 A server process handles `POST /Users` requests for one `userName` one at a time, so two
 concurrent creates or revives of the same user cannot interleave their checks, undo and mapping
 write. Replicas that share a database are not serialised against each other: there the unique
 constraint on the mapping and the guarded undo decide, and a create that loses the race can leave
 the winner's account mapped but inactive until a `PATCH` or `PUT` sets `active:true`.
+A request that cannot take its `userName`'s turn within 5 seconds, because an earlier create for
+that `userName` (or one for another `userName` that shares its lock) is still running, answers
+`503` with `Retry-After: 2` and changes nothing; the IdP retries. The audit row is
+`scim.user.provisioned`, `failure`, detail `create serialisation timeout; nothing changed`.
 
 ### During a database outage
 

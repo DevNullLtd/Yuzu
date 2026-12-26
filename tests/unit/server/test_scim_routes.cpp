@@ -7223,6 +7223,7 @@ TEST_CASE("ScimRoutes: concurrent creates for one userName are handled one at a 
 
     std::unique_ptr<httplib::Response> first;
     std::unique_ptr<httplib::Response> second;
+    std::atomic<bool> second_done{false};
     {
         // The first request revives the account and parks inside the mapping write (an
         // uncommitted holder of its externalId). The second names the same userName. Handled
@@ -7235,9 +7236,15 @@ TEST_CASE("ScimRoutes: concurrent creates for one userName are handled one at a 
             first = f.post("/scim/v2/Users", {{"userName", "lena"}, {"externalId", "ext-serial"}});
         });
         REQUIRE(gate.wait_until_contended());
-        workers.add([&] { second = f.post("/scim/v2/Users", {{"userName", "lena"}}); });
+        workers.add([&] {
+            second = f.post("/scim/v2/Users", {{"userName", "lena"}});
+            second_done.store(true);
+        });
         // Give the second request time to reach the lock (or, without it, the mapping check).
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        // Still waiting for its turn while the first is parked. A late second thread cannot
+        // finish early, so this holds on a loaded box; only a lock regression fails it.
+        CHECK_FALSE(second_done.load());
         gate.rollback();
         workers.join_all();
     }
@@ -7263,6 +7270,47 @@ TEST_CASE("ScimRoutes: concurrent creates for one userName are handled one at a 
     CHECK(total == 1);
     REQUIRE_FALSE(page.empty());
     CHECK(page.front().active);
+}
+
+TEST_CASE("ScimRoutes: a create that waits too long for its userName's turn answers 503 and "
+          "changes nothing",
+          "[pg][scim][routes][revive][race]") {
+    Fixture f;
+    auto created = json::parse(f.post("/scim/v2/Users", {{"userName", "mara"}})->body);
+    REQUIRE(f.del("/scim/v2/Users/" + created["id"].get<std::string>())->status == 204);
+    REQUIRE_FALSE(f.auth_mgr.get_user_role("mara").has_value()); // a tombstone
+
+    std::unique_ptr<httplib::Response> first;
+    std::unique_ptr<httplib::Response> second;
+    {
+        // The first request holds the userName's turn while it is parked in the mapping write.
+        // The second outwaits the bound and is refused before it touches any state.
+        yuzu::test::UncommittedScimRowGate gate(f.auth_db.pool(), "ext-timeout");
+        yuzu::test::Workers workers([&] { gate.rollback(); });
+        workers.add([&] {
+            first = f.post("/scim/v2/Users", {{"userName", "mara"}, {"externalId", "ext-timeout"}});
+        });
+        REQUIRE(gate.wait_until_contended());
+        workers.add([&] { second = f.post("/scim/v2/Users", {{"userName", "mara"}}); });
+        std::this_thread::sleep_for(std::chrono::seconds(6));
+        gate.rollback();
+        workers.join_all();
+    }
+    REQUIRE(first);
+    REQUIRE(second);
+    CHECK(second->status == 503);
+    CHECK(second->get_header_value("Retry-After") == "2");
+    int failure_rows = 0;
+    for (const auto& row : audit_rows(f, "scim.user.provisioned", "mara")) {
+        if (row.result != "failure")
+            continue;
+        ++failure_rows;
+        CHECK(row.detail == "create serialisation timeout; nothing changed");
+    }
+    CHECK(failure_rows == 1);
+    // The first request was not disturbed: it maps an active account.
+    CHECK(first->status == 201);
+    REQUIRE(f.auth_mgr.get_user_role("mara").has_value());
 }
 
 TEST_CASE("ScimRoutes: the externalId pre-check deactivates an account left active with no mapping",
