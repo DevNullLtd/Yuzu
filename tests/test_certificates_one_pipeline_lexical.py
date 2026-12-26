@@ -6,7 +6,10 @@ coverage model (agents/shared/cert_coverage.hpp), one trailer builder (agents/sh
 status-only source constructor. A second copy of any of them lets the four answers differ, so
 this gate pins, over the C++ files under agents/ (comments removed, strings kept, a name built at run time or
 reached by indirection is not caught):
-  1. no run_protocols_slice, ProtoCursor, protocols_trailer_row or `cp1` cursor prefix spelling exists under agents/;
+  1. no run_protocols_slice, ProtoCursor, protocols_trailer_row or `cp1` cursor prefix spelling exists under agents/, and
+     no name of a reader that is not one of the pipeline's (list_certs_*, details_cert_*, delete_cert_*, CertRecord,
+     enumerate_store, read_linux_cert_record, delete_matching_cert, certificates_linux_store, parse_pem_block_macos,
+     read_keychain_secitem);
   2. each of `is_gap`, `trailer_row` and `status_source` has exactly one definition in the certificate sources
      (agents/plugins/certificates/src and agents/shared/cert_*.hpp);
   3. every token of the closed reason table (kReasons in cert_coverage.hpp) has an emit site: a quoted spelling or a
@@ -21,9 +24,14 @@ reached by indirection is not caught):
      `Reason x[] = {...}` list, `ended_in(s, "tok")`, `.partial("tok")` / `.note("tok")`, `.reason = "tok"`, and a
      ternary of two literals after a `CoverageState::x,`); a literal reaching a Reason parameter in any other shape, or
      a token built at run time, is not seen (a run-time token goes through reason_from, which refuses an unknown one).
+  5. `delete` has ONE act per place: `CertDeleteCertificateFromStore(` is called once, in agents/core/src/win_cert_store_delete.cpp
+     and nowhere else; the argv literal `"delete-certificate"` appears once under agents/plugins/certificates; `unlink_at(` is
+     called once under the plugin's src, in certificates_delete.hpp; certificates_delete.hpp never names `discover_carry`
+     (it resolves an occurrence live, never from a carried walker); and the plugin's actions() lists exactly discover,
+     protocols, scan, walk and delete.
 A definition is a function named so whose parameter list is followed by a body.
-The self-test plants each forbidden spelling, each second definition and a table token with no emit site and
-requires each be named.
+The self-test plants each forbidden spelling, each second definition, each second act and a table token with no emit site
+and requires each be named.
 """
 import pathlib
 import re
@@ -45,6 +53,13 @@ FORBIDDEN = [
     (re.compile(r"\bprotocols_trailer_row\b"), "protocols_trailer_row: one trailer builder, trailer_row"),
     (re.compile(r"\bcp1\b"), "the cp1 cursor prefix: protocols' cursor is the driver's"),
 ]
+# names with no place in the pipeline: a store is read by the driver's legs only, and removed by `delete`'s one act
+for _os in ("win", "linux", "macos"):
+    for _stem in ("list_certs", "details_cert", "delete_cert"):
+        FORBIDDEN.append((re.compile(rf"\b{_stem}_{_os}\b"), f"{_stem}_{_os}: a store is read by the driver's legs and removed by delete's one act"))
+for _name in ("CertRecord", "enumerate_store", "read_linux_cert_record", "delete_matching_cert", "certificates_linux_store",
+              "parse_pem_block_macos", "read_keychain_secitem"):
+    FORBIDDEN.append((re.compile(rf"\b{_name}\b"), f"{_name}: a store is read by the driver's legs and removed by delete's one act"))
 
 # the names that have one definition each
 ONE_DEFINITION = ["is_gap", "trailer_row", "status_source", "run_action_contained"]
@@ -91,6 +106,60 @@ def check(files: list[pathlib.Path], cert_files: list[pathlib.Path], read=lambda
         total = sum(_definitions(lexh.lex(read(p)), name) for p in cert_files)
         if total != 1:
             errs.append(f"{name} has {total} definitions in the certificate sources, expected exactly 1")
+    return errs
+
+
+CERT_SRC = "agents/plugins/certificates/src"
+CERT_DIR = "agents/plugins/certificates/"
+STORE_DELETE_TU = "agents/core/src/win_cert_store_delete.cpp"
+DELETE_HEADER = f"{CERT_SRC}/certificates_delete.hpp"
+PLUGIN_TU = f"{CERT_SRC}/certificates_plugin.cpp"
+ACTIONS = ["delete", "discover", "protocols", "scan", "walk"]
+_STORE_CALL = re.compile(r"\bCertDeleteCertificateFromStore\s*\(")
+_ARGV_LITERAL = re.compile(r'"delete-certificate"')
+_UNLINK_CALL = re.compile(r"\bunlink_at\s*\(")
+_CARRY = re.compile(r"\bdiscover_carry\b")
+_ACTION_LIST = re.compile(r"\bacts\[\]\s*=\s*\{([^}]*)\}")
+_DELETE_WORDS = ("CertDeleteCertificateFromStore", "delete-certificate", "unlink_at", "discover_carry", "acts[]")
+
+
+def delete_errors(files: list[pathlib.Path], read=lambda p: p.read_text(errors="replace")) -> list[str]:
+    """The `delete` action's one act per place and its action list (check 5). Only a file that spells one of the names is
+    lexed; `files` is every C++ file under agents/."""
+    errs: list[str] = []
+    store = argv = unlink = 0
+    actions: list[str] | None = None
+    for path in files:
+        raw = read(path)
+        if not any(word in raw for word in _DELETE_WORDS):
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        text = lexh.lex(raw)
+        calls = len(_STORE_CALL.findall(text))
+        if calls and rel == STORE_DELETE_TU:
+            store += calls
+        elif calls:
+            errs.append(f"{rel}: CertDeleteCertificateFromStore is called only in {STORE_DELETE_TU}")
+        if rel.startswith(CERT_DIR):
+            argv += len(_ARGV_LITERAL.findall(text))
+        if rel.startswith(CERT_SRC + "/"):
+            calls = len(_UNLINK_CALL.findall(text))
+            if calls and rel == DELETE_HEADER:
+                unlink += calls
+            elif calls:
+                errs.append(f"{rel}: unlink_at( is called only in certificates_delete.hpp (delete's one act of a file)")
+        if rel == DELETE_HEADER and _CARRY.search(text):
+            errs.append(f"{rel}: delete names discover_carry: an occurrence is resolved live, never from a carried walker")
+        if rel == PLUGIN_TU:
+            found = _ACTION_LIST.search(text)
+            actions = sorted(re.findall(r'"(\w+)"', found.group(1))) if found else []
+    for what, count, where in (("CertDeleteCertificateFromStore( call", store, STORE_DELETE_TU),
+                               ('"delete-certificate" argv literal', argv, CERT_DIR),
+                               ("unlink_at( call", unlink, DELETE_HEADER)):
+        if count != 1:
+            errs.append(f"{count} {what}s under {where}, expected exactly 1")
+    if actions != ACTIONS:
+        errs.append(f"{PLUGIN_TU}: actions() lists {actions}, expected exactly {ACTIONS}")
     return errs
 
 
@@ -158,7 +227,7 @@ def scan() -> list[str]:
     texts = {p.name: lexh.lex(p.read_text(errors="replace")) for p in _cert_sources()}
     plan = lexh.lex(PLAN_REASONS.read_text(errors="replace"))
     tests = {p.name: lexh.lex(p.read_text(errors="replace")) for p in sorted((ROOT / "tests/unit").glob("test_cert*.cpp"))}
-    return (check(_paths([AGENTS]), _cert_sources()) + unemitted_reasons(texts, plan)
+    return (check(_paths([AGENTS]), _cert_sources()) + delete_errors(_paths([AGENTS])) + unemitted_reasons(texts, plan)
             + unlisted_reasons({**texts, **tests}, texts["cert_coverage.hpp"]))
 
 
@@ -221,6 +290,51 @@ def self_check() -> list[str]:
             errs.append(f"self-check: did not name an unlisted token in {shape!r}: {got}")
     if unlisted_reasons({"user.hpp": lexh.lex('// Reason{"bogus_token"}\nint x;\n')}, table):
         errs.append("self-check: named a token in a comment")
+    errs += _delete_self_check()
+    return errs
+
+
+def _delete_self_check() -> list[str]:
+    """Each planted second act, each name in the wrong place and each wrong action list is named; the clean tree is not."""
+    errs: list[str] = []
+    def at(rel: str) -> pathlib.Path:
+        return ROOT / rel
+    clean = {
+        at(STORE_DELETE_TU): "void f() { CertDeleteCertificateFromStore(c); }\n",
+        at(PLUGIN_TU): 'static const char* acts[] = {"discover", "protocols", "scan", "walk", "delete", nullptr};\n'
+                       'void g() { run({"/usr/bin/security", "delete-certificate", "-Z"}); }\n',
+        at(DELETE_HEADER): "void h() { cfs::unlink_at(d, n, k, s); }\n",
+        at(f"{CERT_SRC}/certificates_scan.hpp"): "int ok();\n",
+    }
+    def run(files: dict[pathlib.Path, str]) -> list[str]:
+        return delete_errors(sorted(files), lambda p: files[p])
+    if run(clean):
+        errs.append(f"self-check: flagged the clean delete tree: {run(clean)}")
+    def plant(rel: str, extra: str, expect: str) -> None:
+        files = dict(clean)
+        files[at(rel)] = files.get(at(rel), "") + extra
+        if not any(expect in e for e in run(files)):
+            errs.append(f"self-check: did not name {extra.strip()!r} planted in {rel}: {expect!r}")
+    plant("agents/shared/other.hpp", "void x() { CertDeleteCertificateFromStore(c); }\n", "is called only in")
+    plant(STORE_DELETE_TU, "void y() { CertDeleteCertificateFromStore(c); }\n", "2 CertDeleteCertificateFromStore( calls")
+    plant(f"{CERT_SRC}/certificates_scan.hpp", 'auto a = {"delete-certificate"};\n', '2 "delete-certificate" argv literals')
+    plant(f"{CERT_SRC}/certificates_scan.hpp", "void z() { unlink_at(d, n); }\n", "unlink_at( is called only in")
+    plant(DELETE_HEADER, "void w() { unlink_at(d, n); }\n", "2 unlink_at( calls")
+    plant(DELETE_HEADER, "auto& c = discover_carry();\n", "delete names discover_carry")
+    for listing, why in (('"discover", "protocols", "scan", "walk", nullptr', "a missing delete"),
+                         ('"discover", "protocols", "scan", "walk", "delete", "list", nullptr', "a sixth action")):
+        files = dict(clean)
+        files[at(PLUGIN_TU)] = files[at(PLUGIN_TU)].replace('"discover", "protocols", "scan", "walk", "delete", nullptr', listing)
+        if not any("actions() lists" in e for e in run(files)):
+            errs.append(f"self-check: did not name {why} in actions()")
+    files = dict(clean)
+    files[at(PLUGIN_TU)] = files[at(PLUGIN_TU)].replace("acts[]", "names[]")
+    if not any("actions() lists []" in e for e in run(files)):
+        errs.append("self-check: did not name an actions() list that is not there")
+    commented = dict(clean)
+    commented[at(f"{CERT_SRC}/certificates_scan.hpp")] = '// CertDeleteCertificateFromStore( "delete-certificate" unlink_at( discover_carry\n'
+    if run(commented):
+        errs.append("self-check: named a delete spelling in a comment")
     return errs
 
 

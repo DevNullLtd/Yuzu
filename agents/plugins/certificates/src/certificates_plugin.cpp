@@ -784,7 +784,7 @@ yuzu::certificates_discover::SliceResult run_delete(const ActionCall& call) {
             // sink: certificates/delete_keychain_item#1 -- rung-2 runner argv, MUTATING: the SHA-1 of the occurrence this call
             // found and the System keychain path, see manifest
             const auto ran = run_bounded_checked({"/usr/bin/security", "delete-certificate", "-Z", sha1_hex, keychain_path},
-                                                 yuzu::agent::SubprocessOptions{.deadline = limit}, "delete-certificate");
+                                                 yuzu::agent::SubprocessOptions{.deadline = limit}, "delete keychain item");
             return cdel::command_end(ran.termination, ran.exit_code);
         };
 #endif

@@ -7187,9 +7187,12 @@ test('certificates no key material lexical gate selftest',
   timeout: 60,
 )
 
-# The four certificate actions run through one pipeline: no run_protocols_slice, ProtoCursor, protocols_trailer_row
-# or cp1 spelling exists under agents/, and is_gap, trailer_row and status_source each have one definition in the
-# certificate sources. The self-test plants each forbidden spelling and each second definition and requires it be named.
+# The five certificate actions (discover, protocols, scan, walk, delete) run through one pipeline: no run_protocols_slice,
+# ProtoCursor, protocols_trailer_row or cp1 spelling and no name of a reader outside the driver's legs exists under agents/,
+# and is_gap, trailer_row and status_source each have one definition in the certificate sources. `delete` has one act per
+# place (one store delete call in agent core, one delete-certificate argv, one unlink_at call), never names discover_carry,
+# and actions() lists exactly the five. The self-test plants each forbidden spelling, each second definition and each
+# second act and requires it be named.
 test('certificates one pipeline lexical gate',
   _python3_test,
   args: [files('test_certificates_one_pipeline_lexical.py')],
