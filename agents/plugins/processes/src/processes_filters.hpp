@@ -219,6 +219,31 @@ struct Subject {
     bool no_image{false};
 };
 
+/// Fills `subject.uncut_name` for a listed process whose kept name may be cut: the image's file
+/// name, read only when a name filter is set, no `pid` filter rules the process out, the kept name
+/// does not hold the value and the process has an image. A macOS listing name may be cut only where
+/// the listing's own read of the image path gave nothing, and no start stamp ties a later read of
+/// that pid to the listed process: the image is not read and the name stays unjudged. `image()`
+/// returns the image path, `still_listed()` says the pid is still the listed process, and `uncut`
+/// holds the name the subject then views.
+template <typename Image, typename StillListed>
+void name_from_image(Subject& subject, std::string_view listed_name, const Filters& filters,
+                     NameSource source, Image&& image, StillListed&& still_listed,
+                     std::string& uncut) {
+    const bool ruled_out_by_pid = filters.pid && *filters.pid != subject.pid;
+    if (source == NameSource::macos_listing || !filters.name || ruled_out_by_pid ||
+        !subject.name_may_be_cut || subject.no_image ||
+        ascii_lower(listed_name).find(*filters.name) != std::string::npos)
+        return;
+    const std::string path = image();
+    if (!still_listed())
+        return;
+    if (auto whole = uncut_from_image(listed_name, path)) {
+        uncut = std::move(*whole);
+        subject.uncut_name = uncut;
+    }
+}
+
 namespace detail {
 
 inline FilterVerdict verdict_of(bool matched) {

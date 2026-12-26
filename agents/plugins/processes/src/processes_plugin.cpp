@@ -574,29 +574,24 @@ yuzu::processes::Subject listed_subject(const ProcessInfo& p) {
     return subject;
 }
 
-// The same, with the whole name of a process whose kept name may be cut: the image's file name,
-// read only when a name filter is set, the process is not ruled out by a `pid` filter, the kept
-// name does not hold it and the process has an image. `image()` returns the image path and `uncut`
-// holds the name the subject then views. On Linux the name stands only while the process is still
-// the one that was listed.
+// The same, with the whole name of a process whose kept name may be cut (name_from_image). On Linux
+// the name stands only while the process is still the one that was listed.
 template <typename Image>
 yuzu::processes::Subject listed_subject(const ProcessInfo& p,
                                         const yuzu::processes::Filters& filters, Image&& image,
                                         std::string& uncut) {
     auto subject = listed_subject(p);
-    const bool ruled_out_by_pid = filters.pid && *filters.pid != subject.pid;
-    if (!filters.name || ruled_out_by_pid || !subject.name_may_be_cut || subject.no_image ||
-        yuzu::processes::ascii_lower(p.name).find(*filters.name) != std::string::npos)
-        return subject;
-    const std::string path = image();
+    yuzu::processes::name_from_image(
+        subject, p.name, filters, yuzu::processes::kHostListingNames, image,
+        [&p] {
 #if defined(__linux__)
-    if (!p.start_ticks || read_start_ticks(p.pid) != p.start_ticks)
-        return subject;
+            return p.start_ticks && read_start_ticks(p.pid) == p.start_ticks;
+#else
+            static_cast<void>(p);
+            return true;
 #endif
-    if (auto whole = yuzu::processes::uncut_from_image(p.name, path)) {
-        uncut = std::move(*whole);
-        subject.uncut_name = uncut;
-    }
+        },
+        uncut);
     return subject;
 }
 

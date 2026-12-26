@@ -162,6 +162,28 @@ TEST_CASE("processes filters: a name may be cut only at a length its source cuts
         CHECK_FALSE(cut(bytes, S::windows));
 }
 
+TEST_CASE("processes filters: a macOS listing name is not completed from a later read of its pid",
+          "[processes][agent]") {
+    const auto run = [](pf::NameSource source, bool still_listed) {
+        pf::Subject s = shell();
+        s.name = "systemd-resolve";
+        s.name_may_be_cut = true;
+        std::string uncut;
+        int reads = 0;
+        pf::name_from_image(
+            s, *s.name, filters({{"name", "resolved"}}), source,
+            [&reads] {
+                ++reads;
+                return std::string{"/usr/lib/systemd/systemd-resolved"};
+            },
+            [still_listed] { return still_listed; }, uncut);
+        return std::pair{reads, std::string{s.uncut_name.value_or("")}};
+    };
+    CHECK(run(pf::NameSource::linux_comm, true) == std::pair{1, std::string{"systemd-resolved"}});
+    CHECK(run(pf::NameSource::linux_comm, false) == std::pair{1, std::string{}});
+    CHECK(run(pf::NameSource::macos_listing, true) == std::pair{0, std::string{}});
+}
+
 TEST_CASE("processes filters: a name the kernel may have cut does not rule its process out",
           "[processes][agent]") {
     const auto judged = [](const char* wanted, const char* name,
