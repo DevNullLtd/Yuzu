@@ -111,6 +111,9 @@ timed column below measures).
 | 45 s | 3 | 0 | 55, 56, 56 |
 | 75 s | 3 | 0 | 86, 86, 86 |
 
+The last column is REST login latency after the second restart, not a recovery time and not an agent
+re-registration time.
+
 [measured] 0 of 9 rounds had a full replay. 0 of 9 is a bound, not a rate. The all-triggers count per round was
 147 to 267, and the per-label breakdown of round 20-1 shows it is the `heartbeat` label (about 50 per gateway),
 with `server_lost_state` flat. The other rounds' breakdowns were not each read; the `server_lost_state` delta
@@ -164,6 +167,9 @@ Found in review and not fixed here; this is a lab harness run by hand, one run a
   registered again before the next trial, and the run's restore record shows the rows were back each time. It
   stayed valid at `max_connections=100` because its reads happened to succeed then; the starvation that voided
   the earlier degraded-read runs was seen there and not in this run.
+- **HEAD is not any run's script.** The script at the commit that carries this record differs from all three
+  run versions (later commits fix the cooldown void-trial wait, an unbound variable and comments). No run was
+  repeated on it.
 - **Small counts, one host, 100 agents.** About 50 times fewer sessions than the 4096 a gateway holds at its
   cap.
 
