@@ -677,6 +677,7 @@ TEST_CASE("render: the 4097th row caps the answer", "[session_bridge][standing]"
     CHECK(reply.lines.size() == standing::kMaxResultRows);
     CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(reply.provenance == "bridge:result_capped");
+    CHECK(reply.lines.back() == "constrained|result_capped");
     // With one row fewer the state row and the rest are exactly 4096: whole, not capped.
     days.back().rec->ms.erase(days.back().rec->ms.begin());
     reply = standing::render(view_on(), days);

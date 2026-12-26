@@ -3979,7 +3979,7 @@ TEST_CASE("standing result: after a store reset an answer with no switch and no 
         h.restart();
         const auto reply = h.tick_result();
         CHECK(reply.rc == 0);
-        CHECK(reply.lines == std::vector<std::string>{"state|off|0"});
+        CHECK(reply.lines == std::vector<std::string>{"state|off|0", "constrained|store_reset"});
         CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
         CHECK(reply.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
         CHECK(reply.provenance == "bridge:store_reset");
@@ -4089,6 +4089,7 @@ TEST_CASE("standing result: a capped answer says so", "[session_bridge][standing
     CHECK(reply.lines.size() == standing::kMaxResultRows);
     CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
     CHECK(reply.provenance == "bridge:result_capped");
+    CHECK(reply.lines.back() == "constrained|result_capped");
 }
 
 TEST_CASE("standing result: a failed listing and a refused user are shown", "[session_bridge][standing]") {

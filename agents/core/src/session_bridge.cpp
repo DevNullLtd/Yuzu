@@ -2427,6 +2427,7 @@ RouteReply SessionBridge::Impl::standing_result(const RouteRequest& request,
         reply.status = YUZU_RESULT_STATUS_CONSTRAINED;
         reply.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         reply.provenance = "bridge:store_reset";
+        reply.lines.push_back("constrained|store_reset");
     }
     return reply;
 }

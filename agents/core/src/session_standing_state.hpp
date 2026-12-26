@@ -835,6 +835,9 @@ struct View {
         out.status = YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
         out.provenance = "bridge:result_capped";
+        // The reason reaches the operator in the row shape the plugin's other constrained answers
+        // use, in place of the last row so the answer stays within the cap.
+        out.lines.back() = "constrained|result_capped";
     } else if (view.wanted && view.listing != ListingState::usable) {
         out.status = YUZU_RESULT_STATUS_CONSTRAINED;
         out.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
