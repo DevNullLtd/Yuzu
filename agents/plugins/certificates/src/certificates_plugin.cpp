@@ -36,25 +36,19 @@
  */
 
 #include <yuzu/plugin.hpp>
-#include <yuzu/string_utils.hpp> // yuzu::util::safe_output_field (BR-07)
 
 #include "certificates_macos_parsers.hpp" // pure parse/validate/classify/verdict helpers (shared with the unit test)
 
 #include <spdlog/spdlog.h> // degraded-subprocess WARN (SRE S1 observability)
 
 #include <array>
-#include <cctype>
 #include <charconv>
 #include <chrono>
-#include <cstdio>
 #include <cstdlib>
-#include <cstring>
-#include <ctime>
 #include <format>
 #include <mutex>
 #include <optional>
 #include <span>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
