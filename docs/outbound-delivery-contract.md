@@ -550,6 +550,13 @@ secret; this is the one place a credential is put into a request.
   request's expiry itself.
 - The evaluator and the renderer hold no retention rule and no queue cap. The request store keeps
   both ([outbound requests](outbound-requests.md#retention)).
+- The evaluator and the renderer hold no ordering rule either. A request that carries an ordering key is
+  sent only after every earlier request of its key (same connection, same submitter) has ended, and the
+  claim in the request store decides that ([outbound sender](outbound-sender.md#ordering-within-a-key)).
+  An answer the evaluator reads as ambiguous moves the request to `needs_resolution`,
+  which holds its key until an operator resolves it. The key orders when Yuzu starts sends. It does not
+  promise the vendor receives or finishes the calls in that order while an earlier attempt may still be
+  in flight.
 
 ## Neutrality floor
 

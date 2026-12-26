@@ -1012,7 +1012,8 @@ static const ToolDef kTools[] = {
      "For the typed installed-software inventory (name/version/publisher per device, "
      "fleet-queryable), use query_installed_software instead. The typed daily-sync sources "
      "(installed_software, app_perf, device_ci, software_licensing, app_usage, "
-     "certificate_inventory) are never returned here; use their typed tools. Paging is by cursor: "
+     "certificate_inventory, protection) are never returned here; use their typed tools where "
+     "they exist. Paging is by cursor: "
      "`limit` is 1..1000 (default 100), above 1000 is clamped to 1000, below 1 or not an integer "
      "is an error; pass the previous page's `next_cursor` back unchanged as `cursor` until it is "
      "null (a cursor is valid only with the same `agent_id`, `plugin`, `since` and `until`, "
@@ -5621,7 +5622,8 @@ static const ToolDef kTools[] = {
      "last_synced_before keeps only devices whose "
      "last accepted report is older than that epoch second (skipped_fresh counts the rest); a "
      "failed freshness read refuses the run, it never treats everything as stale. Devices you may "
-     "not see are dropped, never reported. Service-scoped API tokens are denied. execution_id is "
+     "not see are dropped, never reported. source is installed_software (the default) or, for one "
+     "agent id only and without last_synced_before, protection. Service-scoped API tokens are denied. execution_id is "
      "the run's tracker row for get_software_sync_status (null when the run could not be "
      "tracked). Every accepted request is audited before anything is sent (inventory.sync.request; "
      "a whole-fleet run under software_estate.sync.fleet_wide). Mirrors POST /api/v1/hardware/sync. "
@@ -5631,7 +5633,7 @@ static const ToolDef kTools[] = {
      R"j("scope_expression":{"type":"string","minLength":1,"maxLength":1024,"description":"A scope DSL expression (alternative to scope)"},)j"
      R"j("confirm":{"type":"boolean","description":"Required true for a whole group or the whole fleet"},)j"
      R"j("last_synced_before":{"type":"integer","minimum":0,"description":"Only devices whose last accepted report is older than this epoch second"},)j"
-     R"j("source":{"type":"string","enum":["installed_software"],"default":"installed_software"})j"
+     R"j("source":{"type":"string","enum":["installed_software","protection"],"default":"installed_software","description":"protection is for one agent id only, with no last_synced_before"})j"
      R"j(}})j",
      R"j({"type":"object","properties":{)j"
      R"j("requested":{"type":"integer"},"agents_reached":{"type":"integer"},"skipped_offline":{"type":"integer"},"skipped_version":{"type":"integer"},"skipped_fresh":{"type":"integer"},)j"
@@ -11641,12 +11643,15 @@ McpServer::HandlerFn McpServer::build_handler(
                     // only, never a value or the key), which binds the payload digest, the caller
                     // key and the lifetime; the mint and the recall both reach this line, so both
                     // compute the same string.
-                    // cancel_outbound_request and resolve_outbound_request (PR 1.9): RBAC before
-                    // any ticket is minted, the same order, so a token without
+                    // cancel_outbound_request, resolve_outbound_request,
+                    // replay_outbound_request and preview_outbound_request (PR 1.9, PR 2.4): RBAC
+                    // before any ticket is minted, the same order, so a token without
                     // OutboundRequest:Write creates no approval row for an approver to see. The
                     // handler repeats the check after the ticket is consumed.
                     if (tool_name == "cancel_outbound_request" ||
-                        tool_name == "resolve_outbound_request") {
+                        tool_name == "resolve_outbound_request" ||
+                        tool_name == "replay_outbound_request" ||
+                        tool_name == "preview_outbound_request") {
                         if (!perm_fn(req, res, "OutboundRequest", "Write"))
                             return;
                         // The ticket's subject is the dedicated text of
@@ -12490,19 +12495,23 @@ McpServer::HandlerFn McpServer::build_handler(
 
                     // What a minted ticket tells the caller. submit_outbound_request names its
                     // approvers (a second administrator with MFA, holding OutboundRequest:Execute).
-                    // cancel_outbound_request and resolve_outbound_request (PR 1.9) name theirs too:
-                    // the approval covers this one action on this request, with these arguments.
+                    // cancel_outbound_request, resolve_outbound_request,
+                    // replay_outbound_request and preview_outbound_request name theirs too: the
+                    // approval covers this one action on this request, with these arguments.
                     const std::string mint_remediation =
                         tool_name == "submit_outbound_request"
                             ? std::string{yuzu::server::outbound::kApproverRemediation}
                         : (tool_name == "cancel_outbound_request" ||
-                           tool_name == "resolve_outbound_request")
+                           tool_name == "resolve_outbound_request" ||
+                           tool_name == "replay_outbound_request" ||
+                           tool_name == "preview_outbound_request")
                             ? std::string{
                                   "a second administrator must approve this approval_id (see "
                                   "status_url), with MFA; the person who made the call cannot "
                                   "approve it. Then call again with the SAME arguments plus "
                                   "approval_id. The approval covers this one action on this "
-                                  "request; a call without approval_id mints a new approval"}
+                                  "request; a call without approval_id returns the pending ticket "
+                                  "for the same arguments, or mints a new one"}
                             : std::string{
                                   "an admin must approve this approval_id (see status_url), then "
                                   "re-call this tool with the approval_id argument to execute"};

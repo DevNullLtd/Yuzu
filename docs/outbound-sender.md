@@ -33,8 +33,8 @@ every refusal before step 8 leaves no `attempt` row.
 | Step | What happens |
 |---|---|
 | 1 | The job runs on the leader only (`outbound_request.deliver`, its own thread, which runs four workers). One worker's pass expires requests past their time (when any ended `expired`, the server logs one warning with their number and nothing else: no id, connection or vendor text) and reclaims expired claims; every worker then claims, each pass handling at most 20 requests. |
-| 2 | **Claim**: one statement moves the oldest due `pending` or `retry_wait` request of a connection that has nothing `sending` and is not one the sender names as held (see "Quota groups") or whose circuit is open (see "Circuit breaker") to `sending`, gives it a new attempt token and a claim that ends two minutes later, and returns it. The statement carries the leader epoch fence, so a former leader claims nothing. See "One request in flight per connection". |
-| 2a | **Spacing**: when the connection is inside its minimum interval, or is held after a refused credential (see "Spacing"), the claim is given back unsent: the request goes to `retry_wait` with the reason `paced` (the stored reason is kept when an audit row is still owed, see "The audit reconciler"), due when the wait ends (rounded up to whole seconds, at least one). No audit row, no `attempt` row, nothing read or sent. |
+| 2 | **Claim**: one statement moves the oldest due `pending` or `retry_wait` request (a `retry_wait` request that still owes its outcome audit row is skipped until the row is stored, see "The audit reconciler") of a connection that has nothing `sending` and is not one the sender names as held (see "Quota groups") or whose circuit is open (see "Circuit breaker") and, for a request with an ordering key, has no earlier request of its key still `pending`, `sending`, `retry_wait`, `needs_resolution` or `dead` (see "Ordering within a key"), to `sending`, gives it a new attempt token and a claim that ends two minutes later, and returns it. The statement carries the leader epoch fence, so a former leader claims nothing. See "One request in flight per connection". |
+| 2a | **Spacing**: when the connection is inside its minimum interval, or is held after a refused credential (see "Spacing"), the claim is given back unsent: the request goes to `retry_wait` with the reason `paced` (the stored reason is kept when an audit row is still owed, which with the claim guard applies to a `pending` request that carries the flag, see "The audit reconciler"), due when the wait ends (rounded up to whole seconds, at least one). No audit row, no `attempt` row, nothing read or sent. |
 | 2b | **Circuit breaker**: when the connection's breaker is open, or half-open with its one test already in flight, the claim is given back unsent like step 2a (`retry_wait`, reason `paced`, due when the wait ends, at least one second). No audit row, no `attempt` row, nothing read or sent. A connection whose breaker is open is normally not claimed at all, so this is the rare case (see "Circuit breaker"). When the wait has ended and no test is in flight, this request becomes the test and the attempt goes on. |
 | 3 | **Reauthorise** on one snapshot of the connection (below). |
 | 4 | **Re-validate** the connection row: host, port, path prefix and scheme are judged again, because rows are not re-validated when read. The URL is always built `https`. |
@@ -229,6 +229,36 @@ has resolved it (the delayed-former-sender limit below is unchanged).
 A claim that waits on the claim lock past its bound ends that pass with a logged warning (the
 worker tries again on its next pass).
 
+## Ordering within a key
+
+A request submitted with an ordering key ([outbound requests](outbound-requests.md#ordering-key)) is not
+claimed while any earlier request of the same connection, the same submitter and the same key is
+`pending`, `sending`, `retry_wait`, `needs_resolution` or `dead`. The check is part of the claim statement
+and runs under the claim lock, so two workers cannot both pass it. Earlier means a smaller position
+number, taken when the request was stored under the enqueue lock, so the order is the order in which the
+submits committed. A request without an ordering key is not checked and is claimed exactly as before.
+
+- **Only the ended states release a key.** A key is free for the next request once the earlier ones are
+  `delivered`, `cancelled`, `expired` or `abandoned`. `dead` and `needs_resolution` hold it until an
+  operator acts: a `dead` request is released by cancelling it, or sent in its place by replaying it (it then holds the
+  key until it ends), a `needs_resolution`
+  request by resolving it ([operator runbook](outbound-runbook.md#a-key-is-blocked)). An operator's `send_again` returns the request to
+  `pending` with the position it had, so it is sent before the requests queued after it.
+- **A request that is not sent yet holds the key too.** A `retry_wait` request waits out its backoff, and
+  the later requests of its key wait with it. A held connection, an open circuit breaker or a quota group
+  hold that keeps the head back therefore keeps its key's later requests back, and a later request never
+  jumps ahead of its head.
+- **A waiting request still expires.** A blocked request is a normal `pending` or `retry_wait` request:
+  when its own expiry passes, `expire_due` ends it `expired`, and the requests after it then wait on the
+  head, not on it. A key that stays blocked loses its later requests at their lifetime (24 hours by
+  default).
+- **No arrival-order promise at the vendor.** The claim orders when sends start. While an earlier attempt's
+  outcome is unknown (a send that may still be in flight, or whose claim expired), the vendor may act on it
+  after a later request has been sent, once an operator has resolved or abandoned the earlier one. That
+  residual is the delayed-former-sender limit below, not something the key removes.
+- **One scope, not two submitters.** Requests of two submitters with the same key are independent: one
+  account cannot hold up another account's requests.
+
 ## Spacing
 
 The sender keeps, in memory and per connection, when the last send ended and until when the
@@ -338,23 +368,57 @@ settle and the audit write. The request then keeps `audit_owed`. A reconciler, a
 - it never changes a request's state and never sends: it holds no transport, so no path from an
   audit failure leads to a second send.
 
+An operator cancel, resolve or replay of a request that owes its row does not wait for the reconciler: it
+writes the same row itself, first, and clears the flag (see [Cancel and
+resolve](outbound-requests.md#cancel-and-resolve)); the store refuses every operator change while the
+row is owed.
+
 It is **at least once**: a stop between the audit write and the flag clear writes the row again at
 the next pass. The second row has the same attempt number and `reconciled=true`, so a reader can
 tell. Making it exactly once would need the audit store and the request store in one transaction,
 which they are not. A request whose stored columns cannot be built into a row (no reason, a state
 with no outcome, a row the checked parser refuses) is counted as skipped and left alone: it is never
-deleted and its flag is never cleared. A request that was given back for a denial writes its outcome
-row through the same path, so its row reads `outbound.request.outcome` with the state `dead`.
+deleted and its flag is never cleared. Only a hand edit of the database or a restore that breaks the
+schema makes such a request, and each one stays among the first rows of its page on every pass: 100
+or more of them stop the reconciler storing any other owed row, so the owed `retry_wait` requests
+are held until they expire. The reconciler's warning names a request whose stored columns give no
+outcome to record. A row the checked parser refuses shows in
+`yuzu_server_outbound_audit_reconciled_total{result="skipped"}`, the owed-row gauges and the store's
+error log, none of which names the request. A request that was given back for a denial writes its
+outcome row through the same path, so its row reads `outbound.request.outcome` with the state
+`dead`.
 
-The flag is one boolean per request. If an attempt settles to `retry_wait` and its audit write
-fails, the next claim can be held (`paced`, `audit_unavailable`, claim lost) before a reconciler
-pass runs. A give-back to `retry_wait`, a reclaim of an expired claim that sent nothing and the
-expiry of the request (it becomes `expired`) keep the stored reason while the flag is set, so the reconciler writes one row, from the stored columns, with
-the earlier attempt's reason; the attempt number on it is the later claim's, and the earlier attempt
-gets no row of its own. A later claim that ends `dead` or `needs_resolution` writes its own reason,
-and the row describes that outcome.
-Delivered, dead and needs-resolution rows are never claimed again, so their rows are exact, and no
-send and no state change follows from the reconciler. The `attempt` rows keep every attempt's result.
+**A request that owes its row is not retried until the row is stored.** The claim statement skips a
+`retry_wait` request whose `audit_owed` flag is set. The row is stored by the sender's own write, by
+the reconciler, or by an operator cancel or resolve, which writes it first (a replay of it is refused,
+because only a `dead` request can be replayed); a request that is still in `retry_wait` is then
+claimed as usual. When the sender's own write failed, the retry therefore waits for the reconciler's
+first pass after the request has been unchanged for 10 seconds (passes run every 30 seconds), and for
+as long as the audit store cannot take the row. A request with an ordering key held this way holds
+its key, as any earlier request of the key does. Nothing is sent twice, and no request is left
+`sending`: a request that is `sending` always leaves it (settle, release or reclaim). The wait shows
+as `audit_pending` on the single get of the request (and `blocked_by` on the later requests of a held
+key), in `yuzu_server_outbound_audit_owed_oldest_seconds` and in the alert `YuzuOutboundAuditOwedStale`.
+
+An expiry of such a request (it becomes `expired`) keeps the stored reason while the flag is set, so
+the reconciler writes one row for the attempt that ended in `retry_wait`, from the stored columns,
+with that attempt's number. A later claim that ends `dead` or `needs_resolution` writes its own
+reason, and the row describes that outcome. The sender never claims a delivered, dead or
+needs-resolution request. Only an operator can move a `dead` request (replay) or a `needs_resolution`
+request (`send_again`) back to `pending`, as a new generation, and the store does not match either
+change while the request owes its row, so the row is written first. These rows are therefore exact,
+and no send and no state change follows from the reconciler. The `attempt` rows keep every attempt's
+result.
+
+The flag is one boolean per request, and the guard above covers `retry_wait` only: a `pending`
+request that already has the flag set is still claimed, because a `pending` request has no outcome
+row that could be built. No statement of the store leaves a pending request owed (the resolve
+changes and the replay do not match a request that owes its row), so this applies only to a row set
+that way by hand or restored with the flag set. Such a request is claimed, and the later
+attempt's settle replaces the earlier attempt's stored outcome, so the earlier attempt gets no row of
+its own (the reconciler reports a `pending` request that owes a row as `skipped`). The request
+clears itself at that claim or at its expiry, with nothing to do to it, and a cancel of it answers
+`503` until then.
 
 ## Recovery
 
@@ -364,8 +428,9 @@ A claim lasts two minutes. When it expires, the request is taken back:
   request goes to `needs_resolution` with the reason `claim_lost_after_intent` and `audit_owed` set.
   It waits for an operator, who resolves it ([operator runbook](outbound-runbook.md)). The attempt's result stays empty, so a late result can still be stored.
 - **No `attempt` row**: the request goes back to `retry_wait`, due now, with the reason
-  `claim_lost_before_intent` (the stored reason is kept when an audit row is still owed). Nothing was
-  sent.
+  `claim_lost_before_intent` (the stored reason is kept when an audit row is still owed; with the claim
+  guard that applies to a request claimed from `pending` with the flag set, since a `retry_wait`
+  request that owes its row is not claimed). Nothing was sent.
 
 A request never goes back to `pending`, and a claim is never extended. If a settle arrives after
 the claim was lost, or the sender knows it is no longer the leader, or the settle statement fails,
@@ -389,10 +454,16 @@ The detail is `key=value` pairs separated by one space. The principal of the fir
 number and fixed reason names. They never hold a variable value, a caller key, a credential, the
 wire key or any text the vendor sent. If the outcome audit row cannot be stored after a settle, the
 request keeps the state the settle gave it (an ambiguous send is never repeated; a request that
-settled to `retry_wait` is still sent again) and `audit_owed` stays set.
+settled to `retry_wait` is sent again once its row is stored) and `audit_owed` stays set.
 
 ## Known limits
 
+- **A blocked key holds its later requests back.** A `dead` or `needs_resolution` request with an ordering
+  key blocks every later request of that key, at any age: a `dead` one until an operator cancels it, or replays it and it then ends, a
+  `needs_resolution` one until an operator resolves it. The
+  held requests are still due, so they count in `yuzu_server_outbound_oldest_due_age_seconds`, and when
+  nothing else is claimed they can raise `YuzuOutboundSenderStalled`. They end `expired` at their lifetime.
+  No metric or alert names a blocked key in this release.
 - **No re-send of a request that may have taken effect.** An ambiguous answer always waits for an
   operator, whatever the guarantee class: the class A re-send inside the vendor's dedup window and
   the probes that class B and C need are not built, because the one pack in this release is class D.
@@ -414,9 +485,12 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   a queued request can get one more throttle answer, and up to five more sends can go to a vendor
   the former leader had found failing; see "Spacing", "Quota groups" and "Circuit breaker".
 - **The reconciler can write a second row** (at least once), and a request holds one flag, not one
-  per attempt: while the flag is set, a later claim that goes back to `retry_wait`, or a request
-  that expires, keeps the earlier attempt's reason, the one row carries the later claim's attempt number, and the earlier
-  attempt gets no row of its own; see "The audit reconciler".
+  per attempt. A `retry_wait` request that owes its row is not claimed until the row is stored, so
+  its retry waits at least for the reconciler's first pass after the request has been unchanged for
+  10 seconds (passes run every 30 seconds), and for as long as the row cannot be stored; a keyed
+  request held this way holds its key. A `pending` request that already has the flag set is still
+  claimed and its earlier attempt gets no row of its own; no statement of the store leaves a pending
+  request owed. See "The audit reconciler".
 - **The attempt counter counts every claim.** A claim given back for spacing, for the quota group or
   held by a send-time check counts, so the counter can run ahead of the number of sends; see
   "Backoff and Retry-After".
@@ -452,11 +526,13 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
   requests](outbound-requests.md#retention)); the audit rows stay on the audit store's retention.
 - **Alert rules are samples.** `docs/prometheus/yuzu-alerts.yml` carries a group `yuzu-outbound`
   (dead and expired requests, requests waiting for an operator, a filling queue, a sender that is
-  not claiming, an owed audit row, a refused credential, retention); it fires only when an operator
+  not claiming, an owed audit row, an owed audit row that is holding retries, a refused credential,
+  retention); it fires only when an operator
   loads that file and routes the alerts, and the [runbook](outbound-runbook.md#alerts-and-what-to-do)
   says what to do for each. Without it the metrics and the audit rows are the signals; an
-  operator cancels or resolves a stuck or `needs_resolution` request through the REST routes or MCP
-  tools described in [outbound requests](outbound-requests.md#cancel-and-resolve). A request waiting for an operator holds queue slots until then.
+  operator cancels, resolves or replays a stuck, `needs_resolution` or `dead` request through the REST
+  routes or MCP tools described in [outbound requests](outbound-requests.md#cancel-and-resolve) and
+  [Replay and preview](outbound-requests.md#replay-and-preview). A request waiting for an operator holds queue slots until then.
 - **A send in flight is not stopped.** Pausing or deleting a connection lands for the next request,
   not the current one (up to 30 seconds). The transport has no cancel.
 - **A delayed former leader can still finish an HTTP request.** The fence and the attempt token stop
@@ -466,7 +542,9 @@ settled to `retry_wait` is still sent again) and `audit_owed` stays set.
 - Request variables are kept in plain text in the queue until they are removed. A request that has
   ended has its variable values removed 30 days after it ended and is deleted 180 days after it
   ended, with its `attempt` rows (one per send intent, including each retry of a not-sent answer); a
-  request that has not ended is never changed or deleted
+  request that has not ended is never changed or deleted, and a `dead` request that has an ordering
+  key counts as not ended until an operator cancels it, or replays it and it then ends, so its payload
+  is erased only after that; there is no age alert for a held key
   ([outbound requests](outbound-requests.md#retention)).
 - **Real-socket cases beyond the transport tests are not covered.** The sender's tests run it over a
   scripted transport and the real request store; the transport's own tests use a fake vendor.

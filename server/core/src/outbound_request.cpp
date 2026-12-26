@@ -27,14 +27,20 @@ std::optional<Sha256Digest> namespace_key(std::string_view submitter, std::int64
 std::optional<Sha256Digest>
 payload_digest(std::string_view pack, std::uint32_t pack_version, const Sha256Digest& pack_digest,
                std::string_view definition_id, std::int64_t connection_id,
-               std::uint32_t registry_version, std::string_view canonical_variables) {
+               std::uint32_t registry_version, std::string_view canonical_variables,
+               std::optional<std::string_view> ordering_key) {
     const std::string version = std::to_string(pack_version);
     const std::string connection = std::to_string(connection_id);
     const std::string registry = std::to_string(registry_version);
     const std::string_view pack_digest_bytes{reinterpret_cast<const char*>(pack_digest.data()),
                                              pack_digest.size()};
-    return digest_fields({pack, version, pack_digest_bytes, definition_id, connection, registry,
-                          canonical_variables});
+    std::vector<std::string_view> fields{pack,       version,  pack_digest_bytes,  definition_id,
+                                         connection, registry, canonical_variables};
+    if (ordering_key) {
+        fields.emplace_back("ordering_key");
+        fields.emplace_back(*ordering_key);
+    }
+    return digest_fields(fields);
 }
 
 std::optional<std::string> derive_wire_key(std::string_view request_id, std::int32_t generation) {

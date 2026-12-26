@@ -82,6 +82,7 @@ class DeviceInventoryStore;
 class SoftwareLicensingStore;
 class AppUsageStore;
 class CertificateInventoryStore;
+class ProtectionStore;
 class UpdateRegistry;
 class ExecutionTracker;
 class DispatchRecordLatch; // dispatch_record_policy.hpp (#4990)
@@ -288,6 +289,9 @@ public:
     void set_certificate_inventory_store(CertificateInventoryStore* store) {
         certificate_inventory_store_ = store;
     }
+    /// Typed endpoint protection and disk encryption state (AM-12, ADR-0016 §5) — receives the
+    /// protection daily-sync source via ReportInventory.
+    void set_protection_store(ProtectionStore* store) { protection_store_ = store; }
     /// Guardian (Guaranteed State) store — receives drift/remediation events
     /// ingested from the agent `__guard__` side-channel on the Subscribe stream
     /// (contract G2/step 5). nullptr disables ingest — used by tests that don't
@@ -719,6 +723,7 @@ private:
     SoftwareLicensingStore* software_licensing_store_{nullptr};
     AppUsageStore* app_usage_store_{nullptr};
     CertificateInventoryStore* certificate_inventory_store_{nullptr};
+    ProtectionStore* protection_store_{nullptr};
     GuaranteedStateStore* guaranteed_state_store_{nullptr};
     BlastRadiusDetector* blast_radius_detector_{nullptr};
     DexAlertRouter* dex_alert_router_{nullptr};

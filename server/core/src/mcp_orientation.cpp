@@ -383,12 +383,13 @@ constexpr std::string_view kOutboundConnections[] = {
     "list_outbound_connections", "get_outbound_connection", "list_outbound_connection_health"};
 
 // Outbound requests: submit one, list them, read one (PR 1.8); cancel one, or settle one whose send
-// outcome is unknown (PR 1.9). Submit, cancel and resolve are approval-gated at the supervised tier.
-constexpr std::string_view kOutboundRequests[] = {"submit_outbound_request",
-                                                  "list_outbound_requests",
-                                                  "get_outbound_request",
-                                                  "cancel_outbound_request",
-                                                  "resolve_outbound_request"};
+// outcome is unknown (PR 1.9); preview the next send of one and send a dead one again. Submit,
+// cancel, resolve, replay and the preview are approval-gated at the supervised tier (the preview
+// is a read of what the next send would be, but it holds OutboundRequest:Write).
+constexpr std::string_view kOutboundRequests[] = {
+    "submit_outbound_request", "list_outbound_requests",   "get_outbound_request",
+    "cancel_outbound_request", "resolve_outbound_request", "preview_outbound_request",
+    "replay_outbound_request"};
 
 constexpr std::array<ToolFamily, 45> kFamilies{{
     {"Fleet & agents", "connected agents, their OS/arch/version, and details", kFleet},
@@ -543,11 +544,14 @@ constexpr std::array<ToolFamily, 45> kFamilies{{
      "may be used for, and each one's queue depth and health "
      "(creating and changing them is REST only)",
      kOutboundConnections},
-    {"Outbound requests", "queue a call to an external service through a connection, read the "
-                          "queue, cancel a request that has not been sent, and settle one whose "
-                          "send outcome is unknown (a supervised token needs a second "
-                          "administrator's approval for each of the three writes; success means "
-                          "queued, not delivered)",
+    {"Outbound requests",
+     "queue a call to an external service through a connection, read the "
+     "queue, cancel a request that is not being sent or release a dead "
+     "one that holds an ordering key, settle one whose "
+     "send outcome is unknown, send a dead one again, and preview the next "
+     "send (a supervised token needs a second "
+     "administrator's approval for submit, cancel, resolve, replay and "
+     "preview; success means queued, not delivered)",
      kOutboundRequests},
 }};
 

@@ -9091,9 +9091,9 @@ groups:
             that raises no alert while the latch is set.
       # The window gauge is the configured --mfa-step-up-window-secs. 0 or less
       # is the documented recovery lever (it disables the stale-proof requirement
-      # on the 46 ordinary step-up routes, and also lets SAML sessions through
+      # on the 50 ordinary step-up routes, and also lets SAML sessions through
       # them and skips the store read there; engine denials and the unwired-store
-      # 503 still apply; approve and reject are two of the 46, and the central
+      # 503 still apply; approve and reject are two of the 50, and the central
       # check passes them at 0 but the approver gate still refuses for them; the
       # two factor-credential rows and the JIT-elevation routes keep their own
       # windows); it must not be left on.
@@ -9107,11 +9107,11 @@ groups:
           summary: "MFA step-up stale-proof requirement is disabled (--mfa-step-up-window-secs <= 0)"
           description: >-
             The server was started with --mfa-step-up-window-secs 0 (or less),
-            so the stale-proof requirement is disabled on the 46 ordinary
+            so the stale-proof requirement is disabled on the 50 ordinary
             step-up routes: no stale proof is refused (so none is recorded),
             and SAML sessions and the authentication-store read are skipped
             too, while engine denials and unwired-store refusals still apply
-            and are recorded. Approval approve and reject are two of the 46:
+            and are recorded. Approval approve and reject are two of the 50:
             the central check passes them at 0, but the approver gate still
             refuses a stale proof, a SAML session and an unenrolled account.
             The two factor-credential rows and the JIT-elevation routes keep
@@ -10506,8 +10506,10 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
   - name: yuzu-outbound
     # Outbound request engine (docs/outbound-runbook.md, "Alerts and what to do"). A request that
-    # ends `dead` or `expired` is never sent again (there is no replay), and a `needs_resolution`
-    # request waits for a person, so these rules exist to make sure a person looks.
+    # ends `dead` or `expired` is never sent again by itself (an operator can replay a `dead` one,
+    # which waits at most its 24 hour lifetime on a paused connection and then ends `expired`),
+    # and a `needs_resolution` request waits for a person, so these rules exist to make sure a
+    # person looks.
     # The requests counter is pre-seeded at 0 for every state, so `increase` is right across a
     # restart; an event in the first scrape interval after a restart is not seen (the first sample
     # after a restart is the baseline). The state-based rules (age, depth, owed) have no such gap.
@@ -10520,8 +10522,9 @@ groups:
     rules:
       - alert: YuzuOutboundRequestDead
         # A request ended `dead`, for example because the vendor refused it, a throttle outlasted
-        # it, its pack changed or its submitter lost the right. It is not sent again. The 15 minute window gives one
-        # alert for a burst and clears 15 minutes after the last one.
+        # it, its pack changed or its submitter lost the right. It is not sent again by itself: an
+        # operator can replay it. The 15 minute window gives one alert for a burst and clears 15
+        # minutes after the last one.
         expr: |
           sum by (job) (increase(yuzu_server_outbound_requests_total{state="dead"}[15m])) > 0
         for: 0m
@@ -10531,8 +10534,15 @@ groups:
           summary: "An outbound request ended dead ({{ $labels.job }})"
           description: >-
             One or more outbound requests ended dead in the last 15 minutes. A dead request is not
-            sent again. Read them with GET /api/v1/outbound/requests?state=dead for the reason, then
-            decide whether to submit a new request.
+            sent again by itself. Read them with GET /api/v1/outbound/requests?state=dead for the
+            reason. Once the cause is fixed, preview a request (GET
+            /api/v1/outbound/requests/{id}/preview) and replay it, or cancel one that has an
+            ordering key, or submit a new request when it cannot be replayed (its payload is
+            gone, the attempt of its latest claim may have reached the vendor, or the payload
+            itself must change). The replay checks only that attempt: when an operator sent the
+            request again earlier, read its earlier attempts and search the vendor first. A dead
+            request that has an ordering key holds its key until it is cancelled, or replayed and
+            then ends: a new request on that key queues behind it.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundRequestExpiredUnsent
@@ -10549,7 +10559,10 @@ groups:
           description: >-
             In the last 15 minutes one or more outbound requests passed their expiry before they
             were delivered. Read them with GET /api/v1/outbound/requests?state=expired. A connection that
-            stays paused, held or unreachable for longer than the request lifetime can cause this.
+            stays paused, held or unreachable for longer than the request lifetime can cause this,
+            and so can a replayed request whose connection stayed paused for its 24 hour lifetime:
+            it cannot be replayed, and if it has an ordering key the key is released. Resume a
+            paused connection before you replay.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundNeedsResolutionOverdue
@@ -10657,7 +10670,12 @@ groups:
         # gauge keeps its last value, so this rule may not fire for that. It overlaps YuzuLeaderNoLeader on purpose (that one says why, this
         # one says the effect); the runbook says to check leadership first. The due-age gauge
         # counts only due, unexpired work, so a paused connection or an authentication hold does
-        # not raise it.
+        # not raise it. A request held back by its ordering key is due and does raise it, until the
+        # key is released or the waiting request expires (a keyed dead request holds its key until
+        # an operator cancels it, or replays it and it then ends). A retry_wait request that still owes its outcome audit row is
+        # due and counts too, although the claim skips it until the row is stored, so an audit
+        # store outage can fire this alert with that as the only cause (YuzuOutboundAuditOwedStale
+        # fires beside it and names it).
         expr: |
           max by (job) (yuzu_server_outbound_oldest_due_age_seconds) > 300
           and on (job)
@@ -10670,15 +10688,23 @@ groups:
           description: >-
             Outbound work has been due for {{ $value | printf "%.0f" }} seconds and nothing has been
             claimed for sending in 5 minutes. Check yuzu_server_leader_is_leader and
-            YuzuLeaderNoLeader first, then the server log for the sender.
+            YuzuLeaderNoLeader first, then the server log for the sender. If the leader and the
+            sender are healthy, look for a request held back by its ordering key (blocked_by on the
+            single get): a dead request that has an ordering key holds its key until it is cancelled, or replayed
+            and then ends.
+            A retry_wait request that owes its outcome audit row is due but is not claimed until
+            the row is stored (audit_pending on its single get, and YuzuOutboundAuditOwedStale);
+            see "An owed audit row is holding retries" in the runbook,
+            outbound-runbook.md#an-owed-audit-row-is-holding-retries.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundAuditOwed
         # The leader's reconcile pass runs every 30 seconds and writes the outcome audit row of a
         # request that settled; 15 minutes of an owed row means the audit store is failing. An
-        # owed row never causes a second send (a request waiting in retry_wait is still retried as
-        # usual), but the trail is incomplete. Only the replica that currently leads
-        # is read: a former leader's gauge is frozen at its last value.
+        # owed row never causes a second send, but the trail is incomplete, and a request waiting
+        # in retry_wait is not claimed again until its owed row is stored (see
+        # YuzuOutboundAuditOwedStale). Only the replica that currently leads is read: a former
+        # leader's gauge is frozen at its last value.
         expr: |
           max by (job) (
             yuzu_server_outbound_audit_owed
@@ -10693,8 +10719,36 @@ groups:
             {{ $value | printf "%.0f" }} outbound requests currently have an audit row that could
             not be written, and for at least the last 15 minutes there has been at least one.
             Check that the audit store is reachable and writable. The owed row does not cause a
-            second send; a request waiting in retry_wait is retried as usual.
+            second send, but a request waiting in retry_wait is not sent again until its owed row
+            is stored.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundAuditOwedStale
+        # The oldest request that owes its outcome audit row and is not being sent has been
+        # unchanged for more than 5 minutes, for 5 minutes. A request in retry_wait that owes its
+        # row is not claimed until the row is stored, so its retry is waiting, and a request with
+        # an ordering key holds its key meanwhile, as any earlier request of the key does. The
+        # reconciler writes the row on a pass (every 30 seconds) once the request has been
+        # unchanged for 10 seconds, so this fires when the audit store cannot take the row or the
+        # reconciler cannot build it. Only the replica that currently leads is read: a former
+        # leader's gauge is frozen at its last value.
+        expr: |
+          max by (job) (
+            yuzu_server_outbound_audit_owed_oldest_seconds
+            and on (job, instance) (yuzu_server_leader_is_leader == 1)
+          ) > 300
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "An outbound request has waited on its owed audit row ({{ $labels.job }})"
+          description: >-
+            The oldest outbound request whose outcome audit row is owed has waited
+            {{ $value | printf "%.0f" }} seconds. An owed request in retry_wait waits for that row
+            before it is retried, and a request with an ordering key holds its key meanwhile; the
+            runbook covers the other states. Check that the audit store is reachable and writable,
+            then read the request views for audit_pending and blocked_by.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#an-owed-audit-row-is-holding-retries"
 
       - alert: YuzuOutboundCredentialRefused
         # A credential was refused by the vendor (the connection is then held for 15 minutes) or

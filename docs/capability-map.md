@@ -27,7 +27,7 @@ Each capability is rated on two axes:
 | Default | As shipped | Row | Issue |
 |---|---|---|---|
 | RBAC | RBAC ships disabled (`rbac_store.cpp` seeds `rbac_enabled='false'`), so the legacy admin/user model is in force until an administrator enables it. | §18.2 | — |
-| MFA step-up | Step-up is enforced on 51 REST/dashboard routes only (49 `kRequired` and 2 `kFactorCredential`); 73 `kPendingRuling` routes and every MCP tool are not step-up gated. | §18.10 | — |
+| MFA step-up | Step-up is enforced on 52 REST/dashboard routes only (50 `kRequired` and 2 `kFactorCredential`); 73 `kPendingRuling` routes and every MCP tool are not step-up gated. | §18.10 | — |
 | Gateway agent listener | Every gateway release artefact (tarball, .deb/.rpm, both GHCR images) serves `:50051` in plaintext on `0.0.0.0` with no boot guard; TLS is only in `sys.config.prod` and the docker reference config. | §37.5 | #6598 |
 | Plugin signatures | An unsigned plugin loads on a default agent install, because the trust bundle and `--plugin-require-signature` both default off. | §24.1 | #4915 |
 | Gateway management-plane CRL | The CRL check is opt-in: `gateway/config/sys.config.prod` sets no `mgmt_crl_source`, so withdrawal is the serial deny-list plus a restart. | §37.7 | — |
@@ -560,6 +560,8 @@ Remediator/MRT engine versions (`security.antivirus.xprotect_status`). `av_exclu
 an unreadable field to `"unknown"` rather than guessing — the honest-empty pattern
 this claim describes is real in the source. Claim holds.)*
 
+The `protection` daily-sync source reads the `products` and `status` actions once a day and stores the answer per device on the server (`protection_store`), with a status per section; it is switched off with the plugin's kill switch. Rows are stored only from an answer in the protection row schema, which neither plugin gives in this build, so the store holds section status only.
+
 ### 9.2 Firewall Status and Rule Enumeration :white_check_mark: `T1`
 
 `firewall` plugin (cross-platform). macOS `state` reports the Application
@@ -593,6 +595,8 @@ enumeration + plain `/sys/class/block/dm-*/dm/uuid` reads (`list_luks_volumes`,
 rung 1, no subprocess), and macOS FileVault (`fdesetup` + per-APFS-volume
 `diskutil apfs list`, direct argv through the bounded subprocess runner,
 rung 2) — all three dispatched from the plugin's `state` action.
+
+The `protection` daily-sync source reads the `state` action once a day and stores the per-volume state and method per device on the server (`protection_store`); it is switched off with the plugin's kill switch. Rows are stored only from an answer in the protection row schema, which neither plugin gives in this build, so the store holds section status only.
 
 ### 9.4 Vulnerability Scanning :large_orange_diamond: `T1`
 
@@ -992,7 +996,7 @@ Session-cookie auth with PBKDF2-hashed passwords.
 
 ### 18.10 Two-Factor Authentication :white_check_mark: `T2` *(verified 2026-09-07)*
 
-Shipped (SOC 2 CC6.6 privileged-access MFA ladder). RFC 6238 TOTP + RFC 4648 base32 + `otpauth://` URI builder (`totp.cpp`), per-user enrolment with QR code (`mfa_qr.cpp`), and a step-up gate (`mfa_step_up.cpp`) that blocks high-risk REST/Settings handlers unless `Session::mfa_verified_at` is fresh within `mfa_step_up_window_secs` - API-token/MCP-token principals pass step-up on the 46 ordinary rows by design (the bearer credential is the step-up moment; the two factor-credential rows refuse them). Retitled from "...for Approvals" - the shipped scope is login-time TOTP + step-up on privileged handlers generally. The instruction-approval workflow (#285) is now covered as well: approve/reject require an interactive session and an enrolled MFA factor with a fresh proof (#6061, #6079), under their own stricter rule on top of the generic gate. Email-based OTP fallback not found; scope narrower than the original row's aspiration in that respect. The step-up check is now one central chokepoint (`step_up_gate.cpp`, table `step_up_policy.hpp`) enforcing 48 named REST/dashboard routes; it is REST/dashboard only, so MCP tools and the 73 routes still classified `kPendingRuling` are not step-up gated (`docs/auth-architecture.md` "MFA step-up chokepoint"). An MCP step-up table exists (`step_up_mcp_policy.hpp`) but is data only: no production code consults it. **A SAML session cannot satisfy step-up** — it is refused `403` at every step-up-gated route, approvals included (`saml_mfa_unsupported`, #4935), unless the window is disabled, which lets SAML through the 46 ordinary rows only (the two factor-credential rows and approve and reject still refuse it); SAML deployments rely on IdP MFA. *(Evidence: `server/core/src/totp.{hpp,cpp}`, `mfa_qr.{hpp,cpp}`, `mfa_step_up.{hpp,cpp}`; verified 2026-09-07 - previously mis-graded Not Started.)*
+Shipped (SOC 2 CC6.6 privileged-access MFA ladder). RFC 6238 TOTP + RFC 4648 base32 + `otpauth://` URI builder (`totp.cpp`), per-user enrolment with QR code (`mfa_qr.cpp`), and a step-up gate (`mfa_step_up.cpp`) that blocks high-risk REST/Settings handlers unless `Session::mfa_verified_at` is fresh within `mfa_step_up_window_secs` - API-token/MCP-token principals pass step-up on the 50 ordinary rows by design (the bearer credential is the step-up moment; the two factor-credential rows refuse them). Retitled from "...for Approvals" - the shipped scope is login-time TOTP + step-up on privileged handlers generally. The instruction-approval workflow (#285) is now covered as well: approve/reject require an interactive session and an enrolled MFA factor with a fresh proof (#6061, #6079), under their own stricter rule on top of the generic gate. Email-based OTP fallback not found; scope narrower than the original row's aspiration in that respect. The step-up check is now one central chokepoint (`step_up_gate.cpp`, table `step_up_policy.hpp`) enforcing 52 named REST/dashboard routes; it is REST/dashboard only, so MCP tools and the 73 routes still classified `kPendingRuling` are not step-up gated (`docs/auth-architecture.md` "MFA step-up chokepoint"). An MCP step-up table exists (`step_up_mcp_policy.hpp`) but is data only: no production code consults it. **A SAML session cannot satisfy step-up** — it is refused `403` at every step-up-gated route, approvals included (`saml_mfa_unsupported`, #4935), unless the window is disabled, which lets SAML through the 50 ordinary rows only (the two factor-credential rows and approve and reject still refuse it); SAML deployments rely on IdP MFA. *(Evidence: `server/core/src/totp.{hpp,cpp}`, `mfa_qr.{hpp,cpp}`, `mfa_step_up.{hpp,cpp}`; verified 2026-09-07 - previously mis-graded Not Started.)*
 
 ### 18.11 SAML 2.0 SSO :white_check_mark: `T2` *(new row, v4.1)*
 
@@ -1062,7 +1066,7 @@ Recursive-descent `ScopeEngine` parser (`scope_engine.cpp`, 859 lines). 10 binar
 
 ### 19.8 Agent Decommission and Data Erasure :white_check_mark: `T2` *(new row, v4.1)*
 
-`DELETE /api/v1/sle/agents/{agent_id}` erases a decommissioned device's stored rows across ten per-agent stores (generic, software and device inventory, app-perf daily, software licensing, app usage, offline endpoint presence, certificate inventory, the Guardian compliance census, and the device's management-group memberships) on one scoped `Decommission:Delete` grant (Administrator and ITServiceOwner by default). Audit-before-erase and fail-closed: if the attempt row cannot persist nothing is erased (503 + `Sec-Audit-Failed`); a rolled-back store is reported as a partial 500, never a false success. Erasure does not unenroll — a still-enrolled agent re-creates its rows, and a returning agent id is, best effort, added back to the All Devices group only (its other group memberships are removed). REST only, by recorded ADR-1005 exception (#2102): no MCP twin until MCP has a destructive-operation gate. *(Evidence: `server/core/src/agent_decommission.{hpp,cpp}`, `sle_routes.hpp`.)*
+`DELETE /api/v1/sle/agents/{agent_id}` erases a decommissioned device's stored rows across eleven per-agent stores (generic, software and device inventory, app-perf daily, software licensing, app usage, offline endpoint presence, certificate inventory, the Guardian compliance census, the device's protection record, and the device's management-group memberships) on one scoped `Decommission:Delete` grant (Administrator and ITServiceOwner by default). Audit-before-erase and fail-closed: if the attempt row cannot persist nothing is erased (503 + `Sec-Audit-Failed`); a rolled-back store is reported as a partial 500, never a false success. Erasure does not unenroll — a still-enrolled agent re-creates its rows, and a returning agent id is, best effort, added back to the All Devices group only (its other group memberships are removed). REST only, by recorded ADR-1005 exception (#2102): no MCP twin until MCP has a destructive-operation gate. *(Evidence: `server/core/src/agent_decommission.{hpp,cpp}`, `sle_routes.hpp`.)*
 
 ---
 
