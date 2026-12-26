@@ -1136,6 +1136,7 @@ TEST_CASE("LX-19a a stat answer without the type bit gives no row and an error; 
     const auto p = run(fake);
     CHECK(p.outcome == ProcessOutcome::partial_enumeration_error);
     CHECK(p.error == EIO);
+    CHECK(p.unlisted == 1);
     CHECK(numbers(p) == std::vector<std::uint64_t>{4});
 }
 
