@@ -39,6 +39,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -527,6 +528,177 @@ TEST_CASE("delete_file_object carries the answer of the unlink", "[certificates_
     CHECK(answer.status == "refused");
     CHECK(answer.reason == "place_changed");
     CHECK(w.unlinks.size() == 1);
+}
+
+// ---- the System keychain and a Windows system store ----
+
+namespace {
+
+namespace ya = yuzu::agent;
+
+const std::string kKeychain = "/Library/Keychains/System.keychain";
+const std::string kRealSha1 = "E363C8FA8D5CC5087456542669F6C633267587F2"; // SHA-1 of the DER of kRealSystemDefaultCertPem
+
+/// A whole keychain item holding the DER of `pem`.
+cd::Item keychain_item_of(const std::string& pem) {
+    const std::string der = der_of(pem);
+    cd::Item it = item_of(id_of(pem), kKeychain, 0);
+    it.occ.store_or_path = kKeychain;
+    it.bytes = yuzu::shared::SecretOctets();
+    it.bytes.assign(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(der.data()), der.size()));
+    it.der_len = der.size();
+    return it;
+}
+
+struct Keychain {
+    cx::CommandEnd end{cx::CommandEnd::How::exited, 0};
+    std::optional<bool> present = false;
+    int commands = 0;
+    int reads = 0;
+    std::string sha1, path;
+
+    cx::KeychainOps ops() {
+        cx::KeychainOps o;
+        o.run_delete = [this](const std::string& sha, const std::string& keychain) {
+            ++commands;
+            sha1 = sha;
+            path = keychain;
+            return end;
+        };
+        o.still_present = [this] {
+            ++reads;
+            return present;
+        };
+        return o;
+    }
+};
+
+} // namespace
+
+TEST_CASE("command_end reads every way a command can end", "[certificates_delete][keychain]") {
+    using R = ya::TerminationReason;
+    using H = cx::CommandEnd::How;
+    const auto exited = cx::command_end(R::exited, 3);
+    CHECK(exited.how == H::exited);
+    CHECK(exited.exit_code == 3);
+    CHECK(cx::command_end(R::spawn_error, -1).how == H::not_started);
+    for (const R r : {R::signaled, R::deadline, R::cancelled, R::line_limit})
+        CHECK(cx::command_end(r, -1).how == H::uncertain);
+}
+
+TEST_CASE("delete_keychain_item asks for the SHA-1 of the item in its own keychain", "[certificates_delete][keychain]") {
+    Keychain k;
+    const auto answer = cx::delete_keychain_item(keychain_item_of(kReal), k.ops());
+    CHECK(answer.status == "ok");
+    CHECK(k.commands == 1);
+    CHECK(k.reads == 1);
+    CHECK(k.sha1 == kRealSha1);
+    CHECK(k.path == kKeychain);
+}
+
+TEST_CASE("delete_keychain_item answers each end of the command and each verify read", "[certificates_delete][keychain]") {
+    using H = cx::CommandEnd::How;
+    struct Case {
+        const char* what;
+        cx::CommandEnd end;
+        std::optional<bool> present;
+        std::string_view status, reason;
+        int reads;
+    };
+    const std::vector<Case> cases = {
+        {"exited 0 and gone", {H::exited, 0}, false, "ok", "", 1},
+        {"exited 0 and still there", {H::exited, 0}, true, "failed", "still_present", 1},
+        {"exited 0 and the keychain unreadable", {H::exited, 0}, std::nullopt, "failed", "delete_unverified", 1},
+        {"exited 1", {H::exited, 1}, std::nullopt, "failed", "delete_failed", 0},
+        {"never started", {H::not_started, -1}, std::nullopt, "failed", "delete_failed", 0},
+        {"ended in an unknown state", {H::uncertain, -1}, false, "failed", "delete_unverified", 0},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        Keychain k;
+        k.end = c.end;
+        k.present = c.present;
+        const auto answer = cx::delete_keychain_item(keychain_item_of(kReal), k.ops());
+        CHECK(answer.status == c.status);
+        CHECK(answer.reason == c.reason);
+        CHECK(k.commands == 1);
+        CHECK(k.reads == c.reads);
+    }
+}
+
+TEST_CASE("delete_keychain_item refuses an item that is not whole before it runs anything", "[certificates_delete][keychain]") {
+    const auto refused = [](cd::Item item) {
+        Keychain k;
+        const auto answer = cx::delete_keychain_item(item, k.ops());
+        CHECK(answer.status == "refused");
+        CHECK(answer.reason == "place_unreadable");
+        CHECK(k.commands == 0);
+    };
+    {
+        INFO("over the object bound");
+        cd::Item it = keychain_item_of(kReal);
+        it.over_object_bound = true;
+        refused(std::move(it));
+    }
+    {
+        INFO("a piece of a larger object");
+        cd::Item it = keychain_item_of(kReal);
+        it.der_len = sc::kMaxObjectBytes + 1;
+        refused(std::move(it));
+    }
+    {
+        INFO("bytes shorter than the object");
+        cd::Item it = keychain_item_of(kReal);
+        it.der_len += 1;
+        refused(std::move(it));
+    }
+    {
+        INFO("no bytes");
+        cd::Item it = keychain_item_of(kReal);
+        it.bytes = yuzu::shared::SecretOctets();
+        it.der_len = 0;
+        refused(std::move(it));
+    }
+}
+
+TEST_CASE("store_delete_answer maps every shape of the store delete", "[certificates_delete][store]") {
+    using BS = ya::BoundedStatus;
+    namespace win = ya::win;
+    struct Case {
+        const char* what;
+        win::CertStoreDelete r;
+        std::string_view status, reason;
+    };
+    const auto done = [](auto set) {
+        win::CertStoreDelete r;
+        r.status = BS::Completed;
+        set(r);
+        return r;
+    };
+    const auto with = [](BS s) {
+        win::CertStoreDelete r;
+        r.status = s;
+        return r;
+    };
+    const std::vector<Case> cases = {
+        {"removed", done([](auto& r) { r.found = r.deleted = true; }), "ok", ""},
+        {"found, the delete answered an error", done([](auto& r) { r.found = true; r.delete_error = 5; }), "failed", "delete_failed"},
+        {"not in the store", done([](auto&) {}), "refused", "place_changed"},
+        {"the walk stopped on a fault", done([](auto& r) { r.enum_error = 5; }), "failed", "delete_failed"},
+        {"the store is gone", done([](auto& r) { r.open_error = win::kStoreAbsentError; }), "refused", "place_changed"},
+        {"the store name refused", done([](auto& r) { r.open_error = win::kStoreNameRefusedError; }), "refused", "place_unreadable"},
+        {"the store would not open", done([](auto& r) { r.open_error = 5; }), "failed", "delete_failed"},
+        {"timed out", with(BS::TimedOut), "failed", "delete_unverified"},
+        {"worker abandoned", with(BS::Abandoned), "failed", "delete_unverified"},
+        {"another call in flight", with(BS::Busy), "failed", "delete_failed"},
+        {"worker never ran", with(BS::Rejected), "failed", "delete_failed"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        const auto answer = cx::store_delete_answer(c.r);
+        CHECK(answer.status == c.status);
+        CHECK(answer.reason == c.reason);
+    }
 }
 
 #ifndef _WIN32

@@ -21,7 +21,14 @@
 #include <cert_budget.hpp>
 #include <cert_object.hpp>
 #include <cert_rows.hpp>
+#include <cert_x509.hpp>
 #include <fs_read.hpp>
+#include <macos_console_user.hpp>
+
+#include <yuzu/agent/subprocess_runner.hpp>
+#include <yuzu/agent/win_cert_store_delete.hpp>
+
+#include <openssl/evp.h>
 
 #ifndef _WIN32
 #include <fs_walk_posix.hpp>
@@ -34,6 +41,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -315,5 +323,92 @@ inline constexpr Answer kDeadlineExceeded{"refused", "deadline_exceeded"};
     return {"failed", "delete_failed"};
 }
 #endif // !_WIN32
+
+// ---- the System keychain: one `security delete-certificate` and a read that proves the answer ----
+
+/// How the delete command ended, from the one fact that matters here: did it run to an exit code, never start, or end in a
+/// way that leaves the keychain's state unknown (a signal, the deadline, a cancel: the command may have completed).
+struct CommandEnd {
+    enum class How { exited, not_started, uncertain };
+    How how = How::uncertain;
+    int exit_code = -1; ///< meaningful with `exited`
+};
+
+[[nodiscard]] inline CommandEnd command_end(::yuzu::agent::TerminationReason reason, int exit_code) {
+    using R = ::yuzu::agent::TerminationReason;
+    switch (reason) {
+    case R::exited: return {CommandEnd::How::exited, exit_code};
+    case R::spawn_error: return {CommandEnd::How::not_started, -1};
+    case R::signaled:
+    case R::deadline:
+    case R::cancelled:
+    case R::line_limit: break;
+    }
+    return {CommandEnd::How::uncertain, -1}; // a reason this build does not know fails to unknown, never to "did not run"
+}
+
+struct KeychainOps {
+    /// Runs the delete of the certificate with this SHA-1 (40 upper-case hex digits) from this keychain.
+    std::function<CommandEnd(const std::string& sha1_hex, const std::string& keychain_path)> run_delete;
+    /// Reads the keychain again once the command exited 0: whether the certificate is still in it, or nothing when the
+    /// keychain could not be read. Never asked for any other end of the command.
+    std::function<std::optional<bool>()> still_present;
+};
+
+/// Removes the keychain item `item` names by the SHA-1 of its bytes. The item must be whole (a piece of a larger object, or
+/// one over the object bound, has no digest to ask for). A command that ended in an unknown state answers `delete_unverified`
+/// without a verify read; one that exited 0 is believed only when a read of the keychain does not find the certificate.
+[[nodiscard]] inline Answer delete_keychain_item(const cd::Item& item, const KeychainOps& ops) {
+    if (item.over_object_bound || item.pieced() || item.piece_offset != 0 || item.bytes.size() != item.der_len || item.bytes.size() == 0)
+        return kPlaceUnreadable;
+    auto sha1 = ::yuzu::cert_x509::digest_hex(EVP_sha1(), item.bytes.view());
+    if (!sha1)
+        return kPlaceUnreadable;
+    for (char& c : *sha1)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+
+    const CommandEnd end = ops.run_delete(*sha1, item.occ.store_or_path);
+    switch (end.how) {
+    case CommandEnd::How::uncertain: return {"failed", "delete_unverified"};
+    case CommandEnd::How::not_started: return {"failed", "delete_failed"};
+    case CommandEnd::How::exited: break;
+    }
+    std::optional<bool> still;
+    if (end.exit_code == 0 && ops.still_present)
+        still = ops.still_present();
+    switch (::yuzu::macos::classify_delete_verdict(end.exit_code, still)) {
+    case ::yuzu::macos::DeleteVerdict::kCommandFailed: return {"failed", "delete_failed"};
+    case ::yuzu::macos::DeleteVerdict::kVerifyUnreadable: return {"failed", "delete_unverified"};
+    case ::yuzu::macos::DeleteVerdict::kStillPresent: return {"failed", "still_present"};
+    case ::yuzu::macos::DeleteVerdict::kDeleted: return kDeleted;
+    }
+    return {"failed", "delete_unverified"};
+}
+
+// ---- a Windows system store: the answer of agent-core's one bounded delete ----
+
+/// What the answer of the store delete means. A call that timed out or whose worker was abandoned may still complete, so the
+/// certificate's state is unknown; a store that is not there or a certificate that is not in it is a place that
+/// is not what the read showed; every other error is a failed delete.
+[[nodiscard]] inline Answer store_delete_answer(const ::yuzu::agent::win::CertStoreDelete& r) {
+    using ::yuzu::agent::BoundedStatus;
+    namespace win = ::yuzu::agent::win;
+    switch (r.status) {
+    case BoundedStatus::Completed: break;
+    case BoundedStatus::TimedOut:
+    case BoundedStatus::Abandoned: return {"failed", "delete_unverified"};
+    case BoundedStatus::Busy:
+    case BoundedStatus::Rejected: return {"failed", "delete_failed"}; // no worker ran: nothing was asked of the store
+    }
+    if (r.open_error == win::kStoreAbsentError)
+        return kPlaceChanged;
+    if (r.open_error == win::kStoreNameRefusedError)
+        return kPlaceUnreadable;
+    if (r.open_error != 0)
+        return {"failed", "delete_failed"};
+    if (r.found)
+        return r.deleted ? kDeleted : Answer{"failed", "delete_failed"};
+    return r.enum_error != 0 ? Answer{"failed", "delete_failed"} : kPlaceChanged;
+}
 
 } // namespace yuzu::certificates_delete
