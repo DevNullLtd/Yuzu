@@ -211,3 +211,24 @@ TEST_CASE("access page: elevation and check are static markup with the bounds th
     // No per-row elevate anywhere: the handlers read fixed ids and so act on the caller only.
     CHECK_THAT(yuzu::server::kYuzuAccessJs, ContainsSubstring("document.getElementById('el-j')"));
 }
+
+TEST_CASE("access glue: the Person cells read the administrator-only mapping and write through "
+          "the dialog module",
+          "[access][js]") {
+    const std::string& js = yuzu::server::kYuzuAccessJs;
+    for (const char* token :
+         {"window.YuzuDialog.request('GET', PERSON_URL, {})",
+          "'/api/v1/account-persons?limit=1000'",
+          "window.YuzuDialog.request('PUT', '/api/v1/account-persons', { json: { principal: name, "
+          "person_id: p } })",
+          "window.YuzuDialog.request('POST', '/api/v1/account-persons/clear', { json: { principal: "
+          "name } })",
+          // None only when the whole mapping was read; a refused read is Not shown, a failed one
+          // Unknown.
+          "else if (d.truncated) td.textContent = 'Not shown';",
+          "res.status === 401 || res.status === 403 ? 'Not shown' : 'Unknown'",
+          "if (id === 'acc-users') fillPersons();"}) {
+        INFO(token);
+        CHECK_THAT(js, ContainsSubstring(token));
+    }
+}
