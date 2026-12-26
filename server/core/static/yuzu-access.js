@@ -366,6 +366,9 @@
           if (label) td.appendChild(document.createTextNode(label));
           else if (d.truncated) td.textContent = 'Not shown';
           else td.appendChild(el('span', 'hint', 'None'));
+          // An account the read did not return (a truncated list) has an unknown hand-set value:
+          // no Edit button, so an empty submit can never clear a person this page did not see.
+          if (!a && d.truncated) return;
           var btn = el('button', 'btn link sm', 'Edit');
           btn.type = 'button';
           btn.dataset.act = 'person';

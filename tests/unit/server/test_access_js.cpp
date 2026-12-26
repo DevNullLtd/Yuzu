@@ -226,6 +226,7 @@ TEST_CASE("access glue: the Person cells read the administrator-only mapping and
           // None only when the whole mapping was read; a refused read is Not shown, a failed one
           // Unknown.
           "else if (d.truncated) td.textContent = 'Not shown';",
+          "if (!a && d.truncated) return;",
           "res.status === 401 || res.status === 403 ? 'Not shown' : 'Unknown'",
           "if (id === 'acc-users') fillPersons();"}) {
         INFO(token);
