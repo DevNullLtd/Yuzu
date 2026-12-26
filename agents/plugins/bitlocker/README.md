@@ -73,14 +73,19 @@ Rows are pipe-delimited, but the row shape is genuinely different per OS, not on
 | Status | Completeness | Provenance | When |
 |---|---|---|---|
 | `OK` | PARTIAL | `bitlocker:volume_enumeration_truncated` | Windows only — the shared bounded-WMI-query row cap truncated the encryptable-volume list (`bitlocker_plugin.cpp:136-137`) |
+| `UNAVAILABLE` | `PARTIAL` | `subprocess_runner:spawn_error` | macOS only — the `fdesetup` or `diskutil` child could not be spawned at all |
+| `CONSTRAINED` | `PARTIAL` | `subprocess_runner:deadline` | macOS only — the runner's 20s deadline elapsed and the still-running tool was killed |
+| `CONSTRAINED` | `PARTIAL` | `subprocess_runner:cancelled` | macOS only — the run was cancelled before it finished |
+| `CONSTRAINED` | `PARTIAL` | `subprocess_runner:signaled` | macOS only — the tool was killed by a signal rather than exiting cleanly |
+| `OK` | `PARTIAL` | `subprocess_runner:line_limit` | macOS only — the runner deliberately capped output at its line limit and killed a still-producing child |
 
-This is the plugin's only `set_result_status` call. Every other run leaves the status unset: the agent records `UNDECLARED`, and all three sample captures show `UNDECLARED / UNKNOWN /` for a clean run.
+These are the plugin's only `set_result_status` calls. On macOS a later tool's status replaces an earlier one's. Every other run leaves the status unset: the agent records `UNDECLARED`, and all three sample captures show `UNDECLARED / UNKNOWN /` for a clean run.
 
 ### Where the data goes
 
 - **Instruction result only.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore at the DSL default 90-day retention (`docs/yaml-dsl-spec.md` `spec.response.retentionDays`, not overridden by this definition), queryable at `/api/responses/{id}` and chartable via the `pie` / `single_series` visualization declared in the YAML (`content/definitions/bitlocker.yaml:69-76`).
 - **Visualization caveat.** `result_parsing.hpp` treats `bitlocker` as a key|value-schema plugin, and the chart filters on `whereField: 0, whereEquals: volume` (`content/definitions/bitlocker.yaml:72-73`). That filter matches every Windows and Linux row and every macOS per-volume `volume|` row, but macOS's global `filevault|...` row has `filevault`, not `volume`, in field 0 — it is silently excluded from the "BitLocker volumes seen across the fleet" pie chart.
-- **Not consumed by** daily-sync inventory, the Echo warehouse, DEX, or metrics — `bitlocker`/`security.encryption.state` do not appear in `typed_inventory_sources.hpp`, `software_inventory_store.cpp`, or the Echo sources. (DEX's `security.bitlocker_error` observation type, `server/core/src/dex_routes.cpp:109`, is an unrelated tamper/health event taxonomy label, not a consumer of this plugin's rows.)
+- **Consumed by** the daily-sync `protection` source (ADR-0016): its `state` action is read once a day, and a call that does not answer, a bounded read that did not complete or a tool that hit its deadline skips that cycle and sends nothing. **Not consumed by** the Echo warehouse, DEX, or metrics. (DEX's `security.bitlocker_error` observation type, `server/core/src/dex_routes.cpp:109`, is an unrelated tamper/health event taxonomy label, not a consumer of this plugin's rows.)
 - **Sensitivity.** `volume` rows carry a drive letter, block-device basename, or APFS volume label — not a device serial, MAC, hostname, username, or installed-software name; `conversion_status`/`percentage_encrypted`/`encryption_method`/`protection_status` describe the encryption state only.
 - **Bundled in** (not siblings — instruction-set references, not data producers): `core.security.endpoint-security` (`content/definitions/security_set.yaml:30`) and the visualization demo set `demo.visualization.fleet-posture` (`content/definitions/visualization_demo_set.yaml:48`).
 - **MCP / REST.** Discover: `discover_plugins` (summary) → `yuzu://plugin-docs` (this page as data) → `discover_instructions` / `get_definition("security.encryption.state")`. Run: `execute_instruction {definition_id, parameters}`. Read: `/api/responses/{id}`.
