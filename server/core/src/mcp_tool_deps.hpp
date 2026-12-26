@@ -72,6 +72,7 @@
 #include "hardware_list_model.hpp" // HardwareCiDetail
 #include "inventory_types.hpp"    // InventoryDevicesResult
 #include "outbound_connection.hpp" // outbound::Connection / ConnectionError (store-free)
+#include "outbound_replay_preview.hpp" // outbound::ReplayPreview
 #include "outbound_connection_health.hpp" // outbound::HealthFn (pure, store-free)
 #include "outbound_resolution_service.hpp" // outbound::ResolutionService's result and argument types
 #include "outbound_submit_ticket.hpp" // outbound::OutboundRequestPorts (closures only, store-free)
@@ -260,6 +261,18 @@ struct ToolDeps {
             const outbound::Actor&, const outbound::ResolveCommand&)>;
     OutboundCancelFn outbound_cancel_fn;
     OutboundResolveFn outbound_resolve_fn;
+
+    // Replay and preview of an outbound request (PR 2.4; mcp_tools_outbound.cpp): the two closures
+    // of the same ResolutionService that REST POST .../replay and GET .../preview use. The preview
+    // opens no credential and sends nothing. Unset means "not wired", as above.
+    using OutboundReplayFn =
+        std::function<outbound::ResolutionService::Result<outbound::ResolutionResult>(
+            const outbound::Actor&, const outbound::ReplayCommand&)>;
+    using OutboundPreviewFn =
+        std::function<outbound::ResolutionService::Result<outbound::ReplayPreview>(
+            const outbound::Actor&, std::string_view id)>;
+    OutboundReplayFn outbound_replay_fn;
+    OutboundPreviewFn outbound_preview_fn;
 };
 
 } // namespace yuzu::server::mcp

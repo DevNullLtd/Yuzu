@@ -57,8 +57,8 @@ TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp
 MUTANTS = [
     # --- one request in flight per connection (the claim) ---
     ("01-one-in-flight-check-removed", "outbound_request_store.cpp", [
-        ('"AND NOT EXISTS (SELECT 1 FROM outbound_request_store.request s WHERE "\n            "s.connection_id = r.connection_id AND s.state = \'sending\') ORDER BY "',
-         '"ORDER BY "')]),
+        ('"AND NOT EXISTS (SELECT 1 FROM outbound_request_store.request s WHERE "\n            "s.connection_id = r.connection_id AND s.state = \'sending\') "',
+         '""')]),
     ("02-check-ignores-expired-sending-rows", "outbound_request_store.cpp", [
         ("s.connection_id = r.connection_id AND s.state = 'sending')",
          "s.connection_id = r.connection_id AND s.state = 'sending' AND s.claim_expires_at > now())")]),
@@ -94,8 +94,8 @@ MUTANTS = [
         ("set(RequestState::Delivered, reason::kDeliveredReferenceUnknown,",
          "set(RequestState::NeedsResolution, reason::kDeliveredReferenceUnknown,")]),
     ("14-ambiguous-maps-to-retry-wait", "outbound_sender.cpp", [
-        ('set(RequestState::NeedsResolution, "ambiguous", reason::kAmbiguousSend);',
-         'set(RequestState::RetryWait, "ambiguous", reason::kAmbiguousSend);')]),
+        ('set(RequestState::NeedsResolution, attempt_result::kAmbiguous, reason::kAmbiguousSend);',
+         'set(RequestState::RetryWait, attempt_result::kAmbiguous, reason::kAmbiguousSend);')]),
     ("15-throttle-end-forgets-the-group-hold", "outbound_sender.cpp", [
         ("out.group_hold = std::min(d.seconds, kRetryAfterHorizonCap);",
          "out.group_hold = std::chrono::seconds{0};")]),

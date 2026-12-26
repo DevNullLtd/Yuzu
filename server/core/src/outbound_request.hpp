@@ -28,6 +28,8 @@ inline constexpr std::chrono::seconds kDefaultTtl{24 * 60 * 60};
 inline constexpr std::chrono::seconds kMaxTtl{7 * 24 * 60 * 60};
 inline constexpr std::size_t kMaxSubmitterBytes = 256;
 inline constexpr std::size_t kMaxCallerKeyBytes = 128;
+/// Longest ordering key (same charset and bound as a caller key; the column CHECK says the same).
+inline constexpr std::size_t kMaxOrderingKeyBytes = 128;
 /// Longest canonical variable bytes a request may hold (the column CHECK says the same).
 inline constexpr std::size_t kMaxVariablesBytes = 262144;
 /// The global queue cap: requests in a queued state, and the rendered body bytes they hold.
@@ -107,8 +109,9 @@ state_from_name(std::string_view text) noexcept {
     return std::nullopt;
 }
 
-/// A state that ends a request. The table has one move out of them: dead -> pending (replay, a
-/// later PR).
+/// A state that ends a request. The table has two moves out of them, both from dead: dead ->
+/// pending (the operator replay, PR 2.4) and dead -> cancelled (the operator release of a keyed
+/// head).
 [[nodiscard]] constexpr bool is_terminal(RequestState state) noexcept {
     switch (state) {
     case RequestState::Delivered:
@@ -149,9 +152,10 @@ constexpr std::uint16_t bit(RequestState s) noexcept {
 /// One row per state, in enumerator order. Who makes each move: pending -> sending,
 /// retry_wait -> sending, sending -> delivered/retry_wait/needs_resolution/dead (PR 1.6, 1.7);
 /// pending/retry_wait -> expired (this PR, expire_due); pending/retry_wait -> dead (1.6);
-/// pending/retry_wait -> cancelled (1.9); needs_resolution -> delivered/pending/abandoned and
-/// dead -> pending (1.9). A claimed request never expires: it finishes its attempt first
-/// (sending -> expired is absent on purpose).
+/// pending/retry_wait -> cancelled (1.9); needs_resolution -> delivered/pending/abandoned (1.9);
+/// dead -> pending (the operator replay, PR 2.4); dead -> cancelled is the operator release of a
+/// keyed head (2.3; the store allows it only for a request that carries an ordering key). A claimed
+/// request never expires: it finishes its attempt first (sending -> expired is absent on purpose).
 inline constexpr TransitionRow kTransitions[] = {
     {RequestState::Pending,
      detail::bit(RequestState::Sending) | detail::bit(RequestState::Expired) |
@@ -166,7 +170,7 @@ inline constexpr TransitionRow kTransitions[] = {
                                         detail::bit(RequestState::Pending) |
                                         detail::bit(RequestState::Abandoned)},
     {RequestState::Delivered, 0},
-    {RequestState::Dead, detail::bit(RequestState::Pending)},
+    {RequestState::Dead, detail::bit(RequestState::Pending) | detail::bit(RequestState::Cancelled)},
     {RequestState::Cancelled, 0},
     {RequestState::Expired, 0},
     {RequestState::Abandoned, 0},
@@ -197,6 +201,7 @@ static_assert(detail::transitions_complete());
 enum class RequestError : std::uint8_t {
     BadSubmitter,
     BadCallerKey,
+    BadOrderingKey,
     BadTtl,
     BadId,
     UnknownDefinition,
@@ -213,7 +218,10 @@ enum class RequestError : std::uint8_t {
     NotFound,
     DbError,
     /// The enqueue transaction was sent but whether it committed is not known. The request may
-    /// exist: the caller reads it by its caller key, never resubmits without the same key.
+    /// exist: the caller reads it by its caller key, never resubmits without the same key. An
+    /// operator change (cancel, delivered, send again, abandon, replay) answers it too, when its
+    /// statement matched and the commit then failed: the caller reads the request to see whether
+    /// the change was made.
     OutcomeUnknown,
     kCount,
 };
@@ -224,6 +232,8 @@ enum class RequestError : std::uint8_t {
         return "bad_submitter";
     case RequestError::BadCallerKey:
         return "bad_caller_key";
+    case RequestError::BadOrderingKey:
+        return "bad_ordering_key";
     case RequestError::BadTtl:
         return "bad_ttl";
     case RequestError::BadId:
@@ -268,6 +278,8 @@ enum class RequestError : std::uint8_t {
         return "the submitter is empty or too long";
     case RequestError::BadCallerKey:
         return "the caller key is not 1 to 128 characters of letters, digits and . _ : -";
+    case RequestError::BadOrderingKey:
+        return "the ordering key is not 1 to 128 characters of letters, digits and . _ : -";
     case RequestError::BadTtl:
         return "the lifetime is not between one second and the maximum";
     case RequestError::BadId:
@@ -339,6 +351,19 @@ enum class RequestError : std::uint8_t {
     return true;
 }
 
+/// `[A-Za-z0-9._:-]{1,128}`, the same rule as a caller key.
+[[nodiscard]] constexpr bool valid_ordering_key(std::string_view key) noexcept {
+    if (key.empty() || key.size() > kMaxOrderingKeyBytes)
+        return false;
+    for (const char c : key) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == ':' || c == '-';
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
 /// SHA-256 over the length-prefixed (u32 big-endian) fields of `fields`. nullopt when a field is
 /// over 4 GiB or the digest provider fails.
 [[nodiscard]] std::optional<Sha256Digest>
@@ -353,11 +378,14 @@ digest_fields(const std::vector<std::string_view>& fields);
 
 /// What a caller key is bound to: pack name, pack version, pack digest, definition id, connection
 /// id, registry version and the canonical variable bytes (canonical_variable_bytes). The same key
-/// with another payload digest is a conflict.
+/// with another payload digest is a conflict. A request with an ordering key also binds it: two
+/// more fields, the literal `ordering_key` and the key, follow the variables. Without a key nothing
+/// is appended, so an unkeyed digest is the same value as before ordering keys existed.
 [[nodiscard]] std::optional<Sha256Digest>
 payload_digest(std::string_view pack, std::uint32_t pack_version, const Sha256Digest& pack_digest,
                std::string_view definition_id, std::int64_t connection_id,
-               std::uint32_t registry_version, std::string_view canonical_variables);
+               std::uint32_t registry_version, std::string_view canonical_variables,
+               std::optional<std::string_view> ordering_key = std::nullopt);
 
 /// Lower-case hex of `bytes`.
 [[nodiscard]] std::string to_hex(const Sha256Digest& digest);
@@ -372,6 +400,10 @@ struct NewRequest {
     std::string submitter;
     Sha256Digest namespace_key{};
     std::optional<std::string> caller_key;
+    /// Yuzu does not start sending this request until every earlier request of the same connection,
+    /// submitter and ordering key has ended; the store gives each keyed request its position when
+    /// it enqueues it.
+    std::optional<std::string> ordering_key;
     Sha256Digest payload_digest{};
     std::string variables; ///< canonical variable bytes, the bytes payload_digest covers
     std::int32_t body_bytes = 0;
@@ -398,6 +430,12 @@ struct RequestRecord {
     std::string submitter;
     std::string namespace_key_hex;
     std::optional<std::string> caller_key;
+    std::optional<std::string> ordering_key;
+    /// Position among the requests that carry an ordering key; set exactly when ordering_key is.
+    std::optional<std::int64_t> ordering_seq;
+    /// Id of the earliest earlier request of this request's ordering scope that still holds the key
+    /// (uuid text). Filled by the store's get only, never by list, list_by_state or the claim.
+    std::optional<std::string> blocked_by;
     std::string payload_digest_hex;
     std::optional<std::string> variables; ///< only when the read asked for them
     std::int32_t body_bytes = 0;
@@ -440,12 +478,21 @@ inline constexpr std::string_view kReadFailed = "read_failed";
 inline constexpr std::string_view kPaced = "paced";
 inline constexpr std::string_view kClaimLostBeforeIntent = "claim_lost_before_intent";
 inline constexpr std::string_view kClaimLostAfterIntent = "claim_lost_after_intent";
-/// Written by an operator action (PR 1.9), never by the sender.
+/// Written by an operator action (PR 1.9, replay PR 2.4), never by the sender.
 inline constexpr std::string_view kOperatorCancelled = "operator_cancelled";
 inline constexpr std::string_view kOperatorDelivered = "operator_delivered";
 inline constexpr std::string_view kOperatorResend = "operator_resend";
+inline constexpr std::string_view kOperatorReplayed = "operator_replayed";
 inline constexpr std::string_view kOperatorAbandoned = "operator_abandoned";
 } // namespace reason
+
+/// The two attempt results (the `result` text of an attempt row) with which the sender ends an
+/// attempt whose effect on the vendor is unknown. The sender writes them and the resolution
+/// service's check of an earlier attempt reads them, so both use these.
+namespace attempt_result {
+inline constexpr std::string_view kAmbiguous = "ambiguous";
+inline constexpr std::string_view kException = "exception";
+} // namespace attempt_result
 
 /// Longest `external_ref` the store accepts (the column's own bound, in bytes here).
 inline constexpr std::size_t kMaxExternalRefBytes = 256;

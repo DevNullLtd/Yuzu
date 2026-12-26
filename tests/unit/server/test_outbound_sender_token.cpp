@@ -168,6 +168,7 @@ public:
         return true;
     }
     RequestResult<std::int64_t> count_audit_owed() const override { return 0; }
+    RequestResult<std::int64_t> oldest_audit_owed_age_seconds() const override { return 0; }
     std::expected<Connection, ConnectionError> connection(std::int64_t) const override {
         return conn;
     }

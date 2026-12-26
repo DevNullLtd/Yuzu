@@ -13,9 +13,9 @@ namespace {
 
 using Json = nlohmann::json;
 
-constexpr std::array<std::string_view, 7> kArgumentKeys = {
-    "connection_id", "pack",        "definition_id", "variables",
-    "caller_key",    "ttl_seconds", "approval_id"};
+constexpr std::array<std::string_view, 8> kArgumentKeys = {
+    "connection_id", "pack",         "definition_id", "variables",
+    "caller_key",    "ordering_key", "ttl_seconds",   "approval_id"};
 
 [[nodiscard]] bool known_key(std::string_view key) {
     for (const auto k : kArgumentKeys)
@@ -130,6 +130,16 @@ std::expected<SubmitArguments, ArgumentFault> parse_submit_arguments(const Json&
         return fault("bad_caller_key",
                      "caller_key must be 1 to 128 characters of letters, digits and . _ : -");
 
+    const auto ordering = arguments.find("ordering_key");
+    if (ordering != arguments.end()) {
+        if (!ordering->is_string())
+            return fault("bad_ordering_key", "ordering_key must be a string");
+        out.ordering_key = ordering->get<std::string>();
+        if (!valid_ordering_key(*out.ordering_key))
+            return fault("bad_ordering_key",
+                         "ordering_key must be 1 to 128 characters of letters, digits and . _ : -");
+    }
+
     const auto ttl = arguments.find("ttl_seconds");
     if (ttl != arguments.end()) {
         if (!ttl->is_number_integer())
@@ -184,6 +194,7 @@ SubmitRequest make_submit_request(const SubmitArguments& args, std::string_view 
     request.definition_id = args.definition_id;
     request.variables = args.variables;
     request.caller_key = args.caller_key;
+    request.ordering_key = args.ordering_key;
     request.ttl = ttl;
     request.surface = SubmitSurface::Mcp;
     if (!token_id.empty())
@@ -196,8 +207,15 @@ std::optional<std::string> build_ticket_subject(const SubmitArguments& args,
                                                 const Sha256Digest& payload_digest) {
     const std::string payload_hex = to_hex(payload_digest);
     const std::string ttl_text = std::to_string(requested_ttl(args).count());
-    const auto binding =
-        digest_fields({kSubjectHeader, payload_hex, std::string_view{args.caller_key}, ttl_text});
+    // The payload digest already covers an ordering key; it is also bound here, so the binding does
+    // not depend on the digest the caller passed in. Without a key the fields are the same as ever.
+    std::vector<std::string_view> binding_fields{kSubjectHeader, payload_hex,
+                                                 std::string_view{args.caller_key}, ttl_text};
+    if (args.ordering_key) {
+        binding_fields.emplace_back("ordering_key");
+        binding_fields.emplace_back(*args.ordering_key);
+    }
+    const auto binding = digest_fields(binding_fields);
     if (!binding)
         return std::nullopt;
 
@@ -208,6 +226,8 @@ std::optional<std::string> build_ticket_subject(const SubmitArguments& args,
     out += "\ndefinition_id: " + fold_for_subject(args.definition_id, kSubjectNameClip);
     out += "\nttl_seconds: " + ttl_text + " (counted from the creation of this approval)";
     out += "\ncaller_key: present";
+    if (args.ordering_key)
+        out += "\nordering_key: present";
     out += "\nvariables: " + std::to_string(args.variables.size());
     for (const auto& [name, value] : args.variables)
         out += "\n  " + fold_for_subject(name, kSubjectNameClip) + ": " +
@@ -239,6 +259,7 @@ std::optional<std::string> build_operator_ticket_subject(std::string_view tool_n
     const auto confirm = text_of("confirm_duplicate_risk");
     const auto note = text_of("note");
     const auto ref = text_of("external_ref");
+    const auto token = text_of("preview_token");
 
     // Each optional field enters the digest as a presence flag and its exact bytes.
     const auto flag = [](const std::optional<std::string>& v) {
@@ -247,10 +268,27 @@ std::optional<std::string> build_operator_ticket_subject(std::string_view tool_n
     const auto bytes = [](const std::optional<std::string>& v) {
         return v ? std::string_view{*v} : std::string_view{};
     };
-    const auto binding = digest_fields({kOperatorSubjectHeader, tool_name, flag(id), bytes(id),
-                                        flag(action), bytes(action), flag(attempt), bytes(attempt),
-                                        flag(confirm), bytes(confirm), flag(note), bytes(note),
-                                        flag(ref), bytes(ref)});
+    std::vector<std::string_view> binding_fields{kOperatorSubjectHeader,
+                                                 tool_name,
+                                                 flag(id),
+                                                 bytes(id),
+                                                 flag(action),
+                                                 bytes(action),
+                                                 flag(attempt),
+                                                 bytes(attempt),
+                                                 flag(confirm),
+                                                 bytes(confirm),
+                                                 flag(note),
+                                                 bytes(note),
+                                                 flag(ref),
+                                                 bytes(ref)};
+    // A call with no preview token adds no token field to the binding and no `preview_token` line
+    // to the subject.
+    if (token) {
+        binding_fields.emplace_back("preview_token");
+        binding_fields.emplace_back(*token);
+    }
+    const auto binding = digest_fields(binding_fields);
     if (!binding)
         return std::nullopt;
 
@@ -271,13 +309,17 @@ std::optional<std::string> build_operator_ticket_subject(std::string_view tool_n
     out += kOperatorSubjectHeader;
     out += "\ntool: " + std::string{tool_name};
     out += "\nid: " + shown(id, "id");
-    out += "\naction: " +
-           (tool_name == "cancel_outbound_request" ? std::string{"cancel"}
-                                                    : shown(action, "action"));
+    out += "\naction: " + (tool_name == "cancel_outbound_request"    ? std::string{"cancel"}
+                           : tool_name == "replay_outbound_request"  ? std::string{"replay"}
+                           : tool_name == "preview_outbound_request" ? std::string{"preview"}
+                                                                     : shown(action, "action"));
     out += "\nexpected_attempt_no: " + (attempt ? fold_for_subject(*attempt, 16) : "absent");
     out += "\nconfirm_duplicate_risk: " + (confirm ? fold_for_subject(*confirm, 8) : "absent");
     out += "\nnote: " + length_of(note, "note");
     out += "\nexternal_ref: " + length_of(ref, "external_ref");
+    if (token)
+        out += std::string{"\npreview_token: "} +
+               (string_typed("preview_token") ? "present" : "invalid");
     out += "\nbinding: " + to_hex(*binding);
     return out;
 }
