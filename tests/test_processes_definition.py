@@ -109,14 +109,28 @@ class ProcessDetailDefinition(unittest.TestCase):
 
     def test_the_hashed_actions_are_declared_with_the_columns_their_rows_have(self):
         for definition_id, action, columns in (
-            (HASHED_ID, "list_hashed", ["pid", "name", "sha256", "path"]),
-            (TREE_ID, "list_tree", ["pid", "ppid", "name", "sha256", "path"]),
+            (HASHED_ID, "list_hashed", ["row_kind", "pid", "name", "sha256", "path"]),
+            (TREE_ID, "list_tree", ["row_kind", "pid", "ppid", "name", "sha256", "path"]),
         ):
             with self.subTest(definition_id):
                 spec = _definition(definition_id)["spec"]
                 self.assertEqual(
                     (spec["execution"]["plugin"], spec["execution"]["action"]), ("processes", action))
-                self.assertEqual([c["name"] for c in spec["result"]["columns"]], columns)
+                declared = spec["result"]["columns"]
+                self.assertEqual([c["name"] for c in declared], columns)
+                # Without the discriminator a `processes` row is key + remainder to the matcher.
+                self.assertEqual([c["name"] for c in declared if c.get("discriminator")], ["row_kind"])
+                self.assertEqual(declared[0]["values"], ["proc"])
+
+    def test_the_server_tests_copies_of_the_hashed_schemas_have_the_same_columns(self):
+        source = MATCHER_TEST.read_text(encoding="utf-8")
+        for definition_id, constant in ((HASHED_ID, "kListHashedSchema"), (TREE_ID, "kListTreeSchema")):
+            with self.subTest(definition_id):
+                schema = re.search(constant + r" =(.*?);\n", source, re.S)
+                self.assertIsNotNone(schema, f"{constant} not found in the matcher test")
+                declared = _definition(definition_id)["spec"]["result"]["columns"]
+                self.assertEqual(re.findall(r'"name":"([a-z0-9_]+)"', schema.group(1)),
+                                 [c["name"] for c in declared])
 
     def test_open_files_columns_are_the_wire_columns_in_order(self):
         header = OPEN_FILES_ROWS_HEADER.read_text(encoding="utf-8")

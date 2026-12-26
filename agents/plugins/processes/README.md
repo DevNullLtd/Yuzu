@@ -196,19 +196,21 @@ Pipe-delimited rows via `write_output()`, one line per process (or, for `query`,
 | `pid` | int64 | - | Windows, Linux, macOS | `1936` | The process's numeric identifier, as assigned by the OS kernel at process creation. Values: integer. |
 | `name` | string | - | Windows, Linux, macOS | `svchost.exe` | The process's short name (Windows: PROCESSENTRY32W.szExeFile, the image filename only, no path; Linux: /proc/<pid>/status Name:, kernel-truncated to 15 bytes; macOS: the resolved on-disk executable path when it starts with '/', else the 16-byte-truncated p_comm). '\|', CR and LF are replaced with a space and a trailing backslash with '/' before the row is emitted. Values: free text. |
 
-**`crossplatform.process.list_hashed` — `pid|name|sha256|path`**
+**`crossplatform.process.list_hashed` — `row_kind|pid|name|sha256|path`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
+| `row_kind` | string | `proc` | Windows, Linux, macOS | `proc` | Row shape discriminator (the wire row's leading tag). Values: proc (one per process that passed the filters). |
 | `pid` | int64 | - | Windows, Linux, macOS | `1936` | The process's numeric identifier, as assigned by the OS kernel at process creation. Values: integer. |
 | `name` | string | - | Windows, Linux, macOS | `sshd` | The process's short name, as the list action gives it. '\|', CR and LF are replaced with a space before the row is emitted. Values: free text. |
 | `sha256` | string | - | Windows, Linux, macOS | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` | SHA-256 of the process's on-disk image, lowercase hex. Empty when the image path could not be resolved or the file is gone. Values: 64 hex digits, empty, or hash_unavailable:<cause> (timeout, skipped, too_large, changed, unverifiable_filesystem, pid_reused, pid_unverified, pid_exited). |
 | `path` | string | - | Windows, Linux, macOS | `/usr/sbin/sshd` | The process's resolved image path. Empty when it could not be read. Values: free text. |
 
-**`crossplatform.process.list_tree` — `pid|ppid|name|sha256|path`**
+**`crossplatform.process.list_tree` — `row_kind|pid|ppid|name|sha256|path`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
+| `row_kind` | string | `proc` | Windows, Linux, macOS | `proc` | Row shape discriminator (the wire row's leading tag). Values: proc (one per process that passed the filters). |
 | `pid` | int64 | - | Windows, Linux, macOS | `1936` | The process's numeric identifier, as assigned by the OS kernel at process creation. Values: integer. |
 | `ppid` | int64 | - | Windows, Linux, macOS | `1` | The parent process's identifier; 0 for a root or a parent that could not be read. Values: integer. |
 | `name` | string | - | Windows, Linux, macOS | `sshd` | The process's short name, as the list action gives it. '\|', CR and LF are replaced with a space before the row is emitted. Values: free text. |
@@ -386,7 +388,7 @@ The plugin declares a typed status in five cases: on every OS, `list`, `list_has
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-24, interactive user (elevated), one process of a system service, so it holds no personal name or id · leg-hash 3834bd119f7b
+**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-24, interactive user (elevated), one process of a system service, so it holds no personal name or id · leg-hash 6f1636416a45
 
 ```
 == action=list
@@ -468,7 +470,7 @@ summary||||||||||||||complete||1|0|5|0|0|0
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-24, euid 501, with a home-directory path replaced by a placeholder · leg-hash 3834bd119f7b
+**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-24, euid 501, with a home-directory path replaced by a placeholder · leg-hash 6f1636416a45
 
 ```
 == action=list
@@ -538,7 +540,7 @@ summary||||||||||||||complete||1|0|4|0|0|0
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-24, euid 0, with the lane's log and working paths replaced by placeholders · leg-hash 3834bd119f7b
+**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-24, euid 0, with the lane's log and working paths replaced by placeholders · leg-hash 6f1636416a45
 
 ```
 == action=list

@@ -523,7 +523,7 @@
     "gathered": true,
     "mutating": false
   },
-  "leg_hash": "3834bd119f7b",
+  "leg_hash": "6f1636416a45",
   "manifest_version": 1,
   "name": "processes",
   "outputs": [
@@ -980,6 +980,20 @@
     {
       "columns": [
         {
+          "description": "Row shape discriminator (the wire row's leading tag). Values: proc (one per process that passed the filters).",
+          "example": "proc",
+          "name": "row_kind",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": [
+            "proc"
+          ]
+        },
+        {
           "description": "The process's numeric identifier, as assigned by the OS kernel at process creation. Values: integer.",
           "example": "1936",
           "name": "pid",
@@ -1032,6 +1046,20 @@
     },
     {
       "columns": [
+        {
+          "description": "Row shape discriminator (the wire row's leading tag). Values: proc (one per process that passed the filters).",
+          "example": "proc",
+          "name": "row_kind",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": [
+            "proc"
+          ]
+        },
         {
           "description": "The process's numeric identifier, as assigned by the OS kernel at process creation. Values: integer.",
           "example": "1936",
@@ -1597,7 +1625,7 @@
       "stamp": {
         "date": "2026-09-06",
         "host_class": "container",
-        "leg_hash": "3834bd119f7b",
+        "leg_hash": "6f1636416a45",
         "os": "linux",
         "os_version": "Debian GNU/Linux 13 (trixie) aarch64",
         "privilege": "euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-24, euid 0, with the lane's log and working paths replaced by placeholders"
@@ -1723,7 +1751,7 @@
       "stamp": {
         "date": "2026-09-07",
         "host_class": "bare-metal",
-        "leg_hash": "3834bd119f7b",
+        "leg_hash": "6f1636416a45",
         "os": "macos",
         "os_version": "macOS 26.6.2 arm64",
         "privilege": "euid 501 (jsmith); the detail block: macOS 27.2.1 arm64, bare-metal, 2026-12-17, non-root, with the uid and account name replaced by placeholders; the open_files blocks: macOS 27.3.1 arm64, bare-metal, 2026-12-24, euid 501, with a home-directory path replaced by a placeholder"
@@ -1852,7 +1880,7 @@
       "stamp": {
         "date": "2026-09-07",
         "host_class": "bare-metal",
-        "leg_hash": "3834bd119f7b",
+        "leg_hash": "6f1636416a45",
         "os": "windows",
         "os_version": "Microsoft Windows NT 10.0.26200.0 x64",
         "privilege": "SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-24, interactive user (elevated), one process of a system service, so it holds no personal name or id"

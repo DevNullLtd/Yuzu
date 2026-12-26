@@ -549,6 +549,14 @@ spec:
     # agents_failed. It could not rule a process out.
     partialWhenConstrained: true
     columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        description: >-
+          Row shape discriminator (the wire row's leading tag). Values: proc (one per process that passed the filters).
+        values: [proc]
+        example: "proc"
+        platforms: [windows, linux, darwin]
       - name: pid
         type: int64
         description: >-
@@ -664,6 +672,14 @@ spec:
     # agents_failed. It could not rule a process out.
     partialWhenConstrained: true
     columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        description: >-
+          Row shape discriminator (the wire row's leading tag). Values: proc (one per process that passed the filters).
+        values: [proc]
+        example: "proc"
+        platforms: [windows, linux, darwin]
       - name: pid
         type: int64
         description: >-
