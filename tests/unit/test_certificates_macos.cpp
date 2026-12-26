@@ -210,23 +210,16 @@ TEST_CASE("system_keychain_path and root_keychain_path are the fixed system path
          "/System/Library/Keychains/SystemRootCertificates.keychain");
 }
 
-// B2: the test-only injection seams B1 adds so test_certificates_macos_actions.cpp
-// can point the SecItem/console-owner action paths at a fixture keychain and a
-// fixture console session without a real one -- exercised here at the PURE,
-// cross-platform accessor level (no Security.framework, no real environment
-// dependency beyond the env var itself), matching every other vector in this
-// file. A relative override value is deliberately ignored rather than joined
-// against some implicit base: system_keychain_path()/root_keychain_path()'s
-// callers (the SecItem read seam, resolve_delete_keychain_path) always pass
-// the result straight to a keychain-path parameter with no path-resolution
-// step of its own, so a relative override would silently resolve against the
-// daemon's cwd -- exactly the class of bug is_valid_home_dir's own comment
-// above already rejects for the login-keychain path. resolve_delete_keychain_path
-// stays LITERAL under both overrides: a destructive action's target keychain
-// must never move out from under an operator asking for "System"/"MY"/"root"
-// just because a read-path test fixture happens to be armed in the same
-// environment.
-TEST_CASE("system/root keychain overrides redirect reads only; delete resolution stays literal",
+// The test-only injection seams: the system and root keychain paths the macOS
+// discover read opens, exercised here at the PURE, cross-platform accessor level
+// (no Security.framework, no real environment dependency beyond the env var
+// itself). A relative override value is deliberately ignored rather than joined
+// against some implicit base: the result goes straight to a keychain-path
+// parameter with no path-resolution step of its own, so a relative override
+// would silently resolve against the daemon's cwd -- exactly the class of bug
+// is_valid_home_dir's own comment above already rejects for the login-keychain
+// path.
+TEST_CASE("system/root keychain overrides redirect the discover read",
          "[certificates][macos]") {
     SECTION("SYSTEM override redirects system_keychain_path()") {
         yuzu::test::ScopedEnv env("YUZU_CERTIFICATES_SYSTEM_KEYCHAIN_PATH_OVERRIDE",
@@ -246,32 +239,6 @@ TEST_CASE("system/root keychain overrides redirect reads only; delete resolution
         CHECK(system_keychain_path() == "/Library/Keychains/System.keychain");
         CHECK(root_keychain_path() ==
              "/System/Library/Keychains/SystemRootCertificates.keychain");
-    }
-    SECTION("resolve_delete_keychain_path stays literal while both overrides are set") {
-        // The literal paths, hand-pinned rather than compared against
-        // system_keychain_path()/root_keychain_path() themselves: both
-        // overrides are ALSO armed in this scope, so calling those two
-        // accessors here would just compare the overridden value to itself
-        // and prove nothing about resolve_delete_keychain_path staying
-        // literal.
-        const std::string kLiteralSystemPath = "/Library/Keychains/System.keychain";
-        const std::string kLiteralRootPath =
-            "/System/Library/Keychains/SystemRootCertificates.keychain";
-        yuzu::test::ScopedEnv sys_env("YUZU_CERTIFICATES_SYSTEM_KEYCHAIN_PATH_OVERRIDE",
-                                      "/tmp/yuzu_test_override.keychain");
-        yuzu::test::ScopedEnv root_env("YUZU_CERTIFICATES_ROOT_KEYCHAIN_PATH_OVERRIDE",
-                                       "/tmp/yuzu_test_override.keychain");
-        auto sys = resolve_delete_keychain_path("System");
-        REQUIRE(sys.has_value());
-        CHECK(*sys == kLiteralSystemPath);
-
-        auto my = resolve_delete_keychain_path("MY");
-        REQUIRE(my.has_value());
-        CHECK(*my == kLiteralSystemPath);
-
-        auto root = resolve_delete_keychain_path("root");
-        REQUIRE(root.has_value());
-        CHECK(*root == kLiteralRootPath);
     }
 }
 
@@ -309,144 +276,6 @@ TEST_CASE("is_valid_home_dir accepts absolute paths only", "[certificates][macos
     CHECK_FALSE(is_valid_home_dir(""));
     CHECK_FALSE(is_valid_home_dir("Users/alice"));   // relative -- would resolve vs daemon cwd
     CHECK_FALSE(is_valid_home_dir("~alice"));         // literal tilde is NOT a home directory
-}
-
-// ── resolve_store_plan ───────────────────────────────────────────────────────
-
-TEST_CASE("resolve_store_plan: store=login", "[certificates][macos]") {
-    SECTION("console user present -> login only") {
-        auto plan = resolve_store_plan("login", true);
-        CHECK(plan.want_login);
-        CHECK_FALSE(plan.want_system);
-        CHECK_FALSE(plan.want_root);
-        CHECK_FALSE(plan.sentinel_required);
-    }
-    SECTION("no console user -> unfulfillable, sentinel required") {
-        auto plan = resolve_store_plan("login", false);
-        CHECK(plan.sentinel_required);
-        CHECK_FALSE(plan.want_login);
-        CHECK_FALSE(plan.want_system);
-        CHECK_FALSE(plan.want_root);
-    }
-}
-
-TEST_CASE("resolve_store_plan: store=System is independent of console-user state",
-         "[certificates][macos]") {
-    for (bool has_console_user : {true, false}) {
-        auto plan = resolve_store_plan("System", has_console_user);
-        CHECK(plan.want_system);
-        CHECK_FALSE(plan.want_root);
-        CHECK_FALSE(plan.want_login);
-        CHECK_FALSE(plan.sentinel_required);
-    }
-}
-
-TEST_CASE("resolve_store_plan: store=root is independent of console-user state",
-         "[certificates][macos]") {
-    for (bool has_console_user : {true, false}) {
-        auto plan = resolve_store_plan("root", has_console_user);
-        CHECK(plan.want_root);
-        CHECK_FALSE(plan.want_system);
-        CHECK_FALSE(plan.want_login);
-        CHECK_FALSE(plan.sentinel_required);
-    }
-}
-
-TEST_CASE("resolve_store_plan: store=all", "[certificates][macos]") {
-    SECTION("console user present -> system + root + login, never a sentinel") {
-        auto plan = resolve_store_plan("all", true);
-        CHECK(plan.want_system);
-        CHECK(plan.want_root);
-        CHECK(plan.want_login);
-        CHECK_FALSE(plan.sentinel_required);
-    }
-    SECTION("no console user -> system + root only, login silently omitted") {
-        auto plan = resolve_store_plan("all", false);
-        CHECK(plan.want_system);
-        CHECK(plan.want_root);
-        CHECK_FALSE(plan.want_login);
-        CHECK_FALSE(plan.sentinel_required); // System + root are still real results
-    }
-}
-
-TEST_CASE("resolve_store_plan: unrecognized/default values behave like \"all\"",
-         "[certificates][macos]") {
-    SECTION("empty string (defensive -- the shared dispatcher always defaults to \"all\")") {
-        auto plan = resolve_store_plan("", true);
-        CHECK(plan.want_system);
-        CHECK(plan.want_root);
-        CHECK(plan.want_login);
-    }
-    SECTION("a Windows-flavoured store name passed out of habit") {
-        auto plan = resolve_store_plan("MY", false);
-        CHECK(plan.want_system);
-        CHECK(plan.want_root);
-        CHECK_FALSE(plan.want_login);
-        CHECK_FALSE(plan.sentinel_required);
-    }
-    SECTION("a wholly unrecognized value") {
-        auto plan = resolve_store_plan("bogus", true);
-        CHECK(plan.want_system);
-        CHECK(plan.want_root);
-        CHECK(plan.want_login);
-    }
-}
-
-// ── resolve_delete_keychain_path ─────────────────────────────────────────────
-
-TEST_CASE("resolve_delete_keychain_path: \"root\" targets the root keychain",
-         "[certificates][macos]") {
-    auto path = resolve_delete_keychain_path("root");
-    REQUIRE(path.has_value());
-    CHECK(*path == root_keychain_path());
-}
-
-TEST_CASE("resolve_delete_keychain_path: \"MY\"/\"System\" preserve the System.keychain default",
-         "[certificates][macos]") {
-    auto sys = resolve_delete_keychain_path("System");
-    REQUIRE(sys.has_value());
-    CHECK(*sys == system_keychain_path());
-
-    auto my = resolve_delete_keychain_path("MY"); // cross-platform dispatcher default
-    REQUIRE(my.has_value());
-    CHECK(*my == system_keychain_path());
-}
-
-TEST_CASE("resolve_delete_keychain_path: unsupported stores are rejected, "
-         "never silently redirected",
-         "[certificates][macos]") {
-    // A destructive action must never target a keychain the caller didn't
-    // ask for -- "login" (not implemented for delete) and "all" (no
-    // single-keychain meaning) and garbage input all reject rather than
-    // falling back to System.keychain.
-    CHECK_FALSE(resolve_delete_keychain_path("login").has_value());
-    CHECK_FALSE(resolve_delete_keychain_path("all").has_value());
-    CHECK_FALSE(resolve_delete_keychain_path("").has_value());
-    CHECK_FALSE(resolve_delete_keychain_path("bogus").has_value());
-}
-
-// ── sealed-root delete rejection grammar (Gate-7 FIX B / SHOULD-3) ───────────
-//
-// delete_cert_macos rejects store=root before ever shelling out
-// (SystemRootCertificates.keychain is sealed by SIP). That rejection now uses
-// the same `error|<msg>` grammar every OTHER delete rejection in the function
-// uses, rather than the bespoke `certificates|unsupported|<msg>` prefix it
-// carried before -- so a downstream consumer of this pipe-delimited output has
-// one rejection grammar to parse, not two. The message is a fixed literal with
-// no interpolation (no pure function to share), so this asserts the exact
-// string the plugin emits, mirroring the K-7 vectors' in-situ style.
-
-TEST_CASE("sealed-root delete rejection uses the shared error| grammar, not a bespoke prefix",
-         "[certificates][macos]") {
-    // The verbatim literal delete_cert_macos emits for store=root.
-    const std::string sealed_root_message =
-        "error|SystemRootCertificates.keychain is sealed on this macOS "
-        "version (System Integrity Protection) and cannot be modified";
-
-    // FIX B: the convention-consistent error| prefix, never the old bespoke
-    // certificates|unsupported| grammar.
-    CHECK(sealed_root_message.starts_with("error|"));
-    CHECK(sealed_root_message.find("certificates|unsupported|") == std::string::npos);
 }
 
 // ── build_login_keychain_read_argv (injection guard, #3406) ─────────────────
