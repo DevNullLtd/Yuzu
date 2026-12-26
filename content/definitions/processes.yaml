@@ -781,10 +781,12 @@ spec:
         displayName: Path Filter
         description: >
           Only descriptors whose path contains this text, compared without
-          regard to ASCII case, e.g. "/var/log". The text is matched against
-          the path as the OS spells it and as the row shows it (CR, LF and NUL
-          as a space, a trailing `\` as `/`). A descriptor whose path
-          could not be read is left out and makes the answer partial.
+          regard to ASCII case, e.g. "/var/log". On Windows the path is under
+          its drive letter when a volume maps it, and a value in device form
+          does not match such a path. The text is matched against the path
+          before and after the row rewrites it (CR, LF and NUL as a space, a
+          trailing `\` as `/`). A descriptor whose path could not be read is
+          left out and makes the answer partial.
         validation:
           maxLength: 4096
       sha256:
