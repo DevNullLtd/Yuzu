@@ -149,7 +149,8 @@ MCP `replay_outbound_request`) and read what the next send would be before they 
 (`GET /api/v1/outbound/requests/{id}/preview`, MCP `preview_outbound_request`). See
 [outbound requests](outbound-requests.md#preview-and-replay) and the
 [operator runbook](../outbound-runbook.md#a-dead-request-is-to-be-sent-again).
-This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build. An older build is not tested against a database that holds replayed requests. What this build does:
+This build is supported in a fresh deployment only, where every writer runs it (see "Deployment contract
+(hard cutover)" in the Forensics section of this page). What it does:
 
 - **Nothing is sent unless an operator calls them.** The routes and tools act only when called, and they use
   the existing `OutboundRequest:Write` grant: no new securable, role or setting.
@@ -167,8 +168,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - **`send_again` accepts an optional `preview_token`**, checked when it is given: a stale token is
   `409` `preview_stale` and a request that fails a check the preview runs (a deleted connection, a changed
   pack) is `422` `not_replayable`.
-- **A cancel no longer ends a request that moved on while the call was running.** A cancel ends a request
-  only in the state and attempt number it read, so a request that another operator moved on during the call
+- **A cancel ends a request only as the call read it.** It matches the state and attempt number it read, so a request that another operator moved on during the call
   (for example a `dead` head that was replayed meanwhile) answers `409` `wrong_state` and nothing changes.
   This holds inside one call only: a cancel made after a replay reads a queued request and ends it, and
   the replay is not sent. Read the request before you cancel it. An operator change that matched nothing is
@@ -179,9 +179,8 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
   after the change matched, the call answers `503` `outcome_unknown` with no `Retry-After` header and a
   null `retry_after_ms` (over MCP an internal error whose `retry_after_ms` is null), and the audit row is
   `failure` with `reason=outcome_unknown`. Read the request to see whether the change was made, then repeat
-  the call. Before, a cancel or resolve in this case answered `503` with `Retry-After` and said that nothing
-  was changed, so a client that retries only on `Retry-After` no longer repeats it by itself. Other `503`
-  answers still mean that nothing was changed.
+  the call. A client that retries only on `Retry-After` does not repeat this answer by itself. Every other
+  `503` answer of these actions means that nothing was changed.
 - **A `dead` request's get view lists `replay`** in `accepted_actions` (a keyed one lists `cancel` and
   `replay`), and a replayed request carries the reason `operator_replayed`. A client that checks these
   fields should tolerate values it does not know: `accepted_actions`, the reasons and the refusal
@@ -189,7 +188,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - **The counter** `yuzu_server_outbound_operator_actions_total` has the `action` values `replay` and
   `preview`, and `yuzu_server_outbound_audit_failures_total` counts `outbound.request.replay`.
 - **Two OpenAPI operations** (`getOutboundRequestsByIdPreview` and `postOutboundRequestsByIdReplay`, with
-  the schema `OutboundRequestPreview`). No existing `operationId` changed.
+  the schema `OutboundRequestPreview`).
 
 ## Behaviour change: new `outbound_request_store` schema
 

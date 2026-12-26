@@ -2397,7 +2397,7 @@ class SelfTest(unittest.TestCase):
     # 7
     def test_the_delete_repeats_the_cutoff_outside_the_subselect(self):
         gc = GUARD_CPP
-        # the text as it was before the repeat: the same statement without outer_cutoff
+        # the text without the repeat: the same statement without outer_cutoff
         old_text = GOOD_GUARD_CPP.replace(' + ")" + outer_cutoff +\n         " RETURNING 1")',
                                           ' + ")" +\n         " RETURNING 1")')
         old_text = old_text.replace(

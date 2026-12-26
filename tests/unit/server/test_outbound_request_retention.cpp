@@ -1652,7 +1652,7 @@ TEST_CASE("request retention[pg]: a replay and a request pass that overlap on on
               "EXECUTE format('ALTER DATABASE %I SET enable_seqscan = off', current_database()); "
               "END $$");
         // The guard builds its statement inside its own function, so the text below is a copy of
-        // the delete as it was before the guard repeated the cutoff outside the subselect (the
+        // the delete without the cutoff repeated outside the subselect (the
         // repeat is pinned by the retention lexical gate). It is the statement on which the
         // versions above delete the replayed row; this check shows that the table and the
         // settings give it the Tid Scan. The pass below runs the guard's own statement, which
