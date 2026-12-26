@@ -7,10 +7,16 @@
 
 #include "deployment_engine.hpp"
 #include "deployment_run_store.hpp"
+#include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
 #include "response_store.hpp"
 
 #include "../test_helpers.hpp"
+
+#include <yuzu/metrics.hpp>
+
+#include <functional>
+#include <optional>
 
 #include <chrono>
 #include <stdexcept>
@@ -74,6 +80,8 @@ struct Harness {
                                const std::string&,
                                const yuzu::server::DispatchCaller& caller)
             -> yuzu::server::ConfinedDispatchOutcome {
+            if (before_send)
+                before_send();
             dispatched.push_back({action, agents});
             dispatch_callers.push_back(caller);
             // deny_dispatch mirrors a chokepoint refusal: dispatch_confined
@@ -83,6 +91,13 @@ struct Harness {
             // engine must settle the claim on ANY zero-sent outcome.
             if (gate_unreadable)
                 return {.sent = 0, .command_id = "cmd", .containment_unreadable = true};
+            if (send_denial) {
+                yuzu::server::ConfinedDispatchOutcome refused;
+                refused.command_id = "cmd";
+                refused.denied = yuzu::server::detail::DispatchDenial{
+                    *send_denial, {}, yuzu::server::authz::Operation::Execute};
+                return refused;
+            }
             // #5294: refused before targeting -- sent == 0, no per-id sets.
             if (os_gate_unreadable) {
                 yuzu::server::ConfinedDispatchOutcome refused;
@@ -147,8 +162,13 @@ struct Harness {
 
     bool deny_dispatch{false};
     bool gate_unreadable{false};
+    // Four-eyes P2: the send-time chokepoint refuses with this reason (dispatch_confined returns
+    // {command_id, denied} before any targeting, so nothing is sent).
+    std::optional<yuzu::server::detail::DispatchDenialReason> send_denial;
     bool route_unreadable{false};
     bool os_gate_unreadable{false};
+    /// Run inside the dispatch, after the claim committed and before the engine settles it.
+    std::function<void()> before_send;
     std::unordered_set<std::string> kill_switched_os_agents;
     std::unordered_set<std::string> unknown_plugin_agents;
     std::unordered_set<std::string> offline_agents;
@@ -231,7 +251,7 @@ TEST_CASE("deployment engine drives stage→execute, skips out-of-scope, runs on
     const std::string exec_eid = exec_execution_id(id);
 
     // ── Tick 1: stage dispatched to the authorized pending devices; a3 skipped ──
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(step_of(store, id, "a1") == "staging");
     CHECK(step_of(store, id, "a2") == "staging");
     CHECK(step_of(store, id, "a3") == "skipped"); // re-authorization boundary
@@ -241,7 +261,7 @@ TEST_CASE("deployment engine drives stage→execute, skips out-of-scope, runs on
     // ── Tick 2: a1 stages OK → executes; a2 stage FAILS ──
     h.poll[stage_eid] = {{"a1", {1, "status|ok\nstaged_path|/p"}},
                          {"a2", {2, "error|hash mismatch"}}};
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(step_of(store, id, "a1") == "executing");
     CHECK(step_of(store, id, "a2") == "failed");
     CHECK(h.dispatch_count("execute_staged", "a1") == 1);
@@ -249,7 +269,7 @@ TEST_CASE("deployment engine drives stage→execute, skips out-of-scope, runs on
 
     // ── Tick 3: a1 execute returns exit 0 → succeeded; deployment completes ──
     h.poll[exec_eid] = {{"a1", {1, "status|ok\nexit_code|0"}}};
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(step_of(store, id, "a1") == "succeeded");
     auto dep = store.get_deployment(id);
     REQUIRE(dep);
@@ -259,8 +279,8 @@ TEST_CASE("deployment engine drives stage→execute, skips out-of-scope, runs on
     CHECK(dep->skipped == 1);
 
     // ── Execute-once: extra advances never re-dispatch the installer to a1 ──
-    advance(deps, id, cfg, authorized, test_caller());
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("execute_staged", "a1") == 1); // still exactly one
 }
 
@@ -291,7 +311,7 @@ TEST_CASE("deployment engine settles a claim to failed when the dispatch is refu
 
     // Tick 1: both devices are claimed, the dispatch is refused, and the rows
     // settle to terminal 'failed' — never left in 'staging'.
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1);
     CHECK(step_of(store, id, "a1") == "failed");
     CHECK(step_of(store, id, "a2") == "failed");
@@ -304,8 +324,8 @@ TEST_CASE("deployment engine settles a claim to failed when the dispatch is refu
     // Ticks 2-3: terminal rows are never re-claimed or re-dispatched — no
     // deny-livelock, and the deployment itself settles rather than running
     // forever.
-    advance(deps, id, cfg, authorized, test_caller());
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1); // still exactly one
     auto dep = store.get_deployment(id);
     REQUIRE(dep);
@@ -334,7 +354,7 @@ TEST_CASE("deployment engine retries after a transient containment-gate failure 
     // unreadable — a systemic, typically-transient condition, not a fact
     // about this device — so the claim must be UNDONE (back to 'pending'),
     // never settled to a permanent 'failed'.
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1);
     CHECK(step_of(store, id, "a1") == "pending");
 
@@ -342,7 +362,7 @@ TEST_CASE("deployment engine retries after a transient containment-gate failure 
     // dispatch, since the first was never actually delivered) and this
     // time reaches the agent.
     h.gate_unreadable = false;
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 2);
     CHECK(step_of(store, id, "a1") == "staging");
 }
@@ -365,11 +385,11 @@ TEST_CASE("deployment engine reverts the whole claim on os_gate_unreadable (#529
     Harness h{store};
     h.os_gate_unreadable = true;
     auto deps = h.deps();
-    advance(deps, id1, cfg, {"a1"}, test_caller());
+    (void)advance(deps, id1, cfg, {"a1"}, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1);
     CHECK(step_of(store, id1, "a1") == "pending");
     h.os_gate_unreadable = false;
-    advance(deps, id1, cfg, {"a1"}, test_caller());
+    (void)advance(deps, id1, cfg, {"a1"}, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 2);
     CHECK(step_of(store, id1, "a1") == "staging");
 
@@ -392,7 +412,7 @@ TEST_CASE("deployment engine fails a kill-switched device in a mixed batch inste
     Harness h2{store};
     h2.kill_switched_os_agents = {"b2"};
     auto deps2 = h2.deps();
-    advance(deps2, id2, cfg, {"b1", "b2"}, test_caller());
+    (void)advance(deps2, id2, cfg, {"b1", "b2"}, test_caller());
     CHECK(step_of(store, id2, "b1") == "staging");
     CHECK(step_of(store, id2, "b2") == "failed");
     for (const auto& d : store.get_devices(id2))
@@ -410,7 +430,7 @@ TEST_CASE("deployment engine fails a kill-switched device in a mixed batch inste
     Harness h3{store};
     h3.kill_switched_os_agents = {"c1", "c2"};
     auto deps3 = h3.deps();
-    advance(deps3, id3, cfg, {"c1", "c2"}, test_caller());
+    (void)advance(deps3, id3, cfg, {"c1", "c2"}, test_caller());
     CHECK(step_of(store, id3, "c1") == "failed");
     CHECK(step_of(store, id3, "c2") == "failed");
     for (const auto& d : store.get_devices(id3))
@@ -453,7 +473,7 @@ TEST_CASE("deployment engine retries after a transient GatewayRouteStore directo
     // read itself is unreadable and this device could not be routed — not a
     // permanent fact about this device — so the claim must be UNDONE (back
     // to 'pending'), never settled to a permanent 'failed'.
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1);
     CHECK(step_of(store, id, "a1") == "pending");
 
@@ -462,7 +482,7 @@ TEST_CASE("deployment engine retries after a transient GatewayRouteStore directo
     // and this time reaches the agent.
     h.route_unreadable = false;
     h.offline_agents.clear();
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 2);
     CHECK(step_of(store, id, "a1") == "staging");
 }
@@ -491,7 +511,7 @@ TEST_CASE("deployment engine reverts ONLY the route-degraded device in a MIXED "
     const std::unordered_set<std::string> authorized{"a1", "a2"};
 
     // Tick 1: both devices claimed + dispatched into 'staging'.
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(step_of(store, id, "a1") == "staging");
     CHECK(step_of(store, id, "a2") == "staging");
 
@@ -507,7 +527,7 @@ TEST_CASE("deployment engine reverts ONLY the route-degraded device in a MIXED "
                                       {"a2", {1, "status|ok\nstaged_path|/p"}}};
     h.route_unreadable = true;
     h.offline_agents = {"a2"};
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("execute_staged", "a1") == 1);
     CHECK(h.dispatch_count("execute_staged", "a2") == 1); // claimed + dispatched, in the SAME call
 
@@ -533,7 +553,7 @@ TEST_CASE("deployment engine reverts ONLY the route-degraded device in a MIXED "
     // delivered) — and, the directory read still being degraded, reverts to
     // 'staged' again for a further retry, symmetric with the single-device
     // case above.
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("execute_staged", "a1") == 1); // still exactly one
     CHECK(step_of(store, id, "a1") == "executing");
     CHECK(h.dispatch_count("execute_staged", "a2") == 2);
@@ -543,7 +563,7 @@ TEST_CASE("deployment engine reverts ONLY the route-degraded device in a MIXED "
     // this time reaches the agent, while a1 remains untouched throughout.
     h.route_unreadable = false;
     h.offline_agents.clear();
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("execute_staged", "a2") == 3);
     CHECK(step_of(store, id, "a2") == "executing");
     CHECK(h.dispatch_count("execute_staged", "a1") == 1); // still exactly one -- no double-execution
@@ -569,7 +589,7 @@ TEST_CASE("deployment engine fails a quarantined device in a mixed batch the sam
     DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
     const std::unordered_set<std::string> authorized{"a1", "a2"};
 
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(step_of(store, id, "a1") == "staging");
     CHECK(step_of(store, id, "a2") == "failed");
     for (const auto& d : store.get_devices(id))
@@ -596,7 +616,7 @@ TEST_CASE("deployment engine fails only the plugin-absent device in a mixed batc
     DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
     const std::unordered_set<std::string> authorized{"a1", "a2"};
 
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1);
     // a2 was NAMED withheld — settled straight to 'failed', not stuck.
     CHECK(step_of(store, id, "a2") == "failed");
@@ -612,7 +632,7 @@ TEST_CASE("deployment engine fails only the plugin-absent device in a mixed batc
     // deployment does NOT complete while a1 remains in 'staging', which is
     // exactly the wedge this fix closes for the WITHHELD row, without
     // fabricating a resolution for the genuinely in-flight one.
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1);
     CHECK(step_of(store, id, "a2") == "failed");  // still terminal, not re-touched
     for (const auto& d : store.get_devices(id))
@@ -644,7 +664,7 @@ TEST_CASE("deployment engine reverts (not fails) a device whose send simply fail
     DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
     const std::unordered_set<std::string> authorized{"a1", "a2", "a3"};
 
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1);
     CHECK(step_of(store, id, "a1") == "staging");   // reached — in flight, unchanged
     CHECK(step_of(store, id, "a3") == "failed");    // named-permanent — unchanged
@@ -661,7 +681,7 @@ TEST_CASE("deployment engine reverts (not fails) a device whose send simply fail
     // untouched (source-step-guarded: a1 is 'staging' not 'pending', a3 is
     // terminal).
     h.offline_agents.clear();
-    advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
     CHECK(h.dispatch_count("stage", "a1") == 1);   // still exactly once
     CHECK(h.dispatch_count("stage", "a2") == 2);   // reclaimed and redispatched
     CHECK(step_of(store, id, "a2") == "staging");
@@ -703,7 +723,7 @@ TEST_CASE("deployment engine skips (not fails, not wedges) a device dropped by "
     auto narrowed_caller = test_caller();
     narrowed_caller.exec_visible = authz::VisibleSet{std::unordered_set<std::string>{"a1"}};
 
-    advance(deps, id, cfg, authorized, narrowed_caller);
+    (void)advance(deps, id, cfg, authorized, narrowed_caller);
     CHECK(h.dispatch_count("stage", "a1") == 1);
     CHECK(h.dispatch_count("stage", "a2") == 1); // claimed and dispatched — just filtered inside
     CHECK(step_of(store, id, "a1") == "staging"); // reached — in flight, unchanged
@@ -718,9 +738,9 @@ TEST_CASE("deployment engine skips (not fails, not wedges) a device dropped by "
     // Tick 2: a1's stage response lands; deployment completes despite a2's
     // terminal 'skipped' row — it no longer blocks completion.
     h.poll[stage_execution_id(id)] = {{"a1", {1, "status|ok\nstaged_path|/p"}}};
-    advance(deps, id, cfg, authorized, narrowed_caller); // a1 staged → executing
+    (void)advance(deps, id, cfg, authorized, narrowed_caller); // a1 staged → executing
     h.poll[exec_execution_id(id)] = {{"a1", {2, "status|ok\nexit_code|0"}}};
-    advance(deps, id, cfg, authorized, narrowed_caller); // a1 executing → succeeded
+    (void)advance(deps, id, cfg, authorized, narrowed_caller); // a1 executing → succeeded
     CHECK(step_of(store, id, "a1") == "succeeded");
     CHECK(step_of(store, id, "a2") == "skipped"); // still untouched
     CHECK(store.get_deployment(id)->status == "complete");
@@ -741,11 +761,11 @@ TEST_CASE("deployment engine records a non-zero installer exit as failed",
     DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
     const std::unordered_set<std::string> authorized{"z1"};
 
-    advance(deps, id, cfg, authorized, test_caller()); // stage dispatched
+    (void)advance(deps, id, cfg, authorized, test_caller()); // stage dispatched
     h.poll[stage_execution_id(id)] = {{"z1", {1, "status|ok\nstaged_path|/p"}}};
-    advance(deps, id, cfg, authorized, test_caller()); // staged → executing
+    (void)advance(deps, id, cfg, authorized, test_caller()); // staged → executing
     h.poll[exec_execution_id(id)] = {{"z1", {2, "status|error\nexit_code|1603"}}};
-    advance(deps, id, cfg, authorized, test_caller()); // executing → failed
+    (void)advance(deps, id, cfg, authorized, test_caller()); // executing → failed
 
     auto devs = store.get_devices(id);
     REQUIRE(devs.size() == 1);
@@ -811,7 +831,7 @@ TEST_CASE("H1: advance() threads the caller it is given to dispatch_fn, never a 
     // not depend on that helper's own choices.
     const yuzu::server::DispatchCaller live_caller{.principal = "carol",
                                                     .principal_role = "PlatformEngineer"};
-    advance(deps, id, cfg, authorized, live_caller);
+    (void)advance(deps, id, cfg, authorized, live_caller);
 
     REQUIRE_FALSE(h.dispatch_callers.empty());
     const auto& reached = h.dispatch_callers.front();
@@ -857,11 +877,549 @@ TEST_CASE("#1398: advance() stamps GovernedPipeline provenance on every content_
     // chokepoint for this caller is the stamp advance() adds.
     const yuzu::server::DispatchCaller non_admin_caller{
         .principal = "dana", .principal_role = "PlatformEngineer", .principal_is_admin = false};
-    advance(deps, id, cfg, authorized, non_admin_caller);
+    (void)advance(deps, id, cfg, authorized, non_admin_caller);
 
     REQUIRE_FALSE(h.dispatch_callers.empty());
     const auto& reached = h.dispatch_callers.front();
     CHECK(reached.principal == "dana");
     CHECK_FALSE(reached.principal_is_admin);
     CHECK(reached.approval_provenance == yuzu::server::ApprovalProvenance::GovernedPipeline);
+}
+
+// Four-eyes P2 (ADR-1009, owner ruling OD-19): while four-eyes refuses content_dist, neither the
+// stage nor the execute claim is taken and nothing is sent; the rows stay as they were, the
+// responses to commands sent before are still settled, and the run resumes once it stops refusing.
+TEST_CASE("deployment engine: four-eyes P2 holds the stage and execute claims, sends nothing and "
+          "leaves the rows as they are; it resumes when four-eyes stops refusing",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+
+    const std::string id = "e-4eyes";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("a1"), tgt("a2")}));
+    Harness h{store};
+    std::optional<Reason> answer = Reason::SecondPersonRequired;
+    std::vector<std::string> asked;
+    yuzu::MetricsRegistry metrics;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    deps.four_eyes_refusal = [&](const std::string& plugin, const std::string& action) {
+        asked.push_back(plugin + "." + action);
+        return answer;
+    };
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    const std::unordered_set<std::string> authorized{"a1", "a2"};
+
+    // Tick 1, refusing: no stage claim, nothing sent, the rows stay pending.
+    auto r = advance(deps, id, cfg, authorized, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(*r.four_eyes == Reason::SecondPersonRequired);
+    CHECK(h.dispatched.empty());
+    CHECK(step_of(store, id, "a1") == "pending");
+    CHECK(step_of(store, id, "a2") == "pending");
+    CHECK(asked.front() == "content_dist.stage");
+    CHECK(metrics
+              .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                       {{"automation", "deployment"}, {"reason", "second_person_required"}})
+              .value() == 1.0);
+
+    // Not refusing: stage goes out.
+    answer.reset();
+    r = advance(deps, id, cfg, authorized, test_caller());
+    CHECK_FALSE(r.four_eyes.has_value());
+    CHECK(h.dispatch_count("stage", "a1") == 1);
+    CHECK(step_of(store, id, "a1") == "staging");
+
+    // Refusing again while the stage answer arrives: the response is settled (staging ->
+    // staged), but no execute claim is taken and no execute_staged is sent.
+    answer = Reason::SecondPersonRequired;
+    h.poll[stage_execution_id(id)] = {{"a1", {1, "status|ok\nstaged_path|/p"}},
+                                      {"a2", {1, "status|ok\nstaged_path|/p"}}};
+    r = advance(deps, id, cfg, authorized, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(step_of(store, id, "a1") == "staged");
+    CHECK(step_of(store, id, "a2") == "staged");
+    CHECK(h.dispatch_count("execute_staged", "a1") == 0);
+    auto dep = store.get_deployment(id);
+    REQUIRE(dep);
+    CHECK(dep->status == "running"); // held, never failed or completed
+
+    // An unreadable state holds the same way.
+    answer = Reason::FourEyesStateUnknown;
+    r = advance(deps, id, cfg, authorized, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(*r.four_eyes == Reason::FourEyesStateUnknown);
+    CHECK(h.dispatch_count("execute_staged", "a1") == 0);
+
+    // Resumed: the execute-once CAS claims each staged row once.
+    answer.reset();
+    (void)advance(deps, id, cfg, authorized, test_caller());
+    (void)advance(deps, id, cfg, authorized, test_caller());
+    CHECK(h.dispatch_count("execute_staged", "a1") == 1);
+    CHECK(h.dispatch_count("execute_staged", "a2") == 1);
+}
+
+TEST_CASE("deployment engine: four-eyes P2 asks about execute_staged on its own: a refusal of the "
+          "execute alone holds the whole run, stage included",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const std::string id = "e-4eyes-exec";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("a1")}));
+    Harness h{store};
+    std::vector<std::string> asked;
+    auto deps = h.deps();
+    deps.four_eyes_refusal = [&](const std::string& plugin,
+                                 const std::string& action) -> std::optional<Reason> {
+        asked.push_back(plugin + "." + action);
+        if (plugin == "content_dist" && action == "execute_staged")
+            return Reason::SecondPersonRequired;
+        return std::nullopt;
+    };
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    const auto r = advance(deps, id, cfg, {"a1"}, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(*r.four_eyes == Reason::SecondPersonRequired);
+    CHECK(asked == std::vector<std::string>{"content_dist.stage", "content_dist.execute_staged"});
+    CHECK(h.dispatched.empty()); // the stage is not sent either: one run is one decision
+    CHECK(step_of(store, id, "a1") == "pending");
+}
+
+TEST_CASE("deployment engine: four-eyes P2 is not asked when nothing is left to claim",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    const std::string id = "e-4eyes-none";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("a1")}));
+    Harness h{store};
+    int asked = 0;
+    auto deps = h.deps();
+    deps.four_eyes_refusal = [&](const std::string&, const std::string&) {
+        ++asked;
+        return std::optional<yuzu::server::detail::DispatchDenialReason>{
+            yuzu::server::detail::DispatchDenialReason::SecondPersonRequired};
+    };
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    // a1 is not authorized: it is skipped, nothing is claimable, and four-eyes is never asked.
+    const auto r = advance(deps, id, cfg, {}, test_caller());
+    CHECK_FALSE(r.four_eyes.has_value());
+    CHECK(asked == 0);
+    CHECK(step_of(store, id, "a1") == "skipped");
+}
+
+// Four-eyes P2 adversarial review (C2/K8): four-eyes passes advance()'s hold check but the
+// send-time chokepoint refuses (the state went unreadable, or enforcing began, in between). The
+// unsent claim is undone, the run is held for this poll, and it resumes later; a refusal for any
+// other reason fails the devices.
+TEST_CASE("deployment engine: a four-eyes refusal at send time undoes the unsent claim and holds "
+          "the run; other send-time refusals still fail the devices",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const std::string id = "e-4eyes-late";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("a1"), tgt("a2")}));
+    Harness h{store};
+    yuzu::MetricsRegistry metrics;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    deps.four_eyes_refusal = [](const std::string&, const std::string&) {
+        return std::optional<Reason>{};
+    };
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    const std::unordered_set<std::string> authorized{"a1", "a2"};
+    const auto refused_count = [&](const char* reason) {
+        return metrics
+            .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                     {{"automation", "deployment"}, {"reason", reason}})
+            .value();
+    };
+
+    // Stage refused at send time: back to pending, held, counted once.
+    h.send_denial = Reason::FourEyesStateUnknown;
+    auto r = advance(deps, id, cfg, authorized, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(*r.four_eyes == Reason::FourEyesStateUnknown);
+    CHECK(step_of(store, id, "a1") == "pending");
+    CHECK(step_of(store, id, "a2") == "pending");
+    CHECK(refused_count("four_eyes_state_unknown") == 1.0);
+    CHECK(h.dispatch_count("execute_staged", "a1") == 0);
+
+    // Stage goes out, then execute is refused at send time: back to staged, not failed.
+    h.send_denial.reset();
+    (void)advance(deps, id, cfg, authorized, test_caller());
+    h.poll[stage_execution_id(id)] = {{"a1", {1, "status|ok\nstaged_path|/p"}},
+                                      {"a2", {1, "status|ok\nstaged_path|/p"}}};
+    h.send_denial = Reason::SecondPersonRequired;
+    r = advance(deps, id, cfg, authorized, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(*r.four_eyes == Reason::SecondPersonRequired);
+    CHECK(step_of(store, id, "a1") == "staged");
+    CHECK(step_of(store, id, "a2") == "staged");
+    CHECK(refused_count("second_person_required") == 1.0);
+    auto dep = store.get_deployment(id);
+    REQUIRE(dep);
+    CHECK(dep->status == "running");
+
+    // Resumed: the execute-once claim takes each staged row once more (the refused call above
+    // reached the recorder but sent nothing).
+    const int a1_before = h.dispatch_count("execute_staged", "a1");
+    const int a2_before = h.dispatch_count("execute_staged", "a2");
+    h.send_denial.reset();
+    r = advance(deps, id, cfg, authorized, test_caller());
+    CHECK_FALSE(r.four_eyes.has_value());
+    CHECK(h.dispatch_count("execute_staged", "a1") == a1_before + 1);
+    CHECK(h.dispatch_count("execute_staged", "a2") == a2_before + 1);
+    CHECK(step_of(store, id, "a1") == "executing");
+}
+
+// PR #10923 review: the send refuses for four-eyes, nothing is sent, and the store cannot write
+// the revert of the claim. The revert is owed and the next advance applies it, so the devices go
+// back to waiting instead of staying in 'staging' with no response ever to arrive.
+TEST_CASE("deployment engine: a four-eyes refusal whose claim revert fails is reverted on the "
+          "next advance",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const std::string id = "e-4eyes-revert-fails";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("c1"), tgt("c2")}));
+    Harness h{store};
+    OwedClaimReverts owed;
+    auto deps = h.deps();
+    deps.owed_reverts = &owed;
+    deps.four_eyes_refusal = [](const std::string&, const std::string&) {
+        return std::optional<Reason>{};
+    };
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    const std::unordered_set<std::string> authorized{"c1", "c2"};
+    const auto exec_sql = [&](const std::string& sql) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res =
+            yuzu::server::pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{});
+        INFO(PQresultErrorMessage(res.get()));
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    };
+    // After the claim commits, any move back to 'pending' fails, so the revert write fails.
+    exec_sql("CREATE FUNCTION deployment_run_store.refuse_revert() RETURNS trigger "
+             "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'revert refused by test'; END $$");
+    bool trigger_made = false; // once: the closure never resets itself while it runs
+    h.before_send = [&] {
+        if (trigger_made)
+            return;
+        trigger_made = true;
+        exec_sql("CREATE TRIGGER refuse_revert BEFORE UPDATE ON "
+                 "deployment_run_store.deployment_device FOR EACH ROW WHEN (NEW.step = 'pending') "
+                 "EXECUTE FUNCTION deployment_run_store.refuse_revert()");
+    };
+    h.send_denial = Reason::SecondPersonRequired;
+    auto r = advance(deps, id, cfg, authorized, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(step_of(store, id, "c1") == "staging"); // the revert could not be written
+    CHECK(step_of(store, id, "c2") == "staging");
+
+    // The fault clears; the next advance applies the owed revert before its candidate scan,
+    // which then claims the rows again (still refused here, so they end back in 'pending').
+    exec_sql("DROP TRIGGER refuse_revert ON deployment_run_store.deployment_device");
+    r = advance(deps, id, cfg, authorized, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(step_of(store, id, "c1") == "pending");
+    CHECK(step_of(store, id, "c2") == "pending");
+    CHECK(owed.take(id).empty());
+    CHECK(h.dispatch_count("execute_staged", "c1") == 0);
+
+    // Not refused: the reclaimed rows are staged once.
+    h.send_denial.reset();
+    r = advance(deps, id, cfg, authorized, test_caller());
+    CHECK_FALSE(r.four_eyes.has_value());
+    CHECK(step_of(store, id, "c1") == "staging");
+}
+
+// PR #10923 review (security): an owed revert is bound to the claim it undoes. If the failed
+// revert write had in fact committed and another poll then claimed the row again and sent it,
+// the owed revert must not move that row back (which would let a later poll send it again).
+TEST_CASE("deployment engine: an owed claim revert never undoes a later claim of the same device",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    const std::string id = "e-4eyes-owed-aba";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("d1")}));
+
+    // The first claim, and its revert, which committed although the engine saw it fail.
+    std::int64_t first = 0;
+    REQUIRE(store.claim_for_stage(id, {"d1"}, &first) == std::vector<std::string>{"d1"});
+    REQUIRE(first > 0);
+    const DeviceTransition undo_first{
+        .agent_id = "d1", .from_step = "staging", .to_step = "pending", .claim_token = first};
+    REQUIRE(store.apply_results(id, {undo_first}));
+    REQUIRE(step_of(store, id, "d1") == "pending");
+
+    // Another poll claims the device again (and sends it): a new token.
+    std::int64_t second = 0;
+    REQUIRE(store.claim_for_stage(id, {"d1"}, &second) == std::vector<std::string>{"d1"});
+    CHECK(second > first);
+
+    Harness h{store};
+    OwedClaimReverts owed;
+    owed.owe(id, {undo_first});
+    auto deps = h.deps();
+    deps.owed_reverts = &owed;
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    const auto r = advance(deps, id, cfg, {"d1"}, test_caller());
+    CHECK_FALSE(r.four_eyes.has_value());
+    // The owed revert matched nothing: the device stays with the later claim and is not sent
+    // the stage again by this poll.
+    CHECK(step_of(store, id, "d1") == "staging");
+    CHECK(h.dispatch_count("stage", "d1") == 0);
+    CHECK(owed.take(id).empty()); // applied (to no row), not owed again
+
+    // The same transition with the live token does move it: the guard is the token, not the step.
+    const DeviceTransition undo_second{
+        .agent_id = "d1", .from_step = "staging", .to_step = "pending", .claim_token = second};
+    REQUIRE(store.apply_results(id, {undo_second}));
+    CHECK(step_of(store, id, "d1") == "pending");
+}
+
+// PR #10923 governance: a device the send did not deliver (offline) is reverted on its own. If
+// that write fails, it is owed like a whole-claim revert, so the device is claimed and sent again
+// on the next advance instead of staying in 'staging' for good.
+TEST_CASE("deployment engine: a not-delivered device whose revert cannot be written is reverted on "
+          "the next advance",
+          "[pg][deployment][engine]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    const std::string id = "e-notsent-revert-fails";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("n1"), tgt("n2")}));
+    Harness h{store};
+    OwedClaimReverts owed;
+    auto deps = h.deps();
+    deps.owed_reverts = &owed;
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    const std::unordered_set<std::string> authorized{"n1", "n2"};
+    const auto exec_sql = [&](const std::string& sql) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res =
+            yuzu::server::pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{});
+        INFO(PQresultErrorMessage(res.get()));
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    };
+    exec_sql("CREATE FUNCTION deployment_run_store.refuse_revert() RETURNS trigger "
+             "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'revert refused by test'; END $$");
+    exec_sql("CREATE TRIGGER refuse_revert BEFORE UPDATE ON "
+             "deployment_run_store.deployment_device FOR EACH ROW WHEN (NEW.step = 'pending') "
+             "EXECUTE FUNCTION deployment_run_store.refuse_revert()");
+    h.offline_agents = {"n2"};
+    advance(deps, id, cfg, authorized, test_caller());
+    CHECK(step_of(store, id, "n1") == "staging"); // sent
+    CHECK(step_of(store, id, "n2") == "staging"); // not delivered; the revert could not be written
+
+    exec_sql("DROP TRIGGER refuse_revert ON deployment_run_store.deployment_device");
+    h.offline_agents.clear();
+    advance(deps, id, cfg, authorized, test_caller());
+    CHECK(owed.take(id).empty());
+    CHECK(step_of(store, id, "n2") == "staging"); // reverted, then claimed and sent again
+    CHECK(h.dispatch_count("stage", "n2") == 2);
+    CHECK(h.dispatch_count("stage", "n1") == 1);
+}
+
+// PR #10923 governance: the execute claim carries its own token, and an execute claim refused
+// for four-eyes whose revert cannot be written is owed with that token and applied next advance.
+TEST_CASE("deployment engine: a refused execute claim whose revert cannot be written is reverted on "
+          "the next advance, under the execute claim's token",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const std::string id = "e-4eyes-exec-revert-fails";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("s1")}));
+    std::int64_t stage_token = 0;
+    REQUIRE(store.claim_for_stage(id, {"s1"}, &stage_token) == std::vector<std::string>{"s1"});
+    REQUIRE(store.apply_results(id, {{.agent_id = "s1", .from_step = "staging", .to_step = "staged"}}));
+    REQUIRE(step_of(store, id, "s1") == "staged");
+
+    Harness h{store};
+    OwedClaimReverts owed;
+    auto deps = h.deps();
+    deps.owed_reverts = &owed;
+    deps.four_eyes_refusal = [](const std::string&, const std::string&) {
+        return std::optional<Reason>{};
+    };
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    const auto exec_sql = [&](const std::string& sql) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res =
+            yuzu::server::pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{});
+        INFO(PQresultErrorMessage(res.get()));
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    };
+    exec_sql("CREATE FUNCTION deployment_run_store.refuse_revert() RETURNS trigger "
+             "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'revert refused by test'; END $$");
+    exec_sql("CREATE TRIGGER refuse_revert BEFORE UPDATE ON "
+             "deployment_run_store.deployment_device FOR EACH ROW WHEN (NEW.step = 'staged') "
+             "EXECUTE FUNCTION deployment_run_store.refuse_revert()");
+    h.send_denial = Reason::SecondPersonRequired;
+    auto r = advance(deps, id, cfg, {"s1"}, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(step_of(store, id, "s1") == "executing");
+    auto held = owed.take(id);
+    REQUIRE(held.size() == 1);
+    CHECK(held[0].from_step == "executing");
+    CHECK(held[0].to_step == "staged");
+    CHECK(held[0].claim_token > stage_token); // the execute claim's own token
+    owed.owe(id, std::move(held));
+
+    exec_sql("DROP TRIGGER refuse_revert ON deployment_run_store.deployment_device");
+    r = advance(deps, id, cfg, {"s1"}, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(step_of(store, id, "s1") == "staged");
+    CHECK(owed.take(id).empty());
+}
+
+// PR #10923 governance: a claim whose token cannot be read is never retried, because without the
+// token the retry could match a row a later claim took.
+TEST_CASE("deployment engine: a failed revert of a claim with no token is not owed",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const std::string id = "e-4eyes-no-token";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("z1")}));
+    Harness h{store};
+    OwedClaimReverts owed;
+    auto deps = h.deps();
+    deps.owed_reverts = &owed;
+    deps.four_eyes_refusal = [](const std::string&, const std::string&) {
+        return std::optional<Reason>{};
+    };
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    const auto exec_sql = [&](const std::string& sql) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res =
+            yuzu::server::pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{});
+        INFO(PQresultErrorMessage(res.get()));
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    };
+    // The claim's token is forced to 0, and the revert is refused.
+    exec_sql("CREATE FUNCTION deployment_run_store.zero_token() RETURNS trigger "
+             "LANGUAGE plpgsql AS $$ BEGIN NEW.claim_token := 0; RETURN NEW; END $$");
+    exec_sql("CREATE TRIGGER zero_token BEFORE UPDATE ON deployment_run_store.deployment_device "
+             "FOR EACH ROW WHEN (NEW.step = 'staging') "
+             "EXECUTE FUNCTION deployment_run_store.zero_token()");
+    exec_sql("CREATE FUNCTION deployment_run_store.refuse_revert() RETURNS trigger "
+             "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'revert refused by test'; END $$");
+    exec_sql("CREATE TRIGGER refuse_revert BEFORE UPDATE ON "
+             "deployment_run_store.deployment_device FOR EACH ROW WHEN (NEW.step = 'pending') "
+             "EXECUTE FUNCTION deployment_run_store.refuse_revert()");
+    h.send_denial = Reason::SecondPersonRequired;
+    const auto r = advance(deps, id, cfg, {"z1"}, test_caller());
+    REQUIRE(r.four_eyes.has_value());
+    CHECK(step_of(store, id, "z1") == "staging");
+    CHECK(owed.take(id).empty());
+}
+
+// PR #10923 governance: the store's claim token, at the store seam.
+TEST_CASE("deployment run store: each claim stamps a fresh token and a move made under it clears it",
+          "[pg][deployment][store]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    const std::string id = "s-claim-token";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("t1"), tgt("t2")}));
+    const auto exec_sql = [&](const std::string& sql) {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto res =
+            yuzu::server::pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{});
+        INFO(PQresultErrorMessage(res.get()));
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    };
+
+    std::int64_t a = 0;
+    REQUIRE(store.claim_for_stage(id, {"t1", "t2"}, &a).size() == 2);
+    REQUIRE(a > 0);
+    // A wrong token moves nothing; the claim's own token moves its rows.
+    CHECK(store.apply_results(
+        id, {{.agent_id = "t1", .from_step = "staging", .to_step = "pending", .claim_token = a + 1}}));
+    CHECK(step_of(store, id, "t1") == "staging");
+    const DeviceTransition undo_t1{
+        .agent_id = "t1", .from_step = "staging", .to_step = "pending", .claim_token = a};
+    REQUIRE(store.apply_results(id, {undo_t1}));
+    CHECK(step_of(store, id, "t1") == "pending");
+
+    // A result transition (token 0) still applies under a later claim.
+    std::int64_t b = 0;
+    REQUIRE(store.claim_for_stage(id, {"t1"}, &b) == std::vector<std::string>{"t1"});
+    CHECK(b > a);
+    REQUIRE(store.apply_results(id, {{.agent_id = "t1", .from_step = "staging", .to_step = "staged"}}));
+    CHECK(step_of(store, id, "t1") == "staged");
+
+    // A claim written without a token (a server that does not stamp one) leaves the row's token
+    // as it was. The revert above cleared it, so that revert, retried now, matches nothing.
+    REQUIRE(store.apply_results(id, {{.agent_id = "t2", .from_step = "staging", .to_step = "pending",
+                                      .claim_token = a}}));
+    exec_sql("UPDATE deployment_run_store.deployment_device SET step = 'staging' "
+             "WHERE deployment_id = 's-claim-token' AND agent_id = 't2'");
+    REQUIRE(store.apply_results(id, {{.agent_id = "t2", .from_step = "staging", .to_step = "pending",
+                                      .claim_token = a}}));
+    CHECK(step_of(store, id, "t2") == "staging");
+}
+
+TEST_CASE("deployment engine: owed claim settlements are kept per deployment", "[deployment][engine]") {
+    OwedClaimReverts owed;
+    owed.owe("dep-a", {{.agent_id = "x", .from_step = "staging", .to_step = "pending", .claim_token = 7}});
+    CHECK(owed.take("dep-b").empty());
+    owed.owe("dep-a", {{.agent_id = "y", .from_step = "staging", .to_step = "pending", .claim_token = 7}});
+    const auto a = owed.take("dep-a");
+    REQUIRE(a.size() == 2);
+    CHECK(a[0].agent_id == "x");
+    CHECK(a[1].agent_id == "y");
+    CHECK(owed.take("dep-a").empty());
+}
+
+TEST_CASE("deployment engine: a send-time refusal for a reason other than four-eyes still fails "
+          "the unsent devices",
+          "[pg][deployment][engine][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, deprun_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const std::string id = "e-4eyes-late-other";
+    REQUIRE(store.create_deployment(make_dep(id), {tgt("b1")}));
+    Harness h{store};
+    auto deps = h.deps();
+    deps.four_eyes_refusal = [](const std::string&, const std::string&) {
+        return std::optional<Reason>{};
+    };
+    DeploymentConfig cfg{"https://repo.lan/pkg.msi", "pkg.msi", std::string(64, 'a'), ""};
+    h.send_denial = Reason::Forbidden;
+    const auto r = advance(deps, id, cfg, {"b1"}, test_caller());
+    CHECK_FALSE(r.four_eyes.has_value());
+    CHECK(step_of(store, id, "b1") == "failed");
 }

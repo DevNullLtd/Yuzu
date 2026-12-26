@@ -111,6 +111,10 @@ struct CredentialChangeRequest {
     /// the row lock; absent or empty on kSelf ⇒ `kConflict` (nothing written).
     /// Ignored on kAdminReset.
     std::optional<std::string> expected_current_hash_hex;
+    /// kSelf only: the client key the current password was verified from. That source stays
+    /// recognised and every other source of the account is forgotten (#10879). Empty, or
+    /// ignored on kAdminReset: every source is forgotten.
+    std::string keep_source{};
     /// Identity/request fields for the audit row(s) — principal, principal_role,
     /// principal_class, source_ip, user_agent, session_id, target_type,
     /// target_id. The owner sets `action`, `result` and `detail` itself.

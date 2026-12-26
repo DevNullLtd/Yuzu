@@ -94,7 +94,8 @@ CommandOutboxDelivery::CommandOutboxDelivery(Deps deps) : d_(std::move(deps)) {
             "`route_unreadable` (GatewayRouteStore directory read) or `os_gate_unreadable` (#5294: "
             "agent presence read while a per-OS kill switch is OFF) or `target_resolution_failed` "
             "(#2673: the target list could not be read) or `secret_unavailable` (ADR-3011: the "
-            "stored secret a secret-taking action names could not be read at send time). Any "
+            "stored secret a secret-taking action names could not be read at send time) or "
+            "`four_eyes_state_unknown` (the four-eyes state could not be read). Any "
             "cause reschedules the "
             "WHOLE occurrence with back-off, even when some sends already succeeded.",
             "counter");
@@ -108,6 +109,8 @@ CommandOutboxDelivery::CommandOutboxDelivery(Deps deps) : d_(std::move(deps)) {
                             {{"cause", "target_resolution_failed"}});
         d_.metrics->counter("yuzu_server_command_outbox_deliver_retry_cause_total",
                             {{"cause", "secret_unavailable"}});
+        d_.metrics->counter("yuzu_server_command_outbox_deliver_retry_cause_total",
+                            {{"cause", "four_eyes_state_unknown"}});
         // #3678: pre-seed so the first dead-letter is a visible step from 0, not a series that
         // appears already at 1 (the lone-incident reason above).
         d_.metrics->describe(
@@ -248,40 +251,28 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
             if (d_.execution_tracker && !c.execution_id.empty()) {
                 auto outcome = decline_or_cancel_exec(c.execution_id, c.principal,
                                                       c.occurrence_id, "authority_denied");
-                // governance Gate 8 re-review (unhappy-path + cpp-safety, SHOULD):
-                // kCancelFailed must annotate too — this audit row is the ONLY
-                // compliance evidence this occurrence ever gets, and leaving it
-                // bare would silently misrepresent an unconfirmed cancel as a
-                // clean one.
-                //
-                // #3844: kCancelFailed means NOT CONFIRMED, not "still running":
-                // the execution is usually left 'running', but is 'cancelled' if
-                // only the COMMIT acknowledgement was lost. The detail token
-                // exec_not_cancelled=mark_cancelled_failed is kept as it was for
-                // consumers; docs/user-manual/audit-log.md says how to read it.
-                //
-                // switch, no `default:` (cpp-safety fix-round SHOULD, PR #5226
-                // review round 2): -Werror=switch then makes a future 6th
-                // ExecCancelOutcome a BUILD FAILURE here, never a silent
-                // unannotated pass-through in the one audit row this
-                // occurrence ever gets.
-                switch (outcome) {
-                case ExecCancelOutcome::kDeclinedHasResponse:
-                case ExecCancelOutcome::kDeclinedDegraded:
-                    detail += " exec_not_cancelled=prior_agent_response_or_degraded";
-                    break;
-                case ExecCancelOutcome::kCancelFailed:
-                    detail += " exec_not_cancelled=mark_cancelled_failed";
-                    break;
-                case ExecCancelOutcome::kAlreadyTerminal:
-                case ExecCancelOutcome::kCancelled:
-                    // The row reached its end state (by this call or some
-                    // other writer) — not a failure, so no annotation needed.
-                    break;
-                }
+                // The shared mapping (kCancelFailed annotates too; #3844).
+                detail += exec_not_cancelled_annotation(outcome);
             }
             audit(c, "denied", detail);
         }
+        return;
+    }
+
+    // 1b. Four-eyes P2 (ADR-1009, owner ruling D2 A): while four-eyes is enforcing, an occurrence
+    //     of a pair that changes a device is refused before any send, WHATEVER `approval_id` it
+    //     carries (a `Ticket` is not in the chokepoint's admit set), and including a row queued
+    //     before enforcement began. The refusal is PERMANENT and the row is marked failed with
+    //     the typed cause; without this check the chokepoint refuses at send and the row settles
+    //     as "no agents reached". `four_eyes_state_unknown` is not handled here: it falls through
+    //     to the send, where the chokepoint refuses it without sending and the row is
+    //     rescheduled with back-off (a failed read, retryable), like any retryable refusal. The mode
+    //     is read again at the send, so a state that becomes readable and enforcing in between
+    //     is refused there as `second_person_required`; step 5 settles that answer through the
+    //     same `refuse_for_four_eyes`, never as "no agents reached".
+    if (const auto four_eyes = ask_four_eyes(d_.four_eyes_refusal, c.plugin, c.action);
+        four_eyes && *four_eyes == detail::DispatchDenialReason::SecondPersonRequired) {
+        refuse_for_four_eyes(c, lock_name, epoch);
         return;
     }
 
@@ -561,6 +552,16 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
         return;
     }
 
+    // Four-eyes P2: the chokepoint read the mode again at the send and refused the pair as
+    // needing a second person (the pre-send check above read it unreadable, or not enforcing,
+    // and it changed in between, or the seam is unwired and asked nothing). Nothing was sent:
+    // settle it as the four-eyes refusal, exactly as step 1b does, never as "no agents reached".
+    if (outcome.sent == 0 && outcome.denied &&
+        outcome.denied->reason == detail::DispatchDenialReason::SecondPersonRequired) {
+        refuse_for_four_eyes(c, lock_name, epoch);
+        return;
+    }
+
     // 6. Terminal (fire-and-advance): mark sent FIRST, because the fenced claim
     //    decides whether WE own this delivery's bookkeeping. The wire send already
     //    happened (step 4). A missed occurrence (sent==0) is still recorded and
@@ -687,6 +688,58 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
         audit(c, "failure",
               "no_agents_reached" + denial_token + " command_id=" + c.command_id +
                   " execution_id=" + c.execution_id);
+    }
+}
+
+std::string CommandOutboxDelivery::exec_not_cancelled_annotation(ExecCancelOutcome outcome) {
+    // governance Gate 8 re-review (unhappy-path + cpp-safety, SHOULD): kCancelFailed annotates
+    // too: a terminal audit row is the ONLY compliance evidence such an occurrence gets, and a
+    // bare row would misrepresent an unconfirmed cancel as a clean one. #3844: kCancelFailed
+    // means NOT CONFIRMED, not "still running"; docs/user-manual/audit-log.md says how to read
+    // the token. switch, no `default:` (cpp-safety, PR #5226 review round 2): -Werror=switch
+    // makes a future ExecCancelOutcome a BUILD FAILURE here, never an unannotated pass-through.
+    switch (outcome) {
+    case ExecCancelOutcome::kDeclinedHasResponse:
+    case ExecCancelOutcome::kDeclinedDegraded:
+        return " exec_not_cancelled=prior_agent_response_or_degraded";
+    case ExecCancelOutcome::kCancelFailed:
+        return " exec_not_cancelled=mark_cancelled_failed";
+    case ExecCancelOutcome::kAlreadyTerminal:
+    case ExecCancelOutcome::kCancelled:
+        // The row reached its end state (by this call or another writer): no annotation.
+        return {};
+    }
+    return {};
+}
+
+void CommandOutboxDelivery::refuse_for_four_eyes(const OutboxCommand& c,
+                                                 const std::string& lock_name,
+                                                 std::int64_t epoch) {
+    // Own-the-mark gating and the exec cancel route, as on every terminal path here. A
+    // redriven occurrence can carry an execution an earlier attempt reached, so the audit row
+    // names a cancel that did not happen (the authority_denied branch's rule).
+    const std::string cause(kFourEyesScheduleRefused);
+    auto marked = d_.outbox->mark_failed(c.occurrence_id, lock_name, epoch, cause);
+    if (marked.has_value() && *marked) {
+        // Counted and logged only when this call settled the row, so a failed mark that the next
+        // redelivery retries is counted once, not once per attempt.
+        count_four_eyes_automation_refusal(d_.metrics, "schedule_delivery",
+                                           detail::DispatchDenialReason::SecondPersonRequired);
+        spdlog::warn("command_outbox_delivery: occurrence '{}' refused: four-eyes is enforcing "
+                     "and {}.{} needs a second person",
+                     c.occurrence_id, c.plugin, c.action);
+        // The reason token as the workflow and deployment rows carry it, so one search matches all.
+        std::string detail = cause + " reason=second_person_required";
+        if (d_.execution_tracker && !c.execution_id.empty())
+            detail += exec_not_cancelled_annotation(
+                decline_or_cancel_exec(c.execution_id, c.principal, c.occurrence_id, cause));
+        audit(c, "denied", detail);
+    } else if (!marked.has_value()) {
+        // Not settled: the row stays pending, nothing is sent, and the next redelivery refuses it
+        // again while four-eyes is enforcing.
+        spdlog::warn("command_outbox_delivery: occurrence '{}' refused for four-eyes, but marking "
+                     "it failed did not succeed; retrying on the next delivery",
+                     c.occurrence_id);
     }
 }
 
