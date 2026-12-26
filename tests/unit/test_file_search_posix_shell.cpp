@@ -795,6 +795,16 @@ TEST_CASE("file_search posix: with no firmlink list the Data tree's leg never op
 }
 #endif
 
+TEST_CASE("file_search posix: the mount read answers nothing once the stop flag is set",
+          "[file_search][file_search_shell]") {
+    CHECK_FALSE(os_read_mounts("/", [] { return true; }, false));
+#if defined(__APPLE__)
+    int polls = 0; // set after the table read: the firmlink read is not made
+    CHECK_FALSE(os_read_mounts("/", [&polls] { return ++polls > 1; }, false));
+    CHECK(polls == 2);
+#endif
+}
+
 // ---- the digest hook ----
 
 namespace {
