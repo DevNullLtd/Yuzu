@@ -7333,7 +7333,8 @@ TEST_CASE("ScimRoutes: the externalId pre-check deactivates an account left acti
         REQUIRE_FALSE(denied.empty());
         CHECK(denied.back().detail.find("unmapped active account deactivated") ==
               std::string::npos);
-        // An inactive tombstone is refused before any revoke: the row names none.
+        // An inactive tombstone gets no first revoke (the account was never reactivated): the
+        // row names none. The sweep that follows finds nothing to revoke and adds nothing.
         CHECK(denied.back().detail.find("credentials_revoked") == std::string::npos);
     }
     SECTION("an active unmapped account is deactivated by the refusal") {
@@ -7406,6 +7407,209 @@ TEST_CASE("ScimRoutes: the externalId pre-check deactivates an account left acti
         CHECK(retry->status == 409);
         CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
     }
+}
+
+namespace {
+
+/// Live (not revoked) API tokens of `principal`, read straight from the table so the answer does
+/// not pass through the token store's validation cache.
+int live_token_rows(Fixture& f, const std::string& principal) {
+    auto lease = f.auth_db.pool().acquire();
+    REQUIRE(lease);
+    yuzu::server::pg::PgResult r = yuzu::server::pg::exec_params(
+        lease.get(),
+        "SELECT 1 FROM api_token_store.api_tokens WHERE principal_id = $1 AND revoked = FALSE",
+        std::vector<std::string>{principal});
+    REQUIRE(r.status() == PGRES_TUPLES_OK);
+    return PQntuples(r.get());
+}
+
+/// The state the externalId pre-check heals: `ivo` is a SCIM tombstone that something left
+/// ACTIVE and unmapped, and `xavi` holds the externalId the POST asks for.
+void make_unmapped_active_account(Fixture& f) {
+    REQUIRE(f.post("/scim/v2/Users", {{"userName", "xavi"}, {"externalId", "ext-heal"}})->status ==
+            201);
+    auto created = json::parse(f.post("/scim/v2/Users", {{"userName", "ivo"}})->body);
+    REQUIRE(f.del("/scim/v2/Users/" + created["id"].get<std::string>())->status == 204);
+    REQUIRE(f.auth_mgr.reactivate_user("ivo"));
+    REQUIRE_FALSE(f.scim_store->get_by_username("ivo").has_value());
+}
+
+} // namespace
+
+TEST_CASE("ScimRoutes: the externalId pre-check answers 500 when its undo does not complete",
+          "[pg][scim][routes][compensation][revive]") {
+    Fixture f;
+    f.use_session_store();
+    make_unmapped_active_account(f);
+    // Fires when the deactivation commits, so the credential revoke before it persists and only
+    // the post-deactivation session wipe inside the guarded undo faults.
+    yuzu::test::SessionWipeFaultAfterDeactivation fault{f.auth_db.pool()};
+    fault.arm();
+
+    const auto res = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
+    fault.repair();
+    REQUIRE(res);
+    // Not the 409 the IdP could act on: the undo did not complete, so a retryable 500.
+    CHECK(res->status == 500);
+    CHECK(compensation_failed(f, "deactivated_but_session_wipe_failed") == 1.0);
+    const auto comp = audit_rows(f, "scim.user.compensation_failed", "ivo");
+    REQUIRE(comp.size() == 1);
+    CHECK(comp[0].detail.find("reason=revive_precheck_unmapped_active") != std::string::npos);
+    const auto rows = audit_rows(f, "scim.user.provisioned", "ivo");
+    REQUIRE_FALSE(rows.empty());
+    CHECK(rows.back().result == "failure");
+    CHECK(rows.back().detail.find("externalId held by another resource; undo did not complete; "
+                                  "see scim.user.compensation_failed") != std::string::npos);
+    // The credentials were revoked before the undo, and the row says so.
+    CHECK(rows.back().detail.find("credentials_revoked=true") != std::string::npos);
+
+    // The deactivation had committed, so the retry meets a down account and converges.
+    CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
+    const auto retry = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
+    REQUIRE(retry);
+    CHECK(retry->status == 409);
+}
+
+TEST_CASE("ScimRoutes: the externalId pre-check leaves an account alone when it cannot read "
+          "whether it is active",
+          "[pg][scim][routes][compensation][revive]") {
+    Fixture f;
+    make_unmapped_active_account(f);
+    yuzu::test::IsActiveColumnFault fault{f.auth_db.pool()};
+    fault.arm();
+
+    const auto res = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
+    fault.repair();
+    REQUIRE(res);
+    // The 409 stands (the externalId is held), and nothing was undone or revoked on a guess.
+    CHECK(res->status == 409);
+    CHECK(f.auth_mgr.get_user_role("ivo").has_value());
+    CHECK(audit_rows(f, "scim.user.compensation_failed", "ivo").empty());
+    const auto denied = audit_rows(f, "scim.user.provisioned", "ivo");
+    REQUIRE_FALSE(denied.empty());
+    CHECK(denied.back().result == "denied");
+    CHECK(denied.back().detail.find("unmapped active account deactivated") == std::string::npos);
+    CHECK(denied.back().detail.find("credentials_revoked") == std::string::npos);
+    CHECK(denied.back().detail.find("post_undo") == std::string::npos);
+}
+
+TEST_CASE("ScimRoutes: the externalId pre-check sweeps credentials again after the undo",
+          "[pg][scim][routes][compensation][revive][sweep]") {
+    Fixture f;
+    make_unmapped_active_account(f);
+    const auto token = f.token_store->create_token("survivor", "ivo");
+    REQUIRE(token.has_value());
+    REQUIRE(live_token_rows(f, "ivo") == 1);
+    // Models a token that becomes live after the first revoke: the deactivation's commit
+    // un-revokes it, so only a sweep AFTER the undo leaves it revoked.
+    yuzu::test::TokenUnrevokeAfterDeactivation fault{f.auth_db.pool(), "ivo"};
+    fault.arm();
+
+    const auto res = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
+    fault.repair();
+    REQUIRE(res);
+    CHECK(res->status == 409);
+    CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
+    CHECK(live_token_rows(f, "ivo") == 0);
+    const auto denied = audit_rows(f, "scim.user.provisioned", "ivo");
+    REQUIRE_FALSE(denied.empty());
+    CHECK(denied.back().detail.find("unmapped active account deactivated") != std::string::npos);
+    CHECK(denied.back().detail.find("post_undo_tokens_revoked=1") != std::string::npos);
+}
+
+TEST_CASE("ScimRoutes: a post-undo credential sweep that does not persist is a 500 and a retry "
+          "converges",
+          "[pg][scim][routes][compensation][revive][sweep]") {
+    Fixture f;
+    f.use_session_store();
+    make_unmapped_active_account(f);
+    // The third session DELETE: the first is the credentials-first revoke, the second the wipe
+    // inside the guarded undo, the third the sweep after it.
+    auto fault = yuzu::test::SessionDeleteFault::NthStatement(f.auth_db.pool(), 3);
+    fault.arm();
+
+    const auto res = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
+    REQUIRE(res);
+    CHECK(res->status == 500);
+    // The account IS down; the answer says so and the audit row is `partial`.
+    CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
+    CHECK(json::parse(res->body)["detail"].get<std::string>().find("account is deactivated") !=
+          std::string::npos);
+    const auto rows = audit_rows(f, "scim.user.provisioned", "ivo");
+    REQUIRE_FALSE(rows.empty());
+    CHECK(rows.back().result == "partial");
+    CHECK(rows.back().detail.find("post_undo_sweep_not_persisted=true") != std::string::npos);
+    CHECK(audit_rows(f, "scim.user.compensation_failed", "ivo").empty());
+
+    // The retry meets the account already down and sweeps again; later statements pass.
+    const auto retry = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
+    REQUIRE(retry);
+    CHECK(retry->status == 409);
+    CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
+}
+
+TEST_CASE("ScimStore: a userName turn excludes a taker on another replica until it is dropped",
+          "[pg][scim][store][serialise]") {
+    using Clock = std::chrono::steady_clock;
+    using Outcome = ScimStore::UserNameTurnOutcome;
+    using namespace std::chrono_literals;
+    Fixture f;
+    REQUIRE(f.auth_db.pool().size() > 2); // a pool of 2 or less never pins a connection
+    // A second store over the same database stands in for a second replica: it has its own
+    // in-process budget, so a refusal here can only come from the database lock.
+    ScimStore replica_b(f.auth_db.pool());
+    REQUIRE(replica_b.is_open());
+
+    auto first = f.scim_store->take_username_turn("tia", Clock::now() + 2s);
+    REQUIRE(first.outcome == Outcome::Held);
+    CHECK(first.turn.held());
+    const auto blocked = replica_b.take_username_turn("tia", Clock::now() + 300ms);
+    CHECK(blocked.outcome == Outcome::Busy);
+    CHECK_FALSE(blocked.turn.held());
+
+    first.turn = ScimStore::UserNameTurn{}; // drop it: the lock goes with the object
+    auto later = replica_b.take_username_turn("tia", Clock::now() + 2s);
+    CHECK(later.outcome == Outcome::Held);
+
+    // Names are exact: "tia" does not hold "Tia", and a name outside the username alphabet is
+    // refused rather than put in SQL text.
+    CHECK(f.scim_store->take_username_turn("a'b", Clock::now() + 1s).outcome ==
+          Outcome::Unavailable);
+    CHECK(f.scim_store->take_username_turn("", Clock::now() + 1s).outcome == Outcome::Unavailable);
+}
+
+TEST_CASE("ScimRoutes: a create waits for another replica's turn on its userName and then "
+          "proceeds",
+          "[pg][scim][routes][serialise]") {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    Fixture f;
+    REQUIRE(f.auth_db.pool().size() > 2);
+    ScimStore replica_b(f.auth_db.pool());
+    REQUIRE(replica_b.is_open());
+    auto held = replica_b.take_username_turn("nell", Clock::now() + 2s);
+    REQUIRE(held.outcome == ScimStore::UserNameTurnOutcome::Held);
+
+    std::unique_ptr<httplib::Response> res;
+    std::atomic<bool> done{false};
+    {
+        // Unwinding releases the turn before the worker is joined.
+        yuzu::test::Workers workers([&] { held.turn = ScimStore::UserNameTurn{}; });
+        workers.add([&] {
+            res = f.post("/scim/v2/Users", {{"userName", "nell"}});
+            done.store(true);
+        });
+        std::this_thread::sleep_for(500ms);
+        // Still waiting: nothing was created while the other replica held the turn.
+        CHECK_FALSE(done.load());
+        CHECK_FALSE(f.auth_mgr.get_user_role("nell").has_value());
+        held.turn = ScimStore::UserNameTurn{};
+        workers.join_all();
+    }
+    REQUIRE(res);
+    CHECK(res->status == 201);
+    CHECK(f.auth_mgr.get_user_role("nell").has_value());
 }
 
 TEST_CASE("ScimRoutes: a compensation that SUCCEEDS still answers the original 409 and "
@@ -10652,10 +10856,12 @@ TEST_CASE("ScimRoutes: every failed or denied row after a reactivation revoke re
         const auto denied = details("scim.user.provisioned", "denied");
         REQUIRE(denied.size() == 1);
         CHECK(denied[0].find("externalId already mapped") != std::string::npos);
-        // The request is refused before anything is revoked: the token is still valid and the
-        // row names no revoke.
+        // The reactivation's revoke never runs for a request that is refused, so the row names
+        // none. The account is down and the sweep after the refusal revokes what a tombstone
+        // still holds: the token is revoked and the row ends with the sweep's count.
         CHECK_FALSE(names_the_revoke(denied[0]));
-        CHECK(f.token_store->validate_token(*survivor).has_value());
+        CHECK(denied[0].find("post_undo_tokens_revoked=1") != std::string::npos);
+        CHECK_FALSE(f.token_store->validate_token(*survivor).has_value());
     }
     SECTION("POST active:false over a removed account names each key once") {
         REQUIRE(f.del("/scim/v2/Users/" + id)->status == 204);

@@ -709,8 +709,7 @@ outage-proof:
 - `DELETE` of a resource whose mirror is already inactive does not run the account-state check
   described under #4068 above (it does run the provenance check).
 
-These gaps are tracked in #6837 and #6838 (list pagination in #2481, a concurrent revive
-race across replicas that share a database, #6946).
+These gaps are tracked in #6837 and #6838 (list pagination in #2481).
 
 **Known limits of the Group role recompute.** These are real gaps, tracked in
 #5673. Until then they are documented rather than engineered
@@ -953,7 +952,7 @@ and now also carry `Retry-After: 2`.
 | Resource does not exist | `404` | none | none | none | Treat as gone. |
 | Provenance or role refusal (account not created by SCIM, or role other than `user`) | `404` | none | `scim.user.provenance_denied` (`denied`) | `yuzu_scim_provenance_denied_total` | Stop. This is a refusal, not a fault. |
 | Duplicate `userName` or `displayName` | `409` (`scim_type=uniqueness`) | none | `denied` on the create or update action | none | Update the existing resource instead. On `POST /Groups` the members are resolved before the duplicate check, so while the store is faulting a duplicate whose members cannot be resolved answers `503` rather than `409`; the retry then meets the `409`. |
-| A `POST /Users` that revives a removed account loses a race: the `externalId` is held by another resource, or a concurrent request mapped the `userName` | `409` (`scim_type=uniqueness`) | none | `scim.user.provisioned` `denied`, detail `externalId already mapped to scim_id=<id>` or `userName already exists (concurrent revive/create)`; a holder found after the reactivation adds the revoke summary, and so does the deactivation of an active unmapped account | none (an undo that cannot complete also writes `scim.user.compensation_failed`, reason `revive_external_id_collision_undo`, or `revive_precheck_unmapped_active` at the pre-check) | `externalId`: the reactivation is undone and the account stays inactive; the retry meets the same `409` until the holder's mapping is deleted. A retry that finds the account active with no mapping (an undo that could not complete, or a mapping write that failed for a revive) revokes its API tokens and sessions and deactivates it before answering the `409`; the detail then ends `; unmapped active account deactivated`, and that suffix is the only record of the deactivation. If the revoke or the undo cannot complete, the answer is `500` and the account stays up for the next retry (`scim.user.compensation_failed` carries reason `revive_precheck_unmapped_active` when the undo is refused). If the account state cannot be read, nothing is undone and the plain `409` is answered; a later retry deactivates it. An account an operator reactivated by hand, with a SCIM tombstone and no mapping, is deactivated the same way. `userName`: the reactivation is not undone and the account belongs to the other request; `GET` the user, then `PATCH` it. |
+| A `POST /Users` that revives a removed account loses a race: the `externalId` is held by another resource, or a concurrent request mapped the `userName` | `409` (`scim_type=uniqueness`) | none | `scim.user.provisioned` `denied`, detail `externalId already mapped to scim_id=<id>` or `userName already exists (concurrent revive/create)`; a holder found after the reactivation adds the revoke summary, and so does the deactivation of an active unmapped account | none (an undo that cannot complete also writes `scim.user.compensation_failed`, reason `revive_external_id_collision_undo`, or `revive_precheck_unmapped_active` at the pre-check) | `externalId`: the reactivation is undone and the account stays inactive; the retry meets the same `409` until the holder's mapping is deleted. A retry that finds the account active with no mapping (an undo that could not complete, or a mapping write that failed for a revive) revokes its API tokens and sessions and deactivates it before answering the `409`; the detail then ends `; unmapped active account deactivated`, and that suffix is the only record of the deactivation. If the revoke or the undo cannot complete, the answer is `500` and the account stays up for the next retry (`scim.user.compensation_failed` carries reason `revive_precheck_unmapped_active` when the undo is refused). After the account is down (deactivated by the undo, or found already inactive) a second revoke runs for credentials that a session on another replica minted since the first one, and for any a tombstone still holds; when it revokes anything the detail ends `post_undo_tokens_revoked=<n> post_undo_sessions_revoked=<n>`. If that second revoke cannot complete the answer is `500`, the account is already down, the audit row is `scim.user.provisioned` `partial` with detail `account deactivated; post_undo_sweep_not_persisted=true; ...`, and the retry runs the second revoke again. If the account state cannot be read, nothing is undone and the plain `409` is answered; a later retry deactivates it. An account an operator reactivated by hand, with a SCIM tombstone and no mapping, is deactivated the same way. `userName`: the reactivation is not undone and the account belongs to the other request; `GET` the user, then `PATCH` it. |
 | The mapping write of a `POST /Users` revive failed for another reason | `500` (`failed to create the SCIM resource mapping`) | none | `scim.user.provisioned` `failure`, detail `revived account left active; mapping not confirmed absent`, followed by the revoke summary | none | The account is active and may have no mapping: check it. A retry adopts it when no mapping exists; when one exists the retry meets `409` `userName already exists`, so `GET` the user, then `PATCH` it. |
 | Unfiltered `GET /Users` and `GET /Groups` (`list()` / `count()` fail open, #2481). Not covered. | `200`: a store fault can read as an empty or short list, while a filtered list answers `503` | none | none | none | Do not treat an empty list as authoritative during an outage. |
 | `POST /Users` create reads other than the duplicate check, including the concurrent-create re-read (`get_by_username` after a failed create) and `find_by_external_id`. Not covered (#6837). | Whatever the unconverted path answered before: a fault there falls through to the later `500` | none | none (500) | none | A `5xx` is not promised to converge; retry once the store answers. |
@@ -961,18 +960,26 @@ and now also carry `Retry-After: 2`.
 | Post-mutation re-fetches that already answer `500`. Not covered. | `500` | none | none (500) | none | As above. |
 | Account already deactivated but the SCIM mirror still reads active (#5214), after a `PATCH`/`PUT` or a `POST /Users` with `active:false` whose mirror write failed. Not covered. | `404`, plus the ADR-2001 D1 escalation, on every retry | none | `scim.user.provenance_denied` and the escalation | `yuzu_scim_provenance_denied_total` | Operator action; see "What this does not cover" above. |
 
-Also not covered: Yuzu runs no reconciliation sweep (#6838), and a concurrent revive race
-across replicas that share a database (#6946).
+Also not covered: Yuzu runs no reconciliation sweep (#6838).
 
-A server process handles `POST /Users` requests for one `userName` one at a time, so two
-concurrent creates or revives of the same user cannot interleave their checks, undo and mapping
-write. Replicas that share a database are not serialised against each other: there the unique
-constraint on the mapping and the guarded undo decide, and a create that loses the race can leave
-the winner's account mapped but inactive until a `PATCH` or `PUT` sets `active:true`.
+`POST /Users` requests for one `userName` are handled one at a time, on one server process and
+across every replica that shares the database, so two concurrent creates or revives of the same
+user cannot interleave their checks, undo and mapping write. A process serialises on a lock in
+memory; across replicas the turn is a PostgreSQL session advisory lock held on one pooled
+connection from the first check until the response is sent. At most `(pool size - 1) / 2` such
+connections are held at once on a replica, so the requests that hold them always have connections
+left for their own queries (the default pool is 16). A pool of 2 or fewer connections cannot spare
+one, and there only the in-memory lock serialises. A lock lost with its connection (a database
+failover) ends the exclusion for the request in flight: the unique constraint on the mapping and
+the guarded undo then decide, and a create that loses the race can leave the winner's account
+mapped but inactive until a `PATCH` or `PUT` sets `active:true`.
 A request that cannot take its `userName`'s turn within 5 seconds, because an earlier create for
-that `userName` (or one for another `userName` that shares its lock) is still running, answers
-`503` with `Retry-After: 2` and changes nothing; the IdP retries. The audit row is
-`scim.user.provisioned`, `failure`, detail `create serialisation timeout; nothing changed`.
+that `userName` (or one for another `userName` that shares its in-memory lock) is still running
+on this or another replica, answers `503` with `Retry-After: 2` and changes nothing; the IdP
+retries. The audit row is `scim.user.provisioned`, `failure`, detail
+`create serialisation timeout; nothing changed`. If the SCIM store does not answer when the turn
+is taken, the answer is the same `503` and the detail is
+`create serialisation unavailable; nothing changed`.
 
 ### During a database outage
 

@@ -4,6 +4,7 @@
 #include "pg/pg_migration_runner.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
+#include "pg/pg_session_advisory_lock.hpp"
 #include "secure_random.hpp" // random_hex — CSPRNG-backed scim_id generation
 
 #include <yuzu/server/auth.hpp> // AuthManager::sha256_hex — reuses the shared hashing helper
@@ -13,10 +14,13 @@
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace yuzu::server {
@@ -1360,6 +1364,114 @@ std::optional<bool> ScimStore::saml_observation_matches(const std::string& name_
     if (res.status() != PGRES_TUPLES_OK)
         return std::nullopt; // query failed — store error, caller MUST skip
     return PQntuples(res.get()) > 0;
+}
+
+// ── Cross-replica turn for one userName (POST /Users) ───────────────────
+
+/// What a held turn owns: the budget slot, the pinned connection and the lock on it. The members
+/// destruct in the reverse of declaration order, so the lock is released BEFORE the connection
+/// returns to the pool (a session lock outlives the statement that took it), and the slot is
+/// returned last.
+struct ScimStore::UserNameTurn::State {
+    ScimStore* store{nullptr};
+    pg::PgPool::Lease lease;
+    std::optional<pg::PgSessionAdvisoryLockGuard> guard;
+
+    ~State() {
+        guard.reset();
+        lease.reset();
+        if (store) {
+            {
+                const std::lock_guard<std::mutex> lk(store->turn_mu_);
+                --store->turns_held_;
+            }
+            store->turn_cv_.notify_one();
+        }
+    }
+};
+
+ScimStore::UserNameTurn::UserNameTurn() noexcept = default;
+ScimStore::UserNameTurn::UserNameTurn(UserNameTurn&&) noexcept = default;
+ScimStore::UserNameTurn& ScimStore::UserNameTurn::operator=(UserNameTurn&&) noexcept = default;
+ScimStore::UserNameTurn::~UserNameTurn() = default;
+
+namespace {
+
+/// The key embeds the userName in SQL text (`pg::PgAdvisoryLockKey` takes an expression), so the
+/// text is limited to the characters a Yuzu username may hold: nothing here can close the literal.
+bool turn_username_ok(const std::string& u) {
+    if (u.empty() || u.size() > 64)
+        return false;
+    return std::all_of(u.begin(), u.end(), [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '.' || c == '_' || c == '-';
+    });
+}
+
+} // namespace
+
+ScimStore::UserNameTurnResult
+ScimStore::take_username_turn(const std::string& username,
+                              std::chrono::steady_clock::time_point deadline) {
+    using Clock = std::chrono::steady_clock;
+    UserNameTurnResult out;
+    if (!open_ || !turn_username_ok(username))
+        return out; // Unavailable
+    const std::size_t size = pool_.size();
+    if (size <= 2) {
+        out.outcome = UserNameTurnOutcome::Skipped;
+        return out;
+    }
+    const std::size_t cap = (size - 1) / 2;
+
+    {
+        std::unique_lock<std::mutex> lk(turn_mu_);
+        if (!turn_cv_.wait_until(lk, deadline, [&] { return turns_held_ < cap; })) {
+            out.outcome = UserNameTurnOutcome::Busy;
+            return out;
+        }
+        ++turns_held_;
+    }
+    // From here the State owns the slot and returns it on every path out.
+    auto state = std::make_unique<UserNameTurn::State>();
+    state->store = this;
+
+    static constexpr std::chrono::milliseconds kPoll{50};
+    const auto key = pg::PgAdvisoryLockKey::single(
+        "hashtextextended('scim_store:create:" + username + "', 0)");
+    const std::string try_sql = key.try_lock_sql();
+    for (;;) {
+        const auto now = Clock::now();
+        if (now >= deadline) {
+            out.outcome = UserNameTurnOutcome::Busy;
+            return out;
+        }
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+        auto lease = pool_.try_acquire_for(std::min<std::chrono::milliseconds>(kReadTimeout,
+                                                                               remaining));
+        if (!lease)
+            return out; // Unavailable
+        pg::PgResult probe = pg::exec_params(lease.get(), try_sql.c_str(), std::vector<std::string>{});
+        if (probe.status() != PGRES_TUPLES_OK || PQntuples(probe.get()) != 1 ||
+            PQgetisnull(probe.get(), 0, 0)) {
+            // The answer is unreadable, so the lock may have been granted: release if held.
+            pg::PgSessionAdvisoryLockGuard release_if_held{lease.get(), key, "ScimStore username turn"};
+            return out; // Unavailable
+        }
+        if (to_bool(PQgetvalue(probe.get(), 0, 0))) {
+            state->lease = std::move(lease);
+            state->guard.emplace(state->lease.get(), key, "ScimStore username turn");
+            out.turn.state_ = std::move(state);
+            out.outcome = UserNameTurnOutcome::Held;
+            return out;
+        }
+        lease.reset(); // not granted: the poll holds no connection while it sleeps
+        const auto left = deadline - Clock::now();
+        if (left <= Clock::duration::zero())
+            continue;
+        std::this_thread::sleep_for(std::min<Clock::duration>(kPoll, left));
+    }
 }
 
 } // namespace yuzu::server

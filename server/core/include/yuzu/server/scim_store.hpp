@@ -50,7 +50,11 @@
  * Still no HTTP/REST route, JSON codec, or role-application logic here.
  */
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -647,9 +651,63 @@ public:
     ///    observation for this `name_id`.
     std::optional<bool> saml_observation_matches(const std::string& name_id) const;
 
+    // ── Cross-replica turn for one userName (POST /Users) ────────────────
+
+    /// A held turn for one userName. Destroying it releases the turn. Move-only; a default
+    /// constructed one holds nothing. The turn is a Postgres SESSION advisory lock on one
+    /// pinned pool connection, so it excludes a create for the same userName on EVERY server
+    /// replica that shares the database, for as long as the object lives.
+    class UserNameTurn {
+    public:
+        UserNameTurn() noexcept;
+        UserNameTurn(UserNameTurn&&) noexcept;
+        UserNameTurn& operator=(UserNameTurn&&) noexcept;
+        UserNameTurn(const UserNameTurn&) = delete;
+        UserNameTurn& operator=(const UserNameTurn&) = delete;
+        ~UserNameTurn();
+
+        /// True while this object holds the database lock.
+        [[nodiscard]] bool held() const noexcept { return state_ != nullptr; }
+
+    private:
+        friend class ScimStore;
+        struct State;
+        std::unique_ptr<State> state_;
+    };
+
+    enum class UserNameTurnOutcome {
+        Unavailable, ///< The store could not answer (closed, no connection in time, a failed
+                     ///< statement, or an unusable userName). Nothing is held.
+        Held,        ///< The turn is held: the caller owns the userName until it drops the turn.
+        Busy,        ///< Another holder kept the turn until `deadline`. Nothing is held.
+        Skipped,     ///< The pool is too small to pin a connection for a turn and still leave
+                     ///< the handler its own (size 2 or less). Nothing is held: the caller falls
+                     ///< back to its in-process serialisation only. A production pool is 16.
+    };
+    struct UserNameTurnResult {
+        UserNameTurnOutcome outcome{UserNameTurnOutcome::Unavailable};
+        UserNameTurn turn;
+    };
+
+    /// Take the cross-replica turn for `username` (1-64 chars of `[A-Za-z0-9._-]`; anything else
+    /// is `Unavailable`), polling until `deadline`. The wait holds no connection: each poll
+    /// leases one, tries the lock without blocking (`pg_try_advisory_lock`) and returns it. Only
+    /// a granted turn keeps its connection, and the number of turns held at once is capped at
+    /// `(pool size - 1) / 2` so the handlers that hold them always have connections left for their
+    /// own store calls; a request over the cap waits for a slot until `deadline` and then reports
+    /// `Busy`. A lost session (a replica that dies, a failover) releases the turn with it.
+    [[nodiscard]] UserNameTurnResult
+    take_username_turn(const std::string& username,
+                       std::chrono::steady_clock::time_point deadline);
+
 private:
     pg::PgPool& pool_;
     bool open_{false};
+
+    // Turn-slot budget for `take_username_turn`: how many pinned connections are held now.
+    std::mutex turn_mu_;
+    std::condition_variable turn_cv_;
+    std::size_t turns_held_{0};
 };
 
 } // namespace yuzu::server

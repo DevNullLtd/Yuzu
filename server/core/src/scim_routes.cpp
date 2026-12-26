@@ -2304,6 +2304,55 @@ bool revoke_before_reactivation(const std::optional<std::vector<std::string>>& p
     return true;
 }
 
+/// The second credential sweep for an UNMAPPED account (ADR-2001 §3; the counterpart of
+/// `post_removal_sweep_or_respond`, which needs a mapping this account lacks). A session cached on
+/// another replica can mint a human API token after the first revoke, and such a token
+/// authenticates with no active-account check, so a token minted between the revoke and the undo
+/// would outlive the deactivation. Runs AFTER the undo, and also on an account found already
+/// inactive, so a retry that meets the account down still converges. It goes through the same
+/// chokepoint (`revoke_deprovision_credentials`) over the principals resolved by userName now.
+/// `swept_detail_out` receives ` post_undo_tokens_revoked=N post_undo_sessions_revoked=M` when the
+/// sweep found anything. Fails closed: false means the 500 and a `partial` audit row are written;
+/// the account is already down, and a retry meets it inactive and runs this sweep again.
+bool sweep_unmapped_account_credentials(ScimStore* scim_store, ApiTokenStore* token_store,
+                                        auth::AuthManager* auth_mgr, AuditStore* audit_store,
+                                        const httplib::Request& req, httplib::Response& res,
+                                        const std::string& username,
+                                        const std::string& revoke_evidence,
+                                        std::string& swept_detail_out) {
+    const auto principals = resolve_deprovision_principals_for_username(scim_store, username);
+    std::string phrase;
+    std::string detail = "account deactivated; post_undo_sweep_not_persisted=true; ";
+    if (!principals.has_value()) {
+        phrase = "to resolve the linked identities of";
+        detail += "identity_link_resolution_failed ";
+    } else if (!token_store || !token_store->is_open()) {
+        phrase = "to reach the credential store for";
+        detail += "api_token_store_unavailable ";
+    } else {
+        const auto swept = revoke_deprovision_credentials(*token_store, *auth_mgr, *principals);
+        if (swept.all_persisted()) {
+            if (swept.api_tokens_revoked > 0 || swept.sessions_revoked > 0)
+                swept_detail_out = " post_undo_tokens_revoked=" +
+                                   std::to_string(swept.api_tokens_revoked) +
+                                   " post_undo_sessions_revoked=" +
+                                   std::to_string(swept.sessions_revoked);
+            return true;
+        }
+        phrase = "to revoke " + std::string(failed_legs_phrase(swept)) + " of";
+        detail += "api_tokens_persisted=" + std::string(swept.api_tokens_persisted ? "true" : "false") +
+                  " sessions_persisted=" + std::string(swept.sessions_persisted ? "true" : "false") +
+                  " ";
+    }
+    spdlog::error("ScimRoutes: the post-undo credential sweep did not persist for '{}'; the account "
+                  "is already down, answering 500 (ADR-2001 §3 fail-closed)",
+                  ::yuzu::log_key_token(username));
+    send_scim_error(res, 500, "account is deactivated; failed " + phrase + " the unmapped account");
+    audit(auth_mgr, audit_store, req, "scim.user.provisioned", "partial", username,
+          detail + revoke_evidence);
+    return false;
+}
+
 /// Reactivate the auth account backing `resource` (provenance-guarded) and
 /// mark the SCIM resource active again. Shared by PATCH active=true and PUT
 /// active=true — the un-suspend counterpart of `deactivate`. The provenance
@@ -2381,39 +2430,76 @@ bool reactivate(ScimStore* scim_store, ApiTokenStore* token_store, auth::AuthMan
 }
 
 
-/// Serialises the POST /Users create handler per userName on this server process.
+/// Serialises the POST /Users create handler per userName, on this process and across every
+/// replica that shares the database.
 ///
 /// Two concurrent POSTs for one userName both pass the step 1 mapping check, then race to
 /// `create_resource`; the loser undoes the account the winner is using (ledger g9-1, g10-6), and
-/// the pre-check heal can deactivate an account a concurrent request has just mapped (g11-1). Each
-/// undo re-reads the mapping first, which narrows those windows and cannot close them, because the
-/// read, the undo and the winner's mapping write are separate store calls. Holding this lock from
-/// step 1 until the handler returns makes the sequence atomic against another create for the same
-/// userName in this process.
+/// the pre-check heal can deactivate an account a concurrent request has just mapped (g11-1,
+/// g12-1). Each undo re-reads the mapping first, which narrows those windows and cannot close
+/// them, because the read, the undo and the winner's mapping write are separate store calls.
+/// Holding the turn from step 1 until the handler returns makes the whole sequence atomic against
+/// another create for the same userName.
 ///
-/// SCOPE: one process. Replicas sharing a database are not serialised by it; the unique constraint
-/// on the mapping and the guarded undo remain their only arbiter (ledger g12-1). PATCH, PUT and
-/// DELETE act on an existing mapping by scim_id and do not take it.
+/// TWO TIERS, taken in this order. (1) An in-process stripe: a request that loses it waits on a
+/// mutex and costs no connection. (2) `ScimStore::take_username_turn`, a session advisory lock on
+/// one pinned pool connection, which excludes a create on another replica. The turn is polled,
+/// never blocked on, and the number held at once is capped below the pool size so a handler that
+/// holds one always has connections left for its own store calls. A pool too small to spare one
+/// (size 2 or less) reports `Skipped` and the stripe alone serialises. PATCH, PUT and DELETE act
+/// on an existing mapping by scim_id and do not take it.
 ///
-/// BOUND: the wait is `kWait`. A holder parked behind a slow store (or an IdP retry storm for one
-/// userName) would otherwise pin one httplib worker per queued request with no limit, and the pool
-/// is shared with REST and SSE; a request that cannot take the stripe in time is answered 503 with
-/// nothing changed (`acquired()` is false). A fixed stripe array bounds memory; two userNames that
-/// share a stripe wait for each other, so the bound is also what limits that cross-user stall.
+/// BOUND: both tiers share one deadline, `kWait` from construction. A holder parked behind a slow
+/// store (or an IdP retry storm for one userName) would otherwise pin one httplib worker per
+/// queued request with no limit, and the pool is shared with REST and SSE; a request that cannot
+/// take its turn in time is answered 503 with nothing changed (`result()` is not `Acquired`). A
+/// fixed stripe array bounds memory; two userNames that share a stripe wait for each other, so the
+/// bound is also what limits that cross-user stall.
 ///
-/// ORDER: the stripe is the outermost lock and is taken only here, before any pool lease, store
-/// lock or `kRecomputeMu`; no code that holds one of those waits for a stripe, and a request takes
-/// no second stripe, so the stripes cannot deadlock. Never take a stripe while holding another lock.
+/// ORDER: the stripe is the outermost lock and the turn is taken right after it, only here,
+/// before any other pool lease, store lock or `kRecomputeMu`; no code that holds one of those
+/// waits for a stripe or a turn, and a request takes neither twice, so they cannot deadlock. The
+/// turn is dropped before the stripe. Never take either while holding another lock.
+///
+/// LIMIT: a Postgres failover or a lost connection releases the turn with the session, so a
+/// create in flight at that moment loses its exclusion; the unique constraint on the mapping and
+/// the guarded undo remain the arbiter.
 class UserNameCreateLock {
 public:
     static constexpr std::chrono::seconds kWait{5};
 
-    explicit UserNameCreateLock(const std::string& username)
-        : lock_(stripe_for(username), kWait) {}
+    enum class Result {
+        Acquired,    ///< Both tiers are held (or the pool is too small for the second).
+        Timeout,     ///< Another create for this userName kept its turn past `kWait`.
+        Unavailable, ///< The store could not answer; nothing is held.
+    };
+
+    UserNameCreateLock(const std::string& username, ScimStore& store)
+        : lock_(stripe_for(username), std::chrono::steady_clock::now() + kWait) {
+        if (!lock_.owns_lock()) {
+            result_ = Result::Timeout;
+            return;
+        }
+        auto taken = store.take_username_turn(username, std::chrono::steady_clock::now() + kWait);
+        switch (taken.outcome) {
+        case ScimStore::UserNameTurnOutcome::Held:
+            turn_ = std::move(taken.turn);
+            [[fallthrough]];
+        case ScimStore::UserNameTurnOutcome::Skipped:
+            result_ = Result::Acquired;
+            break;
+        case ScimStore::UserNameTurnOutcome::Busy:
+            result_ = Result::Timeout;
+            break;
+        case ScimStore::UserNameTurnOutcome::Unavailable:
+            result_ = Result::Unavailable;
+            break;
+        }
+    }
     UserNameCreateLock(const UserNameCreateLock&) = delete;
     UserNameCreateLock& operator=(const UserNameCreateLock&) = delete;
 
-    [[nodiscard]] bool acquired() const noexcept { return lock_.owns_lock(); }
+    [[nodiscard]] Result result() const noexcept { return result_; }
 
 private:
     static constexpr std::size_t kStripes = 64;
@@ -2421,7 +2507,10 @@ private:
         static std::array<std::timed_mutex, kStripes> stripes;
         return stripes[std::hash<std::string>{}(username) % kStripes];
     }
+    // Members destruct in reverse order: the database turn is released before the stripe.
     std::unique_lock<std::timed_mutex> lock_;
+    ScimStore::UserNameTurn turn_;
+    Result result_{Result::Unavailable};
 };
 
 } // namespace
@@ -2513,18 +2602,29 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             return;
         }
 
-        // One create at a time per userName on this process: step 1 until the handler returns
-        // is atomic against another create for the same userName (ledger g11-1, g9-1, g10-6). A
-        // wait past `kWait` answers 503 with nothing changed; the IdP retries.
-        const UserNameCreateLock create_lock(input.user_name);
-        if (!create_lock.acquired()) {
-            spdlog::warn("SCIM: create for '{}' waited over {} s for the userName lock",
-                         ::yuzu::log_key_token(input.user_name),
-                         UserNameCreateLock::kWait.count());
-            send_scim_unavailable(res, "temporarily unable to provision (another create for this "
-                                       "userName is still running); retry");
+        // One create at a time per userName, on this process and across replicas: step 1 until
+        // the handler returns is atomic against another create for the same userName (ledger
+        // g11-1, g9-1, g10-6, g12-1). A wait past `kWait` answers 503 with nothing changed; the
+        // IdP retries.
+        const UserNameCreateLock create_lock(input.user_name, *scim_store);
+        if (create_lock.result() != UserNameCreateLock::Result::Acquired) {
+            const bool timed_out = create_lock.result() == UserNameCreateLock::Result::Timeout;
+            if (timed_out) {
+                spdlog::warn("SCIM: create for '{}' waited over {} s for the userName turn",
+                             ::yuzu::log_key_token(input.user_name),
+                             UserNameCreateLock::kWait.count());
+                send_scim_unavailable(res, "temporarily unable to provision (another create for "
+                                           "this userName is still running); retry");
+            } else {
+                spdlog::warn("SCIM: create for '{}' could not take the userName turn (the SCIM "
+                             "store did not answer)",
+                             ::yuzu::log_key_token(input.user_name));
+                send_scim_unavailable(res, "temporarily unable to provision (the SCIM store did "
+                                           "not answer); retry");
+            }
             audit(auth_mgr, audit_store, req, "scim.user.provisioned", "failure", input.user_name,
-                  "create serialisation timeout; nothing changed");
+                  timed_out ? "create serialisation timeout; nothing changed"
+                            : "create serialisation unavailable; nothing changed");
             record_request(auth_mgr, "create", 503);
             return;
         }
@@ -2659,7 +2759,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
         // The externalId-collision branch and the externalId pre-check also undo an
         // account a revive left active; each re-reads the mapping first. `create_lock`
         // (above) makes that read, the undo and a concurrent create's mapping write atomic
-        // within this process; across replicas the re-read narrows the window only (g12-1).
+        // against another create for this userName, on this process and across replicas.
         bool created_auth_row_this_call = false;
         std::string revival_detail;   // what a revive revoked, for the success row
         std::string revival_evidence; // the same, for every later row that is not a success
@@ -2674,9 +2774,10 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             // password).
             //
             // An externalId already held by ANOTHER resource would end this POST in the 409
-            // after `create_resource` below. The revoke must not run for a request that is
-            // going to be refused, so answer that 409 first. The check after `create_resource`
-            // stays: it decides the same case when the holder appears between the two reads.
+            // after `create_resource` below. The reactivation's revoke must not run for a
+            // request that is going to be refused, so answer that 409 first (only the sweep
+            // below runs, on an account that is down). The check after `create_resource` stays:
+            // it decides the same case when the holder appears between the two reads.
             if (!input.external_id.empty()) {
                 if (auto colliding = scim_store->find_by_external_id(input.external_id);
                     colliding.has_value() && colliding->username != input.user_name) {
@@ -2695,10 +2796,10 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     // account was active would otherwise survive it. A revoke that does not
                     // persist answers 500 and leaves the account active for the retry.
                     // `create_lock` makes the reads and the undo atomic against another create
-                    // for this userName in this process (ledger g11-1). Another replica's
-                    // create is not excluded: a mapping it writes after the re-read is still
-                    // undone, and that request maps an inactive account until a PATCH or PUT
-                    // sets it active (ledger g12-1).
+                    // for this userName, on this process and across replicas (ledger g11-1,
+                    // g12-1). After the undo (or on an account already inactive) a second
+                    // credential sweep revokes whatever a session cached on another replica
+                    // minted since the first revoke (ledger g13-5).
                     const auto active = auth_mgr->account_is_active(input.user_name);
                     bool healed = false;
                     if (!active.has_value()) {
@@ -2746,12 +2847,24 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                         }
                         healed = true;
                     }
+                    // The account is down (undone just now, or found inactive): sweep what a
+                    // session cached on another replica may have minted since the first revoke.
+                    // An unreadable state skips it, as it skips the undo.
+                    std::string sweep_detail;
+                    if (active.has_value() &&
+                        !sweep_unmapped_account_credentials(scim_store, token_store, auth_mgr,
+                                                            audit_store, req, res, input.user_name,
+                                                            revival_evidence, sweep_detail)) {
+                        record_request(auth_mgr, "create", res.status);
+                        return;
+                    }
                     send_scim_error(res, 409, "externalId already mapped to another resource",
                                     "uniqueness");
                     audit(auth_mgr, audit_store, req, "scim.user.provisioned", "denied",
                           input.user_name,
                           "externalId already mapped to scim_id=" + colliding->scim_id +
-                              (healed ? "; unmapped active account deactivated" : ""));
+                              (healed ? "; unmapped active account deactivated" : "") +
+                              sweep_detail);
                     record_request(auth_mgr, "create", 409);
                     return;
                 }
@@ -2988,12 +3101,10 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     // `get_by_username` check above: that account is its winner's, and the undo
                     // would deactivate it. Read again right before undoing and leave it alone.
                     // `create_lock` makes this read and the undo atomic against another create
-                    // for this userName in this process. A create on another replica is not
-                    // excluded: a mapping it writes after this read is still undone, leaving
-                    // its account mapped but inactive until a PATCH or PUT sets it active
-                    // (ledger g9-1, g12-1; it fails closed). The checked read separates a store
-                    // fault from "no mapping": on a fault the undo still runs, because an
-                    // account left active with no mapping is the less safe outcome.
+                    // for this userName, on this process and across replicas (ledger g9-1,
+                    // g12-1). The checked read separates a store fault from "no mapping": on a
+                    // fault the undo still runs, because an account left active with no mapping
+                    // is the less safe outcome.
                     if (revived_this_call) {
                         const auto mapped = scim_store->get_by_username_checked(input.user_name);
                         if (mapped.has_value() && mapped->has_value()) {
