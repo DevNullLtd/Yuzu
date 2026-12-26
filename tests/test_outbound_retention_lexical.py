@@ -32,13 +32,19 @@ store tests.
      kPayloadOverdueAfter 31 days; and no file of the retention or the store names a process
      clock.
   3. The two expressions. kPrunableAtSql and kPayloadDroppableAtSql (outbound_request_store.hpp)
-     each list exactly the five terminal states and equal the pinned texts below (the first also
-     excludes both owed audit flags, the second only a payload already dropped). Each migration
-     builds its partial index from a frozen literal copy of its expression, never from the
-     constant, and the copy equals the constant today. Changing a constant (the ordered-delivery PR
-     must change kPrunableAtSql, to keep a blocking `dead` head) means a new migration and a change
-     to this gate on purpose. Migration 4 also adds the `payload_dropped_at` column and the
-     `request_payload_drop_needs_end` CHECK that only an ended state may carry it.
+     each list the four ended states that never hold an ordering key (`delivered`, `cancelled`,
+     `expired`, `abandoned`), name `dead` once, only as `(state = 'dead' AND ordering_key IS NULL)`
+     (a `dead` request that carries an ordering key blocks its key and is never selected), and equal
+     the pinned texts below (the first also excludes both owed audit flags, the second only a
+     payload already dropped). Each migration builds its partial index from a frozen literal copy
+     of its expression, never from the constant: migrations 3 and 4 from the copies they applied
+     (pinned here to those old texts, which listed `dead` unconditionally), migration 5, which
+     recreated both indexes for the ordering key, from copies that equal the constants today.
+     Changing a constant means a new migration and a change to this gate on purpose. Migration 4
+     also adds the `payload_dropped_at` column and the `request_payload_drop_needs_end` CHECK that
+     only an ended state may carry it; migration 5 adds the ordering key, its sequence number and
+     sequence, their CHECKs and indexes, and recreates the per-submitter queue index from the text
+     of the queue cap.
   4. `static_assert(kTombstoneRetention... >= kMaxDedupWindow)` is present, so a later raise of the
      pack format's receiver dedup limit forces a change here; so is
      `static_assert(kRowRetention >= kPayloadRetention)`.
@@ -60,6 +66,16 @@ store tests.
   6. The key lookup that answers from the tombstone is ONE statement: no string literal reads
      dedup_tombstone without also reading `request` and holding `UNION ALL`, and one does. Two
      statements would let a prune that commits between them hide the key.
+  7. The shared helper's capped delete repeats the age test outside the subselect
+     (server/core/src/pg/pg_retention_guard.cpp, read for this one check). The statement's tail is
+     `<subselect LIMIT><row_lock>)<outer_cutoff> RETURNING 1`, and `outer_cutoff` is empty in update
+     mode and ` AND ((<ts_column>) < $1::bigint) IS TRUE` otherwise. A request that an operator
+     replays while the delete waits for its row is `pending` again, and its timestamp is NULL; the
+     repeat is what keeps it on the PostgreSQL minors that plan the delete as a Tid Scan and do not
+     test the ctid match again. Only PostgreSQL 16.10 and 17.6 were seen to delete the row without
+     the repeat, so a run on a newer server cannot tell the text from its absence: this check can.
+     The repeat ends in `IS TRUE` so that it stays a filter on the row and is not taken as an index
+     condition on the outer table; the bare comparison, and `IS NOT FALSE`, are refused.
 
 The self-test mutates synthetic in-memory inputs only (it needs no real tree); the real-tree test
 runs the live checks over the tree this file sits in. The mutation suite
@@ -77,16 +93,19 @@ RETENTION_CPP = SRC + "outbound_request_retention.cpp"
 STORE_HPP = SRC + "outbound_request_store.hpp"
 STORE_CPP = SRC + "outbound_request_store.cpp"
 SERVER_CPP = SRC + "server.cpp"
+GUARD_CPP = SRC + "pg/pg_retention_guard.cpp"
 RETENTION_FILES = (RETENTION_HPP, RETENTION_CPP)
 
 JOB_NAME = "outbound_request_store.run_retention_prune"
 PASS_NAMES = ("run_payload_pass", "run_request_pass", "run_tombstone_pass")  # the drain order
 OUTBOUND_TABLES = ("request", "attempt", "dedup_tombstone")
-V3_FN, V4_FN = "migration_v3_sql", "migration_v4_sql"
+V3_FN, V4_FN, V5_FN = "migration_v3_sql", "migration_v4_sql", "migration_v5_sql"
 PRUNABLE = "kPrunableAtSql"
 DROPPABLE = "kPayloadDroppableAtSql"
 FROZEN_V3 = "kFrozenPrunableAtSqlV3"
 FROZEN_V4 = "kFrozenPayloadDroppableAtSqlV4"
+FROZEN_V5_PRUNABLE = "kFrozenPrunableAtSqlV5"
+FROZEN_V5_DROPPABLE = "kFrozenPayloadDroppableAtSqlV5"
 
 DAY_MS = 86_400_000
 PAYLOAD_WINDOW_MS = 30 * DAY_MS
@@ -101,13 +120,29 @@ DRAIN_CAPS = {"run_payload_pass": "kPayloadDropCapPerPass",
               "run_request_pass": "kRowPruneCapPerPass",
               "run_tombstone_pass": "kTombstonePruneCapPerPass"}
 TERMINAL_STATES = {"delivered", "dead", "cancelled", "expired", "abandoned"}
+# The four ended states a request can be pruned or dropped in whatever its ordering key; `dead` is
+# selected only without a key.
+UNKEYED_ENDED_STATES = {"delivered", "cancelled", "expired", "abandoned"}
+DEAD_UNKEYED = r"\(\s*state\s*=\s*'dead'\s+AND\s+ordering_key\s+IS\s+NULL\s*\)"
 # The pinned texts of kPrunableAtSql and kPayloadDroppableAtSql (whitespace is ignored in the
 # comparison).
 CANON_EXPR = (
-    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "CASE WHEN (state IN ('delivered','cancelled','expired','abandoned') "
+    "OR (state = 'dead' AND ordering_key IS NULL)) "
     "AND NOT audit_owed AND NOT submit_audit_owed "
     "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END")
 CANON_PAYLOAD_EXPR = (
+    "CASE WHEN (state IN ('delivered','cancelled','expired','abandoned') "
+    "OR (state = 'dead' AND ordering_key IS NULL)) "
+    "AND payload_dropped_at IS NULL "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END")
+# The texts migrations 3 and 4 applied: `dead` was an ended state whatever its ordering key (there
+# was none). The frozen copies in those migrations must stay equal to these.
+CANON_V3_EXPR = (
+    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "AND NOT audit_owed AND NOT submit_audit_owed "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END")
+CANON_V4_EXPR = (
     "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
     "AND payload_dropped_at IS NULL "
     "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END")
@@ -631,16 +666,22 @@ def _states_of(expr):
 
 
 def one_expression_problems(values, name, canon, flags, forbidden):
-    """The findings on the string constant `name`: five terminal states, `flags` (regex lines the
-    expression must hold), nothing in `forbidden`, dated by updated_at, equal to `canon`. Returns
-    (findings, the expression text or None)."""
+    """The findings on the string constant `name`: the four ended states that never hold an
+    ordering key, `dead` only without a key, `flags` (regex lines the expression must hold),
+    nothing in `forbidden`, dated by updated_at, equal to `canon`. Returns (findings, the expression
+    text or None)."""
     found = []
     expr = values.string_of(values.defs.get(name, []))
     if expr is None:
         return [f"{STORE_HPP}: no {name} string constant"], None
-    if _states_of(expr) != TERMINAL_STATES:
-        found.append(f"{STORE_HPP}: {name} must list exactly the five terminal states "
-                     f"{sorted(TERMINAL_STATES)}")
+    if _states_of(expr) != UNKEYED_ENDED_STATES:
+        found.append(f"{STORE_HPP}: {name} must list exactly the four ended states "
+                     f"{sorted(UNKEYED_ENDED_STATES)} in its state list; `dead` is not one of "
+                     "them")
+    if len(re.findall(r"'dead'", expr)) != 1 or not re.search(DEAD_UNKEYED, expr, re.I):
+        found.append(f"{STORE_HPP}: {name} must name `dead` once, as (state = 'dead' AND "
+                     "ordering_key IS NULL): a dead request that carries an ordering key blocks "
+                     "its key and is never selected")
     for pattern, what in flags:
         if not re.search(pattern, expr, re.I):
             found.append(f"{STORE_HPP}: {name} {what}")
@@ -651,14 +692,14 @@ def one_expression_problems(values, name, canon, flags, forbidden):
         found.append(f"{STORE_HPP}: {name} is not dated by updated_at")
     if nospace(expr) != nospace(canon):
         found.append(f"{STORE_HPP}: {name} differs from the pinned text; changing it "
-                     "(ordered delivery must change kPrunableAtSql, for a blocking dead head) "
                      "means a new migration and changing this gate on purpose")
     return found, expr
 
 
-def migration_index_problems(toks, store_values, fn, frozen, live, index, live_text):
-    """The migration `fn` builds `index` from the frozen literal `frozen`, which equals the live
-    constant's text today, and never names the live constant `live`."""
+def migration_index_problems(toks, store_values, fn, frozen, live, index, expected_text):
+    """The migration `fn` builds `index` from the frozen literal `frozen`, which equals
+    `expected_text` (the text the migration applied: for migrations 3 and 4 the pinned old text,
+    for migration 5 the live constant's text today), and never names the live constant `live`."""
     found = []
     body = function_body(toks, fn)
     if body is None:
@@ -669,9 +710,10 @@ def migration_index_problems(toks, store_values, fn, frozen, live, index, live_t
     frozen_text = store_values.string_of(store_values.defs.get(frozen, []))
     if frozen_text is None:
         return found + [f"{STORE_CPP}: no {frozen} string constant"]
-    if live_text is not None and nospace(frozen_text) != nospace(live_text):
-        found.append(f"{STORE_CPP}: {frozen} differs from {live}; they are equal until a new "
-                     "migration recreates the index")
+    if expected_text is not None and nospace(frozen_text) != nospace(expected_text):
+        found.append(f"{STORE_CPP}: {frozen} differs from the text it must hold ({live} today, "
+                     "or the text the migration applied); a frozen copy changes only with a new "
+                     "migration that recreates the index")
     sql = index_statement(toks, fn, frozen, index, frozen_text)
     ns = re.escape(nospace(frozen_text))
     if sql is None or not re.fullmatch(
@@ -700,6 +742,50 @@ def migration_v4_problems(toks):
     return found
 
 
+def migration_v5_problems(toks):
+    """Migration 5 adds the ordering key, its sequence number and sequence, their CHECKs and
+    indexes, and recreates the per-submitter queue index from the text of the queue cap. The claim
+    index takes its state list from the frozen copy kFrozenOrderingBlockingStatesSqlV5 and the
+    queue index its predicate from kFrozenCountsTowardCapSqlV5, not from the live constants."""
+    body = function_body(toks, V5_FN)
+    if body is None:
+        return [f"{STORE_CPP}: no {V5_FN}() function"]
+    sql = nospace("".join(t.text for t in toks[body[0]:body[1]] if t.kind == "str"))
+    names = {t.text for t in toks[body[0]:body[1]] if t.kind == "id"}
+    found = []
+    for want, what in (
+            ("CREATESEQUENCErequest_ordering_seqCACHE1;", "the sequence request_ordering_seq with CACHE 1"),
+            ("ALTERTABLErequestADDCOLUMNordering_keyTEXTCHECK(ordering_keyISNULLORordering_key~"
+             "'^[A-Za-z0-9._:-]{1,128}$');", "request.ordering_key TEXT with the caller key's "
+             "charset and length CHECK"),
+            ("ALTERTABLErequestADDCOLUMNordering_seqBIGINT;", "request.ordering_seq BIGINT"),
+            ("ALTERSEQUENCErequest_ordering_seqOWNEDBYrequest.ordering_seq;",
+             "the sequence owned by request.ordering_seq"),
+            ("ALTERTABLErequestADDCONSTRAINTrequest_ordering_seq_with_keyCHECK("
+             "(ordering_keyISNULL)=(ordering_seqISNULL));",
+             "the CHECK that a key and its sequence number come together"),
+            ("CREATEUNIQUEINDEXrequest_ordering_seq_idxONrequest(ordering_seq)WHEREordering_seq"
+             "ISNOTNULL;", "the unique index on the sequence number"),
+            ("CREATEINDEXrequest_ordering_block_idxONrequest(connection_id,submitter,"
+             "ordering_key,ordering_seq)WHEREordering_keyISNOTNULLANDstateIN();",
+             "the partial claim index on the blocking states"),
+            ("DROPINDEXIFEXISTSrequest_prune_idx;", "the drop of the old prune index"),
+            ("DROPINDEXIFEXISTSrequest_payload_drop_idx;",
+             "the drop of the old payload-drop index"),
+            ("DROPINDEXIFEXISTSrequest_submitter_queue_idx;",
+             "the drop of the old per-submitter queue index"),
+            ("CREATEINDEXrequest_submitter_queue_idxONrequest(submitter)WHERE;",
+             "the per-submitter queue index")):
+        if want not in sql:
+            found.append(f"{STORE_CPP}: {V5_FN}() does not have {what}")
+    for ident, what in (("kFrozenOrderingBlockingStatesSqlV5", "the claim index's state list"),
+                        ("kFrozenCountsTowardCapSqlV5", "the per-submitter queue index's predicate")):
+        if ident not in names:
+            found.append(f"{STORE_CPP}: {V5_FN}() does not take {what} from its frozen copy "
+                         f"{ident}")
+    return found
+
+
 def expression_problems(values, store_values, store_cpp_toks):
     found, prunable = one_expression_problems(
         values, PRUNABLE, CANON_EXPR,
@@ -712,11 +798,18 @@ def expression_problems(values, store_values, store_cpp_toks):
           "does not exclude a request whose payload is already dropped")],
         ["audit_owed", "submit_audit_owed"])
     found += more
+    # migrations 3 and 4: the frozen copies are the texts they applied, not the constants' texts
     found += migration_index_problems(store_cpp_toks, store_values, V3_FN, FROZEN_V3, PRUNABLE,
-                                      "request_prune_idx", prunable)
+                                      "request_prune_idx", CANON_V3_EXPR)
     found += migration_index_problems(store_cpp_toks, store_values, V4_FN, FROZEN_V4, DROPPABLE,
-                                      "request_payload_drop_idx", droppable)
+                                      "request_payload_drop_idx", CANON_V4_EXPR)
+    # migration 5: copies that equal the constants today
+    found += migration_index_problems(store_cpp_toks, store_values, V5_FN, FROZEN_V5_PRUNABLE,
+                                      PRUNABLE, "request_prune_idx", prunable)
+    found += migration_index_problems(store_cpp_toks, store_values, V5_FN, FROZEN_V5_DROPPABLE,
+                                      DROPPABLE, "request_payload_drop_idx", droppable)
     found += migration_v4_problems(store_cpp_toks)
+    found += migration_v5_problems(store_cpp_toks)
     return found
 
 
@@ -1058,6 +1151,91 @@ def _overdue_problems(store_toks):
     return found
 
 
+def _render(toks):
+    """String literals as written, identifiers as `<name>` and member dots; every other operator
+    is dropped, so the text does not move with spacing, line breaks or the `+` between pieces."""
+    out = []
+    for t in toks:
+        if t.kind == "str":
+            out.append(t.text)
+        elif t.kind == "id":
+            out.append("<" + t.text + ">")
+        elif t.kind == "op" and t.text == ".":
+            out.append(".")
+    return "".join(out)
+
+
+def _render_exact(toks):
+    """Like `_render`, but every operator and number is kept, so a negation, a comparison or a
+    swapped branch changes the text. Spacing and line breaks still do not."""
+    out = []
+    for t in toks:
+        if t.kind == "str":
+            out.append(repr(t.text))
+        elif t.kind == "id":
+            out.append("<" + t.text + ">")
+        else:
+            out.append(t.text)
+    return "".join(out)
+
+
+def _initialiser(toks, name):
+    """The tokens of `name = <initialiser>;` (up to the `;` outside any bracket), or None."""
+    for i, t in enumerate(toks):
+        if (t.kind == "id" and t.text == name and i + 1 < len(toks)
+                and toks[i + 1].kind == "op" and toks[i + 1].text == "="):
+            depth = 0
+            for j in range(i + 2, len(toks)):
+                u = toks[j]
+                if u.kind != "op":
+                    continue
+                if u.text in _OPEN:
+                    depth += 1
+                elif u.text in _CLOSE:
+                    depth -= 1
+                elif u.text == ";" and depth == 0:
+                    return toks[i + 2:j]
+    return None
+
+
+CAPPED_HEAD = " WHERE ctid IN (SELECT ctid FROM "
+CAPPED_TAIL = " < $1::bigint LIMIT $2::integer<row_lock>)<outer_cutoff> RETURNING 1"
+OUTER_CUTOFF = ("<update_mode>?<std::string>{}:" + repr(" AND ((") + "+<q>(<spec>.<ts_column>)+"
+                + repr(") < $1::bigint) IS TRUE"))
+
+
+def guard_delete_problems(toks):
+    """The helper's capped statement ends with the outer repeat of the cutoff, and the repeat is
+    the text above in delete mode and empty in update mode. The repeat's initialiser is compared
+    with every operator kept, so a negated or swapped condition is a finding."""
+    heads = [i for i, t in enumerate(toks) if t.kind == "str" and t.text == CAPPED_HEAD]
+    if len(heads) != 1:
+        return [f"{GUARD_CPP}: {len(heads)} capped statements found, expected exactly one"]
+    depth = 0
+    for j in range(heads[0] - 1, -1, -1):
+        t = toks[j]
+        if t.kind == "op":
+            if t.text == ")":
+                depth += 1
+            elif t.text == "(":
+                if depth == 0:
+                    break
+                depth -= 1
+    else:
+        return [f"{GUARD_CPP}: the capped statement is not inside a call"]
+    statement = _render(toks[j + 1:match_close(toks, j)])
+    found = []
+    if not statement.endswith(CAPPED_TAIL):
+        found.append(f"{GUARD_CPP}: the capped statement does not end with the subselect's LIMIT, "
+                     "the row lock, the closing parenthesis, outer_cutoff and RETURNING 1; the "
+                     "delete must repeat the age test outside the subselect")
+    init = _initialiser(toks, "outer_cutoff")
+    if init is None or _render_exact(init) != OUTER_CUTOFF:
+        found.append(f"{GUARD_CPP}: outer_cutoff is not empty in update mode and ` AND ((<ts>) < "
+                     "$1::bigint) IS TRUE` otherwise")
+    return found
+
+
 # --- the whole gate ----------------------------------------------------------------------------
 _DELETE_RE = re.compile(
     r'\b(?:DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?)\s+(?:ONLY\s+)?(?:"?\w+"?\s*\.\s*)?"?('
@@ -1095,7 +1273,7 @@ def problems(srcs):
                 if m and not (rel == RETENTION_CPP and nospace(text) == nospace(CANON_SET)):
                     found.append(f"{rel}: a string literal assigns {m.group(1)}; a payload is "
                                  "emptied only by the payload pass's one update_set_sql text")
-    need = (RETENTION_HPP, RETENTION_CPP, STORE_HPP, STORE_CPP, SERVER_CPP)
+    need = (RETENTION_HPP, RETENTION_CPP, STORE_HPP, STORE_CPP, SERVER_CPP, GUARD_CPP)
     missing = [rel for rel in need if rel not in srcs]
     found += [f"{rel}: missing" for rel in missing]
     if missing:
@@ -1150,6 +1328,8 @@ def problems(srcs):
     if not whole:
         found.append(f"{STORE_CPP}: no single statement reads the request table UNION ALL "
                      "dedup_tombstone")
+    # 7. the helper's capped delete repeats the cutoff outside the subselect
+    found += guard_delete_problems(toks(GUARD_CPP))
     return found
 
 
@@ -1159,20 +1339,31 @@ def sources(root=ROOT):
     for ext in ("*.cpp", "*.hpp"):
         for p in sorted((root / SRC).glob(ext)):
             out[SRC + p.name] = p.read_text(encoding="utf-8", errors="replace")
+    guard = root / GUARD_CPP
+    if guard.is_file():
+        out[GUARD_CPP] = guard.read_text(encoding="utf-8", errors="replace")
     return out
 
 
 # --- synthetic inputs for the self-test ---------------------------------------------------------
 GOOD_STORE_HPP = """#pragma once
 namespace yuzu::server::outbound {
+/// The blocking states.
+inline constexpr const char* kOrderingBlockingStatesSql =
+    "'pending','sending','retry_wait','needs_resolution','dead'";
+inline constexpr const char* kCountsTowardCapSql =
+    "state IN ('pending','sending','retry_wait','needs_resolution') "
+    "OR (state = 'dead' AND ordering_key IS NOT NULL)";
 /// The prune expression.
 inline constexpr const char* kPrunableAtSql =
-    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "CASE WHEN (state IN ('delivered','cancelled','expired','abandoned') "
+    "OR (state = 'dead' AND ordering_key IS NULL)) "
     "AND NOT audit_owed AND NOT submit_audit_owed "
     "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
 /// The payload-drop expression.
 inline constexpr const char* kPayloadDroppableAtSql =
-    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "CASE WHEN (state IN ('delivered','cancelled','expired','abandoned') "
+    "OR (state = 'dead' AND ordering_key IS NULL)) "
     "AND payload_dropped_at IS NULL "
     "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
 }
@@ -1192,6 +1383,21 @@ constexpr std::string_view kFrozenPayloadDroppableAtSqlV4 =
     "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
     "AND payload_dropped_at IS NULL "
     "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+constexpr std::string_view kFrozenPrunableAtSqlV5 =
+    "CASE WHEN (state IN ('delivered','cancelled','expired','abandoned') "
+    "OR (state = 'dead' AND ordering_key IS NULL)) "
+    "AND NOT audit_owed AND NOT submit_audit_owed "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+constexpr std::string_view kFrozenPayloadDroppableAtSqlV5 =
+    "CASE WHEN (state IN ('delivered','cancelled','expired','abandoned') "
+    "OR (state = 'dead' AND ordering_key IS NULL)) "
+    "AND payload_dropped_at IS NULL "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+constexpr std::string_view kFrozenOrderingBlockingStatesSqlV5 =
+    "'pending','sending','retry_wait','needs_resolution','dead'";
+constexpr std::string_view kFrozenCountsTowardCapSqlV5 =
+    "state IN ('pending','sending','retry_wait','needs_resolution') "
+    "OR (state = 'dead' AND ordering_key IS NOT NULL)";
 std::string migration_v3_sql() {
     const std::string prunable{kFrozenPrunableAtSqlV3};
     std::string sql;
@@ -1210,6 +1416,36 @@ std::string migration_v4_sql() {
            "('delivered','dead','cancelled','expired','abandoned'));";
     sql += "CREATE INDEX request_payload_drop_idx ON request ((" + droppable + ")) WHERE (" +
            droppable + ") IS NOT NULL;";
+    return sql;
+}
+std::string migration_v5_sql() {
+    const std::string prunable{kFrozenPrunableAtSqlV5};
+    const std::string droppable{kFrozenPayloadDroppableAtSqlV5};
+    std::string sql;
+    sql += "CREATE SEQUENCE request_ordering_seq CACHE 1;"
+           "ALTER TABLE request ADD COLUMN ordering_key TEXT "
+           "CHECK (ordering_key IS NULL OR ordering_key ~ '^[A-Za-z0-9._:-]{1,128}$');"
+           "ALTER TABLE request ADD COLUMN ordering_seq BIGINT;"
+           "ALTER SEQUENCE request_ordering_seq OWNED BY request.ordering_seq;"
+           "ALTER TABLE request ADD CONSTRAINT request_ordering_seq_with_key "
+           "CHECK ((ordering_key IS NULL) = (ordering_seq IS NULL));"
+           "CREATE UNIQUE INDEX request_ordering_seq_idx ON request (ordering_seq) "
+           "WHERE ordering_seq IS NOT NULL;"
+           "CREATE INDEX request_ordering_block_idx ON request "
+           "(connection_id, submitter, ordering_key, ordering_seq) "
+           "WHERE ordering_key IS NOT NULL AND state IN (";
+    sql += kFrozenOrderingBlockingStatesSqlV5;
+    sql += ");";
+    sql += "DROP INDEX IF EXISTS request_prune_idx;"
+           "CREATE INDEX request_prune_idx ON request ((" +
+           prunable + ")) WHERE (" + prunable + ") IS NOT NULL;";
+    sql += "DROP INDEX IF EXISTS request_payload_drop_idx;"
+           "CREATE INDEX request_payload_drop_idx ON request ((" +
+           droppable + ")) WHERE (" + droppable + ") IS NOT NULL;";
+    sql += "DROP INDEX IF EXISTS request_submitter_queue_idx;"
+           "CREATE INDEX request_submitter_queue_idx ON request (submitter) WHERE ";
+    sql += kFrozenCountsTowardCapSqlV5;
+    sql += ";";
     return sql;
 }
 std::string payload_overdue_count_sql() {
@@ -1417,6 +1653,27 @@ class ServerImpl {
 """
 
 GOOD_OTHER = "int unrelated() { return 0; }\n"
+GOOD_GUARD_CPP = """namespace yuzu::server::pg {
+ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuardedPruneSpec& spec) {
+    const bool update_mode = !spec.update_set_sql.empty();
+    // DELETE FROM request is only a comment here
+    const std::string verb =
+        update_mode ? "UPDATE " + q(spec.target_table) + " SET " + q(spec.update_set_sql)
+                    : "DELETE FROM " + q(spec.target_table);
+    const char* const row_lock = update_mode ? " FOR UPDATE SKIP LOCKED" : "";
+    const std::string outer_cutoff =
+        update_mode ? std::string{} : " AND ((" + q(spec.ts_column) + ") < $1::bigint) IS TRUE";
+    pg::PgResult del = pg::exec_params(
+        conn,
+        (verb + " WHERE ctid IN (SELECT ctid FROM " + q(spec.target_table) + " WHERE " +
+         q(spec.ts_column) + " < $1::bigint LIMIT $2::integer" + row_lock + ")" + outer_cutoff +
+         " RETURNING 1")
+            .c_str(),
+        std::vector<std::string>{std::to_string(cutoff), std::to_string(spec.cap_per_pass)});
+    return out;
+}
+}
+"""
 OTHER = SRC + "outbound_other.cpp"
 
 
@@ -1424,6 +1681,7 @@ def good_srcs():
     return {
         STORE_HPP: GOOD_STORE_HPP, STORE_CPP: GOOD_STORE_CPP, RETENTION_HPP: GOOD_RET_HPP,
         RETENTION_CPP: GOOD_RET_CPP, SERVER_CPP: GOOD_SERVER_CPP, OTHER: GOOD_OTHER,
+        GUARD_CPP: GOOD_GUARD_CPP,
     }
 
 
@@ -1444,7 +1702,7 @@ class RealTree(unittest.TestCase):
 
     def test_the_files_the_gate_reads_exist(self):
         srcs = sources()
-        for rel in (RETENTION_HPP, RETENTION_CPP, STORE_HPP, STORE_CPP, SERVER_CPP):
+        for rel in (RETENTION_HPP, RETENTION_CPP, STORE_HPP, STORE_CPP, SERVER_CPP, GUARD_CPP):
             self.assertIn(rel, srcs)
 
     def test_the_gate_reads_real_values(self):
@@ -1469,10 +1727,17 @@ class RealTree(unittest.TestCase):
         self.assertEqual(nospace(values.string_of(defs[DROPPABLE])), nospace(CANON_PAYLOAD_EXPR))
         self.assertEqual(nospace(values.string_of(defs["kPayloadDropSetSql"])), nospace(CANON_SET))
         store_defs, _ = const_defs(tokenize(srcs[STORE_CPP]))
-        for frozen, live in ((FROZEN_V3, PRUNABLE), (FROZEN_V4, DROPPABLE)):
+        # migrations 3 and 4 hold the texts they applied; migration 5 holds the constants' texts
+        for frozen, pinned in ((FROZEN_V3, CANON_V3_EXPR), (FROZEN_V4, CANON_V4_EXPR),
+                               (FROZEN_V5_PRUNABLE, CANON_EXPR),
+                               (FROZEN_V5_DROPPABLE, CANON_PAYLOAD_EXPR)):
+            self.assertEqual(nospace(Values(store_defs).string_of(store_defs[frozen])),
+                             nospace(pinned))
+        for frozen, live in ((FROZEN_V5_PRUNABLE, PRUNABLE), (FROZEN_V5_DROPPABLE, DROPPABLE)):
             self.assertEqual(nospace(Values(store_defs).string_of(store_defs[frozen])),
                              nospace(values.string_of(defs[live])))
         self.assertIsNotNone(function_body(tokenize(srcs[STORE_CPP]), V4_FN))
+        self.assertIsNotNone(function_body(tokenize(srcs[STORE_CPP]), V5_FN))
 
 
 class SelfTest(unittest.TestCase):
@@ -1697,9 +1962,20 @@ class SelfTest(unittest.TestCase):
     # 3
     def test_the_prune_expression(self):
         sh = STORE_HPP
-        self.check(sh, "state IN ('delivered','dead','cancelled','expired','abandoned') \"\n    \"AND NOT audit_owed",
-                   "true \"\n    \"AND NOT audit_owed")
-        self.check(sh, "'dead',", "", 2)
+        keyless_dead = "OR (state = 'dead' AND ordering_key IS NULL)) \"\n    \"AND NOT audit_owed"
+        self.assertEqual(GOOD_STORE_HPP.count(keyless_dead), 1)
+        # the state list and the dead clause
+        self.check(sh, "CASE WHEN (state IN ('delivered','cancelled','expired','abandoned') \"\n"
+                       "    \"OR (state = 'dead' AND ordering_key IS NULL)) \"\n    \"AND NOT audit_owed",
+                   "CASE WHEN true \"\n    \"AND NOT audit_owed")
+        self.check(sh, "'delivered','cancelled'", "'delivered','dead','cancelled'", 2)  # dead for any key
+        self.check(sh, "OR (state = 'dead' AND ordering_key IS NULL)) ", "OR state = 'dead') ", 2)
+        self.check(sh, "OR (state = 'dead' AND ordering_key IS NULL)) ",
+                   "OR (state = 'dead' AND ordering_key IS NOT NULL)) ", 2)  # the wrong way round
+        self.check(sh, "OR (state = 'dead' AND ordering_key IS NULL)) ", ") ", 2)  # dead never ends
+        self.check(sh, "OR (state = 'dead' AND ordering_key IS NULL)) ",
+                   "OR (state = 'dead' AND ordering_key IS NULL) OR state = 'dead') ", 2)
+        self.check(sh, "'cancelled',", "", 2)
         self.check(sh, "'abandoned')", "'abandoned','pending')", 2)
         self.check(sh, "AND NOT audit_owed ", "")
         self.check(sh, "AND NOT submit_audit_owed ", "")
@@ -1717,9 +1993,15 @@ class SelfTest(unittest.TestCase):
             self.assertEqual(seg.count(old), 1, old)
             m[sh] = text[:i] + seg.replace(old, new)
             self.assertTrue(problems(m), (old, new))
-        edit("state IN ('delivered','dead','cancelled','expired','abandoned') \"\n    \"AND payload",
-             "true \"\n    \"AND payload")
-        edit("'dead',", "")
+        edit("CASE WHEN (state IN ('delivered','cancelled','expired','abandoned') \"\n"
+             "    \"OR (state = 'dead' AND ordering_key IS NULL)) \"\n    \"AND payload",
+             "CASE WHEN true \"\n    \"AND payload")
+        edit("'delivered','cancelled'", "'delivered','dead','cancelled'")  # dead for any key
+        edit("OR (state = 'dead' AND ordering_key IS NULL)) ", "OR state = 'dead') ")
+        edit("OR (state = 'dead' AND ordering_key IS NULL)) ",
+             "OR (state = 'dead' AND ordering_key IS NOT NULL)) ")
+        edit("OR (state = 'dead' AND ordering_key IS NULL)) ", ") ")
+        edit("'cancelled',", "")
         edit("'abandoned')", "'abandoned','pending')")
         edit("AND payload_dropped_at IS NULL ", "")  # a dropped request would be selected again
         edit("AND payload_dropped_at IS NULL ", "AND NOT audit_owed ")
@@ -1765,7 +2047,15 @@ class SelfTest(unittest.TestCase):
         # the frozen copy drifting from the constant (until a new migration recreates the index)
         for frozen, old, new in (
                 (FROZEN_V3, "AND NOT audit_owed AND NOT submit_audit_owed ", "AND NOT audit_owed "),
-                (FROZEN_V4, "AND payload_dropped_at IS NULL \"", "AND payload_dropped_at IS NULL AND true \"")):
+                (FROZEN_V4, "AND payload_dropped_at IS NULL \"", "AND payload_dropped_at IS NULL AND true \""),
+                # a copy that no longer says what the migration applied (3 and 4: the old text,
+                # with `dead` unconditionally an ended state) or what the constant says (5)
+                (FROZEN_V3, "('delivered','dead','cancelled'", "('delivered','cancelled'"),
+                (FROZEN_V4, "('delivered','dead','cancelled'", "('delivered','cancelled'"),
+                (FROZEN_V5_PRUNABLE, "AND NOT audit_owed AND NOT submit_audit_owed ", "AND NOT audit_owed "),
+                (FROZEN_V5_PRUNABLE, "OR (state = 'dead' AND ordering_key IS NULL)", "OR state = 'dead'"),
+                (FROZEN_V5_DROPPABLE, "AND payload_dropped_at IS NULL \"", "AND payload_dropped_at IS NULL AND true \""),
+                (FROZEN_V5_DROPPABLE, "OR (state = 'dead' AND ordering_key IS NULL)", "OR state = 'dead'")):
             text = GOOD_STORE_CPP
             i = text.index(f"std::string_view {frozen} =")
             seg = text[i:]
@@ -1781,6 +2071,70 @@ class SelfTest(unittest.TestCase):
         # the expression written out in the migration instead of named: not the frozen constant
         m[sc] = GOOD_STORE_CPP.replace("const std::string prunable{kFrozenPrunableAtSqlV3};",
                                        'const std::string prunable{"' + CANON_EXPR + '"};')
+        self.assertTrue(problems(m))
+
+    def test_migration_five_builds_its_indexes_from_the_frozen_copies(self):
+        sc = STORE_CPP
+        for frozen, live, idx, alias in (
+                (FROZEN_V5_PRUNABLE, PRUNABLE, "request_prune_idx", "prunable"),
+                (FROZEN_V5_DROPPABLE, DROPPABLE, "request_payload_drop_idx", "droppable")):
+            block = (f'    sql += "DROP INDEX IF EXISTS {idx};"\n'
+                     f'           "CREATE INDEX {idx} ON request ((" +\n'
+                     f'           {alias} + ")) WHERE (" + {alias} + ") IS NOT NULL;";\n')
+            self.assertEqual(GOOD_STORE_CPP.count(block), 1, idx)
+            for old, new in (
+                    (f'{alias} + ")) WHERE (" + {alias} + ") IS NOT NULL;"', f'{alias} + "));"'),
+                    (f'{alias} + ")) WHERE (" + {alias} + ") IS NOT NULL;"',
+                     f'{alias} + ")) WHERE (" + {alias} + ") IS NOT NULL OR true;"'),
+                    (f"CREATE INDEX {idx} ON", f"CREATE INDEX {idx}_old ON"),
+                    (f"CREATE INDEX {idx} ON", f"CREATE INDEX {idx}_old ON request (x);"
+                                               f"CREATE INDEX {idx} ON"),
+                    (f'{alias} + ")) WHERE (" + {alias}', f'std::string{{{live}}} + ")) WHERE (" + {alias}')):
+                m = dict(self.good)
+                m[sc] = GOOD_STORE_CPP.replace(block, block.replace(old, new))
+                self.assertNotEqual(m[sc], GOOD_STORE_CPP)
+                self.assertTrue(problems(m), (idx, old, new))
+            for old, new in (
+                    (f"const std::string {alias}{{{frozen}}};", f"const std::string {alias}{{{live}}};"),
+                    (f"const std::string {alias}{{{frozen}}};", f'const std::string {alias}{{"true"}};')):
+                m = dict(self.good)
+                m[sc] = GOOD_STORE_CPP.replace(old, new)
+                self.assertNotEqual(m[sc], GOOD_STORE_CPP)
+                self.assertTrue(problems(m), (alias, old, new))
+
+    def test_migration_five_adds_the_ordering_key_and_its_indexes(self):
+        sc = STORE_CPP
+        for old, new in (
+                ("CREATE SEQUENCE request_ordering_seq CACHE 1;", ""),
+                ("CREATE SEQUENCE request_ordering_seq CACHE 1;", "CREATE SEQUENCE request_ordering_seq;"),
+                ("CREATE SEQUENCE request_ordering_seq CACHE 1;", "CREATE SEQUENCE request_ordering_seq CACHE 20;"),
+                ("ADD COLUMN ordering_key TEXT ", "ADD COLUMN ordering_key BYTEA "),
+                ("ordering_key ~ '^[A-Za-z0-9._:-]{1,128}$'", "ordering_key ~ '^.*$'"),
+                ("ordering_key ~ '^[A-Za-z0-9._:-]{1,128}$'", "ordering_key ~ '^[A-Za-z0-9._:-]{1,256}$'"),
+                ("ALTER TABLE request ADD COLUMN ordering_seq BIGINT;", ""),
+                ("ALTER SEQUENCE request_ordering_seq OWNED BY request.ordering_seq;", ""),
+                ("OWNED BY request.ordering_seq", "OWNED BY request.ordering_key"),
+                ("ADD COLUMN ordering_seq BIGINT", "ADD COLUMN ordering_seq INTEGER"),
+                ("request_ordering_seq_with_key", "request_ordering_seq_ok"),
+                ("CHECK ((ordering_key IS NULL) = (ordering_seq IS NULL))", "CHECK (true)"),
+                ("CREATE UNIQUE INDEX request_ordering_seq_idx", "CREATE INDEX request_ordering_seq_idx"),
+                ("ON request (ordering_seq) ", "ON request (id) "),
+                ("(connection_id, submitter, ordering_key, ordering_seq)", "(connection_id, ordering_key, ordering_seq)"),
+                ("(connection_id, submitter, ordering_key, ordering_seq)", "(ordering_key, ordering_seq)"),
+                ("WHERE ordering_key IS NOT NULL AND state IN (", "WHERE state IN ("),
+                ("    sql += kFrozenOrderingBlockingStatesSqlV5;\n", '    sql += "\'pending\'";\n'),
+                ("DROP INDEX IF EXISTS request_prune_idx;", ""),
+                ("DROP INDEX IF EXISTS request_payload_drop_idx;", ""),
+                ("DROP INDEX IF EXISTS request_submitter_queue_idx;", ""),
+                ("CREATE INDEX request_submitter_queue_idx ON request (submitter) WHERE ",
+                 "CREATE INDEX request_submitter_queue_idx ON request (submitter) WHERE true OR "),
+                ("    sql += kFrozenCountsTowardCapSqlV5;\n", '    sql += "state = \'pending\'";\n')):
+            m = dict(self.good)
+            self.assertEqual(GOOD_STORE_CPP.count(old), 1, old)
+            m[sc] = GOOD_STORE_CPP.replace(old, new)
+            self.assertTrue(problems(m), (old, new))
+        m = dict(self.good)  # the migration function itself gone
+        m[sc] = GOOD_STORE_CPP.replace("std::string migration_v5_sql()", "std::string migration_v5_gone()")
         self.assertTrue(problems(m))
 
     def test_migration_four_adds_the_column_and_the_check(self):
@@ -2040,8 +2394,69 @@ class SelfTest(unittest.TestCase):
         m[sc] = self.good[sc] + 'constexpr const char* kSecond = "SELECT 1 FROM outbound_request_store.dedup_tombstone";\n'
         self.assertTrue(problems(m))
 
+    # 7
+    def test_the_delete_repeats_the_cutoff_outside_the_subselect(self):
+        gc = GUARD_CPP
+        # the text without the repeat: the same statement without outer_cutoff
+        old_text = GOOD_GUARD_CPP.replace(' + ")" + outer_cutoff +\n         " RETURNING 1")',
+                                          ' + ")" +\n         " RETURNING 1")')
+        old_text = old_text.replace(
+            '    const std::string outer_cutoff =\n'
+            '        update_mode ? std::string{} : " AND ((" + q(spec.ts_column) + ") < $1::bigint) IS TRUE";\n', "")
+        self.assertNotEqual(old_text, GOOD_GUARD_CPP)
+        self.assertNotIn("outer_cutoff", old_text)
+        m = dict(self.good)
+        m[gc] = old_text
+        self.assertTrue(problems(m), "the statement without the repeat must be a finding")
+        # the pieces, one at a time
+        self.check(gc, '")" + outer_cutoff +', '")" +')  # the repeat is declared but not used
+        self.check(gc, '" AND (("', '" AND NOT (("')
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") < $2::bigint) IS TRUE";')
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") <= $1::bigint) IS TRUE";')
+        self.check(gc, '" AND ((" + q(spec.ts_column)', '" AND ((" + q(spec.target_table)')
+        self.check(gc, 'update_mode ? std::string{} : " AND (("', 'false ? std::string{} : " AND (("')
+        self.check(gc, 'update_mode ? std::string{} : " AND (("',
+                   '" AND (" ? std::string{} : " AND (("')
+        self.check(gc, 'update_mode ? std::string{} : " AND (("',
+                   'update_mode ? " AND ((" : std::string{}; "')
+        # the condition negated or spelled differently, the branches swapped
+        self.check(gc, 'update_mode ? std::string{} : " AND (("',
+                   '!update_mode ? std::string{} : " AND (("')
+        self.check(gc, 'update_mode ? std::string{} : " AND (("',
+                   'update_mode == false ? std::string{} : " AND (("')
+        self.check(gc, 'update_mode ? std::string{} : " AND (("',
+                   'update_mode ? " AND ((" : std::string{} + "')
+        # the form without `IS TRUE` (the bare comparison, which the planner may take as an index
+        # condition) is refused, and so is any other tail
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") < $1::bigint)";')
+        bare = GOOD_GUARD_CPP.replace('" AND ((" + q(spec.ts_column) + ") < $1::bigint) IS TRUE"',
+                                      '" AND (" + q(spec.ts_column) + ") < $1::bigint"')
+        self.assertNotEqual(bare, GOOD_GUARD_CPP)
+        self.assertNotIn("IS TRUE", bare)
+        m = dict(self.good)
+        m[gc] = bare
+        self.assertTrue(problems(m), "the repeat without IS TRUE must be a finding")
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") < $1::bigint) IS NOT FALSE";')
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") < $1::bigint) IS NOT TRUE";')
+        self.check(gc, '") < $1::bigint) IS TRUE";', '") < $1::bigint) IS FALSE";')
+        self.check(gc, '" RETURNING 1")', '" RETURNING 1 ")')
+        self.check(gc, '" WHERE ctid IN (SELECT ctid FROM "', '" WHERE ctid = ANY (SELECT ctid FROM "')
+        # a second capped statement is not accepted, and neither is none
+        m = dict(self.good)
+        m[gc] = GOOD_GUARD_CPP + 'const char* k = " WHERE ctid IN (SELECT ctid FROM ";\n'
+        self.assertTrue(problems(m))
+        # layout and the `+` between pieces are not part of the check
+        m[gc] = GOOD_GUARD_CPP.replace('+ ")" + outer_cutoff +\n', '+ ")" +\n    outer_cutoff\n    +')
+        self.assertEqual(problems(m), [])
+        # the initialiser over other line breaks is still the good one
+        m[gc] = GOOD_GUARD_CPP.replace(
+            'update_mode ? std::string{} : " AND (("',
+            'update_mode\n            ? std::string{}\n            : " AND (("', 1)
+        self.assertNotEqual(m[gc], GOOD_GUARD_CPP)
+        self.assertEqual(problems(m), [])
+
     def test_missing_files_fail(self):
-        for rel in (RETENTION_HPP, RETENTION_CPP, STORE_HPP, STORE_CPP, SERVER_CPP):
+        for rel in (RETENTION_HPP, RETENTION_CPP, STORE_HPP, STORE_CPP, SERVER_CPP, GUARD_CPP):
             m = dict(self.good)
             m.pop(rel)
             self.assertIn(f"{rel}: missing", problems(m))

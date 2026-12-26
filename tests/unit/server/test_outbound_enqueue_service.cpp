@@ -193,6 +193,13 @@ TEST_CASE("submit: every refusal stores nothing and writes no audit row, in orde
          Err::BadSubmitter},
         {"bad caller key", [](Rig&, SubmitRequest& r) { r.caller_key = "no spaces"; },
          Err::BadCallerKey},
+        {"bad ordering key", [](Rig&, SubmitRequest& r) { r.ordering_key = "no spaces"; },
+         Err::BadOrderingKey},
+        {"empty ordering key", [](Rig&, SubmitRequest& r) { r.ordering_key = ""; },
+         Err::BadOrderingKey},
+        {"long ordering key",
+         [](Rig&, SubmitRequest& r) { r.ordering_key = std::string(129, 'k'); },
+         Err::BadOrderingKey},
         {"zero ttl", [](Rig&, SubmitRequest& r) { r.ttl = std::chrono::seconds{0}; }, Err::BadTtl},
         {"ttl over the maximum",
          [](Rig&, SubmitRequest& r) { r.ttl = kMaxTtl + std::chrono::seconds{1}; }, Err::BadTtl},
@@ -450,6 +457,72 @@ TEST_CASE("submit: a request with no caller key is bound to no key", "[outbound_
     CHECK(rig.rows.at(1).detail.find("keyed=false") != std::string::npos);
 }
 
+TEST_CASE("submit: an ordering key is stored, bound into the payload digest and never shown",
+          "[outbound_enqueue][outbound_ordering]") {
+    Rig rig;
+    auto keyed = rig.request();
+    keyed.ordering_key = "record:42";
+    REQUIRE(rig.service.submit(keyed).has_value());
+    REQUIRE(rig.service.submit(rig.request()).has_value());
+    const auto& with_key = rig.backend.stored.at(0);
+    const auto& without = rig.backend.stored.at(1);
+    CHECK(with_key.ordering_key == "record:42");
+    CHECK_FALSE(without.ordering_key.has_value());
+    CHECK(with_key.payload_digest == *payload_digest("example_api", 1, with_key.pack_digest,
+                                                     "create_record", 7, kOutboundRegistryVersion,
+                                                     with_key.variables, "record:42"));
+    // The unkeyed row's digest is the one computed with no ordering key at all.
+    CHECK(without.payload_digest == *payload_digest("example_api", 1, without.pack_digest,
+                                                    "create_record", 7, kOutboundRegistryVersion,
+                                                    without.variables));
+    CHECK(with_key.payload_digest != without.payload_digest);
+    // The audit rows say only whether there was a key, never its value.
+    CHECK(rig.rows.at(1).detail.find("ordered=true") != std::string::npos);
+    CHECK(rig.rows.at(3).detail.find("ordered=false") != std::string::npos);
+    for (const auto& row : rig.rows) {
+        const std::string all = row.principal + row.correlation_id + row.action + row.result +
+                                row.target_id + row.detail;
+        CHECK(all.find("record:42") == std::string::npos);
+    }
+    // Another ordering key is another payload.
+    auto other = rig.request();
+    other.ordering_key = "record:43";
+    REQUIRE(rig.service.submit(other).has_value());
+    CHECK(rig.backend.stored.at(2).payload_digest != with_key.payload_digest);
+}
+
+TEST_CASE("submit: an ordering key is judged before the definition and the connection",
+          "[outbound_enqueue][outbound_ordering]") {
+    Rig rig;
+    auto r = rig.request();
+    r.ordering_key = "bad key";
+    r.pack = "nope";
+    CHECK(error_of(rig.service.submit(r)) == Err::BadOrderingKey);
+    CHECK(rig.backend.connection_reads == 0);
+    CHECK(rig.rows.empty());
+}
+
+TEST_CASE("dry run: the same caller key with another ordering key is a conflict",
+          "[outbound_enqueue][outbound_ordering]") {
+    Rig rig;
+    auto first = rig.request();
+    first.ordering_key = "record:42";
+    const auto done = rig.service.dry_run(first);
+    REQUIRE(done.has_value());
+    rig.backend.key_hit =
+        std::optional<KeyHit>{KeyHit{"99999999-2222-3333-4444-555555555555", RequestState::Pending,
+                                     to_hex(done->payload_digest)}};
+    // The same key and the same ordering key is the stored request.
+    const auto same = rig.service.dry_run(first);
+    REQUIRE(same.has_value());
+    CHECK(same->existing.has_value());
+    // Another ordering key, or none, is another payload under the same caller key.
+    auto changed = rig.request();
+    changed.ordering_key = "record:43";
+    CHECK(error_of(rig.service.dry_run(changed)) == Err::KeyConflict);
+    CHECK(error_of(rig.service.dry_run(rig.request())) == Err::KeyConflict);
+}
+
 TEST_CASE("submit: the same payload under two submitters has two namespaces",
           "[outbound_enqueue]") {
     Rig rig;
@@ -484,6 +557,8 @@ TEST_CASE("submit: refusals are counted by reason and the set is closed", "[outb
     CHECK(text.find("yuzu_server_outbound_submit_refused_total{reason=\"unknown_definition\"} 2") !=
           std::string::npos);
     CHECK(text.find("yuzu_server_outbound_submit_refused_total{reason=\"queue_full\"} 0") !=
+          std::string::npos);
+    CHECK(text.find("yuzu_server_outbound_submit_refused_total{reason=\"bad_ordering_key\"} 0") !=
           std::string::npos);
     CHECK(text.find("pack=") == std::string::npos);
     CHECK(text.find("connection=") == std::string::npos);
@@ -642,10 +717,10 @@ TEST_CASE("retry hints: queue full 30 s, store and audit faults 5 s, the rest no
         CHECK(retry_after_seconds(e) == 5);
     // No hint where waiting does not help, and none for a lost commit: the caller must first
     // find out whether the request exists.
-    for (const auto e : {Err::BadSubmitter, Err::BadCallerKey, Err::BadTtl, Err::BadId,
-                         Err::UnknownDefinition, Err::UnknownConnection, Err::ConnectionPaused,
-                         Err::DefinitionNotAllowed, Err::BadVariables, Err::BodyTooLarge,
-                         Err::KeyConflict, Err::NotFound, Err::OutcomeUnknown})
+    for (const auto e : {Err::BadSubmitter, Err::BadCallerKey, Err::BadOrderingKey, Err::BadTtl,
+                         Err::BadId, Err::UnknownDefinition, Err::UnknownConnection,
+                         Err::ConnectionPaused, Err::DefinitionNotAllowed, Err::BadVariables,
+                         Err::BodyTooLarge, Err::KeyConflict, Err::NotFound, Err::OutcomeUnknown})
         CHECK(retry_after_seconds(e) == 0);
 }
 

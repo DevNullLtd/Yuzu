@@ -65,6 +65,7 @@ struct RunTargets {
     std::vector<std::string> offline;  ///< selected but not connected here
     std::vector<std::string> too_old;  ///< selected but unable to run the sync
     bool partial_list{false};          ///< the selected devices may not all be listed
+    std::string source{kSource};       ///< the `__sync__.now` source the run asks for
 };
 
 /// The seams a run needs. The server wires them; a test fakes them.
@@ -331,7 +332,7 @@ private:
             }
             out.status = Status::Accepted;
             out.http = 202;
-            out.summary = summary_json(plan.counts, "", at, "", 0);
+            out.summary = summary_json(plan.counts, "", at, "", 0, sel.source);
             return out;
         }
 
@@ -419,7 +420,7 @@ private:
             sent = env_.dispatch(
                 session, plan.targets, delay_max_s, execution_id,
                 RunTargets{sel.arm == DispatchArm::Broadcast || sel.arm == DispatchArm::Scope,
-                           plan.offline, plan.too_old, resolved.partial_list});
+                           plan.offline, plan.too_old, resolved.partial_list, sel.source});
         } catch (...) {
             // Any throw, not only std::exception: one that skipped this branch would unwind through
             // the Reservation's defaults, releasing the ledger entry with no audit row and the
@@ -446,7 +447,7 @@ private:
         if (!execution_id.empty() && env_.track.set_targeted)
             env_.track.set_targeted(execution_id, sent.sent);
         const auto final_counts = finalize(plan.counts, sent.sent);
-        const auto summary = summary_json(final_counts, sent.command_id, started_at, execution_id, delay_max_s);
+        const auto summary = summary_json(final_counts, sent.command_id, started_at, execution_id, delay_max_s, sel.source);
         if (guarded) {
             std::lock_guard<std::mutex> lk(mu_);
             reservation.settle_locked(summary, sent.command_id, execution_id, started_at);

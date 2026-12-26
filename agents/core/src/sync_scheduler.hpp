@@ -45,16 +45,16 @@ struct SyncSource {
 
     /// Why the most recent collect() returned nullopt — a bounded token the
     /// scheduler persists as sync.<name>.last_skip; sources that cannot classify
-    /// leave it unset. No in-tree source sets it at present, and emit_sync_skip_tags
-    /// publishes the skip tags only with a reason, so none are published.
+    /// leave it unset. Only the protection source sets it at present, and emit_sync_skip_tags
+    /// publishes the skip tags only with a reason, so only its skips are published.
     std::function<std::string()> skip_reason;
 
     /// Retry a skipped cycle on the bounded phase-aligned backoff
     /// (SyncScheduler::kSkipRetryBase) instead of one full interval; opt in ONLY
-    /// when a re-run is a handful of in-process dispatches — device_ci dispatches
-    /// up to fifteen actions and software_licensing runs license_scan.list before
-    /// it can skip (sync_source_device_ci.cpp, sync_source_software_licensing.cpp),
-    /// so they stay off.
+    /// when a re-run is a handful of in-process dispatches — protection runs three
+    /// (sync_source_protection.cpp); device_ci dispatches up to fifteen actions and
+    /// software_licensing runs license_scan.list before it can skip
+    /// (sync_source_device_ci.cpp, sync_source_software_licensing.cpp), so they stay off.
     bool skip_backoff{false};
 
     /// Maintenance window in machine-local time. When set, every successful sync

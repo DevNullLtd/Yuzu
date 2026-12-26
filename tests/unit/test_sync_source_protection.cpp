@@ -1,0 +1,996 @@
+// Protection daily-sync tests (ADR-0016): the row schema validators, the answer parser, the typed
+// result precedence, the report blob and the source's bounded collection. Pure: every plugin
+// answer is a fixture string or a fake descriptor, every bounded call is a scripted runner, and
+// nothing here waits on a clock.
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include "bounded_collectors.hpp"
+#include "sync_canonical.hpp" // sha256_hex
+#include "sync_scheduler.hpp"
+#include "sync_source_protection.hpp"
+
+#include <protection_row_schema.hpp>
+#include <yuzu/plugin.h>
+
+#include <array>
+#include <chrono>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+using namespace yuzu::shared;
+using yuzu::agent::parse_protection_rows;
+using yuzu::agent::ProtectionSection;
+using yuzu::agent::protection_section_of;
+using yuzu::agent::LocalDispatcher;
+using yuzu::agent::render_protection_blob;
+using yuzu::agent::kProtectionMaxBlobBytes;
+using yuzu::agent::kProtectionWorstCaseBlobBytes;
+using yuzu::agent::CollectorCallResult;
+using yuzu::agent::SyncScheduler;
+using yuzu::agent::CollectorEnabledSet;
+using yuzu::agent::CollectorRunner;
+using yuzu::agent::CollectorWorkers;
+using yuzu::agent::kProtectionActionLimit;
+using yuzu::agent::make_protection_source;
+using yuzu::agent::ProtectionPlugins;
+using yuzu::shared::BoundedCallStatus;
+
+TEST_CASE("protection schema: volume ids a plugin may report", "[sync][protection][schema]") {
+    const auto id = GENERATE(as<std::string>{}, "C:", "z:", "sda3", "dm-0", "disk3s1",
+                             "nvme0n1p3", "8d3c0f1a-52b6-4c1e-9a3f-0b7d2e1c4a55",
+                             std::string(64, 'a'));
+    CHECK(protection_volume_id_ok(id));
+}
+
+TEST_CASE("protection schema: volume ids that are paths, labels or too long are refused",
+          "[sync][protection][schema]") {
+    const auto id = GENERATE(as<std::string>{}, "/Volumes/x", "\\\\?\\Volume{1}\\",
+                             "C:\\Users\\x", "\\\\server\\share", "C:foo", "a:b", "..", ".",
+                             "-dash", "my disk", "", std::string(65, 'a'), "C:/", "a/b");
+    CHECK_FALSE(protection_volume_id_ok(id));
+}
+
+TEST_CASE("protection schema: a definitions date is a real calendar date",
+          "[sync][protection][schema]") {
+    CHECK(protection_date_ok("2026-12-01"));
+    CHECK(protection_date_ok("2024-02-29"));
+    CHECK_FALSE(protection_date_ok("2026-02-31"));
+    CHECK_FALSE(protection_date_ok("2025-02-29"));
+    CHECK_FALSE(protection_date_ok("2026-13-01"));
+    CHECK_FALSE(protection_date_ok("2026-12-01T10:00:00Z")); // a timestamp
+    CHECK_FALSE(protection_date_ok("2026-12-01 10:00"));     // a scan-time shape
+    CHECK_FALSE(protection_date_ok("1969-12-31"));
+    CHECK_FALSE(protection_date_ok("+026-12-01"));
+    CHECK_FALSE(protection_date_ok("2026/12/01"));
+    CHECK_FALSE(protection_date_ok(""));
+}
+
+TEST_CASE("protection schema: method and reason shapes", "[sync][protection][schema]") {
+    CHECK(protection_method_ok("-")); // the plugin names no method
+    CHECK(protection_method_ok("xts_aes_128"));
+    CHECK(protection_method_ok("aes_xts_plain64"));
+    CHECK(protection_method_ok(std::string(32, 'm')));
+    CHECK_FALSE(protection_method_ok(std::string(33, 'm')));
+    CHECK_FALSE(protection_method_ok(""));
+    CHECK_FALSE(protection_method_ok("--"));
+    CHECK_FALSE(protection_method_ok("XTS_AES_128")); // one lower-case token per method
+    CHECK_FALSE(protection_method_ok("xts-aes-128"));
+    CHECK_FALSE(protection_method_ok("xts aes"));
+    CHECK_FALSE(protection_method_ok(" lead"));
+    CHECK_FALSE(protection_method_ok("a|b"));
+    CHECK_FALSE(protection_method_ok("a\x1f" "b"));
+
+    CHECK(protection_reason_ok("-"));
+    CHECK(protection_reason_ok("agent:rows_dropped=3"));
+    CHECK(protection_reason_ok("host:output_dropped,x.y_z"));
+    CHECK(protection_reason_ok(std::string(64, 'r')));
+    CHECK_FALSE(protection_reason_ok(std::string(65, 'r')));
+    CHECK_FALSE(protection_reason_ok(""));
+    CHECK_FALSE(protection_reason_ok("a b"));
+    CHECK_FALSE(protection_reason_ok("a|b"));
+    CHECK_FALSE(protection_reason_ok("a\x1f" "b"));
+    CHECK_FALSE(protection_reason_ok("a\x1e" "b"));
+    CHECK_FALSE(protection_reason_ok("a\nb"));
+}
+
+TEST_CASE("protection schema: the closed vocabularies", "[sync][protection][schema]") {
+    CHECK(protection_in(kProtectionLevels, "ok"));
+    CHECK(protection_in(kProtectionLevels, "permission_denied"));
+    CHECK_FALSE(protection_in(kProtectionLevels, "OK"));
+    for (const char* v : {"active", "snoozed", "inactive", "installed", "unknown"})
+        CHECK(protection_in(kProtectionProductStates, v));
+    for (const char* v : {"enabled", "disabled", "running", ""})
+        CHECK_FALSE(protection_in(kProtectionProductStates, v));
+    for (const char* v : {"enabled", "disabled", "unknown"})
+        CHECK(protection_in(kProtectionRealtimeStates, v));
+    for (const char* v :
+         {"encrypted", "suspended", "encrypting", "decrypting", "not_encrypted", "unknown"})
+        CHECK(protection_in(kProtectionEncryptionStates, v));
+    for (const char* v : {"decrypted", "paused", ""})
+        CHECK_FALSE(protection_in(kProtectionEncryptionStates, v));
+}
+
+// ── antivirus answers ───────────────────────────────────────────────────────
+
+namespace {
+using Rows = std::vector<std::vector<std::string>>;
+
+ProtectionSection parse_products(const std::string& text) {
+    return parse_protection_rows("av_product", "products", text);
+}
+ProtectionSection parse_status(const std::string& text) {
+    return parse_protection_rows("av_status", "status", text);
+}
+constexpr const char* kProductsOk = "status|products|supported|-\n";
+constexpr const char* kStatusOk = "status|status|supported|-\n";
+} // namespace
+
+TEST_CASE("protection parse: a product name with an escaped pipe survives split and unescape",
+          "[sync][protection][parse]") {
+    const auto s = parse_products(std::string(kProductsOk) + "av_product|Acme\\|Guard|active\n");
+    REQUIRE(s.level == "ok");
+    REQUIRE(s.rows == Rows{{"Acme|Guard", "active"}});
+}
+
+TEST_CASE("protection parse: every product state and realtime state is accepted",
+          "[sync][protection][parse]") {
+    for (const auto st : kProtectionProductStates) {
+        const auto s =
+            parse_products(std::string(kProductsOk) + "av_product|P|" + std::string(st) + "\n");
+        CHECK(s.level == "ok");
+        CHECK(s.rows == Rows{{"P", std::string(st)}});
+    }
+    for (const auto st : kProtectionRealtimeStates) {
+        const auto s =
+            parse_status(std::string(kStatusOk) + "av_status|" + std::string(st) + "|2026-12-01\n");
+        CHECK(s.level == "ok");
+        CHECK(s.rows == Rows{{std::string(st), "2026-12-01"}});
+    }
+    const auto no_date = parse_status(std::string(kStatusOk) + "av_status|enabled|-\n");
+    CHECK(no_date.rows == Rows{{"enabled", "-"}});
+}
+
+TEST_CASE("protection parse: a name is clamped at 128 bytes after the unescape",
+          "[sync][protection][parse]") {
+    const std::string at(128, 'n');
+    const auto exact = parse_products(std::string(kProductsOk) + "av_product|" + at + "|active\n");
+    REQUIRE(exact.level == "ok");
+    CHECK(exact.rows.front().front() == at);
+    const auto over =
+        parse_products(std::string(kProductsOk) + "av_product|" + at + "n|active\n");
+    REQUIRE(over.level == "ok");
+    CHECK(over.rows.front().front() == at);
+}
+
+TEST_CASE("protection parse: out-of-vocabulary and malformed rows drop the section's rows",
+          "[sync][protection][parse]") {
+    const auto bad_state = parse_products(std::string(kProductsOk) +
+                                          "av_product|A|active\nav_product|B|bogus\n");
+    CHECK(bad_state.level == "unavailable");
+    CHECK(bad_state.reason == "agent:rows_dropped=1");
+    CHECK(bad_state.rows.empty());
+
+    const auto bad_date = parse_status(std::string(kStatusOk) + "av_status|enabled|2026-02-31\n");
+    CHECK(bad_date.reason == "agent:rows_dropped=1");
+    const auto stamp =
+        parse_status(std::string(kStatusOk) + "av_status|enabled|2026-12-01T10:00:00Z\n");
+    CHECK(stamp.reason == "agent:rows_dropped=1");
+    const auto extra = parse_products(std::string(kProductsOk) + "av_product|A|active|x\n");
+    CHECK(extra.reason == "agent:rows_dropped=1");
+    const auto empty_name = parse_products(std::string(kProductsOk) + "av_product||active\n");
+    CHECK(empty_name.reason == "agent:rows_dropped=1");
+}
+
+TEST_CASE("protection parse: the same product twice drops the section's rows",
+          "[sync][protection][parse]") {
+    for (const char* second : {"av_product|Dup|active\n", "av_product|Dup|inactive\n"}) {
+        const auto s = parse_products(std::string(kProductsOk) + "av_product|Dup|active\n" + second);
+        CHECK(s.level == "unavailable");
+        CHECK(s.reason == "agent:rows_dropped=1");
+        CHECK(s.rows.empty());
+    }
+}
+
+TEST_CASE("protection parse: two av_status rows give the same result in either order",
+          "[sync][protection][parse]") {
+    const auto ab = parse_status(std::string(kStatusOk) +
+                                 "av_status|enabled|2026-12-01\nav_status|disabled|-\n");
+    const auto ba = parse_status(std::string(kStatusOk) +
+                                 "av_status|disabled|-\nav_status|enabled|2026-12-01\n");
+    CHECK(ab.level == "unavailable");
+    CHECK(ab.reason == "agent:rows_dropped=1");
+    CHECK(ab.rows.empty());
+    CHECK(ab.level == ba.level);
+    CHECK(ab.reason == ba.reason);
+    CHECK(ab.rows == ba.rows);
+}
+
+TEST_CASE("protection parse: the product row cap holds at 16 and refuses 17",
+          "[sync][protection][parse]") {
+    const auto answer = [](int n) {
+        std::string t = kProductsOk;
+        for (int i = 0; i < n; ++i)
+            t += "av_product|P" + std::to_string(i) + "|active\n";
+        return t;
+    };
+    const auto at = parse_products(answer(16));
+    CHECK(at.level == "ok");
+    CHECK(at.rows.size() == 16);
+    const auto over = parse_products(answer(17));
+    CHECK(over.level == "unavailable");
+    CHECK(over.reason == "agent:row_cap");
+    CHECK(over.rows.empty());
+}
+
+TEST_CASE("protection parse: exactly one status row is required", "[sync][protection][parse]") {
+    const auto none = parse_products("av_product|A|active\n");
+    CHECK(none.level == "unavailable");
+    CHECK(none.reason == "agent:no_status_row");
+    CHECK(none.rows.empty());
+    const auto two = parse_products(std::string(kProductsOk) + kProductsOk + "av_product|A|active\n");
+    CHECK(two.level == "unavailable");
+    CHECK(two.reason == "agent:bad_status");
+    CHECK(two.rows.empty());
+    const auto other_action = parse_products("status|status|supported|-\nav_product|A|active\n");
+    CHECK(other_action.reason == "agent:no_status_row");
+    const auto bad = parse_products("status|products|maybe|-\nav_product|A|active\n");
+    CHECK(bad.level == "unavailable");
+    CHECK(bad.reason == "agent:bad_status");
+    CHECK(bad.rows.empty());
+    // A status row of the wrong width is a bad status, with or without data rows.
+    // A full valid status row followed by a short same-action row with no data rows is refused
+    // too, not read as the valid row alone.
+    for (const std::string text :
+         {std::string("status|products|supported\n"), std::string("status|products\n"),
+          std::string("status|products|supported\nav_product|A|active\n"),
+          std::string(kProductsOk) + "status|products\n"}) {
+        const auto narrow = parse_products(text);
+        CHECK(narrow.level == "unavailable");
+        CHECK(narrow.reason == "agent:bad_status");
+        CHECK(narrow.rows.empty());
+    }
+}
+
+TEST_CASE("protection parse: the answers the plugins give in this build carry no schema rows",
+          "[sync][protection][parse]") {
+    // Windows, Linux and macOS shapes of antivirus products and status.
+    for (const char* text : {"av|Acme Guard|enabled|current\n", "av|Zed AV|running\nav_count|0\n",
+                             "av|Orbit Shield|active\nshield_version|2200\n"}) {
+        const auto s = parse_products(text);
+        CHECK(s.level == "unavailable");
+        CHECK(s.rows.empty());
+    }
+    for (const char* text :
+         {"realtime_protection|enabled\ndefinition_version|1.2\nlast_update|2026-12-01\n",
+          "status|not_available\n", "status|unknown\ndefinition_version|x\n"}) {
+        const auto s = parse_status(text);
+        CHECK(s.level == "unavailable");
+        CHECK(s.reason == "agent:no_status_row");
+        CHECK(s.rows.empty());
+    }
+}
+
+TEST_CASE("protection parse: constrained and unsupported answers are status-only",
+          "[sync][protection][parse]") {
+    const auto c = parse_products("status|products|constrained|wmi:denied\nav_product|A|active\n");
+    CHECK(c.level == "constrained");
+    CHECK(c.reason == "wmi:denied");
+    CHECK(c.rows.empty());
+    const auto u = parse_products("status|products|unsupported|-\nav_product|A|active\n");
+    CHECK(u.level == "unsupported");
+    CHECK(u.reason.empty());
+    CHECK(u.rows.empty());
+    // A token outside the reason grammar is sanitised, never carried raw.
+    const auto raw = parse_products("status|products|constrained|a b\\|c\n");
+    CHECK(protection_reason_ok(raw.reason));
+}
+
+TEST_CASE("protection parse: rows of a kind outside the schema are skipped",
+          "[sync][protection][parse]") {
+    const auto s = parse_status(std::string(kStatusOk) +
+                                "av_status|enabled|2026-12-01\ndefinition_version|9.9\n"
+                                "last_quick_scan|2026-12-02T01:00:00Z\n");
+    REQUIRE(s.level == "ok");
+    CHECK(s.rows == Rows{{"enabled", "2026-12-01"}});
+}
+
+// ── disk encryption answers ─────────────────────────────────────────────────
+
+namespace {
+ProtectionSection parse_state(const std::string& text) {
+    return parse_protection_rows("encryption", "state", text);
+}
+constexpr const char* kStateOk = "status|state|supported|-\n";
+} // namespace
+
+TEST_CASE("protection parse: encryption rows are read and sorted by volume",
+          "[sync][protection][parse]") {
+    const auto s = parse_state(std::string(kStateOk) +
+                               "encryption|D:|not_encrypted|xts_aes_256\nencryption|C:|encrypted|xts_aes_128\n");
+    REQUIRE(s.level == "ok");
+    CHECK(s.rows == Rows{{"C:", "encrypted", "xts_aes_128"}, {"D:", "not_encrypted", "xts_aes_256"}});
+    for (const auto st : kProtectionEncryptionStates) {
+        const auto one =
+            parse_state(std::string(kStateOk) + "encryption|sda3|" + std::string(st) + "|aes_xts\n");
+        CHECK(one.level == "ok");
+    }
+}
+
+TEST_CASE("protection parse: a refused volume id never reaches the row set",
+          "[sync][protection][parse]") {
+    for (const char* vol : {"/Volumes/x", "C:foo", "a:b", "..", "my disk", "C:\\Users\\x"}) {
+        const auto s = parse_state(std::string(kStateOk) + "encryption|C:|encrypted|aes\nencryption|" +
+                                   vol + "|encrypted|aes\n");
+        CHECK(s.level == "unavailable");
+        CHECK(s.reason == "agent:rows_dropped=1");
+        CHECK(s.rows.empty());
+    }
+    const auto long_id = parse_state(std::string(kStateOk) + "encryption|" + std::string(65, 'a') +
+                                     "|encrypted|aes\n");
+    CHECK(long_id.rows.empty());
+    const auto exact = parse_state(std::string(kStateOk) + "encryption|" + std::string(64, 'a') +
+                                   "|encrypted|aes\n");
+    CHECK(exact.rows.size() == 1);
+}
+
+TEST_CASE("protection parse: encryption state, method and duplicate volumes",
+          "[sync][protection][parse]") {
+    CHECK(parse_state(std::string(kStateOk) + "encryption|C:|bogus|aes\n").reason ==
+          "agent:rows_dropped=1");
+    CHECK(parse_state(std::string(kStateOk) + "encryption|C:|encrypted|a|b\n").reason ==
+          "agent:rows_dropped=1");
+    CHECK(parse_state(std::string(kStateOk) + "encryption|C:|encrypted|\n").reason ==
+          "agent:rows_dropped=1");
+    // `-` is the method of a volume the plugin names none for; any other shape outside the grammar
+    // drops the row.
+    const auto none = parse_state(std::string(kStateOk) + "encryption|C:|not_encrypted|-\n");
+    CHECK(none.level == "ok");
+    CHECK(none.rows == Rows{{"C:", "not_encrypted", "-"}});
+    for (const char* method : {"AES", "aes xts", "aes-xts", "--"})
+        CHECK(parse_state(std::string(kStateOk) + "encryption|C:|encrypted|" + method + "\n")
+                  .reason == "agent:rows_dropped=1");
+    CHECK(parse_state(std::string(kStateOk) + "encryption|C:|encrypted|" + std::string(32, 'a') + "\n")
+              .level == "ok");
+    CHECK(parse_state(std::string(kStateOk) + "encryption|C:|encrypted|" + std::string(33, 'a') + "\n")
+              .reason == "agent:rows_dropped=1");
+    const auto dup = parse_state(std::string(kStateOk) +
+                                 "encryption|C:|encrypted|aes\nencryption|C:|not_encrypted|aes\n");
+    CHECK(dup.level == "unavailable");
+    CHECK(dup.reason == "agent:rows_dropped=1");
+    CHECK(dup.rows.empty());
+}
+
+TEST_CASE("protection parse: the volume row cap holds at 64 and refuses 65",
+          "[sync][protection][parse]") {
+    const auto answer = [](int n) {
+        std::string t = kStateOk;
+        for (int i = 0; i < n; ++i)
+            t += "encryption|vol" + std::to_string(i) + "|encrypted|aes\n";
+        return t;
+    };
+    CHECK(parse_state(answer(64)).rows.size() == 64);
+    const auto over = parse_state(answer(65));
+    CHECK(over.reason == "agent:row_cap");
+    CHECK(over.rows.empty());
+}
+
+TEST_CASE("protection parse: the bitlocker answers of this build carry no schema rows",
+          "[sync][protection][parse]") {
+    for (const char* text :
+         {"volume|C:|Fully Encrypted|100|XTS-AES 128|On\n", "volume|none|no_encrypted_volumes\n",
+          "vaultx|enabled\nvolume|Data Vol|APFS|Encrypted\n",
+          "error|permission_denied: administrator privilege required\n"}) {
+        const auto s = parse_state(text);
+        CHECK(s.level == "unavailable");
+        CHECK(s.reason == "agent:no_status_row");
+        CHECK(s.rows.empty());
+    }
+}
+
+TEST_CASE("protection parse: constrained and unsupported encryption answers are status-only",
+          "[sync][protection][parse]") {
+    const auto c = parse_state("status|state|constrained|wmi:denied\nencryption|C:|encrypted|aes\n");
+    CHECK(c.level == "constrained");
+    CHECK(c.reason == "wmi:denied");
+    CHECK(c.rows.empty());
+    const auto u = parse_state("status|state|unsupported|os:no_encryption\nencryption|C:|encrypted|aes\n");
+    CHECK(u.level == "unsupported");
+    CHECK(u.reason == "os:no_encryption");
+    CHECK(u.rows.empty());
+}
+
+// ── typed result precedence ─────────────────────────────────────────────────
+
+namespace {
+LocalDispatcher::Result answer(std::string text, YuzuResultStatus st, YuzuResultCompleteness c,
+                               std::string provenance = {}) {
+    LocalDispatcher::Result r;
+    r.captured = std::move(text);
+    r.result_status = st;
+    r.result_completeness = c;
+    r.result_provenance = std::move(provenance);
+    return r;
+}
+const std::string kGoodProducts = std::string(kProductsOk) + "av_product|A|active\n";
+ProtectionSection products_of(const LocalDispatcher::Result& r, bool loaded = true,
+                              bool enabled = true) {
+    return protection_section_of(loaded, enabled, r, "av_product", "products");
+}
+void expect(const ProtectionSection& s, std::string_view level, std::string_view reason,
+            bool rows = false) {
+    CHECK(s.level == level);
+    CHECK(s.reason == reason);
+    CHECK(s.rows.empty() == !rows);
+}
+} // namespace
+
+TEST_CASE("protection section: the rungs of the typed result, one case each",
+          "[sync][protection][typed]") {
+    const auto ok_full = answer(kGoodProducts, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL);
+    expect(products_of(ok_full, true, false), "disabled", "switched_off");
+    expect(products_of(ok_full, false, true), "unavailable", "agent:plugin_not_loaded");
+
+    auto rc = ok_full;
+    rc.rc = 3;
+    expect(products_of(rc), "unavailable", "agent:rc=3");
+    rc.rc = 1;
+    rc.captured = "unknown action: products";
+    expect(products_of(rc), "unavailable", "agent:action_absent");
+
+    auto cut = ok_full;
+    cut.truncated = true;
+    expect(products_of(cut), "unavailable", "agent:truncated");
+
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_UNAVAILABLE,
+                              YUZU_RESULT_COMPLETENESS_FULL, "wmi:down")),
+           "unavailable", "wmi:down");
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_PERMISSION_DENIED,
+                              YUZU_RESULT_COMPLETENESS_FULL, "host:denied")),
+           "permission_denied", "host:denied");
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_CONSTRAINED,
+                              YUZU_RESULT_COMPLETENESS_FULL, "host:limited")),
+           "constrained", "host:limited");
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "wsc:truncated")),
+           "constrained", "wsc:truncated");
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_PARTIAL)),
+           "constrained", "agent:partial");
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_UNDECLARED,
+                              YUZU_RESULT_COMPLETENESS_UNKNOWN)),
+           "unavailable", "agent:result_undeclared");
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_UNKNOWN)),
+           "unavailable", "agent:result_undeclared");
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_UNDECLARED,
+                              YUZU_RESULT_COMPLETENESS_FULL)),
+           "unavailable", "agent:result_undeclared");
+}
+
+TEST_CASE("protection section: only OK with FULL completeness reaches the rows",
+          "[sync][protection][typed]") {
+    const auto s = products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL));
+    expect(s, "ok", "", true);
+    CHECK(s.rows == Rows{{"A", "active"}});
+    // OK + FULL with an unsupported status row is unsupported; with no status row it is unavailable.
+    expect(products_of(answer("status|products|unsupported|os:none\n", YUZU_RESULT_STATUS_OK,
+                              YUZU_RESULT_COMPLETENESS_FULL)),
+           "unsupported", "os:none");
+    expect(products_of(answer("av|Zed AV|running\n", YUZU_RESULT_STATUS_OK,
+                              YUZU_RESULT_COMPLETENESS_FULL)),
+           "unavailable", "agent:no_status_row");
+}
+
+TEST_CASE("protection section: a typed result outranks a supported status row",
+          "[sync][protection][typed]") {
+    // PARTIAL with a `supported` row and valid rows: constrained, no rows.
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "x:y")),
+           "constrained", "x:y");
+    // CONSTRAINED with `supported`: constrained, no rows.
+    expect(products_of(answer(kGoodProducts, YUZU_RESULT_STATUS_CONSTRAINED,
+                              YUZU_RESULT_COMPLETENESS_FULL)),
+           "constrained", "");
+    // A failure outranks a typed OK + FULL.
+    auto failed = answer(kGoodProducts, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL);
+    failed.rc = 2;
+    expect(products_of(failed), "unavailable", "agent:rc=2");
+}
+
+TEST_CASE("protection section: a provenance outside the reason grammar is sanitised",
+          "[sync][protection][typed]") {
+    const auto s = products_of(answer("", YUZU_RESULT_STATUS_UNAVAILABLE,
+                                      YUZU_RESULT_COMPLETENESS_FULL, std::string("a b|c\x1f") + std::string(80, 'x')));
+    CHECK(protection_reason_ok(s.reason));
+}
+
+// ── the report blob ─────────────────────────────────────────────────────────
+
+namespace {
+ProtectionSection ok_section(Rows rows) {
+    ProtectionSection s;
+    s.level = "ok";
+    s.rows = std::move(rows);
+    return s;
+}
+ProtectionSection status_section(std::string level, std::string reason) {
+    ProtectionSection s;
+    s.level = std::move(level);
+    s.reason = std::move(reason);
+    return s;
+}
+// The report whose bytes the server's parser test pins: tests/unit/server/test_protection_ingestion.cpp.
+constexpr std::string_view kPinnedBlob =
+    "cfg\x1f" "schema\x1f" "1\x1e"
+    "st\x1f" "av_product\x1f" "ok\x1f" "-\x1e"
+    "av_product\x1f" "Acme Guard\x1f" "active\x1e"
+    "av_product\x1f" "Zed AV\x1f" "inactive\x1e"
+    "st\x1f" "av_status\x1f" "ok\x1f" "-\x1e"
+    "av_status\x1f" "enabled\x1f" "2026-12-01\x1e"
+    "st\x1f" "encryption\x1f" "constrained\x1f" "host:limited\x1e";
+} // namespace
+
+TEST_CASE("protection blob: the pinned byte literal", "[sync][protection][blob]") {
+    const std::array<ProtectionSection, 3> sections = {
+        ok_section({{"Zed AV", "inactive"}, {"Acme Guard", "active"}}),
+        ok_section({{"enabled", "2026-12-01"}}),
+        status_section("constrained", "host:limited")};
+    CHECK(render_protection_blob(sections) == kPinnedBlob);
+}
+
+TEST_CASE("protection blob: row order does not move the bytes", "[sync][protection][blob]") {
+    const std::array<ProtectionSection, 3> a = {
+        ok_section({{"B", "active"}, {"A", "active"}, {"C", "unknown"}}), ok_section({}),
+        ok_section({{"D:", "encrypted", "aes"}, {"C:", "not_encrypted", "aes"}})};
+    const std::array<ProtectionSection, 3> b = {
+        ok_section({{"C", "unknown"}, {"A", "active"}, {"B", "active"}}), ok_section({}),
+        ok_section({{"C:", "not_encrypted", "aes"}, {"D:", "encrypted", "aes"}})};
+    CHECK(render_protection_blob(a) == render_protection_blob(b));
+}
+
+TEST_CASE("protection blob: a status-only section carries no rows", "[sync][protection][blob]") {
+    ProtectionSection s = status_section("unavailable", "agent:rows_dropped=2");
+    s.rows = {{"A", "active"}}; // never reachable from the parser; the renderer still sends none
+    const std::array<ProtectionSection, 3> sections = {s, status_section("disabled", "switched_off"),
+                                                       status_section("unsupported", "")};
+    const std::string blob = render_protection_blob(sections);
+    CHECK(blob.find("av_product\x1f" "A") == std::string::npos);
+    CHECK(blob.find("st\x1f" "av_product\x1f" "unavailable\x1f" "agent:rows_dropped=2\x1e") !=
+          std::string::npos);
+    CHECK(blob.find("st\x1f" "encryption\x1f" "unsupported\x1f" "-\x1e") != std::string::npos);
+}
+
+TEST_CASE("protection blob: a reason outside the grammar is written inside it",
+          "[sync][protection][blob]") {
+    const std::string raw = std::string("a\x1f" "b\x1e" "c|d e\n\x01") + std::string(80, 'x');
+    const std::array<ProtectionSection, 3> sections = {
+        status_section("unavailable", raw), status_section("unavailable", ""),
+        status_section("unavailable", "")};
+    const std::string blob = render_protection_blob(sections);
+    const std::string head = "st\x1f" "av_product\x1f" "unavailable\x1f";
+    const auto at = blob.find(head);
+    REQUIRE(at != std::string::npos);
+    const auto from = at + head.size();
+    const auto reason = blob.substr(from, blob.find('\x1e', from) - from);
+    CHECK(protection_reason_ok(reason));
+    CHECK(reason.size() == 64);
+}
+
+TEST_CASE("protection blob: the worst case stays under the cap", "[sync][protection][blob]") {
+    Rows products;
+    for (int i = 0; i < 16; ++i)
+        products.push_back({std::string(127, 'a') + static_cast<char>('a' + i), "installed"});
+    Rows volumes;
+    for (int i = 0; i < 64; ++i)
+        volumes.push_back({std::string(63, 'v') + static_cast<char>('a' + i % 26), "not_encrypted",
+                           std::string(32, 'm')});
+    const std::array<ProtectionSection, 3> sections = {
+        ok_section(products), ok_section({{"unknown", "2026-12-01"}}), ok_section(volumes)};
+    const std::string blob = render_protection_blob(sections);
+    CHECK(blob.size() <= kProtectionWorstCaseBlobBytes);
+    CHECK(blob.size() * 10 <= kProtectionMaxBlobBytes * 8);
+}
+
+// ── collect() through fake plugin descriptors ───────────────────────────────
+
+namespace {
+// Scripted answer of one action: its captured text and typed result.
+struct Scripted {
+    std::string text;
+    YuzuResultStatus status{YUZU_RESULT_STATUS_OK};
+    YuzuResultCompleteness completeness{YUZU_RESULT_COMPLETENESS_FULL};
+    int rc{0};
+    std::string provenance;
+};
+std::map<std::string, Scripted> g_pa[2]; // 0 antivirus, 1 bitlocker, by action
+std::vector<std::string> g_pa_dispatched;
+
+template <int I>
+int pa_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam*, std::size_t) {
+    g_pa_dispatched.emplace_back(action);
+    const auto it = g_pa[I].find(action);
+    if (it == g_pa[I].end())
+        return 1;
+    yuzu_ctx_write_output(ctx, it->second.text.c_str());
+    yuzu_ctx_set_result_status(ctx, it->second.status, it->second.completeness,
+                               it->second.provenance.c_str());
+    return it->second.rc;
+}
+
+const char* const kAvActions[] = {"products", "status", nullptr};
+const char* const kBlActions[] = {"state", nullptr};
+#define YUZU_PA_FAKE(var, plugin_name, actions, idx)                                           \
+    const YuzuPluginDescriptor var = {YUZU_PLUGIN_ABI_VERSION, plugin_name, "1.0.0",          \
+                                      "test fake",             actions,     nullptr,           \
+                                      nullptr,                 pa_execute<idx>, nullptr}
+YUZU_PA_FAKE(kFakeAv, "antivirus", kAvActions, 0);
+YUZU_PA_FAKE(kFakeBl, "bitlocker", kBlActions, 1);
+#undef YUZU_PA_FAKE
+
+void reset_protection_fakes() {
+    g_pa[0].clear();
+    g_pa[1].clear();
+    g_pa_dispatched.clear();
+    g_pa[0]["products"] = {std::string(kProductsOk) + "av_product|Acme Guard|active\n"};
+    g_pa[0]["status"] = {std::string(kStatusOk) + "av_status|enabled|2026-12-01\n"};
+    g_pa[1]["state"] = {std::string(kStateOk) + "encryption|C:|encrypted|xts_aes_128\n"};
+}
+
+// A scripted bounded call: every limit it was handed, and a fixed outcome per call number.
+struct Calls {
+    std::vector<std::chrono::milliseconds> limits;
+    std::map<std::size_t, BoundedCallStatus> outcome; // call number (1-based) -> not Completed
+    CollectorRunner runner() {
+        return [this](std::chrono::milliseconds limit,
+                      std::function<LocalDispatcher::Result()> fn) -> CollectorCallResult {
+            limits.push_back(limit);
+            const auto it = outcome.find(limits.size());
+            if (it != outcome.end())
+                return {std::nullopt, it->second};
+            return {fn(), BoundedCallStatus::Completed};
+        };
+    }
+};
+
+struct Rig {
+    std::shared_ptr<CollectorWorkers> workers = std::make_shared<CollectorWorkers>();
+    std::shared_ptr<CollectorEnabledSet> enabled = std::make_shared<CollectorEnabledSet>();
+    Calls calls;
+    yuzu::agent::SyncSource source(ProtectionPlugins p = {&kFakeAv, &kFakeBl}) {
+        return make_protection_source(p, workers, enabled, calls.runner());
+    }
+};
+bool dispatched(const char* action) {
+    for (const auto& a : g_pa_dispatched)
+        if (a == action)
+            return true;
+    return false;
+}
+} // namespace
+
+TEST_CASE("protection collect: rows from all three actions reach the blob",
+          "[sync][protection][collect]") {
+    reset_protection_fakes();
+    Rig rig;
+    const auto got = rig.source().collect();
+    REQUIRE(got.has_value());
+    CHECK(got->first ==
+          "cfg\x1f" "schema\x1f" "1\x1e"
+          "st\x1f" "av_product\x1f" "ok\x1f" "-\x1e"
+          "av_product\x1f" "Acme Guard\x1f" "active\x1e"
+          "st\x1f" "av_status\x1f" "ok\x1f" "-\x1e"
+          "av_status\x1f" "enabled\x1f" "2026-12-01\x1e"
+          "st\x1f" "encryption\x1f" "ok\x1f" "-\x1e"
+          "encryption\x1f" "C:\x1f" "encrypted\x1f" "xts_aes_128\x1e");
+    CHECK(got->second == yuzu::agent::sha256_hex(got->first));
+    CHECK(rig.workers->outstanding() == 0);
+}
+
+TEST_CASE("protection collect: the runner is called three times, each with the action limit",
+          "[sync][protection][collect]") {
+    reset_protection_fakes();
+    Rig rig;
+    REQUIRE(rig.source().collect().has_value());
+    REQUIRE(rig.calls.limits.size() == 3);
+    for (const auto limit : rig.calls.limits)
+        CHECK(limit == std::chrono::milliseconds{kProtectionActionLimit});
+    CHECK(std::chrono::seconds{kProtectionActionLimit} == std::chrono::seconds{60});
+}
+
+TEST_CASE("protection collect: swapped descriptors dispatch nothing", "[sync][protection][collect]") {
+    reset_protection_fakes();
+    Rig rig;
+    const auto got = rig.source({&kFakeBl, &kFakeAv}).collect();
+    REQUIRE(got.has_value());
+    CHECK(g_pa_dispatched.empty());
+    CHECK(rig.calls.limits.empty());
+    CHECK(got->first.find("st\x1f" "av_product\x1f" "unavailable\x1f" "agent:plugin_not_loaded") !=
+          std::string::npos);
+    CHECK(got->first.find("st\x1f" "encryption\x1f" "unavailable\x1f" "agent:plugin_not_loaded") !=
+          std::string::npos);
+}
+
+TEST_CASE("protection collect: a missing plugin reports not loaded and the other still sends",
+          "[sync][protection][collect]") {
+    reset_protection_fakes();
+    Rig rig;
+    const auto got = rig.source({&kFakeAv, nullptr}).collect();
+    REQUIRE(got.has_value());
+    CHECK(got->first.find("av_product\x1f" "Acme Guard") != std::string::npos);
+    CHECK(got->first.find("st\x1f" "encryption\x1f" "unavailable\x1f" "agent:plugin_not_loaded") !=
+          std::string::npos);
+    CHECK_FALSE(dispatched("state"));
+}
+
+TEST_CASE("protection collect: both plugins missing send a status-only report",
+          "[sync][protection][collect]") {
+    reset_protection_fakes();
+    Rig rig;
+    const auto got = rig.source({nullptr, nullptr}).collect();
+    REQUIRE(got.has_value());
+    for (const char* section : {"av_product", "av_status", "encryption"})
+        CHECK(got->first.find(std::string("st\x1f") + section +
+                              "\x1f" "unavailable\x1f" "agent:plugin_not_loaded\x1e") !=
+              std::string::npos);
+    CHECK(rig.calls.limits.empty());
+}
+
+TEST_CASE("protection collect: a switched-off plugin is read as disabled and never dispatched",
+          "[sync][protection][collect]") {
+    reset_protection_fakes();
+    Rig rig;
+    rig.enabled->set({{"antivirus", false}});
+    const auto got = rig.source().collect();
+    REQUIRE(got.has_value());
+    CHECK(got->first.find("st\x1f" "av_product\x1f" "disabled\x1f" "switched_off\x1e") !=
+          std::string::npos);
+    CHECK(got->first.find("st\x1f" "av_status\x1f" "disabled\x1f" "switched_off\x1e") !=
+          std::string::npos);
+    CHECK(got->first.find("st\x1f" "encryption\x1f" "ok\x1f") != std::string::npos);
+    CHECK_FALSE(dispatched("products"));
+    CHECK_FALSE(dispatched("status"));
+    CHECK(dispatched("state"));
+    CHECK(rig.calls.limits.size() == 1);
+
+    reset_protection_fakes();
+    Rig rig2;
+    rig2.enabled->set({{"bitlocker", false}});
+    const auto got2 = rig2.source().collect();
+    REQUIRE(got2.has_value());
+    CHECK(got2->first.find("st\x1f" "encryption\x1f" "disabled\x1f" "switched_off\x1e") !=
+          std::string::npos);
+    CHECK_FALSE(dispatched("state"));
+    CHECK(rig2.calls.limits.size() == 2);
+}
+
+TEST_CASE("protection collect: a plugin that answers outside the schema gives a status-only section",
+          "[sync][protection][collect]") {
+    reset_protection_fakes();
+    g_pa[1]["state"] = {"volume|C:|Fully Encrypted|100|XTS-AES 128|On\n", YUZU_RESULT_STATUS_UNDECLARED,
+                        YUZU_RESULT_COMPLETENESS_UNKNOWN};
+    Rig rig;
+    const auto got = rig.source().collect();
+    REQUIRE(got.has_value());
+    CHECK(got->first.find("st\x1f" "encryption\x1f" "unavailable\x1f" "agent:result_undeclared\x1e") !=
+          std::string::npos);
+    CHECK(got->first.find("encryption\x1f" "C:") == std::string::npos);
+}
+
+// ── a call that does not answer skips the cycle ─────────────────────────────
+
+TEST_CASE("protection collect: an unanswered call skips the cycle and names the call",
+          "[sync][protection][skip]") {
+    struct Case {
+        std::size_t call;
+        BoundedCallStatus status;
+        const char* reason;
+    };
+    for (const auto& c : {Case{1, BoundedCallStatus::TimedOut, "antivirus.products:timed_out"},
+                          Case{2, BoundedCallStatus::Rejected, "antivirus.status:rejected"},
+                          Case{3, BoundedCallStatus::TimedOut, "bitlocker.state:timed_out"}}) {
+        CAPTURE(c.call);
+        reset_protection_fakes();
+        Rig rig;
+        rig.calls.outcome[c.call] = c.status;
+        auto src = rig.source();
+        CHECK_FALSE(src.collect().has_value());
+        CHECK(src.skip_reason() == c.reason);
+        CHECK(src.skip_backoff);
+        CHECK(rig.calls.limits.size() == c.call); // no later call was made
+        CHECK(rig.workers->outstanding() == 0);
+        // The next cycle starts clean.
+        rig.calls.outcome.clear();
+        REQUIRE(src.collect().has_value());
+        CHECK(src.skip_reason().empty());
+    }
+}
+
+TEST_CASE("protection collect: a plugin busy on another dispatch reads busy; the other plugin is free",
+          "[sync][protection][skip]") {
+    reset_protection_fakes();
+    Rig rig;
+    auto src = rig.source();
+    {
+        auto held = CollectorWorkers::admit(rig.workers, "antivirus");
+        REQUIRE(static_cast<bool>(held));
+        CHECK_FALSE(src.collect().has_value());
+        CHECK(src.skip_reason() == "antivirus.products:busy");
+        CHECK(rig.calls.limits.empty()); // refused before any worker was asked for
+        auto other = CollectorWorkers::admit(rig.workers, "bitlocker");
+        CHECK(static_cast<bool>(other)); // bitlocker's flag is its own
+    }
+    {
+        auto held = CollectorWorkers::admit(rig.workers, "bitlocker");
+        REQUIRE(static_cast<bool>(held));
+        CHECK_FALSE(src.collect().has_value());
+        CHECK(src.skip_reason() == "bitlocker.state:busy");
+        CHECK(dispatched("products"));
+        CHECK(dispatched("status"));
+    }
+    CHECK(src.collect().has_value());
+}
+
+TEST_CASE("protection collect: a plugin read that did not complete skips the cycle",
+          "[sync][protection][skip]") {
+    reset_protection_fakes();
+    g_pa[1]["state"].provenance = "bitlocker:deadline_exceeded";
+    g_pa[1]["state"].status = YUZU_RESULT_STATUS_CONSTRAINED;
+    g_pa[1]["state"].completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+    Rig rig;
+    auto src = rig.source();
+    CHECK_FALSE(src.collect().has_value());
+    CHECK(src.skip_reason() == "bitlocker.state:bounded");
+}
+
+TEST_CASE("protection collect: a plugin subprocess that hit its deadline skips the cycle",
+          "[sync][protection][skip]") {
+    for (const int plugin : {0, 1}) {
+        reset_protection_fakes();
+        const char* action = plugin == 0 ? "products" : "state";
+        g_pa[plugin][action].provenance = "subprocess_runner:deadline";
+        g_pa[plugin][action].status = YUZU_RESULT_STATUS_CONSTRAINED;
+        g_pa[plugin][action].completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        Rig rig;
+        auto src = rig.source();
+        CHECK_FALSE(src.collect().has_value());
+        CHECK(src.skip_reason() ==
+              std::string(plugin == 0 ? "antivirus.products" : "bitlocker.state") + ":bounded");
+    }
+}
+
+TEST_CASE("protection collect: the teardown barrier waits for a parked protection worker",
+          "[sync][protection][skip]") {
+    reset_protection_fakes();
+    Rig rig;
+    // A worker still inside the plugin holds its flag until it returns; the barrier counts it.
+    auto parked = CollectorWorkers::admit(rig.workers, "antivirus");
+    REQUIRE(static_cast<bool>(parked));
+    CHECK(rig.workers->outstanding() == 1);
+    CHECK_FALSE(yuzu::agent::drain_collector_workers(*rig.workers, std::chrono::milliseconds{0},
+                                                     [](std::size_t) {}));
+    parked = {};
+    CHECK(rig.workers->outstanding() == 0);
+    CHECK(yuzu::agent::drain_collector_workers(*rig.workers, std::chrono::milliseconds{0},
+                                               [](std::size_t) {}));
+}
+
+namespace {
+// A real SyncScheduler over the protection source, its sends and KV in memory.
+struct SchedRig {
+    Rig rig;
+    struct Rpc {
+        std::string hash;
+        std::string blob;
+    };
+    std::vector<Rpc> rpcs;
+    std::map<std::string, std::string> kv;
+    std::unique_ptr<SyncScheduler> sched;
+
+    explicit SchedRig(ProtectionPlugins plugins = {&kFakeAv, &kFakeBl}) {
+        reset_protection_fakes();
+        sched = std::make_unique<SyncScheduler>(
+            "agent-1",
+            [this](const std::string& k) {
+                const auto it = kv.find(k);
+                return it == kv.end() ? std::string{} : it->second;
+            },
+            [this](const std::string& k, const std::string& v) { kv[k] = v; },
+            [this](const std::vector<std::pair<std::string, std::string>>& hashes,
+                   const std::vector<std::pair<std::string, std::string>>& blobs)
+                -> std::optional<std::vector<std::string>> {
+                Rpc rpc;
+                for (const auto& [name, h] : hashes)
+                    if (name == "protection")
+                        rpc.hash = h;
+                for (const auto& [name, b] : blobs)
+                    if (name == "protection")
+                        rpc.blob = b;
+                rpcs.push_back(std::move(rpc));
+                return std::vector<std::string>{};
+            });
+        sched->add_source(rig.source(plugins));
+    }
+    std::string key(const char* field) const { return SyncScheduler::kv_key("protection", field); }
+    // A live agent wakes at least every kMaxTickSeconds.
+    std::int64_t walk(std::int64_t from, std::int64_t to, std::size_t want_rpcs) {
+        std::int64_t t = from;
+        while (t < to && rpcs.size() < want_rpcs) {
+            t = std::min(t + SyncScheduler::kMaxTickSeconds.count(), to);
+            sched->tick(t);
+        }
+        return t;
+    }
+};
+constexpr std::int64_t kStart = 1000;
+constexpr std::int64_t kTwoDays = 2 * 86400;
+} // namespace
+
+TEST_CASE("protection scheduler: a section that does not answer sends nothing and keeps the last hash",
+          "[sync][protection][skip]") {
+    SchedRig r;
+    r.sched->tick(kStart);
+    std::int64_t t = r.walk(kStart, kStart + kTwoDays, 1);
+    REQUIRE(r.rpcs.size() == 1);
+    REQUIRE_FALSE(r.rpcs[0].blob.empty());
+    const std::string h0 = r.rpcs[0].hash;
+    REQUIRE(r.kv.at(r.key("last_hash")) == h0);
+
+    // The next day's first call (the fourth in all) does not answer.
+    r.rig.calls.outcome[4] = BoundedCallStatus::TimedOut;
+    while (r.kv.at(r.key("skip_streak")) == "0" && t < kStart + 4 * 86400) {
+        t += SyncScheduler::kMaxTickSeconds.count();
+        r.sched->tick(t);
+    }
+    CHECK(r.rpcs.size() == 1);
+    CHECK(r.kv.at(r.key("last_hash")) == h0);
+    CHECK(r.kv.at(r.key("skip_streak")) == "1");
+    CHECK(r.kv.at(r.key("last_skip")) == "antivirus.products:timed_out");
+    // skip_backoff: the retry is one hour out, not a day.
+    CHECK(std::stoll(r.kv.at(r.key("next_fire"))) == t + SyncScheduler::kSkipRetryBase.count());
+}
+
+TEST_CASE("protection scheduler: a forced cycle records no skip on its own tick",
+          "[sync][protection][skip]") {
+    SchedRig r;
+    r.sched->tick(kStart);
+    std::int64_t t = r.walk(kStart, kStart + kTwoDays, 1);
+    REQUIRE(r.rpcs.size() == 1);
+
+    // The forced attempt is call 4 and the scheduled attempt after it is call 5; neither answers.
+    r.rig.calls.outcome[4] = BoundedCallStatus::TimedOut;
+    r.rig.calls.outcome[5] = BoundedCallStatus::TimedOut;
+    REQUIRE_FALSE(r.sched->request_now("protection", std::chrono::seconds{0}).empty());
+    t += 60;
+    r.sched->tick(t);
+    CHECK(r.rig.calls.limits.size() == 4);
+    CHECK(r.rpcs.size() == 1);
+    CHECK(r.kv.at(r.key("skip_streak")) == "0"); // no skip recorded by the forced pass
+    t += SyncScheduler::kMinTickSeconds.count();
+    r.sched->tick(t);
+    CHECK(r.rig.calls.limits.size() == 5);
+    CHECK(r.rpcs.size() == 1);
+    CHECK(r.kv.at(r.key("skip_streak")) == "1");
+    CHECK(r.kv.at(r.key("last_skip")) == "antivirus.products:timed_out");
+}
+
+TEST_CASE("protection scheduler: a host with neither plugin sends its status-only report and records no skip",
+          "[sync][protection][skip]") {
+    SchedRig r({nullptr, nullptr});
+    r.sched->tick(kStart);
+    r.walk(kStart, kStart + kTwoDays, 1);
+    REQUIRE(r.rpcs.size() == 1);
+    for (const char* section : {"av_product", "av_status", "encryption"})
+        CHECK(r.rpcs[0].blob.find(std::string("st\x1f") + section +
+                                  "\x1f" "unavailable\x1f" "agent:plugin_not_loaded\x1e") !=
+              std::string::npos);
+    CHECK(r.kv.at(r.key("last_hash")) == r.rpcs[0].hash);
+    CHECK(r.kv.at(r.key("skip_streak")) == "0");
+    CHECK(r.kv.at(r.key("last_skip")).empty());
+    CHECK(r.rig.calls.limits.empty());
+}

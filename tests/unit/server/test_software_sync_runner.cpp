@@ -188,6 +188,23 @@ TEST_CASE("sync runner: audit is stored before the execution record and the send
     CHECK(rig.targeted == std::vector<std::size_t>{3});
 }
 
+TEST_CASE("sync runner: a run names its source to the dispatch and answers with it",
+          "[server][software_sync][runner]") {
+    Rig rig;
+    rig.live(1);
+    ss::Runner runner(rig.env());
+    auto sel = device("d0");
+    const auto base = runner.run(session_of("alice"), sel, rig.audit());
+    REQUIRE(base.status == ss::Status::Accepted);
+    CHECK(rig.last_run.source == "installed_software");
+    CHECK(base.summary["source"] == "installed_software");
+    sel.source = "protection";
+    const auto out = runner.run(session_of("alice"), sel, rig.audit());
+    REQUIRE(out.status == ss::Status::Accepted);
+    CHECK(rig.last_run.source == "protection");
+    CHECK(out.summary["source"] == "protection");
+}
+
 TEST_CASE("sync runner: the record is told which selected devices were skipped and how they were "
           "chosen",
           "[server][software_sync][runner][coverage]") {
