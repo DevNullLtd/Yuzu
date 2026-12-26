@@ -152,9 +152,8 @@ struct CheckedCommandResult {
     // (signaled, killed at the deadline/cancel).
     int exit_code = -1;
     // Human-readable reason the capture was not usable (is_usable_capture's
-    // negative case, via capture_failure_detail) -- empty iff `ok`. Lets a
-    // caller fold the runner's own diagnosis into its `not_available|<...>`
-    // row instead of a bare "read failed" that drops the "why".
+    // negative case, via capture_failure_detail) -- empty iff `ok`. The WARN
+    // line of a failed call carries it.
     std::string failure_detail;
     // How the runner ended the child (exited, never started, signalled, cut at the
     // deadline): `delete` tells a command that ran from one that may have run.
