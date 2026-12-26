@@ -10,11 +10,10 @@
 /// stored variables decode, the wire key of the NEXT generation derives, and the request renders
 /// and prepares with `https` and the connection's host and port. The connection's pause flag is
 /// reported, not refused. For these steps the order is the sender's, with three differences. The
-/// payload check is the preview's own and comes first: the sender has no such step (a request with
-/// no variables ends there as a render fault). The sender refuses a wire key that does not derive
-/// before it refuses variables that do not decode, the preview the other way round, so a request
-/// that fails both is refused with a different name. And the preview refuses a generation that
-/// cannot be raised, which the sender has no step for.
+/// payload check is the preview's own and comes first: the sender has no such step. The sender
+/// refuses a wire key that does not derive before it refuses variables that do not decode, the
+/// preview the other way round, so a request that fails both is refused with a different name. And
+/// the preview refuses a generation that cannot be raised, which the sender has no step for.
 ///
 /// The sender runs more before a send, and the preview does not: the submitter's
 /// re-authorisation (a federated or no-longer-permitted submitter, an authority that cannot be
@@ -61,8 +60,8 @@ namespace yuzu::server::outbound {
 /// The first field of every preview token: the token's version and domain.
 inline constexpr std::string_view kPreviewTokenDomain = "yuzu-outbound-preview-v1";
 
-/// The length of a preview token, in hex digits. The one place the length is spelled: the token
-/// builder, the service and the routes all use it.
+/// The one constant in code for the length of a preview token, in hex digits: the token builder,
+/// the service and the routes all use it.
 inline constexpr std::size_t kPreviewTokenBytes = 32;
 
 /// True for text with the shape of a preview token: exactly kPreviewTokenBytes lower-case hex

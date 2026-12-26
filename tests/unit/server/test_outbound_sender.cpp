@@ -662,7 +662,7 @@ TEST_CASE("sender and preview: each refusal of the preview is the refusal the se
          SendRefusal::PackChanged},
         {"connection fails the write-time rules",
          [](Rig& r) { r.backend.conn->spec.host = "10.0.0.1"; }, SendRefusal::ConnectionInvalid},
-        {"variables that do not decode",
+        {"a required variable missing",
          [](Rig& r) { r.backend.queue[0].variables = std::string{}; }, SendRefusal::RenderFault},
     };
     for (const auto& row : rows) {

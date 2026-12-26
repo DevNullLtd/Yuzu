@@ -515,9 +515,9 @@ constexpr const char* kPreviewOutputSchema =
 /// request in another state or at another attempt, an unconfirmed duplicate risk) is invalid params
 /// with no hint: the caller must read the request and decide again. Only a store or audit fault
 /// carries the fixed wait, because nothing was changed and the same call can be repeated. An
-/// unknown outcome (the commit of a matched change is not confirmed) is an internal error with no
-/// hint: waiting does not help, the caller must first read the request to see whether the change
-/// was made.
+/// unknown outcome (the commit of a matched change is not confirmed) is an internal error whose
+/// retry_after_ms is null: waiting does not help, the caller must first read the request to see
+/// whether the change was made.
 void refuse_resolution(const ToolCallContext& ctx, const outbound::ResolutionFailure& failure) {
     const auto refusal = outbound::resolution_refusal_of(failure.error);
     const std::string reason{refusal.reason};
@@ -924,7 +924,8 @@ constexpr ToolRecord kToolRecords[] = {
      "no retry hint (the state names the remedy); a store or audit fault changed nothing and "
      "carries retry_after_ms 5000; outcome_unknown (the change was sent but its commit is not "
      "confirmed, so it is not known whether the request was cancelled) is an internal error with "
-     "no retry hint: read the request, whose state, reason and generation show whether it was, "
+     "retry_after_ms null: read the request, whose state, reason and generation show whether it "
+     "was, "
      "and the same call can then be made again. Requires OutboundRequest:Write.",
      kCancelInputSchema, kResolutionOutputSchema, "OutboundRequest", "Write",
      ServiceScopeClass::denied, ToolEffect::Destructive, true, "Cancel outbound request",
@@ -959,7 +960,8 @@ constexpr ToolRecord kToolRecords[] = {
      "invalid params with no retry hint (read the request and "
      "decide again); a store or audit fault changed nothing and carries retry_after_ms 5000; "
      "outcome_unknown (the change was sent but its commit is not confirmed, so it is not known "
-     "whether the change was made) is an internal error with no retry hint: read the request, "
+     "whether the change was made) is an internal error with retry_after_ms null: read the "
+     "request, "
      "whose state, reason and generation show whether it was, and the same call can then be "
      "made again. Requires OutboundRequest:Write.",
      kResolveInputSchema, kResolutionOutputSchema, "OutboundRequest", "Write",
@@ -1028,7 +1030,7 @@ constexpr ToolRecord kToolRecords[] = {
      "no retry hint (read the request and its preview, then decide again); a store or audit "
      "fault changed nothing and carries retry_after_ms 5000; outcome_unknown (the change was "
      "sent but its commit is not confirmed, so it is not known whether the replay was made) is "
-     "an internal error with no retry hint: read the request, whose state, reason and "
+     "an internal error with retry_after_ms null: read the request, whose state, reason and "
      "generation show whether it was, and the same call can then be made again. Requires "
      "OutboundRequest:Write.",
      kReplayInputSchema, kResolutionOutputSchema, "OutboundRequest", "Write",

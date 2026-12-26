@@ -1295,8 +1295,9 @@ TEST_CASE("request store[pg]: a replayed keyed head that is not sent before its 
     CHECK(*blocked(follower) == head);
 
     // Its lifetime passes without a send: the expiry ends it, as unsent, and no attempt is made.
-    f.sql("UPDATE outbound_request_store.request SET expires_at = now() - interval '1 second' "
-          "WHERE id = '" +
+    // (The lifetime must stay later than the creation time, so the creation time moves back too.)
+    f.sql("UPDATE outbound_request_store.request SET expires_at = now() - interval '1 second', "
+          "created_at = now() - interval '1 hour' WHERE id = '" +
           head + "'");
     const auto expired = f.store->expire_due(10);
     REQUIRE(expired.has_value());
