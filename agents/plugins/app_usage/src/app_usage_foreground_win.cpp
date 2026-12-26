@@ -47,8 +47,10 @@
 #include <win_str.hpp> // yuzu::win::from_wide (agents/shared)
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstddef>
 #include <string>
 
 namespace yuzu::app_usage {
@@ -71,12 +73,20 @@ std::int64_t wall_ms() noexcept {
         .count();
 }
 
-/// What the hook callbacks leave for the loop: when the first foreground event since the loop last
-/// looked arrived. Reached through a thread-local pointer, because an out-of-context callback runs
-/// on the thread that installed its hook.
+/// What the hook callbacks leave for the loop: each foreground event since the loop last looked, with
+/// the moment it arrived and the window it named (null for a desktop switch, which names none), so a
+/// burst of changes is credited change by change and not to the window in front when the loop woke.
+/// Reached through a thread-local pointer, because an out-of-context callback runs on the thread
+/// that installed its hook.
 struct Pending {
-    bool any{false};
-    std::uint64_t first_ms{0};
+    struct Event {
+        std::uint64_t ms{0};
+        HWND window{nullptr};
+    };
+    static constexpr std::size_t kMax = 16;
+    std::array<Event, kMax> events{};
+    std::size_t count{0};
+    // ponytail: past kMax events in one pass the newest replaces the last slot; raise kMax if bursts that long are real.
 };
 thread_local Pending* t_pending = nullptr;
 
@@ -88,13 +98,13 @@ struct PendingScope {
     PendingScope& operator=(const PendingScope&) = delete;
 };
 
-// Allocates nothing and cannot throw: one stamp, once per batch.
-void CALLBACK on_foreground_event(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) noexcept {
+// Allocates nothing and cannot throw: one stamp and one window per event.
+void CALLBACK on_foreground_event(HWINEVENTHOOK, DWORD, HWND window, LONG, LONG, DWORD, DWORD) noexcept {
     Pending* const pending = t_pending;
-    if (pending == nullptr || pending->any)
+    if (pending == nullptr)
         return;
-    pending->any = true;
-    pending->first_ms = unbiased_ms();
+    const std::size_t slot = pending->count < Pending::kMax ? pending->count++ : Pending::kMax - 1;
+    pending->events[slot] = {unbiased_ms(), window};
 }
 
 /// One installed WinEvent hook, unhooked on every path out.
@@ -187,16 +197,32 @@ BOOL CALLBACK find_child(HWND window, LPARAM param) noexcept {
     return FALSE;
 }
 
-/// What the foreground is, read once.
-fg::ForegroundFacts read_facts() {
+/// The name of a desktop ("Default", "Winlogon"), or empty when it cannot be read: an unreadable name
+/// never matches, so the answer is "not ours".
+std::wstring desktop_name(HDESK desktop) {
+    if (desktop == nullptr)
+        return {};
+    wchar_t name[256]{};
+    DWORD needed = 0;
+    if (!::GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &needed))
+        return {};
+    return name;
+}
+
+/// What the foreground is, read once. `named` is the window an event named; null reads the window in
+/// front now.
+fg::ForegroundFacts read_facts(HWND named) {
     fg::ForegroundFacts facts;
-    // Opening the input desktop fails when it is not this session's own (the lock screen, a UAC prompt).
+    // The input desktop is this session's own only when it can be opened AND is the desktop this thread
+    // runs on: opening fails for the lock screen or a UAC prompt, and an open that succeeds anyway
+    // (a helper with more rights than a user's) must still name the same desktop.
     const DesktopGuard input{::OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS)};
-    if (input.h == nullptr) {
+    const std::wstring input_name = desktop_name(input.h);
+    if (input_name.empty() || input_name != desktop_name(::GetThreadDesktop(::GetCurrentThreadId()))) {
         facts.input_desktop_ours = false;
         return facts;
     }
-    const HWND window = ::GetForegroundWindow();
+    const HWND window = named != nullptr ? named : ::GetForegroundWindow();
     if (window == nullptr)
         return facts;
     facts.has_window = true;
@@ -250,13 +276,14 @@ int collect(YuzuStreamContext* stream) {
 
     // The hooks are in place before the first read, so a change after it is not missed.
     fg::Timeline timeline;
-    timeline.change(started, fg::classify(read_facts()));
+    timeline.change(started, fg::classify(read_facts(nullptr)));
     for (;;) {
         pump_messages();
-        if (pending.any) {
-            const std::uint64_t at = pending.first_ms;
-            pending = Pending{};
-            timeline.change(at, fg::classify(read_facts()));
+        if (pending.count != 0) {
+            const Pending taken = pending;
+            pending.count = 0;
+            for (std::size_t i = 0; i < taken.count; ++i)
+                timeline.change(taken.events[i].ms, fg::classify(read_facts(taken.events[i].window)));
         }
         const std::uint64_t now = unbiased_ms();
         const std::uint64_t wall_left = fg::time_left_ms(expires_at, wall_ms());
