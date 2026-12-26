@@ -70,9 +70,6 @@
 #include <windows.h>
 #include <win_placeholder_view.hpp>  // the walk shows cloud files as they are, for the thread, for one slice
 #include <win_thread_error_mode.hpp> // and answers no error dialog
-#else
-#include <filesystem>
-#include <fstream>
 #endif
 
 #ifdef __APPLE__
@@ -84,12 +81,9 @@
 // including them inside `namespace { ... }` would nest `yuzu::macos`/
 // `yuzu::agent` under `(anonymous namespace)::yuzu`, shadowing the global
 // `::yuzu` namespace (from <yuzu/plugin.hpp> above) for every unqualified
-// `yuzu::` lookup in this file -- e.g. `yuzu::TempFile` below would then
-// fail to resolve, since the nested `(anonymous namespace)::yuzu` has no
-// TempFile member.
+// `yuzu::` lookup in this file.
 #include <sys/stat.h>
 #include <unistd.h>
-#include <yuzu/agent/keychain_read.hpp>     // yuzu::agent::read_keychain_bounded -- agent-core bounded SecItem seam (#3246, #2318a)
 #include <yuzu/agent/passwd_lookup.hpp>    // bounded passwd resolution -- replaces the shell's `~username` expansion (#3406)
 #include <macos_console_user.hpp>          // shared console-user + store/keychain mapping (#2277)
 #include <macos_dataless_off.hpp>          // the walk never downloads a dataless file: off for the thread, for one slice
@@ -97,13 +91,6 @@
 #endif
 
 // NOTE: the Linux leg includes no subprocess header: every spawn site in this file is inside the __APPLE__ region.
-
-// yuzu::cert_x509 -- in-process libcrypto PEM/DER parsing (WP-B). Backs the Linux PEM-file read
-// entirely and the macOS System.keychain/SystemRootCertificates.keychain SecItem read's DER decode; the macOS
-// login-keychain path stays on the PEM-block parse in certificates_macos_parsers.hpp / parse_pem_block_macos
-// below, untouched. The `discover` action decodes with decode_x509 on EVERY OS, so the header is included on
-// every OS (the Windows leg links libcrypto for it).
-#include "cert_x509.hpp"
 
 // The `discover` action (ADR-3010): its driver and the one device load reading that answers `busy`. Every OS
 // builds it (the Windows leg links libcrypto for the same extractor).
@@ -132,162 +119,14 @@ using namespace yuzu::certificates_macos;
 
 namespace {
 
-// ── Input validation ────────────────────────────────────────────────────────
-// is_valid_thumbprint / expires_within_days moved to certificates_macos_parsers.hpp.
-//
-// is_safe_path() (a shell-metacharacter allowlist guarding the filename this
-// file used to interpolate into an `openssl x509 -in "<path>"` command
-// line) and run_command() (the popen-or-bounded-subprocess wrapper that ran
-// that command) are DELETED as of WP-B: cert_x509.hpp's in-process
-// libcrypto parse and native std::ifstream file I/O (see
-// read_linux_cert_record() below) never build a shell command line from a
-// filesystem path, so there is nothing left for either to guard.
-
-// ── Certificate record ───────────────────────────────────────────────────────
-
-struct CertRecord {
-    std::string subject;
-    std::string issuer;
-    std::string thumbprint;
-    std::string not_before;
-    std::string not_after;
-    std::string serial;
-    std::string store;
-    std::string key_usage;
-
-    std::string to_row() const {
-        // subject/issuer/serial/key_usage come from parsed certificate data
-        // (subject/issuer are attacker-influenced DN text on any store
-        // that can hold a self-signed or otherwise untrusted leaf cert;
-        // serial/key_usage are wrapped too for defense-in-depth even
-        // though they are openssl-derived hex/enum text) -- escaped via
-        // safe_output_field so a hostile '|' or embedded CR/LF can never
-        // inject an extra column or row into this pipe-delimited output
-        // (BR-07). thumbprint/not_before/not_after/store are excluded:
-        // thumbprint is hex-validated (is_valid_thumbprint) or one of this
-        // file's own literal sentinels ("(unknown)"/"(skipped)" -- both
-        // parenthesised ASCII, no '|' or CR/LF), the dates are produced
-        // entirely by this
-        // file's own date formatting, and store is always one of this
-        // plugin's own fixed literal labels -- none of the four can carry
-        // attacker-controlled bytes.
-        return std::format("{}|{}|{}|{}|{}|{}|{}|{}", yuzu::util::safe_output_field(subject),
-                           yuzu::util::safe_output_field(issuer), thumbprint, not_before,
-                           not_after, yuzu::util::safe_output_field(serial), store,
-                           yuzu::util::safe_output_field(key_usage));
-    }
-};
-
-/// Report a partial certificate read through the ABI4 typed result seam
-/// (`yuzu_ctx_set_result_status`, sdk/include/yuzu/plugin.hpp) in addition to
-/// the operator-visible `not_available|<reason>` row the caller writes.
-///
-/// The sentinel row alone is only OPERATOR-visible: a consumer reading the
-/// command's RESULT METADATA rather than scraping rows would otherwise see an
-/// inventory that is missing a whole keychain (or a whole certificate file)
-/// presented with the default UNDECLARED status, from which the agent derives
-/// a coarse success. Every degraded read here is therefore CONSTRAINED +
-/// PARTIAL, with `provenance` naming the half that failed so the two halves
-/// of a hybrid macOS read stay distinguishable ("login-keychain" is the
-/// spec-named value for the login-keychain subprocess half).
-///
-/// Idempotent by construction: the seam records the last call for the
-/// currently-executing command, and every call here reports the same
-/// CONSTRAINED/PARTIAL pair, so a read that degrades in two places reports
-/// degraded once with the last-named provenance rather than escalating.
-///
-/// Also logs at WARN: the ABI4 seam alone is invisible to log/alert-based
-/// monitoring (governance Gate 6 sre finding) -- the sibling subprocess
-/// degradation sites in this file (run_bounded_checked/parse_pem_block_macos)
-/// already spdlog::warn on their own failures, and the SecItem/libcrypto
-/// in-process read paths this PR added had no equivalent, silently invisible
-/// to anything watching the agent log rather than result-status metadata.
-/// `reason` is the operator-facing detail, when there is one distinct from the
-/// provenance tag. The tag alone is not diagnosable: every console-user
-/// degradation shares the `login-keychain` provenance, so a timed-out directory
-/// lookup, an unresolvable account and a failed `stat` all logged the SAME
-/// line. That is the one case where the agent log has to distinguish them --
-/// the result row reaches the operator, but an on-call engineer reading only
-/// the log needs to know a wedged Directory Service is the cause.
-///
-/// Defined outside every platform guard: the Windows CryptoAPI store-open
-/// path (enumerate_store) needs it too, so it can no longer live only under
-/// `#if defined(__linux__) || defined(__APPLE__)`.
-void mark_result_partial(yuzu::CommandContext& ctx, std::string_view provenance,
-                         std::string_view reason = {}) {
-    if (reason.empty())
-        spdlog::warn("certificates: degraded read ({})", provenance);
-    else
-        spdlog::warn("certificates: degraded read ({}): {}", provenance, reason);
-    ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                          provenance);
-}
-
-#if defined(__linux__) || defined(__APPLE__)
-// Adopt a cert_x509::CertFields (the pure libcrypto parse result)
-// into this file's own CertRecord shape, setting `store` from the caller --
-// cert_x509.hpp never knows which keychain/directory a certificate
-// came from, only the plugin's platform-specific read sites do. Shared by
-// the Linux PEM-file path (read_linux_cert_record) and the macOS SecItem
-// System/root path (list/details_cert_macos) so both adopt CertFields into
-// CertRecord identically.
-CertRecord to_cert_record(const yuzu::cert_x509::CertFields& fields, std::string store) {
-    CertRecord rec;
-    rec.store = std::move(store);
-    rec.subject = fields.subject;
-    rec.issuer = fields.issuer;
-    rec.not_before = fields.not_before;
-    rec.not_after = fields.not_after;
-    rec.serial = fields.serial;
-    rec.thumbprint = fields.thumbprint;
-    rec.key_usage = fields.key_usage;
-    return rec;
-}
-#endif
-
-// ── Expiry filtering helper ──────────────────────────────────────────────────
-// expires_within_days moved to certificates_macos_parsers.hpp (shared with the
-// unit test and used by the Windows/Linux paths below too).
-
-
 // ── macOS implementation ─────────────────────────────────────────────────────
 
 #ifdef __APPLE__
 
-/**
- * Parse individual PEM certificates from the output of
- * `security find-certificate -a -p <keychain>`.
- * Returns the PEM blocks as separate strings.
- */
-std::vector<std::string> split_pem_blocks(const std::string& pem_stream) {
-    std::vector<std::string> blocks;
-    const std::string begin_marker = "-----BEGIN CERTIFICATE-----";
-    const std::string end_marker = "-----END CERTIFICATE-----";
-
-    size_t pos = 0;
-    while (pos < pem_stream.size()) {
-        auto start = pem_stream.find(begin_marker, pos);
-        if (start == std::string::npos)
-            break;
-        auto end = pem_stream.find(end_marker, start);
-        if (end == std::string::npos)
-            break;
-        end += end_marker.size();
-        blocks.push_back(pem_stream.substr(start, end - start));
-        pos = end;
-    }
-    return blocks;
-}
-
 // ── Bounded-execution bounds (BR-03) ────────────────────────────────────────
 //
-// Mirrors installed_apps_plugin.cpp's kEnrichmentBudget/kMaxEnrichedApps
-// pattern: a per-call deadline alone does not bound a WHOLE action against
-// a pathological keychain with many thousands of entries, so every
-// action-level entry point (list/details/the delete verify step) also
-// computes a wall-clock budget shared across everything IT does, and caps
-// how many certificates it will parse out of any single keychain.
-constexpr std::chrono::milliseconds kCertParseDeadline{5000};     // one openssl parse of one PEM block (local temp file -- no network)
+// Each call below takes its own deadline, clamped to what is left of the action's budget.
+constexpr std::chrono::milliseconds kCertParseDeadline{5000};     // one `stat` of the console device (local -- no network)
 // The console user's passwd lookup. Deliberately its OWN constant rather than
 // borrowing kCertParseDeadline: that one is documented "no network", whereas
 // this budget covers a Directory Services round trip that on a domain-joined
@@ -295,39 +134,20 @@ constexpr std::chrono::milliseconds kCertParseDeadline{5000};     // one openssl
 // are tuned against different failure modes and must move independently -- a
 // WAN-latent AD lookup is the case that would justify raising THIS one.
 constexpr std::chrono::milliseconds kPasswdLookupDeadline{5000};
-constexpr std::chrono::milliseconds kKeychainReadDeadline{15000}; // one `security find-certificate` keychain read (incl. the login-keychain launchctl/sudo hop)
-// One bounded, in-process SecItem keychain read of System.keychain or
-// SystemRootCertificates.keychain (agents/core/include/yuzu/agent/
-// keychain_read.hpp's read_keychain_bounded). Its own constant rather than
-// reusing kKeychainReadDeadline: that one bounds a CHILD PROCESS the runner
-// can SIGKILL at the deadline, whereas this bounds a detached in-process
-// thread against a wedged securityd that can only be ABANDONED, never
-// killed -- a wall-clock-equal but mechanically different bound, and the
-// two must be able to move independently. Costs a process-global
-// bounded_call slot (see keychain_read.hpp's own comment on the ceiling).
-constexpr std::chrono::milliseconds kSecItemReadDeadline{15000};
-constexpr std::chrono::seconds kCertActionBudget{60};             // whole list/details/delete-verify action, across every keychain it reads
-constexpr std::size_t kMaxCertsPerKeychain = 2000;                // per-keychain parsed-certificate cap
+constexpr std::chrono::milliseconds kKeychainReadDeadline{15000}; // one `security` call on a keychain (incl. the login-keychain launchctl/sudo hop)
 
 /**
  * Run `argv` through the bounded subprocess runner and reduce it to the
- * {output, ok, exit_code} shape the macOS cert-reading call sites below
- * were already written against (pre-#2273 they called a popen-backed
- * run_command_checked() with this exact shape) -- so replacing the
- * transport only touches the two lines that build the call, never the
- * surrounding read/verify logic. `ok` requires a CLEAN, COMPLETE capture:
- * the process actually ran, was not killed at its deadline, was not cut
- * off by the runner's internal capture cap, and exited 0 -- the same bar
- * the old ferror()-based `capture_complete` check enforced, now expressed
- * via SubprocessResult's own timed_out/output_truncated fields (BR-03's
- * "honest sentinel on truncation/timeout").
+ * {output, ok, exit_code} shape the macOS call sites below read. `ok`
+ * requires a CLEAN, COMPLETE capture: the process actually ran, was not
+ * killed at its deadline, was not cut off by the runner's internal capture
+ * cap, and exited 0 (BR-03's "honest sentinel on truncation/timeout").
  */
 struct CheckedCommandResult {
     std::string output;
     bool ok = false;
-    // Populated whenever the child was spawned, independent of `ok` --
-    // delete_cert_macos() reads this directly (not `ok`) to decide whether
-    // its post-delete re-enumeration is warranted; see its own comment.
+    // Populated whenever the child was spawned, independent of `ok`: the
+    // `delete` answer reads this directly (not `ok`).
     // -1 when the child could not be spawned or did not exit normally
     // (signaled, killed at the deadline/cancel).
     int exit_code = -1;
@@ -410,157 +230,6 @@ std::optional<CheckedCommandResult> injected_login_keychain_read_failure() {
     injected.ok = false;
     injected.failure_detail = std::string(override_detail).substr(0, 200);
     return injected;
-}
-
-// ── System/root keychain read: bounded SecItem via agent-core (#3246, #2318a) ──
-//
-// System.keychain and SystemRootCertificates.keychain ONLY -- the login
-// keychain stays on the `security find-certificate` subprocess path via
-// build_login_keychain_read_argv() below (rung-2 pre-split argv since
-// #3406, registered as sink `certificates/list_certs_macos#1` +
-// `certificates/details_cert_macos#1` in docs/agent-spawn-sink-manifest.md).
-// The actual bounded SecItem query and its bounded-call wrapping live in
-// agent-core (yuzu::agent::read_keychain_bounded,
-// agents/core/include/yuzu/agent/keychain_read.hpp), not here: bounding a
-// synchronous Security-framework call against a wedged securityd needs
-// bounded_call's detached-thread-plus-abandon pattern, and a plugin
-// .dylib/.so can be dlclose()'d while that detached thread is still
-// executing inside it -- see that header's own comment for the full
-// argument, which mirrors passwd_lookup.hpp's identical constraint.
-
-struct SecItemKeychainResult {
-    std::vector<yuzu::cert_x509::CertFields> certs;
-    yuzu::agent::KeychainReadStatus status = yuzu::agent::KeychainReadStatus::OpenFailed;
-};
-
-static_assert(kMaxCertsPerKeychain == yuzu::agent::kMaxKeychainReadCerts);
-
-/**
- * Adapt agent-core's bounded raw-DER read into this file's own CertFields
- * shape (to_cert_record/expires_within_days downstream expect
- * cert_x509::CertFields, not raw DER bytes). `budget` is the
- * caller's clamp_to_action_budget(action_deadline, kSecItemReadDeadline)
- * result -- this function never computes its own deadline.
- *
- * A DER blob Security.framework accepted but libcrypto's parse_der_cert
- * rejects downgrades an otherwise-Completed read to Truncated: the read
- * itself finished, but the result is no longer exhaustive (mirrors the
- * per-item conversion-failure fold the previous in-plugin implementation
- * performed at this same seam).
- */
-SecItemKeychainResult read_keychain_secitem(const std::string& keychain_path,
-                                            std::chrono::milliseconds budget) {
-    auto raw = yuzu::agent::read_keychain_bounded(keychain_path, budget);
-    SecItemKeychainResult out;
-    out.status = raw.status;
-    for (const auto& der : raw.certs_der) {
-        auto parsed = yuzu::cert_x509::parse_der_cert(
-            std::span<const unsigned char>(der.data(), der.size()));
-        if (parsed) {
-            out.certs.push_back(std::move(*parsed));
-        } else if (out.status == yuzu::agent::KeychainReadStatus::Completed) {
-            out.status = yuzu::agent::KeychainReadStatus::Truncated;
-        }
-    }
-    return out;
-}
-
-// clamp_to_action_budget, parse_openssl_native_date and strip_leading_blank
-// moved to certificates_macos_parsers.hpp (shared with the unit test).
-
-// `deadline` is the CALLER's already-clamped budget for this one openssl
-// call (see clamp_to_action_budget) -- never the raw kCertParseDeadline
-// constant directly, so a whole-action budget nearing exhaustion (BR-03/
-// FP-CERTS-03) is honoured even for a single PEM block's parse.
-CertRecord parse_pem_block_macos(const std::string& pem_block, const std::string& store_name,
-                                 std::chrono::milliseconds deadline) {
-    CertRecord rec;
-    rec.store = store_name;
-    rec.subject = "(unknown)";
-    rec.issuer = "(unknown)";
-    rec.not_before = "(unknown)";
-    rec.not_after = "(unknown)";
-    rec.serial = "(unknown)";
-    rec.thumbprint = "(unknown)";
-    rec.key_usage = "(none)";
-
-    // Write PEM to a temp file to avoid shell injection via echo (PEM
-    // content from the keychain could contain single quotes that break an
-    // echo '...' pattern). yuzu::TempFile (mkstemps/O_EXCL, mode 0600) gives
-    // each call its own unique, exclusively-created path -- a fixed shared
-    // name would collide when two calls run concurrently.
-    auto tmp_file_result = yuzu::TempFile::create("yuzu-cert-", ".pem");
-    if (!tmp_file_result) {
-        rec.subject = "(temp file error)";
-        return rec;
-    }
-    auto tmp_file = std::move(*tmp_file_result);
-    {
-        std::ofstream tmp(tmp_file.path(), std::ios::trunc);
-        if (!tmp) {
-            rec.subject = "(temp file error)";
-            return rec;
-        }
-        tmp << pem_block;
-    }
-
-    // ONE bounded subprocess call for every field (was up to 7 separate
-    // popen-based calls). LibreSSL happily accepts multiple print options on a
-    // single invocation and emits them in the EXACT order given, so
-    // -subject/-issuer/-startdate/-enddate/-serial/-fingerprint each
-    // contribute one fixed-position, never-indented "label=value" line,
-    // followed by the full -text dump (used only for Key Usage below --
-    // -text replaces the removed `-ext keyUsage`, which LibreSSL also
-    // rejects). Absolute path, matching the /usr/bin/security convention
-    // used by every other privileged subprocess call in this file (PATH is
-    // not trusted for a process that can run as root).
-    // sink: certificates/parse_pem_block_macos#1 — rung-2 runner argv (LibreSSL
-    // rejects -ext keyUsage, so this login-keychain block parse stays on the CLI),
-    // see manifest
-    auto result = yuzu::agent::run_bounded_subprocess(
-        {"/usr/bin/openssl", "x509", "-noout", "-in", tmp_file.path(), "-subject", "-issuer",
-         "-startdate", "-enddate", "-serial", "-fingerprint", "-sha1", "-text"},
-        yuzu::agent::SubprocessOptions{.deadline = deadline});
-
-    // SRE S1 observability: this is the one certificate-reading call site that
-    // goes through run_bounded_subprocess directly (not run_bounded_checked),
-    // so surface a degraded openssl parse here too, matching that wrapper's WARN.
-    if (result.timed_out || result.output_truncated) {
-        spdlog::warn("certificates: openssl x509 parse {} (timed_out={}, output_truncated={})",
-                     result.timed_out ? "timed out" : "output truncated", result.timed_out,
-                     result.output_truncated);
-    }
-
-    // A killed or capture-capped run's output is only a PARTIAL prefix of
-    // the real dump -- it may have captured subject/issuer but been cut
-    // off before serial/fingerprint/Key Usage, which would silently shift
-    // every subsequent positional field read below onto the wrong line.
-    // Treated as wholly unusable rather than parsed piecemeal, the same
-    // discipline files_actions.cpp applies to a timed-out codesign run
-    // (PLAN-02: never report a partial capture as if it were a complete,
-    // trustworthy read) -- BR-03's "honest sentinel on truncation/timeout".
-    // A nonzero exit is rejected too (fix-round finding FP-CERTS-05): a
-    // fully-captured, non-timed-out run can still have failed partway
-    // through -- e.g. openssl prints a plausible preamble then exits
-    // nonzero -- so trusting the captured text without checking the exit
-    // status would risk misreporting a failure as valid certificate data.
-    if (!is_usable_capture(result.tool_ran, result.timed_out, result.output_truncated,
-                           result.exit_code))
-        return rec;
-
-    // Positional field parsing lives in the shared, unit-tested
-    // parse_openssl_combined_output (certificates_macos_parsers.hpp); rec keeps
-    // the store this keychain read set and adopts the parsed identity fields.
-    auto parsed = parse_openssl_combined_output(result.output);
-    rec.subject = std::move(parsed.subject);
-    rec.issuer = std::move(parsed.issuer);
-    rec.not_before = std::move(parsed.not_before);
-    rec.not_after = std::move(parsed.not_after);
-    rec.serial = std::move(parsed.serial);
-    rec.thumbprint = std::move(parsed.thumbprint);
-    rec.key_usage = std::move(parsed.key_usage);
-
-    return rec;
 }
 
 // Whether THIS process (the agent daemon) is already root. The same
