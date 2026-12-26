@@ -33,7 +33,7 @@ may already have started to be sent again.
    as ambiguous.
 4. **Send-time checks are repeated on the claimed row**, on one snapshot of the connection. A pause
    and a store or credential-decrypt trouble hold the request; the other refusals end it `dead`. This
-   departs from the gold plan for pause only (it says `dead`): a held request needs no operator, while a
+   departs from the original design for pause only (it says `dead`): a held request needs no operator, while a
    `dead` one does. An operator can send a `dead` request again by replay, which keeps its place under its
    key; the pause rule stands, and a replayed request on a paused connection waits like any other held
    request, until its lifetime ends. The pre-send recheck is also stricter than the spec: the whole

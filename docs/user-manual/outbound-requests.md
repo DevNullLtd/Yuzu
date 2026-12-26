@@ -177,7 +177,7 @@ metrics, and the reference is not written to the audit row.
 - A replay sends the stored variables: it cannot correct them. To send different values, submit a new
   request with a new caller key (cancel a keyed `dead` request first, because a new request on its key
   queues behind it). A request that cannot be corrected, such as one whose connection was deleted or whose
-  pack changed, is handled the same way. There is no limit on the number of replays of one request:
+  pack changed, is handled the same way. No count limit is set on the replays of one request:
   stop when the vendor's refusal is permanent.
 
 The steps are in the [operator runbook](../outbound-runbook.md#a-dead-request-is-to-be-sent-again).

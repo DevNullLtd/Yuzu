@@ -170,11 +170,12 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - **A cancel no longer ends a request that moved on.** A cancel ends a request only in the state and
   attempt number it read, so a request that another operator moved on (for example a `dead` head that was
   just replayed) answers `409` `wrong_state` and nothing changes. An operator change that matched nothing is
-  tried once more, and only while the request still has the generation first read. The outcome audit row
+  tried once more when a fresh read shows the request is still one the action takes (after the sender's
+  owed row is written, if one is owed), and only while it has the generation first read. The outcome audit row
   of a change made from a second read can carry `changed_from` and `changed_attempt_no`.
 - **An uncertain commit answers `outcome_unknown`.** When the commit of a cancel, resolve or replay fails
-  after the change matched, the call answers `503` `outcome_unknown` with no `Retry-After` (over MCP an
-  internal error with no retry hint), and the audit row is `failure` with `reason=outcome_unknown`. Read
+  after the change matched, the call answers `503` `outcome_unknown` with no `Retry-After` header and a null `retry_after_ms` (over MCP an
+  internal error whose `retry_after_ms` is null), and the audit row is `failure` with `reason=outcome_unknown`. Read
   the request to see whether the change was made, then repeat the call. Other `503` answers still mean
   that nothing was changed.
 - **A `dead` request's get view lists `replay`** in `accepted_actions` (a keyed one lists `cancel` and

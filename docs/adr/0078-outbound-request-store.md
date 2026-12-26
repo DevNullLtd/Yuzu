@@ -321,7 +321,7 @@ deferred by the earlier decisions; it is built now, and the decisions below hold
    credential is never opened; other values are shown in clear to a holder of `OutboundRequest:Write`, the
    permission the preview needs. The MCP twin writes the generic row every MCP call writes.
 6. **Retention and ordering follow the replay.** A replayed request is not ended while it is sent again,
-   so its retention windows restart at its last end, and nothing bounds the number of replays. A keyed
+   so its retention windows restart at its last end, and no count limit is set on replays. A keyed
    `dead` request holds its key until it is cancelled, or replayed and it then ends.
 
 ADR-0079 decision 4 now says that a `dead` request can be sent again, and its decision 13 names the replay

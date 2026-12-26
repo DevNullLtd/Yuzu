@@ -370,9 +370,9 @@ the requests behind it are sent without it. Resume the connection first, then re
 
 A repeat of a replay that already took effect answers `200` with `repeat: true` and changes nothing. If
 the reply to a replay was lost, a retry can answer `wrong_state` or `attempt_mismatch` instead once the
-sender has claimed the request (the state is `sending`, `retry_wait` or `delivered`): the replay was made,
+sender has claimed the request (for example the state is `sending`, `retry_wait` or `delivered`): the replay was made,
 so read the request before you decide. If the request ends `dead` again the cause was not fixed: read its
-reason, fix it and replay again. There is no limit on the number of replays; stop when the vendor's
+reason, fix it and replay again. No count limit is set on replays; stop when the vendor's
 refusal is permanent. The rows `outbound.request.replay` in the audit trail show each replay and who made
 it.
 
@@ -931,12 +931,12 @@ and the rows of any attempt that was made).
   keeps them until an operator cancels it, or replays it and it then ends. A replay sends the stored variables, so it cannot correct
   them. A request whose latest claim's attempt may have reached the vendor is refused (`effect_unknown`);
   the check does not cover the attempts of earlier claims, so after an earlier `send_again` read those
-  attempts and search the vendor first. There is no bulk replay and no limit on the number of replays of
+  attempts and search the vendor first. There is no bulk replay and no count limit on the replays of
   one request. A replay on a paused connection waits at most the request's 24 hour lifetime, then the
   request ends `expired`: resume the connection first. After an outage, replay a large `dead` backlog
   in batches: check that the connection is unpaused and its breaker closed, keep each batch under the
-  queue headroom (a replay adds a queued request to the global count, the byte total and its submitter's
-  count), and watch `yuzu_server_outbound_queue_depth`.
+  queue headroom (a replay adds a queued request to the global count and the byte total, and to its
+  submitter's count unless the request holds an ordering key, which already counts there), and watch `yuzu_server_outbound_queue_depth`.
 - A preview is what the next send would be now. It does not promise success: it does not run the
   submitter's re-authorisation, spacing, the circuit breaker, quota, the credential or the transport
   checks, so a send can still be refused or held. It never shows a personal value or the credential.

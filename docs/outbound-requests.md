@@ -284,8 +284,9 @@ sender's record of the attempt is not replaced by an operator cancel. A `dead` r
 operator replayed while one cancel call was running is `pending` again, and that call is refused
 `wrong_state` naming `pending`: it does not end the replay. This holds inside one call only. A cancel that
 is made after the replay, for example from an approval ticket that was made while the request was `dead`,
-reads a queued request and ends it, and the replay is not sent. A cancel that finds nothing to change
-is read again and tried once more under the rule given with the repeats below.
+reads a queued request and ends it, and the replay is not sent. A cancel that matched nothing is read
+again and is tried once more only when that read shows a request it can still end, under the rule given
+with the repeats below.
 
 **Resolve.** `POST /api/v1/outbound/requests/{id}/resolve` (MCP `resolve_outbound_request`) acts on a
 `needs_resolution` request. The body is strict JSON (an unknown or repeated key is refused):
@@ -342,8 +343,8 @@ of them opens a credential, resolves a name or sends.
 
 The one `503` that does not promise that nothing changed is `outcome_unknown`. It answers any of the
 five changes when the database's commit of a change that matched failed, so it is not known whether the
-change was made. It carries no `Retry-After` and no `retry_after_ms` (over MCP it is an internal error
-with no retry hint), the server does not retry it or read the request again, and the outcome audit row
+change was made. It carries no `Retry-After` header and its `retry_after_ms` is `null` (over MCP it is an internal error
+whose `retry_after_ms` is `null`), the server does not retry it or read the request again, and the outcome audit row
 is `failure` with `reason=outcome_unknown`. Read the
 request: its state, reason and generation show whether the change was made. The same call can then be
 made again; it answers a repeat when the change was made and the request has not moved on.
@@ -466,7 +467,8 @@ A repeat of a replay that already took effect (the request is `pending` with the
 changes nothing, even though its token is now stale. A reply that is lost can be followed by `wrong_state`
 or `attempt_mismatch` instead, once the sender has claimed the request: the replay was made, so read the
 request before deciding. A request that ends `dead` again after a replay can be previewed and replayed
-again. There is no limit on the number of replays of one request, and each one raises the generation and
+again. No count limit is set on the replays of one request (only the range of the generation counter ends
+them), and each one raises the generation and
 adds audit rows, so stop when the vendor's refusal is permanent. The attempt number keeps counting too,
 and the wait before a retry grows with it (see [Backoff](outbound-sender.md#backoff-and-retry-after)): from
 the ninth attempt, the longest possible wait after a send that did not go out is already 15 minutes, so a
@@ -534,7 +536,7 @@ operator releases it (see below).
 
 - **Windows.** All three are counted from the moment the request ended (the last update of the row,
   which for an ended request is the moment it ended). A request that an operator replayed is not ended
-  while it is sent again, so its windows restart at its last end; nothing bounds the number of replays, and
+  while it is sent again, so its windows restart at its last end; no count limit is set on replays, and
   a request that is replayed again and again keeps its personal variable values until 30 days after the
   last time it ended:
 
@@ -703,7 +705,7 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   claim's attempt may have had an effect is refused as `effect_unknown`. That check does not look at the
   attempts of earlier claims: when an operator sent the request again earlier, an earlier attempt may have
   reached the vendor and a replay does not rule it out. A replay is one request at a time: there
-  is no bulk replay, no limit on the number of replays of one request, and the variables cannot be
+  is no bulk replay, no count limit on the replays of one request, and the variables cannot be
   corrected before it. Replaying a request whose work was already submitted again under a new caller key
   sends it a second time.
 - **A preview shows the request as the next send would render it now.** It does not promise that the
