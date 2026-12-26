@@ -7647,6 +7647,22 @@ test('stream wiring lexical selftest (#7815)',
   timeout: 120,
 )
 
+# #11004: the result-set sweep and the stale-claim release repeat their selection condition in the
+# outer statement, so a row changed while the statement waited for its lock is left alone. Best-effort
+# lexical check plus a selftest that mutates the sources in memory.
+test('sweep recheck lexical (#11004)',
+  _python3_test,
+  args: [files('test_sweep_recheck_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+test('sweep recheck lexical selftest (#11004)',
+  _python3_test,
+  args: [files('test_sweep_recheck_lexical.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 120,
+)
+
 # #7815: every server-rendered legacy `/events` htmx SSE consumer carries sse-close="stream-closed",
 # so the htmx SSE extension stops at the server's final frame instead of retrying a closed stream
 # forever (backing off to once a minute). Best-effort lexical tripwire plus a selftest.
