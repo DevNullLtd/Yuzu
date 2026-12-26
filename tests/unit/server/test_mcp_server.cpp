@@ -57517,6 +57517,7 @@ namespace {
 struct SyncToolRig {
     int dispatches = 0;
     std::vector<std::string> dispatched;
+    std::string dispatched_source;
     std::int64_t wall = 1'700'000'000;
 
     std::shared_ptr<yuzu::server::software_sync::Runner> runner() {
@@ -57530,9 +57531,10 @@ struct SyncToolRig {
             return r;
         };
         e.dispatch = [this](const yuzu::server::auth::Session&, const std::vector<std::string>& ids,
-                            std::int64_t, const std::string&, const ss::RunTargets&) {
+                            std::int64_t, const std::string&, const ss::RunTargets& run) {
             ++dispatches;
             dispatched = ids;
+            dispatched_source = run.source;
             return ss::DispatchResult{ids.size(), "__sync__-mcp-test"};
         };
         e.caller_unfiltered = [](const yuzu::server::auth::Session&) { return true; };
@@ -57630,6 +57632,34 @@ TEST_CASE("MCP sync_hardware_software: a group or the fleet without confirm is i
     auto device = ts.call(std::string(kSyncCall) + R"({"scope":"host-01"}}})");
     REQUIRE(device);
     CHECK(nlohmann::json::parse(device->body).contains("result"));
+}
+
+TEST_CASE("MCP sync_hardware_software: source protection runs for one device and is refused for a fan-out",
+          "[mcp][integration][sync_fanout]") {
+    SyncToolRig rig;
+    McpTestServer ts;
+    ts.software_sync_runner_for_test = rig.runner();
+    ts.start("");
+
+    auto one = ts.call(std::string(kSyncCall) + R"({"scope":"d0","source":"protection"}}})");
+    REQUIRE(one);
+    auto body = nlohmann::json::parse(one->body);
+    REQUIRE(body.contains("result"));
+    CHECK(nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>())["source"] ==
+          "protection");
+    CHECK(rig.dispatches == 1);
+    CHECK(rig.dispatched_source == "protection");
+
+    for (const char* args : {R"({"scope":"__all__","confirm":true,"source":"protection"}}})",
+                             R"({"scope":"group:g","confirm":true,"source":"protection"}}})"}) {
+        INFO(args);
+        auto res = ts.call(std::string(kSyncCall) + args);
+        REQUIRE(res);
+        auto refused = nlohmann::json::parse(res->body);
+        REQUIRE(refused.contains("error"));
+        CHECK(refused["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(rig.dispatches == 1);
+    }
 }
 
 TEST_CASE("MCP sync_hardware_software: refuses a service-scoped token, bad arguments and an unwired runner",

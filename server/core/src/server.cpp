@@ -16303,8 +16303,7 @@ private:
             env.dispatch = [this](const auth::Session& sess, const std::vector<std::string>& ids,
                                   std::int64_t delay_max_s, const std::string& execution_id,
                                   const software_sync::RunTargets& run) {
-                return push_sync_now_confined(sess, ids, std::string(software_sync::kSource),
-                                              delay_max_s, execution_id, &run);
+                return push_sync_now_confined(sess, ids, run.source, delay_max_s, execution_id, &run);
             };
             env.caller_unfiltered = [this](const auth::Session& sess) {
                 return !derive_exec_visible(sess).has_value();
@@ -16339,7 +16338,7 @@ private:
             };
             env.track.create = [this](const auth::Session& sess, const software_sync::Selector& sel,
                                       std::int64_t delay_max_s) -> std::string {
-                nlohmann::json params = {{"source", std::string(software_sync::kSource)}};
+                nlohmann::json params = {{"source", sel.source}};
                 if (delay_max_s > 0)
                     params["delay_max_s"] = delay_max_s;
                 // #2673: the agents report at an offset inside `delay_max_s`, so the
