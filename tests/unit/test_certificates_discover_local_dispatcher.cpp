@@ -158,6 +158,7 @@ TEST_CASE("certificates plugin: discover is declared on all three legs and liste
     for (const char* const* a = d->actions; *a != nullptr; ++a)
         actions.emplace_back(*a);
     CHECK(actions == std::vector<std::string>{"discover", "protocols", "scan", "walk", "delete"});
+    CHECK(d->action_descriptor_count == 5);
     const YuzuActionDescriptor* found = nullptr;
     for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
         if (std::string_view{d->action_descriptors[i].action} == "discover")
@@ -589,6 +590,51 @@ TEST_CASE("certificates plugin: delete answers busy|action_in_progress while the
         REQUIRE(rows.size() == 1);
         CHECK(rows[0] == "delete|busy|action_in_progress|seq=0|q=01234567|as_of=-|coverage=partial|gaps=0|not_attempted=0");
         CHECK(kv->get("certificates", "heartbeat.busy_slot") == std::optional<std::string>{"1"});
+    }
+    plugin->descriptor->shutdown(ctx.get());
+}
+
+TEST_CASE("certificates plugin: delete with no occurrence is refused as invalid, reading nothing", "[certificates_delete][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const auto r = run(*plugin, "delete");
+    CHECK(r.rc == 1);
+    const auto rows = captured_rows(r.captured);
+    REQUIRE(rows.size() == 1); // the trailer alone
+    INFO(rows[0]);
+    // a host under load answers busy first, ahead of the request: a valid answer that ends the case
+    if (!rows[0].starts_with("delete|busy|device_busy|"))
+        CHECK(rows[0].starts_with("delete|invalid|bad_occurrence|seq=0|q=00000000|"));
+    plugin->descriptor->shutdown(ctx.get());
+}
+
+TEST_CASE("certificates plugin: delete of an occurrence no source of the build host holds is refused, with nothing acted on",
+          "[certificates_delete][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const auto r = run(*plugin, "delete", {{"occurrence", std::string(32, '0')}}); // no certificate has this occurrence id
+    CHECK(r.rc == 1);
+    const auto rows = captured_rows(r.captured);
+    REQUIRE(rows.size() == 1); // the trailer alone: a miss never reaches an act
+    INFO(rows[0]);
+    if (!rows[0].starts_with("delete|busy|device_busy|")) { // a host under load answers busy first: valid, and ends the case
+        const auto t = columns(rows[0]);
+        REQUIRE(t.size() == 9);
+        CHECK(t[0] == "delete");
+        CHECK(t[1] == "refused");
+        // the two reasons the contract leaves for a miss: the places were read whole, or a place could not be
+        CHECK((t[2] == "no_deletable_occurrence" || t[2] == "lookup_incomplete"));
+        CHECK(t[4] == "q=00000000");
     }
     plugin->descriptor->shutdown(ctx.get());
 }
