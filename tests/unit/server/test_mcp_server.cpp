@@ -15186,7 +15186,7 @@ const McpLiveKindCase kMcpLiveKindCases[] = {
      "/rows/0/3", "93.184.216.34", "warning|nothing established", true},
     {"adapters", "network_config", "adapters", "adapter|eth0|aa:bb:cc:dd:ee:ff|1000|up|ethernet", "/rows/0/0",
      "eth0", "adapter|No adapters found|-|0|unknown|-", false},
-    {"wifi", "wifi", "connected", "connected|Home|-52|WPA2|AA:BB:CC:DD:EE:FF|Intel AX201", "/rows/0/0",
+    {"wifi", "wifi", "connected", "connected|Home|-52|WPA2|AA:BB:CC:DD:EE:FF|Intel AX201|36|-", "/rows/0/0",
      "Home", "connected|none|Not connected|0|none|none", true},
 };
 } // namespace
@@ -15441,7 +15441,7 @@ TEST_CASE("MCP get_device_live: every answer carries the plugin's typed result_s
         // C2: a Linux DNS cache that cannot be read, and a Wi-Fi state that could not be determined,
         // are 200 count 0 answers carrying `unavailable`, never a clean empty answer.
         {"dns_cache", "dns_cache|not_available|no systemd-resolved", 2, "unavailable"},
-        {"wifi", "connected|unknown|Wi-Fi connection state could not be determined (x)|0|none|none", 2,
+        {"wifi", "connected|unknown|Wi-Fi connection state could not be determined (x)|0|none|none|-|-", 2,
          "unavailable"},
         {"listening", "listen|tcp|0.0.0.0|22|1234", 1, "ok"},
     };

@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -114,6 +115,34 @@ TEST_CASE("wifi plugin: connected reaches the real platform mechanism end to end
     CHECK(result.captured.find("connected|") != std::string::npos);
 }
 
+TEST_CASE("wifi plugin: connected through the real plugin writes a seven-cell row",
+          "[wifi][posix_actions]") {
+    auto plugin = load_wifi_plugin();
+    if (!plugin) {
+        WARN("wifi plugin library not found -- skipping LocalDispatcher round-trip test");
+        return;
+    }
+
+    yuzu::agent::LocalDispatcher dispatcher;
+    auto result = dispatcher.run(plugin->descriptor, "connected");
+    CHECK(result.rc == 0);
+    // A record, `none` and `unknown` rows alike: key + seven cells, so seven unescaped pipes.
+    std::istringstream lines{result.captured};
+    std::string line;
+    std::size_t rows = 0;
+    while (std::getline(lines, line)) {
+        if (!line.starts_with("connected|"))
+            continue;
+        ++rows;
+        std::size_t pipes = 0;
+        for (std::size_t i = 0; i < line.size(); ++i)
+            if (line[i] == '|' && (i == 0 || line[i - 1] != '\\'))
+                ++pipes;
+        CHECK(pipes == 7);
+    }
+    CHECK(rows >= 1);
+}
+
 TEST_CASE("wifi plugin: list_networks reaches the real platform mechanism end to end",
           "[wifi][posix_actions]") {
     auto plugin = load_wifi_plugin();
@@ -178,15 +207,23 @@ TEST_CASE("wifi plugin: capability descriptors state the rung this binary can ac
     CHECK(connected->macos_leg.support == YUZU_SUPPORT_CONSTRAINED);
     CHECK(connected->macos_leg.rung == 1);
 
-    // The Linux rung is a build-time fact: without libsystemd the whole
-    // sd-bus body is compiled out and the honest answer is rung 2.
-#if defined(YUZU_HAVE_LIBSYSTEMD)
-    constexpr int kExpectedLinuxRung = 1;
-#else
+    // The Linux rung is a build-time fact: a Linux binary without libsystemd has the whole
+    // sd-bus body compiled out and declares rung 2; every other build declares rung 1.
+#if defined(__linux__) && !defined(YUZU_HAVE_LIBSYSTEMD)
     constexpr int kExpectedLinuxRung = 2;
+    constexpr std::string_view kExpectedLinuxMechanism =
+        "nmcli via the argv runner (built without libsystemd)";
+#else
+    constexpr int kExpectedLinuxRung = 1;
+    constexpr std::string_view kExpectedLinuxMechanism = "NetworkManager D-Bus (sd-bus)";
 #endif
     CHECK(list_networks->linux_leg.rung == kExpectedLinuxRung);
     CHECK(connected->linux_leg.rung == kExpectedLinuxRung);
+    // The mechanism text names the same rung the number does.
+    REQUIRE(list_networks->linux_leg.mechanism != nullptr);
+    REQUIRE(connected->linux_leg.mechanism != nullptr);
+    CHECK(std::string_view{list_networks->linux_leg.mechanism} == kExpectedLinuxMechanism);
+    CHECK(std::string_view{connected->linux_leg.mechanism} == kExpectedLinuxMechanism);
 
     // Both Linux legs are CONSTRAINED, not SUPPORTED: the AP-property
     // traversal has never returned a real access point on any host (the

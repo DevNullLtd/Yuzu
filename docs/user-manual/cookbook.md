@@ -989,7 +989,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `device.network_actions.flush_dns` | flush_dns | A | WLM | *(none)* | status:string, output:string |
 | `device.network_actions.ping` | ping | A | WLM | host:string (req) | output:string |
 | `device.wifi.list_networks` | wifi scan | Q | WLM | *(none)* | ssid:string, signal:string, security:string |
-| `device.wifi.connected` | wifi status | Q | WLM | *(none)* | ssid:string, signal:string, security:string, bssid:string |
+| `device.wifi.connected` | wifi status | Q | WLM | *(none)* | ssid:string, signal:string, security:string, bssid:string, interface_or_channel:string, channel:string, noise_dbm:string |
 | `device.wol.wake` | wake | A | WLM | mac:string (req), port:string | status:string, bytes_sent:string |
 | `device.discovery.scan_subnet` | discovery | Q | WLM | subnet:string (req) | ip_address:string, hostname:string, mac_address:string, managed:string |
 

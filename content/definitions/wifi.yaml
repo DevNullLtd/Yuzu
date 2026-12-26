@@ -98,13 +98,15 @@ kind: InstructionDefinition
 metadata:
   id: device.wifi.connected
   displayName: Current WiFi Connection
-  version: 1.1.0
+  version: 1.2.0
   description: >
     Reports information about the currently connected WiFi network,
     including SSID, signal (same per-OS units as list_networks:
     0-100 quality/percent on Windows and Linux, RSSI in dBm on
-    macOS), security type, BSSID, and the wireless interface name
-    (Linux/Windows) or channel number (macOS). On Windows uses
+    macOS), security type, BSSID, the wireless interface name
+    (Linux/Windows) or channel number (macOS), the 802.11 channel
+    number (all three platforms; "-" when the read gave none) and the
+    noise floor in dBm (macOS only; "-" elsewhere). On Windows uses
     WlanQueryInterface, on Linux reads NetworkManager over D-Bus and
     falls back to nmcli then iwconfig, on macOS uses CoreWLAN (macOS
     14+ withholds SSID/BSSID behind Location Services, reported as
@@ -157,6 +159,18 @@ spec:
           Wireless interface name on Linux/Windows (e.g. wlan0, an adapter description); 802.11 channel number on macOS; none when undetermined. Values: interface name string, channel number, or none.
         example: "none"
         platforms: [windows, linux, darwin]
+      - name: channel
+        type: string
+        description: >-
+          The 802.11 channel number of the connected access point: from WlanQueryInterface on Windows, from the access point frequency on the Linux D-Bus leg and the nmcli CHAN field on the nmcli leg, and from CoreWLAN on macOS; - when the read gave none (the iwconfig leg never carries one, and a failed or zero Windows channel read is -). Values: channel number, or -.
+        example: "36"
+        platforms: [windows, linux, darwin]
+      - name: noise_dbm
+        type: string
+        description: >-
+          Noise floor in dBm from CoreWLAN on macOS, shown only when negative; - on Windows and Linux, which read none, and on macOS when the read gave none. Values: negative integer, or -.
+        example: "-92"
+        platforms: [darwin]
 
   readablePayload: "Get current WiFi connection info"
 

@@ -30,6 +30,8 @@
  * the plugin wire-safety helper.
  */
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -37,6 +39,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <yuzu/string_utils.hpp> // yuzu::util::safe_output_field (plg-H1)
 
 namespace yuzu::wifi {
 
@@ -50,14 +54,36 @@ struct WifiNetworkRow {
     std::string bssid;
 };
 
-// One row of the `connected|SSID|SIGNAL|SECURITY|BSSID|<col5>` record.
+// One row of the `connected|SSID|SIGNAL|SECURITY|BSSID|<col5>|CHANNEL|NOISE_DBM` record.
 struct WifiConnectedRow {
     std::string ssid;
     std::string signal;
     std::string security;
     std::string bssid;
     std::string connection; // nmcli: GENERAL.CONNECTION; D-Bus leg: Device.Interface
+    std::string channel = "-"; // the channel number; "-" when this leg did not read one
+    std::string noise = "-";   // dBm; "-" when this leg did not read one
 };
+
+// The channel cell: "-" for an empty or zero value (no leg reports channel 0 as an observation).
+inline std::string channel_cell(std::string_view channel) {
+    return channel.empty() || channel == "0" ? "-" : std::string{channel};
+}
+
+// The one writer of the `connected` row, every OS: seven cells, free text made row-safe (plg-H1).
+inline std::string format_connected_row(const WifiConnectedRow& r) {
+    const auto cell = [](const std::string& v) {
+        return v.empty() ? std::string{"-"} : yuzu::util::safe_output_field(v);
+    };
+    return "connected|" + yuzu::util::safe_output_field(r.ssid) + "|" + cell(r.signal) + "|" +
+           cell(r.security) + "|" + cell(r.bssid) + "|" + cell(r.connection) + "|" +
+           cell(r.channel) + "|" + cell(r.noise);
+}
+
+// A `connected` status row (`none` or `unknown`) at the same seven-cell width as an observation.
+inline std::string format_connected_status(std::string_view state, std::string_view text) {
+    return "connected|" + std::string{state} + "|" + std::string{text} + "|0|none|none|-|-";
+}
 
 // ── nmcli -t terse-output parsing ───────────────────────────────────────
 
@@ -133,7 +159,7 @@ inline std::vector<WifiNetworkRow> parse_nmcli_wifi_list(std::string_view raw) {
     return rows;
 }
 
-// Parses `nmcli -t -f ACTIVE,SSID,SIGNAL,SECURITY,BSSID,DEVICE device wifi
+// Parses `nmcli -t -f ACTIVE,SSID,SIGNAL,SECURITY,BSSID,DEVICE,CHAN device wifi
 // list` and returns the row nmcli marks ACTIVE (the association this host
 // currently holds), or nullopt when no row is active.
 //
@@ -167,6 +193,8 @@ inline std::optional<WifiConnectedRow> parse_nmcli_wifi_list_active(std::string_
     std::istringstream ss{std::string{raw}};
     std::string line;
     while (std::getline(ss, line)) {
+        if (!line.empty() && line.back() == '\r') // CRLF output: the CR is not part of CHAN
+            line.pop_back();
         if (line.empty())
             continue;
         auto fields = split_nmcli_terse_line(line);
@@ -180,9 +208,9 @@ inline std::optional<WifiConnectedRow> parse_nmcli_wifi_list_active(std::string_
             active == "*" || (active.size() == 3 && (active[0] == 'y' || active[0] == 'Y'));
         if (!is_active)
             continue;
-        // Same truncation rule as parse_nmcli_wifi_list: six fields were
-        // requested, so fewer than six is a cut line, not an observation.
-        if (fields.size() < 6)
+        // Same truncation rule as parse_nmcli_wifi_list: seven fields were
+        // requested, so fewer than seven is a cut line, not an observation.
+        if (fields.size() < 7)
             continue;
         WifiConnectedRow row;
         row.ssid = fields[1];
@@ -190,6 +218,7 @@ inline std::optional<WifiConnectedRow> parse_nmcli_wifi_list_active(std::string_
         row.security = fields[3];
         row.bssid = fields[4];
         row.connection = fields[5];
+        row.channel = channel_cell(fields[6]);
         if (row.ssid.empty())
             row.ssid = "<hidden>";
         if (row.signal.empty())
@@ -621,6 +650,22 @@ inline std::string nm_security_flags_to_string(std::uint32_t wpa_flags, std::uin
     return "Open";
 }
 
+// ── the ladder's time budget ──────────────────────────────────────────────
+
+// The deadline for the next rung of one action's ladder: the smaller of the per-tool deadline and
+// what is left of the action budget (`elapsed` since the action began), and nothing at all when
+// less than one whole second is left, so a rung never starts that the budget cannot cover and no
+// rung is granted more than remains. Pure: the caller passes the clock reading, so a fake
+// duration tests every branch. nullopt = skip this rung and every later one.
+inline std::optional<std::chrono::milliseconds> rung_deadline(std::chrono::milliseconds elapsed,
+                                                              std::chrono::seconds budget,
+                                                              std::chrono::seconds per_tool) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(budget) - elapsed;
+    if (left < std::chrono::seconds{1})
+        return std::nullopt;
+    return std::min(std::chrono::duration_cast<std::chrono::milliseconds>(per_tool), left);
+}
+
 // ── argv vectors, as pure data ────────────────────────────────────────────
 //
 // The exact command lines are built here rather than inline at the call
@@ -651,7 +696,7 @@ inline std::vector<std::string> nmcli_wifi_list_argv(std::string_view tool) {
 // Field set verified valid against live nmcli 1.52.1; see
 // parse_nmcli_wifi_list_active for why `device show` cannot be used.
 inline std::vector<std::string> nmcli_connected_argv(std::string_view tool) {
-    return {std::string{tool}, "-t", "-f", "ACTIVE,SSID,SIGNAL,SECURITY,BSSID,DEVICE",
+    return {std::string{tool}, "-t", "-f", "ACTIVE,SSID,SIGNAL,SECURITY,BSSID,DEVICE,CHAN",
             "device",          "wifi", "list"};
 }
 
@@ -750,6 +795,7 @@ inline WifiConnectedRow nm_ap_to_connected_row(const NmAccessPointProps& ap,
     row.security = nm_security_flags_to_string(ap.wpa_flags, ap.rsn_flags);
     row.bssid = ap.hw_address.empty() ? "-" : ap.hw_address;
     row.connection = interface_name.empty() ? "-" : interface_name;
+    row.channel = channel_cell(frequency_to_channel(ap.frequency_mhz));
     return row;
 }
 

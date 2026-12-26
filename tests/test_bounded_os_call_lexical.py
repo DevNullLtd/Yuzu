@@ -3,8 +3,8 @@
 
 Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals blanked:
   (a) no direct call of a Windows API that agent-core reads for plugins (BANNED, the two WTS reads
-      in their unsuffixed, A, W and Ex spellings, and GetComputerObjectName and DsGetSiteName in
-      their A and W spellings); GetAdaptersAddresses stays allowed in the firewall plugin only; and
+      in their unsuffixed, A, W and Ex spellings, every WLAN service call: Wlan[A-Z]*, and GetComputerObjectName and
+      DsGetSiteName in their A and W spellings); GetAdaptersAddresses stays allowed in the firewall plugin only; and
       no spelling at all of the three NTFS-only control codes the NTFS reads use and of the
       volume-extents code read_volumes uses (BANNED_CODES: a code is an
       argument, so a call pattern would not see it);
@@ -134,7 +134,11 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       of hash_open_descriptor takes no std::function and no default argument (ADR-3008 D5), and both files exist, so the
       export cannot be moved out from under the gate. The call shapes of the descriptor hash's own TU are
       gated in tests/test_open_descriptors_lexical.py;
-  (w) over agent-core's own win_directory_read.hpp and win_directory_read.cpp (not plugins): the production
+  (x) over agent-core's own win_wlan.hpp and win_wlan.cpp (not plugins): the production signatures of read_wlan_networks
+      and read_wlan_connections take no std::function and no default argument (ADR-3008 D5), and win_wlan.cpp answers
+      read_wlan_networks, read_wlan_connections and read_wlan_for_test each on its own slot (ADR-3008 D2: one slot per
+      function), and both files exist, so the exports cannot be moved out from under the gate.
+  (y) over agent-core's own win_directory_read.hpp and win_directory_read.cpp (not plugins): the production
       signatures of read_computer_dn and read_directory_site take no std::function and no default argument
       (ADR-3008 D5), and both files exist, so the exports cannot be moved out from under the gate.
 
@@ -169,6 +173,7 @@ BANNED = (
     "WTSQuerySessionInformation(?:Ex)?[AW]?", "CreateVssBackupComponents", "GetAdaptersAddresses",
     "QueryAllTraces[AW]?",
     "OpenFileById",
+    "Wlan[A-Z]\\w*",
     "GetComputerObjectName[AW]?", "DsGetSiteName[AW]?",
 )
 BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTFS_VOLUME_DATA",
@@ -304,6 +309,17 @@ WIRED = (
     ("certificates/src/certificates_scan_linux.cpp", r"\bread_small_file\s*\(",
      r"\s*,\s*kPasswdCap\s*,\s*cd::bounded_chunk_reader\s*\(", 1),
     ("certificates/src/certificates_scan_linux.cpp", r"\b(?:read_file_no_follow|ifstream|fopen)\b", "", 0),
+    # The wifi shell reads the WLAN service in one bounded call, once per action, and hands the whole answer
+    # to its one writer, which forwards a call that did not answer.
+    ("wifi/src/wifi_plugin.cpp", r"\bread_wlan_networks\s*\(",
+     r"[^;]*;\s*return\s+write_answer\s*\(\s*ctx\s*,\s*wifi_win::list_networks_answer\s*\(\s*read\s*\)\s*,"
+     r"\s*read\.status\s*\)\s*;", 1),
+    ("wifi/src/wifi_plugin.cpp", r"\bread_wlan_connections\s*\(",
+     r"[^;]*;\s*return\s+write_answer\s*\(\s*ctx\s*,\s*wifi_win::connected_answer\s*\(\s*read\s*\)\s*,"
+     r"\s*read\.status\s*\)\s*;", 1),
+    ("wifi/src/wifi_plugin.cpp", r"\bint\s+write_answer\s*\(",
+     r"[^{}]*\{[^{}]*\byuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*read_status\s*,"
+     r"\s*\)\s*;", 1),
     # The one allowed spelling of read_host_packages (see ALLOWED) is the HostReader default.
     ("installed_apps/src/installed_apps_pkgdb_read.hpp", r"\bread_host_packages\b",
      r"\s*\)\s*\{", 1),
@@ -354,6 +370,13 @@ DESCRIPTOR_HASH_SIGNATURE = re.compile(r"\bhash_open_descriptor\s*\([^)]*(std::f
 # std::function: the pattern ends the name at the open parenthesis, so it matches the production function only.
 PROFILE_LIST_UNIT = ("include/yuzu/agent/win_profile_list_read.hpp", "src/win_profile_list_read.cpp")
 PROFILE_LIST_SIGNATURE = re.compile(r"\bread_profile_list\s*\([^)]*(std::function|=)")
+# (w): agent-core's WLAN reads, relative to agents/core. read_wlan_for_test is the seam: the pattern ends the name at
+# the open parenthesis after `networks` or `connections`, so it matches the production functions only. Each of the
+# three definitions hands the driver its own slot.
+WLAN_UNIT = ("include/yuzu/agent/win_wlan.hpp", "src/win_wlan.cpp")
+WLAN_SIGNATURE = re.compile(r"\bread_wlan_(?:networks|connections)\s*\([^)]*(std::function|=)")
+WLAN_SLOT = re.compile(r"\bWlanRead\s+(read_wlan_(?:networks|connections|for_test))\s*\([^{;]*\)\s*\{\s*"
+                       r"return\s+bounded_run::run_bounded_read\s*<\s*WlanRead\s*>\s*\(\s*(\w+)")
 # (r): agent-core's action slot, relative to agents/core. A production function takes no std::function and no default.
 ACTION_SLOT_UNIT = ("include/yuzu/agent/action_slot.hpp", "src/action_slot.cpp")
 ACTION_SLOT_SIGNATURE = re.compile(r"\b(?:try_hold|acquire|release)_action_slot\s*\([^)]*(std::function|=)")
@@ -605,7 +628,7 @@ def keychain_problems(rel, code):
 def core_sources():
     core = ROOT / "agents" / "core"
     return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *FILE_EA_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT,
-                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *DIRECTORY_READ_UNIT,
+                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *DIRECTORY_READ_UNIT, *WLAN_UNIT,
                         *WALK_TAG_FILES)}
 
 
@@ -747,7 +770,7 @@ def core_problems(core_srcs):
     list read's signature. (r): the action slot's signatures. (t): the driver's late-return hook. (u): the descriptor
     hash's signature."""
     found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
-             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT,
+             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *WLAN_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT,
                          *DESCRIPTOR_HASH_UNIT, *DIRECTORY_READ_UNIT)
              if rel not in core_srcs]
     found += file_ea_problems(core_srcs)
@@ -800,6 +823,15 @@ def core_problems(core_srcs):
             for m in PROFILE_LIST_SIGNATURE.finditer(code):
                 found.append(f"{rel}: read_profile_list takes {m[1]!r}: an exported production function "
                              "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in WLAN_UNIT:
+            for m in WLAN_SIGNATURE.finditer(code):
+                found.append(f"{rel}: a WLAN read takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel == WLAN_UNIT[1]:
+            slots = {m[1]: m[2] for m in WLAN_SLOT.finditer(code)}
+            if len(slots) != 3 or len(set(slots.values())) != 3:
+                found.append(f"{rel}: read_wlan_networks, read_wlan_connections and read_wlan_for_test do not each "
+                             f"hand the driver a slot of their own ({slots}): one slot per function (ADR-3008 D2)")
         if rel in DIRECTORY_READ_UNIT:
             for m in DIRECTORY_READ_SIGNATURE.finditer(code):
                 found.append(f"{rel}: a directory read takes {m[1]!r}: an exported production function "
@@ -912,6 +944,9 @@ class BoundedOsCall(unittest.TestCase):
             (new, "yuzu::agent::detail::set_dataless_guard_failure_for_test(true);", "seam for test binaries"),
             (new, "void f(std::thread t) { t.detach(); }", "detaches a thread"),
             (new, "void f() { QueryAllTracesW(p, 4, &n); }", "calls QueryAllTracesW"),
+            (new, "void f() { ::WlanOpenHandle(2, nullptr, &v, &h); }", "calls WlanOpenHandle"),
+            (new, "void f() { WlanQueryInterface(h, &g, o, nullptr, &n, &p, &t); }",
+             "calls WlanQueryInterface"),
             (new, "void f() { ::GetComputerObjectNameW(NameFullyQualifiedDN, b, &n); }",
              "calls GetComputerObjectNameW"),
             (new, "void f() { GetComputerObjectNameA(NameFullyQualifiedDN, b, &n); }",
@@ -1012,6 +1047,7 @@ class BoundedOsCall(unittest.TestCase):
         certs_discover_hpp = "certificates/src/certificates_discover.hpp"
         certs_scan = "certificates/src/certificates_scan_win.cpp"
         certs_scan_linux = "certificates/src/certificates_scan_linux.cpp"
+        wifi = "wifi/src/wifi_plugin.cpp"
         guard = r"if \(yuzu::agent::forward_bounded_failure\("
         # (file, what to break, its replacement, how often it occurs): one occurrence at a time.
         for name, pattern, replacement, expected in (
@@ -1047,6 +1083,13 @@ class BoundedOsCall(unittest.TestCase):
             (certs_scan, r"yuzu::agent::win::read_profile_list\(", "yuzu::agent::win::read_other(", 1),
             (certs_scan_linux, r"cd::bounded_chunk_reader\(\{\}\)", "reader", 1),
             (certs_discover_hpp, r"s\.unanswered = unanswered_cause\(status\);", "", 1),
+            (wifi, r"yuzu::agent::win::read_wlan_networks\(", "yuzu::agent::win::read_other(", 1),
+            (wifi, r"yuzu::agent::win::read_wlan_connections\(", "yuzu::agent::win::read_other(", 1),
+            (wifi, r"list_networks_answer\(read\), read\.status\)",
+             "list_networks_answer(read), yuzu::agent::BoundedStatus::Completed)", 1),
+            (wifi, r"connected_answer\(read\), read\.status\)",
+             "connected_answer(read), yuzu::agent::BoundedStatus::Completed)", 1),
+            (wifi, r"yuzu::agent::forward_bounded_failure\(ctx, read_status, \"wifi:wlan\"\);", "", 1),
         ):
             src = self.srcs[name]
             matches = list(re.finditer(pattern, src))
@@ -1230,6 +1273,42 @@ class BoundedOsCall(unittest.TestCase):
         self.assertEqual(core_problems({**self.core, header: self.core[header] + "\n" + seam + "\n"}), [])
         # a missing file is flagged
         self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
+
+    def test_selftest_the_wlan_reads_take_no_default_or_function(self):
+        header, source = WLAN_UNIT
+        for rel, line, needle in (
+            (header, "YUZU_EXPORT WlanRead read_wlan_networks(std::function<WlanRead()> f);", "std::function"),
+            (header, "YUZU_EXPORT WlanRead read_wlan_connections(std::chrono::milliseconds d = 5s);", "'='"),
+            (source, "WlanRead read_wlan_networks(std::chrono::milliseconds d, int n = 1) { return {}; }", "'='"),
+        ):
+            with self.subTest(line=line):
+                got = core_problems({**self.core, rel: self.core[rel] + "\n" + line + "\n"})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
+        # the seam may take a std::function: it is not a production function
+        seam = "YUZU_EXPORT WlanRead read_wlan_for_test(int d, const std::function<WlanRead()>& r);"
+        self.assertEqual(core_problems({**self.core, header: self.core[header] + "\n" + seam + "\n"}), [])
+        # a missing file is flagged
+        self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
+
+    def test_selftest_each_wlan_read_answers_on_its_own_slot(self):
+        source = WLAN_UNIT[1]
+        text = self.core[source]
+        for name, slot in (("read_wlan_networks", "g_wlan_networks_slot"),
+                           ("read_wlan_connections", "g_wlan_connections_slot"),
+                           ("read_wlan_for_test", "g_wlan_test_slot")):
+            for other in ("g_wlan_networks_slot", "g_wlan_connections_slot", "g_wlan_test_slot"):
+                if other == slot:
+                    continue
+                # the whole definition head, so the swap lands on this function's own call only
+                head = re.search(r"WlanRead\s+" + name + r"\s*\([^{;]*\)\s*\{\s*return\s+bounded_run::"
+                                 r"run_bounded_read<WlanRead>\(\s*" + slot, text)
+                self.assertIsNotNone(head, name)
+                shared = text[:head.end() - len(slot)] + other + text[head.end():]
+                with self.subTest(function=name, shares=other):
+                    got = core_problems({**self.core, source: shared})
+                    self.assertEqual(len(got), 1, got)
+                    self.assertTrue(got[0].startswith(source + ":") and "slot of their own" in got[0], got)
 
     def test_selftest_the_directory_reads_take_no_default_or_function(self):
         header, source = DIRECTORY_READ_UNIT

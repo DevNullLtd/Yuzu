@@ -28,6 +28,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
+
 #include <algorithm>
 
 using namespace yuzu::wifi;
@@ -118,29 +120,32 @@ TEST_CASE("wifi: parse_nmcli_wifi_list — blank lines are skipped", "[wifi]") {
 
 TEST_CASE("wifi: parse_nmcli_wifi_list_active — picks the ACTIVE row", "[wifi]") {
     auto row = parse_nmcli_wifi_list_active(
-        "no:Neighbour:44:WPA2:AA\\:BB\\:CC\\:DD\\:EE\\:01:wlan0\n"
-        "yes:HomeNet:82:WPA2:AA\\:BB\\:CC\\:DD\\:EE\\:FF:wlan0\n"
-        "no:Other:20:WPA3:AA\\:BB\\:CC\\:DD\\:EE\\:02:wlan0\n");
+        "no:Neighbour:44:WPA2:AA\\:BB\\:CC\\:DD\\:EE\\:01:wlan0:1\n"
+        "yes:HomeNet:82:WPA2:AA\\:BB\\:CC\\:DD\\:EE\\:FF:wlan0:36\n"
+        "no:Other:20:WPA3:AA\\:BB\\:CC\\:DD\\:EE\\:02:wlan0:11\n");
     REQUIRE(row.has_value());
     CHECK(row->ssid == "HomeNet");
     CHECK(row->signal == "82");
     CHECK(row->security == "WPA2");
     CHECK(row->bssid == "AA:BB:CC:DD:EE:FF");
     CHECK(row->connection == "wlan0");
+    CHECK(row->channel == "36");
+    CHECK(row->noise == "-");
 }
 
 TEST_CASE("wifi: parse_nmcli_wifi_list_active — no active row means not connected", "[wifi]") {
-    CHECK_FALSE(parse_nmcli_wifi_list_active("no:Neighbour:44:WPA2:AA:wlan0\n").has_value());
+    CHECK_FALSE(parse_nmcli_wifi_list_active("no:Neighbour:44:WPA2:AA:wlan0:6\n").has_value());
     CHECK_FALSE(parse_nmcli_wifi_list_active("").has_value());
 }
 
-// Regression guard: a line with FEWER than the six requested fields is a
+// Regression guard: a line with FEWER than the seven requested fields is a
 // truncated read (nmcli killed mid-write, or the runner's line cap cutting
 // the last line), not an observation. Completing it from defaults would
 // fabricate an open access point in an operator's security audit -- this is
 // exactly the class the truncation guard exists to stop.
 TEST_CASE("wifi: parse_nmcli_wifi_list_active — a truncated line is dropped, never completed",
           "[wifi]") {
+    CHECK_FALSE(parse_nmcli_wifi_list_active("yes:HomeNet:82:WPA2:AA:wlan0\n").has_value()); // 6 fields
     CHECK_FALSE(parse_nmcli_wifi_list_active("yes::::\n").has_value());   // 5 fields
     CHECK_FALSE(parse_nmcli_wifi_list_active("yes:HomeNet\n").has_value()); // 2 fields
     CHECK_FALSE(parse_nmcli_wifi_list_active("yes\n").has_value());         // 1 field
@@ -154,24 +159,36 @@ TEST_CASE("wifi: parse_nmcli_wifi_list drops a truncated row instead of completi
 }
 
 TEST_CASE("wifi: parse_nmcli_wifi_list_active — IN-USE '*' glyph also selects", "[wifi]") {
-    auto row = parse_nmcli_wifi_list_active("*:HomeNet:70:WPA2:AA:wlan0\n");
+    auto row = parse_nmcli_wifi_list_active("*:HomeNet:70:WPA2:AA:wlan0:6\n");
     REQUIRE(row.has_value());
     CHECK(row->ssid == "HomeNet");
 }
 
 TEST_CASE("wifi: parse_nmcli_wifi_list_active — missing optional fields default honestly",
           "[wifi]") {
-    // All SIX requested fields present but empty -- distinct from a TRUNCATED
-    // line (fewer than six fields), which is now rejected outright (see the
-    // truncation-guard test below): a genuinely empty field is an
+    // All SEVEN requested fields present but empty -- distinct from a TRUNCATED
+    // line (fewer than seven fields), which is rejected outright (see the
+    // truncation-guard test above): a genuinely empty field is an
     // observation, a missing one is not.
-    auto row = parse_nmcli_wifi_list_active("yes:::::\n");
+    auto row = parse_nmcli_wifi_list_active("yes::::::\n");
     REQUIRE(row.has_value());
     CHECK(row->ssid == "<hidden>");
     CHECK(row->signal == "0");
     CHECK(row->security == "Open");
     CHECK(row->bssid == "-");
     CHECK(row->connection == "-");
+    CHECK(row->channel == "-");
+}
+
+TEST_CASE("wifi: parse_nmcli_wifi_list_active — a zero CHAN reads '-' and a trailing CR is shed",
+          "[wifi]") {
+    auto zero = parse_nmcli_wifi_list_active("yes:HomeNet:82:WPA2:AA:wlan0:0\n");
+    REQUIRE(zero.has_value());
+    CHECK(zero->channel == "-");
+    // CRLF output: the CR is not part of the final field.
+    auto cr = parse_nmcli_wifi_list_active("no:A:1:WPA2:BB:wlan0:1\r\nyes:HomeNet:82:WPA2:AA:wlan0:149\r\n");
+    REQUIRE(cr.has_value());
+    CHECK(cr->channel == "149");
 }
 
 // ── argv builders: the zero-shell invariant, pinned ─────────────────────
@@ -212,6 +229,9 @@ TEST_CASE("wifi: connected argv asks device wifi list, never the invalid device 
         if (a.find("ACTIVE") != std::string::npos)
             has_active = true;
     CHECK(has_active);
+    // CHAN is the last field the parser reads (cell 7 of the active row).
+    CHECK(std::find(argv.begin(), argv.end(), "ACTIVE,SSID,SIGNAL,SECURITY,BSSID,DEVICE,CHAN") !=
+          argv.end());
 }
 
 // ADR-3002 Decision 6 is an explicit MUST: every migrated site handles option
@@ -560,10 +580,70 @@ TEST_CASE("wifi: nm_ap_to_connected_row assembles a connected row and uses the i
     CHECK(row.security == "WPA2");
     CHECK(row.bssid == "AA:BB:CC:DD:EE:FF");
     CHECK(row.connection == "wlan0");
+    CHECK(row.channel == "-"); // frequency 0 maps to no channel
+}
+
+TEST_CASE("wifi: nm_ap_to_connected_row fills the channel from the frequency", "[wifi]") {
+    NmAccessPointProps ap;
+    ap.frequency_mhz = 5180;
+    CHECK(nm_ap_to_connected_row(ap, "wlan0").channel == "36");
+    ap.frequency_mhz = 2437;
+    CHECK(nm_ap_to_connected_row(ap, "wlan0").channel == "6");
+    ap.frequency_mhz = 1234; // off every band
+    CHECK(nm_ap_to_connected_row(ap, "wlan0").channel == "-");
+}
+
+TEST_CASE("wifi: format_connected_row is seven cells with '-' defaults", "[wifi]") {
+    WifiConnectedRow r;
+    r.ssid = "HomeNet";
+    r.signal = "80";
+    r.security = "WPA2";
+    r.bssid = "AA:BB:CC:DD:EE:FF";
+    r.connection = "wlan0";
+    CHECK(format_connected_row(r) == "connected|HomeNet|80|WPA2|AA:BB:CC:DD:EE:FF|wlan0|-|-");
+    r.channel = "36";
+    r.noise = "-92";
+    CHECK(format_connected_row(r) == "connected|HomeNet|80|WPA2|AA:BB:CC:DD:EE:FF|wlan0|36|-92");
+    r.channel.clear();
+    r.noise.clear();
+    CHECK(format_connected_row(r) == "connected|HomeNet|80|WPA2|AA:BB:CC:DD:EE:FF|wlan0|-|-");
+}
+
+TEST_CASE("wifi: format_connected_row cannot be shifted by an SSID", "[wifi]") {
+    WifiConnectedRow r;
+    r.ssid = "a|b\nc";
+    CHECK(format_connected_row(r) == "connected|a\\|b c|-|-|-|-|-|-");
+}
+
+TEST_CASE("wifi: format_connected_status is seven cells", "[wifi]") {
+    CHECK(format_connected_status("none", "Not connected") ==
+          "connected|none|Not connected|0|none|none|-|-");
 }
 
 TEST_CASE("wifi: nm_ap_to_connected_row — an empty interface name defaults to '-'", "[wifi]") {
     NmAccessPointProps ap;
     auto row = nm_ap_to_connected_row(ap, "");
     CHECK(row.connection == "-");
+}
+
+// ── rung_deadline: the ladder's time budget (fake durations, no clock) ──────
+
+TEST_CASE("wifi: rung_deadline grants the per-tool deadline while the budget covers it", "[wifi]") {
+    using namespace std::chrono_literals;
+    CHECK(rung_deadline(0ms, 45s, 20s) == 20000ms);
+    CHECK(rung_deadline(25s, 45s, 20s) == 20000ms); // exactly covered
+}
+
+TEST_CASE("wifi: rung_deadline never grants more than remains", "[wifi]") {
+    using namespace std::chrono_literals;
+    CHECK(rung_deadline(30s, 45s, 20s) == 15000ms);
+    CHECK(rung_deadline(44s, 45s, 20s) == 1000ms);
+    CHECK(rung_deadline(43999ms, 45s, 20s) == 1001ms);
+}
+
+TEST_CASE("wifi: rung_deadline grants nothing once under one whole second is left", "[wifi]") {
+    using namespace std::chrono_literals;
+    CHECK_FALSE(rung_deadline(44001ms, 45s, 20s).has_value()); // 999 ms left
+    CHECK_FALSE(rung_deadline(45s, 45s, 20s).has_value());     // spent
+    CHECK_FALSE(rung_deadline(90s, 45s, 20s).has_value());     // overspent
 }

@@ -94,6 +94,7 @@ bool corewlan_current_connection(WifiConnection& out) {
 
         if (out.associated) {
             out.rssi = static_cast<int>(iface.rssiValue);
+            out.noise = static_cast<int>(iface.noiseMeasurement);
             out.security = security_to_string(iface.security);
 
             // Treat the SSID as available only if we actually decoded a

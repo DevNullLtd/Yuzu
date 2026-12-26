@@ -580,25 +580,26 @@ TEST_CASE("live_result_json: the flat-table kinds render their wire format from 
     }
     SECTION("wifi: an escaped pipe in an SSID stays in one cell; both status rows are notes") {
         const auto [r, j] = render("wifi",
-                                   "connected|Home\\|Net|-52|WPA2|AA:BB:CC:DD:EE:FF|Intel AX201\n");
+                                   "connected|Home\\|Net|-52|WPA2|AA:BB:CC:DD:EE:FF|Intel AX201|36|-\n");
         CHECK(r.count == 1);
         CHECK(j["columns"] == json::array({"ssid", "signal", "security", "bssid", "interface_or_channel"}));
         CHECK(j["rows"][0] ==
               json::array({"Home|Net", "-52", "WPA2", "AA:BB:CC:DD:EE:FF", "Intel AX201"}));
-        const auto [rn, jn] = render("wifi", "connected|none|Not connected|0|none|none\n");
+        const auto [rn, jn] = render("wifi", "connected|none|Not connected|0|none|none|-|-\n");
         CHECK_FALSE(rn.empty); // wired desktop: a normal answer
         CHECK(rn.count == 0);
+        // The note is the five declared cells; the plugin's channel and noise cells are not served.
         CHECK(jn["notes"] == json::array({"connected|none|Not connected|0|none|none"}));
         const auto [ru, ju] = render(
             "wifi",
-            "connected|unknown|Wi-Fi connection state could not be determined (WlanOpenHandle failed)|0|none|none\n",
+            "connected|unknown|Wi-Fi connection state could not be determined (WlanOpenHandle failed)|0|none|none|-|-\n",
             live::LiveResultStatus::kUnavailable);
         CHECK_FALSE(ru.empty);
         CHECK(ru.count == 0);
         CHECK(ju["result_status"] == "unavailable");
         CHECK(ju["notes"].size() == 1);
         // macOS: the SSID can be withheld and column 5 is a channel number, both data.
-        const auto [rm, jm] = render("wifi", "connected|<ssid-withheld>|-60|WPA3|-|36\n");
+        const auto [rm, jm] = render("wifi", "connected|<ssid-withheld>|-60|WPA3|-|36|36|-92\n");
         CHECK(rm.count == 1);
         CHECK(jm["rows"][0][4] == "36");
     }

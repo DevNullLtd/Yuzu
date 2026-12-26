@@ -10,7 +10,8 @@
  *   key|field1|field2|...
  *
  * Platform implementations:
- *   Windows: WlanEnumInterfaces + WlanGetAvailableNetworkList / WlanQueryInterface
+ *   Windows: the WLAN service, read in one bounded agent-core call (yuzu/agent/win_wlan.hpp);
+ *            the rows are decided by the pure wifi_win.hpp.
  *   Linux:   rung 1, bounded sd-bus to NetworkManager (org.freedesktop.
  *            NetworkManager) when built with libsystemd; ANY sd-bus failure
  *            falls through to nmcli via the bounded argv runner; a
@@ -33,6 +34,7 @@
 #include <yuzu/string_utils.hpp> // yuzu::util::safe_output_field (plg-H1)
 
 #include "wifi_parsers.hpp"
+#include "wifi_win.hpp"
 
 #include <format>
 #include <string>
@@ -65,9 +67,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <win_str.hpp>  // shared yuzu::win wide<->UTF-8 helpers (#1681)
-#include <wlanapi.h>
-#pragma comment(lib, "wlanapi.lib")
+#include <wlanapi.h> // SDK constants only: wifi_win.hpp's numbers are static_asserted against them
+
+#include <yuzu/agent/bounded_status.hpp> // forward_bounded_failure
+#include <yuzu/agent/win_wlan.hpp>       // the bounded WLAN reads (agent-core)
 #endif
 
 namespace {
@@ -99,10 +102,22 @@ constexpr std::chrono::seconds kWifiActionBudget{45};
 // Monotonic; started once per action.
 struct WifiActionClock {
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-    bool spent() const {
-        return (std::chrono::steady_clock::now() - start) >= kWifiActionBudget;
+    /// The deadline the next rung may run under, or nullopt when the budget is spent: EVERY rung of
+    /// every action asks this before it starts (yuzu::wifi::rung_deadline).
+    std::optional<std::chrono::milliseconds> next_deadline() const {
+        return yuzu::wifi::rung_deadline(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                             std::chrono::steady_clock::now() - start),
+                                         kWifiActionBudget, kWifiCmdDeadline);
     }
 };
+
+#if defined(__linux__)
+/// Declares a spent budget: the action stops at the rung it could not start and says so.
+void declare_budget_spent(yuzu::CommandContext& ctx) {
+    ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                          "wifi:action_budget_exhausted");
+}
+#endif
 
 /// Outcome of run_tool(): captured output PLUS the raw runner result, so a
 /// caller can forward the latter through the ABI4 result seam
@@ -121,7 +136,8 @@ struct ToolOutcome {
 /// merge_stderr=false. Strips trailing CR/LF exactly as run_command() did.
 /// `max_lines` (0 = unlimited) replicates what used to be a `| head -N`
 /// pipe stage.
-ToolOutcome run_tool(std::vector<std::string> argv, std::size_t max_lines = 0) {
+ToolOutcome run_tool(std::vector<std::string> argv, std::chrono::milliseconds deadline,
+                     std::size_t max_lines = 0) {
     if (argv.empty() || argv.front().empty()) {
         // A probe_tool_path miss (empty argv[0]): report the same shape
         // run_bounded_subprocess uses for its own runtime-reject
@@ -131,7 +147,7 @@ ToolOutcome run_tool(std::vector<std::string> argv, std::size_t max_lines = 0) {
         return ToolOutcome{std::string{}, yuzu::agent::SubprocessResult{}};
     }
     auto res = yuzu::agent::run_bounded_subprocess(
-        argv, yuzu::agent::SubprocessOptions{.deadline = kWifiCmdDeadline,
+        argv, yuzu::agent::SubprocessOptions{.deadline = deadline,
                                              .max_lines = max_lines,
                                              .stop_after_max_lines = max_lines != 0});
     std::string output = res.output;
@@ -617,101 +633,47 @@ NmConnectedResult query_nm_connected() {
 #endif // __linux__ && YUZU_HAVE_LIBSYSTEMD
 
 #ifdef _WIN32
-// wide->UTF-8 conversion now via the shared win_str.hpp (#1681); from_wide is
-// behaviour-identical to the old NUL-terminated wide_to_utf8 for valid input.
-using yuzu::win::from_wide;
+// The pure names in wifi_win.hpp are bound to the SDK here, by the compiler.
+namespace wifi_win = yuzu::wifi::win;
+static_assert(wifi_win::kAuthOpen == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_80211_OPEN));
+static_assert(wifi_win::kAuthSharedKey == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_80211_SHARED_KEY));
+static_assert(wifi_win::kAuthWpa == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_WPA));
+static_assert(wifi_win::kAuthWpaPsk == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_WPA_PSK));
+static_assert(wifi_win::kAuthWpaNone == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_WPA_NONE));
+static_assert(wifi_win::kAuthRsna == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_RSNA));
+static_assert(wifi_win::kAuthRsnaPsk == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_RSNA_PSK));
+static_assert(wifi_win::kAuthWpa3Ent192 == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_WPA3_ENT_192));
+static_assert(wifi_win::kAuthWpa3Sae == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_WPA3_SAE));
+static_assert(wifi_win::kAuthOwe == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_OWE));
+static_assert(wifi_win::kAuthWpa3Ent == static_cast<std::uint32_t>(DOT11_AUTH_ALGO_WPA3_ENT));
+static_assert(wifi_win::kBssInfrastructure == static_cast<std::uint32_t>(dot11_BSS_type_infrastructure));
+static_assert(wifi_win::kBssIndependent == static_cast<std::uint32_t>(dot11_BSS_type_independent));
+static_assert(wifi_win::kStateConnected == static_cast<std::uint32_t>(wlan_interface_state_connected));
 
-// Convert DOT11_AUTH_ALGORITHM to human-readable string
-const char* auth_to_string(DOT11_AUTH_ALGORITHM auth) {
-    switch (auth) {
-    case DOT11_AUTH_ALGO_80211_OPEN:
-        return "Open";
-    case DOT11_AUTH_ALGO_80211_SHARED_KEY:
-        return "WEP-Shared";
-    case DOT11_AUTH_ALGO_WPA:
-        return "WPA-Enterprise";
-    case DOT11_AUTH_ALGO_WPA_PSK:
-        return "WPA-PSK";
-    case DOT11_AUTH_ALGO_WPA_NONE:
-        return "WPA-None";
-    case DOT11_AUTH_ALGO_RSNA:
-        return "WPA2-Enterprise";
-    case DOT11_AUTH_ALGO_RSNA_PSK:
-        return "WPA2-PSK";
-    default:
-        return "Unknown";
-    }
-}
-
-// Convert DOT11_BSS_TYPE to string
-const char* bss_type_to_string(DOT11_BSS_TYPE bss) {
-    switch (bss) {
-    case dot11_BSS_type_infrastructure:
-        return "Infrastructure";
-    case dot11_BSS_type_independent:
-        return "Ad-hoc";
-    default:
-        return "Unknown";
-    }
+/// Writes the answer's rows and status; the one place an action ends on Windows.
+int write_answer(yuzu::CommandContext& ctx, const wifi_win::Answer& answer,
+                 yuzu::agent::BoundedStatus read_status) {
+    for (const auto& row : answer.rows)
+        ctx.write_output(row);
+    if (answer.status)
+        ctx.set_result_status(answer.status->status, answer.status->completeness,
+                              answer.status->provenance);
+    // Sets nothing for a completed read.
+    yuzu::agent::forward_bounded_failure(ctx, read_status, "wifi:wlan");
+    return answer.rc;
 }
 #endif
 
 // ── list_networks action ──────────────────────────────────────────────────
 
 int do_list_networks(yuzu::CommandContext& ctx) {
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__)
     const WifiActionClock clock; // aggregate ladder bound; see kWifiActionBudget
-    (void)clock;
 #endif
 #ifdef _WIN32
-    HANDLE client = nullptr;
-    DWORD negotiated_version = 0;
-    DWORD result = WlanOpenHandle(2, nullptr, &negotiated_version, &client);
-    if (result != ERROR_SUCCESS) {
-        ctx.write_output("wifi|error|Cannot open WLAN handle|0|0|none");
-        return 1;
-    }
-
-    PWLAN_INTERFACE_INFO_LIST iface_list = nullptr;
-    result = WlanEnumInterfaces(client, nullptr, &iface_list);
-    if (result != ERROR_SUCCESS || !iface_list || iface_list->dwNumberOfItems == 0) {
-        ctx.write_output("wifi|error|No wireless interfaces found|0|0|none");
-        if (iface_list)
-            WlanFreeMemory(iface_list);
-        WlanCloseHandle(client, nullptr);
-        return 0;
-    }
-
-    for (DWORD i = 0; i < iface_list->dwNumberOfItems; ++i) {
-        auto& iface = iface_list->InterfaceInfo[i];
-
-        PWLAN_AVAILABLE_NETWORK_LIST net_list = nullptr;
-        result = WlanGetAvailableNetworkList(client, &iface.InterfaceGuid, 0, nullptr, &net_list);
-        if (result != ERROR_SUCCESS || !net_list)
-            continue;
-
-        for (DWORD j = 0; j < net_list->dwNumberOfItems; ++j) {
-            auto& net = net_list->Network[j];
-
-            // Convert SSID (raw bytes) to string
-            std::string ssid(reinterpret_cast<const char*>(net.dot11Ssid.ucSSID),
-                             net.dot11Ssid.uSSIDLength);
-            if (ssid.empty())
-                ssid = "<hidden>";
-
-            auto signal = net.wlanSignalQuality; // 0-100%
-            auto security = auth_to_string(net.dot11DefaultAuthAlgorithm);
-            auto bss_type = bss_type_to_string(net.dot11BssType);
-            bool connected = (net.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) != 0;
-
-            ctx.write_output(std::format("wifi|{}|{}|{}|{}|{}", sof(ssid), signal, sof(security),
-                                         sof(bss_type), connected ? "true" : "false"));
-        }
-        WlanFreeMemory(net_list);
-    }
-
-    WlanFreeMemory(iface_list);
-    WlanCloseHandle(client, nullptr);
+    // Every WLAN call has no deadline of its own, so agent-core bounds the whole read.
+    const auto read = yuzu::agent::win::read_wlan_networks(yuzu::agent::win::kWlanDeadline);
+    return write_answer(ctx, wifi_win::list_networks_answer(read), read.status);
 
 #elif defined(__linux__)
 #if defined(YUZU_HAVE_LIBSYSTEMD)
@@ -757,7 +719,14 @@ int do_list_networks(yuzu::CommandContext& ctx) {
     // sink: wifi/do_list_networks#1 -- nmcli device wifi list (rung 2 argv;
     // replaces the deleted sh -c pipeline)
     auto nmcli_path = yuzu::agent::probe_tool_path({"/usr/bin/nmcli", "/bin/nmcli"});
-    auto nmcli_res = run_tool(yuzu::wifi::nmcli_wifi_list_argv(nmcli_path));
+    const auto nmcli_deadline = clock.next_deadline();
+    if (!nmcli_deadline) {
+        declare_budget_spent(ctx);
+        ctx.write_output("wifi|info|Wi-Fi scan stopped at the action time budget; no scan "
+                         "completed|0|0|none");
+        return 0;
+    }
+    auto nmcli_res = run_tool(yuzu::wifi::nmcli_wifi_list_argv(nmcli_path), *nmcli_deadline);
     // An ANSWERED nmcli is definitive whether or not it printed anything: an
     // idle radio, an rfkill'd interface or a genuinely empty airspace all exit
     // 0 with empty stdout. Gating on `!output.empty()` fell through to the iw
@@ -786,7 +755,14 @@ int do_list_networks(yuzu::CommandContext& ctx) {
     // sink: wifi/do_list_networks#2 -- iw dev (interface discovery for
     // the iwlist fallback)
     auto iw_path = yuzu::agent::probe_tool_path({"/usr/sbin/iw", "/sbin/iw", "/usr/bin/iw"});
-    auto iw_res = run_tool(yuzu::wifi::iw_dev_argv(iw_path));
+    const auto iw_deadline = clock.next_deadline();
+    if (!iw_deadline) {
+        declare_budget_spent(ctx);
+        ctx.write_output("wifi|info|Wi-Fi scan stopped at the action time budget; no scan "
+                         "completed|0|0|none");
+        return 0;
+    }
+    auto iw_res = run_tool(yuzu::wifi::iw_dev_argv(iw_path), *iw_deadline);
     auto ifaces = yuzu::wifi::wifi_tool_answered(iw_res.res).answered
                       ? yuzu::wifi::parse_iw_dev_interfaces(iw_res.output)
                       : std::vector<std::string>{};
@@ -798,19 +774,21 @@ int do_list_networks(yuzu::CommandContext& ctx) {
         bool any_scan_answered = false;
         bool emitted_scan_output = false;
         bool status_forwarded = false;
+        bool budget_spent = false;
         for (auto& iface : ifaces) {
-            if (clock.spent()) {
+            const auto scan_deadline = clock.next_deadline();
+            if (!scan_deadline) {
                 // Out of aggregate budget with interfaces still unscanned.
                 // Emit an explicit record: a short scan that silently stops is
                 // read as a complete one.
-                ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED,
-                                      YUZU_RESULT_COMPLETENESS_PARTIAL,
-                                      "wifi:action_budget_exhausted");
+                declare_budget_spent(ctx);
                 ctx.write_output("wifi|info|Wi-Fi scan stopped at the action time budget; "
                                  "some interfaces were not scanned|0|0|none");
+                budget_spent = true;
                 break;
             }
-            auto scan_res = run_tool(yuzu::wifi::iwlist_scan_argv(iwlist_path, iface));
+            auto scan_res =
+                run_tool(yuzu::wifi::iwlist_scan_argv(iwlist_path, iface), *scan_deadline);
             const bool this_answered = yuzu::wifi::wifi_tool_answered(scan_res.res).answered;
             if (this_answered)
                 any_scan_answered = true;
@@ -827,6 +805,10 @@ int do_list_networks(yuzu::CommandContext& ctx) {
                 ctx.write_output(std::format("wifi|scan_output|{}", sof(filtered)));
             }
         }
+        // A spent budget is already declared: neither "every scan failed" nor "no
+        // networks visible" is known of a scan that did not finish.
+        if (budget_spent)
+            return 0;
         // Interfaces exist but not one iwlist run succeeded: the scan failed,
         // it did not observe an empty airspace. Say so instead of returning
         // silently, which a consumer reads as "no networks".
@@ -895,7 +877,8 @@ int do_list_networks(yuzu::CommandContext& ctx) {
     // applied only to the platform under review.
     auto airport_res = run_tool(
         {"/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport",
-         "-s"});
+         "-s"},
+        kWifiCmdDeadline);
     const bool airport_answered = yuzu::wifi::wifi_tool_answered(airport_res.res).answered;
     if (airport_answered && !airport_res.output.empty()) {
         std::size_t emitted = 0;
@@ -913,7 +896,8 @@ int do_list_networks(yuzu::CommandContext& ctx) {
         // sink: wifi/do_list_networks#5 -- system_profiler SPAirPortDataType
         // (Location-Services-gated fallback)
         auto sp_res = run_tool(
-            {"/usr/sbin/system_profiler", "SPAirPortDataType", "-detailLevel", "basic"});
+            {"/usr/sbin/system_profiler", "SPAirPortDataType", "-detailLevel", "basic"},
+            kWifiCmdDeadline);
         const bool sp_answered = yuzu::wifi::wifi_tool_answered(sp_res.res).answered;
         auto sp_rows = (!sp_answered || sp_res.output.empty())
                            ? std::vector<yuzu::wifi::WifiNetworkRow>{}
@@ -942,96 +926,22 @@ int do_list_networks(yuzu::CommandContext& ctx) {
 // ── connected action ──────────────────────────────────────────────────────
 
 int do_connected(yuzu::CommandContext& ctx) {
+#if defined(__linux__)
+    const WifiActionClock clock; // aggregate ladder bound; see kWifiActionBudget
+    // The row a spent budget ends the action with: the state was not determined, and that is said.
+    const auto budget_spent = [&ctx] {
+        declare_budget_spent(ctx);
+        ctx.write_output(yuzu::wifi::format_connected_status(
+            "unknown", "Wi-Fi connection state could not be determined "
+                       "(the action time budget was spent)"));
+        return 0;
+    };
+#endif
 #ifdef _WIN32
-    HANDLE client = nullptr;
-    DWORD negotiated_version = 0;
-    // A FAILED WLAN API call is not a disconnected station. Reporting
-    // "Not connected" when WlanOpenHandle or WlanEnumInterfaces failed is the
-    // same fabricated negative this plugin removed from the Linux and macOS
-    // legs; it survived on Windows because the sweep covered the legs the
-    // migration touched rather than every leg with the defect shape. The
-    // sibling do_list_networks already reports this failure honestly.
-    DWORD result = WlanOpenHandle(2, nullptr, &negotiated_version, &client);
-    if (result != ERROR_SUCCESS) {
-        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              "wifi:wlan_open_handle_failed");
-        ctx.write_output("connected|unknown|Wi-Fi connection state could not be determined "
-                         "(WlanOpenHandle failed)|0|none|none");
-        return 0;
-    }
-
-    PWLAN_INTERFACE_INFO_LIST iface_list = nullptr;
-    result = WlanEnumInterfaces(client, nullptr, &iface_list);
-    if (result != ERROR_SUCCESS || !iface_list) {
-        WlanCloseHandle(client, nullptr);
-        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              "wifi:wlan_enum_interfaces_failed");
-        ctx.write_output("connected|unknown|Wi-Fi connection state could not be determined "
-                         "(WlanEnumInterfaces failed)|0|none|none");
-        return 0;
-    }
-
-    bool found = false;
-    // A connected-state interface whose detail query failed is not a
-    // disconnected station either -- same fabricated-negative class as
-    // WlanOpenHandle/WlanEnumInterfaces above. If no interface's query
-    // succeeds, this stays true and the final "not found" branch reports
-    // unknown rather than a definitive negative.
-    bool connected_iface_query_failed = false;
-    for (DWORD i = 0; i < iface_list->dwNumberOfItems; ++i) {
-        auto& iface = iface_list->InterfaceInfo[i];
-        if (iface.isState != wlan_interface_state_connected)
-            continue;
-
-        // Query connection attributes
-        PWLAN_CONNECTION_ATTRIBUTES conn_attrs = nullptr;
-        DWORD attr_size = 0;
-        WLAN_OPCODE_VALUE_TYPE opcode_type;
-        result = WlanQueryInterface(client, &iface.InterfaceGuid,
-                                    wlan_intf_opcode_current_connection, nullptr, &attr_size,
-                                    reinterpret_cast<PVOID*>(&conn_attrs), &opcode_type);
-        if (result != ERROR_SUCCESS || !conn_attrs) {
-            connected_iface_query_failed = true;
-            continue;
-        }
-
-        // Extract SSID
-        std::string ssid(
-            reinterpret_cast<const char*>(conn_attrs->wlanAssociationAttributes.dot11Ssid.ucSSID),
-            conn_attrs->wlanAssociationAttributes.dot11Ssid.uSSIDLength);
-
-        auto signal = conn_attrs->wlanAssociationAttributes.wlanSignalQuality;
-        auto security = auth_to_string(conn_attrs->wlanSecurityAttributes.dot11AuthAlgorithm);
-
-        // Format BSSID
-        auto* bssid = conn_attrs->wlanAssociationAttributes.dot11Bssid;
-        auto bssid_str = std::format("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", bssid[0],
-                                     bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
-
-        auto iface_name = from_wide(iface.strInterfaceDescription);
-
-        ctx.write_output(
-            std::format("connected|{}|{}|{}|{}|{}", sof(ssid), signal, sof(security), bssid_str,
-                        sof(iface_name)));
-        found = true;
-
-        WlanFreeMemory(conn_attrs);
-    }
-
-    if (!found) {
-        if (connected_iface_query_failed) {
-            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE,
-                                  YUZU_RESULT_COMPLETENESS_PARTIAL,
-                                  "wifi:wlan_query_interface_failed");
-            ctx.write_output("connected|unknown|Wi-Fi connection state could not be determined "
-                             "(WlanQueryInterface failed)|0|none|none");
-        } else {
-            ctx.write_output("connected|none|Not connected|0|none|none");
-        }
-    }
-
-    WlanFreeMemory(iface_list);
-    WlanCloseHandle(client, nullptr);
+    // Every WLAN call has no deadline of its own, so agent-core bounds the whole read. A failed
+    // call is never reported as a disconnected station (see wifi_win.hpp connected_answer).
+    const auto read = yuzu::agent::win::read_wlan_connections(yuzu::agent::win::kWlanDeadline);
+    return write_answer(ctx, wifi_win::connected_answer(read), read.status);
 
 #elif defined(__linux__)
 #if defined(YUZU_HAVE_LIBSYSTEMD)
@@ -1040,11 +950,9 @@ int do_connected(yuzu::CommandContext& ctx) {
     // host's association, so fall through rather than assert "Not connected".
     if (auto nm = query_nm_connected(); nm.reachable && nm.saw_wifi_device) {
         if (nm.row) {
-            auto& row = *nm.row;
-            ctx.write_output(std::format("connected|{}|{}|{}|{}|{}", sof(row.ssid), sof(row.signal),
-                                         sof(row.security), sof(row.bssid), sof(row.connection)));
+            ctx.write_output(yuzu::wifi::format_connected_row(*nm.row));
         } else {
-            ctx.write_output("connected|none|Not connected|0|none|none");
+            ctx.write_output(yuzu::wifi::format_connected_status("none", "Not connected"));
         }
         return 0;
     }
@@ -1067,29 +975,38 @@ int do_connected(yuzu::CommandContext& ctx) {
     // is precisely where the row being searched for is most likely to be cut.
     // The runner's wall-clock deadline remains the bound. Sibling
     // do_list_networks is uncapped for the same reason.
-    auto nmcli_res = run_tool(yuzu::wifi::nmcli_connected_argv(nmcli_path));
+    const auto nmcli_deadline = clock.next_deadline();
+    if (!nmcli_deadline)
+        return budget_spent();
+    auto nmcli_res = run_tool(yuzu::wifi::nmcli_connected_argv(nmcli_path), *nmcli_deadline);
     auto parsed = yuzu::wifi::wifi_tool_answered(nmcli_res.res).answered
                       ? yuzu::wifi::parse_nmcli_wifi_list_active(nmcli_res.output)
                       : std::nullopt;
     if (parsed) {
         yuzu::agent::forward_runner_failure(ctx, nmcli_res.res); // carries line_limit PARTIAL
-        auto& row = *parsed;
-        ctx.write_output(std::format("connected|{}|{}|{}|{}|{}", sof(row.ssid), sof(row.signal),
-                                     sof(row.security), sof(row.bssid), sof(row.connection)));
+        ctx.write_output(yuzu::wifi::format_connected_row(*parsed));
         return 0;
     }
 
     // sink: wifi/do_connected#2 -- iwconfig (ESSID/Signal blob fallback)
     auto iwconfig_path =
         yuzu::agent::probe_tool_path({"/usr/sbin/iwconfig", "/sbin/iwconfig", "/usr/bin/iwconfig"});
-    auto iwconfig_res = run_tool(yuzu::wifi::iwconfig_argv(iwconfig_path));
+    const auto iwconfig_deadline = clock.next_deadline();
+    if (!iwconfig_deadline)
+        return budget_spent();
+    auto iwconfig_res = run_tool(yuzu::wifi::iwconfig_argv(iwconfig_path), *iwconfig_deadline);
     auto filtered = yuzu::wifi::wifi_tool_answered(iwconfig_res.res).answered
                         ? yuzu::wifi::filter_iwconfig_essid_signal_lines(iwconfig_res.output)
                         : std::string{};
     auto essid = yuzu::wifi::parse_iwconfig_essid_blob(filtered);
     if (essid) {
         yuzu::agent::forward_runner_failure(ctx, iwconfig_res.res);
-        ctx.write_output(std::format("connected|{}|0|unknown|-|-", sof(*essid)));
+        // iwconfig reports neither a signal figure nor a channel number in the parsed blob.
+        yuzu::wifi::WifiConnectedRow row;
+        row.ssid = *essid;
+        row.signal = "0";
+        row.security = "unknown";
+        ctx.write_output(yuzu::wifi::format_connected_row(row));
         return 0;
     }
 
@@ -1100,7 +1017,7 @@ int do_connected(yuzu::CommandContext& ctx) {
     const bool answered = yuzu::wifi::wifi_tool_answered(nmcli_res.res).answered ||
                           yuzu::wifi::wifi_tool_answered(iwconfig_res.res).answered;
     if (answered) {
-        ctx.write_output("connected|none|Not connected|0|none|none");
+        ctx.write_output(yuzu::wifi::format_connected_status("none", "Not connected"));
         return 0;
     }
     // Report the concrete runner failure where there is one (spawn_error /
@@ -1111,8 +1028,9 @@ int do_connected(yuzu::CommandContext& ctx) {
         ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
                               "wifi:nmcli_and_iwconfig_failed");
     }
-    ctx.write_output("connected|unknown|Wi-Fi connection state could not be determined "
-                     "(NetworkManager unreachable; nmcli and iwconfig both failed)|0|none|none");
+    ctx.write_output(yuzu::wifi::format_connected_status(
+        "unknown", "Wi-Fi connection state could not be determined "
+                   "(NetworkManager unreachable; nmcli and iwconfig both failed)"));
 
 #elif defined(__APPLE__)
     // CoreWLAN, not `airport -I`: the private airport binary was removed in
@@ -1167,18 +1085,21 @@ int do_connected(yuzu::CommandContext& ctx) {
 // Services (macOS 14+) can withhold the SSID/BSSID from a background
 // daemon. Untouched by this migration.
 // The Linux rung is a BUILD-TIME fact, not just a runtime one: the whole
-// sd-bus body is compiled out without YUZU_HAVE_LIBSYSTEMD (libsystemd is a
-// soft dependency via the shared systemd_guard option). A descriptor that
-// hardcoded rung 1 would advertise a NetworkManager D-Bus path that does not
-// exist in that binary -- the same "declares a rung it cannot reach" defect
-// as reading a property off the wrong D-Bus interface, and it feeds the #2204
-// capability matrix.
-#if defined(__linux__) && defined(YUZU_HAVE_LIBSYSTEMD)
-constexpr std::uint8_t kWifiLinuxRung = 1;
-constexpr const char* kWifiLinuxMechanism = "NetworkManager D-Bus (sd-bus)";
-#else
+// sd-bus body is compiled out of a Linux binary built without
+// YUZU_HAVE_LIBSYSTEMD (libsystemd is a soft dependency via the shared
+// systemd_guard option). That binary declares the nmcli rung, because
+// declaring rung 1 would advertise a NetworkManager D-Bus path that does not
+// exist in it -- the same "declares a rung it cannot reach" defect as reading
+// a property off the wrong D-Bus interface, and it feeds the #2204
+// capability matrix. Every other build (the Linux build with libsystemd, and
+// the Windows and macOS builds, whose descriptor still describes the Linux
+// leg) declares the standard Linux leg: rung 1, NetworkManager D-Bus.
+#if defined(__linux__) && !defined(YUZU_HAVE_LIBSYSTEMD)
 constexpr std::uint8_t kWifiLinuxRung = 2;
 constexpr const char* kWifiLinuxMechanism = "nmcli via the argv runner (built without libsystemd)";
+#else
+constexpr std::uint8_t kWifiLinuxRung = 1;
+constexpr const char* kWifiLinuxMechanism = "NetworkManager D-Bus (sd-bus)";
 #endif
 
 // Both Linux legs are CONSTRAINED, not SUPPORTED, and that is a deliberate

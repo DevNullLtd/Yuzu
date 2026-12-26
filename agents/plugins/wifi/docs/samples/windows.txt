@@ -1,8 +1,9 @@
-captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash 08531a51b9d2
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-24 · administrator, adapter present and not associated · leg-hash 743da65ed2a5
 == action=list_networks
-[result_status] UNDECLARED / UNKNOWN / 
+wifi|error|Wi-Fi scan failed on every wireless interface|0|0|none
+[result_status] UNAVAILABLE / PARTIAL / wifi:wlan_get_available_network_list_failed
 
 == action=connected
-connected|none|Not connected|0|none|none
+connected|none|Not connected|0|none|none|-|-
 [result_status] UNDECLARED / UNKNOWN / 
 

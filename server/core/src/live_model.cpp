@@ -367,12 +367,15 @@ const std::vector<KindEntry>& kind_table() {
         add("adapters", std::move(adapters));
         // Wi-Fi: every free-text cell (SSID, security, BSSID, interface description) goes through
         // safe_output_field on all three legs (wifi_plugin.cpp `sof`, wifi_corewlan.hpp), so the
-        // escape-aware split is valid. Two status rows land under the data prefix with the message in
-        // column 2: `connected|none|Not connected|0|none|none` (a normal answer on a wired desktop)
+        // escape-aware split is valid. Three status rows land under the data prefix with the message in
+        // column 2: `connected|none|Not connected|0|none|none` (a normal answer on a wired desktop),
+        // `connected|none|No wireless interface|0|none|none` (a Windows host with no wireless adapter)
         // and `connected|unknown|Wi-Fi connection state could not be determined (...)|0|none|none`
-        // with a typed UNAVAILABLE status. The plugin always writes a line, so the no-line rule
-        // applies. Column 5 (`interface_or_channel`) is the DEVICE name on Linux (`-` on the iwconfig
-        // leg), an interface description on Windows and the channel number on macOS; an SSID can read
+        // with a typed UNAVAILABLE status. Every row the plugin writes has two more cells than the five
+        // declared columns (the channel and the noise floor); the parse keeps the first five. The
+        // plugin always writes a line, so the no-line rule applies. Column 5 (`interface_or_channel`)
+        // is the DEVICE name on Linux (`-` on the iwconfig leg), an interface description on Windows
+        // and the channel number on macOS; an SSID can read
         // `<ssid-withheld>` on macOS. The BSSID is
         // the access point's hardware address, a location key in public wardriving databases: treat
         // the whole row as personal data. mcp_max_rows 16: Windows writes one row per connected radio.
@@ -381,6 +384,7 @@ const std::vector<KindEntry>& kind_table() {
         wifi.escaped_rows = true;
         wifi.empty_is_normal = true;
         wifi.status_rows = {{{0, "none", true}, {1, "Not connected", true}},
+                            {{0, "none", true}, {1, "No wireless interface", true}},
                             {{0, "unknown", true}, {2, "0", true}, {3, "none", true}, {4, "none", true}}};
         wifi.slow = true; // the Linux ladder (D-Bus, nmcli, iwconfig) can exceed the 25 s poll
         wifi.mcp_max_rows = 16;
