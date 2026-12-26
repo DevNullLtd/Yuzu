@@ -90,6 +90,14 @@ fsr::Reason reason_at(const VolumePlan& p, const std::string& mp) {
     return r->reason;
 }
 
+/// Every refused row as (mount point, reason), for an exact comparison.
+std::vector<std::pair<std::string, fsr::Reason>> rows_of(const VolumePlan& p) {
+    std::vector<std::pair<std::string, fsr::Reason>> out;
+    for (const auto& r : p.refused)
+        out.emplace_back(r.mount_point, r.reason);
+    return out;
+}
+
 const Unit& unit_at(const VolumePlan& p, const std::string& mp) {
     for (const Unit* t : trees(p))
         if (t->mount_point == mp)
@@ -1754,6 +1762,38 @@ TEST_CASE("file_search volumes: an overlay over NFS that an overlay root rests o
         CHECK(p.units.empty());
         CHECK(reason_at(p, root) ==
               (root == "/" ? fsr::Reason::network_mount : fsr::Reason::behind_network_mount));
+    }
+}
+#endif
+
+#if !defined(_WIN32)
+TEST_CASE("file_search volumes: a share covered by a local mount still makes the overlay resting on it network",
+          "[file_search][file_search_volumes][overlay]") {
+    Mounts m;
+    add_overlay(m, "/", "rw,lowerdir=/mnt/n/lower,upperdir=/u,workdir=/w");
+    m.add("/home", "ext4", "8:2").add("/mnt/n", "nfs4", "0:60", "/", "srv:/e").add("/mnt/n", "ext4", "8:3");
+    // `/` keeps the covering entry (it replaces the share's); `/home` refuses it (the share's entry is removed)
+    for (const std::string root : {std::string{"/"}, std::string{"/home"}}) {
+        CAPTURE(root);
+        std::size_t at = 0;
+        const auto table = yuzu::shared::fs_walk::read_mount_entries_stream(
+            [&](char* buf, std::size_t len) {
+                const std::size_t n = m.text.copy(buf, len, at);
+                at += n;
+                return static_cast<ssize_t>(n);
+            },
+            [&](const yuzu::shared::MountEntry& e) { return fsr::kept_for_plan(e, root, Os::linux_os); });
+        REQUIRE(table);
+        const VolumePlan p = build_plan(*table, root, Os::linux_os);
+        REQUIRE(p.valid);
+        CHECK(p.units.empty());
+        using fsr::Reason;
+        const auto expected = root == "/"
+                                  ? std::vector<std::pair<std::string, Reason>>{{"/", Reason::network_mount},
+                                                                                {"/home", Reason::behind_network_mount},
+                                                                                {"/mnt/n", Reason::behind_network_mount}}
+                                  : std::vector<std::pair<std::string, Reason>>{{"/home", Reason::behind_network_mount}};
+        CHECK(rows_of(p) == expected);
     }
 }
 #endif

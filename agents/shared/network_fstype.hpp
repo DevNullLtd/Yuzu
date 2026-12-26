@@ -522,7 +522,8 @@ enum class OverlayBacking {
 /// Whether the overlay `overlay` (an entry whose super_options the reader kept) is backed by local directories. A
 /// layer is judged by its spelling in the options, unescaped, on a component boundary against every network-type
 /// mount point (is_network_mount_fstype) and every strict-network one (is_strict_network_fstype: a bare `fuse`, an
-/// unlisted `fuse.<suffix>`) of `table`, wherever the mount is listed. A layer that is relative, holds an
+/// unlisted `fuse.<suffix>`) of `table`, wherever the mount is listed, and against every point of
+/// table.covered_network (a network mount that a mount of another type covers). A layer that is relative, holds an
 /// empty, `.` or `..` component, a control byte, or is the data-only separator of a layer list (an empty entry) cannot
 /// be placed on a mount by its text, and an overlay with no lowerdir has no layer to judge: both are `unjudged`, and an
 /// unjudged overlay is never read as local. A layer on a network mount makes the overlay `network` even when another
@@ -538,6 +539,7 @@ enum class OverlayBacking {
     for (const MountEntry& e : table.entries)
         if (is_network_mount_fstype(e.fstype) || is_strict_network_fstype(e.fstype)) // the macOS names are on the first list only
             network.push_back(e.mount_point);
+    network.insert(network.end(), table.covered_network.begin(), table.covered_network.end());
     // A layer on a network mount is network whatever the other layers read: a positive match wins over unjudged.
     bool unjudged = false;
     std::vector<std::string> plain;
