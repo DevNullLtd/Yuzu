@@ -2374,6 +2374,7 @@ if build_server
       'unit/server/test_outbound_quota_groups.cpp', # outbound REST engine (PR 2.1): quota group holds, learned budgets, tickets, bounds (pure, no PG)
       'unit/server/test_outbound_audit_reconciler.cpp', # outbound REST engine (PR 1.7): audit_owed reconciler over a fake store (no PG)
       'unit/server/test_outbound_resolution_service.cpp', # outbound REST engine (PR 1.9): operator cancel and resolve service over a fake store (no PG)
+      'unit/server/test_outbound_replay_preview.cpp', # outbound REST engine (PR 2.4): the preview of a request's next send over a fixture catalogue (pure, no PG)
       'unit/server/test_outbound_request_store_resolution.cpp', # outbound REST engine (PR 1.9): cancel, resolve, attempts, gauges, [pg][outbound_resolution]
       'unit/server/test_outbound_request_store_claim.cpp', # outbound REST engine (PR 1.6): claim, intent, settle, reclaim, [pg][outbound_claim]
       'unit/server/test_outbound_request_store_ordering.cpp', # outbound REST engine (PR 2.3): ordering key claim rule, release, caps, [pg][outbound_ordering]
@@ -5720,6 +5721,19 @@ test('outbound REST engine retention lexical gate (PR 1.10)',
 test('outbound REST engine ordering key lexical gate (PR 2.3)',
   _python3_test,
   args: [files('test_outbound_ordering_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# Outbound REST engine (PR 2.4): the replay gate. The preview includes no transport, credential or
+# store header and names no `open_credential`, `inject_credential` or `send(`; the replay UPDATE
+# moves only a `dead` request that still holds its payload, raises the generation and never assigns
+# the ordering position; the replay route has a fresh-MFA step-up row; the credential header of a
+# preview carries only the fixed `[credential]` text; and the replay audit action has one spelling.
+# Lexical; carries its own mutation self-tests.
+test('outbound REST engine replay lexical gate (PR 2.4)',
+  _python3_test,
+  args: [files('test_outbound_replay_lexical.py')],
   suite: 'docs',
   timeout: 60,
 )

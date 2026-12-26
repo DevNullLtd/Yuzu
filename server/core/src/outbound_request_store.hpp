@@ -11,7 +11,9 @@
 /// statement, and the interface has no parameter that could carry one.
 ///
 /// Operator writes (PR 1.9): cancel, resolve_delivered, resolve_send_again, resolve_abandon, each
-/// one guarded UPDATE, plus head_of, attempts_for and needs_resolution_stats reads.
+/// one guarded UPDATE, plus head_of, attempts_for and needs_resolution_stats reads. replay_dead
+/// (PR 2.4) is the same kind of write for a `dead` request, run with the queue-cap check in one
+/// transaction.
 ///
 /// Writes here: enqueue (a new `pending` request, deduplicated by caller key, under a global queue
 /// cap), expire_due (a `pending` or `retry_wait` request past its expiry becomes `expired`) and,
@@ -83,7 +85,7 @@ namespace yuzu::server::outbound {
 /// The states in which a request holds its ordering key: a later request of the same connection,
 /// submitter and ordering key is not claimed while an earlier one is in any of them. `dead` and
 /// `needs_resolution` are in the list because neither is final for ordering: an operator ends them
-/// (a release, a resolution or, later, a replay), and until then the key is held. The one spelling
+/// (a release, a resolution or a replay), and until then the key is held. The one spelling
 /// of the list: the claim and the `blocked_by` read take it from here, as a comma-separated list of
 /// quoted state names to put between parentheses. Migration 5 built its partial index from a frozen
 /// copy of this text and does not read this constant, so a later change here cannot move the
@@ -336,16 +338,22 @@ public:
     /// works on a row `get` would refuse as unparsable.
     [[nodiscard]] Result<RequestHead> head_of(std::string_view id) const;
 
-    /// `pending` or `retry_wait` with no claim token -> `cancelled`, reason operator_cancelled. A
-    /// `dead` request that carries an ordering key also moves to `cancelled` (the release of a
-    /// blocking head; its `outcome` is kept). A `dead` request without a key blocks nothing and
-    /// never matches, and neither does a `sending` row, so a cancel cannot race the sender into a
-    /// half-sent state. A request that still owes the sender's outcome row (`audit_owed`) never
-    /// matches in any of these states, and this statement never changes the flag: whoever stores
-    /// that row clears it (mark_audit_written), and the caller then makes the cancel again (the
-    /// resolution service does both). The three resolve statements below refuse such a request
-    /// the same way.
-    [[nodiscard]] Result<TransitionOutcome> cancel(std::string_view id);
+    /// A request in `from` with attempt number `attempt_no`, the state and attempt the caller
+    /// read: `pending` or `retry_wait` with no claim token -> `cancelled`, reason
+    /// operator_cancelled. A `dead` request that carries an ordering key also moves to `cancelled`
+    /// (the release of a blocking head; its `outcome` is kept). A `dead` request without a key
+    /// blocks nothing and never matches, and neither does a `sending` row, so a cancel cannot race
+    /// the sender into a half-sent state. A request that still owes the sender's outcome row
+    /// (`audit_owed`) never matches in any of these states, and this statement never changes the
+    /// flag: whoever stores that row clears it (mark_audit_written), and the caller then makes the
+    /// cancel again (the resolution service does both). The three resolve statements below and
+    /// replay_dead refuse such a request the same way. A request that is no longer in `from` with
+    /// that attempt (a `dead` head an operator replayed since, a retry that moved on) matches
+    /// nothing, so the cancel never ends a request in a state the caller did not read. A `from` the
+    /// statement does not start from (`sending`, a settled state) matches nothing: `applied =
+    /// false`. A negative `attempt_no` or a `from` that is not a state is DbError.
+    [[nodiscard]] Result<TransitionOutcome> cancel(std::string_view id, RequestState from,
+                                                   std::int32_t attempt_no);
     /// `needs_resolution` with `attempt_no` -> `delivered`, reason operator_delivered; a non-empty
     /// `ref` (at most kMaxExternalRefBytes) is stored as the external reference. A request that
     /// still owes the sender's outcome row (`audit_owed`) does not match, and the flag is never
@@ -360,6 +368,24 @@ public:
     /// changed here (see cancel).
     [[nodiscard]] Result<TransitionOutcome>
     resolve_send_again(std::string_view id, std::int32_t attempt_no, std::chrono::seconds ttl);
+    /// `dead` with `attempt_no` and a payload still held -> `pending`, reason operator_replayed:
+    /// generation plus one (so the wire key changes), claim fields cleared, due now, `expires_at` =
+    /// now + `ttl` (1 second to kMaxTtl). `attempt_no` keeps counting. The ordering key and the
+    /// ordering sequence are not touched, so a replayed keyed head stays the head of its key. The
+    /// request counts toward the queue caps again, so the queue-cap check runs in the same
+    /// transaction as the UPDATE, under the lock `enqueue` takes: QueueFull when the global count,
+    /// the byte sum or the submitter's own count would pass its cap. The row is counted once: a
+    /// keyed `dead` request already counts toward its submitter's cap, an unkeyed one toward none.
+    /// A request that is not `dead`, whose attempt number differs, whose payload was dropped or
+    /// that still owes the sender's outcome row (`audit_owed`; the flag is never changed here, see
+    /// cancel) answers `applied = false` and is left as it was, with no cap check (the caller reads
+    /// `head_of` and `payload_dropped` to tell which). NotFound when no request has the id; Busy
+    /// when the lock or a statement waited past its bound.
+    [[nodiscard]] Result<TransitionOutcome>
+    replay_dead(std::string_view id, std::int32_t attempt_no, std::chrono::seconds ttl);
+    /// Whether the request's payload has been dropped (`payload_dropped_at` is set). NotFound for
+    /// an unknown id. Reads no variables.
+    [[nodiscard]] Result<bool> payload_dropped(std::string_view id) const;
     /// `needs_resolution` with `attempt_no` -> `abandoned`, reason operator_abandoned. Frees the
     /// request's share of the queue cap. The caller key is kept. A request that still owes the
     /// sender's outcome row (`audit_owed`) does not match, and the flag is never changed here (see

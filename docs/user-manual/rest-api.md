@@ -2305,7 +2305,7 @@ curl -s -X POST \
 
 `audit_emitted` and the `Sec-Audit-Failed: true` header have the same semantics as the session-revoke routes above — `false` means the unlock completed but the audit row was lost, degrading the CC6.3 evidence chain for that request.
 
-**Errors:** `400`: username empty or malformed (e.g. contains a reserved `:`); `401`: MFA step-up required (stale or absent proof; see `meta.challenge_url`); `403`: caller lacks `UserManagement:Write`, or a SAML session (step-up is not available for SAML sessions, unless `--mfa-step-up-window-secs` is `0` or less, which lets SAML sessions through on the 46 ordinary step-up-gated routes); `500`: the AuthDB (Postgres) write failed (a best-effort `auth.lockout.cleared`/`error` audit is still attempted); `503`: the lockout subsystem is not wired (no `AuthDB`).
+**Errors:** `400`: username empty or malformed (e.g. contains a reserved `:`); `401`: MFA step-up required (stale or absent proof; see `meta.challenge_url`); `403`: caller lacks `UserManagement:Write`, or a SAML session (step-up is not available for SAML sessions, unless `--mfa-step-up-window-secs` is `0` or less, which lets SAML sessions through on the 50 ordinary step-up-gated routes); `500`: the AuthDB (Postgres) write failed (a best-effort `auth.lockout.cleared`/`error` audit is still attempted); `503`: the lockout subsystem is not wired (no `AuthDB`).
 
 **Audit:** a successful unlock emits `auth.lockout.cleared` with `result=ok`, `target_type=User`, `target_id=<username>`, `detail=admin_unlock`. The same transaction also lifts the second-factor (MFA) failure lock. A failed write emits the same verb with `result=error`. Note that a lockout cleared automatically (no operator action) emits `auth.lockout.cleared` with `result=ok` and `detail=reset_on_successful_login scope=source source=<key>` when the user next logs in successfully; the threshold crossing itself emits `auth.lockout.applied`. These two verbs are the durable CC6.3 evidence; blocked-while-locked attempts are tracked only via the `yuzu_auth_lockout_blocked_total` metric (no per-attempt audit row **or** analytics event) to avoid amplification under a sustained brute-force.
 
@@ -14445,7 +14445,7 @@ These endpoints drive the **Settings → Security and sign-in → Two-factor sig
 **`POST /api/settings/mfa/recovery-codes`** — Regenerate the 10 recovery codes.
 
 - **Permission:** Admin only. The route does not itself check that the account has an enrolled factor: for an account with no MFA enrolled it writes a set of 10 codes that no sign-in can redeem (redeeming a recovery code requires an enrolled factor).
-- **Step-up:** one of the 48 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
+- **Step-up:** one of the 52 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
 - **Effect:** Atomic DELETE + 10×INSERT inside a Postgres transaction, serialized on the caller's `auth.users` row (`SELECT … FOR UPDATE`) so two concurrent regenerations cannot interleave (#3779). All prior codes (consumed and unconsumed) are invalidated. If the account has been deactivated, the codes are **not** reissued and the request fails.
 - **Response (200):** HTML fragment with the fresh 10 codes as a one-time reveal. Same `Cache-Control: no-store` headers.
 - **Response (409):** the account's factor changed after the step-up check admitted the request (compared under the account's row lock, in the same transaction as the write). Nothing was regenerated and the committed code set is untouched; the fragment asks the user to reload, and the session is not ended. Counted `yuzu_auth_mfa_factor_changed_total{route="recovery_codes"}`.
@@ -14455,7 +14455,7 @@ These endpoints drive the **Settings → Security and sign-in → Two-factor sig
 **`POST /api/settings/mfa/disable`** — Clear MFA state for the logged-in admin.
 
 - **Permission:** Admin only.
-- **Step-up:** one of the 48 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
+- **Step-up:** one of the 52 routes in the [step-up list](#step-up-envelope-on-high-risk-endpoints) (a factor-credential route), checked before the permission check: an MFA-enrolled local session whose proof is older than the window (`min(mfa_step_up_window_secs, 300)`, 300 when that is `0` or less) or does not belong to the factor enrolled now receives `401` `mfa_step_up_required`; any other session type receives `403` (`factor_credential_requires_local_session`). The Settings MFA panel cannot yet prompt for the code: the button shows a toast and the operator signs in again (a just-enrolled administrator is covered inside the window, for the confirming session only, by the proof recorded at enrolment confirmation). An account with no MFA enrolled is not affected.
 - **Effect:** ONE Postgres transaction (`MfaDisableOwner`, #6079) serialised on the caller's `auth.users` row (`SELECT ... FOR UPDATE`), where the factor generation the step-up check admitted is compared (a different value is the `409` below and clears nothing). In that one transaction: UPDATE users (clears `mfa_totp_secret`, `mfa_enrolled_at`; stamps `mfa_disabled_at`), DELETE `mfa_recovery_codes`, DELETE every durable session of the account (with the session write-generation bump) and INSERT the outcome audit row. They all commit or all roll back. **Self-target guard (PR 3):** while `--mfa-enforcement` protects the caller's role (`required` → all roles; `admin-only` → admins), the disable is refused - the operator cannot strip the MFA that policy requires of them. After a successful disable every session of the account is ended, the caller's included, because any of them may hold an MFA proof made under the factor just cleared. API tokens are not ended.
 - **Response (200):** on success an empty body with the `yuzu_session` cookie cleared and `HX-Redirect: /home` (the same exit as logout; the user signs in again). When the self-target guard fires, the unchanged "Enabled" fragment with an inline "MFA is required by policy" message. This route has no REST v1 or MCP twin yet (ledgered exception #6325, `scripts/ci/api-parity/auth-mfa.json`): the self-target-guard refusal is HTTP 200 `text/html` with no machine-readable marker, so an automated caller must read the audit row to tell it from success. There is no longer a cleared-but-sessions-live outcome: a clear whose sessions cannot be ended rolls back whole (see the `503` below for the one lost-COMMIT exception). **Cancel setup** on an enrolment that was never verified clears no usable factor, so it ends no session and does not redirect: the not-enrolled fragment is returned.
 - **Response (409):** the account's factor changed after the step-up check admitted the request (an enrolled account was re-enrolled, or an un-enrolled one finished enrolling, so a cancel cannot strip a factor that did not exist when it was requested). Nothing was cleared and no session was ended; the fragment asks the user to reload. Counted `yuzu_auth_mfa_factor_changed_total{route="disable"}`.
@@ -14863,6 +14863,8 @@ service-scoped token are refused.
 | `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` |
 | `POST /api/v1/outbound/requests/{id}/cancel` | `cancel_outbound_request` | `OutboundRequest:Write` |
 | `POST /api/v1/outbound/requests/{id}/resolve` | `resolve_outbound_request` | `OutboundRequest:Write` |
+| `GET /api/v1/outbound/requests/{id}/preview` | `preview_outbound_request` | `OutboundRequest:Write` |
+| `POST /api/v1/outbound/requests/{id}/replay` | `replay_outbound_request` | `OutboundRequest:Write` |
 
 #### `POST /api/v1/outbound/requests`
 
@@ -14922,8 +14924,8 @@ One request. **Permission:** `OutboundRequest:Read`. `404` for an unknown id, an
 retention deleted: a request that has ended has its variable values removed 30 days after it ended
 and is deleted 180 days after it ended, with its attempt records, and a repeat submit with its
 caller key still returns the original id and final state for another 30 days. The exception is a `dead`
-request that has an ordering key: it is never removed or deleted until an operator cancels it, and its
-windows then run from the cancel. Not audited.
+request that has an ordering key: it is never removed or deleted until an operator cancels it, or replays it and it then ends, and its
+windows then run from the cancel or from that end. Not audited.
 
 Fields of a list entry: `id`, `connection_id`, `connection_slug`, `pack`, `definition_id`, `state`,
 `outcome`, `outcome_reason`, `attempt_no`, `created_at_ms`, `updated_at_ms`, `expires_at_ms`,
@@ -14940,8 +14942,8 @@ earlier attempts may be missing. A `retry_wait` request with `audit_pending` set
 until its row is stored. It does not cover a lost submit row, which the reconciler repairs
 separately.
 
-A single get also returns `accepted_actions` (`["cancel"]` for `pending`, `retry_wait` and a `dead` request that has an ordering key; `["delivered",
-"send_again", "abandon"]` for `needs_resolution`; empty otherwise) and `resolved_by_operator` (true when
+A single get also returns `accepted_actions`, by the request's state alone (`["cancel"]` for `pending` and `retry_wait`; `["cancel", "replay"]` for a `dead` request that has an
+ordering key and `["replay"]` for one that has none, even when its variables were removed and a replay would be refused `payload_expired`; `["delivered", "send_again", "abandon"]` for `needs_resolution`; empty otherwise) and `resolved_by_operator` (true when
 an operator ended or moved the request). For a request in `needs_resolution` it returns `attempts`:
 each with `attempt_no`, `send_intent_at_ms`, `late_result` and, when set, `result` and `settled_at_ms`,
 so the operator can decide. A stored row the server cannot read answers `422` with the reason
@@ -14956,7 +14958,7 @@ can then be sent). A `dead` request without an ordering key is `409` `wrong_stat
 `{request_id, state, generation, repeat}`, with `audit_persisted: false` (and the header
 `Sec-Audit-Failed: true`) when the change committed and its outcome audit row could not be stored. A token of the
 supervised tier or lower is refused with `403`; use `cancel_outbound_request`. Audited as
-`outbound.request.cancel`.
+`outbound.request.cancel`; an `outcome_unknown` answer leaves a `failure` row with `reason=outcome_unknown`.
 
 | Status | When |
 |---|---|
@@ -14965,8 +14967,9 @@ supervised tier or lower is refused with `403`; use `cancel_outbound_request`. A
 | `403` | no `OutboundRequest:Write`, an engine principal, a service-scoped token or a lower-tier token |
 | `404` | no such request (`not_found`) |
 | `409` `in_flight` | the request is `sending`: its attempt finishes first |
-| `409` `wrong_state` | any other state, including a `dead` request without an ordering key; the answer names the current state |
-| `503` | the audit store or request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |
+| `409` `wrong_state` | any other state, including a `dead` request without an ordering key and one that another operator replayed after this call read it (it is `pending` again); the answer names the current state. This is checked inside one call: a cancel made after the replay reads a queued request and ends it, so read the request first |
+| `503` | the audit store or request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000`; nothing was changed |
+| `503` `outcome_unknown` | the commit failed after the change matched: it is not known whether the request was cancelled. No `Retry-After` header, and `retry_after_ms` is `null`. Read the request (its state, reason and generation show whether it was), then make the same call again: it answers `200` with `repeat` when the cancel was made and the request has not moved on. If the cancel was not made and another operator replayed the request since, the second call ends the replayed request |
 
 #### `POST /api/v1/outbound/requests/{id}/resolve`
 
@@ -14981,6 +14984,7 @@ repeated key is refused):
 | `expected_attempt_no` | yes | the attempt number read from the get view, an integer from 1 to 2147483647 |
 | `external_ref` | no | `delivered` only; at most 256 bytes |
 | `confirm_duplicate_risk` | `send_again` | must be `true`; refused with any other action |
+| `preview_token` | no | `send_again` only: the token of the preview just read; refused with any other action |
 | `note` | no | at most 256 bytes; audit row only |
 
 `data` is `{request_id, state, generation, repeat}` (and `audit_persisted: false` as for cancel). `delivered` ends the request `delivered`, `abandon` ends it
@@ -14996,10 +15000,98 @@ action that already took effect is `200` and changes nothing.
 | `413` | the body is over 4 KiB |
 | `409` `wrong_state` | the request is not in `needs_resolution` (and is not already in the requested end state) |
 | `409` `attempt_mismatch` | `expected_attempt_no` is not the request's current attempt number |
+| `409` `preview_stale` | `send_again` with a `preview_token` that does not match the request or its connection's revision as they are now: read the preview again and repeat the call with the new token |
 | `422` `duplicate_risk_unconfirmed` | `send_again` without `confirm_duplicate_risk: true` |
-| `503` | the audit store or request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |
+| `422` `not_replayable` | `send_again` with a `preview_token` for a request that fails a check the preview runs (for example its connection was deleted or its pack changed); the remediation names the refusal token, as for the preview |
+| `503` | the audit store or request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000`; nothing was changed |
+| `503` `outcome_unknown` | the commit failed after the change matched: it is not known whether it was made. No `Retry-After` header, and `retry_after_ms` is `null`. Read the request (its state, reason and generation show whether it was), then make the same call again: it answers a repeat when the change was made and the request has not moved on |
 
-Audited as `outbound.request.resolve`. See the [operator runbook](../outbound-runbook.md).
+`send_again` also accepts an optional `preview_token` (see the preview below): when it is given and the
+request or its connection's revision changed since that preview, the call is `409` `preview_stale`, and when the preview would be refused (for example the pack changed) it is `422` `not_replayable`; when it is absent nothing is
+checked. A `preview_token` with any other action is `400` `bad_body`.
+
+Audited as `outbound.request.resolve` (a `preview_stale` or `not_replayable` refusal is a `denied` row with that `reason`, and `not_replayable` also carries `refusal=` and the fixed token; an `outcome_unknown` answer leaves a `failure` row with `reason=outcome_unknown`). See the [operator runbook](../outbound-runbook.md).
+
+#### `GET /api/v1/outbound/requests/{id}/preview`
+
+What the next send of a request would be, as the sender would build it now, without sending anything and
+without opening a credential. It runs the sender's connection and pack checks and renders the request; it does not run the submitter's re-authorisation, spacing, the circuit breaker, quota, the credential or the transport checks, so a send of a request that passes can still be refused or held. The request must be `dead` or `needs_resolution` (another state is `409`
+`wrong_state`). **Permission:** `OutboundRequest:Write` (not `Read`: the preview shows rendered values that
+the read views never show); no MFA step-up and no same-site check, because it changes nothing. A service-scoped
+token, an engine principal and an MCP-tier token are refused with `403`. A preview writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row that an engine principal's refused call writes; a caller refused by the permission gate gets the standard `auth.permission_required` denied row (`auth.approval_required` for a supervised MCP-tier token) (over MCP the call writes the generic `mcp.preview_outbound_request` row). `data` is:
+
+| Field | Meaning |
+|---|---|
+| `request_id`, `state` | the request and the state it is in |
+| `next_generation` | the generation the next send would carry: it gives the vendor a new idempotency key |
+| `guarantee` | `receiver_dedup` or `none`, the definition's delivery guarantee class |
+| `method`, `url` | the method and the URL (`https`, the connection's host and port, then the path and query as rendered) |
+| `headers` | `[{name, value, credential}]` in send order; the header that would carry the connection's credential is listed by name with the value `[credential]` and `credential: true`. The credential is never read |
+| `content_type`, `body` | the rendered body, or empty when there is none or it is not shown |
+| `body_shown` | `false` when a personal variable's stand-in was refused by its own bounds: `body` is then empty and `url` shows the host only |
+| `masked` | the names of the personal variables shown as a stand-in (`[personal]`, `0` or `false`, by type); a personal value is never shown |
+| `paused` | `true` when the connection is paused: a replay is accepted and waits for its 24 hour lifetime at most, then ends `expired` (resume the connection first). A pause after the preview leaves the token valid |
+| `preview_token` | 32 hexadecimal characters; pass it to the replay (required) or to `send_again` (optional). It changes when the request's attempt or generation or its connection's revision changes; pausing or resuming the connection does not change it. A pack that changed after the request was submitted does not change it: the preview is `not_replayable` (`pack_changed`) |
+
+`body` and `url` are built from the variables the submitter gave: treat them as data. Every response is
+`Cache-Control: no-store, private`.
+
+| Status | When |
+|---|---|
+| `200` | the preview |
+| `400` | a malformed id (`bad_request`) |
+| `401`, `403` | unauthenticated; no `OutboundRequest:Write`, an engine principal, a service-scoped token or an MCP-tier token |
+| `404` | no such request (`not_found`) |
+| `409` `wrong_state` | the request is not `dead` or `needs_resolution` |
+| `409` `payload_expired` | the request's variables were removed 30 days after it ended |
+| `422` `not_replayable` | the request fails a check the preview runs; the remediation names the fixed refusal token (`connection_removed`, `definition_not_allowed`, `definition_not_shipped`, `pack_changed`, `connection_invalid`, `render_fault` or `prepare_failed`). A paused connection is not a refusal |
+| `503` | the request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000` |
+
+#### `POST /api/v1/outbound/requests/{id}/replay`
+
+Send a `dead` request again. **Permission:** `OutboundRequest:Write` (Administrator by default), MFA step-up on a
+browser session. A token of the supervised tier or lower is refused with `403`; use `replay_outbound_request`.
+A `dead` request had no effect in its current generation (it was refused before a send, or the vendor rejected it),
+so a replay needs no duplicate-risk confirmation. The `effect_unknown` check reads only the attempt of the
+latest claim: when an operator sent the request again earlier (`generation` above 1 after a `send_again`),
+read the earlier attempts in the audit rows of the request and search the vendor before you replay. The request goes back to `pending` with the generation raised by
+one (so the vendor sees a new idempotency key) and a full default lifetime. It keeps its submitter, its caller key,
+its ordering key and its place in the key's order. Read the preview first. The body (at most 4 KiB, strict JSON; an
+unknown or repeated key is refused):
+
+| Field | Required | Notes |
+|---|---|---|
+| `expected_attempt_no` | yes | the attempt number read from the get view, an integer from 1 to 2147483647 |
+| `preview_token` | yes | the `preview_token` of the preview just read, exactly as given (32 lower-case hexadecimal digits) |
+| `note` | no | at most 256 bytes; audit row only |
+
+`data` is `{request_id, state, generation, repeat}` (and `audit_persisted: false` as for cancel): `state` is
+`pending` and `generation` is one higher. A repeat of a replay that already took effect is `200` with `repeat: true` and changes
+nothing. A replay counts toward the queue limits as a submit does.
+
+| Status | When |
+|---|---|
+| `200` | replayed, or the same replay had already taken effect |
+| `400` | a malformed body (`bad_body`), or a bad id, `expected_attempt_no`, `preview_token` or `note` (`bad_request`) |
+| `401`, `403` | MFA step-up required; no `OutboundRequest:Write`, an engine principal, a service-scoped token or a lower-tier token |
+| `404` | no such request (`not_found`) |
+| `409` `wrong_state` | the request is not `dead` (the answer names the current state) |
+| `409` `attempt_mismatch` | `expected_attempt_no` is not the request's current attempt number |
+| `409` `payload_expired` | the request's variables were removed 30 days after it ended: submit a new request |
+| `409` `effect_unknown` | the attempt of the request's latest claim may have reached the vendor: the request is not replayed (an attempt of an earlier claim is not checked) |
+| `409` `preview_stale` | the request or its connection's revision changed since the preview: preview again |
+| `413` | the body is over 4 KiB |
+| `422` `not_replayable` | the request fails a check the preview runs (a changed pack is `pack_changed`, not `preview_stale`); the remediation names the refusal token, as for the preview |
+| `429` `queue_full` | the queue is at a limit a submit also meets: `Retry-After: 30` and `retry_after_ms: 30000` |
+| `503` | the audit store or request store is unavailable: `Retry-After: 5` and `retry_after_ms: 5000`; nothing was changed |
+| `503` `outcome_unknown` | the commit failed after the replay matched: it is not known whether the request was replayed. No `Retry-After` header, and `retry_after_ms` is `null`. Read the request (its state, reason and generation show whether it was), then make the same call again: it answers `200` with `repeat: true` when the replay was made and the request has not moved on |
+
+A replay accepted on a paused connection waits at most its 24 hour lifetime: if the connection is still paused
+then, the request ends `expired`, cannot be replayed and releases its ordering key. Resume the connection
+first. No count limit is set on the replays of one request. A reply that is lost can be followed by
+`wrong_state` or `attempt_mismatch` once the sender has claimed the request: read the request.
+
+Audited as `outbound.request.replay`; an `outcome_unknown` answer leaves a `failure` row with `reason=outcome_unknown`. See the [operator runbook](../outbound-runbook.md#a-dead-request-is-to-be-sent-again).
 
 ## Legacy API Endpoints
 
@@ -17672,11 +17764,11 @@ curl -s -X POST https://yuzu.example.com/login/mfa/stepup \
 
 #### Step-up envelope on high-risk endpoints
 
-A fresh MFA proof is required on 51 named high-risk routes (listed below; 49 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 51 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
+A fresh MFA proof is required on 52 named high-risk routes (listed below; 50 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 52 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
 
 Other outcomes of that check:
 
-- `403` for a SAML session (no SAML MFA attestation in this release; the remediation says SAML sessions cannot satisfy step-up, re-authenticating does not help, and to use an existing untiered, unscoped API token where the route accepts one, or ask an administrator). The escape hatch precedes this denial, so with `--mfa-step-up-window-secs` at `0` or less SAML sessions pass the 49 ordinary routes (the two factor-credential rows ignore the hatch). Also `403` for an engine principal on every one of the 48 routes, regardless of its grants (audited as `mfa.step_up.required` with `result=error` and `reason=engine_principal_denied`; the body carries `meta.mfa_step_up_required: false` and no `challenge_url`). Once its credential resolves, an engine principal is refused before any role grant is consulted and without any MFA store read, even when `--mfa-step-up-window-secs` is `0`; it can never satisfy a TOTP challenge. During a database outage the pre-routing authentication cannot resolve the credential (an engine token reads the store on every request; a cookie session is served from the validation cache for about 30 seconds of a stall and is in the same position only once that cache lapses), so the request is answered as an unauthenticated one: `401` `unauthorized` (a JSON body on `/api`, `/events` and `/mcp` and the paths under `/api/` and `/mcp/`; other paths, such as `/fragments/`, get a redirect or `HX-Redirect`) without the step-up envelope, the engine quota or a step-up audit row. The checks that precede the denial are the pre-routing gates (on-behalf rejection, the rate limit, the `401` for no session and the engine quota `429`) and the unwired-store `503` below, which answers every caller class. On these 48 routes this replaces the per-route handler denial (a `result=denied` audit row with detail `engine_session_denied` and the body text `engine principals cannot access this endpoint`), which is no longer produced there; update SIEM rules keyed on it.
+- `403` for a SAML session (no SAML MFA attestation in this release; the remediation says SAML sessions cannot satisfy step-up, re-authenticating does not help, and to use an existing untiered, unscoped API token where the route accepts one, or ask an administrator). The escape hatch precedes this denial, so with `--mfa-step-up-window-secs` at `0` or less SAML sessions pass the 50 ordinary routes (the two factor-credential rows ignore the hatch). Also `403` for an engine principal on every one of the 52 routes, regardless of its grants (audited as `mfa.step_up.required` with `result=error` and `reason=engine_principal_denied`; the body carries `meta.mfa_step_up_required: false` and no `challenge_url`). Once its credential resolves, an engine principal is refused before any role grant is consulted and without any MFA store read, even when `--mfa-step-up-window-secs` is `0`; it can never satisfy a TOTP challenge. During a database outage the pre-routing authentication cannot resolve the credential (an engine token reads the store on every request; a cookie session is served from the validation cache for about 30 seconds of a stall and is in the same position only once that cache lapses), so the request is answered as an unauthenticated one: `401` `unauthorized` (a JSON body on `/api`, `/events` and `/mcp` and the paths under `/api/` and `/mcp/`; other paths, such as `/fragments/`, get a redirect or `HX-Redirect`) without the step-up envelope, the engine quota or a step-up audit row. The checks that precede the denial are the pre-routing gates (on-behalf rejection, the rate limit, the `401` for no session and the engine quota `429`) and the unwired-store `503` below, which answers every caller class. On these 52 routes this replaces the per-route handler denial (a `result=denied` audit row with detail `engine_session_denied` and the body text `engine principals cannot access this endpoint`), which is no longer produced there; update SIEM rules keyed on it.
 - **Binding (#6079).** For an MFA-enrolled local session the check also reads the proof stored with the session and requires it to belong to the factor enrolled now. A session with no stored proof, a proof with no factor generation, and a proof of a factor that has since been replaced (MFA disabled and enrolled again) each get the `401` step-up envelope; the `mfa.step_up.required` audit detail carries `reason=mfa_proof_missing`, `reason=proof_factor_unbound` or `reason=proof_factor_mismatch`. The window is also applied on the database clock to the millisecond, for a local session. This check is skipped while `--mfa-step-up-window-secs` is `0` or less (except on the two factor-credential rows). See [Authentication](authentication.md).
 - **Factor-credential rows (#6079).** `POST /api/settings/mfa/recovery-codes` and `POST /api/settings/mfa/disable` accept only a local session: an API-token or MCP-token session, an OIDC session and a SAML session are refused `403` (message `managing an account's second factor requires a local interactive session`, audit `reason=factor_credential_requires_local_session`, no `challenge_url`). They use the approver window, `min(--mfa-step-up-window-secs, 300)` seconds and 300 when that is `0` or less, and are never switched off by the hatch. The factor generation the check admitted is compared again, inside the mutation's own transaction under the account's row lock, so a factor change between the check and the write is refused `409` with nothing written (below).
 - `503` when the server has no wired authentication store (for any caller, including a token caller and a disabled window), or when the store cannot be read or the stored second factor cannot be decrypted (for a local session; API-token and MCP-token callers pass before any store read, and an OIDC session is judged on its identity-provider assertion), or, for an enrolled local session, when its stored proof cannot be read (`reason=mfa_proof_unavailable`: a read fault, the session store's rebind guard not in force, or an account whose factor generation is not positive) or the binding trigger is not observed in force (`reason=mfa_binding_unenforced`). The plain `503` (message "authentication store is temporarily unavailable") still carries `meta.mfa_step_up_required: true`, with no `challenge_url`; the binding `503` that carries a `reason` (message "this account's second-factor state cannot be verified") carries `meta.mfa_step_up_required: false`. Proving again cannot clear either, so a client prompts for a code only on a `401` and treats a `503` as "retry shortly" only when `error.retry_after_ms` is `5000` (a failed read of the enrolment status or of the stored proof). `retry_after_ms: null` means no retry hint, and a client must stop retrying and follow the runbook rather than loop. It is what the refusals an operator must repair carry: an account whose factor generation is not positive (only `yuzu-server --mfa-reset` clears it), and a stored-proof binding the session store reports untrusted. It is also what the unenforced trigger carries, because the gate cannot tell a trigger seen not in force (restart the server per the runbook) from a validation that could not run (which clears by itself); `--mfa-reset` does not repair either. The unwired-store, unsupported-class and internal-fault `503`s carry `null` too, and their remediation reads `contact an administrator`, with no retry advice. Every refusal of the central check carries the `retry_after_ms` key (`null` when it has no hint). Any other failure to read the enrollment state of a local session is a `401` whose remediation names the store.
@@ -17704,6 +17796,7 @@ The server refuses to start (exit status `1`) if a mutating route is registered 
 - `POST /api/v1/outbound/requests` (queue an outbound request)
 - `POST /api/v1/outbound/requests/{id}/cancel` (cancel a queued outbound request, or release a keyed `dead` one)
 - `POST /api/v1/outbound/requests/{id}/resolve` (settle an outbound request whose send outcome is unknown)
+- `POST /api/v1/outbound/requests/{id}/replay` (send a `dead` outbound request again)
 - `PUT /api/v1/config/{key}` (write a runtime-configuration override; its legacy twin `PUT /api/config/{key}` is not step-up gated)
 - `POST /api/v1/crypto/revocation-sources` (register a CRL source)
 - `PUT /api/v1/crypto/revocation-sources/{id}` (replace a CRL source)

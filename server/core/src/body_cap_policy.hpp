@@ -777,7 +777,7 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // legal
     // body holds about 40). A static_assert in the routes TU pins both. The gates run in the
     // handler after httplib buffered the body, so the body must be measurable. ANY method: the
-    // list and get GETs carry no body. The cancel and resolve POSTs under
+    // list and get GETs carry no body. The cancel, resolve and replay POSTs under
     // /api/v1/outbound/requests/{id}/ (outbound_resolution_routes.cpp) fall under this same row
     // (a row cannot name the id in the middle of a path); their own handlers refuse a body over
     // 4 KiB (outbound::kResolutionBodyMaxBytes) after the read.

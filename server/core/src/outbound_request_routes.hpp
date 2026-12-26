@@ -146,7 +146,7 @@ inline constexpr std::string_view kUnreadableRowRemediation =
 /// `payload_digest` (a prefix), `audit_pending`, `accepted_actions` (what an
 /// operator may do with it now: `cancel` for a pending or retry_wait request, or for a `dead`
 /// request that has an ordering key; `delivered`, `send_again` and `abandon` for one in
-/// needs_resolution; none otherwise),
+/// needs_resolution; `replay` for a dead one; none otherwise),
 /// `resolved_by_operator` (true when an operator's action set the latest reason: Yuzu did not
 /// verify it) and, when there is one, `external_ref`: untrusted vendor text, or the reference an
 /// operator recorded, shown here only. Still no variables, token, claim or key.
@@ -154,8 +154,9 @@ inline constexpr std::string_view kUnreadableRowRemediation =
                                           std::string_view connection_slug);
 
 /// The operator actions a request in `state` accepts, as the route and tool spell them. A `dead`
-/// request that carries an ordering key accepts `cancel` (it releases the key); other `dead`
-/// requests accept none.
+/// request accepts `replay`, and, when it carries an ordering key, `cancel` as well (it releases
+/// the key). The list is by state alone: a replay of a request whose data was removed when its
+/// retention period ended is still refused as payload_expired.
 [[nodiscard]] std::vector<std::string_view> accepted_actions(RequestState state,
                                                              bool has_ordering_key = false);
 
