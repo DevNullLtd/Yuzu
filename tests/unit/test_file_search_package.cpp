@@ -481,6 +481,17 @@ TEST_CASE("package_files: an unreadable mount table fails before any read",
     CHECK(rig.reads == 0);
 }
 
+TEST_CASE("package_files: a mount read that ended on the stop flag answers cancelled",
+          "[file_search][file_search_package]") {
+    Rig rig;
+    rig.b.read_mounts = [](const std::string&) { return std::optional<yuzu::shared::MountTable>{}; };
+    rig.b.stop_requested = [] { return true; };
+    const SliceResult r = checked(rig);
+    CHECK(r.status == Status::failed);
+    CHECK(r.reason == "cancelled");
+    CHECK(rig.reads == 0);
+}
+
 // ---- budgets and paging ----
 
 TEST_CASE("package_files: the row budget cuts with next_offset, and offset + list resumes with no duplicate",
