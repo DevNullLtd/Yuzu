@@ -36,6 +36,7 @@
 
 #include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/agent/win_cert_store_read.hpp>
+#include <yuzu/plugin.h> // YUZU_EXPORT
 
 namespace yuzu::agent::win {
 
@@ -52,6 +53,18 @@ struct CertStoreDelete {
     bool found = false;
     bool deleted = false;
 };
+
+/// Removes the certificate whose object id is `object_id_hex` (SHA-256 of its encoding, 64 lowercase hex digits) from the
+/// system store `store_name` of the machine, in ONE bounded call. A `store_name` that is not valid_cert_store_name and
+/// any `location` but LocalMachine answer Completed with open_error kStoreNameRefusedError at once, on every OS, before
+/// any worker starts. Off Windows: Completed with open_error 120.
+YUZU_EXPORT CertStoreDelete delete_cert_store_item(CertStoreLocation location, const std::string& store_name,
+                                                   const std::string& object_id_hex, std::chrono::milliseconds deadline);
+
+/// Test seam: same driver and process-wide slot, injected body. The body must own everything it touches. No default
+/// arguments (see keychain_read.hpp).
+YUZU_EXPORT CertStoreDelete delete_cert_store_item_for_test(std::chrono::milliseconds deadline,
+                                                            const std::function<CertStoreDelete()>& body);
 
 /// What the walk needs of an open store: the Windows leg wraps CertEnumCertificatesInStore and
 /// CertDeleteCertificateFromStore; a test wraps a vector.

@@ -16,15 +16,37 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <yuzu/agent/win_cert_store_delete.hpp>
+#include <yuzu/agent/win_cert_store_read.hpp>
+
+#include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <sha256.hpp>
 
+#ifdef _WIN32
+#include "win_str.hpp" // yuzu::win::to_wide (agents/shared): the salted-store case names its store in UTF-16
+
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wincrypt.h>
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <future>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
+using namespace std::chrono_literals;
 namespace win = yuzu::agent::win;
+using yuzu::agent::BoundedStatus;
 
 namespace {
 
@@ -127,3 +149,137 @@ TEST_CASE("delete_matching_item never hashes a context over the object bound", "
     CHECK(hit.deleted);
     CHECK(again.removed == std::vector<std::size_t>{1});
 }
+
+TEST_CASE("a delete past its deadline answers TimedOut, the next answers Abandoned, and the slot recovers",
+          "[win_cert_store_delete][bounded_os_call][agent]") {
+    std::promise<void> gate;
+    bool gate_open = false;
+    const auto release = [&] {
+        if (!gate_open) {
+            gate_open = true;
+            gate.set_value();
+        }
+    };
+    yuzu::test::ScopeExit opener{release}; // a failing REQUIRE must not leave a worker wedged
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    const std::function<win::CertStoreDelete()> stalled = [opened = gate.get_future().share(), calls, entered] {
+        if (++*calls == 1) // a second worker would be a defect; it must not also throw from set_value
+            entered->set_value();
+        opened.wait();
+        return win::CertStoreDelete{};
+    };
+    CHECK(win::delete_cert_store_item_for_test(200ms, stalled).status == BoundedStatus::TimedOut);
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready); // the worker has started: `calls` is settled
+    CHECK(win::delete_cert_store_item_for_test(5000ms, stalled).status == BoundedStatus::Abandoned);
+    CHECK(calls->load() == 1);
+    release();
+    CHECK(yuzu::test::spin_until([] {
+        return win::delete_cert_store_item_for_test(5000ms, [] {
+                   win::CertStoreDelete out;
+                   out.status = BoundedStatus::Completed;
+                   out.deleted = true;
+                   return out;
+               }).status == BoundedStatus::Completed;
+    }));
+}
+
+TEST_CASE("a store name the validator refuses, and any location but LocalMachine, are answered before a worker starts",
+          "[win_cert_store_delete][bounded_os_call][agent]") {
+    const std::string id(64, 'a');
+    for (const std::string name : {std::string("\\\\host\\My"), std::string("a\\b"), std::string(".."), std::string()}) {
+        INFO("refused name of " << name.size() << " bytes");
+        const auto refused = win::delete_cert_store_item(win::CertStoreLocation::LocalMachine, name, id, 5000ms);
+        REQUIRE(refused.status == BoundedStatus::Completed);
+        CHECK(refused.open_error == win::kStoreNameRefusedError);
+        CHECK_FALSE(refused.found);
+        CHECK_FALSE(refused.deleted);
+    }
+    const auto other = win::delete_cert_store_item(win::CertStoreLocation::CurrentUser, "My", id, 5000ms);
+    REQUIRE(other.status == BoundedStatus::Completed);
+    CHECK(other.open_error == win::kStoreNameRefusedError);
+    CHECK_FALSE(other.deleted);
+}
+
+#ifndef _WIN32
+TEST_CASE("off Windows the shipped delete answers with this OS's answer", "[win_cert_store_delete][bounded_os_call][agent]") {
+    const auto out = win::delete_cert_store_item(win::CertStoreLocation::LocalMachine, "MY", std::string(64, 'b'),
+                                                 win::kCertStoreDeleteDeadline);
+    REQUIRE(out.status == BoundedStatus::Completed);
+    CHECK(out.open_error == 120);
+    CHECK_FALSE(out.found);
+    CHECK_FALSE(out.deleted);
+}
+#else
+namespace {
+
+/// The same rule as skip_or_fail in test_win_cert_store_read.cpp: CI's Windows job sets YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS,
+/// so a store that cannot be created there is a failure, never a silent skip.
+void skip_or_fail(const std::string& why) {
+    const char* req = yuzu::test::get_env("YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS");
+    if (req != nullptr && req[0] != '\0' && std::string_view{req} != "0")
+        FAIL(why + " (YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS is set)");
+    SKIP(why);
+}
+
+/// A LocalMachine store of a salted name, removed when the guard goes out of scope; built before the store is created, so a
+/// store that was only half made is removed too.
+struct ScratchStore {
+    std::wstring name;
+    explicit ScratchStore(std::wstring n) : name(std::move(n)) {}
+    ScratchStore(const ScratchStore&) = delete;
+    ScratchStore& operator=(const ScratchStore&) = delete;
+    ~ScratchStore() { CertUnregisterSystemStore(name.c_str(), CERT_SYSTEM_STORE_LOCAL_MACHINE); }
+};
+
+} // namespace
+
+TEST_CASE("the shipped delete removes one certificate of a real LocalMachine store and nothing else (Windows)",
+          "[win_cert_store_delete][bounded_os_call][agent][windows]") {
+    // two different certificates of the Root store, copied into a salted store
+    const auto root = win::read_cert_store_page(win::CertStoreLocation::LocalMachine, "Root", "", 8, 1u << 20, "", 0,
+                                                win::kCertStorePageDeadline);
+    REQUIRE(root.status == BoundedStatus::Completed);
+    std::vector<const win::CertStoreItem*> two;
+    for (const auto& it : root.items)
+        if (!it.der.empty() && two.size() < 2 && (two.empty() || two[0]->id != it.id))
+            two.push_back(&it);
+    REQUIRE(two.size() == 2);
+
+    const std::string name = "YuzuTest-" + std::to_string(GetCurrentProcessId()) + "-delete";
+    const ScratchStore guard(yuzu::win::to_wide(name));
+    HCERTSTORE created = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, guard.name.c_str());
+    if (created == nullptr) {
+        if (GetLastError() == ERROR_ACCESS_DENIED)
+            skip_or_fail("cannot create a LocalMachine certificate store (not elevated)");
+        FAIL("the store API refuses to create the salted store (error " << GetLastError() << ")");
+    }
+    for (const auto* it : two)
+        REQUIRE(CertAddEncodedCertificateToStore(created, X509_ASN_ENCODING, it->der.data(),
+                                                 static_cast<DWORD>(it->der.size()), CERT_STORE_ADD_ALWAYS, nullptr));
+    CertCloseStore(created, 0);
+
+    const auto out = win::delete_cert_store_item(win::CertStoreLocation::LocalMachine, name, two[0]->id,
+                                                 win::kCertStoreDeleteDeadline);
+    REQUIRE(out.status == BoundedStatus::Completed);
+    CHECK(out.open_error == 0);
+    CHECK(out.found);
+    CHECK(out.deleted);
+    // the store holds exactly the other certificate
+    const auto left = win::read_cert_store_page(win::CertStoreLocation::LocalMachine, name, "", 8, 1u << 20, "", 0,
+                                                win::kCertStorePageDeadline);
+    REQUIRE(left.status == BoundedStatus::Completed);
+    REQUIRE(left.items.size() == 1);
+    CHECK(left.items[0].id == two[1]->id);
+    // the same id again is not in the store, and a store that is not there is its own answer
+    const auto again = win::delete_cert_store_item(win::CertStoreLocation::LocalMachine, name, two[0]->id,
+                                                   win::kCertStoreDeleteDeadline);
+    CHECK_FALSE(again.found);
+    CHECK_FALSE(again.deleted);
+    CHECK(again.open_error == 0);
+    const auto absent = win::delete_cert_store_item(win::CertStoreLocation::LocalMachine, name + "-absent", two[0]->id,
+                                                    win::kCertStoreDeleteDeadline);
+    CHECK(absent.open_error == win::kStoreAbsentError);
+}
+#endif

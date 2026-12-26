@@ -1218,5 +1218,40 @@ class WindowsFindPins(unittest.TestCase):
         self.assertNotEqual(captures.strip(), "=", "a default capture hides what the worker holds")
 
 
+WIN_DELETE_HPP = REPO_ROOT / "agents" / "core" / "include" / "yuzu" / "agent" / "win_cert_store_delete.hpp"
+WIN_DELETE_CPP = REPO_ROOT / "agents" / "core" / "src" / "win_cert_store_delete.cpp"
+
+
+class WindowsDeletePins(unittest.TestCase):
+    """ADR-3008 D3/D5/D6: the Windows store delete, whose body cannot run off Windows.
+
+    The Windows-only case of test_win_cert_store_delete.cpp sees none of these three on the Mac and Linux legs.
+    """
+
+    def test_the_export_has_no_default_argument_and_no_std_function(self):
+        text = _code(WIN_DELETE_HPP)
+        m = re.search(r"YUZU_EXPORT\s+CertStoreDelete\s+delete_cert_store_item\s*\(([^;]*)\)\s*;", text)
+        self.assertIsNotNone(m, "the export's declaration was not found")
+        self.assertNotIn("=", m.group(1), "a default argument on the delete export")
+        self.assertNotIn("std::function", m.group(1), "a std::function on the delete export")
+
+    def test_the_delete_opens_the_store_existing_only(self):
+        text = _code(WIN_DELETE_CPP)
+        m = re.search(r"CertStoreDelete\s+delete_raw\s*\(.*?\n\}\n", text, re.S)
+        self.assertIsNotNone(m, "delete_raw was not found")
+        body = m.group(0)
+        self.assertIn("CertOpenStore(", body)
+        self.assertIn("CERT_STORE_OPEN_EXISTING_FLAG", body)
+        self.assertNotIn("CERT_STORE_CREATE_NEW_FLAG", body)
+
+    def test_the_worker_owns_its_arguments_by_value(self):
+        text = _code(WIN_DELETE_CPP)
+        m = re.search(r'"cert_store_delete"\s*,\s*\[([^\]]*)\]', text)
+        self.assertIsNotNone(m, "the delete's worker lambda was not found")
+        captures = m.group(1)
+        self.assertNotIn("&", captures, "the worker captures by reference: the caller's frame may be gone")
+        self.assertNotEqual(captures.strip(), "=", "a default capture hides what the worker holds")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -123,6 +123,8 @@ import cpp_lex_helper as lexh  # noqa: E402
 PLUGIN_DIR = ROOT / "agents/plugins/certificates/src"
 WIN_READ_CPP = ROOT / "agents/core/src/win_cert_store_read.cpp"
 WIN_READ_HPP = ROOT / "agents/core/include/yuzu/agent/win_cert_store_read.hpp"
+WIN_DELETE_CPP = ROOT / "agents/core/src/win_cert_store_delete.cpp"
+WIN_DELETE_HPP = ROOT / "agents/core/include/yuzu/agent/win_cert_store_delete.hpp"
 KEYCHAIN_CPP = ROOT / "agents/core/src/keychain_read.cpp"
 KEYCHAIN_HPP = ROOT / "agents/core/include/yuzu/agent/keychain_read.hpp"
 SHARED_NAMES = ("cert_der.hpp", "cert_object.hpp", "cert_rows.hpp", "cert_filter.hpp", "cert_x509.hpp",
@@ -1466,7 +1468,7 @@ def budget_site_findings(name: str, src: str) -> list[str]:
 
 def scanned_files() -> list[pathlib.Path]:
     plugin = sorted(p for p in PLUGIN_DIR.rglob("*") if p.is_file())
-    return plugin + [WIN_READ_CPP, WIN_READ_HPP, KEYCHAIN_CPP, KEYCHAIN_HPP] + [ROOT / "agents/shared" / n for n in SHARED_NAMES]
+    return plugin + [WIN_READ_CPP, WIN_READ_HPP, WIN_DELETE_CPP, WIN_DELETE_HPP, KEYCHAIN_CPP, KEYCHAIN_HPP] + [ROOT / "agents/shared" / n for n in SHARED_NAMES]
 
 
 def scan() -> list[str]:
