@@ -950,7 +950,7 @@ HASH_WIN_REFUSAL = re.compile(r"if\s*\(\s*auto\s+refused\s*=\s*refuse_own_handle
                               r"\s*request\.expected_object_dev\s*\)\s*\)"
                               r"\s*return\s+\*refused\s*;")
 # The object id the listing saw (a request without one is refused) is compared with the file index of the agent's OWN attribute handle,
-# after the volume, name and stream refusals and before the cache is asked or the data right is taken (ADR-3012 D4).
+# before the name, stream and volume refusals and before the cache is asked or the data right is taken (ADR-3012 D4).
 HASH_WIN_ID = re.compile(
     r"if\s*\(\s*expected_object_id\s*==\s*0\s*\)\s*return\s+refusal\s*\(\s*sh::DescriptorHashOutcome::descriptor_reused\s*\)\s*;\s*"
     r"BY_HANDLE_FILE_INFORMATION\s+file\s*\{\s*\}\s*;\s*"
@@ -1064,12 +1064,12 @@ def hash_findings(hash_tu: str) -> list[str]:
     once(r"\bhash_held_file_on_worker\b", "one hash body")
     once(r"\breopen_descriptor_file\b", "one reopen")
     once(r"\bnames_default_stream\b", "one named-stream test")
-    at = [m.start() for m in (HASH_WIN_ID.search(ident), HASH_WIN_VOLUME.search(ident), HASH_WIN_TRUSTED.search(ident),
-                              HASH_WIN_NAME.search(ident), HASH_WIN_STREAM.search(ident), HASH_WIN_REOPEN.search(ident),
+    at = [m.start() for m in (HASH_WIN_ID.search(ident), HASH_WIN_NAME.search(ident), HASH_WIN_STREAM.search(ident),
+                              HASH_WIN_VOLUME.search(ident), HASH_WIN_TRUSTED.search(ident), HASH_WIN_REOPEN.search(ident),
                               HASH_WIN_REOPEN_OK.search(ident), HASH_WIN_OWN.search(ident),
                               HASH_WIN_REFUSAL.search(ident), HASH_WIN_HASH.search(ident)) if m]
     if len(at) == 10 and at != sorted(at):
-        out.append(f"{HASH_TU}: the Windows leg's order is file index, volume, name, named-stream test, then the reopen, its "
+        out.append(f"{HASH_TU}: the Windows leg's order is file index, name, named-stream test, volume, then the reopen, its "
                    "judgment, the own handle's refusals and last the hash body: a named stream is refused before "
                    "the cache and before any data-right open")
     return out
