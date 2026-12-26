@@ -487,12 +487,14 @@ struct UsageKey {
 inline constexpr std::uint64_t kSliceSlackMs = 2000;
 
 /// The slice came back whole: add its rows and clear its marker in the same record. What its rows
-/// do not cover of its length, past the slack, is gap not_collected: a slice that returns DONE early
-/// does not make the rest of its interval covered.
-inline void settle_folded(DayRecord& rec, std::uint32_t session_id, const StagedSlice& slice) {
+/// do not cover of the time it ran (at most its length), past the slack, is gap not_collected. The
+/// wait from its end to the next start is counted by owed_ms at that start, so the unrun rest of its
+/// length is not counted here.
+inline void settle_folded(DayRecord& rec, std::uint32_t session_id, const StagedSlice& slice,
+                          std::uint64_t elapsed_ms) {
     fold_slice(rec, slice);
     if (const auto it = rec.open.find(session_id); it != rec.open.end()) {
-        const std::uint64_t own = slice_ms(it->second);
+        const std::uint64_t own = (std::min)(slice_ms(it->second), elapsed_ms);
         if (own > slice.total_ms + kSliceSlackMs)
             add_gap(rec, GapReason::not_collected, own - slice.total_ms);
     }

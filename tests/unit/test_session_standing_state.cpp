@@ -344,13 +344,19 @@ TEST_CASE("markers: a slice that folds short of its length lists the rest as not
     const std::uint64_t own = standing::slice_ms(t);
     standing::DayRecord rec;
     REQUIRE(standing::mark_open(rec, 3, t));
-    standing::settle_folded(rec, 3, slice_of({"foreground|a.exe|100000"}));
+    standing::settle_folded(rec, 3, slice_of({"foreground|a.exe|100000"}), own);
     CHECK(rec.gaps.at("not_collected") == own - 100'000);
+
+    // Time the slice never ran is not counted here: 100 s of rows in 100 s is no gap.
+    standing::DayRecord early;
+    REQUIRE(standing::mark_open(early, 3, t));
+    standing::settle_folded(early, 3, slice_of({"foreground|a.exe|100000"}), 100'000);
+    CHECK_FALSE(early.gaps.contains("not_collected"));
 
     // Within the slack a collector needs to come up: no gap.
     standing::DayRecord whole;
     REQUIRE(standing::mark_open(whole, 3, t));
-    standing::settle_folded(whole, 3, slice_of({"foreground|a.exe|" + std::to_string(own - 1500)}));
+    standing::settle_folded(whole, 3, slice_of({"foreground|a.exe|" + std::to_string(own - 1500)}), own);
     CHECK_FALSE(whole.gaps.contains("not_collected"));
 }
 
@@ -360,7 +366,7 @@ TEST_CASE("markers: mark then fold clears it; mark then lost records the elapsed
     standing::DayRecord rec;
     REQUIRE(standing::mark_open(rec, 3, t));
     CHECK(rec.open.at(3) == t);
-    standing::settle_folded(rec, 3, slice_of({"foreground|a.exe|1000"}));
+    standing::settle_folded(rec, 3, slice_of({"foreground|a.exe|1000"}), 1000);
     CHECK(rec.open.empty());
     CHECK(rec.ms.at("foreground|a.exe") == 1000);
 

@@ -2024,7 +2024,7 @@ standing::WriteResult SessionBridge::Impl::settle_standing_locked(const LiveSlic
     const auto elapsed_ms = static_cast<std::uint64_t>((std::max)(std::int64_t{0}, ended_w - slice.started_w)) * 1000;
     switch (how) {
     case Settle::folded:
-        standing::settle_folded(rec, session, slice.staged);
+        standing::settle_folded(rec, session, slice.staged, elapsed_ms);
         break;
     case Settle::refused:
         standing::settle_lost(rec, session, standing::GapReason::slice_refused, elapsed_ms);

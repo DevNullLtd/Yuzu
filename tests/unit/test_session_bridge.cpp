@@ -3881,8 +3881,8 @@ TEST_CASE("standing: a slice that returns early still folds, and the next one wa
     REQUIRE(rec);
     // Started when the backoff ended, not when the slice did.
     CHECK(rec->open == std::map<std::uint32_t, std::int64_t>{{1, 1'800'000'015}});
-    // The 290 s the slice did not cover, and the 5 s wait for its next start.
-    CHECK(rec->gaps.at("not_collected") == 295'000);
+    // Only the 5 s wait for its next start: the 290 s it did not run is covered by that next slice.
+    CHECK(rec->gaps.at("not_collected") == 5'000);
 }
 
 TEST_CASE("standing: a slice that does not return is cancelled after its end, then its channel is closed",
