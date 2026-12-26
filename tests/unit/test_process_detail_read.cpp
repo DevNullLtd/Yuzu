@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <future>
 #include <memory>
 #include <set>
@@ -41,15 +42,18 @@
 #include <proc_visibility.hpp>
 #endif
 #ifdef __APPLE__
+#include <mach-o/dyld.h> // _NSGetExecutablePath
 #include <sys/sysctl.h>
 #endif
 
 using namespace std::chrono_literals;
 using yuzu::agent::BoundedStatus;
 using yuzu::agent::kProcessDetailDeadline;
+using yuzu::agent::kProcessImagePathDeadline;
 using yuzu::agent::ProcessDetailRead;
 using yuzu::agent::read_process_details;
 using yuzu::agent::read_process_details_for_test;
+using yuzu::agent::read_process_image_path;
 namespace sh = yuzu::shared;
 
 namespace {
@@ -323,3 +327,22 @@ TEST_CASE("the handle count follows this process's real descriptors", "[.][proce
     CHECK(handles() == before);
 }
 #endif
+
+TEST_CASE("read_process_image_path answers this process's own executable",
+          "[process_detail][bounded_os_call][agent]") {
+    const auto spent = read_process_image_path(own_pid(), 0ms);
+    CHECK(spent.status == BoundedStatus::TimedOut);
+    CHECK(spent.path.empty());
+
+    const auto read = read_process_image_path(own_pid(), kProcessImagePathDeadline);
+    REQUIRE(read.status == BoundedStatus::Completed);
+#ifdef __APPLE__
+    std::array<char, 4096> self{};
+    auto size = static_cast<std::uint32_t>(self.size());
+    REQUIRE(::_NSGetExecutablePath(self.data(), &size) == 0);
+    CHECK(std::filesystem::equivalent(read.path, self.data()));
+#else
+    CHECK(read.path.empty());
+#endif
+}
+

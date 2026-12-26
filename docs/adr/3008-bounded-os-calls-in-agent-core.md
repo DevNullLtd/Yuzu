@@ -407,6 +407,13 @@ false, no rows and a `fault` that says why (`os_error` with its code, `empty`, `
 optional: a named pid lists that one process, and the same file's `open_files` action reads descriptors through
 `read_open_descriptors` and not through this function.
 
+`yuzu::agent::read_process_image_path` (the same header, `kProcessImagePathDeadline` 5000 ms,
+`g_process_image_path_slot` in `process_image_path_read.cpp`) bounds one `proc_pidpath` call for one pid, on macOS;
+on Linux and Windows the worker makes no OS call and the path is empty. It returns the path as copied text, empty when
+the OS gave none. Measurement (2026-12-26, one macOS 27.3.1 arm64 host, a debug build, load average about 2, an
+ordinary user; a throwaway program with the same call, not committed): three runs of 20 passes over 843 processes,
+16,860 calls a run, median 0.9 microseconds, the slowest call of all 663 microseconds.
+
 `yuzu::agent::read_account_names` bounds the lookups of the account names behind process owner ids: `getpwuid_r` and
 `LookupAccountSidW` can reach a directory service and have no timeout of their own.
 

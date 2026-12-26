@@ -41,4 +41,17 @@ inline constexpr std::chrono::milliseconds kProcessDetailDeadline{10000};
 YUZU_EXPORT ProcessDetailRead read_process_details(std::optional<std::uint32_t> pid,
                                                    std::chrono::milliseconds deadline);
 
+struct ProcessImagePathRead {
+    BoundedStatus status = BoundedStatus::Rejected;
+    std::string path; ///< empty when the OS gave none, and on an OS other than macOS
+};
+
+/// The longest one image path read may take, the wait for its one slot included.
+inline constexpr std::chrono::milliseconds kProcessImagePathDeadline{5000};
+
+/// The image path of one process, from proc_pidpath on macOS. It reads no listing: a caller that
+/// must know the pid was not reused checks the start stamp itself.
+YUZU_EXPORT ProcessImagePathRead read_process_image_path(std::uint32_t pid,
+                                                         std::chrono::milliseconds deadline);
+
 } // namespace yuzu::agent
