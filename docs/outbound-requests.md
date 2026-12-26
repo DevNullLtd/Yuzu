@@ -347,7 +347,10 @@ change was made. It carries no `Retry-After` header and its `retry_after_ms` is 
 whose `retry_after_ms` is `null`), the server does not retry it or read the request again, and the outcome audit row
 is `failure` with `reason=outcome_unknown`. Read the
 request: its state, reason and generation show whether the change was made. The same call can then be
-made again; it answers a repeat when the change was made and the request has not moved on.
+made again; it answers a repeat when the change was made and the request has not moved on. A supervised MCP
+token needs a new approval for the second call, because the first one used its ticket. Read the request
+again just before you repeat a cancel: if the first one was not made and another operator replayed the
+request since, the second one ends the replayed request.
 
 The get view lists the actions a request accepts (`accepted_actions`, by the request's state alone: a
 `dead` request whose variables were removed still lists `replay`, and the replay is then refused
@@ -744,6 +747,9 @@ system row marked `reconciled=true`) before the change. The outcome row follows,
   when a replay is refused as `queue_full` (the row names `reason=queue_full`). When the store's commit of a
   change that matched failed, the row is `failure` with `reason=outcome_unknown`: the change may or may not
   have been made, and the answer is `503` `outcome_unknown` (see [Cancel and resolve](#cancel-and-resolve)).
+  The audit store uses the same database, so this row can be lost too, and that loss is not counted: an
+  `attempted` row with no outcome row means that the outcome is unknown. A repeat that finds the change
+  made writes no row, so the request itself is the record of whether it was made.
 
 A request that does not exist when it is first read (`not_found`), a request store that is not open, and a repeat of an action
 that already took effect when the request is first read (see the repeats under Cancel and resolve) write no row.

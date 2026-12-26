@@ -366,7 +366,7 @@ the requests behind it are sent without it. Resume the connection first, then re
 | `attempt_mismatch` | the request moved on. Read it again |
 | `queue_full` | a queue cap would be passed. Retry after the wait given, or free capacity ([The queue is filling](#the-queue-is-filling)). For a keyed `dead` request whose followers fill the cap, waiting does not help: cancel one of the waiting requests |
 | `payload_expired`, `not_replayable`, `wrong_state` | as above: submit a new request (cancel a keyed `dead` request first), fix what is named, or nothing to do |
-| `outcome_unknown` | `503`, no `Retry-After`: the commit failed and it is not known whether the replay was made. Read the request: `pending` with the reason `operator_replayed` and a generation one higher means it was. Then make the same call again |
+| `outcome_unknown` | `503`, no `Retry-After`: the commit failed and it is not known whether the replay was made. Read the request: `pending` with the reason `operator_replayed` and a generation one higher means it was. Then make the same call again (a supervised MCP token needs a new approval for it). If the sender has already claimed the request, see the paragraph below |
 
 A repeat of a replay that already took effect answers `200` with `repeat: true` and changes nothing. If
 the reply to a replay was lost, a retry can answer `wrong_state` or `attempt_mismatch` instead once the
@@ -934,9 +934,12 @@ and the rows of any attempt that was made).
   attempts and search the vendor first. There is no bulk replay and no count limit on the replays of
   one request. A replay on a paused connection waits at most the request's 24 hour lifetime, then the
   request ends `expired`: resume the connection first. After an outage, replay a large `dead` backlog
-  in batches: check that the connection is unpaused and its breaker closed, keep each batch under the
-  queue headroom (a replay adds a queued request to the global count and the byte total, and to its
-  submitter's count unless the request holds an ordering key, which already counts there), and watch `yuzu_server_outbound_queue_depth`.
+  in batches. Check that the connection is unpaused, then replay one request first: when nothing is queued
+  on the connection an open breaker stays open, and that request is the test that closes it. Keep each batch
+  under the queue headroom (a replay adds a queued request to the global count and the byte total, and to
+  its submitter's count unless the request holds an ordering key, which already counts there), and small
+  enough to be sent within 24 hours at the connection's pace, because a replayed request that is not sent
+  by then ends `expired` and cannot be replayed. Watch `yuzu_server_outbound_queue_depth`.
 - A preview is what the next send would be now. It does not promise success: it does not run the
   submitter's re-authorisation, spacing, the circuit breaker, quota, the credential or the transport
   checks, so a send can still be refused or held. It never shows a personal value or the credential.
