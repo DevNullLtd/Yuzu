@@ -106,6 +106,20 @@ const Unit& unit_at(const VolumePlan& p, const std::string& mp) {
     return p.units.front();
 }
 
+#if !defined(_WIN32)
+/// `m` as a search of `root` reads it: streamed through the reader's keep rule (fsr::kept_for_plan).
+std::optional<yuzu::shared::MountTable> read_kept(const Mounts& m, const std::string& root, Os os) {
+    std::size_t at = 0;
+    return yuzu::shared::fs_walk::read_mount_entries_stream(
+        [&](char* buf, std::size_t len) {
+            const std::size_t n = m.text.copy(buf, len, at);
+            at += n;
+            return static_cast<ssize_t>(n);
+        },
+        [&](const yuzu::shared::MountEntry& e) { return fsr::kept_for_plan(e, root, os); });
+}
+#endif
+
 } // namespace
 
 TEST_CASE("file_search volumes: allow-listed mounts become units in byte order, the mount containing the root first",
@@ -891,14 +905,7 @@ TEST_CASE("file_search volumes: a named root below a network-backed overlay plan
     m.add("/o/disk", "ext4", "8:2");
     for (const std::string root : {std::string{"/o/disk"}, std::string{"/o/disk/sub"}}) {
         CAPTURE(root);
-        std::size_t at = 0;
-        const auto table = yuzu::shared::fs_walk::read_mount_entries_stream(
-            [&](char* buf, std::size_t len) {
-                const std::size_t n = m.text.copy(buf, len, at);
-                at += n;
-                return static_cast<ssize_t>(n);
-            },
-            [&](const yuzu::shared::MountEntry& e) { return fsr::kept_for_plan(e, root, Os::linux_os); });
+        const auto table = read_kept(m, root, Os::linux_os);
         REQUIRE(table);
         const VolumePlan p = build_plan(*table, root, Os::linux_os);
         REQUIRE(p.valid);
@@ -1965,14 +1972,7 @@ TEST_CASE("file_search volumes: an overlay over NFS that an overlay root rests o
     m.add("/mnt/nfs", "nfs4", "0:60", "/", "srv:/e");
     for (const std::string root : {std::string{"/"}, std::string{"/home"}}) {
         CAPTURE(root);
-        std::size_t at = 0;
-        const auto table = yuzu::shared::fs_walk::read_mount_entries_stream(
-            [&](char* buf, std::size_t len) {
-                const std::size_t n = m.text.copy(buf, len, at);
-                at += n;
-                return static_cast<ssize_t>(n);
-            },
-            [&](const yuzu::shared::MountEntry& e) { return fsr::kept_for_plan(e, root, Os::linux_os); });
+        const auto table = read_kept(m, root, Os::linux_os);
         REQUIRE(table);
         const VolumePlan p = build_plan(*table, root, Os::linux_os);
         REQUIRE(p.valid);
@@ -1992,14 +1992,7 @@ TEST_CASE("file_search volumes: a share covered by a local mount still makes the
     // `/` keeps the covering entry (it replaces the share's); `/home` refuses it (the share's entry is removed)
     for (const std::string root : {std::string{"/"}, std::string{"/home"}}) {
         CAPTURE(root);
-        std::size_t at = 0;
-        const auto table = yuzu::shared::fs_walk::read_mount_entries_stream(
-            [&](char* buf, std::size_t len) {
-                const std::size_t n = m.text.copy(buf, len, at);
-                at += n;
-                return static_cast<ssize_t>(n);
-            },
-            [&](const yuzu::shared::MountEntry& e) { return fsr::kept_for_plan(e, root, Os::linux_os); });
+        const auto table = read_kept(m, root, Os::linux_os);
         REQUIRE(table);
         const VolumePlan p = build_plan(*table, root, Os::linux_os);
         REQUIRE(p.valid);
