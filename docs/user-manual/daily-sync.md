@@ -674,10 +674,14 @@ serial + UUID), `device_identity`, `os_info`, and `network_config` plugins. It
 deliberately: those change between cycles and would flip the content hash every
 sync, defeating the hash-skip protocol.
 
-- **Windows domain and adapter reads.** On Windows, if the domain-join read or the
-  network adapter read gets no answer within 5 seconds, or the adapter read fails,
-  the agent skips that `device_ci` cycle; the stored record stays as it was, and a
+- **Windows domain, OU and adapter reads.** On Windows, if the domain-join read, the
+  computer object read behind `ou` (made only for a host joined to a domain) or the
+  network adapter read gets no answer within 5 seconds, or one of them answers with an
+  error, the agent skips that `device_ci` cycle; the stored record stays as it was, and a
   read that stays hung or keeps failing keeps it from updating.
+- **Linux domain.** On Linux, `domain` is the Active Directory domain named by sssd's
+  InfoPipe, `realm list` or `/etc/sssd/sssd.conf`. When none of those can be read, `domain`
+  returns 1 and the agent skips that `device_ci` cycle in the same way.
 - **Scope / privacy.** Machine-scope only (no per-user data), but serial/UUID/MAC
   are device-persistent identifiers — treat as potentially personal data where a
   device is person-assigned. The `fc_hba` and `iscsi` sections declare Fibre Channel port and

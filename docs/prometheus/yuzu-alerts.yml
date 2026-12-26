@@ -7771,11 +7771,14 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/upgrading.md#product-packs-migrate-to-postgres-productpackstore-adr-0054"
       - alert: YuzuProductPackCompensationPartial
         # #3481: install()'s best-effort compensating rollback (undoing
-        # already-installed sibling-store content after a late persist or
-        # duplicate-item-id failure) did not fully succeed at least once — a
+        # already-installed sibling-store content after a late persist,
+        # duplicate-item-id, later database error or later authorization
+        # refusal, #10614) did not fully succeed at least once — a
         # sibling delete itself failed (referential-integrity refusal outside
-        # the bundle's own dependency chain) or compensate_fn threw. Either
-        # way this is a KNOWN, NOT auto-retried gap (see the changelog
+        # the bundle's own dependency chain), compensate_fn threw, or an
+        # undo met a database error and the items after it were not tried
+        # ("NOT TRIED" log lines). In every case
+        # this is a KNOWN, NOT auto-retried gap (see the changelog
         # fragment and product_pack_store.hpp) — a residual orphan needs
         # manual/operator cleanup via that sibling store's own DELETE route
         # (no bulk reconciliation sweep exists). RELIES ON THE PRE-SEED in
@@ -7798,9 +7801,10 @@ groups:
             it OR was never attempted because the transaction's true outcome
             couldn't be confirmed. READ THE PAIRED spdlog::error LINE FIRST —
             it distinguishes the two shapes. If it names a specific kind/item
-            id ("compensation FAILED for <kind> '<item_id>'"), that item is a
-            confirmed orphan: delete it directly through that sibling store's
-            own route (DELETE /api/instructions/{id}, /api/policies/{id} or
+            id ("compensation FAILED for <kind> '<item_id>'" or "compensation
+            NOT TRIED for <kind> '<item_id>'"; one attempt can log several),
+            each item named is a confirmed orphan: delete it directly
+            through that sibling store's own route (DELETE /api/instructions/{id}, /api/policies/{id} or
             /api/policy-fragments/{id}, /api/workflows/{id}); delete the
             schedules, workflows and fragments that name an orphan definition first,
             because its DELETE answers 409 while they exist. If it instead
@@ -10449,6 +10453,35 @@ groups:
             flag is off, another server turned four-eyes on: start this one with the flag too, or
             turn four-eyes off deliberately with --four-eyes-acknowledge-disable.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#recovery"
+      - alert: YuzuFourEyesAutomationRefused
+        # Four-eyes P2 (owner ruling D2 A): while four-eyes is enforcing, a schedule, a schedule's
+        # outbox delivery, a policy remediation, a policy check or an /auto Deploy run whose action
+        # changes a device stops before it sends anything (four_eyes_automation.hpp). The counter
+        # is pre-seeded at 0 for every automation and reason at boot, so the first refusal is an
+        # increase. The alert is active for about 15 minutes after each refusal and then clears; a
+        # schedule refused less often than every 15 minutes makes it fire and clear in turn. Three
+        # labels name something to act on: schedule (a schedule to disable), policy_check (a policy
+        # to disable) and deployment (a deploy page to close, or a deployment to delete).
+        # schedule_delivery counts each queued occurrence once and policy_remediation counts manual
+        # remediate requests, so neither has anything to disable.
+        expr: |
+          sum by (instance, automation, reason) (increase(yuzu_four_eyes_automation_refused_total[15m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Four-eyes stopped a {{ $labels.automation }} automation on {{ $labels.instance }}"
+          description: >-
+            On {{ $labels.instance }} four-eyes refused a {{ $labels.automation }} run with
+            {{ $labels.reason }} in the last 15 minutes, before anything was sent. While four-eyes is
+            enforcing, schedules, policy remediation, policy checks and /auto Deploy runs that change a
+            device do not run. schedule with second_person_required: disable the schedule its audit
+            row names. policy_check with second_person_required: disable the policy its blocked rows or
+            policy.dispatch row name. deployment: close its deploy page, or delete the deployment.
+            schedule_delivery and policy_remediation: nothing to disable, it clears 15 minutes after
+            the last refusal. With four_eyes_state_unknown the state could not
+            be read: see YuzuFourEyesStateUnknown.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing"
       - alert: YuzuFourEyesStateUnknown
         # No read of the durable state has succeeded for more than 180 s. A server whose own flag is
         # off then enforces with four_eyes_state_unknown at every dispatch; a server whose flag is on

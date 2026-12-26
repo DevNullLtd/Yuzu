@@ -11,6 +11,23 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## ⚠️ Breaking: `device_identity.ou` and `device_identity.domain` write no row and return 1 when their read fails, Linux `domain` is the directory join only, and `site` is a Windows action
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
+
+**In short.** Affected: anything that reads `device_identity.domain` or `device_identity.ou`, and the daily sync's device record, which requires both. To do: treat a failed `domain` or `ou` command as no answer, never as `N/A` or as "not joined".
+
+**What this build does.**
+
+- **Windows `domain` and `ou`.** Each makes one bounded read of 5 seconds: the join status for `domain`, and the join status then the computer object's distinguished name for `ou` (a host that is not joined to a domain makes no directory call and answers `ou|N/A`). A read that gets no answer, or answers with a Win32 error, writes no row and returns 1 with a `CONSTRAINED` result status, `windows:device_identity:join_information:<cause>` or `windows:device_identity:computer_object_name:<cause>`, where `<cause>` is a bounded cause or `win32_<code>`. A joined host whose distinguished name comes back empty fails the same way.
+- **Windows `site`.** `device_identity.site` is a read-only action, `Inventory:Read`, with no gate. It answers the host's Active Directory site, `N/A` for a host in no site, and `site|-` with a result status when the read fails or gets no answer (return 0). Linux and macOS write no row and declare `UNAVAILABLE`.
+- **Linux `domain`.** The domain is the Active Directory domain the host is joined to, from sssd's InfoPipe, then `realm list`, then `/etc/sssd/sssd.conf`, each read only while the ones before named none; a domain that is not an Active Directory domain names no join. `/etc/resolv.conf` is never read. A source that read cleanly and named no domain answers `domain|N/A` and `joined|false`. A host where no source can be read, or where InfoPipe lists an Active Directory domain it cannot name and nothing else answers, writes no row and returns 1.
+- **The daily sync.** `domain` and `ou` are required: a return code of 1 from either skips that `device_ci` cycle and the stored record stays as it was.
+
+**Who is affected.** Scripts and automation that read `domain` or `ou` and expect a row, an `N/A` or a return code of 0 on a host where the directory cannot be reached; and anything that reads the Linux `domain` value as the host's DNS domain. Where the agent cannot read InfoPipe or `sssd.conf`, `realm list` is the source that answers. `/etc/sssd/conf.d` is not read, and a `[domain/NAME]` section counts when its own `enabled = true` says so, never when `enabled = false`, and otherwise only when `[sssd] domains=` (comma separated) lists it or is absent.
+
+**What to do.** Treat a return code of 1 from `domain` or `ou` as no answer and run the command again once the directory is reachable; the daily sync tries again on its own schedule. Read `domain` on Linux as the directory domain, not the DNS domain.
+
 ## Reserved sources keep login capacity during a flood (#10879)
 
 `--auth-reserved-source-cidr` (`YUZU_AUTH_RESERVED_SOURCE_CIDRS`) defaults to `127.0.0.0/8,::1/128`. A request from a listed address is rate limited by its own login and API limiter instances and may use 2 extra password-hash slots, so a break-glass sign-in from it is admitted when other addresses have filled the limiter. It skips no authentication, lockout, MFA or audit. A list replaces the default; `none` reserves nothing; a range wider than /16 (IPv4) or /48 (IPv6), outside `127.0.0.0/8`, stops the server from starting. With no trusted proxy configured, and a reserved list or the account lockout active, the server logs that posture as a WARNING: behind a proxy on the same host every client is loopback, so declare the proxy. Label values: `yuzu_auth_client_key_degraded_total{reason="no_claim_reserved_peer"}` and `yuzu_rate_limiter_overflow_total{limiter="login_reserved"|"api_reserved"}`. Container installs have no reservation for a remote operator unless the management range is listed and distinguishable; see [Authentication](authentication.md#reserved-sources-break-glass-during-a-login-flood).
@@ -61,6 +78,45 @@ sent (read the body `status`, not only the HTTP code). The REST v1 route and MCP
 the same stop as `aborted` with the refusal token as `reason` once something was sent; a refusal at the first step is their ordinary
 nothing-reached answer, with the token as `reason`. The policy-fragment and product-pack
 authoring routes carry the refusal's token (for example `second_person_required`) in `error.reason`.
+
+## Behaviour change: with four-eyes enforcing, five automations stop before they send (#6065)
+
+This applies only to a server that enforces four-eyes (its `--four-eyes-mandatory` preview flag is on,
+the durable state is on, or it cannot read that state; see the entry above). With four-eyes not enforcing
+nothing changes. While it enforces, these five stop before they claim or send an action that changes a
+device, and report why (details: [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing)):
+
+* **Schedules.** A due schedule with such an action is refused and moves to its next due time. An occurrence
+  already queued, including one queued before four-eyes was turned on and one that carries an
+  approval, is marked failed (`four_eyes_schedule_refused`) and not sent.
+* **Policy remediation.** `POST /api/policies/{id}/remediate` answers `403` with `error.reason`
+  `fix_blocked_four_eyes` and takes no claim; the targeted devices that are `non_compliant` (or
+  already `blocked`), that no other remediation owns and that are below the retry cap show
+  `blocked` with that reason. A compliant, unknown, error or never-checked device keeps its status.
+  A policy check or post-fix check whose action changes a device is refused before it is sent:
+  its devices show `blocked` with `check_blocked_four_eyes`, and `POST /api/policies/{id}/evaluate`
+  answers `403` with that reason. A check that only reads still runs.
+* **`/auto` Deploy.** A running deployment stages and runs nothing more and stays `running`;
+  `GET /api/v1/deployments/{id}` and MCP `get_deployment` carry a new `four_eyes_hold` field.
+  **Schema:** the `deployment_run_store` schema runs migration 4 at the first start: a sequence and a
+  `claim_token` column on `deployment_device`, which ties a retried write to the claim it belongs
+  to. It only adds; there is no operator action.
+* **Bundles.** A bundle with such a step is refused before step one (listed so the five are in one
+  place).
+* **Workflows.** A workflow with such a step is refused before step one, on every route,
+  including the dashboard route `POST /api/workflows/{id}/execute`: no step is sent and no execution
+  is created.
+
+**Product packs are refused whole (#10614).** A product pack in which a policy fragment or a policy is
+refused for authorization (`second_person_required` while four-eyes is enforcing, `forbidden`,
+`forensics_read_required`, or a check that could not be answered) stores nothing: `POST
+/api/product-packs` answers `403` (or `503`) and names the refused document. Every fragment and policy is checked before the first document is stored. This applies with
+four-eyes off too. Other document errors (an invalid approval mode, an unknown fragment) give a
+partial install: `201` with those documents among `errors`.
+
+The five automations return in a later release that records a second person's approval for an
+automated run. New metric `yuzu_four_eyes_automation_refused_total{automation,reason}` and alert
+`YuzuFourEyesAutomationRefused` (warning), which fires for about 15 minutes after each refusal. What to do depends on its `automation` label: see [four-eyes.md](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing).
 
 ## Behaviour change: new `outbound_connection_store` schema
 
@@ -1234,13 +1290,13 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
 
-**In short.** Affected: anything that reads the `enabled` column of `users.local_users`; anything that reads `users.local_users` on a Linux or macOS host where the per-account tools take more than 30 seconds in all; anything that reads the Windows results of `users` (`logged_on`, `sessions`, `local_users`, `local_admins`, `group_members`), `shares.list`, `filesystem_posture.snapshots`, `device_identity.domain` or `network_config` (`adapters`, `ip_addresses`, `dns_servers`); and Echo's Windows `user` and inbound `mapdrive` sources. To do: read `enabled` as a string; treat a failed command as no answer, never as an empty list; and treat a constrained result as incomplete, never as the whole list or as an empty one (rows may be missing; the rows it does carry were read, except a placeholder or status row that only reports on the read, such as `snapshot|-|-|none|...`).
+**In short.** Affected: anything that reads the `enabled` column of `users.local_users`; anything that reads `users.local_users` on a Linux or macOS host where the per-account tools take more than 30 seconds in all; anything that reads the Windows results of `users` (`logged_on`, `sessions`, `local_users`, `local_admins`, `group_members`), `shares.list`, `filesystem_posture.snapshots`, `device_identity.domain`, `device_identity.ou` or `network_config` (`adapters`, `ip_addresses`, `dns_servers`); and Echo's Windows `user` and inbound `mapdrive` sources. To do: read `enabled` as a string; treat a failed command as no answer, never as an empty list; and treat a constrained result as incomplete, never as the whole list or as an empty one (rows may be missing; the rows it does carry were read, except a placeholder or status row that only reports on the read, such as `snapshot|-|-|none|...`).
 
 **What changed.**
 
 - `users.local_users` `enabled` is a string (`true`, `false`, `unknown`); it was a bool. On macOS it reads `unknown` when the login-shell read fails or is cut off, where it used to read `true`.
 - When Windows refuses to list logon sessions, `users.logged_on` and `users.sessions` fail (return code 1) with a constrained result and no rows, instead of reporting nobody logged on. The Windows error code is in the agent log, and Echo skips that `user` tick.
-- The Windows reads have a time limit: 5 seconds per read, the group and administrator member reads included (per page for `shares.list`), 10 seconds for the local account list and 15 seconds for volume snapshots. A read that misses its limit, even if it would later have succeeded, is reported constrained. `users`, `device_identity.domain` and `network_config` then fail the command, and `users.local_users`, `local_admins` and `group_members` write an `error` row (in `local_users` its `enabled` field reads `unknown`). `shares` and `filesystem_posture` return 0. Echo skips that tick of its `user` or inbound `mapdrive` source.
+- The Windows reads have a time limit: 5 seconds per read, the group and administrator member reads included (per page for `shares.list`), 10 seconds for the local account list and 15 seconds for volume snapshots. A read that misses its limit, even if it would later have succeeded, is reported constrained. `users`, `device_identity.domain`, `device_identity.ou` and `network_config` then fail the command, and `users.local_users`, `local_admins` and `group_members` write an `error` row (in `local_users` its `enabled` field reads `unknown`). `shares` and `filesystem_posture` return 0. Echo skips that tick of its `user` or inbound `mapdrive` source.
 - New caps, each reported constrained: Windows account and member lists stop at 16,384 entries and the session list at 4,096 sessions (the rows read are written and the command returns 0; Echo records no `user` events from a capped session list), and on Linux and macOS `users.local_users` stops starting per-account tools after 30 seconds and lists the remaining accounts with unknown fields (on macOS their `description` reads `-`).
 - A Windows adapter read whose sizing call fails now fails the `network_config` action (return code 1); it used to read as a host with no adapters.
 
@@ -1370,7 +1426,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **What this build does.**
 
-- **Storing a fragment checks the person storing it.** The caller needs `Policy:Write` and must be authorised, as an interactive dispatch would require, for the `plugin.action` of every instruction the fragment's `check`, `fix` and `postCheck` name. An instruction that does not exist, or names no action, is a `400`; one the caller may not run is a `403`; a check that cannot be answered is a `503` with `retry_after_ms` 5000. The answers are stored with the fragment as its record of approved pairs, with the caller as `approved_by` and the time as `approved_at`. A product pack's fragments are stored the same way, by the person installing the pack; a refused fragment is one of the pack's failed documents, with its own `policy_fragment.create` audit row. Pack documents install by kind, definitions first, so a pack's fragment can name a definition the same pack carries.
+- **Storing a fragment checks the person storing it.** The caller needs `Policy:Write` and must be authorised, as an interactive dispatch would require, for the `plugin.action` of every instruction the fragment's `check`, `fix` and `postCheck` name. An instruction that does not exist, or names no action, is a `400`; one the caller may not run is a `403`; a check that cannot be answered is a `503` with `retry_after_ms` 5000. The answers are stored with the fragment as its record of approved pairs, with the caller as `approved_by` and the time as `approved_at`. A product pack's fragments are stored the same way, by the person installing the pack; a refused fragment refuses the whole pack (#10614, see the #6065 entry), with its own `policy_fragment.create` audit row. A pack's fragment names a definition that already exists: a definition the pack carries is stored under a generated id, which the fragment cannot name.
 - **Every policy dispatch compares the instruction with that record.** An instruction that resolves to a `plugin.action` other than the recorded one is refused (`instruction_pair_mismatch`); a fragment with no record is refused (`snapshot_missing`). Nothing is sent and the devices show `blocked`. An instruction that does not exist gives its devices an `error` verdict (`instruction_missing`). `POST /api/policies/{id}/evaluate` and `/remediate` answer `409` with that `error.reason`; for the two snapshot reasons the remediation text gives the re-approve path for the policy's fragment.
 - **Re-approving replaces the record.** `POST /api/policy-fragments/{id}/reapprove` needs `Policy:Write` and the caller authorised for every instruction the fragment names. It is compare-and-set (`409` when the record changed or the fragment was deleted meanwhile), writes an `attempted` audit row before the change and answers `503` (`audit_unavailable`) without changing anything when that row cannot be stored. It is exempt from MFA step-up, like fragment create.
 - **A manual remediation checks the person who asks.** `POST /api/policies/{id}/remediate` runs the fix as the server, so it also requires the caller to be authorised for the fix's `plugin.action` (`403`, or `503` when that cannot be checked; no device status written), and the fix reaches only devices the caller may execute on (`409` when none is left; `503` when the caller's devices cannot be read).
@@ -2775,6 +2831,8 @@ On the agent's main process `CapEff`, `CapPrm` and `CapBnd` read `00000000000800
    ```
 
 With both capabilities removed, serial and UUID read `unknown` again and the two plugins above return to their refusal answers. If your policy forbids ambient capabilities, or you want SELinux or AppArmor alone to decide what the agent can read, use choice 1 or 2.
+
+**Linux `domain` without the capability.** On a host that is not joined but has `sssd-common` installed (on hosts where `/etc/sssd` is not world-searchable, as on the RHEL family), an agent without `CAP_DAC_READ_SEARCH` gets `EACCES`, not `ENOENT`, when it opens the `sssd.conf` that does not exist. The `device_identity` `domain` action reads that as unreadable and writes no row and returns 1, so the daily sync's required `domain` row is missing for that host. To get the row, grant the agent the capability the packaged unit grants (`AmbientCapabilities=CAP_DAC_READ_SEARCH`), or run the agent where `/etc/sssd/sssd.conf` is readable.
 
 **Existing capability drop-ins.** The unit sets a capability bounding set, so a drop-in of yours that adds a capability (for example `AmbientCapabilities=CAP_NET_BIND_SERVICE`) no longer gets it. On systemd 259 the agent still starts and the added capability is silently dropped (observed on a Linux host; other systemd versions are untested). Add the same capability to `CapabilityBoundingSet=` in that drop-in too (both settings add to the unit's values), restart the agent, and check `CapBnd` with the verify command.
 
