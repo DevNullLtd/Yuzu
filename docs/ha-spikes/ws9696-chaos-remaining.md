@@ -20,7 +20,7 @@ numbers they are. Mapping onto the old numbering is the project lead's to confir
 | Degraded read: Postgres unreachable from both replicas, with and without one unknown session | run |
 | Back-to-back server restarts at three gaps | run |
 | CH-2 at scale (4096 sessions on a gateway; this rig has about 33) | **not run** |
-| A stale verdict interleaving with `ProxyRegister` (the verdict-to-pop window is milliseconds) | **not run**, not constructed |
+| A stale verdict interleaving with `ProxyRegister` (the verdict-to-pop window is milliseconds [inferred], not measured) | **not run**, not constructed |
 | One further scenario implied by the seven in the ledger row | **not identified** |
 
 ## Setting
@@ -38,8 +38,9 @@ numbers they are. Mapping onto the old numbering is the project lead's to confir
   The floor is `max(1, min(16, Agents div 64))`, so 1 here.
 - **Reading the counter [measured].** `yuzu_gw_registration_replay_triggered_total{trigger="server_lost_state"}`
   is a full replay (every agent the node holds). `trigger="heartbeat"` replays only the sessions a verdict
-  listed and is NOT a full replay. Counting "all triggers" overstates full replays by about two orders of
-  magnitude after a server restart, because it is almost all `heartbeat`.
+  listed and is NOT a full replay. After a server restart the all-triggers total rose by 147 to 267 per round while
+  `server_lost_state` rose by 0, because the increase is almost all `heartbeat`; read the per-label counter,
+  never the total.
 
 ## Cooldown
 
@@ -55,6 +56,13 @@ nominal one.
 | First replay did not fire (trial 13, voided) | 1 |
 | Second drop at a measured gap under 60 s: cooldown held | **7 of 7**, 0 fired |
 | Second drop at a measured gap of 60 s or more: fired | **7 of 8**; 1 held |
+
+A "held" outcome means the rows came back, and no second full replay had been seen by then; the harness did not
+re-read the counter afterwards, so a replay deferred past that point would not show. The seven fires at nominal
+gaps of 35 and 50 s all sit at a measured 60 to 62 s, which is consistent with a replay held back until the
+cooldown expired [inferred], and 6 of the 8 trials in that bin measured exactly 60 s, so "a measured 60 s" is
+weak evidence about the true gap (the measurement can err in either direction). Of the 16 trials, 15 were valid
+and 1 void; "harness failures: 0" does not count void trials.
 
 The one hold at a measured 60 s (trial 12) is not a cooldown result: the evidence was that every session was
 unknown, so it says nothing about the cooldown. 0 of 7 is a bound, not a rate. An earlier, invalid run had one
@@ -108,8 +116,10 @@ column is 0 in all nine.
 - **The rig changed mid-series.** The cooldown run used `max_connections=100`; the degraded-read run and the
   back-to-back run used 300. At 100, the two replicas held about 97 of the slots, and the harness's
   `yuzu`-role reads returned nothing. The harness now reads Postgres as the superuser. Each replica held about
-  50 connections against a `--postgres-pool-size` default of 16 [measured; not explained]. After the change
-  they held 13 each. This is recorded here and not filed as an issue.
+  50 connections against a `--postgres-pool-size` default of 16 [observed during the series; the connection counts and the two `max_connections` values are not kept in the
+  citable run directories; not explained]. After the change they held 13 each. The cause is unknown, so
+  nothing here supports sizing a production `max_connections`, or assuming N replicas need N times the pool
+  size. This is recorded here and not filed as an issue.
 - **A rate limit hid failures in earlier runs.** The server REST limiter defaults to 100 requests per second
   per source IP and answers 429. The closing probe's burst of about 400 requests was scored `rig_error` in two
   earlier cooldown runs. The probe client now staggers its sends by 15 ms. Those runs are not used.

@@ -988,9 +988,8 @@ chaos_poll_trigger() { # chaos_poll_trigger GATEWAY BEFORE SECS : 0 as soon as t
     return 1
 }
 # ---- chaos: cooldown, degraded-read, back-to-back (#9696) --------------------------------------------------
-# What these are and are not (docs/ha-spikes/ws9696-chaos-remaining.md): the #9214 ledger names CH-1, CH-2 (at scale) and
-# CH-3 only; the remaining faults it lists (degraded directory read, cooldown timing, stale verdict, back-to-back
-# restarts) are named here by FAULT, not by an invented CH number. All counts are OBSERVATIONS: a command fails only
+# What these are and are not (docs/ha-spikes/ws9696-chaos-remaining.md): the only trace of the original scenario numbers is the #9214
+# ledger row chaos-1-scenarios-not-run, which is not enough to recover them; the faults below are named here by FAULT, not by an invented CH number. All counts are OBSERVATIONS: a command fails only
 # when the harness is invalid. A fault is injected in this disposable rig only; none of it is a deployment event.
 chaos_server_faults_undo() { # flush the OUTPUT rules chaos_server_fault added; a marker file survives a killed run
     local f="${STATE:-}/chaos-server-fault-active" c rc=0
@@ -1042,7 +1041,7 @@ chaos_drop_all_routes() { # chaos_drop_all_routes NODE_IP : delete every live ro
 }
 chaos_rows_on() { psql_q "SELECT count(*) FROM gateway_route_store.agent_routes WHERE gateway_node LIKE '%@$1' AND session_id IS NOT NULL AND lease_until > now()"; }
 chaos_replay_idle() { # chaos_replay_idle GATEWAY : 0 when its replay queue is empty (the walk and the queue are finished)
-    local f v; f="$(mktemp "$STATE/q.XXXXXX")" || return 1
+    local f v=; f="$(mktemp "$STATE/q.XXXXXX")" || return 1
     gw_scrape "$1" "$f" && v="$(prom_value "$f" yuzu_gw_registration_replay_queue_depth)"; rm -f "$f"
     [ "$v" = 0 ] || [ "$v" = absent ]
 }
@@ -1117,7 +1116,7 @@ chaos_cooldown() {
         chaos_drop_all_routes "$ip" >/dev/null || { fail "trial $t: the first drop failed"; break; }
         chaos_poll_trigger "$g1" "$v0" "$wait_s"; rc=$?
         [ "$rc" != 2 ] || { fail "trial $t: counter unreadable"; break; }
-        if [ "$rc" != 0 ]; then void=$((void + 1)); echo "$t,$gap,na,0,void_first_did_not_fire" >> "$out/trials.csv"; note "trial $t: void: the first drop started no full replay in ${wait_s}s"; last_end=$SECONDS; wait_for "gateway-1's rows to come back" 90 test "$(chaos_rows_on "$ip")" -ge 3; continue; fi
+        if [ "$rc" != 0 ]; then void=$((void + 1)); echo "$t,$gap,na,0,void_first_did_not_fire" >> "$out/trials.csv"; note "trial $t: void: the first drop started no full replay in ${wait_s}s"; last_end=$SECONDS; wait_for "gateway-1's rows to come back" 90 rows_at_least "$ip" "$base"; continue; fi
         fired_first=$((fired_first + 1))
         s=$SECONDS; until chaos_replay_idle "$g1"; do [ $((SECONDS - s)) -lt 60 ] || break; sleep 1; done
         e1=$SECONDS; last_end=$e1
