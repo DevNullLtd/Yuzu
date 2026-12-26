@@ -149,12 +149,15 @@ object with our exact key at `key_pointer`. Any other answer (another 2xx, an un
 without the key or with another one) is a failed read, never "none", "one" or "many". Details:
 [`outbound-delivery-contract.md`](outbound-delivery-contract.md#probe-evaluation).
 
-Two limits are documented and not enforced, because they depend on the vendor:
+Three limits are documented and not enforced, because they depend on the vendor:
 
 - Ask the vendor for at least two rows (its limit parameter, spelled as the vendor spells it): one
   row hides a duplicate, and the answer reads as one record.
 - The key column must hold the whole key (up to 64 bytes). A vendor that truncates it gives rows that
   differ from the key, and the answer is undecidable.
+- An empty list means the connection's account sees no record with the key, not that no record
+  exists. An account without read access to the record gets the same answer, so give the account that
+  sends the request read access to what it creates.
 
 What this build does not do: send a check. The sender does not know the class, so an unclear send of
 a class C mutation goes to `needs_resolution` as a class D one does, and a check request cannot be
