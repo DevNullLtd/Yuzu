@@ -127,7 +127,7 @@ std::optional<Expected> expected_kept(const std::vector<sh::MountEntry>& entries
         if (kept.fstype != "overlay")
             kept.super_options.clear();
         if (at != out.entries.end()) {
-            if (!network(e) && !leave(*at))
+            if ((e.fstype == "autofs" || !network(e)) && !leave(*at))
                 return std::nullopt;
             *at = std::move(kept);
         } else if (full()) {

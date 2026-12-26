@@ -310,6 +310,25 @@ TEST_CASE("keep_mounts: a covered autofs trigger leaves no covered point and tak
     CHECK(share.table.entries[0].fstype == "nfs4");
 }
 
+TEST_CASE("keep_mounts: a share or an overlay under an autofs trigger keeps its mount point",
+          "[mount_table_read][overlay]") {
+    MountEntry reader = mount("/r", "overlay"); // an overlay whose layer is below /n
+    reader.super_options = "rw,lowerdir=/n/lower,upperdir=/u,workdir=/w";
+    MountEntry overlay = mount("/n", "overlay");
+    overlay.super_options = "rw,lowerdir=/var/l,upperdir=/u,workdir=/w";
+    for (const MountEntry& first : {mount("/n", "nfs4"), overlay}) {
+        CAPTURE(first.fstype);
+        KeptMounts kept;
+        MountTable t;
+        t.entries = {first, mount("/n", "autofs"), mount("/n")};
+        REQUIRE(keep_mounts(kept, std::move(t), {}, 2)); // one entry, and the point once
+        CHECK(kept.table.covered_network == std::set<std::string>{"/n"});
+        REQUIRE(kept.table.entries.size() == 1);
+        CHECK(kept.table.entries[0].fstype == "ext4");
+        CHECK(overlay_backing(reader, kept.table) == OverlayBacking::network);
+    }
+}
+
 TEST_CASE("keep_mounts: a covered overlay keeps its mount point, and a layer below it is not local",
           "[mount_table_read][overlay]") {
     const std::set<std::string> at_o{"/o"};

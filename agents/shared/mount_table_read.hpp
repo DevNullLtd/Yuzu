@@ -140,13 +140,15 @@ struct KeptMounts {
         if (gone.fstype == "overlay" && gone.mount_point != "/")
             kept.overlay_bytes -= gone.super_options.size();
     };
-    const auto network_typed = [](const shared::MountEntry& m) {
-        return shared::is_network_mount_fstype(m.fstype) || shared::is_strict_network_fstype(m.fstype);
+    // A network type other than an autofs trigger.
+    const auto network_share = [](const shared::MountEntry& m) {
+        return m.fstype != "autofs" &&
+               (shared::is_network_mount_fstype(m.fstype) || shared::is_strict_network_fstype(m.fstype));
     };
     // Which covered entries leave their point: the network types (but for an autofs trigger) and overlays, whose
     // layer list is not kept once covered, so a layer below the point is treated as not local.
-    const auto leaves_point = [&network_typed](const shared::MountEntry& m) {
-        return m.fstype == "overlay" || (m.fstype != "autofs" && network_typed(m));
+    const auto leaves_point = [&network_share](const shared::MountEntry& m) {
+        return m.fstype == "overlay" || network_share(m);
     };
     // Records a covered point, once; false when the bound is full.
     const auto cover = [&kept, max_kept](const std::string& point) {
@@ -187,7 +189,7 @@ struct KeptMounts {
         else if (!overlay || e.mount_point != "/")
             std::string().swap(e.super_options);
         if (it != kept.at.end()) {
-            if (leaves_point(kept.table.entries[it->second]) && !network_typed(e) && !cover(e.mount_point))
+            if (leaves_point(kept.table.entries[it->second]) && !network_share(e) && !cover(e.mount_point))
                 return false;
             kept.table.entries[it->second] = std::move(e);
             continue;
