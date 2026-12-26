@@ -743,7 +743,9 @@ as the Approvals page on a step-up `401`, then repeats the decision once after a
 Four-eyes asks whether the reviewer is the same human as the submitter (and, where a request lists
 excluded reviewers, as any of them). Yuzu answers it from a mapping of accounts to people, so that one
 human with two accounts is not counted as two reviewers. The same question is asked when an approved
-request is redeemed, and by the Approvals page when it decides which buttons to show.
+request is redeemed through MCP or a file search job, and by the Approvals page when it decides which buttons to show.
+It is **not** asked again when a schedule fires an approved ticket: a mapping change after approval does not stop that run
+(see [An ambiguous account link](server-admin.md#an-ambiguous-account-link) for how to stop it).
 
 - **A mapped account is compared by person, an unmapped account by account name.** Two accounts are the
   same human when any person id of one equals any person id of the other. An account with no person is the
