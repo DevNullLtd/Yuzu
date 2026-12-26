@@ -106,8 +106,8 @@ setenv()  { # setenv KEY VALUE : upsert into the state env file (atomic; any fai
         || { rm -f "$tmp"; die "cannot update $STATE/env ($1); the file was left unchanged"; }
 }
 psql_q() { # psql_q SQL : tuples-only, comma separated
-    # as the postgres superuser over the local socket: the two server replicas hold about 100 connections between them
-    # against max_connections=100 on this rig, and only a superuser can still connect then (the harness must keep reading)
+    # as the postgres superuser over the local socket: the two server replicas can hold most of max_connections between
+    # them (about 100 against the default 100 on this rig), and only a superuser can still connect then (the harness must keep reading)
     docker exec -u postgres "$(cname postgres)" \
         psql -U postgres -d yuzu -tA -F, -c "$1" 2>/dev/null
 }
@@ -1238,6 +1238,8 @@ chaos_back_to_back() {
             sleep "$gp"
             docker restart -t 10 "$(cname server)" "$(cname server-2)" >/dev/null 2>&1 || { fail "gap $gp round $r: could not restart the servers the second time"; break 2; }
             # the REST ports are republished on restart: read them again, then log in again
+            # NOTE: the route rows persist in Postgres across a server restart, so live_routes is full as soon as the servers
+            # answer; conv below therefore times "REST answers and login works again", not agents re-registering.
             load_state; need_rest
             conv=na; local s=$SECONDS
             until [ "$(live_routes)" = "$CH_TOTAL" ] && relogin; do [ $((SECONDS - s)) -lt 240 ] || break; sleep 3; done

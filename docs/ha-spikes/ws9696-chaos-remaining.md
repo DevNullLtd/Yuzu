@@ -29,7 +29,7 @@ numbers they are. Mapping onto the old numbering is the project lead's to confir
   gateways, HAProxy, CoreDNS, 100 real agents over TLS, one host. Baseline split 33/33/34 across gateways.
 - **Images [measured].** `s6-57f31114f8` for server, gateway and agent, reused because no product code changed.
 - **Harness.** `scripts/ha/ha-gateway-two-replica-probe.sh chaos cooldown|degraded-read|back-to-back`, run from
-  commits `dfa05b7b59` to `b987e1d7fc`. Each run writes its summary, per-trial files and a SHA-256 manifest
+  three different versions of the script (below). Each run writes its summary, per-trial files and a SHA-256 manifest
   under the rig's state directory. The citable runs are `chaos-cooldown-152619`, `chaos-degraded-read-112112`
   and `chaos-back-to-back-115406`.
 - **The rule under test [code].** `maybe_full_replay/3` in `gateway/apps/yuzu_gw/src/yuzu_gw_upstream.erl`
@@ -102,9 +102,10 @@ Rig note: this run was made after `max_connections` was raised to 300 (see Confo
 Method: restart both server replicas together (one `docker restart` of both), then both again after a gap of
 20, 45 or 75 s, three rounds per gap. This is two whole-tier server outages, not a staggered restart; one
 replica was never left serving. Expectation,
-written before the run: zero full replays and every agent registered again.
+written before the run: zero full replays and every agent registered again (the second part is not what the
+timed column below measures).
 
-| Gap | Rounds | Rounds with a full replay | Seconds from the first restart to every agent registered |
+| Gap | Rounds | Rounds with a full replay | Seconds from the first restart until the REST API answers again after the second (`seconds_to_all_registered` in the CSV) |
 |---|---|---|---|
 | 20 s | 3 | 0 | 30, 31, 31 |
 | 45 s | 3 | 0 | 55, 56, 56 |
@@ -114,6 +115,25 @@ written before the run: zero full replays and every agent registered again.
 147 to 267, and the per-label breakdown of round 20-1 shows it is the `heartbeat` label (about 50 per gateway),
 with `server_lost_state` flat. The other rounds' breakdowns were not each read; the `server_lost_state` delta
 column is 0 in all nine.
+
+## Harness limits, stated
+
+Found in review and not fixed here; this is a lab harness run by hand, one run at a time.
+
+- **No run lock.** Nothing locks the rig state directory; `chaos_begin` undoes any leftover fault, so a second
+  run started during the first run's fault window would void it. The output directory is named by time of day
+  only.
+- **A killed run can leave a fault in place.** SIGINT and SIGTERM undo the fault; a SIGKILL during the
+  degraded-read window leaves the Postgres reject rules in the server containers until `restore` or a
+  restart of those containers. The undo flushes the whole OUTPUT chain of the two server containers, not one
+  rule.
+- **A server crash in a window reads as "not proven".** Degraded-read checks only that the gateways did not
+  restart; a replica that restarted under the fault resets its counters and the window is voided for the wrong
+  cause. No window here had zero deltas, so none was voided.
+- **"Held" in the cooldown means the rows came back.** Lease renewal could in principle restore rows without a
+  replay, and an absent queue-depth metric reads as idle, which would shorten the measured gap.
+- **Order of the end-of-run markers.** The `INVALID` marker is removed before `COMPLETE` is written, so a kill
+  in between leaves neither.
 
 ## Confounds, stated
 
@@ -129,13 +149,21 @@ column is 0 in all nine.
   earlier cooldown runs. The probe client now staggers its sends by 15 ms. Those runs are not used.
 - **A harness bug in earlier degraded-read runs.** `wait_for ... test "$(...)"` evaluated its substitution
   once, so "the fleet is registered again" never waited. Fixed in `9fd9e872b4`; the runs before it are not used.
-- **The restore wait.** The cooldown run's restore wait is 240 s (earlier runs used 90 s, too short).
+- **The restore wait.** The cooldown run's rows-back loop waits 240 s (earlier runs used 90 s, too short); its
+  other `wait_for` waits are 90 s.
 - **Fleet imbalance.** After a disturbance the agents stay where they landed (no failback; that is WS-15), so
   the split was restored by restarting the agents before the later runs. The three runs did not all start from
   the same split.
-- **Dirty paths in the cooldown run.** Its `meta.txt` records head `dfa05b7b59` and `dirty_paths=2`: the tree
-  had two uncommitted paths when it ran (which two was not recorded; the harness edits made during the series
-  were committed afterwards). The two later runs record 0.
+- **The three runs used three versions of the script.** Each run's `meta.txt` records a script hash that
+  matches a committed version [measured]: the cooldown run is `4d1e93204981`, which is commit `76754c8087` (it has
+  the row-count baseline, the 240 s restore wait and the paced closing probe, and NOT the later `wait_for` fix
+  or the superuser Postgres read); the degraded-read and back-to-back runs are `d098cdaf46c0`, which is commit
+  `b987e1d7fc` (all fixes). The cooldown run's `meta.txt` records head `dfa05b7b59` and `dirty_paths=2`, and the
+  script hash is what identifies what ran. The later fixes do not change what the cooldown run measured
+  [inferred]: the one-shot `wait_for` it still carried sat on a path that only waits for the fleet to be
+  registered again before the next trial, and the run's restore record shows the rows were back each time. It
+  stayed valid at `max_connections=100` because its reads happened to succeed then; the starvation that voided
+  the earlier degraded-read runs was seen there and not in this run.
 - **Small counts, one host, 100 agents.** About 50 times fewer sessions than the 4096 a gateway holds at its
   cap.
 
@@ -146,7 +174,11 @@ column is 0 in all nine.
 - **[measured]** Two replicas losing Postgres for 40 s did not start a full replay in 6 of 6 windows with no
   unknown session, and did in 1 of 6 with one; every window was proven degraded.
 - **[measured]** Restarting both replicas together, twice, 20, 45 and 75 s apart started no full replay in 9 of 9 rounds, and
-  the fleet was whole again within 31, 56 and 86 s.
+  the REST API answered again after the second restart at 31, 56 and 86 s, each the gap plus about 11 s. That
+  column is NOT a measure of agents re-registering: the route directory stays in Postgres across a server
+  restart, so the registered-route count is already full when the servers come back, and the timer stops at
+  the first successful login [code]. The run's later `fleet_registered` wait passed in every round, but its
+  time was not recorded, so how long agents took to re-register is not measured here.
 - **Not shown:** the stale-verdict interleaving, CH-2 at scale, any fleet of 128 or more agents (floor 2 or
   more), more than one host, load on Postgres or on dispatch while a replay runs, and the unidentified
   eighth scenario.
