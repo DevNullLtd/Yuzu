@@ -7234,12 +7234,19 @@ TEST_CASE("ScimRoutes: the externalId pre-check deactivates an account left acti
         REQUIRE_FALSE(denied.empty());
         CHECK(denied.back().detail.find("unmapped active account deactivated") ==
               std::string::npos);
+        // An inactive tombstone is refused before any revoke: the row names none.
+        CHECK(denied.back().detail.find("credentials_revoked") == std::string::npos);
     }
     SECTION("an active unmapped account is deactivated by the refusal") {
         // The state an earlier revive leaves when its undo is refused or its mapping read faults.
         REQUIRE(f.auth_mgr.reactivate_user("ivo"));
         REQUIRE(f.auth_mgr.get_user_role("ivo").has_value());
         REQUIRE_FALSE(f.scim_store->get_by_username("ivo").has_value());
+        // A token minted while the account was active: a plain human token authenticates with
+        // no active-account check, so the deactivation must revoke it.
+        const auto token = f.token_store->create_token("survivor", "ivo");
+        REQUIRE(token.has_value());
+        REQUIRE(f.token_store->validate_token(*token).has_value());
 
         const auto res = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
         REQUIRE(res);
@@ -7254,11 +7261,50 @@ TEST_CASE("ScimRoutes: the externalId pre-check deactivates an account left acti
         CHECK(denied.back().result == "denied");
         CHECK(denied.back().detail.find("unmapped active account deactivated") !=
               std::string::npos);
+        CHECK(denied.back().detail.find("credentials_revoked=true api_tokens_revoked=1 "
+                                        "sessions_revoked=0 principals=1 revoked_principals=ivo") !=
+              std::string::npos);
+        CHECK_FALSE(f.token_store->validate_token(*token).has_value());
 
         // A repeat finds the account already down and changes nothing.
         const auto again = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
         REQUIRE(again);
         CHECK(again->status == 409);
+        CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
+        // The repeat finds the account down and writes no heal suffix: only the first request's
+        // row carries it.
+        std::size_t healed_rows = 0;
+        for (const auto& row : audit_rows(f, "scim.user.provisioned", "ivo"))
+            if (row.detail.find("unmapped active account deactivated") != std::string::npos)
+                ++healed_rows;
+        CHECK(healed_rows == 1);
+    }
+    SECTION("a credential revoke that does not persist leaves the account active and answers 500") {
+        f.use_session_store();
+        REQUIRE(f.auth_mgr.reactivate_user("ivo"));
+        REQUIRE_FALSE(
+            f.auth_mgr.create_local_session_for_test("ivo", auth::Role::user, true).empty());
+        const auto token = f.token_store->create_token("survivor", "ivo");
+        REQUIRE(token.has_value());
+
+        f.wipe_fault.arm();
+        const auto res = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
+        f.wipe_fault.repair();
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        // Fail closed before the undo: the account is still up for the retry, and the token
+        // leg (independent of the failed session leg) is already revoked.
+        CHECK(f.auth_mgr.get_user_role("ivo").has_value());
+        CHECK_FALSE(f.token_store->validate_token(*token).has_value());
+        const auto failed = audit_rows(f, "scim.user.provisioned", "ivo");
+        REQUIRE_FALSE(failed.empty());
+        CHECK(failed.back().result == "failure");
+        CHECK(failed.back().detail.find("sessions_db_error=true") != std::string::npos);
+
+        // The retry, with the store answering, converges.
+        const auto retry = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
+        REQUIRE(retry);
+        CHECK(retry->status == 409);
         CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
     }
 }

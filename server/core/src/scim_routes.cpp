@@ -2593,8 +2593,9 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
         // one. It gates the generic create_resource-failure rollback further down
         // so that path does not undo a revive, and so does not deactivate a
         // DIFFERENT call's winning account through it.
-        // The externalId-collision branch also undoes a revive; it re-reads the
-        // mapping first, which narrows that window and does not close it.
+        // The externalId-collision branch and the externalId pre-check also undo an
+        // account a revive left active; each re-reads the mapping first, which narrows that
+        // window and does not close it.
         bool created_auth_row_this_call = false;
         std::string revival_detail;   // what a revive revoked, for the success row
         std::string revival_evidence; // the same, for every later row that is not a success
@@ -2615,18 +2616,24 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             if (!input.external_id.empty()) {
                 if (auto colliding = scim_store->find_by_external_id(input.external_id);
                     colliding.has_value() && colliding->username != input.user_name) {
-                    // This userName has no mapping (the check above) and its account may still be
-                    // ACTIVE: an earlier revive whose undo was refused, or whose mapping read
-                    // faulted, leaves exactly that. Such an account has no scim_id to DELETE or
-                    // PATCH, so it could not be deprovisioned through SCIM while this 409 keeps
-                    // answering. Run the same guarded undo the collision branch below runs, so
-                    // the 409 leaves the account down. An account that is already inactive (the
-                    // ordinary tombstone) is left alone. The state read is not atomic with the
-                    // undo: a concurrent request that reactivated this userName and has not yet
-                    // written its mapping is deactivated too, and then maps an inactive account
-                    // (the accepted narrowed race: it fails closed, and a PATCH or PUT that sets
-                    // `active` heals it). An unanswerable state read skips the undo and answers
-                    // the 409, which is the answer without this heal.
+                    // This userName had no mapping at the check above and its account may still
+                    // be ACTIVE: a revive whose undo was refused, or the generic mapping-write
+                    // failure (which leaves a revive active by design), leaves exactly that. Such
+                    // an account has no scim_id to DELETE or PATCH, so it could not be
+                    // deprovisioned through SCIM while this 409 keeps answering. Run the guarded
+                    // undo the collision branch below runs, so the 409 leaves the account down.
+                    // An account that is already inactive (the ordinary tombstone) is left alone,
+                    // and an unreadable state skips the undo and answers the 409.
+                    //
+                    // Order: re-read the mapping, revoke credentials, then undo. The revoke
+                    // keeps this deactivation on the ADR-2001 chokepoint: a human API token
+                    // authenticates with no active-account check, so a token minted while the
+                    // account was active would otherwise survive it. A revoke that does not
+                    // persist answers 500 and leaves the account active for the retry.
+                    // The reads are not atomic with the undo (the mapping re-read narrows the
+                    // window, it does not close it): a mapping written after it is still undone,
+                    // and that request maps an inactive account until a PATCH or PUT sets it
+                    // active. Ledger g11-1.
                     const auto active = auth_mgr->account_is_active(input.user_name);
                     bool healed = false;
                     if (!active.has_value()) {
@@ -2634,6 +2641,33 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                                      "externalId refusal; no undo attempted",
                                      ::yuzu::log_key_token(input.user_name));
                     } else if (*active) {
+                        const auto mapped = scim_store->get_by_username_checked(input.user_name);
+                        if (mapped.has_value() && mapped->has_value()) {
+                            // A concurrent request mapped it since step 1: its account.
+                            send_scim_error(res, 409, "userName already exists", "uniqueness");
+                            audit(auth_mgr, audit_store, req, "scim.user.provisioned", "denied",
+                                  input.user_name,
+                                  "userName already exists (concurrent revive/create)");
+                            record_request(auth_mgr, "create", 409);
+                            return;
+                        }
+                        if (!mapped.has_value()) {
+                            spdlog::warn("SCIM: the mapping re-read for '{}' failed before the "
+                                         "unmapped-account undo; undoing anyway (the undo fails "
+                                         "closed)",
+                                         ::yuzu::log_key_token(input.user_name));
+                        }
+                        std::string heal_detail;
+                        if (!revoke_before_reactivation(
+                                resolve_deprovision_principals_for_username(scim_store,
+                                                                            input.user_name),
+                                token_store, auth_mgr, audit_store, req, res,
+                                "scim.user.provisioned", input.user_name, heal_detail)) {
+                            record_request(auth_mgr, "create", res.status);
+                            return;
+                        }
+                        // Every later non-success row of this request names the revoke.
+                        revival_evidence = revocation_evidence(heal_detail, "");
                         if (!compensate_created_account(auth_mgr, audit_store, analytics_store,
                                                         req, input.user_name,
                                                         "revive_precheck_unmapped_active")) {
@@ -2945,8 +2979,9 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             // revive branch above and adopts it (rolling it back here would
             // just re-tombstone an account the retry has to re-revive for no
             // benefit, and risks racing a DIFFERENT concurrent caller that
-            // is also reviving the same identity). The externalId-collision
-            // branch above is the one place a revive is undone.
+            // is also reviving the same identity). A revive is undone
+            // only by the externalId-collision branch above, the externalId pre-check and the
+            // role refusal.
             const bool undone =
                 !created_auth_row_this_call ||
                 compensate_created_account(auth_mgr, audit_store, analytics_store, req,
