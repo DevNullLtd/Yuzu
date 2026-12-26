@@ -2,9 +2,10 @@
 
 /// @file outbound_resolution_routes.hpp
 /// `POST /api/v1/outbound/requests/{id}/cancel` and `.../{id}/resolve` (PR 1.9): an operator ends
-/// a request that has not been sent, or settles one the engine could not (`needs_resolution`) as
-/// delivered, send again or abandoned. The routes are thin adapters over ResolutionService
-/// (outbound_resolution_service.hpp): they authorise the caller, read the body strictly and map
+/// a request that is not being sent (or releases a `dead` one that holds an ordering key), or
+/// settles one the engine could not (`needs_resolution`) as delivered, send again or abandoned.
+/// The routes are thin adapters over ResolutionService (outbound_resolution_service.hpp): they
+/// authorise the caller, read the body strictly and map
 /// the service's answer. They write no SQL and no audit row of an action; the service writes the
 /// `attempted` and outcome rows. The one audit row a route writes itself is a refusal it makes
 /// before the service runs (an engine principal; a body that does not parse), result `denied`.
@@ -16,6 +17,11 @@
 /// (`step_up_fn`; both rows are kRequired in step_up_policy.hpp); the service is open (503 when
 /// not); the body is read (413 over kResolutionBodyMaxBytes, 400 when it is not the shape below).
 /// An unwired `auth_fn` or `perm_fn` answers 503.
+///
+/// CANCEL OF A KEYED HEAD. Cancel also accepts a `dead` request that has an ordering key: it ends
+/// as `cancelled`, its first outcome stays on the record, and the later requests of its ordering
+/// key (same connection and submitter) can then be sent. A `dead` request with no ordering key is
+/// refused as `wrong_state`: it holds nothing back.
 ///
 /// BODIES. Cancel: empty, or one JSON object `{note?}`. Resolve: one JSON object
 /// `{action, expected_attempt_no, external_ref?, confirm_duplicate_risk?, note?}`; `action` is
@@ -113,8 +119,8 @@ struct ResolutionRefusal {
         return fault(404);
     case ResolutionError::WrongState:
         return fault(409, "read the request to see its state; only a request that is pending or "
-                          "retry_wait can be cancelled, and only one in needs_resolution can be "
-                          "resolved");
+                          "retry_wait, or dead with an ordering key, can be cancelled, and only "
+                          "one in needs_resolution can be resolved");
     case ResolutionError::AttemptMismatch:
         return fault(409, "read the request again, check its attempts, and decide again with the "
                           "attempt number it now has");

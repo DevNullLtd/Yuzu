@@ -57,8 +57,8 @@ TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp
 MUTANTS = [
     # --- one request in flight per connection (the claim) ---
     ("01-one-in-flight-check-removed", "outbound_request_store.cpp", [
-        ('"AND NOT EXISTS (SELECT 1 FROM outbound_request_store.request s WHERE "\n            "s.connection_id = r.connection_id AND s.state = \'sending\') ORDER BY "',
-         '"ORDER BY "')]),
+        ('"AND NOT EXISTS (SELECT 1 FROM outbound_request_store.request s WHERE "\n            "s.connection_id = r.connection_id AND s.state = \'sending\') "',
+         '""')]),
     ("02-check-ignores-expired-sending-rows", "outbound_request_store.cpp", [
         ("s.connection_id = r.connection_id AND s.state = 'sending')",
          "s.connection_id = r.connection_id AND s.state = 'sending' AND s.claim_expires_at > now())")]),

@@ -111,7 +111,8 @@ read or opened. A deferred request:
   keeps the state and reason its last attempt gave it;
 - can still be claimed and given back in one rare race: the breaker opens between the moment the
   claim loop reads its list and the moment the claim is made. That claim is returned unsent to
-  `retry_wait` with the reason `paced` (the stored reason is kept when an audit row is still owed),
+  `retry_wait` with the reason `paced` (the stored reason is kept when an audit row is still owed, which with the claim guard applies to a
+  `pending` request that carries the flag),
   due when the wait ends (at least one second), with no audit row. This case does add one
   to the attempt number, as every claim does; it is not refunded. See the attempt counter in the
   [sender's known limits](outbound-sender.md).

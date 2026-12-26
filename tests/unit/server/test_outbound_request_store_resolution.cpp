@@ -24,6 +24,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <set>
@@ -171,7 +172,103 @@ struct Fixture {
         REQUIRE(column(id, "state") == "needs_resolution");
         return id;
     }
+    /// The sender's outcome row of the request's last attempt is stored and its flag cleared. The
+    /// reclaim and the settle leave `audit_owed` set, and no resolve statement matches a request
+    /// that still owes that row; in production the resolution service stores the row first.
+    void clear_owed(const std::string& id) const {
+        const auto cleared = store->mark_audit_written(id, std::stoi(column(id, "attempt_no")));
+        REQUIRE(cleared.has_value());
+        REQUIRE(*cleared);
+        REQUIRE(column(id, "audit_owed") == "false");
+    }
 };
+
+/// The real store behind the resolution service, with two hooks that stand for the sender acting
+/// in the windows the service cannot see: `before_first_change` runs once, just before the first
+/// change statement (after the service's first read of the request), and `after_first_miss` runs
+/// once, after a first change that matched nothing and before the service's fresh read. The
+/// store's statements, guards and the service's loop are the production ones; only the timing of
+/// the sender is fixed by the test, so no case depends on the clock or on thread timing.
+class HookedBackend final : public ResolutionBackend {
+public:
+    explicit HookedBackend(OutboundRequestStore& store) : inner_(store) {}
+
+    std::function<void()> before_first_change;
+    std::function<void()> after_first_miss;
+    int changes = 0; ///< change statements made
+
+    [[nodiscard]] bool open() const override { return inner_.open(); }
+    [[nodiscard]] Result<RequestHead> head_of(std::string_view id) const override {
+        return inner_.head_of(id);
+    }
+    [[nodiscard]] Result<RequestRecord> record_of(std::string_view id) const override {
+        return inner_.record_of(id);
+    }
+    [[nodiscard]] Result<bool> mark_audit_written(std::string_view id,
+                                                  std::int32_t attempt_no) override {
+        return inner_.mark_audit_written(id, attempt_no);
+    }
+    [[nodiscard]] Result<TransitionOutcome> cancel(std::string_view id) override {
+        return change([&] { return inner_.cancel(id); });
+    }
+    [[nodiscard]] Result<TransitionOutcome>
+    resolve_delivered(std::string_view id, std::int32_t attempt_no, std::string_view ref) override {
+        return change([&] { return inner_.resolve_delivered(id, attempt_no, ref); });
+    }
+    [[nodiscard]] Result<TransitionOutcome> resolve_send_again(std::string_view id,
+                                                               std::int32_t attempt_no,
+                                                               std::chrono::seconds ttl) override {
+        return change([&] { return inner_.resolve_send_again(id, attempt_no, ttl); });
+    }
+    [[nodiscard]] Result<TransitionOutcome> resolve_abandon(std::string_view id,
+                                                            std::int32_t attempt_no) override {
+        return change([&] { return inner_.resolve_abandon(id, attempt_no); });
+    }
+
+private:
+    Result<TransitionOutcome> change(const std::function<Result<TransitionOutcome>()>& call) {
+        const int n = ++changes;
+        if (n == 1 && before_first_change)
+            before_first_change();
+        auto out = call();
+        if (n == 1 && out && !out->applied && after_first_miss)
+            after_first_miss();
+        return out;
+    }
+
+    StoreResolutionBackend inner_;
+};
+
+/// The service over a HookedBackend, with an audit sink that keeps every row.
+struct ServiceRig {
+    HookedBackend backend;
+    std::vector<SubmitAuditRow> rows;
+    ResolutionService service;
+    Actor actor;
+
+    explicit ServiceRig(OutboundRequestStore& store)
+        : backend(store), service(backend, [this](const SubmitAuditRow& row) {
+              rows.push_back(row);
+              return true;
+          }) {
+        actor.principal = "operator-1";
+        actor.correlation_id = "corr-1";
+    }
+    [[nodiscard]] std::size_t count_rows(std::string_view action, std::string_view result) const {
+        std::size_t n = 0;
+        for (const auto& row : rows)
+            n += row.action == action && row.result == result ? 1 : 0;
+        return n;
+    }
+};
+
+SettleSpec retry_wait_spec() {
+    SettleSpec spec;
+    spec.to = S::RetryWait;
+    spec.result = "retryable";
+    spec.reason = "upstream_unavailable";
+    return spec;
+}
 
 } // namespace
 
@@ -222,6 +319,54 @@ TEST_CASE("request store[pg]: cancel ends a pending or retry_wait request and no
     const auto unknown = f.store->cancel("00000000-0000-0000-0000-000000000000");
     REQUIRE(unknown.has_value());
     CHECK_FALSE(unknown->applied);
+}
+
+TEST_CASE("request store[pg]: cancel does not match a request that still owes the sender's "
+          "outcome row",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    const auto pending = f.enqueue("k-owed-pending");
+    const auto waiting = f.enqueue("k-owed-waiting");
+    const auto dead = f.enqueue("k-owed-dead");
+    f.sql("UPDATE outbound_request_store.request SET state = 'retry_wait', "
+          "outcome_reason = 'upstream_unavailable' WHERE id = '" +
+          waiting + "'");
+    // A dead request that carries an ordering key, as the sender leaves it before its own outcome
+    // row is stored.
+    f.sql("UPDATE outbound_request_store.request SET state = 'dead', outcome = 'rejected', "
+          "outcome_reason = 'rejected_by_vendor', ordering_key = 'order-owed', ordering_seq = "
+          "COALESCE((SELECT max(ordering_seq) FROM outbound_request_store.request), 0) + 1 "
+          "WHERE id = '" +
+          dead + "'");
+    for (const auto& id : {pending, waiting, dead})
+        f.sql("UPDATE outbound_request_store.request SET audit_owed = true WHERE id = '" + id +
+              "'");
+
+    for (const auto& id : {pending, waiting, dead}) {
+        const auto before = f.column(id, "state");
+        const auto refused = f.store->cancel(id);
+        REQUIRE(refused.has_value());
+        CHECK_FALSE(refused->applied);
+        // Nothing changed: the state, the reason and the flag are as they were.
+        CHECK(f.column(id, "state") == before);
+        CHECK(f.column(id, "outcome_reason") != "operator_cancelled");
+        CHECK(f.column(id, "audit_owed") == "true");
+    }
+    CHECK(f.metrics.counter("yuzu_server_outbound_requests_total", {{"state", "cancelled"}})
+              .value() == 0);
+
+    // Once the row is stored and the flag cleared, the same cancel applies.
+    for (const auto& id : {pending, waiting, dead}) {
+        const auto cleared = f.store->mark_audit_written(id, std::stoi(f.column(id, "attempt_no")));
+        REQUIRE(cleared.has_value());
+        CHECK(*cleared);
+        const auto applied = f.store->cancel(id);
+        REQUIRE(applied.has_value());
+        CHECK(applied->applied);
+        CHECK(f.column(id, "state") == "cancelled");
+        CHECK(f.column(id, "outcome_reason") == "operator_cancelled");
+    }
+    CHECK(f.column(dead, "outcome") == "rejected");
 }
 
 TEST_CASE("request store[pg]: cancel and claim racing on many threads never both win",
@@ -277,6 +422,7 @@ TEST_CASE("request store[pg]: each resolve works only on needs_resolution with t
     Fixture f;
     const auto id = f.needs_resolution("k-guard");
     REQUIRE(f.column(id, "attempt_no") == "1");
+    f.clear_owed(id); // so that the refusals below come from the attempt number and the state
 
     // Wrong attempt number: zero rows, nothing changed, for every action.
     CHECK_FALSE(f.store->resolve_delivered(id, 0, "REF")->applied);
@@ -318,7 +464,8 @@ TEST_CASE("request store[pg]: resolve delivered stores the reference and the ope
     Fixture f;
     const auto with_ref = f.needs_resolution("k-ref");
     const auto without = f.needs_resolution("k-noref");
-    REQUIRE(f.column(with_ref, "audit_owed") == "true");
+    f.clear_owed(with_ref);
+    f.clear_owed(without);
 
     const auto a = f.store->resolve_delivered(with_ref, 1, "INC0012345");
     REQUIRE(a.has_value());
@@ -327,8 +474,8 @@ TEST_CASE("request store[pg]: resolve delivered stores the reference and the ope
     CHECK(f.column(with_ref, "state") == "delivered");
     CHECK(f.column(with_ref, "outcome_reason") == "operator_delivered");
     CHECK(f.column(with_ref, "external_ref") == "INC0012345");
-    // The audit flag is left as it was: the sender's own row is still owed.
-    CHECK(f.column(with_ref, "audit_owed") == "true");
+    // The audit flag is left as it was (clear): the statement never changes it.
+    CHECK(f.column(with_ref, "audit_owed") == "false");
 
     const auto b = f.store->resolve_delivered(without, 1, "");
     REQUIRE(b.has_value());
@@ -344,6 +491,7 @@ TEST_CASE("request store[pg]: send again bumps the generation, resets the lifeti
           "[pg][outbound_request][outbound_resolution]") {
     Fixture f;
     const auto id = f.needs_resolution("k-again");
+    f.clear_owed(id);
     // The request's own lifetime has passed: without a reset the expiry pass would end it.
     f.sql("UPDATE outbound_request_store.request SET expires_at = now() - interval '1 second', "
           "created_at = now() - interval '1 hour' WHERE id = '" +
@@ -397,6 +545,7 @@ TEST_CASE("request store[pg]: abandon frees the queue and the caller key stays",
           "[pg][outbound_request][outbound_resolution]") {
     Fixture f;
     const auto id = f.needs_resolution("k-abandon");
+    f.clear_owed(id);
     const auto before = f.store->count_queue();
     REQUIRE(before.has_value());
     CHECK(before->by_state[static_cast<std::size_t>(S::NeedsResolution)] == 1);
@@ -441,8 +590,10 @@ TEST_CASE("request store[pg]: every operator action works on a row whose variabl
     const auto a = f.needs_resolution("k-garbage-a");
     const auto b = f.needs_resolution("k-garbage-b");
     const auto c = f.needs_resolution("k-garbage-c");
-    for (const auto& id : {a, b, c})
+    for (const auto& id : {a, b, c}) {
         f.sql(garbage + id + "'");
+        f.clear_owed(id);
+    }
     CHECK(f.store->resolve_abandon(a, 1)->applied);
     CHECK(f.store->resolve_delivered(b, 1, "REF")->applied);
     CHECK(f.store->resolve_send_again(c, 1, kDefaultTtl)->applied);
@@ -523,6 +674,8 @@ TEST_CASE("request store[pg]: the needs_resolution gauges follow the queue",
           "WHERE id = '" +
           old_one + "'");
     const auto young = f.needs_resolution("k-young");
+    f.clear_owed(old_one);
+    f.clear_owed(young);
     const auto stats = f.store->needs_resolution_stats();
     REQUIRE(stats.has_value());
     CHECK(stats->count == 2);
@@ -618,4 +771,218 @@ TEST_CASE("request store[pg]: an operator-resolved request still gets the sender
         CHECK(row.detail.find("attempt=1") != std::string::npos);
     }
     CHECK(outcome_rows == 1);
+}
+
+TEST_CASE("request store[pg]: each resolve refuses a request that still owes the sender's outcome "
+          "row, and takes it once the flag is cleared",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    const auto delivered = f.needs_resolution("k-owed-delivered");
+    const auto again = f.needs_resolution("k-owed-again");
+    const auto abandon = f.needs_resolution("k-owed-abandon");
+    for (const auto& id : {delivered, again, abandon})
+        REQUIRE(f.column(id, "audit_owed") == "true");
+
+    // The attempt number is the one the request holds: the refusal comes from the flag alone.
+    const auto a = f.store->resolve_delivered(delivered, 1, "REF");
+    const auto b = f.store->resolve_send_again(again, 1, kDefaultTtl);
+    const auto c = f.store->resolve_abandon(abandon, 1);
+    for (const auto& out : {a, b, c}) {
+        REQUIRE(out.has_value());
+        CHECK_FALSE(out->applied);
+    }
+    // Nothing changed: the state, the reason, the generation, the reference and the flag.
+    for (const auto& id : {delivered, again, abandon}) {
+        CHECK(f.column(id, "state") == "needs_resolution");
+        CHECK(f.column(id, "outcome_reason") == "claim_lost_after_intent");
+        CHECK(f.column(id, "generation") == "1");
+        CHECK(f.column(id, "audit_owed") == "true");
+    }
+    CHECK(f.column(delivered, "external_ref").empty());
+    CHECK(f.metrics.counter("yuzu_server_outbound_requests_total", {{"state", "delivered"}})
+              .value() == 0);
+    CHECK(f.metrics.counter("yuzu_server_outbound_requests_total", {{"state", "abandoned"}})
+              .value() == 0);
+
+    // Once the row is stored and the flag cleared, the same calls apply.
+    for (const auto& id : {delivered, again, abandon})
+        f.clear_owed(id);
+    CHECK(f.store->resolve_delivered(delivered, 1, "REF")->applied);
+    CHECK(f.store->resolve_send_again(again, 1, kDefaultTtl)->applied);
+    CHECK(f.store->resolve_abandon(abandon, 1)->applied);
+    CHECK(f.column(delivered, "state") == "delivered");
+    CHECK(f.column(again, "state") == "pending");
+    CHECK(f.column(abandon, "state") == "abandoned");
+}
+
+TEST_CASE("resolution service[pg]: a cancel of a request the sender settled after the first read "
+          "stores the sender's row, then cancels",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    const auto id = f.enqueue("k-race-cancel");
+    const auto rec = f.claim();
+    REQUIRE(rec.id == id);
+    REQUIRE(f.store->record_send_intent(id, *rec.attempt_token, fence()).value());
+
+    ServiceRig rig{*f.store};
+    // The service reads the request while it is being sent. Before its change the sender settles
+    // it to retry_wait, which leaves the sender's own row owed.
+    rig.backend.before_first_change = [&] {
+        REQUIRE(f.store->settle(id, *rec.attempt_token, retry_wait_spec(), fence()).value());
+    };
+    const auto done = rig.service.cancel(rig.actor, id, std::nullopt);
+    REQUIRE(done.has_value());
+    CHECK(done->state == S::Cancelled);
+    CHECK_FALSE(done->repeat);
+    CHECK(rig.backend.changes == 2);
+    CHECK(f.column(id, "state") == "cancelled");
+    CHECK(f.column(id, "outcome_reason") == "operator_cancelled");
+    CHECK(f.column(id, "audit_owed") == "false");
+
+    // The rows: attempted, the sender's row for its attempt (state and reason as it left them),
+    // then the cancel's success. No refusal row.
+    REQUIRE(rig.rows.size() == 3);
+    CHECK(rig.rows[0].action == kCancelAuditAction);
+    CHECK(rig.rows[0].result == "attempted");
+    CHECK(rig.rows[1].action == "outbound.request.outcome");
+    CHECK(rig.rows[1].result == "recorded");
+    CHECK(rig.rows[1].detail.find("state=retry_wait") != std::string::npos);
+    CHECK(rig.rows[1].detail.find("reason=upstream_unavailable") != std::string::npos);
+    CHECK(rig.rows[1].detail.find("attempt=1") != std::string::npos);
+    CHECK(rig.rows[2].action == kCancelAuditAction);
+    CHECK(rig.rows[2].result == "success");
+    CHECK(rig.count_rows(kCancelAuditAction, "denied") == 0);
+}
+
+TEST_CASE("resolution service[pg]: a cancel is applied when the sender stored its own row between "
+          "the change and the fresh read",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    const auto id = f.enqueue("k-race-cleared");
+    const auto rec = f.claim();
+    REQUIRE(rec.id == id);
+    REQUIRE(f.store->record_send_intent(id, *rec.attempt_token, fence()).value());
+
+    ServiceRig rig{*f.store};
+    rig.backend.before_first_change = [&] {
+        REQUIRE(f.store->settle(id, *rec.attempt_token, retry_wait_spec(), fence()).value());
+    };
+    // The first cancel matches nothing (the row is owed); then the sender stores its row and
+    // clears the flag, so the fresh read shows a request that is not owed and is still waiting.
+    rig.backend.after_first_miss = [&] {
+        REQUIRE(f.store->mark_audit_written(id, 1).value());
+    };
+    const auto done = rig.service.cancel(rig.actor, id, std::nullopt);
+    REQUIRE(done.has_value());
+    CHECK(done->state == S::Cancelled);
+    CHECK(rig.backend.changes == 2);
+    CHECK(f.column(id, "state") == "cancelled");
+    CHECK(f.column(id, "audit_owed") == "false");
+    // The sender's row is the sender's to store, so the service wrote none and no refusal.
+    REQUIRE(rig.rows.size() == 2);
+    CHECK(rig.rows[0].result == "attempted");
+    CHECK(rig.rows[1].result == "success");
+    CHECK(rig.count_rows(kCancelAuditAction, "denied") == 0);
+}
+
+TEST_CASE("resolution service[pg]: each resolve of a request whose claim was lost after the first "
+          "read stores the sender's row first, one row per attempt",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    // Send again is last: the request it leaves `pending` is due at once and would be the one the
+    // next claim took.
+    for (const auto action :
+         {ResolveAction::Delivered, ResolveAction::Abandon, ResolveAction::SendAgain}) {
+        const std::string name{resolve_action_name(action)};
+        INFO(name);
+        const auto id = f.enqueue("k-race-" + name);
+        const auto rec = f.claim();
+        REQUIRE(rec.id == id);
+        REQUIRE(f.store->record_send_intent(id, *rec.attempt_token, fence()).value());
+
+        ServiceRig rig{*f.store};
+        // The service reads the request while it is being sent (attempt 1). Before its change the
+        // claim is lost after the send intent: the reclaim moves the request to needs_resolution
+        // and leaves the sender's row owed.
+        rig.backend.before_first_change = [&] {
+            f.sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval "
+                  "'1 second' WHERE id = '" +
+                  id + "'");
+            const auto counts = f.store->reclaim_expired(10, fence());
+            REQUIRE(counts.has_value());
+            REQUIRE(counts->ambiguous == 1);
+        };
+        ResolveCommand command;
+        command.id = id;
+        command.action = action;
+        command.expected_attempt_no = 1;
+        command.confirm_duplicate_risk = action == ResolveAction::SendAgain;
+        const auto done = rig.service.resolve(rig.actor, command);
+        REQUIRE(done.has_value());
+        CHECK(rig.backend.changes == 2);
+        CHECK(f.column(id, "audit_owed") == "false");
+        CHECK(f.column(id, "state") == (action == ResolveAction::Delivered   ? "delivered"
+                                        : action == ResolveAction::SendAgain ? "pending"
+                                                                             : "abandoned"));
+
+        // attempted, the sender's row (the state and reason the claim loss left, not the
+        // operator's), the resolve's success: one outcome row for the one attempt.
+        REQUIRE(rig.rows.size() == 3);
+        CHECK(rig.rows[0].result == "attempted");
+        CHECK(rig.rows[1].action == "outbound.request.outcome");
+        CHECK(rig.rows[1].detail.find("state=needs_resolution") != std::string::npos);
+        CHECK(rig.rows[1].detail.find("reason=claim_lost_after_intent") != std::string::npos);
+        CHECK(rig.rows[1].detail.find("attempt=1") != std::string::npos);
+        CHECK(rig.rows[2].action == kResolveAuditAction);
+        CHECK(rig.rows[2].result == "success");
+        CHECK(rig.count_rows("outbound.request.outcome", "recorded") == 1);
+        CHECK(rig.count_rows(kResolveAuditAction, "denied") == 0);
+    }
+    // After a send again no request is left `pending` with the flag set.
+    CHECK(f.value("SELECT count(*) FROM outbound_request_store.request WHERE state = 'pending' "
+                  "AND audit_owed") == "0");
+}
+
+TEST_CASE("resolution service[pg]: a cancel of a request that is being sent is in_flight, not "
+          "unavailable, even when it still carries an earlier attempt's flag",
+          "[pg][outbound_request][outbound_resolution]") {
+    Fixture f;
+    const auto id = f.enqueue("k-sending-owed");
+    const auto first = f.claim();
+    REQUIRE(f.store->record_send_intent(id, *first.attempt_token, fence()).value());
+    REQUIRE(f.store->settle(id, *first.attempt_token, retry_wait_spec(), fence()).value());
+    REQUIRE(f.column(id, "audit_owed") == "true");
+    // The claim does not take a retry_wait request that owes its row, so a request that is being
+    // sent and still carries the first attempt's flag cannot come from the sender's own writes.
+    // The one way left is a pending request that carries the flag (a row from before the claim
+    // guard, or one edited by hand), which the claim takes: the service's branch for a request
+    // that is being sent stays reachable from it, and this case covers that branch.
+    const auto none = f.store->claim_next(fence());
+    REQUIRE(none.has_value());
+    REQUIRE_FALSE(none->has_value());
+    f.sql("UPDATE outbound_request_store.request SET state = 'pending', next_attempt_at = now() "
+          "WHERE id = '" +
+          id + "'");
+    const auto second = f.claim();
+    REQUIRE(second.id == id);
+    REQUIRE(second.attempt_no == 2);
+    REQUIRE(f.column(id, "state") == "sending");
+    REQUIRE(f.column(id, "audit_owed") == "true");
+
+    ServiceRig rig{*f.store};
+    const auto refused = rig.service.cancel(rig.actor, id, std::nullopt);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().error == ResolutionError::InFlight);
+    REQUIRE(refused.error().current_state.has_value());
+    CHECK(*refused.error().current_state == S::Sending);
+    // Nothing was changed and no owed row was built or stored.
+    CHECK(f.column(id, "state") == "sending");
+    CHECK(f.column(id, "attempt_no") == "2");
+    CHECK(f.column(id, "audit_owed") == "true");
+    CHECK(f.column(id, "attempt_token") == *second.attempt_token);
+    REQUIRE(rig.rows.size() == 2);
+    CHECK(rig.rows[0].result == "attempted");
+    CHECK(rig.rows[1].result == "denied");
+    CHECK(rig.count_rows("outbound.request.outcome", "recorded") == 0);
+    CHECK(rig.count_rows(kCancelAuditAction, "failure") == 0);
 }

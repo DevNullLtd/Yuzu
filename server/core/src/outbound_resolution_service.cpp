@@ -6,6 +6,7 @@
 #include <spdlog/spdlog.h>
 
 #include <array>
+#include <optional>
 #include <utility>
 
 #include "outbound_audit_reconciler.hpp" // build_outcome_row: the one owed-row builder
@@ -307,6 +308,25 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
     if (!write("attempted", std::string{}))
         return fail(ResolutionError::Unavailable, std::nullopt, "failed");
 
+    // A refusal from what a read of the request shows: the error the action answers, the `denied`
+    // row and the refused count. Nothing has been changed. A request being sent is InFlight for a
+    // cancel; for a resolve it is WrongState, as is any state but `needs_resolution`, and a
+    // `needs_resolution` request with another attempt number than the caller saw is
+    // AttemptMismatch.
+    const auto deny = [&](RequestState state, std::int32_t attempt_no) -> Result<ResolutionResult> {
+        ResolutionError error = ResolutionError::WrongState;
+        if (plan.kind == Kind::Cancel) {
+            if (state == RequestState::Sending)
+                error = ResolutionError::InFlight;
+        } else if (state == RequestState::NeedsResolution &&
+                   attempt_no != plan.expected_attempt_no) {
+            error = ResolutionError::AttemptMismatch;
+        }
+        (void)write("denied", " reason=" + std::string{resolution_error_name(error)} +
+                                  " state=" + std::string{state_name(state)});
+        return fail(error, state, "refused");
+    };
+
     // The sender's owed outcome row goes before the change. After the change the reconciler would
     // build it from the new state and reason, and a send_again would move the attempt number on
     // before the row exists. The row is the one the reconciler builds, from the columns as they
@@ -314,40 +334,54 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
     // same row in between leaves two rows for one attempt (the reconciler's documented
     // at-least-once behaviour: the row is stored, then the flag is cleared), and the flag clear
     // then answers false, which is not an error. When the row cannot be built, the row or the
-    // clear fails, nothing has changed. A request that is not owed a row is not touched here.
-    if (head->audit_owed) {
+    // clear fails, nothing has changed and the call answers Unavailable (a read of the request
+    // that fails answers as any read failure does). A request that is being sent is refused
+    // (deny) without a row: the row builder makes none for it, and nothing is to be changed. The
+    // caller returns the answer when there is one; no answer means the row is stored (or was not
+    // owed) and the flag is clear. The request is read here, not taken from an earlier head read,
+    // so the row reflects the columns now.
+    const auto write_owed_row = [&]() -> std::optional<Result<ResolutionResult>> {
         const auto owed = backend_.record_of(plan.id);
         if (!owed) {
             (void)write("failure", " reason=owed_row_read");
             return read_failure(owed.error());
         }
-        if (owed->audit_owed) {
-            const auto row = build_outcome_row(*owed);
-            bool stored = false;
-            if (row && audit_) {
-                try {
-                    stored = audit_(*row);
-                } catch (...) {
-                    stored = false;
-                }
-            }
-            if (!stored) {
-                spdlog::warn("outbound_resolution: the owed outcome row of request {} was not "
-                             "stored; nothing was changed",
-                             plan.id);
-                (void)write("failure", " reason=owed_row_unavailable");
-                return fail(ResolutionError::Unavailable, std::nullopt, "failed");
-            }
-            const auto cleared = backend_.mark_audit_written(plan.id, owed->attempt_no);
-            if (!cleared) {
-                (void)write("failure", " reason=owed_flag_unavailable");
-                return fail(ResolutionError::Unavailable, std::nullopt, "failed");
+        if (!owed->audit_owed)
+            return std::nullopt;
+        if (owed->state == RequestState::Sending)
+            return deny(owed->state, owed->attempt_no);
+        const auto row = build_outcome_row(*owed);
+        bool stored = false;
+        if (row && audit_) {
+            try {
+                stored = audit_(*row);
+            } catch (...) {
+                stored = false;
             }
         }
+        if (!stored) {
+            spdlog::warn("outbound_resolution: the owed outcome row of request {} was not "
+                         "stored; nothing was changed",
+                         plan.id);
+            (void)write("failure", " reason=owed_row_unavailable");
+            return fail(ResolutionError::Unavailable, std::nullopt, "failed");
+        }
+        const auto cleared = backend_.mark_audit_written(plan.id, owed->attempt_no);
+        if (!cleared) {
+            (void)write("failure", " reason=owed_flag_unavailable");
+            return fail(ResolutionError::Unavailable, std::nullopt, "failed");
+        }
+        return std::nullopt;
+    };
+    // A request that was not owed a row at the first read is not touched here, and one that is
+    // being sent is left to the change below, which does not match it.
+    if (head->audit_owed && head->state != RequestState::Sending) {
+        if (auto refused = write_owed_row())
+            return *std::move(refused);
     }
 
     // The one guarded change.
-    const auto change = [&]() -> ResolutionBackend::Result<TransitionOutcome> {
+    const auto run_change = [&]() -> ResolutionBackend::Result<TransitionOutcome> {
         switch (plan.kind) {
         case Kind::Cancel:
             return backend_.cancel(plan.id);
@@ -359,15 +393,55 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
             return backend_.resolve_abandon(plan.id, plan.expected_attempt_no);
         }
         return std::unexpected(RequestError::DbError);
-    }();
-    if (!change) {
-        (void)write("failure", " reason=" + std::string{request_error_name(change.error())});
-        if (change.error() == RequestError::NotFound)
-            return fail(ResolutionError::NotFound, std::nullopt, "refused");
-        return fail(ResolutionError::Unavailable, std::nullopt, "failed");
-    }
+    };
+    // Could the action's own guard match a request that reads as `now`, as far as the read shows?
+    // The read does not show an ordering key, so a `dead` request counts for a cancel (the store
+    // decides on the key).
+    const auto guard_may_match = [&](const RequestHead& now) {
+        if (plan.kind == Kind::Cancel)
+            return now.state == RequestState::Pending || now.state == RequestState::RetryWait ||
+                   now.state == RequestState::Dead;
+        return now.state == RequestState::NeedsResolution &&
+               now.attempt_no == plan.expected_attempt_no;
+    };
+    // What follows a change that matched nothing, for every kind of action: the ONE decision. `now`
+    // is a fresh read that is not a repeat; `attempt` is 0 for the first change and 1 for the
+    // second. A later condition for another retry goes here and nowhere else.
+    enum class Step : std::uint8_t { Refuse, WriteOwedRowThenRetry, Retry };
+    const auto next_step = [&](const RequestHead& now, int attempt) {
+        // At most two changes are made.
+        if (attempt != 0)
+            return Step::Refuse;
+        // A request being sent is not changed, and no row is built for it.
+        if (now.state == RequestState::Sending)
+            return Step::Refuse;
+        // The sender settled or reclaimed the request after the first read: its own row is owed,
+        // and the store's guards do not match a request that owes it.
+        if (now.audit_owed)
+            return Step::WriteOwedRowThenRetry;
+        // The sender set the flag and cleared it again between the change and this read (its row
+        // was stored): the request still reads as one the action takes.
+        if (guard_may_match(now))
+            return Step::Retry;
+        return Step::Refuse;
+    };
+    // At most two changes (see next_step), the same for a cancel and for each resolve. A change
+    // that matches nothing is followed by a fresh read of the request: a repeat is answered as
+    // such; otherwise next_step decides whether the owed row is written and the change made once
+    // more, the change made once more, or the action refused from that fresh read. The `attempted`
+    // row is written once, before the first change.
+    ResolutionBackend::Result<TransitionOutcome> change = std::unexpected(RequestError::DbError);
+    for (int attempt = 0;; ++attempt) {
+        change = run_change();
+        if (!change) {
+            (void)write("failure", " reason=" + std::string{request_error_name(change.error())});
+            if (change.error() == RequestError::NotFound)
+                return fail(ResolutionError::NotFound, std::nullopt, "refused");
+            return fail(ResolutionError::Unavailable, std::nullopt, "failed");
+        }
+        if (change->applied)
+            break;
 
-    if (!change->applied) {
         // A guard failed: read the request again to say which. It can have moved since the first
         // read (another operator, the sender), so the first read is not reused.
         const auto now = backend_.head_of(plan.id);
@@ -380,17 +454,15 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
             (void)write("success", " repeat=true state=" + std::string{state_name(now->state)});
             return repeat_result(*now);
         }
-        ResolutionError error = ResolutionError::WrongState;
-        if (plan.kind == Kind::Cancel) {
-            if (now->state == RequestState::Sending)
-                error = ResolutionError::InFlight;
-        } else if (now->state == RequestState::NeedsResolution &&
-                   now->attempt_no != plan.expected_attempt_no) {
-            error = ResolutionError::AttemptMismatch;
+        const Step step = next_step(*now, attempt);
+        if (step == Step::WriteOwedRowThenRetry) {
+            if (auto refused = write_owed_row())
+                return *std::move(refused);
+            continue;
         }
-        (void)write("denied", " reason=" + std::string{resolution_error_name(error)} +
-                                  " state=" + std::string{state_name(now->state)});
-        return fail(error, now->state, "refused");
+        if (step == Step::Retry)
+            continue;
+        return deny(now->state, now->attempt_no);
     }
 
     // Applied. Losing the outcome row keeps the change and says so: the `attempted` row is the
