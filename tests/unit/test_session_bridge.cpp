@@ -66,7 +66,10 @@ SteadyTime test_now() {
 }
 void advance(std::chrono::steady_clock::duration by) { g_clock_offset += by.count(); }
 // The wall clock moves with it: one test clock, two views.
-std::int64_t test_wall() { return 1'800'000'000 + g_clock_offset.load() / 1'000'000'000; }
+std::atomic<std::int64_t> g_wall_back{0}; // seconds the wall clock was stepped back, alone
+std::int64_t test_wall() {
+    return 1'800'000'000 + g_clock_offset.load() / 1'000'000'000 - g_wall_back.load();
+}
 std::atomic<std::uint64_t> g_random{0};
 /// Stream ids that count: 0000...0001, 0000...0002, ...
 void test_random(std::uint8_t* out, std::size_t n) {
@@ -3710,6 +3713,20 @@ TEST_CASE("standing: off while the start is being sent cancels the run it starte
     REQUIRE(h.tick_on().rc == 0);
     const auto pipe = h.backend->pipe(0);
     CHECK(wait_cancel(pipe, run_of(pipe, 0)));
+}
+
+TEST_CASE("standing: a slice that does not return is told to stop although the wall clock stepped back",
+          "[session_bridge][standing]") {
+    g_wall_back = 0;
+    Harness h;
+    REQUIRE(h.tick_on().rc == 0);
+    const auto pipe = h.backend->pipe(0);
+    const auto run = run_of(pipe, 0);
+    g_wall_back = 100'000; // a backward step: the wall deadline is now far ahead
+    advance(1000s);        // the monotonic clock is past the slice and its grace
+    h.bridge->poke();
+    CHECK(wait_cancel(pipe, run));
+    g_wall_back = 0;
 }
 
 TEST_CASE("standing: off mid-slice cancels it; its time becomes gap slice_lost and no later gap follows",

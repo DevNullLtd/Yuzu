@@ -199,6 +199,8 @@ struct LiveSlice {
     bool deliberate{false};              ///< told to stop because it is switched off or its session left
     bool distrusted{false};              ///< its end is a gap whatever it answers (switch-off, stop)
     std::optional<SteadyTime> stop_by;   ///< when a slice told to stop must have ended
+    SteadyTime due_s{};                  ///< when it must have ended and been given its grace, on the
+                                         ///< monotonic clock: a wall step cannot hold a stalled one
 };
 
 /// How a standing slice is settled in its day record.
@@ -1903,9 +1905,12 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
     }
     if (waiting() || standing::wants_sessions(standing_wanted))
         next = (std::min)(next, last_list + std::chrono::seconds{stream::kRelistSeconds});
-    for (const auto& [run_key, slice] : standing_live)
+    for (const auto& [run_key, slice] : standing_live) {
         if (slice.stop_by)
             next = (std::min)(next, *slice.stop_by);
+        else if (!standing_runs[slice.key].cancel_sent)
+            next = (std::min)(next, slice.due_s);
+    }
     if (const auto at = standing::next_wake(standing_runs, standing_held, now_w,
                                             std::chrono::duration_cast<std::chrono::seconds>(kStopGrace).count()))
         next = (std::min)(next, after_seconds(now_s, (std::max)(std::int64_t{1}, *at - now_w)));
@@ -1934,6 +1939,9 @@ standing::Plan SessionBridge::Impl::step_standing_locked(
     for (const auto& [key, run] : standing_runs)
         if (standing::is_overdue(run, now_w, grace))
             stopping.insert(key);
+    for (const auto& [id, slice] : standing_live) // the monotonic twin: a backward wall step
+        if (!standing_runs[slice.key].cancel_sent && now_s >= slice.due_s) // cannot delay the Cancel
+            stopping.insert(slice.key);
     for (auto& [id, slice] : standing_live) {
         if (!stopping.contains(slice.key))
             continue;
@@ -2198,6 +2206,7 @@ bool SessionBridge::Impl::start_standing(const standing::RunKey& key, bool helpe
         slice.started_w = start_w;
         slice.channel = channel;
         slice.run_id = run_id;
+        slice.due_s = now() + std::chrono::seconds{(std::max)(std::int64_t{0}, end_w - start_w)} + kStopGrace;
         standing_live[{channel.get(), run_id}] = std::move(slice);
         auto& run = standing_runs[key];
         run.live = true;
