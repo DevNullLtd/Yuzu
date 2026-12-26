@@ -335,8 +335,8 @@ summary = wait_for(exec_id)
 
 responses = get_responses("crossplatform.process.query", exec_id)
 for row in responses:
-    found = row["output"].get("found", "false")
-    print(f"{row['agent_id']}: nginx {'RUNNING' if found == 'true' else 'NOT FOUND'}")
+    found = "found|true" in row["output"]
+    print(f"{row['agent_id']}: nginx {'RUNNING' if found else 'NOT FOUND'}")
 ```
 
 #### Python: Aggregate Process Count Across Fleet
@@ -354,7 +354,7 @@ for entry in r.json():
 Policy: ensure a critical agent process is always running:
 
 ```cel
-result.found == true
+result.output.contains("found|true")
 ```
 
 #### Dashboard UI
@@ -364,7 +364,7 @@ result.found == true
 3. Enter parameter: **Process Name Filter** = `sshd`
 4. Scope: `ostype == "linux"`
 5. Click **Run**
-6. In results, the `found` column shows `true`/`false` per agent
+6. In results, each agent's `found` row (`row_kind`) shows `true`/`false` under `pid`
 
 ---
 
@@ -959,12 +959,12 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 
 | Definition ID | Action | Type | Platforms | Parameters | Result Columns |
 |---|---|---|---|---|---|
-| `crossplatform.process.list` | list | Q | WLM | pid:int64, name:string | pid:int64, name:string |
+| `crossplatform.process.list` | list | Q | WLM | pid:int64, name:string | proc rows: row_kind, pid, name |
 | `crossplatform.process.list_hashed` | list_hashed | Q | WLM | pid:int64, name:string, path:string, sha256:string | proc rows: row_kind, pid, name, sha256, path |
 | `crossplatform.process.list_tree` | list_tree | Q | WLM | pid:int64, name:string, path:string, sha256:string | proc rows: row_kind, pid, ppid, name, sha256, path |
 | `crossplatform.process.detail` | detail | Q | WLM | pid:int64, name:string, user:string, min_age:int64 | row_kind:string, then 34 columns: the process fields and the summary row's counts (see `agents/plugins/processes/README.md`) |
 | `crossplatform.process.open_files` | open_files | Q | WLM | pid:int64, path:string, sha256:string, kind:string | row_kind:string, then 21 columns: the descriptor fields and the summary row's counts (see `agents/plugins/processes/README.md`) |
-| `crossplatform.process.query` | query | Q | WLM | name:string (req) | found:bool, pid:int64, name:string |
+| `crossplatform.process.query` | query | Q | WLM | name:string (req) | found row: row_kind, true/false; proc rows: row_kind, pid, name |
 | `crossplatform.service.list` | list | Q | WLM | *(none)* | name:string, display_name:string, status:string, startup_type:string |
 | `crossplatform.service.running` | running | Q | WLM | *(none)* | name:string, display_name:string, status:string, startup_type:string |
 | `crossplatform.service.set_start_mode` | set_start_mode | A | WLM | name:string (req), mode:enum (req) | status:string, service:string, mode:string (Linux also writes state:string, and note:string for static, indirect, alias or generated units) |
