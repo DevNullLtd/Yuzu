@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -57,6 +58,32 @@ struct NameFact {
         if (row.pid == pid)
             return row.start_token && *row.start_token == *listed_token ? std::move(image) : ImageFact{};
     return {};
+}
+
+/// The image behind one macOS `detail` row: the image path first, then a read of that pid that checks the start
+/// token (image_of_listed_process). Each read is given what is left of `deadline`, sampled straight before it, and a
+/// read with nothing left is not made. `now()` is the clock; `read_path(left)` and `read_list(left)` return nullopt
+/// when their read did not complete.
+template <typename Now, typename ReadPath, typename ReadList>
+[[nodiscard]] ImageFact macos_row_image(std::uint32_t pid, std::optional<std::uint64_t> listed_token,
+                                        std::chrono::steady_clock::time_point deadline, Now&& now,
+                                        ReadPath&& read_path, ReadList&& read_list) {
+    const auto left = [&deadline, &now] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now());
+    };
+    const std::chrono::milliseconds for_path = left();
+    if (for_path <= std::chrono::milliseconds::zero())
+        return {};
+    std::optional<std::string> path = read_path(for_path);
+    if (!path)
+        return {};
+    const std::chrono::milliseconds for_list = left();
+    if (for_list <= std::chrono::milliseconds::zero())
+        return {};
+    const std::optional<yuzu::shared::ProcessDetailList> list = read_list(for_list);
+    if (!list)
+        return {};
+    return image_of_listed_process({std::move(*path), false}, listed_token, *list, pid);
 }
 
 namespace detail {

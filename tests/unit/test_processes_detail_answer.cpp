@@ -77,6 +77,55 @@ TEST_CASE("detail: an image is kept only for the process that was listed", "[pro
     CHECK_FALSE(pd::image_of_listed_process({"", true}, 501, now, 7).no_image);
 }
 
+// A scripted clock stands for the time each read takes, so the order of the samples is what is asserted.
+TEST_CASE("detail: each macOS image read is given what is left of the deadline at that moment", "[processes][agent]") {
+    using namespace std::chrono_literals;
+    using std::chrono::milliseconds;
+    struct Run {
+        pd::ImageFact image;
+        std::vector<milliseconds> path_given, list_given;
+    };
+    const auto run = [](milliseconds budget, milliseconds path_takes, bool path_answers = true) {
+        std::chrono::steady_clock::time_point clock{};
+        Run out;
+        out.image = pd::macos_row_image(
+            7, 500, clock + budget, [&clock] { return clock; },
+            [&](milliseconds left) -> std::optional<std::string> {
+                out.path_given.push_back(left);
+                clock += path_takes;
+                if (!path_answers)
+                    return std::nullopt;
+                return "/usr/bin/tool";
+            },
+            [&](milliseconds left) -> std::optional<ProcessDetailList> {
+                out.list_given.push_back(left);
+                ProcessDetail row;
+                row.pid = 7;
+                row.start_token = std::uint64_t{500};
+                return listing({row});
+            });
+        return out;
+    };
+
+    const Run answered = run(1000ms, 300ms);
+    CHECK(answered.image.path == "/usr/bin/tool");
+    CHECK(answered.path_given == std::vector<milliseconds>{1000ms});
+    CHECK(answered.list_given == std::vector<milliseconds>{700ms});
+
+    const Run used_up = run(1000ms, 1000ms); // the path read took the whole budget
+    CHECK(used_up.image.path.empty());
+    CHECK(used_up.list_given.empty());
+
+    const Run unanswered = run(1000ms, 300ms, false);
+    CHECK(unanswered.image.path.empty());
+    CHECK(unanswered.list_given.empty());
+
+    const Run spent = run(0ms, 300ms);
+    CHECK(spent.image.path.empty());
+    CHECK(spent.path_given.empty());
+    CHECK(spent.list_given.empty());
+}
+
 /// A lookup that finds no image: what a row's name is cannot be read beyond its kept form.
 pd::ImageFact no_image_read(std::uint32_t, std::optional<std::uint64_t>) { return {}; }
 

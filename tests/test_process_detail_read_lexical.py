@@ -305,10 +305,10 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
         return ["self-check: flagged a comment that names the reader"]
     real = (ROOT / READER_ALLOWED).read_text(encoding="utf-8", errors="replace")
     for name, old, new, expected in (
-            ("no core read of the macOS image path", "yuzu::agent::read_process_image_path(",
-             "yuzu::agent::other_read(", "through agent core"),
-            ("proc_pidpath beside the core read", "yuzu::processes::ImageFact image{path.path, false};",
-             "yuzu::processes::ImageFact image{resolve_exe_path(pid, tally), false};", "in plugin text")):
+            ("no core read of the macOS image path", "agent::read_process_image_path(",
+             "agent::other_read(", "through agent core"),
+            ("proc_pidpath beside the core read", "return std::move(read.path);",
+             "return resolve_exe_path(pid, tally);", "in plugin text")):
         if old not in real or not any(expected in f for f in image_findings(real.replace(old, new))):
             return [f"self-check: did not flag the plugin mutant: {name}"]
     win = SHARED[2]

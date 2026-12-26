@@ -644,23 +644,21 @@ yuzu::processes::ImageFact detail_row_image(std::uint32_t pid,
         return {};
     return {std::move(path), false};
 #elif defined(__APPLE__)
-    if (deadline <= std::chrono::steady_clock::now())
-        return {};
-    const auto path = yuzu::agent::read_process_image_path(
-        pid, std::min(std::chrono::duration_cast<std::chrono::milliseconds>(
-                          deadline - std::chrono::steady_clock::now()),
-                      yuzu::agent::kProcessImagePathDeadline));
-    if (path.status != yuzu::agent::BoundedStatus::Completed)
-        return {};
-    yuzu::processes::ImageFact image{path.path, false};
-    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-        deadline - std::chrono::steady_clock::now());
-    if (left <= std::chrono::milliseconds::zero())
-        return {};
-    const auto now = yuzu::agent::read_process_details(pid, left);
-    if (now.status != yuzu::agent::BoundedStatus::Completed)
-        return {};
-    return yuzu::processes::image_of_listed_process(std::move(image), start_token, now.list, pid);
+    namespace agent = yuzu::agent;
+    return yuzu::processes::macos_row_image(
+        pid, start_token, deadline, [] { return std::chrono::steady_clock::now(); },
+        [pid](std::chrono::milliseconds left) -> std::optional<std::string> {
+            auto read = agent::read_process_image_path(pid, std::min(left, agent::kProcessImagePathDeadline));
+            if (read.status != agent::BoundedStatus::Completed)
+                return std::nullopt;
+            return std::move(read.path);
+        },
+        [pid](std::chrono::milliseconds left) -> std::optional<yuzu::shared::ProcessDetailList> {
+            auto read = agent::read_process_details(pid, left);
+            if (read.status != agent::BoundedStatus::Completed)
+                return std::nullopt;
+            return std::move(read.list);
+        });
 #else
     yuzu::shared::ProcAccessTally tally; // the refusal is the row's filter being unevaluated
     return {resolve_exe_path(pid, tally), false};
