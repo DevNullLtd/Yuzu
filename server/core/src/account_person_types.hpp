@@ -69,6 +69,12 @@ struct AccountPersonEntry {
     HumanRoot root;               ///< the effective root (a live link wins)
     std::string hand_set_person;  ///< the hand-set person, "" when none
     std::string hand_set_by;      ///< who last set or cleared it, "" when never
+    /// A hand-set row exists AND a live SCIM link exists AND the two persons differ: the link is
+    /// the displayed person, and the hand-set person still counts in the same-human comparison.
+    [[nodiscard]] bool shadowed() const noexcept {
+        return !hand_set_person.empty() && !root.link_person_id.empty() &&
+               hand_set_person != root.link_person_id;
+    }
 };
 
 struct AccountPersonList {
@@ -102,6 +108,7 @@ inline constexpr std::size_t kAccountPersonListMaxLimit = 1000;
             e.hand_set_person.empty() ? nlohmann::json(nullptr) : nlohmann::json(e.hand_set_person);
         j["hand_set_by"] =
             e.hand_set_by.empty() ? nlohmann::json(nullptr) : nlohmann::json(e.hand_set_by);
+        j["shadowed"] = e.shadowed();
         rows.push_back(std::move(j));
     }
     return nlohmann::json{{"accounts", std::move(rows)},

@@ -389,9 +389,33 @@ void handle_review(const Deps& deps, const httplib::Request& req, httplib::Respo
         return;
     }
 
-    auto result = is_approve ? deps.approval_manager->approve(id, reviewer, comment)
-                             : deps.approval_manager->reject(id, reviewer, comment);
+    ReviewDecisionNote decision_note;
+    auto result = is_approve ? deps.approval_manager->approve(id, reviewer, comment, &decision_note)
+                             : deps.approval_manager->reject(id, reviewer, comment, &decision_note);
     if (!result) {
+        // Four-eyes P3: a person mapping that can NEVER be decided (an ambiguous SCIM link, too
+        // many '#' splits, an invalid name) refuses the APPROVE for good. 409, not the 400 of a
+        // refusal the request itself caused and not the retryable 503 of a read that failed: the
+        // request conflicts with the state of the mapping, and only a change to the link data (or
+        // rejecting the ticket) resolves it. No retry hint (retry_after_ms null), so an agentic
+        // worker rejects instead of looping; the ticket is unchanged and still pending.
+        if (result.error() == kPersonMappingUndecidableMessage) {
+            res.status = 409;
+            (void)deps.audit_fn(req, audit_action, "denied", "approval", audit_id,
+                                "person_mapping_undecidable");
+            spdlog::warn("approval {} refused: id={} reviewer={} reason=person_mapping_undecidable",
+                         verb, audit_id, log_safe(reviewer));
+            nlohmann::json trigger = {
+                {"showToast", {{"message", result.error()}, {"level", "error"}}}};
+            res.set_header("HX-Trigger",
+                           trigger.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+            write_a4(res, 409, result.error(),
+                     "this will NOT clear on retry: an account link behind this decision is "
+                     "ambiguous or cannot be resolved. Reject the request, or ask an "
+                     "administrator to correct the account links (GET /api/v1/account-persons); "
+                     "the approval ticket is unchanged and still pending");
+            return;
+        }
         // Four-eyes P3: an unreadable person mapping decided nothing, so it is a retryable 503
         // (and a denied row), never the 400 of a decision the store made.
         if (result.error() == kPersonMappingUnreadableMessage) {
@@ -412,7 +436,14 @@ void handle_review(const Deps& deps, const httplib::Request& req, httplib::Respo
         write_denied(result.error(), result.error());
         return;
     }
-    (void)deps.audit_fn(req, audit_action, "success", "approval", audit_id, kAssuranceDetail);
+    // A reject that went ahead through a permanently undecidable comparison says so, with the
+    // closed cause token, so the audit row shows the decision was made without the comparison.
+    const std::string success_detail =
+        decision_note.undecidable_cause.empty()
+            ? std::string(kAssuranceDetail)
+            : std::string(kAssuranceDetail) + " person_mapping_undecidable=" +
+                  decision_note.undecidable_cause;
+    (void)deps.audit_fn(req, audit_action, "success", "approval", audit_id, success_detail);
     if (is_approve) {
         // #4654 R9 (2026-12-12): analytics is readable under Infrastructure:Read and
         // exportable to sinks, so these events carry the reviewer only: never the review

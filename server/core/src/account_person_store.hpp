@@ -11,11 +11,27 @@
 ///     high-water (`manual_version`, `manual_changed_at`, `manual_changed_by`) and the SCIM
 ///     link high-water (`link_version`, `link_changed_at`). A row is never deleted: a clear
 ///     writes NULL with a new version (a tombstone), and a link delete bumps `link_version`.
+///   - `link_change_history`: the durable record of every change a SCIM link makes to a
+///     principal's link person: `id` (bigserial), `principal`, `op` (insert, update, delete or
+///     truncate), `old_scim_id` and `new_scim_id` (NULL where the identity had no link before or
+///     has none after; both NULL on a truncate, whose rows are gone when the trigger runs),
+///     `version` (the same value the principal's `link_version` took in that change) and
+///     `changed_at` (the database clock at the start of the writer's transaction). Written by the row
+///     trigger in the link writer's own statement, so no writer can change a link without it. A
+///     link that existed when the store was created is recorded as an `insert` at its backfill
+///     version. APPEND-ONLY by design: the server has no UPDATE or DELETE path on it and there is
+///     NO prune (one row per link change, so it grows with link churn, never with logins); a
+///     prune would be a separate clock-guarded-retention decision. "Which link person did this
+///     principal have on date D" is the `new_scim_id` of its last history row at or before D
+///     (NULL or no row: no link; a 'truncate' row: no link). The hand-set person on date D is
+///     read from the `account_person.set` and `account_person.cleared` audit rows, whose detail
+///     records the person and the previous one.
 ///   - `mapping_version_seq`: the ONE sequence every version is drawn from (never reused, no
 ///     cycle), so any effective change strictly raises the effective version.
 ///   - the link triggers: migration v1 creates the trigger functions and attaches them to
 ///     `scim_store.identity_links` and `scim_store.saml_identity_links` (owner ruling
-///     2026-12-25: this store owns them; the SCIM store's code and migrations are unchanged). A
+///     2026-12-25: this store owns them; the SCIM store's code and migrations are unchanged), and
+///     marks them ENABLE ALWAYS so a restore or a logical apply cannot skip them. A
 ///     row trigger bumps `link_version` of the identity a link row names on INSERT, on DELETE,
 ///     and on an UPDATE that changes the identity or its `scim_id` (the `ON CONFLICT ... DO
 ///     UPDATE` of `ScimStore::upsert_link` and `upsert_saml_link` re-runs at every login with
@@ -28,17 +44,22 @@
 ///     does not change a resolution and is not a source.
 ///
 /// CONSTRUCTION fails closed (`is_open() == false`, `open_error()` says why) when the schema
-/// cannot be migrated or when any of the four link triggers is missing or disabled: a later
-/// SCIM migration that recreated a link table would drop them silently, and the versions would
-/// then miss every link change. The server refuses to start in either case, and constructs this
-/// store AFTER the SCIM store (the migration attaches to the SCIM tables).
+/// cannot be migrated or when the link machinery is not whole (`missing_link_machinery`): the
+/// three tables and the sequence, both trigger functions, and all four link triggers present AND
+/// ENABLE ALWAYS (`tgenabled = 'A'`; 'O', 'R' and 'D' are refused). A later SCIM migration that
+/// recreated a link table would drop the triggers silently, and the versions and the history
+/// would then miss every link change. The server refuses to start in either case, and constructs
+/// this store AFTER the SCIM store (the migration attaches to the SCIM tables).
 ///
 /// RESOLUTION (`resolve`, `read_versions_in_txn`): human_root.hpp's rules. For an `oidc:`
 /// principal the link is the `identity_links` row whose `oidc_principal_id(iss, sub)` equals
 /// the principal (every split of the name at a `#` is a candidate; two rows spelling one name
 /// with different resources are ambiguous, so unresolved); `saml:` likewise against
-/// `saml_identity_links`; a local account has no link. The effective version is
-/// GREATEST(manual_version, link_version) of the principal's row.
+/// `saml_identity_links`; a local account has no link. A root keeps BOTH the link person and the
+/// hand-set person (the comparison uses both; the link is the displayed person). An unresolved
+/// root carries its cause (a failed read is transient; an ambiguous link, too many '#' splits
+/// and an invalid name are permanent). The effective version is GREATEST(manual_version,
+/// link_version) of the principal's row.
 ///
 /// TWO READ FORMS:
 ///   - `resolve` (the `HumanRootResolver` override): request-time checks. Takes one bounded
@@ -126,9 +147,10 @@ public:
     [[nodiscard]] std::optional<AccountPersonList>
     list(std::size_t limit = kAccountPersonListDefaultLimit) const;
 
-    /// The boot check, exposed for tests: nullopt when all four link triggers exist and are
-    /// enabled, else what is missing (or the query error).
-    [[nodiscard]] static std::optional<std::string> missing_link_triggers(PGconn* conn);
+    /// The boot check, exposed for tests: nullopt when the tables, the sequence and both trigger
+    /// functions exist and all four link triggers exist and are ENABLE ALWAYS, else what is
+    /// missing or not enabled (or the query error).
+    [[nodiscard]] static std::optional<std::string> missing_link_machinery(PGconn* conn);
 
     /// Audit action names of the two writes.
     static constexpr const char* kSetAction = "account_person.set";

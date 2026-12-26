@@ -103,12 +103,34 @@ bool viewer_is_excluded(const Approval& a, const ReviewRootMatch& m) {
     return !a.excluded_roots_unreadable && m.excluded == RootMatch::kSame;
 }
 
-/// The viewer's person mapping, or one this ticket's decision needs, could not be read (four-eyes
-/// P3): the store refuses the review while that lasts, so the page offers neither verb.
-bool viewer_person_unknown(const Approval& a, const ReviewRootMatch& m) {
-    return m.submitter == RootMatch::kUnknown ||
-           (!a.excluded_roots_unreadable && m.excluded == RootMatch::kUnknown);
+/// The mapping the SUBMITTER comparison needs could not be read (four-eyes P3, transient): the
+/// store refuses BOTH verbs while that lasts (the submitter may not reject, and whether the
+/// viewer is the submitter is unknown), so the page offers neither. An excluded root's mapping
+/// does not belong here: it only bears on Approve (see `viewer_approve_hold`), and the store lets
+/// a reject through, so the page must keep Reject.
+bool viewer_person_unknown(const ReviewRootMatch& m) { return m.submitter == RootMatch::kUnknown; }
+
+/// Why the person mapping withholds Approve while Reject stays (four-eyes P3), in the store's own
+/// order (a permanent answer ahead of a transient one): kUndecidable when the submitter or an
+/// excluded-root comparison can never be decided (the store refuses the approval for good and
+/// lets a reject through), kUnknown when an excluded root's mapping could not be read for now.
+/// An UNREADABLE roots list names nobody and is covered by `state_unapprovable`.
+enum class ApproveHold { kNone, kUnknown, kUndecidable };
+ApproveHold viewer_approve_hold(const Approval& a, const ReviewRootMatch& m) {
+    if (m.submitter == RootMatch::kUndecidable ||
+        (!a.excluded_roots_unreadable && m.excluded == RootMatch::kUndecidable))
+        return ApproveHold::kUndecidable;
+    if (!a.excluded_roots_unreadable && m.excluded == RootMatch::kUnknown)
+        return ApproveHold::kUnknown;
+    return ApproveHold::kNone;
 }
+
+constexpr const char* kApproveHoldUnknownHint =
+    "The person mapping of this request's excluded reviewers could not be read, so Approve is "
+    "unavailable for now. Try again shortly. You can still reject it.";
+constexpr const char* kApproveHoldUndecidableHint =
+    "The person mapping behind this request can never be decided, so it cannot be approved. "
+    "You can still reject it.";
 
 /// The stored state of `a` is one `approve()` would refuse whoever asks (#6062): the frozen
 /// request cannot be read, bounded or verified against its digest, or the excluded roots
@@ -301,7 +323,13 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                         row.review_comment = a.review_comment;
                         row.request_json = a.request_json;
                         row.excluded = viewer_is_excluded(a, match);
-                        row.person_unknown = !row.mine && viewer_person_unknown(a, match);
+                        row.person_unknown = !row.mine && viewer_person_unknown(match);
+                        if (!row.mine && !row.person_unknown) {
+                            const auto hold = viewer_approve_hold(a, match);
+                            row.approve_hold = hold == ApproveHold::kUndecidable ? "undecidable"
+                                               : hold == ApproveHold::kUnknown   ? "unknown"
+                                                                                 : "";
+                        }
                     }
                     view.rows.push_back(std::move(row));
                 }
@@ -370,16 +398,23 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                             html += "<span class=\"hint\">"
                                     "You submitted this — another reviewer must "
                                     "approve</span>";
-                        } else if (viewer_person_unknown(a, match)) {
+                        } else if (viewer_person_unknown(match)) {
                             html += std::string("<span class=\"hint\">") + kPersonUnknownHint +
                                     "</span>";
                         } else if (can_decide && !reduced && row_decidable(a.definition_id)) {
                             // Approve is withheld when the store would refuse it: the
                             // viewer is an excluded root, or the stored state cannot be
                             // approved (state_unapprovable). Reject stays in both cases.
+                            const auto hold = viewer_approve_hold(a, match);
                             if (viewer_is_excluded(a, match))
                                 html += "<span class=\"hint\">You are excluded from approving "
                                         "this request. You can still reject it.</span> ";
+                            else if (hold != ApproveHold::kNone)
+                                html += std::string("<span class=\"hint\">") +
+                                        (hold == ApproveHold::kUndecidable
+                                             ? kApproveHoldUndecidableHint
+                                             : kApproveHoldUnknownHint) +
+                                        "</span> ";
                             // A scope clipped to kScopeAttrBytes cannot be read in full
                             // here either: no Approve, and the notice says where to read it.
                             if (operate_pages::scope_is_clipped(a.scope_expression))
@@ -391,7 +426,7 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                                         html_escape(a.id) +
                                         "/approve from a signed-in session. You can still "
                                         "reject it.</span> ";
-                            if (!viewer_is_excluded(a, match) &&
+                            if (!viewer_is_excluded(a, match) && hold == ApproveHold::kNone &&
                                 !state_unapprovable(a) &&
                                 !operate_pages::scope_is_clipped(a.scope_expression))
                                 html += "<button class=\"btn btn-primary btn-sm\" "

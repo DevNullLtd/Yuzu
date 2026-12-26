@@ -366,6 +366,12 @@
           if (label) td.appendChild(document.createTextNode(label));
           else if (d.truncated) td.textContent = 'Not shown';
           else td.appendChild(el('span', 'hint', 'None'));
+          // A hand-set person that the SCIM link outranks for display still counts for approvals:
+          // say so, so the two ids are not a surprise.
+          if (a && a.shadowed && a.hand_set_person) {
+            td.appendChild(document.createTextNode(' '));
+            td.appendChild(el('span', 'hint', 'also counts as ' + a.hand_set_person + ' (set here)'));
+          }
           // An account the read did not return (a truncated list) has an unknown hand-set value:
           // no Edit button, so an empty submit can never clear a person this page did not see.
           if (!a && d.truncated) return;
@@ -390,8 +396,8 @@
           value: btn.dataset.current || '' }
       ],
       note: 'Two accounts with the same person id count as one person for approvals: neither can ' +
-            'approve the other\'s request. A SCIM link, when the account has one, takes precedence ' +
-            'over the person set here. Leave the field empty to clear the person set here. You may ' +
+            'approve the other\'s request. A SCIM link, when the account has one, is shown first, but ' +
+            'the person set here still counts as well. Leave the field empty to clear the person set here. You may ' +
             'be asked for an MFA code.',
       submitLabel: 'Save',
       validate: function (v) {

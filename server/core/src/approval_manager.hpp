@@ -359,10 +359,25 @@ inline constexpr const char* kExcludedRootsUnreadableMessage =
 /// root could not be read, so whether they are one person is unknown and the review is refused.
 inline constexpr const char* kPersonMappingUnreadableMessage =
     "the person mapping of this reviewer could not be read; the review was refused, retry";
+/// Four-eyes P3: the comparison of the reviewer with the submitter or an excluded root can NEVER
+/// be decided (human_root.hpp, "TRANSIENT versus PERMANENT": an ambiguous SCIM link, too many '#'
+/// splits or an invalid name), so an APPROVE is refused for good. A retry cannot change it, so it
+/// is not a retryable answer; the request can still be rejected.
+inline constexpr const char* kPersonMappingUndecidableMessage =
+    "the person mapping behind this approval can never be decided, so it cannot be approved; "
+    "reject the request";
 inline constexpr const char* kBoundRequestUnreadableMessage =
     "this request's frozen content could not be read or verified; it cannot be approved";
 inline constexpr const char* kBoundRequestRequiredMessage =
     "this approval origin requires a bound request; use submit_bound";
+
+/// What one review decision learned about the person mapping, for the caller's audit row
+/// (four-eyes P3). `undecidable_cause` is a closed `unresolved_cause_name` token, set only when a
+/// REJECT went ahead through a comparison that is permanently undecidable (rejecting is the safe
+/// direction); empty otherwise, so a decision made on a decided mapping adds nothing.
+struct ReviewDecisionNote {
+    std::string undecidable_cause;
+};
 
 struct ApprovalQuery {
     std::string status;
@@ -426,6 +441,11 @@ enum class ConsumeFailure {
     kForeignSubmitter, ///< recalled by a principal other than the ticket's submitter (#2442)
     kExpired,       ///< approved but unconsumed past kApprovalTicketTtlSeconds since its review
                     ///< (#6061) — refused at consume by DATABASE time, no submit() sweep needed
+    kMappingUndecidable, ///< four-eyes P3: an approved ticket whose reviewer-versus-submitter or
+                    ///< reviewer-versus-excluded-root comparison is PERMANENTLY undecidable
+                    ///< (human_root.hpp: an ambiguous link, too many '#' splits, an invalid name),
+                    ///< so the redemption integrity re-check can never answer. NOT retryable, and
+                    ///< distinct from kStoreError (a transient read failure). Ticket UNTOUCHED.
 };
 
 /// The one refusal message this STORE returns for every "this ticket cannot
@@ -486,6 +506,8 @@ enum class ConsumeFailure {
         return "foreign_submitter";
     case ConsumeFailure::kExpired:
         return "expired";
+    case ConsumeFailure::kMappingUndecidable:
+        return "mapping_undecidable";
     }
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
@@ -846,11 +868,15 @@ public:
     std::expected<int, StoreReadError>
     pending_count_for_checked(const std::string& submitted_by) const;
 
+    /// `note` (optional) receives what the decision learned about the person mapping that its
+    /// caller records in its audit row (`ReviewDecisionNote`).
     std::expected<void, std::string> approve(const std::string& id, const std::string& reviewer,
-                                             const std::string& comment);
+                                             const std::string& comment,
+                                             ReviewDecisionNote* note = nullptr);
 
     std::expected<void, std::string> reject(const std::string& id, const std::string& reviewer,
-                                            const std::string& comment);
+                                            const std::string& comment,
+                                            ReviewDecisionNote* note = nullptr);
 
     /// Atomically consume an APPROVED, not-yet-consumed approval as a one-time
     /// ticket (#289). Returns ok() iff THIS call transitioned consumed_at
@@ -1052,7 +1078,8 @@ private:
     std::expected<void, std::string> set_review_status(const std::string& id,
                                                        const std::string& status,
                                                        const std::string& reviewer,
-                                                       const std::string& comment);
+                                                       const std::string& comment,
+                                                       ReviewDecisionNote* note);
 
     pg::PgPool& pool_;
     bool open_{false};

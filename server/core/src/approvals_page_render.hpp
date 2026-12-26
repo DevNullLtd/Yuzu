@@ -102,10 +102,16 @@ struct ApprovalRowView {
     /// unverifiable request, unreadable excluded roots): the controller offers Reject only.
     /// Emitted as `data-unreadable="1"`, alongside the same flag derived from the request.
     bool unapprovable{false};
-    /// Four-eyes P3: the person mapping this row's decision needs could not be read, so the
-    /// server refuses a review while it lasts. Emitted as `data-person-unknown="1"`; the page
-    /// then offers neither verb and shows why.
+    /// Four-eyes P3: the person mapping the SUBMITTER comparison needs could not be read, so the
+    /// server refuses a review (both verbs) while it lasts. Emitted as `data-person-unknown="1"`;
+    /// the page then offers neither verb and shows why.
     bool person_unknown{false};
+    /// Four-eyes P3: Approve (only) is withheld by the person mapping while Reject stays: "" (no
+    /// hold), "unknown" (an excluded root's mapping could not be read: transient) or
+    /// "undecidable" (a comparison no retry can decide: an ambiguous link, too many '#' splits, an
+    /// invalid name; the request can only be rejected). Emitted as `data-approve-hold`. Not set
+    /// with `person_unknown` (that one withholds both verbs).
+    std::string approve_hold;
     /// The viewing session lacks a permission this row's ticket needs of its approver beyond
     /// Approval:Approve (`kApproverPermissions`, outbound_submit_ticket.hpp: an outbound submit
     /// ticket needs OutboundRequest:Execute). false is emitted as `data-can-decide="0"` on the row,

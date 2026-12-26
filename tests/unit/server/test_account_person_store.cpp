@@ -3,13 +3,16 @@
  * account-to-person mapping, its versions and the resolver (account_person_store.hpp,
  * human_root.hpp).
  *
- * Pure: principal classes, the precedence rule, the comparison, person-id validation.
+ * Pure: principal classes, the precedence rule, the person-set comparison, the permanent versus
+ * transient answer, person-id validation.
  * Postgres (real database, zero skips when YUZU_TEST_POSTGRES_DSN is set): versions strictly
  * increase across every link and remap sequence of the plan, the link triggers and the boot
- * refusal when one is missing, the degraded read, and the connection-taking read's locks.
+ * refusal when one is missing or not ENABLE ALWAYS, the link change history, the relink
+ * scenarios, the degraded read, and the connection-taking read's locks.
  */
 
 #include "account_person_store.hpp"
+#include "account_person_types.hpp"
 #include "audit_store.hpp"
 #include "human_root.hpp"
 #include "pg/pg_exec.hpp"
@@ -19,9 +22,11 @@
 #include "yuzu/server/scim_store.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
 
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -115,6 +120,121 @@ TEST_CASE("human_root: the comparison", "[account_person]") {
           RootMatch::kUnknown);
     CHECK(compare_human_roots(person("bob", "p"), of_kind("alice", HumanRootKind::kUnresolved)) ==
           RootMatch::kUnknown);
+}
+
+namespace {
+
+HumanRoot linked_and_hand_set(std::string principal, std::string link_person,
+                              std::string hand_set_person) {
+    PersonSources s;
+    s.link_present = !link_person.empty();
+    s.link_scim_id = std::move(link_person);
+    s.hand_set_present = !hand_set_person.empty();
+    s.hand_set_person = std::move(hand_set_person);
+    return pick_person(principal, PrincipalClass::kOidc, s);
+}
+
+HumanRoot unresolved_with(std::string principal, UnresolvedCause cause) {
+    HumanRoot r = of_kind(std::move(principal), HumanRootKind::kUnresolved);
+    r.cause = cause;
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("human_root: two accounts are one human when ANY person id of either side matches",
+          "[account_person]") {
+    // L is hand-set to the SCIM person X; O is linked to X: the same human.
+    HumanRoot l = person("alice", "scim:X");
+    HumanRoot o = linked_and_hand_set("oidc:i#o", "X", "");
+    CHECK(o.person_id == "scim:X");
+    CHECK(compare_human_roots(l, o) == RootMatch::kSame);
+    CHECK(compare_human_roots(o, l) == RootMatch::kSame);
+
+    // The link wins for display, and the hand-set person is kept and still counts.
+    HumanRoot both = linked_and_hand_set("oidc:i#o", "Y", "alice");
+    CHECK(both.person_id == "scim:Y");
+    CHECK(both.source == PersonSource::kOidcLink);
+    CHECK(both.link_person_id == "scim:Y");
+    CHECK(both.hand_set_person_id == "alice");
+    // L hand-set "alice"; O hand-set "alice" and then linked to X: still the same human.
+    CHECK(compare_human_roots(person("local", "alice"), both) == RootMatch::kSame);
+    CHECK(compare_human_roots(both, person("local", "alice")) == RootMatch::kSame);
+    // Two accounts whose link people differ but whose hand-set people agree.
+    HumanRoot both2 = linked_and_hand_set("oidc:i#p", "Z", "alice");
+    CHECK(compare_human_roots(both, both2) == RootMatch::kSame);
+
+    // Disjoint sets are different people.
+    CHECK(compare_human_roots(person("local", "bob"), both) == RootMatch::kDifferent);
+    CHECK(compare_human_roots(linked_and_hand_set("oidc:i#a", "A", "p1"),
+                              linked_and_hand_set("oidc:i#b", "B", "p2")) ==
+          RootMatch::kDifferent);
+}
+
+TEST_CASE("human_root: a permanently undecidable root is not a transient unknown",
+          "[account_person]") {
+    const auto p = person("bob", "p");
+    for (const auto cause : {UnresolvedCause::kAmbiguousLink, UnresolvedCause::kTooManySplits,
+                             UnresolvedCause::kNameInvalid}) {
+        INFO(unresolved_cause_name(cause));
+        CHECK(unresolved_cause_is_permanent(cause));
+        const auto u = unresolved_with("amb", cause);
+        CHECK(compare_human_roots(u, p) == RootMatch::kUndecidable);
+        CHECK(compare_human_roots(p, u) == RootMatch::kUndecidable);
+    }
+    for (const auto cause : {UnresolvedCause::kNone, UnresolvedCause::kReadFailed}) {
+        CHECK_FALSE(unresolved_cause_is_permanent(cause));
+        CHECK(compare_human_roots(unresolved_with("amb", cause), p) == RootMatch::kUnknown);
+    }
+    // The same name is the same human whatever the mapping says, undecidable included.
+    CHECK(compare_human_roots(unresolved_with("amb", UnresolvedCause::kAmbiguousLink),
+                              unresolved_with("amb", UnresolvedCause::kAmbiguousLink)) ==
+          RootMatch::kSame);
+    // A permanent cause on either side wins over a transient one on the other.
+    CHECK(compare_human_roots(unresolved_with("a", UnresolvedCause::kReadFailed),
+                              unresolved_with("b", UnresolvedCause::kAmbiguousLink)) ==
+          RootMatch::kUndecidable);
+
+    // Precedence over several roots: same, then undecidable, then unknown, then different.
+    CHECK(fold_root_match(RootMatch::kDifferent, RootMatch::kUnknown) == RootMatch::kUnknown);
+    CHECK(fold_root_match(RootMatch::kUnknown, RootMatch::kUndecidable) == RootMatch::kUndecidable);
+    CHECK(fold_root_match(RootMatch::kUndecidable, RootMatch::kUnknown) == RootMatch::kUndecidable);
+    CHECK(fold_root_match(RootMatch::kUndecidable, RootMatch::kDifferent) ==
+          RootMatch::kUndecidable);
+    CHECK(fold_root_match(RootMatch::kUndecidable, RootMatch::kSame) == RootMatch::kSame);
+    CHECK(fold_root_match(RootMatch::kSame, RootMatch::kUndecidable) == RootMatch::kSame);
+}
+
+TEST_CASE("human_root: match_review_roots carries the undecidable answer and its cause",
+          "[account_person]") {
+    const auto reviewer = person("kim", "pk");
+    const auto submitter_bad = unresolved_with("sub", UnresolvedCause::kAmbiguousLink);
+    const auto excluded_bad = unresolved_with("exc", UnresolvedCause::kTooManySplits);
+    const auto excluded_unread = unresolved_with("exu", UnresolvedCause::kReadFailed);
+    const auto other = person("zed", "pz");
+
+    auto m = match_review_roots({reviewer, submitter_bad, other}, 3);
+    CHECK(m.submitter == RootMatch::kUndecidable);
+    CHECK(m.submitter_cause == UnresolvedCause::kAmbiguousLink);
+    CHECK(m.excluded == RootMatch::kDifferent);
+
+    m = match_review_roots({reviewer, other, excluded_unread, excluded_bad}, 4);
+    CHECK(m.submitter == RootMatch::kDifferent);
+    CHECK(m.excluded == RootMatch::kUndecidable);
+    CHECK(m.excluded_cause == UnresolvedCause::kTooManySplits);
+
+    // A transient excluded root alone stays a transient unknown.
+    m = match_review_roots({reviewer, other, excluded_unread}, 3);
+    CHECK(m.excluded == RootMatch::kUnknown);
+    CHECK(m.excluded_cause == UnresolvedCause::kNone);
+
+    // A match on one excluded root decides it whatever the others say.
+    m = match_review_roots({reviewer, other, excluded_bad, person("kim2", "pk")}, 4);
+    CHECK(m.excluded == RootMatch::kSame);
+    CHECK(m.excluded_cause == UnresolvedCause::kNone);
+
+    // match_any_human_root folds the same way.
+    CHECK(match_any_human_root(RawNameHumanRootResolver{}, "a", {"b"}) == RootMatch::kDifferent);
 }
 
 TEST_CASE("human_root: the raw-name resolver keeps the pre-P3 rule", "[account_person]") {
@@ -514,4 +634,301 @@ TEST_CASE("account_person: the list shows hand-set rows and links", "[account_pe
     REQUIRE(one.has_value());
     CHECK(one->truncated);
     CHECK(one->entries.size() == 1);
+}
+
+namespace {
+
+/// The history rows of one principal as "op:old>new;..." in id order (empty ids shown as "-").
+std::string history_of(pg::PgPool& pool, const std::string& principal) {
+    return scalar(pool,
+                  "SELECT COALESCE(string_agg(op || ':' || COALESCE(old_scim_id, '-') || '>' || "
+                  "COALESCE(new_scim_id, '-'), ';' ORDER BY id), '<empty>') "
+                  "FROM account_person_store.link_change_history WHERE principal = '" +
+                      principal + "'");
+}
+
+std::string history_version_of(pg::PgPool& pool, const std::string& principal, const char* nth) {
+    return scalar(pool, "SELECT version FROM account_person_store.link_change_history "
+                        "WHERE principal = '" +
+                            principal + "' ORDER BY id OFFSET " + nth + " LIMIT 1");
+}
+
+} // namespace
+
+TEST_CASE("account_person: every link change writes one history row, a re-login writes none",
+          "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx(db.dsn());
+    const std::string carol = fx.scim_id("carol");
+    const std::string dave = fx.scim_id("dave");
+    const std::string p = "oidc:https://idp.example#sub-c";
+
+    // insert
+    REQUIRE(fx.scim.upsert_link("https://idp.example", "sub-c", carol));
+    CHECK(history_of(fx.pool, p) == "insert:-" + std::string(">") + carol);
+    CHECK(history_version_of(fx.pool, p, "0") == std::to_string(fx.root(p).version));
+
+    // a re-login (same resource): no row, no new version
+    REQUIRE(fx.scim.upsert_link("https://idp.example", "sub-c", carol));
+    CHECK(history_of(fx.pool, p) == "insert:-" + std::string(">") + carol);
+
+    // relink: one row carrying both ids, at the new version
+    REQUIRE(fx.scim.upsert_link("https://idp.example", "sub-c", dave));
+    CHECK(history_of(fx.pool, p) ==
+          "insert:-" + std::string(">") + carol + ";update:" + carol + ">" + dave);
+    CHECK(history_version_of(fx.pool, p, "1") == std::to_string(fx.root(p).version));
+
+    // delete: old id kept, no new id
+    exec(fx.pool, "DELETE FROM scim_store.identity_links WHERE sub = 'sub-c'");
+    CHECK(history_of(fx.pool, p) == "insert:-" + std::string(">") + carol + ";update:" + carol +
+                                        ">" + dave + ";delete:" + dave + ">-");
+    CHECK(history_version_of(fx.pool, p, "2") == std::to_string(fx.root(p).version));
+
+    // a row moved to another identity: the old identity gets (old, -), the new one (-, new)
+    REQUIRE(fx.scim.upsert_link("https://idp.example", "sub-x", carol));
+    exec(fx.pool, "UPDATE scim_store.identity_links SET sub = 'sub-y' WHERE sub = 'sub-x'");
+    CHECK(history_of(fx.pool, "oidc:https://idp.example#sub-x") ==
+          "insert:-" + std::string(">") + carol + ";update:" + carol + ">-");
+    CHECK(history_of(fx.pool, "oidc:https://idp.example#sub-y") == "update:-" + std::string(">") + carol);
+
+    // SAML links are recorded the same way
+    const std::string erin = fx.scim_id("erin");
+    REQUIRE(fx.scim.upsert_saml_link("urn:idp:x", "erin@example.com", erin));
+    CHECK(history_of(fx.pool, "saml:urn:idp:x#erin@example.com") == "insert:-" + std::string(">") + erin);
+}
+
+TEST_CASE("account_person: a TRUNCATE writes one history row per affected principal",
+          "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx(db.dsn());
+    const std::string a = fx.scim_id("t-a");
+    REQUIRE(fx.scim.upsert_link("https://idp", "s1", a));
+    REQUIRE(fx.scim.upsert_link("https://idp", "s2", a));
+    REQUIRE(fx.scim.upsert_link("https://idp", "s3", a));
+    REQUIRE(fx.scim.upsert_saml_link("urn:idp:x", "t@example.com", a));
+    exec(fx.pool, "TRUNCATE scim_store.identity_links");
+    CHECK(scalar(fx.pool, "SELECT count(*) FROM account_person_store.link_change_history "
+                          "WHERE op = 'truncate'") == "3");
+    // One shared version for the statement, and the principals are the oidc ones only.
+    CHECK(scalar(fx.pool, "SELECT count(DISTINCT version) FROM "
+                          "account_person_store.link_change_history WHERE op = 'truncate'") == "1");
+    CHECK(scalar(fx.pool, "SELECT count(*) FROM account_person_store.link_change_history "
+                          "WHERE op = 'truncate' AND principal NOT LIKE 'oidc:%'") == "0");
+    CHECK(history_of(fx.pool, "oidc:https://idp#s2") == "insert:-" + std::string(">") + a + ";truncate:->-");
+    CHECK(history_version_of(fx.pool, "oidc:https://idp#s2", "1") ==
+          std::to_string(fx.root("oidc:https://idp#s2").version));
+    // The SAML principal is untouched by an oidc truncate.
+    CHECK(history_of(fx.pool, "saml:urn:idp:x#t@example.com") == "insert:-" + std::string(">") + a);
+    // A second truncate appends again: every principal still holds a link high-water above zero,
+    // and the history is only ever appended to.
+    exec(fx.pool, "TRUNCATE scim_store.identity_links");
+    CHECK(scalar(fx.pool, "SELECT count(*) FROM account_person_store.link_change_history "
+                          "WHERE op = 'truncate'") == "6");
+}
+
+TEST_CASE("account_person: a link already present when the store first opens is in the history",
+          "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ScimStore scim{pool};
+    AuditStore audit{pool};
+    REQUIRE(scim.is_open());
+    auto r = scim.create_resource("early");
+    REQUIRE(r.has_value());
+    REQUIRE(scim.upsert_link("https://idp", "early-sub", r->scim_id));
+    AccountPersonStore store(pool, &audit);
+    REQUIRE(store.is_open());
+    CHECK(history_of(pool, "oidc:https://idp#early-sub") == "insert:-" + std::string(">") + r->scim_id);
+}
+
+TEST_CASE("account_person: relink X to Y, which same-human pairs survive and which are only recorded",
+          "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx(db.dsn());
+    const std::string x = fx.scim_id("ch-x");
+    const std::string y = fx.scim_id("ch-y");
+    const std::string o = "oidc:https://idp.example#ch";
+
+    SECTION("variant A: L hand-set to scim:X, O never hand-set: the split is RECORDED, not closed") {
+        REQUIRE(fx.store->set_person("local-a", scim_person_id(x), admin_template()).has_value());
+        REQUIRE(fx.scim.upsert_link("https://idp.example", "ch", x));
+        CHECK(same_human_root(*fx.store, "local-a", o) == RootMatch::kSame);
+        REQUIRE(fx.scim.upsert_link("https://idp.example", "ch", y));
+        // O's only person is now scim:Y and L's is scim:X: no shared id.
+        CHECK(same_human_root(*fx.store, "local-a", o) == RootMatch::kDifferent);
+        // The change is in the history with both ids, so an operator can find the pair.
+        CHECK(history_of(fx.pool, o) ==
+              "insert:-" + std::string(">") + x + ";update:" + x + ">" + y);
+    }
+    SECTION("variant B: O also hand-set to scim:X before the link moves: the pair is CLOSED") {
+        REQUIRE(fx.store->set_person("local-b", scim_person_id(x), admin_template()).has_value());
+        REQUIRE(fx.store->set_person(o, scim_person_id(x), admin_template()).has_value());
+        REQUIRE(fx.scim.upsert_link("https://idp.example", "ch", x));
+        CHECK(same_human_root(*fx.store, "local-b", o) == RootMatch::kSame);
+        REQUIRE(fx.scim.upsert_link("https://idp.example", "ch", y));
+        const auto root = fx.root(o);
+        CHECK(root.person_id == scim_person_id(y));
+        CHECK(root.hand_set_person_id == scim_person_id(x));
+        CHECK(same_human_root(*fx.store, "local-b", o) == RootMatch::kSame);
+    }
+    SECTION("variant C: both hand-set to one name, O then linked and relinked: CLOSED") {
+        REQUIRE(fx.store->set_person("local-c", "alice", admin_template()).has_value());
+        REQUIRE(fx.store->set_person(o, "alice", admin_template()).has_value());
+        REQUIRE(fx.scim.upsert_link("https://idp.example", "ch", x));
+        CHECK(same_human_root(*fx.store, "local-c", o) == RootMatch::kSame);
+        REQUIRE(fx.scim.upsert_link("https://idp.example", "ch", y));
+        CHECK(same_human_root(*fx.store, "local-c", o) == RootMatch::kSame);
+    }
+    SECTION("variant D: L hand-set to scim:Y, O hand-set to scim:X: relinking O to Y joins them") {
+        REQUIRE(fx.store->set_person("local-d", scim_person_id(y), admin_template()).has_value());
+        REQUIRE(fx.scim.upsert_link("https://idp.example", "ch", x));
+        CHECK(same_human_root(*fx.store, "local-d", o) == RootMatch::kDifferent);
+        REQUIRE(fx.scim.upsert_link("https://idp.example", "ch", y));
+        CHECK(same_human_root(*fx.store, "local-d", o) == RootMatch::kSame);
+    }
+}
+
+TEST_CASE("account_person: the list marks a hand-set person a live link shadows",
+          "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx(db.dsn());
+    const std::string x = fx.scim_id("sh-x");
+    const std::string y = fx.scim_id("sh-y");
+    REQUIRE(fx.scim.upsert_link("https://idp", "same", x));
+    REQUIRE(fx.scim.upsert_link("https://idp", "diff", x));
+    REQUIRE(fx.scim.upsert_link("https://idp", "nohand", y));
+    // Hand-set equal to the link person: nothing is shadowed.
+    REQUIRE(fx.store->set_person("oidc:https://idp#same", scim_person_id(x), admin_template())
+                .has_value());
+    // Hand-set different from the link person: shadowed.
+    REQUIRE(fx.store->set_person("oidc:https://idp#diff", "someone-else", admin_template())
+                .has_value());
+    // Hand-set with no link: not shadowed.
+    REQUIRE(fx.store->set_person("plain", "p", admin_template()).has_value());
+    auto l = fx.store->list(kAccountPersonListDefaultLimit);
+    REQUIRE(l.has_value());
+    std::map<std::string, bool> shadowed;
+    for (const auto& e : l->entries)
+        shadowed[e.root.principal] = e.shadowed();
+    CHECK(shadowed.at("oidc:https://idp#same") == false);
+    CHECK(shadowed.at("oidc:https://idp#diff") == true);
+    CHECK(shadowed.at("oidc:https://idp#nohand") == false);
+    CHECK(shadowed.at("plain") == false);
+    const auto json = nlohmann::json::parse(account_person_list_json(*l).dump());
+    bool saw = false;
+    for (const auto& item : json.at("accounts")) {
+        REQUIRE(item.at("shadowed").is_boolean());
+        if (item.at("principal") == "oidc:https://idp#diff") {
+            saw = true;
+            CHECK(item.at("shadowed").get<bool>());
+        }
+    }
+    CHECK(saw);
+}
+
+TEST_CASE("account_person: the boot check refuses a link trigger that is not ENABLE ALWAYS "
+          "and any missing machinery",
+          "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ScimStore scim{pool};
+    AuditStore audit{pool};
+    REQUIRE(scim.is_open());
+    {
+        AccountPersonStore first(pool, &audit);
+        REQUIRE(first.is_open());
+    }
+    // The shipped state: every trigger is 'A'.
+    CHECK(scalar(pool, "SELECT string_agg(DISTINCT tgenabled::text, ',') FROM pg_trigger "
+                       "WHERE tgname LIKE 'account_person_link_%'") == "A");
+    SECTION("DISABLE TRIGGER") {
+        exec(pool, "ALTER TABLE scim_store.identity_links DISABLE TRIGGER account_person_link_version");
+        AccountPersonStore s(pool, &audit);
+        CHECK_FALSE(s.is_open());
+    }
+    SECTION("ENABLE REPLICA TRIGGER") {
+        exec(pool, "ALTER TABLE scim_store.saml_identity_links "
+                   "ENABLE REPLICA TRIGGER account_person_link_truncate");
+        AccountPersonStore s(pool, &audit);
+        CHECK_FALSE(s.is_open());
+        CHECK(s.open_error().find("saml_identity_links account_person_link_truncate") !=
+              std::string::npos);
+    }
+    SECTION("plain ENABLE TRIGGER (origin only)") {
+        exec(pool, "ALTER TABLE scim_store.identity_links ENABLE TRIGGER account_person_link_version");
+        AccountPersonStore s(pool, &audit);
+        CHECK_FALSE(s.is_open());
+    }
+    SECTION("link_change_history missing") {
+        exec(pool, "DROP TABLE account_person_store.link_change_history");
+        AccountPersonStore s(pool, &audit);
+        CHECK_FALSE(s.is_open());
+        CHECK(s.open_error().find("link_change_history") != std::string::npos);
+    }
+    SECTION("principal_version missing") {
+        exec(pool, "ALTER TABLE account_person_store.principal_version RENAME TO pv_gone");
+        AccountPersonStore s(pool, &audit);
+        CHECK_FALSE(s.is_open());
+        CHECK(s.open_error().find("principal_version") != std::string::npos);
+    }
+    SECTION("mapping_version_seq missing") {
+        exec(pool, "ALTER SEQUENCE account_person_store.mapping_version_seq "
+                   "RENAME TO seq_gone");
+        AccountPersonStore s(pool, &audit);
+        CHECK_FALSE(s.is_open());
+        CHECK(s.open_error().find("mapping_version_seq") != std::string::npos);
+    }
+    SECTION("a trigger function missing") {
+        exec(pool, "ALTER FUNCTION account_person_store.bump_truncated_links() RENAME TO gone_fn");
+        AccountPersonStore s(pool, &audit);
+        CHECK_FALSE(s.is_open());
+    }
+}
+
+TEST_CASE("account_person: an ambiguous name or an invalid name is permanent, a failed read is not",
+          "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx(db.dsn());
+    const std::string a = fx.scim_id("pm-a");
+    const std::string b = fx.scim_id("pm-b");
+    // (iss "a", sub "b#c") and (iss "a#b", sub "c") both spell oidc:a#b#c.
+    REQUIRE(fx.scim.upsert_link("a", "b#c", a));
+    REQUIRE(fx.scim.upsert_link("a#b", "c", b));
+    const auto amb = fx.root("oidc:a#b#c");
+    CHECK(amb.kind == HumanRootKind::kUnresolved);
+    CHECK(amb.cause == UnresolvedCause::kAmbiguousLink);
+    CHECK(same_human_root(*fx.store, "kim", "oidc:a#b#c") == RootMatch::kUndecidable);
+    CHECK(same_human_root(*fx.store, "oidc:a#b#c", "kim") == RootMatch::kUndecidable);
+    CHECK(same_human_root(*fx.store, "oidc:a#b#c", "oidc:a#b#c") == RootMatch::kSame);
+
+    // A hand-set person on the ambiguous principal does not rescue it.
+    REQUIRE(fx.store->set_person("oidc:a#b#c", "p", admin_template()).has_value());
+    CHECK(fx.root("oidc:a#b#c").cause == UnresolvedCause::kAmbiguousLink);
+
+    // Too many '#' splits.
+    std::string many = "oidc:";
+    for (int i = 0; i < 40; ++i)
+        many += "x#";
+    many += "y";
+    const auto ts = fx.root(many);
+    CHECK(ts.kind == HumanRootKind::kUnresolved);
+    CHECK(ts.cause == UnresolvedCause::kTooManySplits);
+
+    // A name past the byte bound.
+    const std::string huge = "oidc:" + std::string(3000, 'q') + "#s";
+    const auto big = fx.root(huge);
+    CHECK(big.kind == HumanRootKind::kUnresolved);
+    CHECK(big.cause == UnresolvedCause::kNameInvalid);
+
+    // A failed read: transient, EXCEPT where the name alone proves a permanent cause.
+    exec(fx.pool, "ALTER TABLE account_person_store.principal_version RENAME TO pv_gone");
+    const std::string names[] = {"kim", "oidc:a#b#c", huge, many};
+    const auto roots = fx.store->resolve(names);
+    REQUIRE(roots.size() == 4);
+    CHECK(roots[0].cause == UnresolvedCause::kReadFailed);
+    CHECK(roots[1].cause == UnresolvedCause::kReadFailed);
+    CHECK(roots[2].cause == UnresolvedCause::kNameInvalid);
+    CHECK(roots[3].cause == UnresolvedCause::kTooManySplits);
+    CHECK(same_human_root(*fx.store, "kim", "oidc:a#b#c") == RootMatch::kUnknown);
+    CHECK(same_human_root(*fx.store, "kim", huge) == RootMatch::kUndecidable);
 }

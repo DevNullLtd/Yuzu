@@ -223,6 +223,9 @@
       var excluded = d.excluded === '1';
       // The person mapping could not be read: the server refuses a review, so no verb is offered.
       var personUnknown = d.personUnknown === '1';
+      // The person mapping withholds Approve only, Reject stays: 'unknown' (an excluded root's
+      // mapping could not be read, try again) or 'undecidable' (the mapping can never be decided).
+      var approveHold = d.approveHold === 'unknown' || d.approveHold === 'undecidable' ? d.approveHold : '';
       var list = $('.ops-list', host);
       var canDecide = !!list && list.getAttribute('data-can-decide') === '1';
       // A row whose ticket needs a permission the viewer lacks carries data-can-decide="0".
@@ -230,6 +233,14 @@
       field(detail, 'self').hidden = !(pending && mine);
       field(detail, 'excluded').hidden = !(pending && !mine && excluded && canDecide && !personUnknown);
       field(detail, 'person-unknown').hidden = !(pending && !mine && personUnknown && canDecide);
+      var holdEl = field(detail, 'approve-hold');
+      holdEl.hidden = !(pending && !mine && canDecide && !personUnknown && !excluded && approveHold);
+      holdEl.textContent = approveHold === 'undecidable' ?
+        'The person mapping behind this request can never be decided, so it cannot be approved. ' +
+        'You can still reject it.' :
+        approveHold === 'unknown' ?
+        'The person mapping of this request\'s excluded reviewers could not be read, so Approve is ' +
+        'unavailable for now. Try again shortly. You can still reject it.' : '';
       // The decision container serves every non-own pending row the viewer may decide.
       // Approve is hidden when the server would refuse it: the viewer is an excluded
       // root (they may still Reject, which is how a designer withdraws a request), or the
@@ -248,7 +259,7 @@
         'with POST /api/approvals/' + (d.id || '') + '/approve from a signed-in session. ' +
         'You can still reject it.' : '';
       var approveBtn = $('button[data-act="approve"]', detail);
-      if (approveBtn) approveBtn.hidden = excluded || d.unreadable === '1' || !!clipped;
+      if (approveBtn) approveBtn.hidden = excluded || d.unreadable === '1' || !!clipped || !!approveHold;
       field(detail, 'n-mcp').hidden = !mcp;
       // A reduced BOUND row (it keeps its digest) has a stored request the reader cannot see, so
       // "not stored" would be false for it; say "withheld" instead (#4654 hp-2).

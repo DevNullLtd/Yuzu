@@ -5753,7 +5753,8 @@ static const ToolDef kTools[] = {
      "four-eyes: the second account cannot approve the first one's request. Each row gives kind "
      "(person, unmapped or unresolved), source (oidc_link, saml_link or hand_set), person_id, "
      "the mapping version and its database time (changed_at_ms), and the hand-set person and who "
-     "last set or cleared it. A live SCIM link wins over a hand-set row. limit is 1..1000 "
+     "last set or cleared it. A live SCIM link is the person shown and a hand-set person still "
+     "counts as well: shadowed is true when both exist and differ. limit is 1..1000 "
      "(default 500); truncated true means more rows exist (use REST GET /api/v1/account-persons "
      "with a larger limit, at most 1000). Administrator only in both RBAC states (a durable "
      "Administrator role; not grantable); denied outright to a service-scoped token. Audited as "
@@ -5761,7 +5762,7 @@ static const ToolDef kTools[] = {
      "audit_persisted false. A degraded store is a retryable error, never an empty list. Mirrors "
      "GET /api/v1/account-persons.",
      R"j({"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":1000,"default":500,"description":"Maximum rows, 1..1000 (default 500)"}},"additionalProperties":false})j",
-     R"j({"type":"object","properties":{"accounts":{"type":"array","items":{"type":"object","properties":{"principal":{"type":"string"},"kind":{"type":"string","enum":["person","unmapped","no_person","unresolved"]},"source":{"type":"string","enum":["none","oidc_link","saml_link","hand_set"]},"person_id":{"type":["string","null"]},"version":{"type":"integer"},"changed_at_ms":{"type":"integer"},"hand_set_person":{"type":["string","null"]},"hand_set_by":{"type":["string","null"]}},"required":["principal","kind","source","person_id","version","changed_at_ms","hand_set_person","hand_set_by"]}},"count":{"type":"integer"},"truncated":{"type":"boolean"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read did not persist"}},"required":["accounts","count","truncated"]})j"},
+     R"j({"type":"object","properties":{"accounts":{"type":"array","items":{"type":"object","properties":{"principal":{"type":"string"},"kind":{"type":"string","enum":["person","unmapped","no_person","unresolved"]},"source":{"type":"string","enum":["none","oidc_link","saml_link","hand_set"]},"person_id":{"type":["string","null"]},"version":{"type":"integer"},"changed_at_ms":{"type":"integer"},"hand_set_person":{"type":["string","null"]},"hand_set_by":{"type":["string","null"]},"shadowed":{"type":"boolean"}},"required":["principal","kind","source","person_id","version","changed_at_ms","hand_set_person","hand_set_by","shadowed"]}},"count":{"type":"integer"},"truncated":{"type":"boolean"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read did not persist"}},"required":["accounts","count","truncated"]})j"},
     {"set_account_person",
      "Set the hand-set person id of one account, so the approval rules treat it as that person. "
      "Use it to tie a second account of one human (a local admin account, an SSO identity with "
@@ -5770,8 +5771,9 @@ static const ToolDef kTools[] = {
      "principal id (get_me shows it); engine:, ad: and upper-case prefixes are refused. "
      "person_id is 1..128 bytes of letters, digits and . _ @ + : - ; a SCIM-linked identity's "
      "person id is scim:<scim_id> (list_account_persons shows it), so a local account can be "
-     "mapped to the same person as a linked SSO identity. A live SCIM link still wins over the "
-     "hand-set row; root in the result shows the effective outcome. Setting the person an "
+     "mapped to the same person as a linked SSO identity. A live SCIM link is the person shown "
+     "(root in the result shows it), and the hand-set person still counts as well. Setting the "
+     "person an "
      "account already has changes nothing (changed false, no new version, no audit row). The "
      "change and its account_person.set audit row commit in one transaction: if the row cannot "
      "be written nothing changes (a retryable error). Administrator only in both RBAC states "
@@ -13335,6 +13337,25 @@ McpServer::HandlerFn McpServer::build_handler(
                                                 *approval_manager, a4_error,
                                                 consumed.error().sqlstate),
                                             "application/json");
+                            return;
+                        }
+                        // kMappingUndecidable (four-eyes P3): the person mapping behind this
+                        // approved ticket can never be decided (an ambiguous SCIM link, too many
+                        // '#' splits, an invalid name), so the redemption integrity re-check can
+                        // never answer. Unlike kStoreError this is PERMANENT: no retry_after_ms
+                        // (the envelope carries null), and the text says so. The ticket is
+                        // untouched; nothing here names whose mapping it is.
+                        if (kind == ConsumeFailure::kMappingUndecidable) {
+                            res.set_content(
+                                a4_error(kPermissionDenied, // retry-hint-exempt: permanent, the mapping can never be decided
+                                         "approval cannot be redeemed: the person mapping behind "
+                                         "it can never be decided",
+                                         "this will NOT clear on retry and the approval was NOT "
+                                         "consumed. An account link behind it is ambiguous or "
+                                         "cannot be resolved: ask an administrator to correct the "
+                                         "account links (list_account_persons shows them), or "
+                                         "submit a new request without approval_id"),
+                                "application/json");
                             return;
                         }
                         // kPrecondition is NOT one of the two that must read

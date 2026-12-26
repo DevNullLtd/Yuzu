@@ -9,6 +9,20 @@
 /// the redemption integrity re-check, and the Approvals page's Approve and Reject buttons all go
 /// through `compare_human_roots` on roots this resolver produced.
 ///
+/// THE RULE (`compare_human_roots`), in this order:
+///   1. byte-for-byte equal names are the same human (kSame);
+///   2. a side that is unresolved decides nothing: kUndecidable when either unresolved side has a
+///      PERMANENT cause (see UNRESOLVED below), else kUnknown;
+///   3. two persons are the same human when ANY person id of one side equals ANY person id of the
+///      other (kSame), else different. A root lists every person id its sources give: the SCIM
+///      link's `scim:<id>` when a live link exists AND the hand-set person when a hand-set row
+///      exists, even while the link wins for display (`person_id`). So an account that was set by
+///      hand to a person and later got a SCIM link keeps counting as that hand-set person too,
+///      and a relink to another SCIM resource does not split it from an account set to the old
+///      one. The rule can only say kSame in MORE cases than "the effective ids are equal", never
+///      fewer.
+///   4. anything else (unmapped, no person) is different, the raw-name comparison P3 keeps.
+///
 /// PRINCIPAL CLASS (exhaustive, from the principal string a session carries as `username`):
 ///   - local account: no `:` in the name (a local username never contains one);
 ///   - `oidc:<iss>#<sub>` (oidc_principal.hpp) and `saml:<entity_id>#<name_id>`
@@ -20,13 +34,29 @@
 ///
 /// WHAT A ROOT IS (`HumanRoot`):
 ///   - kPerson: a governed person id, from a SCIM link (OIDC or SAML) or from a row an
-///     administrator set. ONE precedence rule (`pick_person`): a live SCIM link wins over a
-///     hand-set row; the hand-set row applies only while the identity has no link.
+///     administrator set. ONE precedence rule for the DISPLAYED person (`pick_person`): a live
+///     SCIM link wins over a hand-set row; the hand-set row is the displayed person only while
+///     the identity has no link. Both are kept in the root (`link_person_id`,
+///     `hand_set_person_id`) and BOTH take part in the comparison.
 ///   - kUnmapped: the mapping was read and holds no person for this principal. Comparisons then
 ///     fall back to the raw principal name, as before P3.
 ///   - kNoPerson: an engine or another non-human class. Raw name comparison.
-///   - kUnresolved: the mapping could not be read, or was ambiguous. NEVER "itself": a comparison
-///     with an unresolved root answers kUnknown and every approval decision refuses on it.
+///   - kUnresolved: the mapping could not be decided, for a stated `cause`. NEVER "itself": a
+///     comparison with an unresolved root is kUnknown or kUndecidable, never different.
+///
+/// UNRESOLVED, TRANSIENT versus PERMANENT. `kReadFailed` is transient: the mapping store could not
+/// be read, and a retry may succeed (kUnknown: the decision is refused and may be retried). The
+/// other three causes come from the principal name or from link rows that spell it twice
+/// (`kAmbiguousLink`: two link rows give one principal name with different SCIM resources;
+/// `kTooManySplits`: more '#' split points than the resolver tries; `kNameInvalid`: a name over
+/// 2048 bytes or holding a NUL byte). A retry cannot clear them, only a change of the link data
+/// can: they are PERMANENT (kUndecidable). Approving through a permanently undecidable comparison
+/// is refused with a non-retryable error, so the request can be rejected instead of waiting for
+/// its 7-day expiry; rejecting is the safe direction and is allowed through it (a transient
+/// kUnknown still refuses a reject, retryably). When one question mixes the two, the permanent
+/// answer wins: a retry cannot make that comparison decidable, so it is never reported as
+/// retryable. A permanent cause is only ever concluded from the name or from rows that were read;
+/// a failed read is never reported as permanent.
 ///
 /// THE VERSION. `version` is the effective mapping version: the greatest high-water value among
 /// the sources the resolver consulted for this principal (account_person_store.hpp). Every
@@ -127,14 +157,73 @@ inline constexpr std::string_view kScimPersonPrefix = "scim:";
     return out;
 }
 
+/// Why a root is kUnresolved (see the file comment, "TRANSIENT versus PERMANENT").
+enum class UnresolvedCause : std::uint8_t {
+    kNone,          ///< not unresolved; also what a default-constructed root carries (read as transient)
+    kReadFailed,    ///< the mapping store could not be read: transient
+    kAmbiguousLink, ///< two link rows spell this principal with different SCIM resources: permanent
+    kTooManySplits, ///< more '#' split points than the resolver tries: permanent
+    kNameInvalid,   ///< over 2048 bytes or holding a NUL byte: permanent
+};
+
+[[nodiscard]] constexpr bool unresolved_cause_is_permanent(UnresolvedCause c) noexcept {
+    switch (c) {
+    case UnresolvedCause::kAmbiguousLink:
+    case UnresolvedCause::kTooManySplits:
+    case UnresolvedCause::kNameInvalid:
+        return true;
+    case UnresolvedCause::kNone:
+    case UnresolvedCause::kReadFailed:
+        return false;
+    }
+    return false;
+}
+
+/// A closed token, safe for an audit detail (lower-case letters and underscores only).
+[[nodiscard]] constexpr std::string_view unresolved_cause_name(UnresolvedCause c) noexcept {
+    switch (c) {
+    case UnresolvedCause::kNone:
+        return "none";
+    case UnresolvedCause::kReadFailed:
+        return "read_failed";
+    case UnresolvedCause::kAmbiguousLink:
+        return "ambiguous_link";
+    case UnresolvedCause::kTooManySplits:
+        return "too_many_splits";
+    case UnresolvedCause::kNameInvalid:
+        return "name_invalid";
+    }
+    return "none";
+}
+
 struct HumanRoot {
     std::string principal;
     HumanRootKind kind{HumanRootKind::kUnresolved};
     PersonSource source{PersonSource::kNone};
-    std::string person_id;       ///< set only for kPerson
+    std::string person_id;       ///< the DISPLAYED person (link wins); set only for kPerson
     std::int64_t version{0};     ///< effective mapping version (see the file comment)
     std::int64_t changed_at_ms{0}; ///< database clock of `version`, epoch milliseconds
+    /// Every person id the sources give, for the comparison (file comment, rule 3): the SCIM
+    /// link's `scim:<id>` ("" when no live link) and the hand-set person ("" when no hand-set
+    /// row), both kept while the link wins `person_id`. Set only for kPerson.
+    std::string link_person_id;
+    std::string hand_set_person_id;
+    UnresolvedCause cause{UnresolvedCause::kNone}; ///< meaningful only for kUnresolved
 };
+
+/// Whether two persons share a person id (file comment, rule 3). Never allocates. A root's ids
+/// are its link person, its hand-set person and its displayed `person_id`; the last is always one
+/// of the first two when `pick_person` built the root, and is read as well so a root filled in by
+/// hand with only `person_id` still compares by it (that can only answer kSame more often).
+[[nodiscard]] inline bool shares_person_id(const HumanRoot& a, const HumanRoot& b) noexcept {
+    const std::string* const ids_a[] = {&a.link_person_id, &a.hand_set_person_id, &a.person_id};
+    const std::string* const ids_b[] = {&b.link_person_id, &b.hand_set_person_id, &b.person_id};
+    for (const auto* x : ids_a)
+        for (const auto* y : ids_b)
+            if (!x->empty() && *x == *y)
+                return true;
+    return false;
+}
 
 /// What the sources hold for one principal, as read. Input of `pick_person`.
 struct PersonSources {
@@ -145,27 +234,34 @@ struct PersonSources {
     std::string hand_set_person;
 };
 
-/// THE precedence rule between a SCIM link and a hand-set row, for a principal of a class that
-/// can have a person (the caller handles the other classes). An ambiguous link is unresolved,
-/// never a fall back to the hand-set row.
+/// THE precedence rule between a SCIM link and a hand-set row for the DISPLAYED person, for a
+/// principal of a class that can have a person (the caller handles the other classes). The
+/// comparison does not use the precedence: it uses both ids (file comment, rule 3). An ambiguous
+/// link is unresolved, never a fall back to the hand-set row.
 [[nodiscard]] inline HumanRoot pick_person(std::string principal, PrincipalClass cls,
                                            const PersonSources& s) {
     HumanRoot r;
     r.principal = std::move(principal);
     if (s.link_ambiguous) {
         r.kind = HumanRootKind::kUnresolved;
+        r.cause = UnresolvedCause::kAmbiguousLink;
         return r;
     }
     if (s.link_present) {
         r.kind = HumanRootKind::kPerson;
         r.source = cls == PrincipalClass::kSaml ? PersonSource::kSamlLink : PersonSource::kOidcLink;
-        r.person_id = scim_person_id(s.link_scim_id);
+        r.link_person_id = scim_person_id(s.link_scim_id);
+        r.person_id = r.link_person_id;
+        // The hand-set row still counts in the comparison while the link is the displayed person.
+        if (s.hand_set_present)
+            r.hand_set_person_id = s.hand_set_person;
         return r;
     }
     if (s.hand_set_present) {
         r.kind = HumanRootKind::kPerson;
         r.source = PersonSource::kHandSet;
-        r.person_id = s.hand_set_person;
+        r.hand_set_person_id = s.hand_set_person;
+        r.person_id = r.hand_set_person_id;
         return r;
     }
     r.kind = HumanRootKind::kUnmapped;
@@ -175,21 +271,57 @@ struct PersonSources {
 enum class RootMatch : std::uint8_t {
     kDifferent, ///< two different humans, as far as the mapping shows
     kSame,      ///< the same principal, or two principals mapped to one person
-    kUnknown,   ///< a mapping could not be read: refuse, never treat as different
+    kUnknown,   ///< a mapping could not be read (transient): refuse, never treat as different
+    /// The comparison can NEVER be decided by a retry: a side is unresolved for a permanent
+    /// cause (see the file comment). Approve refuses it without a retry hint; Reject goes ahead.
+    kUndecidable,
 };
 
-/// THE comparison. Byte-for-byte equal names are always the same human (account names are
-/// case-sensitive keys, and folding case would equate two accounts). Otherwise: an unresolved
-/// side is kUnknown; two persons compare by person id; anything else (unmapped, no person) is
-/// different, which is the raw-name comparison P3 keeps for unmapped accounts.
+/// The permanent cause that makes the comparison of `a` and `b` undecidable, or kNone when there
+/// is none (the sides are decidable, or only transiently unresolved). `a`'s cause comes first.
+[[nodiscard]] inline UnresolvedCause permanent_cause(const HumanRoot& a, const HumanRoot& b) noexcept {
+    if (a.kind == HumanRootKind::kUnresolved && unresolved_cause_is_permanent(a.cause))
+        return a.cause;
+    if (b.kind == HumanRootKind::kUnresolved && unresolved_cause_is_permanent(b.cause))
+        return b.cause;
+    return UnresolvedCause::kNone;
+}
+
+/// THE comparison (file comment, "THE RULE"). Byte-for-byte equal names are always the same human
+/// (account names are case-sensitive keys, and folding case would equate two accounts).
+/// Otherwise: an unresolved side is kUndecidable when either unresolved side's cause is
+/// permanent, else kUnknown; two persons are the same when their person-id sets intersect;
+/// anything else (unmapped, no person) is different, which is the raw-name comparison P3 keeps
+/// for unmapped accounts.
 [[nodiscard]] inline RootMatch compare_human_roots(const HumanRoot& a, const HumanRoot& b) noexcept {
     if (a.principal == b.principal)
         return RootMatch::kSame;
     if (a.kind == HumanRootKind::kUnresolved || b.kind == HumanRootKind::kUnresolved)
-        return RootMatch::kUnknown;
+        return permanent_cause(a, b) != UnresolvedCause::kNone ? RootMatch::kUndecidable
+                                                               : RootMatch::kUnknown;
     if (a.kind == HumanRootKind::kPerson && b.kind == HumanRootKind::kPerson)
-        return a.person_id == b.person_id ? RootMatch::kSame : RootMatch::kDifferent;
+        return shares_person_id(a, b) ? RootMatch::kSame : RootMatch::kDifferent;
     return RootMatch::kDifferent;
+}
+
+/// Folds one more comparison into the answer of ONE question over several roots: kSame wins
+/// outright; then kUndecidable (a retry cannot clear it, so it is never hidden behind a transient
+/// answer); then kUnknown; else kDifferent.
+[[nodiscard]] constexpr RootMatch fold_root_match(RootMatch acc, RootMatch next) noexcept {
+    const auto rank = [](RootMatch m) {
+        switch (m) {
+        case RootMatch::kSame:
+            return 3;
+        case RootMatch::kUndecidable:
+            return 2;
+        case RootMatch::kUnknown:
+            return 1;
+        case RootMatch::kDifferent:
+            return 0;
+        }
+        return 0;
+    };
+    return rank(next) > rank(acc) ? next : acc;
 }
 
 /// The resolver interface. `resolve` returns one root per input name, in input order. It never
@@ -246,8 +378,8 @@ public:
 }
 
 /// "Is `reviewer` one of `roots`?" through `resolver`, one read for all names: kSame when any
-/// root is the same human, else kUnknown when any comparison could not be decided, else
-/// kDifferent.
+/// root is the same human, else kUndecidable when any comparison can never be decided, else
+/// kUnknown when any comparison could not be read, else kDifferent (`fold_root_match`).
 [[nodiscard]] inline RootMatch match_any_human_root(const HumanRootResolver& resolver,
                                                     const std::string& reviewer,
                                                     const std::vector<std::string>& roots) {
@@ -263,15 +395,13 @@ public:
     const auto resolved = resolver.resolve(names);
     if (resolved.size() != names.size())
         return RootMatch::kUnknown;
-    bool unknown = false;
+    RootMatch acc = RootMatch::kDifferent;
     for (std::size_t i = 1; i < resolved.size(); ++i) {
-        const auto m = compare_human_roots(resolved[0], resolved[i]);
-        if (m == RootMatch::kSame)
-            return RootMatch::kSame;
-        if (m == RootMatch::kUnknown)
-            unknown = true;
+        acc = fold_root_match(acc, compare_human_roots(resolved[0], resolved[i]));
+        if (acc == RootMatch::kSame)
+            return acc;
     }
-    return unknown ? RootMatch::kUnknown : RootMatch::kDifferent;
+    return acc;
 }
 
 /// The names one review decision reads, in the order `match_review_roots` expects: the
@@ -287,30 +417,37 @@ review_names(const std::string& reviewer, const std::string& submitter,
     return names;
 }
 
-/// The two answers of one review decision.
+/// The two answers of one review decision. The causes name why an answer is kUndecidable (kNone
+/// otherwise); for `excluded` it is the first excluded root whose comparison was undecidable.
 struct ReviewRootMatch {
     RootMatch submitter{RootMatch::kUnknown}; ///< is the reviewer the submitter's human
     RootMatch excluded{RootMatch::kUnknown};  ///< is the reviewer one of the excluded roots
+    UnresolvedCause submitter_cause{UnresolvedCause::kNone};
+    UnresolvedCause excluded_cause{UnresolvedCause::kNone};
 };
 
 /// Decides both questions from roots resolved in `review_names` order, so the approve path, the
 /// redemption re-check and the page take one read and the same rule. A result of the wrong size
-/// is kUnknown for both.
+/// is kUnknown for both. Within the excluded question the folding is `fold_root_match`: kSame,
+/// then kUndecidable, then kUnknown.
 [[nodiscard]] inline ReviewRootMatch match_review_roots(const std::vector<HumanRoot>& roots,
                                                         std::size_t expected_size) noexcept {
     ReviewRootMatch out;
     if (roots.size() != expected_size || roots.size() < 2)
         return out;
     out.submitter = compare_human_roots(roots[0], roots[1]);
+    if (out.submitter == RootMatch::kUndecidable)
+        out.submitter_cause = permanent_cause(roots[0], roots[1]);
     out.excluded = RootMatch::kDifferent;
     for (std::size_t i = 2; i < roots.size(); ++i) {
         const auto m = compare_human_roots(roots[0], roots[i]);
-        if (m == RootMatch::kSame) {
-            out.excluded = RootMatch::kSame;
+        if (m == RootMatch::kUndecidable && out.excluded != RootMatch::kUndecidable)
+            out.excluded_cause = permanent_cause(roots[0], roots[i]);
+        out.excluded = fold_root_match(out.excluded, m);
+        if (out.excluded == RootMatch::kSame) {
+            out.excluded_cause = UnresolvedCause::kNone;
             break;
         }
-        if (m == RootMatch::kUnknown)
-            out.excluded = RootMatch::kUnknown;
     }
     return out;
 }

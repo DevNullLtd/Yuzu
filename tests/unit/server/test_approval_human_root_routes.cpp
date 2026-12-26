@@ -69,6 +69,7 @@ struct Fx {
     yuzu::server::test::TestRouteSink sink;
     std::optional<auth::Session> session;
     std::vector<std::string> audit_results;
+    std::vector<std::string> audit_details;
 
     Fx() {
         scim.emplace(mgr.pool());
@@ -86,8 +87,9 @@ struct Fx {
                           const std::string&) { return true; };
         deps.resolve_session_fn = [this](const httplib::Request&) { return session; };
         deps.audit_fn = [this](const httplib::Request&, const std::string&, const std::string& r,
-                               const std::string&, const std::string&, const std::string&) {
+                               const std::string&, const std::string&, const std::string& detail) {
             audit_results.push_back(r);
+            audit_details.push_back(detail);
             return true;
         };
         deps.emit_event_fn = [](const std::string&, const httplib::Request&, const nlohmann::json&,
@@ -324,4 +326,160 @@ TEST_CASE("human root routes: redemption re-checks the mapping on both read path
     // Clearing the mapping restores the ticket.
     REQUIRE(fx.people->clear_person("mia", admin_template()).has_value());
     CHECK(fx.mgr->consume_ticket(id, "leo", ApprovalOrigin::kInstruction, {}).has_value());
+}
+
+// ── Permanent versus transient (four-eyes P3, owner ruling Q2) ─────────────────────────────────
+
+namespace {
+
+/// Two OIDC links whose spellings collide: (iss "a", sub "b#c") and (iss "a#b", sub "c") are both
+/// the principal oidc:a#b#c, naming two different SCIM people. That principal can never be
+/// resolved, however often it is asked.
+constexpr const char* kAmbiguousPrincipal = "oidc:a#b#c";
+
+void make_ambiguous(Fx& fx) {
+    const auto one = fx.scim_id("amb-one");
+    const auto two = fx.scim_id("amb-two");
+    REQUIRE(fx.scim->upsert_link("a", "b#c", one));
+    REQUIRE(fx.scim->upsert_link("a#b", "c", two));
+}
+
+} // namespace
+
+TEST_CASE("human root routes: an approve against a permanently undecidable submitter is refused "
+          "for good, a reject goes ahead and says so",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    make_ambiguous(fx);
+    const auto id = fx.submit(kAmbiguousPrincipal);
+
+    auto a = fx.decide("approve", id, session_of("kim", "local"));
+    REQUIRE(a);
+    CHECK(a->status == 409);
+    CHECK(error_of(a) == kPersonMappingUndecidableMessage);
+    const auto body = nlohmann::json::parse(a->body, nullptr, false);
+    REQUIRE(body.is_object());
+    // No retry hint: nothing a client waits for can change this, so a null retry_after_ms.
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["retry_after_ms"].is_null());
+    CHECK(body["error"]["remediation"].get<std::string>().find("NOT clear on retry") !=
+          std::string::npos);
+    CHECK(fx.status_of(id) == "pending");
+    CHECK(fx.audit_results.back() == "denied");
+    CHECK(fx.audit_details.back() == "person_mapping_undecidable");
+
+    // The reject proceeds, and its audit row records that the comparison was undecidable and why.
+    fx.audit_results.clear();
+    fx.audit_details.clear();
+    auto r = fx.decide("reject", id, session_of("kim", "local"));
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    CHECK(fx.status_of(id) == "rejected");
+    REQUIRE_FALSE(fx.audit_details.empty());
+    CHECK(fx.audit_results.back() == "success");
+    CHECK(fx.audit_details.back().find("person_mapping_undecidable=ambiguous_link") !=
+          std::string::npos);
+}
+
+TEST_CASE("human root routes: a reject on a decided mapping records no undecidable note",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    const auto id = fx.submit("nan");
+    auto r = fx.decide("reject", id, session_of("kim", "local"));
+    REQUIRE(r);
+    CHECK(r->status == 200);
+    REQUIRE_FALSE(fx.audit_details.empty());
+    CHECK(fx.audit_details.back().find("person_mapping_undecidable") == std::string::npos);
+}
+
+TEST_CASE("human root routes: a permanently undecidable EXCLUDED root refuses the approve for good "
+          "and lets the reject through",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    make_ambiguous(fx);
+    // The reviewer is the ambiguous principal; the excluded root is another account.
+    const auto id = fx.submit("ivan", {"zoe"});
+    auto a = fx.decide("approve", id, session_of(kAmbiguousPrincipal, "oidc"));
+    REQUIRE(a);
+    CHECK(a->status == 409);
+    CHECK(error_of(a) == kPersonMappingUndecidableMessage);
+    CHECK(fx.status_of(id) == "pending");
+    // The submitter comparison is undecidable too, so a reject carries the note.
+    auto r = fx.decide("reject", id, session_of(kAmbiguousPrincipal, "oidc"));
+    REQUIRE(r);
+    CHECK(r->status == 200);
+}
+
+TEST_CASE("human root routes: an unreadable mapping stays retryable for both verbs, and a "
+          "permanent name fault wins over it",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    const auto id = fx.submit("judy");
+    exec(fx.mgr.pool(), "ALTER TABLE account_person_store.principal_version RENAME TO pv_gone");
+    for (const char* verb : {"approve", "reject"}) {
+        INFO(verb);
+        auto r = fx.decide(verb, id, session_of("kim", "local"));
+        REQUIRE(r);
+        CHECK(r->status == 503);
+        CHECK(error_of(r) == kPersonMappingUnreadableMessage);
+    }
+    // A submitter name no mapping can ever hold (past the byte bound) is permanent whether or not
+    // the database is readable: the name alone proves it.
+    const std::string huge = "oidc:" + std::string(3000, 'q') + "#s";
+    const auto id2 = fx.submit(huge);
+    auto a = fx.decide("approve", id2, session_of("kim", "local"));
+    REQUIRE(a);
+    CHECK(a->status == 409);
+    CHECK(error_of(a) == kPersonMappingUndecidableMessage);
+    exec(fx.mgr.pool(), "ALTER TABLE account_person_store.pv_gone RENAME TO principal_version");
+    CHECK(fx.status_of(id) == "pending");
+}
+
+TEST_CASE("human root routes: redemption refuses a ticket whose mapping became permanently "
+          "undecidable, without retry and without consuming it",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    const auto id = fx.submit(kAmbiguousPrincipal);
+    // Approved while the principal was still unambiguous.
+    auto ok = fx.decide("approve", id, session_of("mia", "local"));
+    REQUIRE(ok);
+    REQUIRE(ok->status == 200);
+    make_ambiguous(fx);
+
+    auto pooled = fx.mgr->consume_ticket(id, kAmbiguousPrincipal, ApprovalOrigin::kInstruction, {});
+    REQUIRE_FALSE(pooled.has_value());
+    CHECK(pooled.error().kind == ConsumeFailure::kMappingUndecidable);
+    CHECK(std::string(consume_denial_reason(pooled.error().kind)) == "mapping_undecidable");
+    CHECK_FALSE(pooled.error().binding_check_unevaluated);
+
+    // The held path on a SIZE-1 pool answers the same.
+    pg::PgPool one{{.conninfo = fx.mgr.dsn(), .size = 1}};
+    ApprovalManager m1{one};
+    REQUIRE(m1.is_open());
+    AccountPersonStore p1{one, &*fx.audit};
+    REQUIRE(p1.is_open());
+    m1.set_human_root_resolver(&p1);
+    std::optional<ConsumeError> held_error;
+    (void)one.with_txn_for(std::chrono::seconds(5), [&](PGconn* c) {
+        auto r = m1.consume_ticket(c, id, kAmbiguousPrincipal, ApprovalOrigin::kInstruction, {});
+        if (!r)
+            held_error = r.error();
+        return false;
+    });
+    REQUIRE(held_error.has_value());
+    CHECK(held_error->kind == ConsumeFailure::kMappingUndecidable);
+
+    // The ticket is untouched: still approved and unconsumed.
+    CHECK(fx.status_of(id) == "approved");
+    // A transient read failure is still the retryable store error with the unevaluated flag.
+    exec(fx.mgr.pool(), "ALTER TABLE account_person_store.principal_version RENAME TO pv_gone");
+    const auto id2 = fx.submit("leo2");
+    exec(fx.mgr.pool(), "ALTER TABLE account_person_store.pv_gone RENAME TO principal_version");
+    REQUIRE(fx.decide("approve", id2, session_of("mia2", "local"))->status == 200);
+    exec(fx.mgr.pool(), "ALTER TABLE account_person_store.principal_version RENAME TO pv_gone");
+    auto transient = fx.mgr->consume_ticket(id2, "leo2", ApprovalOrigin::kInstruction, {});
+    REQUIRE_FALSE(transient.has_value());
+    CHECK(transient.error().kind == ConsumeFailure::kStoreError);
+    CHECK(transient.error().binding_check_unevaluated);
+    exec(fx.mgr.pool(), "ALTER TABLE account_person_store.pv_gone RENAME TO principal_version");
 }

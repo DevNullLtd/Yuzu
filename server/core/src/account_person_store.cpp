@@ -58,12 +58,32 @@ const std::vector<pg::PgMigration>& migrations() {
          "CREATE INDEX principal_version_person_idx ON principal_version (person_id) "
          "  WHERE person_id IS NOT NULL;"
 
+         // The link change history: one row for every change a SCIM link makes to a principal's
+         // link person, written by the row trigger below in the same statement as the link
+         // change. APPEND-ONLY by design: the server has no UPDATE or DELETE path on it and no
+         // prune (one row per link change, so it grows with link churn, not with logins). A
+         // TRUNCATE row names no scim ids (the rows are gone when the statement trigger runs).
+         "CREATE TABLE link_change_history ("
+         "  id           BIGSERIAL PRIMARY KEY,"
+         "  principal    TEXT NOT NULL,"
+         "  op           TEXT NOT NULL CHECK (op IN ('insert', 'update', 'delete', 'truncate')),"
+         "  old_scim_id  TEXT,"
+         "  new_scim_id  TEXT,"
+         "  version      BIGINT NOT NULL,"
+         "  changed_at   TIMESTAMPTZ NOT NULL DEFAULT now());"
+         "CREATE INDEX link_change_history_principal_idx ON link_change_history (principal, id);"
+
          // The row trigger: bump the link high-water of every identity the row names (the old
-         // and the new one of an UPDATE), ascending, so two writers lock in one order. An UPDATE
-         // that keeps the identity and the resource (a re-login's upsert) is not a change.
+         // and the new one of an UPDATE), ascending, so two writers lock in one order, and write
+         // one history row per bumped identity with the SAME version. An UPDATE that keeps the
+         // identity and the resource (a re-login's upsert) is not a change and writes nothing.
+         // The history row of an identity holds the scim id it had before (old) and has after
+         // (new) the statement: an UPDATE that moves the row to another identity gives the old
+         // identity (old = the scim id, new = NULL) and the new one (old = NULL, new = the scim
+         // id); an UPDATE that keeps the identity and changes the scim id gives one row with both.
          "CREATE FUNCTION account_person_store.bump_link_version() RETURNS trigger "
          "LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$ "
-         "DECLARE p_old text; p_new text; p text; "
+         "DECLARE p_old text; p_new text; p text; s_old text; s_new text; o text; n text; v bigint; "
          "BEGIN "
          "  IF TG_TABLE_NAME = 'identity_links' THEN "
          "    IF TG_OP IN ('UPDATE', 'DELETE') THEN p_old := 'oidc:' || OLD.iss || '#' || OLD.sub; END IF; "
@@ -74,32 +94,45 @@ const std::vector<pg::PgMigration>& migrations() {
          "    IF TG_OP IN ('UPDATE', 'INSERT') THEN "
          "      p_new := 'saml:' || NEW.entity_id || '#' || NEW.name_id; END IF; "
          "  END IF; "
+         "  IF TG_OP IN ('UPDATE', 'DELETE') THEN s_old := OLD.scim_id; END IF; "
+         "  IF TG_OP IN ('UPDATE', 'INSERT') THEN s_new := NEW.scim_id; END IF; "
          "  IF TG_OP = 'UPDATE' AND p_old = p_new AND OLD.scim_id IS NOT DISTINCT FROM NEW.scim_id THEN "
          "    RETURN NULL; "
          "  END IF; "
          "  FOR p IN SELECT x FROM unnest(ARRAY[p_old, p_new]) AS x WHERE x IS NOT NULL "
          "           GROUP BY x ORDER BY x LOOP "
+         "    v := nextval('account_person_store.mapping_version_seq'); "
+         "    o := CASE WHEN p = p_old THEN s_old END; "
+         "    n := CASE WHEN p = p_new THEN s_new END; "
          "    INSERT INTO account_person_store.principal_version "
          "        (principal, link_version, link_changed_at) "
-         "      VALUES (p, nextval('account_person_store.mapping_version_seq'), now()) "
+         "      VALUES (p, v, now()) "
          "      ON CONFLICT (principal) DO UPDATE "
          "        SET link_version = EXCLUDED.link_version, "
          "            link_changed_at = EXCLUDED.link_changed_at; "
+         "    INSERT INTO account_person_store.link_change_history "
+         "        (principal, op, old_scim_id, new_scim_id, version) "
+         "      VALUES (p, lower(TG_OP), o, n, v); "
          "  END LOOP; "
          "  RETURN NULL; "
          "END $fn$;"
 
          // The statement trigger on TRUNCATE: every principal that ever had a link of that kind
-         // gets a new link high-water (a TRUNCATE names no rows).
+         // gets a new link high-water (a TRUNCATE names no rows) and one 'truncate' history row
+         // with that same version.
          "CREATE FUNCTION account_person_store.bump_truncated_links() RETURNS trigger "
          "LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$ "
          "DECLARE v bigint; "
          "BEGIN "
          "  v := nextval('account_person_store.mapping_version_seq'); "
-         "  UPDATE account_person_store.principal_version "
-         "     SET link_version = v, link_changed_at = now() "
-         "   WHERE link_version > 0 AND principal LIKE "
-         "     (CASE WHEN TG_TABLE_NAME = 'identity_links' THEN 'oidc:%' ELSE 'saml:%' END); "
+         "  WITH bumped AS ("
+         "    UPDATE account_person_store.principal_version "
+         "       SET link_version = v, link_changed_at = now() "
+         "     WHERE link_version > 0 AND principal LIKE "
+         "       (CASE WHEN TG_TABLE_NAME = 'identity_links' THEN 'oidc:%' ELSE 'saml:%' END) "
+         "    RETURNING principal) "
+         "  INSERT INTO account_person_store.link_change_history (principal, op, version) "
+         "    SELECT principal, 'truncate', v FROM bumped ORDER BY principal; "
          "  RETURN NULL; "
          "END $fn$;"
 
@@ -115,6 +148,18 @@ const std::vector<pg::PgMigration>& migrations() {
          "CREATE TRIGGER account_person_link_truncate "
          "  AFTER TRUNCATE ON scim_store.saml_identity_links "
          "  FOR EACH STATEMENT EXECUTE FUNCTION account_person_store.bump_truncated_links();"
+         // ENABLE ALWAYS (tgenabled 'A'): the triggers also fire under session_replication_role =
+         // replica (a pg_restore or a logical apply), where an ordinary trigger ('O') is skipped
+         // and a link change would then miss its version and its history row. The boot check
+         // refuses any other state.
+         "ALTER TABLE scim_store.identity_links "
+         "  ENABLE ALWAYS TRIGGER account_person_link_version;"
+         "ALTER TABLE scim_store.identity_links "
+         "  ENABLE ALWAYS TRIGGER account_person_link_truncate;"
+         "ALTER TABLE scim_store.saml_identity_links "
+         "  ENABLE ALWAYS TRIGGER account_person_link_version;"
+         "ALTER TABLE scim_store.saml_identity_links "
+         "  ENABLE ALWAYS TRIGGER account_person_link_truncate;"
 
          // Links that already exist get a high-water row, so the locking read has a row to lock
          // and a later change raises a version that is already above zero.
@@ -122,10 +167,35 @@ const std::vector<pg::PgMigration>& migrations() {
          "SELECT s.p, nextval('account_person_store.mapping_version_seq'), now() FROM ("
          "  SELECT 'oidc:' || iss || '#' || sub AS p FROM scim_store.identity_links "
          "  UNION SELECT 'saml:' || entity_id || '#' || name_id FROM scim_store.saml_identity_links"
-         ") s ORDER BY s.p ON CONFLICT (principal) DO NOTHING;"},
+         ") s ORDER BY s.p ON CONFLICT (principal) DO NOTHING;"
+         // ...and a link that already exists is recorded as an 'insert' at that backfill version,
+         // so its scim id is in the history from the start.
+         "INSERT INTO link_change_history (principal, op, old_scim_id, new_scim_id, version) "
+         "SELECT s.p, 'insert', NULL, s.scim_id, pv.link_version FROM ("
+         "  SELECT 'oidc:' || iss || '#' || sub AS p, scim_id FROM scim_store.identity_links "
+         "  UNION ALL SELECT 'saml:' || entity_id || '#' || name_id, scim_id "
+         "    FROM scim_store.saml_identity_links"
+         ") s JOIN principal_version pv ON pv.principal = s.p ORDER BY s.p, s.scim_id;"},
     };
     return kMigrations;
 }
+
+/// The objects the link triggers write to or call, by name in this schema. One row of booleans in
+/// the order of `kMachineryObjects`.
+constexpr const char* kMachineryObjects[] = {"principal_version", "link_change_history",
+                                             "mapping_version_seq", "function bump_link_version",
+                                             "function bump_truncated_links"};
+constexpr const char* kMachineryCheckSql =
+    "SELECT to_regclass('account_person_store.principal_version') IS NOT NULL, "
+    "       to_regclass('account_person_store.link_change_history') IS NOT NULL, "
+    "       to_regclass('account_person_store.mapping_version_seq') IS NOT NULL, "
+    "       EXISTS (SELECT 1 FROM pg_catalog.pg_proc p "
+    "               JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+    "               WHERE n.nspname = 'account_person_store' AND p.proname = 'bump_link_version'), "
+    "       EXISTS (SELECT 1 FROM pg_catalog.pg_proc p "
+    "               JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+    "               WHERE n.nspname = 'account_person_store' "
+    "                 AND p.proname = 'bump_truncated_links')";
 
 constexpr const char* kTriggerCheckSql =
     "SELECT c.relname, t.tgname, t.tgenabled "
@@ -190,10 +260,11 @@ struct ReadRoot {
     std::string hand_set_by;
 };
 
-HumanRoot unresolved_root(const std::string& p) {
+HumanRoot unresolved_root(const std::string& p, UnresolvedCause cause) {
     HumanRoot r;
     r.principal = p;
     r.kind = HumanRootKind::kUnresolved;
+    r.cause = cause;
     return r;
 }
 
@@ -347,8 +418,12 @@ std::expected<std::vector<ReadRoot>, std::string> read_roots(PGconn* conn,
             out[i].root = no_person_root(p);
             continue;
         }
-        if (bad.contains(p) || too_many_splits.contains(p)) {
-            out[i].root = unresolved_root(p);
+        if (bad.contains(p)) {
+            out[i].root = unresolved_root(p, UnresolvedCause::kNameInvalid);
+            continue;
+        }
+        if (too_many_splits.contains(p)) {
+            out[i].root = unresolved_root(p, UnresolvedCause::kTooManySplits);
             continue;
         }
         PersonSources s;
@@ -386,13 +461,30 @@ std::vector<HumanRoot> roots_of(std::vector<ReadRoot>&& in) {
     return out;
 }
 
+/// Why a name that can have a person cannot be resolved when the read itself failed: a cause the
+/// name alone proves (too long, a NUL byte, more '#' splits than are tried) is permanent, any
+/// other name is only a failed read (transient). Reads nothing.
+UnresolvedCause unresolved_cause_of_name(const std::string& p) {
+    if (p.size() > kMaxPrincipalBytes || p.find('\0') != std::string::npos)
+        return UnresolvedCause::kNameInvalid;
+    const auto cls = classify_principal(p);
+    if (cls == PrincipalClass::kOidc || cls == PrincipalClass::kSaml) {
+        bool too_many = false;
+        (void)link_candidates(std::string_view(p).substr(5), too_many);
+        if (too_many)
+            return UnresolvedCause::kTooManySplits;
+    }
+    return UnresolvedCause::kReadFailed;
+}
+
 /// The answer of a failed read: unresolved for every name that can have a person.
 std::vector<HumanRoot> unresolved_all(std::span<const std::string> names) {
     std::vector<HumanRoot> out;
     out.reserve(names.size());
     for (const auto& p : names)
-        out.push_back(class_can_have_person(classify_principal(p)) ? unresolved_root(p)
-                                                                    : no_person_root(p));
+        out.push_back(class_can_have_person(classify_principal(p))
+                          ? unresolved_root(p, unresolved_cause_of_name(p))
+                          : no_person_root(p));
     return out;
 }
 
@@ -434,41 +526,57 @@ AccountPersonStore::AccountPersonStore(pg::PgPool& pool, AuditStore* audit)
         spdlog::error("AccountPersonStore: {}", open_error_);
         return;
     }
-    if (auto missing = missing_link_triggers(lease.get())) {
+    if (auto missing = missing_link_machinery(lease.get())) {
         open_error_ = *missing;
         spdlog::error("AccountPersonStore: {}", open_error_);
         return;
     }
     open_ = true;
-    spdlog::info("AccountPersonStore initialized (schema {}), link triggers present", kStoreName);
+    spdlog::info("AccountPersonStore initialized (schema {}), link triggers present and ENABLE ALWAYS",
+                 kStoreName);
 }
 
-std::optional<std::string> AccountPersonStore::missing_link_triggers(PGconn* conn) {
+std::optional<std::string> AccountPersonStore::missing_link_machinery(PGconn* conn) {
+    std::string missing;
+    const auto note = [&missing](std::string_view what) {
+        if (!missing.empty())
+            missing += ", ";
+        missing += what;
+    };
+
+    auto objects = pg::exec_params(conn, kMachineryCheckSql, std::vector<std::string>{});
+    if (!objects.ok())
+        return result_error(objects, "link machinery check failed");
+    if (PQntuples(objects.get()) != 1)
+        return std::string("link machinery check failed: no answer");
+    for (std::size_t i = 0; i < std::size(kMachineryObjects); ++i) {
+        if (std::string_view(PQgetvalue(objects.get(), 0, static_cast<int>(i))) != "t")
+            note(std::string("account_person_store.") + kMachineryObjects[i]);
+    }
+
     auto r = pg::exec_params(conn, kTriggerCheckSql, std::vector<std::string>{});
     if (!r.ok())
         return result_error(r, "link trigger check failed");
     std::set<std::pair<std::string, std::string>> enabled;
     for (int i = 0; i < PQntuples(r.get()); ++i) {
         const std::string state = PQgetvalue(r.get(), i, 2);
-        // 'O' fires in an ordinary session and 'A' always; 'D' (disabled) and 'R' (replica only)
-        // do not fire for an ordinary SCIM write.
-        if (state == "O" || state == "A")
+        // Only 'A' (ENABLE ALWAYS) is accepted. 'O' fires in an ordinary session but is skipped
+        // under session_replication_role = replica (a pg_restore or a logical apply, where a link
+        // change would then miss its version and its history row); 'D' (disabled) and 'R'
+        // (replica only) do not fire for an ordinary SCIM write either.
+        if (state == "A")
             enabled.emplace(PQgetvalue(r.get(), i, 0), PQgetvalue(r.get(), i, 1));
     }
-    std::string missing;
     for (const auto* table : kLinkTables) {
         for (const auto* trig : kTriggerNames) {
-            if (!enabled.contains({table, trig})) {
-                if (!missing.empty())
-                    missing += ", ";
-                missing += std::string("scim_store.") + table + " " + trig;
-            }
+            if (!enabled.contains({table, trig}))
+                note(std::string("scim_store.") + table + " " + trig);
         }
     }
     if (missing.empty())
         return std::nullopt;
-    return "the SCIM link triggers are missing or disabled (" + missing +
-           "); account-to-person versions would miss link changes";
+    return "the account-to-person link machinery is missing, or a link trigger is not ENABLE "
+           "ALWAYS (" + missing + "); account-to-person versions and history would miss link changes";
 }
 
 std::vector<HumanRoot> AccountPersonStore::resolve(std::span<const std::string> principals) const {

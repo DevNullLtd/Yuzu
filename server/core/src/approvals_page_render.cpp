@@ -189,6 +189,8 @@ void append_row(std::string& out, const ApprovalRowView& r, int64_t now) {
     out += r.mine ? R"( data-mine="1")" : R"( data-mine="0")";
     if (r.person_unknown && !r.redacted)
         out += R"( data-person-unknown="1")";
+    if (!r.approve_hold.empty() && !r.redacted)
+        attr(out, "data-approve-hold", r.approve_hold);
     out += r.mcp ? R"( data-mcp="1">)" : R"( data-mcp="0">)";
 
     // Request: name (+ MCP tag), then the definition id when it adds information.

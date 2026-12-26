@@ -34,6 +34,13 @@ TEST_CASE("access glue: the denied and unavailable mapping is keyed on the panel
     }
 }
 
+TEST_CASE("access glue: the person column says when a hand-set person still counts beside a link",
+          "[access][js]") {
+    const std::string& js = yuzu::server::kYuzuAccessJs;
+    CHECK_THAT(js, ContainsSubstring("a && a.shadowed && a.hand_set_person"));
+    CHECK_THAT(js, ContainsSubstring("'also counts as ' + a.hand_set_person + ' (set here)'"));
+}
+
 TEST_CASE("access glue: no HTML-string injection, and every request goes through the dialog module",
           "[access][js]") {
     const std::string& js = yuzu::server::kYuzuAccessJs;

@@ -451,6 +451,9 @@ ReviewRootMatch review_roots(const HumanRootResolver& resolver, pg_conn* held,
 struct IntegrityFault {
     std::string cause;
     bool unevaluated{false}; ///< the digest could not be computed: nothing was decided
+    /// A reviewer comparison is PERMANENTLY undecidable (human_root.hpp): a retry cannot answer
+    /// it. Refused as `ConsumeFailure::kMappingUndecidable`, never as a retryable store error.
+    bool undecidable{false};
 };
 // The request half of the integrity check, shared by redemption (digest only) and
 // approve() (digest AND readability, so a reviewer is never asked to approve a request
@@ -493,6 +496,15 @@ std::optional<IntegrityFault> approval_integrity_fault(const Approval& a,
         return IntegrityFault{"reviewer is the submitter"};
     if (match.excluded == RootMatch::kSame)
         return IntegrityFault{"reviewer is an excluded root"};
+    // A comparison no retry can decide (an ambiguous link, too many '#' splits, an invalid name)
+    // is refused for good, ahead of a transient answer: it is never reported as retryable.
+    if (match.submitter == RootMatch::kUndecidable || match.excluded == RootMatch::kUndecidable) {
+        const auto cause = match.submitter == RootMatch::kUndecidable ? match.submitter_cause
+                                                                      : match.excluded_cause;
+        return IntegrityFault{std::string("person mapping can never be decided (") +
+                                  std::string(unresolved_cause_name(cause)) + ")",
+                              /*unevaluated=*/false, /*undecidable=*/true};
+    }
     // A mapping that could not be read decided nothing: refused as a store error, like a
     // digest that could not be computed, never redeemed.
     if (match.submitter == RootMatch::kUnknown || match.excluded == RootMatch::kUnknown)
@@ -1468,6 +1480,9 @@ ApprovalManager::consume_core(PGconn* held, const std::string& id, const std::st
         else
             spdlog::debug("ApprovalManager: ticket {} still fails its redemption integrity check",
                           redact_id(id));
+        if (fault->undecidable)
+            return ConsumeError{ConsumeFailure::kMappingUndecidable,
+                                kPersonMappingUndecidableMessage};
         if (fault->unevaluated)
             return ConsumeError{ConsumeFailure::kStoreError,
                                 "approval integrity check could not run",
@@ -1903,20 +1918,23 @@ ApprovalManager::covers_continuation(const std::string& id, const std::string& p
 
 std::expected<void, std::string> ApprovalManager::approve(const std::string& id,
                                                           const std::string& reviewer,
-                                                          const std::string& comment) {
-    return set_review_status(id, "approved", reviewer, comment);
+                                                          const std::string& comment,
+                                                          ReviewDecisionNote* note) {
+    return set_review_status(id, "approved", reviewer, comment, note);
 }
 
 std::expected<void, std::string> ApprovalManager::reject(const std::string& id,
                                                          const std::string& reviewer,
-                                                         const std::string& comment) {
-    return set_review_status(id, "rejected", reviewer, comment);
+                                                         const std::string& comment,
+                                                         ReviewDecisionNote* note) {
+    return set_review_status(id, "rejected", reviewer, comment, note);
 }
 
 std::expected<void, std::string> ApprovalManager::set_review_status(const std::string& id,
                                                                     const std::string& status,
                                                                     const std::string& reviewer,
-                                                                    const std::string& comment) {
+                                                                    const std::string& comment,
+                                                                    ReviewDecisionNote* note) {
     if (!open_)
         return std::unexpected("database not open");
     if (id.empty())
@@ -1990,12 +2008,37 @@ std::expected<void, std::string> ApprovalManager::set_review_status(const std::s
 
     // Ownership rule (and, for approve, the excluded roots), decided by one mapping read of the
     // reviewer, the submitter and every excluded root (four-eyes P3: two accounts mapped to one
-    // person are one human). A mapping that could not be read refuses either verb: whether the
-    // reviewer is the submitter is then unknown, and the submitter may not reject.
+    // person are one human). A mapping that could not be read refuses either verb, retryably:
+    // whether the reviewer is the submitter is then unknown, and the submitter may not reject.
+    // A comparison that can NEVER be decided (human_root.hpp: an ambiguous link, too many '#'
+    // splits, an invalid name) refuses an APPROVE for good, with a non-retryable message, so the
+    // request can be rejected instead of waiting out its lifetime; a REJECT goes ahead, because
+    // rejecting grants nothing, and the cause is handed back for the caller's audit row. A
+    // permanent answer is reported ahead of a transient one in the same decision (a retry cannot
+    // clear it).
     const auto match = review_roots(*human_root_resolver_, /*held=*/nullptr, reviewer,
                                     submitted_by, excluded);
     if (match.submitter == RootMatch::kSame)
         return std::unexpected("reviewer cannot be the same as the submitter");
+    const bool approving = status == "approved";
+    if (approving && (match.submitter == RootMatch::kUndecidable ||
+                      match.excluded == RootMatch::kUndecidable)) {
+        spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} can never be "
+                     "decided ({}); refusing the approval",
+                     redact_id(id),
+                     unresolved_cause_name(match.submitter == RootMatch::kUndecidable
+                                               ? match.submitter_cause
+                                               : match.excluded_cause));
+        return std::unexpected(std::string{kPersonMappingUndecidableMessage});
+    }
+    std::string undecidable_cause;
+    if (match.submitter == RootMatch::kUndecidable) {
+        // A reject only (an approve returned above): it proceeds.
+        undecidable_cause = std::string(unresolved_cause_name(match.submitter_cause));
+        spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} can never be "
+                     "decided ({}); the rejection proceeds",
+                     redact_id(id), undecidable_cause);
+    }
     if (match.submitter == RootMatch::kUnknown) {
         spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} could not "
                      "be read; refusing the review",
@@ -2067,6 +2110,8 @@ std::expected<void, std::string> ApprovalManager::set_review_status(const std::s
 
     if (PQntuples(res.get()) > 0) {
         spdlog::info("ApprovalManager: {} approval {} by {}", status, redact_id(id), reviewer);
+        if (note != nullptr)
+            note->undecidable_cause = std::move(undecidable_cause);
         return {};
     }
     return std::unexpected("approval already reviewed by another user");

@@ -224,7 +224,13 @@ TEST_CASE("operate pages: Approvals copy is exact and claims no second person",
     CHECK(has(js, "d.personUnknown === '1'"));
     CHECK(has(body, "data-f=\"person-unknown\""));
     CHECK(has(js, "d.excluded === '1'"));
-    CHECK(has(js, "approveBtn.hidden = excluded || d.unreadable === '1' || !!clipped;"));
+    CHECK(has(js, "approveBtn.hidden = excluded || d.unreadable === '1' || !!clipped || !!approveHold;"));
+    // Four-eyes P3: a mapping that withholds Approve alone (an excluded root's mapping unread, or
+    // a comparison no retry can decide) keeps Reject and says why, from its own data attribute.
+    CHECK(has(js, "d.approveHold === 'unknown' || d.approveHold === 'undecidable'"));
+    CHECK(has(js, "field(detail, 'approve-hold')"));
+    CHECK(has(js, "!personUnknown && !excluded && approveHold"));
+    CHECK(has(body, "data-f=\"approve-hold\""));
     // D3: a clipped scope shows the notice naming where the full scope is, and the dialog
     // refuses to open for Approve even if the button were reached another way.
     CHECK(has(js, "field(detail, 'scope-clipped')"));
