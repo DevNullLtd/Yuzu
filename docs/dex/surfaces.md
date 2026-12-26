@@ -164,8 +164,7 @@ Conventions:
   path as `{id}`.
 - **Score-policy tools.** `get_dex_score_policy` reads at every tier.
   `set_dex_score_policy` and `reset_dex_score_policy` are write tools: a
-  supervised-tier token is required, and `reset_dex_score_policy` also needs
-  an approval ticket. See [Apps](apps.md#the-score-policy).
+  supervised-tier token and an approval ticket are required for both. See [Apps](apps.md#the-score-policy).
 - **Audit.** A tool that names devices records the same audit verb as its REST
   twin, with one exception: `compare_app_perf_versions` records the generic
   `mcp.compare_app_perf_versions` row on success and uses `dex.app_perf.compare`
@@ -244,7 +243,7 @@ this map; see [network](network.md).
 | Application stability list | Apps | `GET /api/v1/dex/apps` | `list_dex_apps` | DEX observer | Read; not audited | [apps](apps.md) |
 | One application's blast radius | Apps, app drill | `GET /api/v1/dex/app` | `get_dex_app` | DEX observer | Read; audited `dex.app.view` | [apps](apps.md) |
 | Read the score policy | Scoring | `GET /api/v1/dex/score-policy` | `get_dex_score_policy` | Runtime config | Read; not audited | [apps](apps.md) |
-| Replace the score policy | Scoring | `PUT /api/v1/dex/score-policy` | `set_dex_score_policy` | Runtime config | `Infrastructure:Write` (and Read for the tool); audited `dex.score_policy.update` or `dex.score_policy.validate`; supervised-tier token on MCP | [apps](apps.md) |
+| Replace the score policy | Scoring | `PUT /api/v1/dex/score-policy` | `set_dex_score_policy` | Runtime config | `Infrastructure:Write` (and Read for the tool); audited `dex.score_policy.update` or `dex.score_policy.validate`; supervised-tier token plus an approval ticket on MCP | [apps](apps.md) |
 | Reset the score policy to defaults | Scoring | `DELETE /api/v1/dex/score-policy` | `reset_dex_score_policy` | Runtime config | `Infrastructure:Write` on REST; `Infrastructure:Delete` plus an approval ticket on MCP; audited `dex.score_policy.reset` | [apps](apps.md) |
 
 ### Device performance now

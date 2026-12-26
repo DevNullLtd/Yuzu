@@ -130,7 +130,7 @@ the other servers typically within about 5 seconds.
 | `list_dex_apps` | The stability list. | Read |
 | `get_dex_app` | One application's blast radius. | Read |
 | `get_dex_score_policy` | The policy in force and its revision. | Read, any tier |
-| `set_dex_score_policy` | Replaces the policy, or validates it with `dry_run`. | Supervised-tier token, `Infrastructure:Write` and Read |
+| `set_dex_score_policy` | Replaces the policy, or validates it with `dry_run`. | Supervised-tier token, `Infrastructure:Write`, Read and an approval ticket |
 | `reset_dex_score_policy` | Removes the stored policy. | Supervised-tier token, `Infrastructure:Delete`, Read and an approval ticket |
 
 Both write tools require `if_match`, the revision from `get_dex_score_policy`.

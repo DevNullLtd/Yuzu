@@ -516,3 +516,56 @@ TEST_CASE("components: the cursor is erased from the execution record, the appro
     CHECK(schedule_params_contain_unretained_key(R"({"root":"/opt/app","cursor":"cc1.x.y"})"));
     CHECK_FALSE(schedule_params_contain_unretained_key(R"({"root":"/opt/app"})"));
 }
+
+TEST_CASE("a ticket subject holds no credential for the ticket-gated tools that take one",
+          "[sensitive_params][security]") {
+    const auto bound = [](std::string_view tool, nlohmann::json args, std::string_view extra = {}) {
+        const auto red = redact_tool_args_for_ticket(tool, std::move(args), nullptr, extra);
+        REQUIRE(red.has_value());
+        return red->dump();
+    };
+    const auto secret_free = [&](std::string_view tool, nlohmann::json args, const char* needle,
+                                 std::string_view extra = {}) {
+        const std::string out = bound(tool, std::move(args), extra);
+        INFO(tool << " -> " << out);
+        CHECK(out.find(needle) == std::string::npos);
+        CHECK(out.find("<redacted:sha256:") != std::string::npos);
+    };
+    secret_free("set_plugin_secret", {{"plugin", "p"}, {"key", "k"}, {"value", "hunter2-plugin"}},
+                "hunter2-plugin");
+    secret_free("create_offload_target",
+                {{"name", "n"}, {"auth_credential", "hunter2-offload"}}, "hunter2-offload");
+    secret_free("activate_platform_license",
+                {{"organization", "o"}, {"license_key", "hunter2-license"}}, "hunter2-license");
+    // set_runtime_config: the value is a credential only for a secret config key; the caller of
+    // the redactor says so.
+    secret_free("set_runtime_config", {{"key", "oidc_client_secret"}, {"value", "hunter2-oidc"}},
+                "hunter2-oidc", "value");
+
+    // The same argument name on a tool that does not hold a credential there is untouched: an
+    // approver reads the plugin config value they are approving.
+    CHECK(bound("set_plugin_config", {{"plugin", "p"}, {"key", "k"}, {"value", "visible"}})
+              .find("visible") != std::string::npos);
+    CHECK(bound("set_runtime_config", {{"key", "some_flag"}, {"value", "visible"}})
+              .find("visible") != std::string::npos);
+
+    // The marker binds the value: a recall with a different credential does not match.
+    CHECK(bound("set_plugin_secret", {{"plugin", "p"}, {"key", "k"}, {"value", "one"}}) !=
+          bound("set_plugin_secret", {{"plugin", "p"}, {"key", "k"}, {"value", "two"}}));
+    CHECK(bound("set_plugin_secret", {{"plugin", "p"}, {"key", "k"}, {"value", "one"}}) ==
+          bound("set_plugin_secret", {{"plugin", "p"}, {"key", "k"}, {"value", "one"}}));
+}
+
+TEST_CASE("a ticket for create_result_set covers the payload keys other tickets leave out",
+          "[sensitive_params][security]") {
+    const auto bound = [](std::string_view tool, const char* cursor) {
+        const auto red = redact_tool_args_for_ticket(
+            tool, {{"source_payload", {{"cursor", cursor}, {"digests", cursor}}}}, nullptr, {});
+        REQUIRE(red.has_value());
+        return red->dump();
+    };
+    CHECK(bound("create_result_set", "first") != bound("create_result_set", "second"));
+    CHECK(bound("create_result_set", "first") == bound("create_result_set", "first"));
+    CHECK(bound("create_result_set", "first").find("first") == std::string::npos);
+    CHECK(bound("execute_instruction", "first") == bound("execute_instruction", "second"));
+}

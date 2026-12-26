@@ -3,6 +3,7 @@
 /// for the coordination/mock contract.
 
 #include "guardian_routes.hpp"
+#include "mcp_policy.hpp" // mcp::approval_gated_hint (render probes write no denial row)
 
 #include "guardian_rule_body_shape.hpp" // the ONE rule type table and value sets (SG-5)
 #include "guardian_rule_error.hpp"      // guardian_rule_error_is_store_fault: shared with REST and MCP
@@ -1757,7 +1758,7 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         return; // 401 written: the gate's credential is gone, so nothing is deployed
     b->deployed_by = session->username;
     b->updated_by = session->username;
-    if (auto r = baseline_store_->update_baseline(*b); !r) {
+    if (auto r = baseline_store_->record_deploy(*b); !r) {
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "failure", "GuaranteedState", baseline_id,
                                             "update failed: " + r.error());
@@ -1793,7 +1794,7 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         audit_fn_, req, res, "guaranteed_state.baseline.deploy", degraded ? "degraded" : "success",
         "GuaranteedState", baseline_id,
         b->name + " deployed fleet-wide (" + deploy +
-            ", members=" + std::to_string(baseline_store_->member_count(baseline_id)) + ")");
+            ", members=" + std::to_string(members_result->size()) + ")");
 
     if (degraded)
         res.set_header(
@@ -1870,10 +1871,10 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
     if (!session)
         return; // as the Guard create: nothing is saved
     b->updated_by = session->username;
-    if (auto r = baseline_store_->update_baseline(*b); !r)
+    // Name and members in one transaction: a failure leaves the Baseline as it was.
+    if (auto r = baseline_store_->update_name_and_members(baseline_id, b->name, b->updated_by,
+                                                          member_ids); !r)
         return fail("Save failed: " + std::string(strip_conflict_prefix(r.error())));
-    if (auto r = baseline_store_->set_members(baseline_id, member_ids); !r)
-        return fail("Saved name, but updating Guards failed: " + r.error());
 
     const bool deployed = b->lifecycle == kBaselineDeployed;
     (void)detail::emit_behavioral_audit(
@@ -3029,10 +3030,24 @@ void GuardianRoutes::register_routes(HttpRouteSink& sink,
                                   "per-guard fleet-wide agent status drilldown via dashboard fragment");
                     // Render-only capability probe, once per page load: a scratch response
                     // absorbs perm_fn_'s 403 so a denial never touches the real one.
+                    // A supervised-tier token is ticketed on both pairs on this
+                    // transport (a render has no ticket flow); the hint
+                    // answers from the session so the probe writes no auth.approval_required
+                    // row (mcp::approval_gated_hint).
+                    std::string tier;
+                    {
+                        httplib::Response scratch; // list_read_fn_ already authenticated
+                        if (const auto session = auth_fn_(req, scratch))
+                            tier = session->mcp_tier;
+                    }
                     httplib::Response probe;
-                    const bool can_write = perm_fn_(req, probe, "GuaranteedState", "Write");
+                    const bool can_write =
+                        !mcp::approval_gated_hint(tier, "GuaranteedState", "Write") &&
+                        perm_fn_(req, probe, "GuaranteedState", "Write");
                     probe = httplib::Response{};
-                    const bool can_delete = perm_fn_(req, probe, "GuaranteedState", "Delete");
+                    const bool can_delete =
+                        !mcp::approval_gated_hint(tier, "GuaranteedState", "Delete") &&
+                        perm_fn_(req, probe, "GuaranteedState", "Delete");
                     res.set_content(render_guard_page_fragment(guard_id, can_write, can_delete),
                                     "text/html; charset=utf-8");
                     return;

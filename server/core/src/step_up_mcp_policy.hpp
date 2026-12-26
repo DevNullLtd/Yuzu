@@ -141,8 +141,8 @@ inline constexpr McpStepUpPolicyEntry kMcpStepUpPolicy[] = {
     step_up_mcp_detail::exempt ("save_definition_yaml",                 step_up_detail::kContentAuthoring,  "POST",   R"(/api/v1/instructions/yaml)"),
     step_up_mcp_detail::exempt ("update_definition",                    step_up_detail::kContentAuthoring,  "PUT",    R"(/api/v1/instructions/([^/]+))"),
     // InstructionSet:Delete / Write (#2146 batch C). delete_instruction_set is ticketed at the
-    // supervised tier; create_instruction_set is NOT (InstructionSet:Write is deliberately not
-    // gated, see mcp_policy.hpp).
+    // supervised tier, and so is create_instruction_set (every non-Read pair is, see
+    // mcp_policy.hpp); the step-up class here is a separate question from the ticket.
     step_up_mcp_detail::exempt ("create_instruction_set",               step_up_detail::kContentAuthoring,  "POST",   R"(/api/v1/instruction-sets)"),
     step_up_mcp_detail::exempt ("delete_instruction_set",               step_up_detail::kContentAuthoring,  "DELETE", R"(/api/v1/instruction-sets/([^/]+))"),
     // Inventory:Write

@@ -1050,3 +1050,48 @@ TEST_CASE("BaselineStore: a create fires the baseline-mutation hook only when th
     CHECK_FALSE(store.create_baseline(bad).has_value());
     CHECK(fired == 1);
 }
+
+TEST_CASE("BaselineStore edits the row and its members together or not at all",
+          "[pg][baseline_store]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    const auto id = store.create_baseline(make_baseline("Edited"));
+    REQUIRE(id.has_value());
+    REQUIRE(store.set_members(*id, {"r1"}).has_value());
+
+    // A deployed row keeps its deploy columns through an edit.
+    auto b = store.get_baseline(*id);
+    REQUIRE(b.has_value());
+    b->lifecycle = kBaselineDeployed;
+    b->deployed_snapshot = R"(["r1"])";
+    b->deployed_at = 1000;
+    REQUIRE(store.update_baseline(*b).has_value());
+    REQUIRE(store.update_name_and_members(*id, "Renamed", "bob", {"r2", "r3"}).has_value());
+    CHECK(store.get_baseline(*id)->name == "Renamed");
+    CHECK(store.get_baseline(*id)->deployed_snapshot == R"(["r1"])");
+    CHECK(store.get_baseline(*id)->lifecycle == kBaselineDeployed);
+    CHECK(store.get_members(*id) == std::vector<std::string>{"r2", "r3"});
+
+    // The member write fails AFTER the row update succeeded: the row must not keep the new name.
+    exec_sql(db.dsn(), "DROP TABLE baseline_store.baseline_rules");
+    CHECK_FALSE(store.update_name_and_members(*id, "Not saved", "bob", {"r4"}).has_value());
+    CHECK(store.get_baseline(*id)->name == "Renamed");
+}
+
+TEST_CASE("BaselineStore edit reports a name conflict as one",
+          "[pg][baseline_store]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    REQUIRE(store.is_open());
+    REQUIRE(store.create_baseline(make_baseline("Taken")).has_value());
+    const auto id = store.create_baseline(make_baseline("Mine"));
+    REQUIRE(id.has_value());
+    const auto conflict = store.update_name_and_members(*id, "Taken", "bob", {"r2"});
+    REQUIRE_FALSE(conflict.has_value());
+    CHECK(conflict.error().starts_with(kConflictPrefix));
+    CHECK(store.get_members(*id).empty());
+    CHECK(store.get_baseline(*id)->name == "Mine");
+}

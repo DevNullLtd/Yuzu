@@ -23,6 +23,7 @@
 #include "agent_registry.hpp" // classify_and_authorize_dispatch: the real chokepoint over the real registry
 #include "auth_routes.hpp"
 #include "baseline_store.hpp"
+#include "mcp_policy.hpp"
 #include "dex_app_perf_model.hpp" // the app-perf read types (slice-2)
 #include "dex_perf_model.hpp"     // kDexPerfSql: the canned SQL the perf-live read must send
 #include "dispatch_caller.hpp"    // the caller both dispatches of a two-command read must carry
@@ -291,6 +292,11 @@ struct RestGsHarness {
     std::unique_ptr<AuthRoutes> auth_routes_;
 
     std::string session_user{"alice"};
+    /// The MCP tier of the token the stub session carries ("" = a cookie session). With
+    /// `mirror_supervised_gate` the stub perm_fn applies the supervised ticket rule exactly as the
+    /// production mirror does (requires_approval).
+    std::string session_mcp_tier;
+    bool mirror_supervised_gate{false};
     /// The stub auth_fn holds the request to one credential, as `resolve_session` does.
     bool pinned_auth{false};
     auth::Role session_role{auth::Role::admin};
@@ -703,6 +709,7 @@ struct RestGsHarness {
             s.role = session_role;
             s.token_scope_service = session_token_scope_service;
             s.auth_source = session_auth_source;
+            s.mcp_tier = session_mcp_tier;
             if (pinned_auth && !yuzu::server::request_pin::admits(s)) {
                 res.status = 401;
                 res.set_content(R"({"error":{"code":401,"retry_after_ms":null}})",
@@ -726,6 +733,11 @@ struct RestGsHarness {
                 (req.path == "/api/v1/dex/app" || req.path == "/api/v1/dex/overview" ||
                  req.path == "/api/v1/dex/apps/usage"))
                 return auth_routes_->require_permission(req, res, securable_type, operation);
+            if (mirror_supervised_gate && session_mcp_tier == "supervised" &&
+                mcp::requires_approval(session_mcp_tier, securable_type, operation)) {
+                res.status = 403;
+                return false;
+            }
             if (grant_perms)
                 return true;
             res.status = 403;
@@ -14678,4 +14690,68 @@ TEST_CASE("REST gs.status: a confined caller counts neither offline nor out-of-s
     j = fleet();
     CHECK(j["errored_rules"].get<int>() == 1);
     CHECK(j["offline_errored_rules"].get<int>() == 0);
+}
+
+
+// ── the supervised tier on the REST push ──────────
+
+namespace {
+
+nlohmann::json audit_rule_body(const std::string& rule_id, const std::string& name,
+                               const std::string& key = "SYSTEM\\CurrentControlSet\\Control\\Lsa",
+                               const std::string& value = "RunAsPPL") {
+    return {{"rule_id", rule_id},
+            {"name", name},
+            {"enforcement_mode", "audit"},
+            {"spark", {{"type", "registry-change"}}},
+            {"assertion", {{"type", "registry-value-equals"},
+                           {"params", {{"hive", "HKLM"},
+                                       {"key", key},
+                                       {"value_name", value},
+                                       {"value_type", "REG_DWORD"},
+                                       {"expected", "1"}}}}},
+            {"remediation", {{"type", "alert-only"}}}};
+}
+
+} // namespace
+
+TEST_CASE("REST gs.push: a supervised token is ticketed even when every deployed rule is "
+          "audit-mode",
+          "[pg][rest][guaranteed_state][push][security]") {
+    RestGsHarness h;
+    h.mirror_supervised_gate = true;
+    REQUIRE(h.baseline_store != nullptr);
+
+    const auto deploy = [&](const std::string& id, const std::vector<std::string>& members) {
+        Baseline b;
+        b.baseline_id = id;
+        b.name = id;
+        REQUIRE(h.baseline_store->create_baseline(b));
+        REQUIRE(h.baseline_store->set_members(id, members));
+        auto got = h.baseline_store->get_baseline(id);
+        REQUIRE(got.has_value());
+        got->lifecycle = kBaselineDeployed;
+        got->deployed_snapshot = nlohmann::json(members).dump();
+        REQUIRE(h.baseline_store->update_baseline(*got));
+    };
+
+    // Rules authored by an untiered session (an administrator), one audit and one enforce.
+    REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", audit_rule_body("r-a", "A").dump())->status == 201);
+    auto enforce = audit_rule_body("r-e", "E");
+    enforce["enforcement_mode"] = "enforce";
+    REQUIRE(h.sink.Post("/api/v1/guaranteed-state/rules", enforce.dump())->status == 201);
+
+    nlohmann::json push = {{"full_sync", true}};
+    h.session_mcp_tier = "supervised";
+
+    deploy("bl-audit", {"r-a"});
+    auto refused = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
+    REQUIRE(refused);
+    CHECK(refused->status == 403);
+
+    // The same push by an untiered session is unchanged.
+    h.session_mcp_tier.clear();
+    auto cookie = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
+    REQUIRE(cookie);
+    CHECK(cookie->status == 202);
 }

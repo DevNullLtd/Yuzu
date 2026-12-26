@@ -400,9 +400,9 @@ so the record is not a single point of truth: keep the two in step. (A confined 
 6. **Regenerate the ledger block** (the MCP tool count changes): run
    `python3 scripts/ci/check-api-parity.py --render-doc` and splice its output between the BEGIN and END
    markers of `docs/api-parity-ledger.md` (see §7 step 12 for the full ledger procedure).
-7. **Decide `requires_approval()`.** It lives in `mcp_policy.hpp`, is NOT a `ToolRecord` field and is
-   not boot-enforced, so a destructive twin needs it decided here exactly as on the legacy path
-   (see "A fifth registration point" below).
+7. **Check `requires_approval()`.** It lives in `mcp_policy.hpp`, is NOT a `ToolRecord` field and is
+   not boot-enforced; at the supervised tier a new non-read pair is ticketed by default, so a twin needs
+   an edit only to be exempt (see "A fifth registration point" below).
 8. **Complete the twin set.** A registry tool also needs a `kExpectedTwins[]` row (the
    twin-completeness test, `tests/unit/server/test_twin_completeness.cpp`, fails a registry record with
    no row or no ledger `mcp_twin`), and a domain test file `tests/unit/server/test_mcp_tools_<domain>.cpp`
@@ -488,26 +488,26 @@ by something broader, the fix is always a new operation string — never a tool-
 `tier_allows()` decides *whether* a supervised-tier token may call a tool at all; a separate
 function, `requires_approval(mcp_tier, securable_type, operation)` (in `mcp_policy.hpp`), decides
 *whether that call must go through the maker-checker approval workflow first* — checked, per its
-own doc comment, "AFTER `tier_allows()` returns true." **It is not derived from anything else — it
-is its own hard-coded, exact-match `(securable_type, operation)` list** (supervised tier:
-`Execution:Execute`, any `Delete`, `Policy:Write`, `Security:Write`, `Security:Execute`,
-`UserManagement:Write`, `ManagementGroup:Write`, `Workflow:Execute`, `ApiToken:Write`, `RevocationSource:Write`; operator
-tier: `Tag:Delete` only; read the supervised branch of `requires_approval()` in `mcp_policy.hpp`
-for the current list, which this paragraph can fall behind). A pair that is destructive in the
-everyday sense but **absent** from this list runs un-approved at supervised tier, full stop: there
-is no fallback heuristic ("Write implies approval" is not the rule; `ApiToken:Rotate` is
-deliberately absent from the list, with its rationale in the comment after the `ApiToken:Write` line in that branch).
+own doc comment, "AFTER `tier_allows()` returns true." **At the supervised tier it is one rule keyed on the
+`(securable_type, operation)` pair: every operation that is not `Read` needs a ticket, unless the pair is
+on the closed exempt table `kApprovalExemptPairs` (`AccessReview:Attest` and `Approval:Approve`) or the tool
+is on the closed list `kApprovalExemptTools`** (operator tier: `Tag:Delete` only; read
+`requires_approval()` in `mcp_policy.hpp` for the current rule, which this paragraph can fall behind). A new
+pair is therefore ticketed by default, and an unrecognised operation string is ticketed too (the rule fails
+closed); a pair is exempt only through a row added to one of the two closed lists, which is a security
+decision recorded where the row is declared. A pair is ticketed at the supervised tier like every non-read pair (see the supervised-rule bullet in
+`docs/mcp-server.md`), and the REST mirror applies the same pair rule to a supervised token.
 
-**This means a twin PR for a destructive action-twin must explicitly decide, and state in the tool
-description, whether its `(securable_type, operation)` pair belongs in `requires_approval()`** — not
-assume it inherits the REST route's own gate. A REST route's MFA step-up (`step_up_fn`) and MCP's
+**This means a twin PR for a destructive action-twin must state in the tool description that its
+`(securable_type, operation)` pair is ticketed at the supervised tier (the default), or add a row to one of
+the two exempt lists with the reason**, not assume it inherits the REST route's own gate. A REST route's MFA step-up (`step_up_fn`) and MCP's
 approval workflow are two different mechanisms answering the same "is this consequential enough to
 need extra friction" question for two different callers (an interactive human vs. a non-interactive
-token); one does not imply the other is wired. If the twin PR adds the pair to `requires_approval()`,
-say so explicitly and reference the existing entries' rationale style (most entries carry a short
-"why" comment, and the deliberately-absent `ApiToken:Rotate` case is documented at length as the
-worked precedent for reasoning through the decision either way). Treat this as a genuine fifth thing
-to register alongside the four tables in §3's checklist — `docs/mcp-server.md:38`'s checklist does
+token); one does not imply the other is wired. If the twin PR adds an exempt row,
+say so explicitly and reference the existing rows' rationale style (each carries a short "why" comment,
+and the `ApiToken:Rotate` operator-tier allowance in `tier_allows()` is the worked precedent for reasoning
+through a tier decision). Treat this as a genuine fifth thing
+to check alongside the four tables in §3's checklist — `docs/mcp-server.md:38`'s checklist does
 not name it, and neither did the four-table framing this document opened with, which is itself a
 correction worth carrying forward from writing this recipe.
 
@@ -832,9 +832,9 @@ see §5 for which chokepoints apply.
    fails closed unless it is in `GATE_PARITY_NO_GATE_ALLOWED`; that table and `GATE_PARITY_KNOWN_MISMATCHES` are each pinned to an exact size, `GATE_PARITY_NO_GATE_MAX` and `GATE_PARITY_KNOWN_MISMATCHES_MAX`: a pin is lowered in the change that retires an entry and raised only under a ruling recorded in ADR-1005) and `scripts/ci/check-mcp-retry-hints.py` (a new tool's handler
    block, and a new or changed `mcp_tool*.hpp`: a store/query-fault branch needs a retry hint or a
    `// retry-hint-exempt:` comment).
-   For a destructive action-twin, also decide `requires_approval()` (§3's "fifth registration
-   point") explicitly — it is **not** boot-enforced, so a missed decision here fails silently, not
-   loudly. Run the server locally after wiring the four tables — `validate_tool_security_registration`
+   For a destructive action-twin, also check `requires_approval()` (§3's "fifth registration
+   point"): a new non-read pair is ticketed at the supervised tier by default, and only an exemption needs
+   an edit, which is **not** boot-enforced. Run the server locally after wiring the four tables — `validate_tool_security_registration`
    will refuse to boot on any mismatch, which is the fastest way to find a missed table. A tool
    with an `ecosystem` enum writes the token, not an array, and joins the closed lists in
    `test_mcp_server.cpp` (`docs/mcp-server.md`, "Adding a tool (checklist)").
@@ -1021,25 +1021,21 @@ plumbing on its own construction path — this is usually the first thing a twin
 before any of the table edits below.
 
 Next, the decision §3's "fifth registration point"
-calls out explicitly: `SoftwareDeployment:Execute` is **not** in `requires_approval()`'s hard-coded
-supervised-tier list today (verified; the list at the time of writing is `Execution:Execute`,
-any `Delete`, `Policy:Write`, `Security:Write`, `Security:Execute`, `UserManagement:Write`,
-`ManagementGroup:Write`, `Workflow:Execute`, `ApiToken:Write`, `RevocationSource:Write`; read the supervised branch of
-`requires_approval()` in `mcp_policy.hpp` for the current one). Starting a deployment pushes a package to live
+calls out explicitly. `SoftwareDeployment:Execute` is ticketed at the supervised tier like every non-read
+pair (the worked example below was written when a pair needed its own line in a list; it is kept for the
+rationale, and no edit to `requires_approval()` is needed now; read the supervised branch of
+`requires_approval()` in `mcp_policy.hpp` for the current rule). Starting a deployment pushes a package to live
 endpoints — REST gates the equivalent action behind an MFA step-up (`step_up_fn`,
-`rest_api_v1.cpp:9053`) precisely because it is consequential. The twin PR's job is to make that
-call explicitly rather than silently ship an unapproved supervised-tier action: add
-`if (securable_type == "SoftwareDeployment" && operation == "Execute") return true;` to the
-supervised-tier block in `requires_approval()` (`mcp_policy.hpp`), with a short comment
-recording the REST-parity rationale (matching the style of the existing entries there) — this is
+`rest_api_v1.cpp:9053`) precisely because it is consequential. The twin PR's job is to state that
+call in the tool description: the supervised tier already tickets the pair, so the description records the
+REST-parity rationale; this is
 the MCP-native answer to a step-up gate MCP tokens cannot satisfy interactively (they're
 non-interactive; see the engine-principal tools' "platform-wide MCP step-up exemption" note,
 `mcp_server.cpp:970-975`, for the precedent of stating this reasoning explicitly rather than
 leaving it implicit).
 
 ```cpp
-// mcp_policy.hpp -- add to the supervised-tier block in requires_approval():
-if (securable_type == "SoftwareDeployment" && operation == "Execute") return true;
+// mcp_policy.hpp -- no edit: requires_approval() tickets every non-Read pair at the supervised tier.
 // Deployment start pushes a package to live endpoints -- REST parity with its
 // step_up_fn MFA gate (rest_api_v1.cpp POST .../start); MCP tokens are non-interactive,
 // so maker-checker approval is the equivalent friction for this transport.
@@ -1059,8 +1055,8 @@ if (securable_type == "SoftwareDeployment" && operation == "Execute") return tru
 {"start_software_deployment",
  "Start a pending software deployment, pushing its package to the target scope. Requires "
  "SoftwareDeployment:Execute. Destructive/irreversible against live endpoints -- gated at the "
- "supervised MCP tier through maker-checker approval (added to requires_approval() by this PR "
- "as the MCP-native equivalent of REST's MFA step-up gate, which MCP tokens cannot satisfy "
+ "supervised MCP tier through maker-checker approval (the supervised tier's rule for every "
+ "non-read pair, the MCP-native equivalent of REST's MFA step-up gate, which MCP tokens cannot satisfy "
  "interactively).",
  R"({"type":"object","properties":{"deployment_id":{"type":"string","minLength":1}},
      "required":["deployment_id"]})",
@@ -1093,9 +1089,9 @@ if (tool_name == "list_software_deployments") {
 }
 if (tool_name == "start_software_deployment") {
     if (!tier_allows(tier, "SoftwareDeployment", "Execute")) { /* a4_error kTierDenied */ }
-    // requires_approval("supervised", "SoftwareDeployment", "Execute") now gates this in the
-    // approval workflow at the supervised tier, per the requires_approval() edit above -- the
-    // MCP-native equivalent of REST's step_up_fn gate, added by this PR, not inherited for free.
+    // requires_approval("supervised", "SoftwareDeployment", "Execute") gates this in the
+    // approval workflow at the supervised tier by the one supervised rule -- the
+    // MCP-native equivalent of REST's step_up_fn gate, not inherited from REST.
     if (!perm_fn(req, res, "SoftwareDeployment", "Execute")) return;
     auto dep_id = param_str(args, "deployment_id");
     if (dep_id.empty()) { /* a4_error kInvalidParams */ }

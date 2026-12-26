@@ -118,6 +118,8 @@ struct ComplianceHarness {
     /// many times it was read (once per render, never once per row).
     std::string agents_json{"[]"};
     int agents_json_calls{0};
+    /// The MCP tier of the token the mock session carries ("" = a cookie session).
+    std::string mock_mcp_tier;
     bool perm_admitted{true};
     /// Deny only this operation (e.g. "Write"); empty = deny none.
     std::string perm_deny_op;
@@ -148,6 +150,7 @@ struct ComplianceHarness {
             s.username = "tester";
             s.role = auth::Role::admin;
             s.token_scope_service = mock_token_scope_service;
+            s.mcp_tier = mock_mcp_tier;
             return s;
         };
         auto perm_fn = [this](const httplib::Request&, httplib::Response& res,
@@ -295,6 +298,31 @@ TEST_CASE("/fragments/compliance/summary: an ordinary session reaches the summar
     for (const auto& c : h.audit_calls) {
         CHECK(c.action != "compliance.fragment.access_denied");
     }
+}
+
+TEST_CASE("/fragments/compliance/summary: a supervised-tier token's render probes no ticketed pair, "
+          "so the gate writes no approval-required row for it",
+          "[compliance][security]") {
+    // The supervised tier tickets Policy:Write/Execute/Delete on this transport, and probing the
+    // gate for a token caller writes one auth.approval_required row per probe. The render answers
+    // those three from the session (mcp::approval_gated_hint) and never asks the gate.
+    ComplianceHarness h{nullptr, true, empty_seam()};
+    h.mock_mcp_tier = "supervised";
+
+    auto res = h.sink.Get("/fragments/compliance/summary");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    for (const auto& [securable, op] : h.perm_calls) {
+        CHECK(securable == "Policy");
+        CHECK(op == "Read");
+    }
+    CHECK(h.perm_calls.size() == 1);
+
+    // Control: an untiered session still probes all three, so the controls render for it.
+    ComplianceHarness cookie{nullptr, true, empty_seam()};
+    auto res2 = cookie.sink.Get("/fragments/compliance/summary");
+    REQUIRE(res2);
+    CHECK(cookie.perm_calls.size() == 4);
 }
 
 TEST_CASE("/fragments/compliance/summary: a missing store seam is an unavailable note, not an "

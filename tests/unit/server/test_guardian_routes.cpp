@@ -32,6 +32,7 @@
 #include "guardian_api_local.hpp" // make_local_guardian_api (#7553)
 #include "guardian_model.hpp"
 #include "guardian_routes.hpp"
+#include "mcp_policy.hpp"
 #include "guardian_rule_body_shape.hpp"
 #include "guaranteed_state_store.hpp"
 #include "pg/pg_pool.hpp"
@@ -45,6 +46,9 @@
 #include <yuzu/server/auth.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <functional>
+
+#include <algorithm>
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -54,6 +58,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <utility>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -115,6 +120,25 @@ GuaranteedStateRuleRow make_rule(std::string rule_id, std::string name) {
 // Registry/File platform-support differences. `os_target` defaults to "" (all
 // OSes) since these tests need to reach agents on multiple platforms from one
 // rule.
+// An audit-mode rule on a registry target.
+GuaranteedStateRuleRow make_audit_rule(std::string rule_id, std::string name,
+                                       const std::string& key = "SYSTEM\\CurrentControlSet\\Control\\Lsa",
+                                       const std::string& value = "RunAsPPL",
+                                       std::string mode = "audit") {
+    GuaranteedStateRuleRow r = make_rule(std::move(rule_id), std::move(name));
+    r.enforcement_mode = std::move(mode);
+    r.spec_json = nlohmann::json{{"spark", {{"type", "registry-change"}}},
+                                 {"assertion",
+                                  {{"type", "registry-value-equals"},
+                                   {"params", {{"hive", "HKLM"},
+                                               {"key", key},
+                                               {"value_name", value},
+                                               {"value_type", "REG_DWORD"},
+                                               {"expected", "1"}}}}}}
+                      .dump();
+    return r;
+}
+
 GuaranteedStateRuleRow make_rule_with_spark(std::string rule_id, std::string name,
                                             std::string spark_type, std::string os_target = "") {
     GuaranteedStateRuleRow r = make_rule(std::move(rule_id), std::move(name));
@@ -171,6 +195,14 @@ struct Harness {
     // never the token's own service-tag scope). Default empty preserves every
     // other test's ordinary-operator session.
     std::string session_token_scope_service;
+    /// The MCP tier of the token the mock session carries ("" = a cookie session).
+    std::string session_mcp_tier;
+    /// When true the mock perm_fn applies the supervised-tier ticket gate exactly as the
+    /// production mirror does (AuthRoutes: requires_approval), so a
+    /// test sees what the real gate would answer without a database-backed AuthRoutes.
+    bool mirror_supervised_gate{false};
+    /// Every perm_fn call as "Securable:Operation".
+    std::vector<std::string> perm_ops;
 
     // "Securable:Operation" entries the perm_fn should DENY (default: grant all).
     std::set<std::string> denied;
@@ -180,6 +212,11 @@ struct Harness {
     std::string agents_json{"[]"};
 
     std::vector<AuditRecord> audit_log;
+    /// Runs on every audit call before the row is stored: lets a test change state in the window
+    /// between a handler's first look and its write (an `attempted` row is written right there).
+    std::function<void(const std::string& result)> on_audit;
+    /// Runs once on the next session look-up, then is cleared.
+    std::function<void()> on_auth;
     // `audit_ok=false` models an audit store that cannot persist (the row is lost and
     // the seam returns false); `audit_throws` models a sink that throws.
     bool audit_ok{true};
@@ -235,17 +272,26 @@ struct Harness {
         auto auth_fn = [this](const httplib::Request&,
                               httplib::Response&) -> std::optional<auth::Session> {
             ++auth_calls;
+            if (on_auth)
+                std::exchange(on_auth, {})();
             if (session_user.empty() || (auth_live_calls >= 0 && auth_calls > auth_live_calls))
                 return std::nullopt;
             auth::Session s;
             s.username = session_user;
             s.role = session_role;
             s.token_scope_service = session_token_scope_service;
+            s.mcp_tier = session_mcp_tier;
             return s;
         };
-        auto perm_fn = [this](const httplib::Request&, httplib::Response& res,
+        auto perm_fn = [this](const httplib::Request& req, httplib::Response& res,
                               const std::string& securable, const std::string& op) -> bool {
             ++perm_calls;
+            perm_ops.push_back(securable + ":" + op);
+            if (mirror_supervised_gate && session_mcp_tier == "supervised" &&
+                yuzu::server::mcp::requires_approval(session_mcp_tier, securable, op)) {
+                res.status = 403;
+                return false;
+            }
             if (denied.count(securable + ":" + op)) {
                 res.status = 403; // mirror production: the perm_fn owns the 403.
                 return false;
@@ -272,6 +318,8 @@ struct Harness {
                                const std::string& result, const std::string&,
                                const std::string& target_id, const std::string& detail) -> bool {
             ++audit_attempts;
+            if (on_audit)
+                on_audit(result);
             if (audit_throws)
                 throw std::runtime_error("audit sink down");
             if (!audit_ok)
@@ -574,6 +622,36 @@ TEST_CASE("guard detail page: a degraded status read renders a degrade placehold
     // guard genuinely exists (get_rule still succeeds), only the status read
     // failed.
     CHECK(res->body.find("Guard not found") == std::string::npos);
+}
+
+TEST_CASE("guard detail page: a supervised-tier token's render probes no ticketed pair, so the "
+          "gate writes no approval-required row for it",
+          "[pg][guardian_routes][guard][security]") {
+    // GuaranteedState:Write and :Delete are ticketed at the supervised tier on this transport, and
+    // probing the gate for a token caller writes one auth.approval_required row per probe. The
+    // render answers both from the session (mcp::approval_gated_hint) and never asks the gate.
+    Harness h;
+    h.seed_guard("g1", "GuardOne");
+    h.agents_json = R"([{"agent_id":"WS-1","hostname":"ws1","os":"windows"}])";
+    h.session_mcp_tier = "supervised";
+
+    auto res = h.sink.Get("/fragments/guardian/guard/g1/page");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    for (const auto& op : h.perm_ops) {
+        CHECK(op != "GuaranteedState:Write");
+        CHECK(op != "GuaranteedState:Delete");
+    }
+
+    // Control: a cookie session still probes both, so the controls render for it.
+    Harness cookie;
+    cookie.seed_guard("g1", "GuardOne");
+    cookie.agents_json = R"([{"agent_id":"WS-1","hostname":"ws1","os":"windows"}])";
+    auto res2 = cookie.sink.Get("/fragments/guardian/guard/g1/page");
+    REQUIRE(res2 != nullptr);
+    CHECK(res2->status == 200);
+    CHECK(std::count(cookie.perm_ops.begin(), cookie.perm_ops.end(), "GuaranteedState:Write") == 1);
+    CHECK(std::count(cookie.perm_ops.begin(), cookie.perm_ops.end(), "GuaranteedState:Delete") == 1);
 }
 
 TEST_CASE("baseline detail page: a degraded status read renders a degrade placeholder, "
@@ -2981,4 +3059,28 @@ TEST_CASE("dashboard guard create writes one denied audit row per refusal and no
         CHECK(h.audit_count(verb, "denied") == 0);
         CHECK(h.audit_count(verb, "success") == 1);
     }
+}
+
+
+TEST_CASE("deploy_baseline keeps a rename saved while the deploy was running",
+          "[pg][guardian_routes][baseline][deploy]") {
+    Harness h;
+    h.seed_rule(make_audit_rule("a1", "AuditOne"));
+    h.seed_baseline("bl1", "Before", {"a1"});
+    // The deploy reads the session after it has read the Baseline and before it writes.
+    // The first look-up is the route's own, before the read; the second is the deploy's.
+    h.on_auth = [&h] {
+        h.on_auth = [&h] {
+            REQUIRE(h.baselines->update_name_and_members("bl1", "After", "bob", {"a1"}));
+        };
+    };
+
+    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+                               "application/x-www-form-urlencoded");
+    REQUIRE(res != nullptr);
+    auto bl = h.baselines->get_baseline("bl1");
+    REQUIRE(bl);
+    CHECK(bl->lifecycle == kBaselineDeployed);
+    CHECK(bl->name == "After");
+    CHECK_FALSE(h.on_auth); // the rename ran
 }

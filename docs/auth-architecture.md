@@ -1190,12 +1190,11 @@ by each handler.
   "Admission: an MCP tier is required"). The table shape is unchanged:
   `kMcpStepUpPolicy` stays data. PR 2 of #6305 resolves each pending row
   whose REST twin is `kRequired` in one of two ways: (a) its
-  `(securable, operation)` pair is in `requires_approval`'s supervised list,
-  and the row is classified with a new MCP-only class (working name
+  `(securable, operation)` pair is ticketed by `requires_approval`'s supervised
+  rule (every non-read pair not on `kApprovalExemptPairs`), and the row is classified with a new MCP-only class (working name
   `kApprovalGated`) whose compile-time check proves the pair is
-  approval-gated; or (b) the pair is not approval-gated, which is a
-  per-tool security decision (add the pair to `requires_approval`, or record
-  a `kExempt` reason). `kRequired` never appears in the MCP table. The
+  approval-gated; or (b) the pair is on the exempt table, which is a
+  per-tool security decision (record a `kExempt` reason). `kRequired` never appears in the MCP table. The
   second-list and consistency-test criterion is already met by
   `step_up_mcp_policy.hpp` and its test. Engine principals are out of scope
   of this decision.
@@ -6095,13 +6094,13 @@ this section does not restate them.
   predecessor's tier and scope. That does not bound
   the lineage lifetime: for a token caller the bearer lifetime rule (see
   "Token issuance hardening" below) does. The tier check does not, on its own, make `rotate`/`confirm` net-neutral with
-  `revoke`/`delete`: `mcp_policy.hpp`'s `requires_approval()` has no
-  `ApiToken` rule at all, so at `supervised` tier a `Delete` call goes
-  through the approval workflow and a `Rotate`/`confirm` pair does not. A
-  caller can therefore rotate-then-confirm a same-principal sibling token of
-  equal tier and scope — destroying its predecessor and revealing a fresh
-  successor secret to themselves — with neither `ApiToken:Delete` nor a
-  supervised-tier approval. The successor keeps the sibling's own tier, scope and
+  `revoke`/`delete`: `mcp_policy.hpp`'s `requires_approval()` ticket both at the
+  `supervised` tier like every non-read pair, but `tier_allows()` admits
+  `ApiToken:Rotate` at the `operator` tier and `requires_approval()` asks that
+  tier for no ticket. An operator-tier caller can therefore rotate-then-confirm
+  a same-principal sibling token of equal tier and scope (destroying its
+  predecessor and revealing a fresh successor secret to themselves) with
+  neither `ApiToken:Delete` nor an approval. The successor keeps the sibling's own tier, scope and
   lineage lifetime, and a real residual remains:
   availability (the sibling's predecessor is destroyed) plus cross-consumer
   credential capture, within one principal's own tokens. **#2963 widens this
@@ -6116,8 +6115,8 @@ this section does not restate them.
   successor inherits the sibling's own tier/scope, never the attacker's — so
   this stays an availability/credential-capture residual, not an
   authorization one, and the disposition is unchanged: `ApiToken:Rotate`
-  remains deliberately not approval-gated (see above), and this is accepted,
-  not fixed, by this decision.
+  remains deliberately not approval-gated at the operator tier (the supervised tier
+  asks for a ticket, see above), and this is accepted, not fixed, by this decision.
 - **The guard's blocking of the DE-escalating direction was decided and
   fixed by #2963 — a single full-authority exception, not a tier lattice.**
   The guard was originally bare equality, not "no broader than": a cookie
