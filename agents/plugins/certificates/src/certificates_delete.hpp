@@ -129,8 +129,10 @@ struct Lookup {
 
 /// Reads each target's source from its first position and returns the item whose `occ_id` is `occ`, recomputed here from
 /// the item's own object id and place. A source is incomplete when a read of it was interrupted, did not answer, named a
-/// gap, failed with a state other than `complete` (a store or location that is not there answers `complete`, and is whole),
-/// or ran past the caps above; a source the action's stop reached before it was read is incomplete too.
+/// gap, failed with a state other than `complete` (a store or location that is not there answers `complete`, and is whole;
+/// a gap an earlier read named is not erased by it), returned a keyed page that moved even when read again at the same
+/// position (the driver's own rule), or ran past the caps above; a source the action's stop reached before it was read is
+/// incomplete too. A found occurrence wins whatever else the lookup saw; only a miss depends on the lookup being whole.
 [[nodiscard]] inline Lookup find_occurrence(std::span<const DeleteTarget> targets, std::string_view occ,
                                             const std::function<bool()>& stop) {
     Lookup out;
@@ -144,15 +146,28 @@ struct Lookup {
         std::string position;
         std::size_t reads = 0;
         std::size_t repeats = 0; // reads in a row that ended where they began
+        const auto spent = [&] { return (stop && stop()) || reads == kLookupReadsPerSource; };
+        const auto read_here = [&] {
+            ++reads;
+            return targets[t].source.read(position, cd::kChunkItems, cd::kChunkBytes);
+        };
         for (;;) {
-            if ((stop && stop()) || reads == kLookupReadsPerSource) {
+            if (spent()) {
                 incomplete = true;
                 break;
             }
-            ++reads;
-            cd::Chunk chunk = targets[t].source.read(position, cd::kChunkItems, cd::kChunkBytes);
+            cd::Chunk chunk = read_here();
+            if (chunk.ok && chunk.changed) { // a keyed page that moved is read once more at the same position, as the driver does
+                if (spent()) {
+                    incomplete = true;
+                    break;
+                }
+                chunk = read_here();
+                if (chunk.ok && chunk.changed) // still moving: no absence is proven from it
+                    incomplete = true;
+            }
             if (!chunk.ok) { // the source did not answer: a state of `complete` is a place that is not there
-                incomplete = chunk.failure.state != sc::CoverageState::complete;
+                incomplete = incomplete || chunk.failure.state != sc::CoverageState::complete;
                 break;
             }
             incomplete = incomplete || chunk.interrupted || !chunk.unanswered.empty() || !chunk.gaps.empty();

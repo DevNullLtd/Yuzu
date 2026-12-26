@@ -86,6 +86,7 @@ struct ChunkSpec {
     bool interrupted = false;
     std::string unanswered;
     std::vector<sc::SourceStatus> gaps;
+    std::size_t changed_reads = 0; ///< how many of the first reads of this chunk answer as a keyed page that moved
 };
 
 ChunkSpec spec_of(std::vector<ChunkSpec::ItemSpec> items, bool finished, std::string end = {}) {
@@ -105,7 +106,8 @@ struct Script {
         cx::DeleteTarget t;
         t.source.id = id;
         t.source.kind = "machine";
-        t.source.read = [specs = std::make_shared<std::vector<ChunkSpec>>(std::move(chunks)), reads = reads](
+        t.source.read = [specs = std::make_shared<std::vector<ChunkSpec>>(std::move(chunks)), reads = reads,
+                         served = std::make_shared<std::map<std::size_t, std::size_t>>()](
                             const std::string& position, std::size_t, std::size_t) {
             ++*reads;
             const std::size_t at = position.empty() ? 0 : std::stoul(position);
@@ -120,6 +122,7 @@ struct Script {
             c.interrupted = spec.interrupted;
             c.unanswered = spec.unanswered;
             c.gaps = spec.gaps;
+            c.changed = (*served)[at]++ < spec.changed_reads;
             for (const auto& i : spec.items)
                 c.items.push_back(item_of(i.id, i.store, i.ordinal));
             return c;
@@ -266,6 +269,87 @@ TEST_CASE("find_occurrence reads a place that is not there as whole", "[certific
     CHECK_FALSE(found.item.has_value());
     CHECK(found.whole);
     CHECK(found.incomplete_sources == 0);
+}
+
+TEST_CASE("find_occurrence keeps a gap that an earlier read named when a later read is a place that is not there", "[certificates_delete]") {
+    ChunkSpec gapped = spec_of({}, false, "1");
+    gapped.gaps.push_back({sc::CoverageState::partial, "unreadable_file"});
+    ChunkSpec absent;
+    absent.ok = false;
+    absent.failure = {sc::CoverageState::complete, "absent"};
+    Script s;
+    s.chunks = {std::move(gapped), std::move(absent)};
+    const std::vector<cx::DeleteTarget> targets = {s.target("gapped then gone")};
+    const auto found = cx::find_occurrence(targets, std::string(32, '0'), {});
+    CHECK_FALSE(found.item.has_value());
+    CHECK_FALSE(found.whole);
+    CHECK(found.incomplete_sources == 1);
+    CHECK(*s.reads == 2);
+}
+
+TEST_CASE("find_occurrence reads a keyed page that moved once more and trusts it only when it held still", "[certificates_delete]") {
+    const auto lookup_over = [](std::size_t changed_reads, std::string_view wanted) {
+        ChunkSpec c = spec_of({{kId, "store", 0}}, true);
+        c.changed_reads = changed_reads;
+        Script s;
+        s.chunks = {std::move(c)};
+        const std::vector<cx::DeleteTarget> targets = {s.target("keyed")};
+        auto found = cx::find_occurrence(targets, wanted, {});
+        return std::pair{std::move(found), *s.reads};
+    };
+    const std::string other = std::string(32, '0');
+    {
+        INFO("moved once, then held still: read twice and whole");
+        const auto [found, reads] = lookup_over(1, other);
+        CHECK_FALSE(found.item.has_value());
+        CHECK(found.whole);
+        CHECK(found.incomplete_sources == 0);
+        CHECK(reads == 2);
+    }
+    {
+        INFO("moved on both reads: read twice, never whole, never an absence");
+        const auto [found, reads] = lookup_over(2, other);
+        CHECK_FALSE(found.item.has_value());
+        CHECK_FALSE(found.whole);
+        CHECK(found.incomplete_sources == 1);
+        CHECK(reads == 2);
+    }
+    {
+        INFO("an occurrence found in a page that moved twice is still found");
+        const auto [found, reads] = lookup_over(2, occ_of(item_of(kId, "store", 0)));
+        REQUIRE(found.item.has_value());
+        CHECK(found.item->id == kId);
+        CHECK(reads == 2);
+    }
+}
+
+TEST_CASE("find_occurrence counts the second read of a page that moved against the read cap", "[certificates_delete]") {
+    std::vector<ChunkSpec> endless;
+    for (std::size_t i = 0; i < cx::kLookupReadsPerSource + 2; ++i) {
+        ChunkSpec c = spec_of({}, false, std::to_string(i + 1));
+        c.changed_reads = 1;
+        endless.push_back(std::move(c));
+    }
+    Script s;
+    s.chunks = std::move(endless);
+    const std::vector<cx::DeleteTarget> targets = {s.target("endless and moving")};
+    const auto found = cx::find_occurrence(targets, std::string(32, '0'), {});
+    CHECK_FALSE(found.whole);
+    CHECK(found.incomplete_sources == 1);
+    CHECK(*s.reads == cx::kLookupReadsPerSource);
+}
+
+TEST_CASE("find_occurrence asks the stop before the second read of a page that moved", "[certificates_delete]") {
+    ChunkSpec c = spec_of({}, true);
+    c.changed_reads = 1;
+    Script s;
+    s.chunks = {std::move(c)};
+    const std::vector<cx::DeleteTarget> targets = {s.target("moved")};
+    int asks = 0;
+    const auto found = cx::find_occurrence(targets, std::string(32, '0'), [&] { return ++asks > 2; }); // before the source, before its read
+    CHECK_FALSE(found.whole);
+    CHECK(found.incomplete_sources == 1);
+    CHECK(*s.reads == 1); // the read again was not made
 }
 
 // ---- a file that holds one certificate and nothing else ----
@@ -599,6 +683,36 @@ TEST_CASE("presence_in proves absence only from whole reads", "[certificates_del
     CHECK_FALSE(cx::presence_in(unknown).has_value());
 }
 
+TEST_CASE("the verify read of a keychain delete proves absence only from a page that did not move", "[certificates_delete][keychain]") {
+    struct Case {
+        const char* what;
+        std::size_t changed_reads;
+        std::string_view status, reason;
+    };
+    const std::vector<Case> cases = {
+        {"the page held still", 0, "ok", ""},
+        {"the page moved once and then held still", 1, "ok", ""},
+        {"the page moved on both reads", 2, "failed", "delete_unverified"},
+    };
+    const cd::Item item = keychain_item_of(kReal);
+    const std::string occ = occ_of(item);
+    for (const auto& c : cases) {
+        INFO(c.what);
+        ChunkSpec page = spec_of({}, true); // the keychain no longer holds the certificate
+        page.changed_reads = c.changed_reads;
+        Script verify;
+        verify.chunks = {std::move(page)};
+        const std::vector<cx::DeleteTarget> fresh = {verify.target("keychain")};
+        Keychain k;
+        cx::KeychainOps ops = k.ops();
+        ops.still_present = [&] { return cx::presence_in(cx::find_occurrence(fresh, occ, {})); };
+        const auto answer = cx::delete_keychain_item(item, ops);
+        CHECK(answer.status == c.status);
+        CHECK(answer.reason == c.reason);
+        CHECK(k.commands == 1);
+    }
+}
+
 TEST_CASE("delete_keychain_item asks for the SHA-1 of the item in its own keychain", "[certificates_delete][keychain]") {
     Keychain k;
     const auto answer = cx::delete_keychain_item(keychain_item_of(kReal), k.ops());
@@ -829,6 +943,40 @@ TEST_CASE("run_delete says whether an occurrence that is not there was looked fo
         CHECK(c.rows.front() == "delete|refused|lookup_incomplete|seq=0|q=11111111|as_of=-|coverage=partial|gaps=1|not_attempted=0");
         CHECK(c.result.exit_code == 1);
         CHECK(c.acts == 0);
+    }
+}
+
+TEST_CASE("run_delete answers lookup_incomplete for a gap that a later read hid and for a page that moved twice", "[certificates_delete][run]") {
+    const std::string other = std::string(32, '1');
+    const std::string_view row_end = "|seq=0|q=11111111|as_of=-|coverage=partial|gaps=1|not_attempted=0";
+    {
+        INFO("a gap, then a place that is not there");
+        ChunkSpec gapped = spec_of({}, false, "1");
+        gapped.gaps.push_back({sc::CoverageState::partial, "unreadable_file"});
+        ChunkSpec absent;
+        absent.ok = false;
+        absent.failure = {sc::CoverageState::complete, "absent"};
+        const Call c = run_call(other, {std::move(gapped), std::move(absent)}, cx::kDeleted);
+        REQUIRE(c.rows.size() == 1);
+        CHECK(c.rows.front() == "delete|refused|lookup_incomplete" + std::string(row_end));
+        CHECK(c.acts == 0);
+    }
+    {
+        INFO("a keyed page that moved on both reads");
+        ChunkSpec moved = spec_of({}, true);
+        moved.changed_reads = 2;
+        const Call c = run_call(other, {std::move(moved)}, cx::kDeleted);
+        REQUIRE(c.rows.size() == 1);
+        CHECK(c.rows.front() == "delete|refused|lookup_incomplete" + std::string(row_end));
+        CHECK(c.acts == 0);
+    }
+    {
+        INFO("a keyed page that moved once and then held still");
+        ChunkSpec moved = spec_of({}, true);
+        moved.changed_reads = 1;
+        const Call c = run_call(other, {std::move(moved)}, cx::kDeleted);
+        REQUIRE(c.rows.size() == 1);
+        CHECK(c.rows.front().starts_with("delete|refused|no_deletable_occurrence|"));
     }
 }
 
