@@ -95,16 +95,11 @@ std::vector<Source> store_plan() {
     for (const LocationInfo& loc : kLocations) {
         const std::string location_name = wcs::cert_store_location_name(loc.location);
         const wcs::CertStoreNames names = wcs::read_cert_store_names(loc.location, wcs::kCertStoreNamesDeadline);
-        if (const auto gap = bounded_gap(names.status)) {
-            plan.push_back(status_source("win:" + location_name, loc.kind, *gap));
+        auto listing = yuzu::certificates_win::location_listing(location_name, loc.kind, names);
+        for (Source& s : listing.status)
+            plan.push_back(std::move(s));
+        if (!listing.open_stores)
             continue;
-        }
-        if (const auto row = yuzu::certificates_win::location_status(names.win_error, names.truncated, names.names.size())) {
-            plan.push_back(status_source("win:" + location_name, loc.kind, *row));
-            continue;
-        }
-        if (names.truncated)
-            plan.push_back(status_source("win:" + location_name + ":names", loc.kind, {CoverageState::partial, "walk_budget"}));
         for (const std::string& name : names.names) {
             plan.push_back(store_source(loc, name));
             if (loc.location == wcs::CertStoreLocation::Users) // the profiles the live Users sources cover
