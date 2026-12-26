@@ -524,13 +524,13 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             source = (it != body.end()) ? it->get<std::string>() : "all";
         }
         static constexpr std::string_view kSources[] = {"installed_software", "app_perf", "device_ci",
-                                                        "software_licensing", "all"};
+                                                        "software_licensing", "protection", "all"};
         if (std::find(std::begin(kSources), std::end(kSources), source) == std::end(kSources)) {
             (void)detail::try_persist_audit(deps_.audit_fn, req, "inventory.sync.request", "denied",
                                             "Agent", id, "bad source=" + source);
             res.status = 400;
             res.set_content(detail::a4_error(res, "source must be one of installed_software, app_perf, "
-                                                  "device_ci, software_licensing, all"),
+                                                  "device_ci, software_licensing, protection, all"),
                             "application/json");
             return;
         }
