@@ -4036,6 +4036,30 @@ TEST_CASE("standing result: a session whose helper could not be started reads no
     CHECK(rows.status == YUZU_RESULT_STATUS_CONSTRAINED); // never OK/FULL while a session is not collected
 }
 
+TEST_CASE("standing result: a slice being started is not a lost slice",
+          "[session_bridge][standing]") {
+    Gate greeting;
+    std::atomic<bool> parked{false};
+    Harness h;
+    h.backend->setup = [&](Pipe& p, std::size_t) {
+        p.helper = [&](Pipe& pipe, const wire::Frame& frame) {
+            if (std::holds_alternative<wire::Hello>(frame.body)) {
+                parked = true;
+                (void)greeting.wait(); // the marker is stored, the slice is not yet registered
+            }
+            answer_ok(pipe, frame);
+        };
+    };
+    REQUIRE(h.tick_on().rc == 0);
+    REQUIRE(yuzu::test::spin_until([&] { return parked.load(); }, kHang));
+    const auto rows = h.tick_result();
+    const bool lost = std::ranges::any_of(rows.lines, [](const std::string& l) {
+        return l.find("|slice_lost|") != std::string::npos;
+    });
+    greeting.open();
+    CHECK_FALSE(lost);
+}
+
 TEST_CASE("standing result: the days window and its bounds", "[session_bridge][standing]") {
     Harness h{one_user(), {}, [](yuzu::test::FakeJournalStore& store) {
                   for (const char* day : {"20270115", "20270114", "20270113", "20270112"})

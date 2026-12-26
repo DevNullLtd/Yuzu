@@ -430,6 +430,9 @@ struct SessionBridge::Impl {
     // The wall second up to which a session's time has been accounted for (a slice's rows or a gap),
     // kept per run while the collector is on and the session is among the targets.
     std::map<standing::RunKey, std::int64_t> standing_covered;
+    /// Slices whose marker is stored and whose run is not registered yet: running, for a read and for
+    /// the stale check, so neither takes them for a slice nobody settled.
+    std::map<standing::RunKey, standing::LiveRef> standing_starting;
     std::map<standing::RunKey, HeldSlice> standing_held_slices; // the slices behind `standing_held`
     standing::UsageIndex usage_index;      // the day records by store key, parsed
     std::uint64_t usage_bytes{0};          // every usage key in the store, parsed or not
@@ -2156,6 +2159,9 @@ bool SessionBridge::Impl::start_standing(const standing::RunKey& key, bool helpe
             if (slice.key.collector == key.collector && slice.user_key == target.user_key &&
                 slice.day == day)
                 live.insert(slice.key.session_id);
+        for (const auto& [starting_key, ref] : standing_starting)
+            if (starting_key.collector == key.collector && ref.user_key == target.user_key && ref.day == day)
+                live.insert(starting_key.session_id);
         // A fold still waiting for the store is not a lost slice: its marker is its own to clear.
         for (const auto& [held_key, held] : standing_held_slices)
             if (held_key.collector == key.collector && held.slice.user_key == target.user_key &&
@@ -2182,6 +2188,7 @@ bool SessionBridge::Impl::start_standing(const standing::RunKey& key, bool helpe
             return false;
         }
         standing_covered[key] = start_w;
+        standing_starting[key] = {day, target.user_key, key.session_id};
     }
 
     const std::int64_t end_w = standing::slice_end(start_w);
@@ -2218,10 +2225,14 @@ bool SessionBridge::Impl::start_standing(const standing::RunKey& key, bool helpe
     };
     const StartAttempt attempt = send_stream_start(target, which.plugin, which.collector, end_w, {},
                                                    which.descriptor, until, register_run);
-    if (attempt.sent)
+    if (attempt.sent) {
+        const std::lock_guard lock(smu);
+        standing_starting.erase(key);
         return false;
+    }
     // Not started: undo what was registered, take the marker back, and wait out the backoff.
     const std::lock_guard lock(smu);
+    standing_starting.erase(key);
     if (attempt.channel)
         standing_live.erase({attempt.channel.get(), attempt.run_id});
     if (auto run = standing_runs.find(key); run != standing_runs.end())
@@ -2404,6 +2415,9 @@ RouteReply SessionBridge::Impl::standing_result(const RouteRequest& request,
         for (const auto& [id, slice] : standing_live)
             if (slice.key.collector == name)
                 view.live.insert({slice.day, slice.user_key, slice.key.session_id});
+        for (const auto& [starting_key, ref] : standing_starting)
+            if (starting_key.collector == name)
+                view.live.insert(ref);
         const auto window = standing::window_days(env.wall(), *days);
         for (const auto& [key, entry] : usage_index)
             if (entry.key.name == name && std::ranges::find(window, entry.key.day) != window.end())
