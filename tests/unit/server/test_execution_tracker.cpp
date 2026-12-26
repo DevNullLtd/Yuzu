@@ -3146,7 +3146,7 @@ TEST_CASE("ExecutionTracker: reconcile_stale_concurrency_claims leaves a claim t
     pg::PgPool& writer_pool = tracker_bundle.pool();
 
     // The tracker under test uses its own pool whose connections refuse hash and merge joins. On
-    // PostgreSQL 16.10 the lost update shows only when the plan is a nested loop with a Tid Scan,
+    // PostgreSQL 16.10 the lost update shows when the plan is a nested loop with a Tid Scan,
     // so the setting selects that plan. On PostgreSQL 18.4 these cases pass with or without the
     // repeated condition in the statement; the source check in test_sweep_recheck_lexical.py is
     // what pins the repeat. The test database's DSN is always keyword form, so the option is

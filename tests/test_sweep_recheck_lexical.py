@@ -6,15 +6,16 @@
 of rows in a subselect and then change them in an outer DELETE or UPDATE. Under READ COMMITTED an
 outer statement that had to wait for a row's lock re-checks only its OWN WHERE clause on the new row
 version, not the subselect's. Without the repeated condition a set that was pinned or used, or a
-claim that was renewed or released normally, while the statement waited is deleted or overwritten
-anyway. The repeat is written `AND (<condition>) IS TRUE` so it stays a row filter and is never
-turned into an index condition on the outer scan.
+claim that was renewed or released normally, while the statement waited can be deleted or
+overwritten anyway. The repeat is written `AND (<condition>) IS TRUE` so it stays a row filter and
+is never turned into an index condition on the outer scan.
 
 This gate pins, on code with comments removed and adjacent string literals joined:
 
   A. each function holds exactly ONE statement of the named shape;
   B. that statement carries the repeated condition AFTER its subselect has closed (in the outer
-     WHERE), as a parenthesised AND of exactly the subselect's conjuncts, followed by `IS TRUE`.
+     WHERE), as a parenthesised AND of exactly the conjuncts listed in TARGETS, followed by
+     `IS TRUE`.
 
 Fails closed: a missing file, function or statement is a finding.
 
