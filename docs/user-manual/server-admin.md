@@ -5273,7 +5273,7 @@ The four-eyes account-to-person store (schema `account_person_store`) records ev
 **What you see.** The server logs `[PG] Refusing to start: account-to-person mapping store failed to open (<reason>)` and stops. `<reason>` is one of:
 
 * `the account-to-person link machinery is missing, or a link trigger is not ENABLE ALWAYS (<list>); account-to-person versions and history would miss link changes; see docs/user-manual/server-admin.md, Account-to-person store: link triggers`. The list names each missing object as `account_person_store.<name>` and each missing or wrongly enabled trigger as `scim_store.<table> <trigger>`. This is the case this section repairs.
-* `schema migration failed: the PgMigrationRunner error line just above names the cause. If it is a lock timeout, another transaction holds a lock on scim_store.identity_links or scim_store.saml_identity_links: let it finish and start the server again (nothing was half applied). If it says a recorded migration differs from this build (a hash mismatch), the database was built by an earlier unreleased build of this store and must be recreated, not migrated: see docs/user-manual/upgrading.md, "Behaviour change: a Postgres store refuses to open when its recorded migration differs from this build". Otherwise the scim_store schema must exist first`. The migration could not run. The usual cause is a lock wait longer than the pool's lock timeout (10 seconds unless you set one): the migration attaches triggers to the two SCIM link tables, so a long transaction on either blocks it. Wait for that transaction to finish (or end it), then start the server again; the migration runs in one transaction, so a failed attempt leaves nothing half applied. The other causes are a recorded migration hash that differs from this build (a database made by an earlier unreleased build of this store, which must be recreated, not migrated; see [the upgrade guide](upgrading.md#behaviour-change-a-postgres-store-refuses-to-open-when-its-recorded-migration-differs-from-this-build-the-server-stops-except-for-three-stores)) and a missing `scim_store` schema. The `PgMigrationRunner` log line just above the refusal names the database error, so read it before choosing.
+* `schema migration failed: the PgMigrationRunner error line just above names the cause. If it is a lock timeout, another transaction holds a lock on scim_store.identity_links or scim_store.saml_identity_links: let it finish and start the server again (nothing was half applied). If it says a recorded migration differs from this build (a hash mismatch), a development or UAT database built by an earlier unreleased build of this store must be recreated, not migrated; on a production database, stop and change nothing: see docs/user-manual/upgrading.md, "Behaviour change: a Postgres store refuses to open when its recorded migration differs from this build". Otherwise the scim_store schema must exist first`. The migration could not run. The usual cause is a lock wait longer than the pool's lock timeout (10 seconds unless you set one): the migration attaches triggers to the two SCIM link tables, so a long transaction on either blocks it. Wait for that transaction to finish (or end it), then start the server again; the migration runs in one transaction, so a failed attempt leaves nothing half applied. The other causes are a recorded migration hash that differs from this build (a development or UAT database made by an earlier unreleased build of this store must be recreated, not migrated; on a production database, stop and change nothing; see [the upgrade guide](upgrading.md#behaviour-change-a-postgres-store-refuses-to-open-when-its-recorded-migration-differs-from-this-build-the-server-stops-except-for-three-stores)) and a missing `scim_store` schema. The `PgMigrationRunner` log line just above the refusal names the database error, so read it before choosing.
 * `no database connection at construction: ...` or `link machinery check failed: ...`. The database could not be reached or read: fix that first.
 
 A restart does not repair the first case. The migration that creates the triggers is applied once and its version is recorded in `public.schema_meta`, so it is not run again.
@@ -5316,6 +5316,45 @@ A link change made while the triggers were missing or disabled has no history ro
 **If a table, the sequence or a function is missing,** restore the `account_person_store` schema from the backup taken with the rest of the database. Do not drop the schema to start over: every administrator-set person and the whole link history are in it, and a restart would not recreate it, because the applied migration version stays recorded in `public.schema_meta`. If no backup exists, stop and keep the database as it is until the maintainers have advised.
 
 **Backup and restore.** Back up and restore `scim_store` and `account_person_store` together, from one dump (the whole-database recipe below does): the versions, the history and the triggers all refer to the SCIM link tables. Restore schema and data together with the recipe below. A data-only restore into a database the server already migrated makes the triggers fire for every restored link row, and `pg_restore --disable-triggers` leaves the four triggers ordinary (`O`), so the next start refuses: apply the first remedy above before you start the server. A restore that runs under `session_replication_role = replica` does not skip them, because they are `ENABLE ALWAYS`.
+
+#### Repairing an ambiguous account link
+
+A principal is **ambiguous** (`ambiguous_link`) when two rows of one SCIM link table spell the same principal name but name different SCIM users. The principal name is `oidc:<issuer>#<subject>` or `saml:<entity id>#<name id>`, so two different identities can spell one name when a part holds `#` (issuer `a` with subject `b#c`, and issuer `a#b` with subject `c`, both read `oidc:a#b#c`). That account then cannot approve, and a request with it as submitter or excluded reviewer cannot be approved. No product route edits a link row (a row is only written by its own identity's sign-in), so the repair is in the database. It can be done with the server running.
+
+1. **Find the rows.** `GET /api/v1/account-persons` (MCP `list_account_persons`) shows the affected principal with kind `unresolved`. Then, for an `oidc:` principal:
+
+   ```sql
+   SELECT iss, sub, scim_id, to_timestamp(linked_at) AS linked
+   FROM scim_store.identity_links
+   WHERE 'oidc:' || iss || '#' || sub = 'oidc:a#b#c';
+   ```
+
+   For a `saml:` principal:
+
+   ```sql
+   SELECT entity_id, name_id, scim_id, to_timestamp(linked_at) AS linked
+   FROM scim_store.saml_identity_links
+   WHERE 'saml:' || entity_id || '#' || name_id = 'saml:a#b#c';
+   ```
+
+2. **Delete the wrong row**, naming both key columns of that one row (the one whose issuer and subject, or entity id and name id, are not the identity that signs in under this name, or whose SCIM user is not that person):
+
+   ```sql
+   DELETE FROM scim_store.identity_links WHERE iss = 'a#b' AND sub = 'c';
+   -- or, for SAML:
+   DELETE FROM scim_store.saml_identity_links WHERE entity_id = 'a#b' AND name_id = 'c';
+   ```
+
+3. **Check.** The account-person list shows the principal with kind `person`. The link trigger records the deletion in `account_person_store.link_change_history` and raises the principal's mapping version. Keep the change ticket: the database change writes no audit row.
+
+Before you delete:
+
+* **The row can come back.** The next sign-in of that identity writes it again if its link claim (OIDC) or NameID (SAML, stable formats only) still matches the `externalId` of exactly one active SCIM user. Stop that first (disable the identity at the identity provider, or correct or deactivate the SCIM user).
+* **Deprovisioning no longer reaches the deleted identity.** A later SCIM deprovision of that user revokes only what is still linked, so revoke that identity's sessions and API tokens by hand if it should lose access.
+
+Too many `#` characters (`too_many_splits`) and a name over 2048 bytes or holding a NUL byte (`name_invalid`) are faults of the account name itself; no link change clears them.
+
+Do **not** `TRUNCATE` a link table while the server is running: it can deadlock with a locking read of the person mapping, and the aborted read answers a retryable `503`.
 
 ### Backing up PostgreSQL state
 
