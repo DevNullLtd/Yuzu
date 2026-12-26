@@ -103,7 +103,7 @@ planning document that is not in this repository; the `met` rows describe the tr
 | 5. Dormant half used or removed before the first tag | breached since v0.15.0; extended by owner (N3 B), removal deadline 2027-02-28 | P1 records the breach. P6 gives `submit_bound` and the excluded-roots refusal production callers; P7 gives the held `consume_ticket` one. `kGuardianDeploy` per N3. |
 | 5. Tripwire edits need a non-author maintainer review | recorded exception (N4 B) | P6 and P7 edit the allow-list. P5 does not. |
 | Held-path denial observer | open (P7) | |
-| Excluded roots through one resolver, one commit | open (P3); proof amended for SAML and engine (N5 A) | |
+| Excluded roots through one resolver, one commit | met (P3); proof amended for SAML and engine (N5 A) | `same_human_root` (`human_root.hpp`), `reviewer_is_excluded` (`approval_manager.cpp`) and the approvals page's `viewer_is_excluded` (`approvals_fragment_routes.cpp`) all decide from the one `HumanRootResolver`. An unmapped account keeps the raw-name comparison on existing unbound tickets; D4's refusal of an unmapped account is P6 (bound requests). |
 | Mint bounds: dedupe, per-submitter cap, sweep does not hold the mutex across a lock wait | open (P5, P6) | Sweep in P5; dedupe and cap in P6. |
 | Audit evidence: spend row on the held connection with its own wall-clock time; decision row carries the digest | open (P6, P7) | |
 | Transaction contract (`PQTRANS_INTRANS`) | open (P7) | |

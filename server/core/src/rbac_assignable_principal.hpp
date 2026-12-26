@@ -13,7 +13,9 @@
 /// The ONE validator for the `principal_id` of the A2 global human role-assignment surface:
 /// `POST /api/v1/rbac/roles/{name}/assignments`, both `DELETE` forms of that route, and the MCP
 /// twins `assign_rbac_role` / `unassign_rbac_role`. Sibling of `rbac_assignable_roles.hpp`, which
-/// owns the matching closed ROLE list.
+/// owns the matching closed ROLE list. The four-eyes account-to-person mapping reuses it for the
+/// accounts that may carry a hand-set person (`is_mappable_principal`, account_person_types.hpp;
+/// `/api/v1/account-persons` and its MCP twins), so the two surfaces accept the same ids.
 ///
 /// THE RULE: a principal id is assignable iff it is EITHER
 ///   - a strict local username (`is_valid_username`: `[A-Za-z0-9._-]`, 1-64 bytes), OR
@@ -59,7 +61,8 @@ inline constexpr std::size_t kRbacAuditTargetMaxBytes = 256;
 /// followed by `...len=<full byte length>`. An id at or under the bound is therefore unchanged
 /// (`audit_token` and this function agree on it). The result is always valid UTF-8: a cut inside a
 /// multi-byte sequence is mapped to `_` by `log_token`. EXTEND this, never inline a second copy:
-/// every audit row of the A2 assign/unassign surface (REST and MCP, denied and success) uses it.
+/// every audit row of the A2 assign/unassign surface (REST and MCP, denied and success) uses it,
+/// and so do the account-to-person mapping's rows.
 [[nodiscard]] inline std::string rbac_audit_target(std::string_view principal_id) {
     if (principal_id.size() <= kRbacAuditTargetMaxBytes)
         return ::yuzu::log_token(principal_id);
