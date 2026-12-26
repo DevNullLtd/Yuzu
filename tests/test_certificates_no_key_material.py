@@ -1369,6 +1369,7 @@ OTHER_4096 = {
     "kInlineValueBytes": "bytes of an inline row value",
     "kMaxIdentityFieldBytes": "bytes of a place column",
     "kPemWindow": "base64 characters in one window of a PEM body hashed without being held",
+    "kLookupReadsPerSource": "reads one source gets in the lookup of a delete",
 }
 CAP_4096 = re.compile(r"\b(k[A-Za-z0-9_]+)\s*(?:=|\{)\s*4'?096\s*[;}]")
 
