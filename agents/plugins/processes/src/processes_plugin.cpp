@@ -648,6 +648,8 @@ yuzu::processes::ImageFact detail_row_image(std::uint32_t pid,
         return {};
     return {std::move(path), false};
 #elif defined(__APPLE__)
+    if (deadline <= std::chrono::steady_clock::now())
+        return {};
     yuzu::processes::ImageFact image{resolve_exe_path(pid, tally), false};
     const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
         deadline - std::chrono::steady_clock::now());
