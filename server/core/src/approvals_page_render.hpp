@@ -109,7 +109,8 @@ struct ApprovalRowView {
     /// Four-eyes P3: Approve (only) is withheld by the person mapping while Reject stays: "" (no
     /// hold), "unknown" (an excluded root's mapping could not be read: transient) or
     /// "undecidable" (a comparison no retry can decide: an ambiguous link, too many '#' splits, an
-    /// invalid name; the request can only be rejected). Emitted as `data-approve-hold`. Not set
+    /// invalid name; the request can only be rejected) or "undecidable_viewer" (the same, but only
+    /// the viewer's own account is undecidable, so another reviewer may approve). Emitted as `data-approve-hold`. Not set
     /// with `person_unknown` (that one withholds both verbs).
     std::string approve_hold;
     /// The viewing session lacks a permission this row's ticket needs of its approver beyond

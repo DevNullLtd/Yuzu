@@ -132,9 +132,8 @@ const std::vector<pg::PgMigration>& migrations() {
          "    n := CASE WHEN p = p_new THEN s_new END; "
          // The version is drawn UNDER THE ROW LOCK, never before it: in ON CONFLICT DO UPDATE the
          // SET expressions are evaluated after the conflicting row is locked (a writer that has to
-         // wait for the lock draws its number only once it holds it), so the order the versions
-         // are drawn in is the order the changes commit in, per principal, and a version never
-         // moves backwards. (The VALUES draw is used only when the row does not exist yet; a
+         // wait for the lock draws its number only once it holds it), so a stored version is
+         // never lower than an earlier committed one, per principal. (The VALUES draw is used only when the row does not exist yet; a
          // writer that then loses the insert race to another one takes the DO UPDATE arm and
          // draws again, leaving a harmless gap.) The value written is read back with RETURNING
          // and is the one the history row carries.
@@ -155,8 +154,10 @@ const std::vector<pg::PgMigration>& migrations() {
          // The statement trigger on TRUNCATE: every principal that ever had a link of that kind
          // gets a new link high-water (a TRUNCATE names no rows) and one 'truncate' history row
          // carrying the version that principal's row was given. Each row draws its own number in
-         // the SET, which runs after that row is locked (see the row trigger: the version is
-         // drawn under the row lock), and RETURNING feeds the history row in the same statement.
+         // the SET of this plain UPDATE, which is evaluated BEFORE the row lock wait; if a
+         // concurrent update of that row committed during the wait, Postgres re-evaluates the SET
+         // on the new row version and draws again. So the stored version is never lower than an
+         // earlier committed one. RETURNING feeds the history row in the same statement.
          "CREATE FUNCTION account_person_store.bump_truncated_links() RETURNS trigger "
          "LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$ "
          "BEGIN "
@@ -570,11 +571,11 @@ AccountPersonStore::AccountPersonStore(pg::PgPool& pool, AuditStore* audit)
             "cause. If it is a lock timeout, another transaction holds a lock on "
             "scim_store.identity_links or scim_store.saml_identity_links: let it finish and start "
             "the server again (nothing was half applied). If it says a recorded migration differs "
-            "from this build (a hash mismatch), the database was built by an earlier unreleased "
-            "build of this store and must be recreated, not migrated: see docs/user-manual/"
-            "upgrading.md, \"Behaviour change: a Postgres store refuses to open when its recorded "
-            "migration differs from this build\". Otherwise the scim_store schema must exist "
-            "first";
+            "from this build (a hash mismatch), a development or UAT database built by an earlier "
+            "unreleased build of this store must be recreated, not migrated; on a production "
+            "database, stop and change nothing: see docs/user-manual/upgrading.md, \"Behaviour "
+            "change: a Postgres store refuses to open when its recorded migration differs from "
+            "this build\". Otherwise the scim_store schema must exist first";
         spdlog::error("AccountPersonStore: {}", open_error_);
         return;
     }
@@ -864,17 +865,19 @@ AccountPersonStore::write_person(const std::string& principal,
             return std::unexpected(MappingWriteError::kAuditFailed);
         // Certain (nothing was changed) when no COMMIT was ever asked for; unknown otherwise.
         const bool outcome_unknown = asked_to_commit;
-        if (warn_throttle().should_warn("write"))
+        const std::string reason =
+            !error.empty()      ? error
+            : outcome_unknown   ? std::string("the COMMIT was not acknowledged")
+                                : std::string("no connection, or the transaction could not start");
+        // One throttle key per outcome: a "nothing was changed" line must not silence a later
+        // unknown-outcome one.
+        if (warn_throttle().should_warn(outcome_unknown ? "write_unknown" : "write_no_change"))
             spdlog::warn("AccountPersonStore: mapping write failed ({}); {} (repeats of this line "
                          "are logged at most once a minute)",
-                         error.empty() ? std::string(outcome_unknown
-                                                         ? "the COMMIT was not acknowledged"
-                                                         : "no connection")
-                                       : error,
-                         outcome_unknown ? "the outcome is unknown" : "nothing was changed");
+                         reason, outcome_unknown ? "the outcome is unknown" : "nothing was changed");
         else
-            spdlog::debug("AccountPersonStore: mapping write failed ({})",
-                          error.empty() ? std::string("no connection") : error);
+            spdlog::debug("AccountPersonStore: mapping write failed ({}); {}", reason,
+                          outcome_unknown ? "the outcome is unknown" : "nothing was changed");
         return std::unexpected(outcome_unknown ? MappingWriteError::kStoreUnavailable
                                                : MappingWriteError::kStoreUnavailableNoChange);
     }

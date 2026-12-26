@@ -396,8 +396,8 @@ TEST_CASE("human root routes: a reject on a decided mapping records no undecidab
     CHECK(fx.audit_details.back().find("person_mapping_undecidable") == std::string::npos);
 }
 
-TEST_CASE("human root routes: a permanently undecidable EXCLUDED root refuses the approve for good "
-          "and lets the reject through",
+TEST_CASE("human root routes: an undecidable reviewer on a ticket with excluded roots is refused "
+          "the approve and let through the reject",
           "[server][routes][approval_routes][pg][account_person]") {
     Fx fx;
     make_ambiguous(fx);
@@ -406,12 +406,40 @@ TEST_CASE("human root routes: a permanently undecidable EXCLUDED root refuses th
     auto a = fx.decide("approve", id, session_of(kAmbiguousPrincipal, "oidc"));
     REQUIRE(a);
     CHECK(a->status == 409);
-    CHECK(error_of(a) == kPersonMappingUndecidableMessage);
+    // Only the REVIEWER is undecidable here (submitter and excluded root are clean).
+    CHECK(error_of(a) == kReviewerPersonUndecidableMessage);
     CHECK(fx.status_of(id) == "pending");
     // The submitter comparison is undecidable too, so a reject carries the note.
     auto r = fx.decide("reject", id, session_of(kAmbiguousPrincipal, "oidc"));
     REQUIRE(r);
     CHECK(r->status == 200);
+}
+
+TEST_CASE("human root routes: an undecidable REVIEWER is told so, and another reviewer can "
+          "approve",
+          "[server][routes][approval_routes][pg][account_person]") {
+    Fx fx;
+    make_ambiguous(fx);
+    const auto id = fx.submit("ivan");
+    auto a = fx.decide("approve", id, session_of(kAmbiguousPrincipal, "oidc"));
+    REQUIRE(a);
+    CHECK(a->status == 409);
+    CHECK(error_of(a) == kReviewerPersonUndecidableMessage);
+    const auto body = nlohmann::json::parse(a->body, nullptr, false);
+    REQUIRE(body.is_object());
+    CHECK(body["error"]["retry_after_ms"].is_null());
+    const auto remediation = body["error"]["remediation"].get<std::string>();
+    CHECK(remediation.find("another reviewer whose account resolves may approve") !=
+          std::string::npos);
+    CHECK(remediation.find("rejecting is also possible") != std::string::npos);
+    CHECK(remediation.find("Repairing an ambiguous account link") != std::string::npos);
+    CHECK(remediation.find("Reject the request") == std::string::npos);
+    CHECK(fx.status_of(id) == "pending");
+    CHECK(fx.audit_details.back() == "person_mapping_undecidable");
+    auto second = fx.decide("approve", id, session_of("kim", "local"));
+    REQUIRE(second);
+    CHECK(second->status == 200);
+    CHECK(fx.status_of(id) == "approved");
 }
 
 TEST_CASE("human root routes: an unreadable mapping stays retryable for both verbs, and a "

@@ -18,6 +18,7 @@
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
 #include "../test_helpers.hpp"
+#include "test_joining_thread.hpp"
 
 #include "yuzu/server/scim_store.hpp"
 
@@ -221,11 +222,29 @@ TEST_CASE("human_root: match_review_roots carries the undecidable answer and its
     CHECK(m.submitter == RootMatch::kUndecidable);
     CHECK(m.submitter_cause == UnresolvedCause::kAmbiguousLink);
     CHECK(m.excluded == RootMatch::kDifferent);
+    CHECK(m.undecidable_side == UndecidableSide::kSubmitter);
+    CHECK(m.side_cause == UnresolvedCause::kAmbiguousLink);
 
     m = match_review_roots({reviewer, other, excluded_unread, excluded_bad}, 4);
     CHECK(m.submitter == RootMatch::kDifferent);
     CHECK(m.excluded == RootMatch::kUndecidable);
     CHECK(m.excluded_cause == UnresolvedCause::kTooManySplits);
+    CHECK(m.undecidable_side == UndecidableSide::kExcluded);
+    CHECK(m.side_cause == UnresolvedCause::kTooManySplits);
+
+    // The reviewer side only when the reviewer is the ONLY permanently unresolved root.
+    const auto bad_reviewer = unresolved_with("kim", UnresolvedCause::kAmbiguousLink);
+    m = match_review_roots({bad_reviewer, other, excluded_unread}, 3);
+    CHECK(m.undecidable_side == UndecidableSide::kReviewer);
+    CHECK(m.side_cause == UnresolvedCause::kAmbiguousLink);
+    // Both sides: the request side wins, with its own cause.
+    m = match_review_roots({bad_reviewer, excluded_bad, other}, 3);
+    CHECK(m.undecidable_side == UndecidableSide::kSubmitter);
+    CHECK(m.side_cause == UnresolvedCause::kTooManySplits);
+    // Within the request side a name no link edit can fix wins over an ambiguous link.
+    m = match_review_roots({reviewer, submitter_bad, excluded_bad}, 3);
+    CHECK(m.undecidable_side == UndecidableSide::kExcluded);
+    CHECK(m.side_cause == UnresolvedCause::kTooManySplits);
 
     // A transient excluded root alone stays a transient unknown.
     m = match_review_roots({reviewer, other, excluded_unread}, 3);
@@ -589,13 +608,17 @@ TEST_CASE("account_person: the connection-taking read runs on a size-1 pool and 
     AccountPersonStore writer_store(other, &fx.audit);
     REQUIRE(writer_store.is_open());
 
-    std::thread writer;
+    // Declared after everything the writer captures, so it is destroyed (joined) before them. A
+    // failed assertion inside the transaction unwinds through with_txn_for first, which rolls
+    // the transaction back and frees the row lock the writer waits on; the wait is also bounded
+    // by the pool's lock_timeout.
+    yuzu::test::JoiningThread writer;
     bool writer_was_waiting = false;
     const bool ok = fx.pool.with_txn_for(5s, [&](PGconn* c) {
         auto r = fx.store->read_versions_in_txn(c, names);
         REQUIRE(r.has_value());
         roots = *r;
-        writer = std::thread([&] {
+        writer = yuzu::test::JoiningThread([&] {
             auto w = writer_store.set_person("alice", "p2", admin_template());
             writer_before_release = !released.load();
             writer_done = w.has_value();
@@ -905,6 +928,31 @@ TEST_CASE("account_person: the boot check refuses a link trigger that is not ENA
     }
 }
 
+TEST_CASE("account_person: the documented repair SQL clears an ambiguous link and is recorded",
+          "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx(db.dsn());
+    const std::string a = fx.scim_id("fix-a");
+    const std::string b = fx.scim_id("fix-b");
+    REQUIRE(fx.scim.upsert_link("a", "b#c", a));
+    REQUIRE(fx.scim.upsert_link("a#b", "c", b));
+    const auto before = fx.root("oidc:a#b#c");
+    REQUIRE(before.cause == UnresolvedCause::kAmbiguousLink);
+    // The two statements of docs/user-manual/server-admin.md, "Repairing an ambiguous account
+    // link".
+    CHECK(scalar(fx.pool, "SELECT count(*) FROM scim_store.identity_links "
+                          "WHERE 'oidc:' || iss || '#' || sub = 'oidc:a#b#c'") == "2");
+    exec(fx.pool, "SELECT iss, sub, scim_id, to_timestamp(linked_at) AS linked "
+                  "FROM scim_store.identity_links WHERE 'oidc:' || iss || '#' || sub = 'oidc:a#b#c'");
+    exec(fx.pool, "DELETE FROM scim_store.identity_links WHERE iss = 'a#b' AND sub = 'c'");
+    const auto after = fx.root("oidc:a#b#c");
+    CHECK(after.kind == HumanRootKind::kPerson);
+    CHECK(after.person_id == scim_person_id(a));
+    CHECK(after.version > before.version);
+    CHECK(scalar(fx.pool, "SELECT op FROM account_person_store.link_change_history "
+                          "WHERE principal = 'oidc:a#b#c' ORDER BY id DESC LIMIT 1") == "delete");
+}
+
 TEST_CASE("account_person: an ambiguous name or an invalid name is permanent, a failed read is not",
           "[account_person][pg]") {
     YUZU_REQUIRE_PG_DB(db);
@@ -1062,6 +1110,10 @@ struct RaceResult {
 RaceResult race_with_lock_holder(Fx& fx, const std::string& principal,
                                  const std::function<bool()>& blocked_writer) {
     RaceResult out;
+    // Declared before the holder lease: on a failed assertion the lease is destroyed first (the
+    // pool rolls the transaction back, freeing the lock), then the writer is joined. The
+    // writer's lock wait is also bounded by the pool's lock_timeout.
+    yuzu::test::JoiningThread writer;
     auto holder = fx.pool.acquire();
     REQUIRE(holder);
     const auto sql = [&](const std::string& s) {
@@ -1073,7 +1125,7 @@ RaceResult race_with_lock_holder(Fx& fx, const std::string& principal,
     sql("BEGIN");
     sql("SELECT 1 FROM account_person_store.principal_version WHERE principal = '" + principal +
         "' FOR UPDATE");
-    std::thread writer([&] { out.link_write_ok = blocked_writer(); });
+    writer = yuzu::test::JoiningThread([&] { out.link_write_ok = blocked_writer(); });
     bool waiting = false;
     for (int i = 0; i < 100 && !waiting; ++i) {
         waiting = std::stoi(scalar(fx.pool,

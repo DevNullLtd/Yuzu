@@ -458,6 +458,8 @@ struct IntegrityFault {
     bool mapping_unreadable{false};
     /// With `undecidable` only: the closed cause token (`unresolved_cause_name`).
     std::string mapping_cause{};
+    /// With `undecidable` only: which side cannot be decided.
+    UndecidableSide mapping_side{UndecidableSide::kNone};
 };
 // The request half of the integrity check, shared by redemption (digest only) and
 // approve() (digest AND readability, so a reviewer is never asked to approve a request
@@ -503,12 +505,12 @@ std::optional<IntegrityFault> approval_integrity_fault(const Approval& a,
     // A comparison no retry can decide (an ambiguous link, too many '#' splits, an invalid name)
     // is refused for good, ahead of a transient answer: it is never reported as retryable.
     if (match.submitter == RootMatch::kUndecidable || match.excluded == RootMatch::kUndecidable) {
-        const auto cause = match.submitter == RootMatch::kUndecidable ? match.submitter_cause
-                                                                      : match.excluded_cause;
+        const auto cause = match.side_cause;
         IntegrityFault fault{std::string("person mapping can never be decided (") +
                                  std::string(unresolved_cause_name(cause)) + ")",
                              /*unevaluated=*/false, /*undecidable=*/true};
         fault.mapping_cause = std::string(unresolved_cause_name(cause));
+        fault.mapping_side = match.undecidable_side;
         return fault;
     }
     // A mapping that could not be read decided nothing: refused as a store error, like a
@@ -1492,6 +1494,7 @@ ApprovalManager::consume_core(PGconn* held, const std::string& id, const std::st
             ConsumeError refusal{ConsumeFailure::kMappingUndecidable,
                                  kPersonMappingUndecidableMessage};
             refusal.mapping_cause = fault->mapping_cause;
+            refusal.mapping_side = fault->mapping_side;
             return refusal;
         }
         if (fault->mapping_unreadable)
@@ -2116,9 +2119,7 @@ std::expected<void, std::string> ApprovalManager::set_review_status(const std::s
     };
     if (approving && (match.submitter == RootMatch::kUndecidable ||
                       match.excluded == RootMatch::kUndecidable)) {
-        const auto cause_name = unresolved_cause_name(match.submitter == RootMatch::kUndecidable
-                                                          ? match.submitter_cause
-                                                          : match.excluded_cause);
+        const auto cause_name = unresolved_cause_name(match.side_cause);
         if (warn_now("approve_undecidable"))
             spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} can never "
                          "be decided ({}); refusing the approval",
@@ -2130,9 +2131,13 @@ std::expected<void, std::string> ApprovalManager::set_review_status(const std::s
         count_person_mapping_refusal("approve", "undecidable");
         // The cause rides back to the caller so it can word its remediation for the right cause
         // (a name no link edit can fix is not told to edit links); the ticket is unchanged.
-        if (note != nullptr)
+        if (note != nullptr) {
             note->undecidable_cause = std::string(cause_name);
-        return std::unexpected(std::string{kPersonMappingUndecidableMessage});
+            note->undecidable_side = match.undecidable_side;
+        }
+        return std::unexpected(std::string{match.undecidable_side == UndecidableSide::kReviewer
+                                               ? kReviewerPersonUndecidableMessage
+                                               : kPersonMappingUndecidableMessage});
     }
     std::string undecidable_cause;
     if (match.submitter == RootMatch::kUndecidable) {

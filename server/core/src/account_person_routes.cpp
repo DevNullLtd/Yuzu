@@ -83,8 +83,8 @@ void write_error(httplib::Response& res, MappingWriteError e) {
                    "fix the parameter person_id");
         return;
     case MappingWriteError::kStoreUnavailable:
-        // The store cannot tell a failure before the COMMIT from a COMMIT whose answer was lost
-        // after it took effect, so the outcome is unknown, never "nothing was changed".
+        // A COMMIT was asked for and its answer was not a success (lost or refused), so it may
+        // have taken effect: the outcome is unknown, never "nothing was changed".
         rest_error(res, 503,
                    "the person mapping store was unavailable; the change may or may not have "
                    "been applied",

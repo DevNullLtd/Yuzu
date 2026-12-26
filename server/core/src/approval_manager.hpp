@@ -366,6 +366,11 @@ inline constexpr const char* kPersonMappingUnreadableMessage =
 inline constexpr const char* kPersonMappingUndecidableMessage =
     "the person mapping behind this approval can never be decided, so it cannot be approved; "
     "reject the request";
+/// The same refusal when the reviewer is the only root that cannot be decided
+/// (`UndecidableSide::kReviewer`): another reviewer may still approve.
+inline constexpr const char* kReviewerPersonUndecidableMessage =
+    "the reviewer's own account cannot be resolved to a person, so this reviewer cannot approve; "
+    "another reviewer whose account resolves may approve, or the request can be rejected";
 inline constexpr const char* kBoundRequestUnreadableMessage =
     "this request's frozen content could not be read or verified; it cannot be approved";
 inline constexpr const char* kBoundRequestRequiredMessage =
@@ -379,6 +384,8 @@ inline constexpr const char* kBoundRequestRequiredMessage =
 /// decision made on a decided mapping adds nothing.
 struct ReviewDecisionNote {
     std::string undecidable_cause;
+    /// With a refused APPROVE only: which side cannot be decided (`UndecidableSide`).
+    UndecidableSide undecidable_side{UndecidableSide::kNone};
 };
 
 struct ApprovalQuery {
@@ -597,6 +604,8 @@ struct ConsumeError {
     /// With `kMappingUndecidable` only: the closed cause token (`unresolved_cause_name`), so a
     /// surface can tell a link an administrator can correct from a name no edit fixes.
     std::string mapping_cause{};
+    /// With `kMappingUndecidable` only: which side cannot be decided.
+    UndecidableSide mapping_side{UndecidableSide::kNone};
 };
 
 /// One `kPrecondition` denial, handed to the observer installed with

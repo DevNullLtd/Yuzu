@@ -27,15 +27,15 @@
 ///     read from the `account_person.set` and `account_person.cleared` audit rows, whose detail
 ///     records the person and the previous one.
 ///   - `mapping_version_seq`: the ONE sequence every version is drawn from (never reused, no
-///     cycle), so any effective change strictly raises the effective version. THE RULE: a version
-///     is drawn only while the principal's `principal_version` row is locked (the link trigger
-///     draws it in the `SET` of its `ON CONFLICT DO UPDATE`, which runs after the row lock; the
-///     hand-set writer draws it in an UPDATE after `SELECT ... FOR UPDATE`), never before the
-///     lock wait. So per principal the order versions are drawn in is the order the changes
-///     commit in, and a version never moves backwards. A number drawn before a wait would let a
-///     writer that waited behind a later-drawn, earlier-committed change overwrite it with a
-///     LOWER one, and a reader that had seen the higher one would then see no change. (Across
-///     DIFFERENT principals the order of versions carries no meaning.)
+///     cycle), so any effective change strictly raises the effective version. THE RULE: a stored
+///     version is never lower than an earlier committed one for the same principal. The link
+///     trigger draws in the `SET` of its `ON CONFLICT DO UPDATE`, which runs after the row lock,
+///     and the hand-set writer draws in an UPDATE after `SELECT ... FOR UPDATE`. The TRUNCATE
+///     trigger's plain UPDATE draws BEFORE the row lock wait and draws again if a concurrent
+///     update of that row committed during the wait. A number drawn before a wait and not redrawn
+///     would let a writer that waited behind a later-drawn, earlier-committed change overwrite it
+///     with a LOWER one, and a reader that had seen the higher one would then see no change.
+///     (Across DIFFERENT principals the order of versions carries no meaning.)
 ///   - the link triggers: migration v1 creates the trigger functions and attaches them to
 ///     `scim_store.identity_links` and `scim_store.saml_identity_links` (owner ruling
 ///     2026-12-25: this store owns them; the SCIM store's code and migrations are unchanged), and

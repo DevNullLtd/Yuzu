@@ -620,9 +620,10 @@ TEST_CASE("account person MCP twins: redeeming an approval whose person mapping 
     CHECK(refused["error"]["data"]["retry_after_ms"].is_null());
     const auto remediation = refused["error"]["data"]["remediation"].get<std::string>();
     CHECK(remediation.find("NOT consumed") != std::string::npos);
-    CHECK(remediation.find("Do not submit a new request until that is corrected") !=
-          std::string::npos);
+    // The APPROVER's account is the undecidable side here, so the requester is not blamed.
+    CHECK(remediation.find("have another reviewer approve it") != std::string::npos);
     CHECK(remediation.find("correct the account links") != std::string::npos);
+    CHECK(remediation.find("Do not submit") == std::string::npos);
     untouched();
 
     // A name is the cause: no link edit fixes it, so the text must not send anyone to one.
@@ -639,8 +640,8 @@ TEST_CASE("account person MCP twins: redeeming an approval whose person mapping 
     INFO(by_name.dump());
     CHECK(error_code_of(by_name) == mcp::kPermissionDenied);
     const auto name_remediation = by_name["error"]["data"]["remediation"].get<std::string>();
-    CHECK(name_remediation.find("no account link edit changes that") != std::string::npos);
-    CHECK(name_remediation.find("correct the account links") == std::string::npos);
+    CHECK(name_remediation.find("have another reviewer approve it") != std::string::npos);
+    CHECK(name_remediation.find("account link") == std::string::npos);
     fx.h.appr->set_human_root_resolver(nullptr);
 }
 

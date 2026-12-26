@@ -113,13 +113,15 @@ bool viewer_person_unknown(const ReviewRootMatch& m) { return m.submitter == Roo
 /// Why the person mapping withholds Approve while Reject stays (four-eyes P3), in the store's own
 /// order (a permanent answer ahead of a transient one): kUndecidable when the submitter or an
 /// excluded-root comparison can never be decided (the store refuses the approval for good and
-/// lets a reject through), kUnknown when an excluded root's mapping could not be read for now.
+/// lets a reject through; kUndecidableViewer when the viewer's own account is the only side that
+/// cannot be decided, so another reviewer may approve), kUnknown when an excluded root's mapping could not be read for now.
 /// An UNREADABLE roots list names nobody and is covered by `state_unapprovable`.
-enum class ApproveHold { kNone, kUnknown, kUndecidable };
+enum class ApproveHold { kNone, kUnknown, kUndecidable, kUndecidableViewer };
 ApproveHold viewer_approve_hold(const Approval& a, const ReviewRootMatch& m) {
     if (m.submitter == RootMatch::kUndecidable ||
         (!a.excluded_roots_unreadable && m.excluded == RootMatch::kUndecidable))
-        return ApproveHold::kUndecidable;
+        return m.undecidable_side == UndecidableSide::kReviewer ? ApproveHold::kUndecidableViewer
+                                                                : ApproveHold::kUndecidable;
     if (!a.excluded_roots_unreadable && m.excluded == RootMatch::kUnknown)
         return ApproveHold::kUnknown;
     return ApproveHold::kNone;
@@ -131,6 +133,9 @@ constexpr const char* kApproveHoldUnknownHint =
 constexpr const char* kApproveHoldUndecidableHint =
     "The person mapping behind this request can never be decided, so it cannot be approved. "
     "You can still reject it.";
+constexpr const char* kApproveHoldUndecidableViewerHint =
+    "Your account cannot be resolved to a person, so you cannot approve this request. Another "
+    "reviewer whose account resolves may approve it. You can still reject it.";
 
 /// The stored state of `a` is one `approve()` would refuse whoever asks (#6062): the frozen
 /// request cannot be read, bounded or verified against its digest, or the excluded roots
@@ -326,9 +331,11 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                         row.person_unknown = !row.mine && viewer_person_unknown(match);
                         if (!row.mine && !row.person_unknown) {
                             const auto hold = viewer_approve_hold(a, match);
-                            row.approve_hold = hold == ApproveHold::kUndecidable ? "undecidable"
-                                               : hold == ApproveHold::kUnknown   ? "unknown"
-                                                                                 : "";
+                            row.approve_hold =
+                                hold == ApproveHold::kUndecidable         ? "undecidable"
+                                : hold == ApproveHold::kUndecidableViewer ? "undecidable_viewer"
+                                : hold == ApproveHold::kUnknown           ? "unknown"
+                                                                          : "";
                         }
                     }
                     view.rows.push_back(std::move(row));
@@ -413,6 +420,8 @@ void register_approvals_fragment_routes(HttpRouteSink& sink, Deps deps) {
                                 html += std::string("<span class=\"hint\">") +
                                         (hold == ApproveHold::kUndecidable
                                              ? kApproveHoldUndecidableHint
+                                         : hold == ApproveHold::kUndecidableViewer
+                                             ? kApproveHoldUndecidableViewerHint
                                              : kApproveHoldUnknownHint) +
                                         "</span> ";
                             // A scope clipped to kScopeAttrBytes cannot be read in full

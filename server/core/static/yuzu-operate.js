@@ -224,8 +224,10 @@
       // The person mapping could not be read: the server refuses a review, so no verb is offered.
       var personUnknown = d.personUnknown === '1';
       // The person mapping withholds Approve only, Reject stays: 'unknown' (an excluded root's
-      // mapping could not be read, try again) or 'undecidable' (the mapping can never be decided).
-      var approveHold = d.approveHold === 'unknown' || d.approveHold === 'undecidable' ? d.approveHold : '';
+      // mapping could not be read, try again), 'undecidable' (the mapping can never be decided) or
+      // 'undecidable_viewer' (only the viewer's own account cannot be decided).
+      var approveHold = d.approveHold === 'unknown' || d.approveHold === 'undecidable' ||
+        d.approveHold === 'undecidable_viewer' ? d.approveHold : '';
       var list = $('.ops-list', host);
       var canDecide = !!list && list.getAttribute('data-can-decide') === '1';
       // A row whose ticket needs a permission the viewer lacks carries data-can-decide="0".
@@ -238,6 +240,9 @@
       holdEl.textContent = approveHold === 'undecidable' ?
         'The person mapping behind this request can never be decided, so it cannot be approved. ' +
         'You can still reject it.' :
+        approveHold === 'undecidable_viewer' ?
+        'Your account cannot be resolved to a person, so you cannot approve this request. ' +
+        'Another reviewer whose account resolves may approve it. You can still reject it.' :
         approveHold === 'unknown' ?
         'The person mapping of this request\'s excluded reviewers could not be read, so Approve is ' +
         'unavailable for now. Try again shortly. You can still reject it.' : '';

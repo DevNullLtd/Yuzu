@@ -1571,4 +1571,16 @@ TEST_CASE("approvals_fragment_routes: the page and the tab follow the person map
         CHECK(tab->body.find("can never be decided") != std::string::npos);
         CHECK(tab->body.find("/reject\"") != std::string::npos);
     }
+    SECTION("a viewer whose own account can never be decided is told another reviewer may") {
+        h.auth_username = "oidc:" + std::string(3000, 'q') + "#s";
+        auto page = h.sink.Get("/fragments/approvals?view=page");
+        REQUIRE(page);
+        CHECK(page->body.find("data-approve-hold=\"undecidable_viewer\"") != std::string::npos);
+        auto tab = h.sink.Get("/fragments/approvals");
+        REQUIRE(tab);
+        CHECK(tab->body.find("Another reviewer whose account resolves may approve it") !=
+              std::string::npos);
+        CHECK(tab->body.find("/approve\"") == std::string::npos);
+        CHECK(tab->body.find("/reject\"") != std::string::npos);
+    }
 }

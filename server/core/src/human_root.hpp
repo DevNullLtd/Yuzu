@@ -67,10 +67,11 @@
 /// THE VERSION. `version` is the effective mapping version: the greatest high-water value among
 /// the sources the resolver consulted for this principal (account_person_store.hpp). Every
 /// effective change takes a fresh value from one sequence, so any change raises it. 0 means no
-/// source has ever recorded anything for this principal. A version is drawn only while the
-/// principal's mapping row is locked (account_person_store.hpp), so per principal the version
-/// order is the commit order and a version never moves backwards. `changed_at_ms` is the
-/// database clock of that greatest value (0 when `version` is 0).
+/// source has ever recorded anything for this principal. A stored version is never lower than
+/// an earlier committed one for the same principal (account_person_store.hpp): the link
+/// trigger's ON CONFLICT arm and the hand-set writer draw after the row lock; the TRUNCATE
+/// UPDATE draws before the lock wait and redraws if a concurrent update committed.
+/// `changed_at_ms` is the database clock of that greatest value (0 when `version` is 0).
 ///
 /// Pure decision code: no I/O here. The resolver that reads the database is
 /// `AccountPersonStore` (account_person_store.hpp).
@@ -285,6 +286,13 @@ enum class RootMatch : std::uint8_t {
     kUndecidable,
 };
 
+/// Which side of a review is the undecidable one (`match_review_roots`). The request side
+/// (submitter, excluded) wins over the reviewer: kReviewer is reported only when the reviewer is
+/// the ONLY permanently unresolved root, because only then can another reviewer approve. When the
+/// request side is unresolved for more than one root, a cause no link edit can fix (a name) wins
+/// over an ambiguous link, so a repair is never suggested when it could not help.
+enum class UndecidableSide : std::uint8_t { kNone, kReviewer, kSubmitter, kExcluded };
+
 /// The permanent cause that makes the comparison of `a` and `b` undecidable, or kNone when there
 /// is none (the sides are decidable, or only transiently unresolved). `a`'s cause comes first.
 [[nodiscard]] inline UnresolvedCause permanent_cause(const HumanRoot& a, const HumanRoot& b) noexcept {
@@ -432,6 +440,10 @@ struct ReviewRootMatch {
     RootMatch excluded{RootMatch::kUnknown};  ///< is the reviewer one of the excluded roots
     UnresolvedCause submitter_cause{UnresolvedCause::kNone};
     UnresolvedCause excluded_cause{UnresolvedCause::kNone};
+    /// Set only when `submitter` or `excluded` is kUndecidable; `side_cause` is that side's own
+    /// cause (see `UndecidableSide`).
+    UndecidableSide undecidable_side{UndecidableSide::kNone};
+    UnresolvedCause side_cause{UnresolvedCause::kNone};
 };
 
 /// Decides both questions from roots resolved in `review_names` order, so the approve path, the
@@ -456,6 +468,25 @@ struct ReviewRootMatch {
             out.excluded_cause = UnresolvedCause::kNone;
             break;
         }
+    }
+    if (out.submitter != RootMatch::kUndecidable && out.excluded != RootMatch::kUndecidable)
+        return out;
+    for (std::size_t i = 1; i < roots.size(); ++i) {
+        const auto& r = roots[i];
+        if (r.principal == roots[0].principal || r.kind != HumanRootKind::kUnresolved ||
+            !unresolved_cause_is_permanent(r.cause))
+            continue;
+        const bool unfixable = r.cause != UnresolvedCause::kAmbiguousLink;
+        if (out.undecidable_side == UndecidableSide::kNone || unfixable) {
+            out.undecidable_side = i == 1 ? UndecidableSide::kSubmitter : UndecidableSide::kExcluded;
+            out.side_cause = r.cause;
+        }
+        if (unfixable)
+            break;
+    }
+    if (out.undecidable_side == UndecidableSide::kNone) {
+        out.undecidable_side = UndecidableSide::kReviewer;
+        out.side_cause = roots[0].cause;
     }
     return out;
 }

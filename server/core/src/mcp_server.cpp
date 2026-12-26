@@ -5760,10 +5760,12 @@ static const ToolDef kTools[] = {
      "person exists beside a SCIM link that names a different person (both persons count in the "
      "comparison). Two accounts are one human when any person id of one equals any person id of the "
      "other; ids are compared byte for byte, so Alice and alice are different persons. kind unresolved "
-     "means that account's link data is ambiguous or cannot be resolved: approving a request that "
-     "involves it is refused for good (REST answers 409; redeeming an approved ticket is refused as "
-     "undecidable) while rejecting still works, until an administrator corrects the links (this tool "
-     "cannot). Empty or partial results: an account that is not listed has no person on record and "
+     "means that account's link data is ambiguous or its name cannot be resolved: that account cannot "
+     "approve, and a request with it as submitter or excluded reviewer cannot be approved (REST "
+     "answers 409; redeeming an approved ticket is refused as undecidable) while rejecting still "
+     "works. An ambiguous link clears when the conflicting link row is removed (this tool cannot; "
+     "see docs/user-manual/server-admin.md, \"Repairing an ambiguous account link\"); a name that "
+     "cannot be resolved never clears. Empty or partial results: an account that is not listed has no person on record and "
      "compares by its account name, but only when truncated is false; when truncated is true the list "
      "stopped at limit, neither this tool nor the REST route pages past 1000 principals, so an account "
      "missing from it proves nothing. The data is read in one consistent transaction when the call "
@@ -5792,9 +5794,10 @@ static const ToolDef kTools[] = {
      "version, no audit row); root is the principal's displayed person after the call. The change and "
      "its account_person.set audit row commit in one transaction. Errors: invalid_principal and "
      "invalid_person (-32602) are terminal, fix the parameter; a refused audit row (nothing was "
-     "changed) and a store fault are retryable (retry_after_ms 5000). After a store fault the change "
-     "may or may not have been applied: read list_account_persons to confirm before repeating; "
-     "repeating a call that already landed changes nothing. At the supervised tier the approval ticket "
+     "changed) and a store fault are retryable (retry_after_ms 5000). A store fault says which case "
+     "it is: nothing was changed (no commit was asked for; repeat the call), or the change may or "
+     "may not have been applied (read list_account_persons to confirm before repeating); repeating "
+     "a call that already landed changes nothing. At the supervised tier the approval ticket "
      "is spent before this tool runs and is not restored when the call then fails, so every retry "
      "needs a new approval. Administrator only in both RBAC states (a durable Administrator role; not "
      "grantable); needs an MCP-tier token (supervised tier: approval-gated). Mirrors PUT "
@@ -5812,8 +5815,9 @@ static const ToolDef kTools[] = {
      "the principal's displayed person after the call. The change and its account_person.cleared audit "
      "row commit in one transaction. Errors: invalid_principal (-32602) is terminal, fix the "
      "parameter; a refused audit row (nothing was changed) and a store fault are retryable "
-     "(retry_after_ms 5000). After a store fault the change may or may not have been applied: read "
-     "list_account_persons to confirm before repeating; repeating a call that already landed changes "
+     "(retry_after_ms 5000). A store fault says which case it is: nothing was changed (no commit was "
+     "asked for; repeat the call), or the change may or may not have been applied (read "
+     "list_account_persons to confirm before repeating); repeating a call that already landed changes "
      "nothing. At the supervised tier the approval ticket is spent before this tool runs and is not "
      "restored when the call then fails, so every retry needs a new approval. Administrator only in "
      "both RBAC states (a durable Administrator role; not grantable); needs an MCP-tier token "
@@ -13377,30 +13381,47 @@ McpServer::HandlerFn McpServer::build_handler(
                         // '#' splits, an invalid name), so the redemption integrity re-check can
                         // never answer. Unlike kStoreError this is PERMANENT: no retry_after_ms
                         // (the envelope carries null), and the text says so. The ticket is
-                        // untouched; nothing here names whose mapping it is.
+                        // untouched. The text says only whether the APPROVER's side or the
+                        // request's side is the undecidable one, never which account.
                         if (kind == ConsumeFailure::kMappingUndecidable) {
                             // Only an ambiguous link is something an account link edit can
                             // correct; for every other cause the account name is the problem.
                             const bool ambiguous =
                                 consumed.error().mapping_cause == "ambiguous_link";
+                            std::string remediation;
+                            if (consumed.error().mapping_side ==
+                                yuzu::server::UndecidableSide::kReviewer) {
+                                remediation =
+                                    "this will NOT clear on retry and the approval was NOT "
+                                    "consumed. It was granted by an account whose person mapping "
+                                    "can no longer be decided. Request a new approval (call again "
+                                    "without approval_id) and have another reviewer approve it";
+                                if (ambiguous)
+                                    remediation +=
+                                        ", or ask an administrator to correct the account links "
+                                        "(docs/user-manual/server-admin.md, \"Repairing an "
+                                        "ambiguous account link\")";
+                            } else if (ambiguous) {
+                                remediation =
+                                    "this will NOT clear on retry and the approval was NOT "
+                                    "consumed. An account link behind it is ambiguous: ask an "
+                                    "administrator to correct the account links "
+                                    "(docs/user-manual/server-admin.md, \"Repairing an ambiguous "
+                                    "account link\"; list_account_persons shows the affected "
+                                    "account). Do not submit a new request until that is corrected";
+                            } else {
+                                remediation =
+                                    "this will NOT clear on retry and the approval was NOT "
+                                    "consumed. An account name behind it cannot be resolved to a "
+                                    "person, and no account link edit changes that. Do not submit "
+                                    "the same request again: a request from a principal whose own "
+                                    "account name cannot be resolved can never be approved";
+                            }
                             res.set_content(
                                 a4_error(kPermissionDenied, // retry-hint-exempt: permanent, the mapping can never be decided
                                          "approval cannot be redeemed: the person mapping behind "
                                          "it can never be decided",
-                                         ambiguous
-                                             ? "this will NOT clear on retry and the approval was "
-                                               "NOT consumed. An account link behind it is "
-                                               "ambiguous: ask an administrator to correct the "
-                                               "account links (list_account_persons shows them). "
-                                               "Do not submit a new request until that is "
-                                               "corrected"
-                                             : "this will NOT clear on retry and the approval was "
-                                               "NOT consumed. An account name behind it cannot be "
-                                               "resolved to a person, and no account link edit "
-                                               "changes that. Do not submit the same request "
-                                               "again: a request from a principal whose own "
-                                               "account name cannot be resolved can never be "
-                                               "approved"),
+                                         remediation),
                                 "application/json");
                             return;
                         }

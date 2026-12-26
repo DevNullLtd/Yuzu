@@ -228,6 +228,8 @@ TEST_CASE("operate pages: Approvals copy is exact and claims no second person",
     // Four-eyes P3: a mapping that withholds Approve alone (an excluded root's mapping unread, or
     // a comparison no retry can decide) keeps Reject and says why, from its own data attribute.
     CHECK(has(js, "d.approveHold === 'unknown' || d.approveHold === 'undecidable'"));
+    CHECK(has(js, "d.approveHold === 'undecidable_viewer'"));
+    CHECK(has(js, "Another reviewer whose account resolves may approve it."));
     CHECK(has(js, "field(detail, 'approve-hold')"));
     CHECK(has(js, "!personUnknown && !excluded && approveHold"));
     CHECK(has(body, "data-f=\"approve-hold\""));
