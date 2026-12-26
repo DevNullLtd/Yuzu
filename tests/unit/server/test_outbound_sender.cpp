@@ -8,6 +8,7 @@
 
 #include "outbound_pack.hpp"
 #include "outbound_render.hpp"
+#include "outbound_replay_preview.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <spdlog/sinks/ostream_sink.h>
@@ -627,6 +628,78 @@ TEST_CASE("sender: every send-time refusal and hold, in order, with no send and 
         CHECK(rig.rows[0].result == (row.hold ? "held" : "denied"));
         CHECK(rig.backend.marked.size() == (row.hold ? 0U : 1U));
     }
+}
+
+TEST_CASE("sender and preview: each refusal of the preview is the refusal the sender gives for the "
+          "same row, connection and catalogue, and a good row passes both",
+          "[outbound_sender][outbound_preview_parity]") {
+    // One row, one connection and one catalogue go to the preview and to the sender. For each
+    // check that both have, the refusal is the same one, by name. A check added to one and not to
+    // the other, or reordered, fails here.
+    struct Row {
+        const char* name;
+        std::function<void(Rig&)> arrange;
+        std::optional<SendRefusal> refusal; ///< empty: both accept
+    };
+    const std::vector<Row> rows{
+        {"a good row", [](Rig&) {}, std::nullopt},
+        {"connection removed",
+         [](Rig& r) { r.backend.conn = std::unexpected(ConnectionError::NotFound); },
+         SendRefusal::ConnectionRemoved},
+        {"definition not allowed",
+         [](Rig& r) {
+             r.backend.conn->spec.allowed = {{"example_api", "ping"}};
+         },
+         SendRefusal::DefinitionNotAllowed},
+        {"definition no longer shipped",
+         [](Rig& r) {
+             r.backend.queue[0].definition_id = "gone";
+             r.backend.conn->spec.allowed.push_back({"example_api", "gone"});
+         },
+         SendRefusal::DefinitionNotShipped},
+        {"pack digest changed",
+         [](Rig& r) { r.backend.queue[0].pack_digest_hex = std::string(64, '0'); },
+         SendRefusal::PackChanged},
+        {"connection fails the write-time rules",
+         [](Rig& r) { r.backend.conn->spec.host = "10.0.0.1"; }, SendRefusal::ConnectionInvalid},
+        {"variables that do not decode",
+         [](Rig& r) { r.backend.queue[0].variables = std::string{}; }, SendRefusal::RenderFault},
+    };
+    for (const auto& row : rows) {
+        INFO(row.name);
+        Rig rig;
+        row.arrange(rig);
+        const RequestRecord record = rig.backend.queue[0];
+        const Connection* connection = rig.backend.conn ? &*rig.backend.conn : nullptr;
+        const auto preview = build_preview(PreviewInput{record, connection, rig.catalogue, false});
+        CHECK(rig.tick() == 1);
+        if (!row.refusal) {
+            CHECK(preview.has_value());
+            CHECK(rig.transport.sends == 1);
+            CHECK(rig.backend.releases.empty());
+            continue;
+        }
+        REQUIRE_FALSE(preview.has_value());
+        const std::string name{send_refusal_name(*row.refusal)};
+        CHECK(preview_refusal_name(preview.error()) == name);
+        CHECK(rig.transport.sends == 0);
+        CHECK(rig.counter(kRefused, "reason", name.c_str()) == 1.0);
+    }
+
+    // The one difference by design: a paused connection is a hold for the sender and a state the
+    // preview reports, so the replayed request waits and is not refused.
+    Rig paused;
+    paused.backend.conn->paused = true;
+    const RequestRecord record = paused.backend.queue[0];
+    const auto preview =
+        build_preview(PreviewInput{record, &*paused.backend.conn, paused.catalogue, false});
+    REQUIRE(preview.has_value());
+    CHECK(preview->paused);
+    CHECK(paused.tick() == 1);
+    CHECK(paused.transport.sends == 0);
+    REQUIRE(paused.backend.releases.size() == 1);
+    CHECK(paused.backend.releases[0].to == S::RetryWait);
+    CHECK(paused.counter(kRefused, "reason", "connection_paused") == 1.0);
 }
 
 TEST_CASE("sender: a federated submitter is denied, dead, with one audit row, and is not sent",

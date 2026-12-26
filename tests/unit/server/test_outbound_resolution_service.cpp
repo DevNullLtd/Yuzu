@@ -53,6 +53,7 @@ struct FakeBackend final : ResolutionBackend {
     std::function<void(FakeBackend&)> before_record;
     std::vector<std::string>* events = nullptr;
     int changes = 0;
+    mutable int head_reads = 0; ///< every head_of call, answered or not
     std::int32_t last_attempt = -1;
     std::string last_ref;
     std::chrono::seconds last_ttl{0};
@@ -95,6 +96,7 @@ struct FakeBackend final : ResolutionBackend {
     }
     bool open() const override { return is_open; }
     Result<RequestHead> head_of(std::string_view) const override {
+        ++head_reads;
         if (head_error)
             return std::unexpected(*head_error);
         auto answer = head;
@@ -1518,6 +1520,72 @@ TEST_CASE("resolution service: a store that answers busy or not found at the rep
     CHECK(error_of(vanished.service.replay(vanished.actor, vanished.replay_command())) ==
           Err::NotFound);
     CHECK(vanished.counter("replay", "refused") == "1");
+}
+
+TEST_CASE("resolution service: a change whose commit is not confirmed is outcome_unknown for all "
+          "five actions, not unavailable",
+          "[outbound_resolution][outbound_replay][outcome_unknown]") {
+    struct Row {
+        const char* label;
+        std::function<void(Harness&)> prepare;
+        std::function<ResolutionService::Result<ResolutionResult>(Harness&)> act;
+        S before;
+    };
+    const std::vector<Row> rows = {
+        {"cancel",
+         [](Harness& h) {
+             h.backend.head.state = S::Pending;
+             h.backend.head.attempt_no = 1;
+         },
+         [](Harness& h) { return h.service.cancel(h.actor, kId, std::nullopt); }, S::Pending},
+        {"delivered", [](Harness&) {},
+         [](Harness& h) { return h.service.resolve(h.actor, h.command(ResolveAction::Delivered)); },
+         S::NeedsResolution},
+        {"send_again", [](Harness&) {},
+         [](Harness& h) { return h.service.resolve(h.actor, h.command(ResolveAction::SendAgain)); },
+         S::NeedsResolution},
+        {"abandon", [](Harness&) {},
+         [](Harness& h) { return h.service.resolve(h.actor, h.command(ResolveAction::Abandon)); },
+         S::NeedsResolution},
+        {"replay", [](Harness& h) { h.make_dead(); },
+         [](Harness& h) { return h.service.replay(h.actor, h.replay_command()); }, S::Dead},
+    };
+    for (const auto& row : rows) {
+        INFO(row.label);
+        Harness h;
+        row.prepare(h);
+        h.backend.change_error = RequestError::OutcomeUnknown;
+        const auto reads_before = h.backend.head_reads;
+        const auto r = row.act(h);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().error == Err::OutcomeUnknown);
+        CHECK_FALSE(r.error().current_state.has_value());
+        CHECK_FALSE(r.error().refusal.has_value());
+        // The `attempted` row, then a `failure` row that names the reason: never `success`, and no
+        // second row.
+        REQUIRE(h.rows.size() == 2);
+        CHECK(h.rows[0].result == "attempted");
+        CHECK(h.rows[1].result == "failure");
+        CHECK(h.rows[1].detail.find(" reason=outcome_unknown") != std::string::npos);
+        CHECK(h.counter(row.label, "failed") == "1");
+        CHECK(h.counter(row.label, "refused") == "0");
+        // One change, no second try, and no read of the request after it: the caller reads it.
+        std::size_t changes = 0;
+        for (const auto& event : h.events) {
+            if (event.rfind("change:", 0) == 0)
+                ++changes;
+        }
+        CHECK(changes == 1);
+        CHECK(h.backend.head_reads == reads_before + 1);
+        // The fake kept the request as it was.
+        CHECK(h.backend.head.state == row.before);
+    }
+    // No wait helps, and the answer is a name of its own, not the plain unavailable one.
+    CHECK(retry_after_seconds(Err::OutcomeUnknown) == 0);
+    CHECK(resolution_error_name(Err::OutcomeUnknown) == "outcome_unknown");
+    CHECK(resolution_error_message(Err::OutcomeUnknown) ==
+          "it is not known whether the change was made");
+    CHECK(resolution_error_name(Err::Unavailable) == "unavailable");
 }
 
 TEST_CASE("resolution service: a request that moves between the replay's checks and its change is "

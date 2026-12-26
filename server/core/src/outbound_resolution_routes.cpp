@@ -115,17 +115,6 @@ std::expected<std::string, ob::ResolutionBodyFault> preview_token_of(const json&
 
 namespace outbound {
 
-bool valid_preview_token(std::string_view token) noexcept {
-    if (token.size() != kPreviewTokenBytes)
-        return false;
-    for (const char c : token) {
-        const bool digit = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-        if (!digit)
-            return false;
-    }
-    return true;
-}
-
 std::expected<ResolveBody, ResolutionBodyFault> parse_resolve_body(std::string_view body) {
     auto parsed = parse_strict(body, kResolutionBodyMaxBytes);
     if (!parsed || !parsed->is_object())

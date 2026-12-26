@@ -5723,6 +5723,19 @@ test('outbound REST engine ordering key lexical gate (PR 2.3)',
   timeout: 60,
 )
 
+# Outbound REST engine (PR 2.4): the replay gate. The preview includes no transport, credential or
+# store header and names no `open_credential`, `inject_credential` or `send(`; the replay UPDATE
+# moves only a `dead` request that still holds its payload, raises the generation and never assigns
+# the ordering position; the replay route has a fresh-MFA step-up row; the credential header of a
+# preview carries only the fixed `[credential]` text; and the replay audit action has one spelling.
+# Lexical; carries its own mutation self-tests.
+test('outbound REST engine replay lexical gate (PR 2.4)',
+  _python3_test,
+  args: [files('test_outbound_replay_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # The outbound circuit breaker (PR 2.2): the breaker files are a pure leaf (no I/O, no clock read,
 # no thread), its defaults and names are pinned, and the sender admits each send through it before
 # the send intent and leaves open connections out of the claim. Lexical; carries its own mutation

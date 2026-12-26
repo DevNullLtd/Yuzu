@@ -50,7 +50,9 @@
 /// `payload_expired` / `effect_unknown` (the request's current state is named in the
 /// remediation), 413, 422 `duplicate_risk_unconfirmed` / `not_replayable` (the remediation names
 /// the refusal a send would meet), 429 `queue_full` with `Retry-After` and `retry_after_ms` (30
-/// seconds), 503 `unavailable` with `Retry-After` and `retry_after_ms` (5 seconds). The preview
+/// seconds), 503 `unavailable` with `Retry-After` and `retry_after_ms` (5 seconds; nothing was
+/// changed), 503 `outcome_unknown` with neither (the change matched but its commit is not
+/// confirmed: it is not known whether it was made, so the caller reads the request). The preview
 /// answers 200 `{request_id, state, next_generation, guarantee, method, url, headers, content_type,
 /// body, body_shown, masked, paused, preview_token}` or the same refusals.
 ///
@@ -85,14 +87,6 @@ namespace outbound {
 inline constexpr std::size_t kResolutionBodyMaxBytes = 4096;
 static_assert(kResolutionBodyMaxBytes >= 6 * (kMaxNoteBytes + kMaxExternalRefBytes) + 512,
               "the body cap must admit a note and a reference of their longest, every byte escaped");
-
-/// The length of a preview token, in hex digits. The service compares the token with the one it
-/// computes; a token of another shape is refused before the service runs.
-inline constexpr std::size_t kPreviewTokenBytes = 32;
-
-/// True for a preview token the routes and tools accept: exactly kPreviewTokenBytes lower-case hex
-/// digits, the shape the preview gives.
-[[nodiscard]] bool valid_preview_token(std::string_view token) noexcept;
 
 /// A resolve body read and judged for shape and for the note and reference rules.
 struct ResolveBody {
@@ -163,11 +157,13 @@ struct ResolutionRefusal {
     case ResolutionError::WrongState:
         return fault(409, "read the request to see its state; only a request that is pending or "
                           "retry_wait, or dead with an ordering key, can be cancelled, only one in "
-                          "needs_resolution can be resolved, and only one that is dead can be "
-                          "replayed");
+                          "needs_resolution can be resolved, only one that is dead can be "
+                          "replayed, and a preview can be read of one that is dead or in "
+                          "needs_resolution");
     case ResolutionError::AttemptMismatch:
-        return fault(409, "read the request again, check its attempts, and decide again with the "
-                          "attempt number it now has");
+        return fault(409, "read the request again, check what happened to it (its attempts for a "
+                          "request in needs_resolution, its audit rows for a dead one), and "
+                          "decide again with the attempt number it now has");
     case ResolutionError::InFlight:
         return fault(409, "wait for the attempt to end, then read the request again");
     case ResolutionError::DuplicateRiskUnconfirmed:
@@ -177,16 +173,19 @@ struct ResolutionRefusal {
         return fault(409, "the request's data was removed when its retention period ended, so it "
                           "cannot be sent again; submit a new request");
     case ResolutionError::PreviewStale:
-        return fault(409, "the request, its pack or its connection's settings (revision) changed "
-                          "after the preview was made; read "
-                          "the preview again and replay with the new preview_token");
+        return fault(409, "the request or its connection's settings (revision) changed after the "
+                          "preview was made; read the preview again and repeat the call with the "
+                          "new preview_token");
     case ResolutionError::NotReplayable:
-        return fault(422, "read the preview of the request, correct what it names, then read the "
-                          "preview again");
+        return fault(422, "read the preview of the request: it names the refusal. A connection "
+                          "setting can be corrected; then read the preview again. A removed "
+                          "connection, a changed pack and stored data that does not render cannot "
+                          "be corrected: submit a new request, after cancelling this one if it is "
+                          "dead with an ordering key, which releases its key");
     case ResolutionError::EffectUnknown:
-        return fault(409, "an earlier attempt of this request may have reached the vendor, so it "
-                          "is not replayed; check the vendor, and submit a new request if it is "
-                          "needed");
+        return fault(409, "the attempt of the request's latest claim may have reached the vendor, "
+                          "so it is not replayed; check the vendor, and submit a new request if "
+                          "it is needed");
     case ResolutionError::QueueFull:
         // The submit route's answer for a full queue: 429, the same wait, a transient refusal.
         return ResolutionRefusal{429,
@@ -195,6 +194,17 @@ struct ResolutionRefusal {
                                  "retry after the wait given; a queue held full by requests that "
                                  "need an operator does not clear by waiting",
                                  kQueueFullRetrySeconds,
+                                 false};
+    case ResolutionError::OutcomeUnknown:
+        // No wait is given: the caller must first find out whether the change was made.
+        return ResolutionRefusal{503,
+                                 resolution_error_name(error),
+                                 resolution_error_message(error),
+                                 "read the request: its state, reason and generation show whether "
+                                 "the change was made; the same call can then be made again, and "
+                                 "answers a repeat when the change was made and the request has "
+                                 "not moved on",
+                                 0,
                                  false};
     case ResolutionError::Unavailable:
         return ResolutionRefusal{503,

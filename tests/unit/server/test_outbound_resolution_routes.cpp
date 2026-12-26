@@ -691,6 +691,7 @@ TEST_CASE("every refusal of the service has its fixed status, reason, text and h
         {ResolutionError::QueueFull, 429, "queue_full", 30},
         {ResolutionError::EffectUnknown, 409, "effect_unknown", 0},
         {ResolutionError::Unavailable, 503, "unavailable", 5},
+        {ResolutionError::OutcomeUnknown, 503, "outcome_unknown", 0},
     };
     // The table covers every code of the enum.
     CHECK(std::size(rows) == static_cast<std::size_t>(ResolutionError::kCount));
@@ -702,7 +703,8 @@ TEST_CASE("every refusal of the service has its fixed status, reason, text and h
         CHECK(refusal.message == resolution_error_message(row.error));
         CHECK(refusal.retry_after_seconds == row.hint);
         CHECK(refusal.caller_fault == (row.error != ResolutionError::Unavailable &&
-                                       row.error != ResolutionError::QueueFull));
+                                       row.error != ResolutionError::QueueFull &&
+                                       row.error != ResolutionError::OutcomeUnknown));
 
         for (const bool is_cancel : {true, false}) {
             Harness h;
@@ -838,6 +840,45 @@ TEST_CASE("the audit store down is the service's 503 with the hint and no data",
     CHECK_FALSE(body_of(*res).contains("data"));
 }
 
+TEST_CASE("an unknown outcome is a 503 with no wait and the fixed text on every action route",
+          "[outbound_resolution_routes][errors][outcome_unknown]") {
+    // Not "nothing was changed", and no Retry-After and no retry_after_ms: the caller reads the
+    // request first.
+    const auto failure =
+        std::unexpected(ResolutionFailure{ResolutionError::OutcomeUnknown, std::nullopt});
+    for (const int route : {0, 1, 2}) {
+        Harness h;
+        h.cancel_answer = failure;
+        h.resolve_answer = failure;
+        h.replay_answer = failure;
+        h.start();
+        const auto res = route == 0   ? h.cancel()
+                         : route == 1 ? h.resolve(abandon_body().dump())
+                                      : h.replay(replay_body().dump());
+        INFO(route);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Retry-After").empty());
+        const auto j = body_of(*res);
+        CHECK(j["error"]["reason"] == "outcome_unknown");
+        CHECK(j["error"]["message"] == "it is not known whether the change was made");
+        CHECK(j["error"]["remediation"] ==
+              "read the request: its state, reason and generation show whether the change was "
+              "made; the same call can then be made again, and answers a repeat when the change "
+              "was made and the request has not moved on");
+        CHECK(j["error"]["retry_after_ms"].is_null());
+        CHECK_FALSE(j.contains("data"));
+    }
+    // It is not the caller's fault (an audit result of failure, not denied) and it never promises
+    // that nothing was changed; the plain unavailable answer still does.
+    const auto unknown = resolution_refusal_of(ResolutionError::OutcomeUnknown);
+    CHECK_FALSE(unknown.caller_fault);
+    CHECK(unknown.retry_after_seconds == 0);
+    CHECK_FALSE(has(std::string{unknown.message}, "nothing was changed"));
+    CHECK_FALSE(has(std::string{unknown.remediation}, "nothing was changed"));
+    CHECK(has(std::string{resolution_refusal_of(ResolutionError::Unavailable).remediation},
+              "nothing was changed"));
+}
+
 // --- what never leaves the route -------------------------------------------------------------
 
 TEST_CASE("a note and a reference are in no response and in no row the route writes",
@@ -962,8 +1003,8 @@ TEST_CASE("replay and preview ask OutboundRequest:Write and no other operation",
     CHECK(h.perm_calls[1] == "OutboundRequest:Write");
 }
 
-TEST_CASE("replay and preview: a caller refused by the permission gate (no Write grant, a "
-          "service-scoped token, an MCP-tier token) gets its 403 before step-up and the service",
+TEST_CASE("replay and preview: a caller the permission gate refuses gets its 403 before step-up "
+          "and before the service (the gate decides who is refused, here a missing Write grant)",
           "[outbound_resolution_routes][replay][auth]") {
     Harness h;
     h.denied_op = "Write";
@@ -1202,6 +1243,7 @@ TEST_CASE("replay and preview: every refusal of the service has the status of th
         // The submit route's answer for a full queue: 429 and its 30 second wait.
         {ResolutionError::QueueFull, 429, "queue_full", 30},
         {ResolutionError::Unavailable, 503, "unavailable", 5},
+        {ResolutionError::OutcomeUnknown, 503, "outcome_unknown", 0},
     };
     for (const auto& row : rows) {
         INFO(row.reason);

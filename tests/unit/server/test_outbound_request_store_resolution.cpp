@@ -1266,6 +1266,383 @@ TEST_CASE("request store[pg]: two replays of one dead request race and one wins"
     CHECK(f.column(id, "generation") == "2");
 }
 
+TEST_CASE("request store[pg]: a replayed keyed head that is not sent before its lifetime ends "
+          "expires, is not replayed again and releases its key",
+          "[pg][outbound_request][outbound_resolution][outbound_replay][outbound_ordering]") {
+    // The state of a replay on a paused connection once its lifetime has passed: the sender holds
+    // the request and sends nothing, so the store sees a pending head that expires. (The pause
+    // itself is the sender's and the connection's; this is the store's side of it.)
+    Fixture f;
+    const auto head = f.enqueue_ordered("k-held-head", "order-held", 7);
+    const auto follower = f.enqueue_ordered("k-held-follower", "order-held", 7);
+    f.make_dead(head);
+    const auto blocked = [&](const std::string& id) {
+        const auto record = f.store->get(id, false);
+        REQUIRE(record.has_value());
+        return record->blocked_by;
+    };
+
+    // Control, no replay: the dead head holds its key and nothing behind it is claimed.
+    REQUIRE(blocked(follower).has_value());
+    CHECK(*blocked(follower) == head);
+    const auto none = f.store->claim_next(fence());
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+
+    // The replay moves the head to pending, and the follower still waits behind it.
+    REQUIRE(replay_applied(f, head, 1, kDefaultTtl));
+    REQUIRE(blocked(follower).has_value());
+    CHECK(*blocked(follower) == head);
+
+    // Its lifetime passes without a send: the expiry ends it, as unsent, and no attempt is made.
+    f.sql("UPDATE outbound_request_store.request SET expires_at = now() - interval '1 second' "
+          "WHERE id = '" +
+          head + "'");
+    const auto expired = f.store->expire_due(10);
+    REQUIRE(expired.has_value());
+    REQUIRE(expired->size() == 1);
+    CHECK(expired->front() == head);
+    CHECK(f.column(head, "state") == "expired");
+    CHECK(f.column(head, "outcome_reason") == "expired_unsent");
+    CHECK(f.attempt_rows(head) == "0");
+
+    // The key is released: the follower is the next claim, and the ended head cannot be replayed.
+    CHECK_FALSE(blocked(follower).has_value());
+    const auto next = f.claim();
+    CHECK(next.id == follower);
+    const auto again = f.store->replay_dead(head, 1, kDefaultTtl);
+    REQUIRE(again.has_value());
+    CHECK_FALSE(again->applied);
+    CHECK(f.column(head, "state") == "expired");
+    CHECK(f.column(head, "generation") == "2");
+
+    // The service says why, from the state it reads.
+    ServiceRig rig{*f.store};
+    ReplayCommand command;
+    command.id = head;
+    command.expected_attempt_no = 1;
+    command.preview_token = std::string(kPreviewTokenBytes, 'a');
+    const auto refused = rig.service.replay(rig.actor, command);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().error == ResolutionError::WrongState);
+    REQUIRE(refused.error().current_state.has_value());
+    CHECK(*refused.error().current_state == S::Expired);
+    REQUIRE(rig.rows.size() == 2);
+    CHECK(rig.rows[0].result == "attempted");
+    CHECK(rig.rows[1].result == "denied");
+}
+
+namespace {
+
+/// A row held `FOR UPDATE` by a transaction of its own, until it is released (or destroyed, which
+/// rolls the transaction back).
+class RowHold {
+public:
+    RowHold(const std::string& dsn, const std::string& id) : conn_{PQconnectdb(dsn.c_str())} {
+        REQUIRE(PQstatus(conn_.get()) == CONNECTION_OK);
+        run("BEGIN");
+        run("SELECT 1 FROM outbound_request_store.request WHERE id = '" + id + "' FOR UPDATE");
+        held_ = true;
+    }
+    RowHold(const RowHold&) = delete;
+    RowHold& operator=(const RowHold&) = delete;
+    ~RowHold() {
+        if (held_) {
+            PgResult res{PQexec(conn_.get(), "ROLLBACK")};
+        }
+    }
+    void release() {
+        if (held_) {
+            held_ = false;
+            run("COMMIT");
+        }
+    }
+
+private:
+    void run(const std::string& sql) {
+        PgResult res{PQexec(conn_.get(), sql.c_str())};
+        INFO(sql << " -> " << PQerrorMessage(conn_.get()));
+        REQUIRE(res.ok());
+    }
+    PgConn conn_;
+    bool held_ = false;
+};
+
+/// Threads that are joined when the object goes away, on every exit path.
+struct Joiner {
+    std::vector<std::thread> threads;
+    Joiner() = default;
+    Joiner(const Joiner&) = delete;
+    Joiner& operator=(const Joiner&) = delete;
+    void join_all() {
+        for (auto& thread : threads) {
+            if (thread.joinable())
+                thread.join();
+        }
+    }
+    ~Joiner() { join_all(); }
+};
+
+/// True once `n` sessions of the test database are waiting for a lock, or false after the bound.
+bool lock_waiters_reach(const Fixture& f, int n) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (f.value("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                    "AND wait_event_type = 'Lock'") == std::to_string(n))
+            return true;
+        std::this_thread::yield();
+    }
+    return false;
+}
+
+} // namespace
+
+TEST_CASE("request store[pg]: a cancel and a replay queued on one dead head both wait for its "
+          "lock, and exactly one of them applies",
+          "[pg][outbound_request][outbound_resolution][outbound_replay][outbound_ordering]") {
+    Fixture f;
+    const auto id = f.enqueue_ordered("k-queued-pair", "order-queued", 7);
+    f.make_dead(id);
+    const auto seen = f.store->head_of(id);
+    REQUIRE(seen.has_value());
+    REQUIRE(seen->state == S::Dead);
+
+    std::atomic<int> replays{0};
+    std::atomic<int> cancels{0};
+    std::atomic<int> faults{0};
+    Joiner joiner; // declared before the hold: the hold is released first, then the threads join
+    RowHold hold{f.db->dsn(), id};
+    joiner.threads.emplace_back([&] {
+        const auto out = f.store->replay_dead(id, seen->attempt_no, kDefaultTtl);
+        if (!out)
+            faults.fetch_add(1);
+        else if (out->applied)
+            replays.fetch_add(1);
+    });
+    joiner.threads.emplace_back([&] {
+        const auto out = f.store->cancel(id, seen->state, seen->attempt_no);
+        if (!out)
+            faults.fetch_add(1);
+        else if (out->applied)
+            cancels.fetch_add(1);
+    });
+
+    // Both calls are waiting for the row, and neither has changed it.
+    REQUIRE(lock_waiters_reach(f, 2));
+    CHECK(f.column(id, "state") == "dead");
+    CHECK(f.column(id, "generation") == "1");
+    CHECK(replays.load() + cancels.load() + faults.load() == 0);
+
+    hold.release();
+    joiner.join_all();
+    CHECK(faults.load() == 0);
+    CHECK(replays.load() + cancels.load() == 1);
+    // The loser did not act on what it read: never a cancelled request at the replayed generation.
+    const auto state = f.column(id, "state");
+    const auto generation = f.column(id, "generation");
+    if (replays.load() == 1) {
+        CHECK(state == "pending");
+        CHECK(generation == "2");
+    } else {
+        CHECK(state == "cancelled");
+        CHECK(generation == "1");
+    }
+}
+
+TEST_CASE("resolution service[pg]: a cancel that read a dead keyed head does not end the replay "
+          "that lands before its change",
+          "[pg][outbound_request][outbound_resolution][outbound_replay][outbound_ordering]") {
+    Fixture f;
+    const auto id = f.enqueue_ordered("k-cancel-vs-replay", "order-cvr", 7);
+    f.make_dead(id);
+
+    ServiceRig rig{*f.store};
+    // Another operator replays the head after this cancel read it and before its change.
+    rig.backend.before_first_change = [&] {
+        REQUIRE(replay_applied(f, id, 1, kDefaultTtl));
+    };
+    const auto refused = rig.service.cancel(rig.actor, id, std::nullopt);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().error == ResolutionError::WrongState);
+    REQUIRE(refused.error().current_state.has_value());
+    CHECK(*refused.error().current_state == S::Pending);
+    CHECK(rig.backend.changes == 1);
+    // The replay stands: pending at the next generation, and it is the head's own request again.
+    CHECK(f.column(id, "state") == "pending");
+    CHECK(f.column(id, "generation") == "2");
+    CHECK(f.column(id, "outcome_reason") == "operator_replayed");
+    REQUIRE(rig.rows.size() == 2);
+    CHECK(rig.rows[0].result == "attempted");
+    CHECK(rig.rows[1].result == "denied");
+    CHECK(rig.rows[1].detail.find("reason=wrong_state") != std::string::npos);
+}
+
+namespace {
+
+/// A deferred constraint trigger that raises at COMMIT after any UPDATE of a request row: the
+/// statement matches and answers, and the commit then fails. The same shape as a connection lost
+/// after the server committed and before it answered, which a test cannot cause directly: the
+/// caller has seen the statement succeed and cannot tell whether the change was made.
+void fail_commit_after_update(const Fixture& f) {
+    f.sql("CREATE FUNCTION outbound_request_store.fail_commit() RETURNS trigger AS $$ BEGIN "
+          "RAISE EXCEPTION 'commit refused'; END $$ LANGUAGE plpgsql");
+    f.sql("CREATE CONSTRAINT TRIGGER fail_commit AFTER UPDATE ON outbound_request_store.request "
+          "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION "
+          "outbound_request_store.fail_commit()");
+}
+
+void allow_commit_again(const Fixture& f) {
+    f.sql("DROP TRIGGER fail_commit ON outbound_request_store.request");
+}
+
+} // namespace
+
+TEST_CASE("request store[pg]: a commit that fails after a replay matched is outcome_unknown and "
+          "leaves the row as it was",
+          "[pg][outbound_request][outbound_resolution][outbound_replay][outcome_unknown]") {
+    Fixture f;
+    const auto id = f.enqueue_ordered("k-replay-lost", "order-lost", 7);
+    f.make_dead(id);
+    const auto pending_before =
+        f.metrics.counter("yuzu_server_outbound_requests_total", {{"state", "pending"}}).value();
+    fail_commit_after_update(f);
+
+    // The UPDATE matched and answered; the commit failed. That is not "failed": the change may
+    // have been made, so the answer is its own and nothing is counted as entered.
+    CHECK(error_of(f.store->replay_dead(id, 1, kDefaultTtl)) == Err::OutcomeUnknown);
+    CHECK(f.column(id, "state") == "dead");
+    CHECK(f.column(id, "generation") == "1");
+    CHECK(f.column(id, "outcome_reason") == "rejected_by_vendor");
+    CHECK(
+        f.metrics.counter("yuzu_server_outbound_requests_total", {{"state", "pending"}}).value() ==
+        pending_before);
+
+    // A call that matches no row writes nothing, so no commit fails: its answer stays "not
+    // applied", and a refused argument keeps its own name.
+    const auto nothing = f.store->replay_dead(id, 2, kDefaultTtl);
+    REQUIRE(nothing.has_value());
+    CHECK_FALSE(nothing->applied);
+    CHECK(error_of(f.store->replay_dead(id, 1, std::chrono::seconds{0})) == Err::BadTtl);
+
+    // With the commit able to succeed again, the same call applies.
+    allow_commit_again(f);
+    CHECK(replay_applied(f, id, 1, kDefaultTtl));
+    CHECK(f.column(id, "state") == "pending");
+    CHECK(f.column(id, "generation") == "2");
+}
+
+TEST_CASE("request store[pg]: a commit that fails after a cancel or a resolve matched is "
+          "outcome_unknown and leaves the row as it was",
+          "[pg][outbound_request][outbound_resolution][outcome_unknown]") {
+    Fixture f;
+    // Each request is made ready before the trigger exists: its own set-up writes would fail.
+    const auto again = f.needs_resolution("k-lost-again");
+    const auto delivered = f.needs_resolution("k-lost-delivered");
+    const auto abandon = f.needs_resolution("k-lost-abandon");
+    for (const auto& id : {again, delivered, abandon})
+        f.clear_owed(id);
+    const auto pending = f.enqueue("k-lost-cancel");
+    const auto head = f.store->head_of(pending);
+    REQUIRE(head.has_value());
+    fail_commit_after_update(f);
+
+    CHECK(error_of(f.store->cancel(pending, head->state, head->attempt_no)) == Err::OutcomeUnknown);
+    CHECK(error_of(f.store->resolve_send_again(again, 1, kDefaultTtl)) == Err::OutcomeUnknown);
+    CHECK(error_of(f.store->resolve_delivered(delivered, 1, "REF")) == Err::OutcomeUnknown);
+    CHECK(error_of(f.store->resolve_abandon(abandon, 1)) == Err::OutcomeUnknown);
+    CHECK(f.column(pending, "state") == "pending");
+    for (const auto& id : {again, delivered, abandon}) {
+        CHECK(f.column(id, "state") == "needs_resolution");
+        CHECK(f.column(id, "generation") == "1");
+        CHECK(f.column(id, "external_ref").empty());
+    }
+
+    // A call that matches no row writes nothing, so no commit fails: not applied, not unknown.
+    const auto nothing = f.store->resolve_abandon(abandon, 2);
+    REQUIRE(nothing.has_value());
+    CHECK_FALSE(nothing->applied);
+
+    // With the commit able to succeed again, the same calls apply.
+    allow_commit_again(f);
+    CHECK(f.store->cancel(pending, head->state, head->attempt_no)->applied);
+    CHECK(f.store->resolve_send_again(again, 1, kDefaultTtl)->applied);
+    CHECK(f.store->resolve_delivered(delivered, 1, "REF")->applied);
+    CHECK(f.store->resolve_abandon(abandon, 1)->applied);
+}
+
+TEST_CASE("resolution service[pg]: a cancel or a send again whose commit is not confirmed is "
+          "outcome_unknown, with a failure row, one change and no second try",
+          "[pg][outbound_request][outbound_resolution][outcome_unknown]") {
+    Fixture f;
+    const auto again = f.needs_resolution("k-svc-lost-again");
+    f.clear_owed(again);
+    const auto pending = f.enqueue("k-svc-lost-cancel");
+    fail_commit_after_update(f);
+
+    ServiceRig rig{*f.store};
+    const auto cancelled = rig.service.cancel(rig.actor, pending, std::nullopt);
+    REQUIRE_FALSE(cancelled.has_value());
+    CHECK(cancelled.error().error == ResolutionError::OutcomeUnknown);
+    CHECK(rig.backend.changes == 1);
+    REQUIRE(rig.rows.size() == 2);
+    CHECK(rig.rows[0].result == "attempted");
+    CHECK(rig.rows[1].action == kCancelAuditAction);
+    CHECK(rig.rows[1].result == "failure");
+    CHECK(rig.rows[1].detail.find(" reason=outcome_unknown") != std::string::npos);
+    CHECK(f.column(pending, "state") == "pending");
+
+    ServiceRig second{*f.store};
+    ResolveCommand command;
+    command.id = again;
+    command.action = ResolveAction::SendAgain;
+    command.expected_attempt_no = 1;
+    command.confirm_duplicate_risk = true;
+    const auto resent = second.service.resolve(second.actor, command);
+    REQUIRE_FALSE(resent.has_value());
+    CHECK(resent.error().error == ResolutionError::OutcomeUnknown);
+    CHECK(second.backend.changes == 1);
+    REQUIRE(second.rows.size() == 2);
+    CHECK(second.rows[1].result == "failure");
+    CHECK(second.rows[1].detail.find(" reason=outcome_unknown") != std::string::npos);
+    CHECK(f.column(again, "state") == "needs_resolution");
+    CHECK(f.column(again, "generation") == "1");
+
+    // Read again, the request shows what the change did: nothing, so the same call applies.
+    allow_commit_again(f);
+    const auto retried = rig.service.cancel(rig.actor, pending, std::nullopt);
+    REQUIRE(retried.has_value());
+    CHECK_FALSE(retried->repeat);
+    CHECK(retried->state == S::Cancelled);
+}
+
+TEST_CASE("request store: a store that did not open refuses the operator actions, the replay and "
+          "the payload read included",
+          "[outbound_request][outbound_resolution][outbound_replay]") {
+    PgPool pool{{.conninfo = "this is not a conninfo string"}};
+    OutboundRequestStore store{pool};
+    REQUIRE_FALSE(store.is_open());
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    const std::string id = "11111111-2222-3333-4444-555555555555";
+    CHECK(error_of(store.cancel(id, S::Pending, 0)) == Err::Unavailable);
+    CHECK(error_of(store.resolve_delivered(id, 1, "REF")) == Err::Unavailable);
+    CHECK(error_of(store.resolve_send_again(id, 1, kDefaultTtl)) == Err::Unavailable);
+    CHECK(error_of(store.resolve_abandon(id, 1)) == Err::Unavailable);
+    CHECK(error_of(store.replay_dead(id, 1, kDefaultTtl)) == Err::Unavailable);
+    // The closed check comes before the argument checks, so no argument is read as a refusal.
+    CHECK(error_of(store.replay_dead("x", -1, std::chrono::seconds{0})) == Err::Unavailable);
+    // The payload read is a read: it answers unavailable and counts the closed store.
+    const auto reads_before = metrics
+                                  .counter("yuzu_server_outbound_request_read_degrade_total",
+                                           {{"reason", "store_not_open"}})
+                                  .value();
+    CHECK(error_of(store.payload_dropped(id)) == Err::Unavailable);
+    CHECK(metrics
+              .counter("yuzu_server_outbound_request_read_degrade_total",
+                       {{"reason", "store_not_open"}})
+              .value() == reads_before + 1.0);
+}
+
 TEST_CASE("request store[pg]: each resolve refuses a request that still owes the sender's outcome "
           "row, and takes it once the flag is cleared",
           "[pg][outbound_request][outbound_resolution]") {

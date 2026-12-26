@@ -81,15 +81,15 @@ std::string preview_token(const RequestRecord& record, const Connection& connect
                        record.payload_digest_hex, record.pack_digest_hex, connection_id, revision});
     if (!digest)
         return {};
-    return to_hex(*digest).substr(0, 32);
+    return to_hex(*digest).substr(0, kPreviewTokenBytes);
 }
 
 std::expected<ReplayPreview, PreviewRefusal> build_preview(const PreviewInput& in) {
     const RequestRecord& rec = in.record;
     using Refusal = PreviewRefusal;
 
-    // The sender's steps, in its order. The payload comes first: without variables nothing else
-    // can be shown.
+    // The sender's steps, in its order, except the payload check, which the sender has no step for:
+    // it comes first because without variables nothing else can be shown.
     if (in.payload_dropped || !rec.variables.has_value())
         return std::unexpected(Refusal::PayloadExpired);
     if (in.connection == nullptr)
@@ -114,9 +114,10 @@ std::expected<ReplayPreview, PreviewRefusal> build_preview(const PreviewInput& i
     const auto values = decode_canonical_variables(*rec.variables);
     if (!values)
         return std::unexpected(Refusal::RenderFault);
-    // The next send carries the next generation, so its wire key differs from the last one's. A
-    // generation that cannot be raised, or a failed digest, is a render fault: the sender answers
-    // both as an internal error, which the preview has no name for.
+    // The next send carries the next generation, so its wire key differs from the last one's. The
+    // sender has no step for a generation that cannot be raised and answers a failed wire key
+    // digest as an internal error; the preview has no name for either and refuses both as a render
+    // fault.
     if (rec.generation == std::numeric_limits<std::int32_t>::max())
         return std::unexpected(Refusal::RenderFault);
     const std::int32_t next_generation = rec.generation + 1;

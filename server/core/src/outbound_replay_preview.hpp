@@ -9,7 +9,12 @@
 /// shipped, the pack digest is unchanged, the connection is valid with only this definition, the
 /// stored variables decode, the wire key of the NEXT generation derives, and the request renders
 /// and prepares with `https` and the connection's host and port. The connection's pause flag is
-/// reported, not refused. For these steps the order is the sender's.
+/// reported, not refused. For these steps the order is the sender's, with three differences. The
+/// payload check is the preview's own and comes first: the sender has no such step (a request with
+/// no variables ends there as a render fault). The sender refuses a wire key that does not derive
+/// before it refuses variables that do not decode, the preview the other way round, so a request
+/// that fails both is refused with a different name. And the preview refuses a generation that
+/// cannot be raised, which the sender has no step for.
 ///
 /// The sender runs more before a send, and the preview does not: the submitter's
 /// re-authorisation (a federated or no-longer-permitted submitter, an authority that cannot be
@@ -33,12 +38,14 @@
 ///
 /// THE TOKEN. `preview_token` binds a confirmation to everything the render depends on without
 /// hashing a rendered value: the request id, the attempt number, the next generation, the payload
-/// digest (which covers the variables), the pack digest and the connection's id and revision.
+/// digest (which covers the variables), the pack digest stored with the request and the
+/// connection's id and revision.
 /// The caller recomputes it from the row and the connection as they are when it checks.
 ///
 /// `PreviewInput` borrows its record, connection and catalogue: it is built, passed to
 /// `build_preview` and dropped by the caller in one call, never stored.
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <string>
@@ -54,11 +61,30 @@ namespace yuzu::server::outbound {
 /// The first field of every preview token: the token's version and domain.
 inline constexpr std::string_view kPreviewTokenDomain = "yuzu-outbound-preview-v1";
 
+/// The length of a preview token, in hex digits. The one place the length is spelled: the token
+/// builder, the service and the routes all use it.
+inline constexpr std::size_t kPreviewTokenBytes = 32;
+
+/// True for text with the shape of a preview token: exactly kPreviewTokenBytes lower-case hex
+/// digits. A token of another shape is refused before it is compared with the one the service
+/// computes.
+[[nodiscard]] constexpr bool valid_preview_token(std::string_view token) noexcept {
+    if (token.size() != kPreviewTokenBytes)
+        return false;
+    for (const char c : token) {
+        const bool digit = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!digit)
+            return false;
+    }
+    return true;
+}
+
 /// Why a request cannot be previewed, which is also why its next send would be refused. The
-/// names (preview_refusal_name) mirror the sender's refusal names. `ConnectionPaused` is never
-/// returned by build_preview: a paused connection is reported in `ReplayPreview::paused` and the
-/// request waits like any queued one. It is here for the replay path's message. `kCount` is the
-/// number of codes, not a code.
+/// names (preview_refusal_name) are the sender's refusal names, except `payload_expired`, which the
+/// sender has no name for (see the file comment). `ConnectionPaused` is never returned by
+/// build_preview, and no other code returns it: a paused connection is reported in
+/// `ReplayPreview::paused` and the request waits like any queued one. The enumerator keeps the
+/// list in step with the sender's refusal names. `kCount` is the number of codes, not a code.
 enum class PreviewRefusal : std::uint8_t {
     PayloadExpired,       ///< the variables are gone (the payload was dropped)
     ConnectionRemoved,    ///< the connection no longer exists
@@ -117,14 +143,17 @@ struct ReplayPreview {
     std::string preview_token;       ///< see preview_token
 };
 
-/// The preview of the next send of `in.record`, or the first refusal the sender would give. See the
-/// file comment for the order and for the masking.
+/// The preview of the next send of `in.record`, or the first refusal of its checks. For the checks
+/// that both have, the sender gives the same refusal. See the file comment for the order, for where
+/// it differs from the sender's, and for the masking.
 [[nodiscard]] std::expected<ReplayPreview, PreviewRefusal> build_preview(const PreviewInput& in);
 
-/// The token that binds a confirmation to this row and this connection for `next_generation`: 32
-/// lower-case hex characters of SHA-256 over the length-prefixed fields kPreviewTokenDomain, the
-/// request id, the attempt number, the next generation, the payload digest, the pack digest, the
-/// connection id and the connection revision. Empty when the digest provider fails: a caller
+/// The token that binds a confirmation to this row and this connection for `next_generation`:
+/// kPreviewTokenBytes lower-case hex characters of SHA-256 over the length-prefixed fields
+/// kPreviewTokenDomain, the request id, the attempt number, the next generation, the payload
+/// digest, the pack digest, the connection id and the connection revision. The pack digest is the
+/// one stored with the request, so a change to the loaded pack does not change the token: the
+/// preview refuses it first, as `pack_changed`. Empty when the digest provider fails: a caller
 /// never accepts an empty token.
 [[nodiscard]] std::string preview_token(const RequestRecord& record, const Connection& connection,
                                         std::int32_t next_generation);

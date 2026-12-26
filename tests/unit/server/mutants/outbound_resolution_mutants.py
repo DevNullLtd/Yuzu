@@ -151,8 +151,8 @@ MUTANTS = [
         ('ServiceScopeClass::denied, ToolEffect::Destructive, true, "Resolve outbound request",',
          'ServiceScopeClass::global_safe, ToolEffect::Destructive, true, "Resolve outbound request",')]),
     ("25-resolution-retry-after-dropped", MCP, [
-        ('outbound::retry_after_ms_of(refusal.retry_after_seconds), {},\n                             audit_ok));\n}',
-         '-1, {},\n                             audit_ok));\n}')]),
+        ('refusal.message, remediation,\n                             /*retry_after_ms=*/wait_ms, {}, audit_ok));',
+         'refusal.message, remediation,\n                             /*retry_after_ms=*/-1, {}, audit_ok));')]),
     ("26-resolve-tool-destructive-hint-dropped", MCP, [
         ('ServiceScopeClass::denied, ToolEffect::Destructive, true, "Resolve outbound request",',
          'ServiceScopeClass::denied, ToolEffect::Additive, true, "Resolve outbound request",')]),
@@ -193,6 +193,13 @@ MUTANTS = [
     ("38-owed-row-written-at-the-first-read-of-a-request-being-sent", SERVICE, [
         ("    if (head->audit_owed && head->state != RequestState::Sending) {",
          "    if (head->audit_owed) {")]),
+    # 39: a cancel or a resolve whose commit fails after the statement matched is answered as a
+    # plain failure, not as one whose outcome is unknown (the service then says nothing was changed)
+    ("39-transition-lost-commit-answered-as-a-failure", STORE, [
+        ('whether the change was made: say so, never\n        // "failed".\n'
+         '        fault = Error::OutcomeUnknown;\n',
+         'whether the change was made: say so, never\n        // "failed".\n'
+         '        (void)0;\n')]),
 ]
 
 

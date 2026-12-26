@@ -25,7 +25,7 @@ their SHA-256 is checked before and after.
 Every patch names an anchor that must occur exactly once in its region (a whole file, or the one
 function it names), or the mutant is an ERROR.
 
-The store cases (the first eight mutants, and 20, 21 and 25) need Postgres: YUZU_TEST_POSTGRES_DSN must
+The store cases (the first eight mutants, and 20, 21, 25 and 28) need Postgres: YUZU_TEST_POSTGRES_DSN must
 be set (docs/postgres-store-playbook.md step 7). The preview and service cases need no database.
 
 Not a meson test: it is run by hand, one C++ build at a time:
@@ -130,6 +130,8 @@ T_SVC_REPLAY_OWED = ("resolution service: a replay whose first change misses bec
                      "became owed is made again after the owed row is written")
 T_SVC_NO_MATCH = ("resolution service: a miss on a request that is not owed and no longer matches "
                   "the action is refused from the fresh read, with one change")
+T_STORE_LOST_COMMIT = ("request store[pg]: a commit that fails after a replay matched is "
+                       "outcome_unknown and leaves the row as it was")
 T_PV_PAUSED = "preview: a paused connection is shown, not refused"
 T_PV_MASK = "preview: personal values are masked by their type"
 T_PV_CREDENTIAL = "preview: the credential header is listed by name and never has a value"
@@ -336,6 +338,14 @@ MUTANTS = [
         (SERVICE_CPP, replace_once("        if (step == Step::Refuse)\n            return deny(now->state, now->attempt_no);",
                                    "        if (step == Step::Refuse || plan.kind == Kind::Replay)\n"
                                    "            return deny(now->state, now->attempt_no);"))]),
+    # 28 the replay does not mark its change as one whose commit is unconfirmed: a commit that
+    # fails after the statement matched is answered as a plain failure (the service then says
+    # nothing was changed)
+    ("28-replay-lost-commit-answered-as-a-failure", T_STORE_LOST_COMMIT, [
+        store('whether the replay was made: say so, never\n        // "failed".\n'
+              '        fault = Error::OutcomeUnknown;\n',
+              'whether the replay was made: say so, never\n        // "failed".\n'
+              '        (void)0;\n')]),
 ]
 
 

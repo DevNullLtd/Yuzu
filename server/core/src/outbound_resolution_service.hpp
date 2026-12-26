@@ -52,6 +52,13 @@
 /// carry `changed_from` and `changed_attempt_no`, the state and attempt that read showed (`from`
 /// and `attempt_no` stay what the first read saw).
 ///
+/// UNKNOWN OUTCOME. When the change matched but its commit then failed (the connection can drop
+/// after the server committed and before the answer), the store answers OutcomeUnknown and the
+/// service answers `ResolutionError::OutcomeUnknown`, for each of the five actions. The service
+/// neither makes the change again nor reads the request again: the `attempted` row is followed by
+/// a `failure` row with `reason=outcome_unknown`, and the caller reads the request to see whether
+/// the change was made. Unavailable, in contrast, is answered only when nothing was changed.
+///
 /// REPEAT. A repeat of an action already applied (same action on a request already in that end
 /// state, with the same attempt number) answers success with `repeat = true`, changes nothing and
 /// writes no audit row, so a retried HTTP call or tool call is safe. A different action on a
@@ -187,6 +194,7 @@ enum class ResolutionError : std::uint8_t {
     NotReplayable,            ///< the request could not be sent as it stands (`refusal` says why)
     QueueFull,                ///< replay: the queue is at one of its caps
     EffectUnknown,            ///< replay: the attempt of the latest claim may have had an effect
+    OutcomeUnknown,           ///< the change matched but its commit is not confirmed
     kCount,
 };
 
@@ -216,6 +224,8 @@ enum class ResolutionError : std::uint8_t {
         return "queue_full";
     case ResolutionError::EffectUnknown:
         return "effect_unknown";
+    case ResolutionError::OutcomeUnknown:
+        return "outcome_unknown";
     case ResolutionError::kCount:
         break;
     }
@@ -243,8 +253,8 @@ enum class ResolutionError : std::uint8_t {
         return "the request's payload is no longer held, so it cannot be sent again: submit a "
                "new request";
     case ResolutionError::PreviewStale:
-        return "the request, its pack or its connection's settings (revision) has changed since "
-               "the preview: preview it again";
+        return "the request or its connection's settings (revision) has changed since the "
+               "preview: preview it again";
     case ResolutionError::NotReplayable:
         return "the request could not be sent as it stands: see the refusal";
     case ResolutionError::QueueFull:
@@ -252,6 +262,8 @@ enum class ResolutionError : std::uint8_t {
     case ResolutionError::EffectUnknown:
         return "the request's last attempt has an unknown outcome, so it cannot be replayed "
                "safely; read the request and its attempts again";
+    case ResolutionError::OutcomeUnknown:
+        return "it is not known whether the change was made";
     case ResolutionError::kCount:
         break;
     }
@@ -271,9 +283,12 @@ enum class ResolutionError : std::uint8_t {
     }
 }
 
-/// A refused operator action. `current_state` is set for WrongState, AttemptMismatch and InFlight
-/// (the state the request is in now), so a surface can show it. `refusal` is set for NotReplayable:
-/// the fixed token of the preview check that failed (preview_refusal_name).
+/// A refused operator action. `current_state` is the state the request was found in, set when the
+/// refusal came from a read of the request: WrongState, AttemptMismatch, InFlight, PayloadExpired,
+/// EffectUnknown, NotReplayable and PreviewStale carry it, so a surface can show it; the others
+/// (BadRequest, NotFound, Unavailable, QueueFull, OutcomeUnknown, DuplicateRiskUnconfirmed) carry
+/// none. `refusal` is set for NotReplayable: the fixed token of the preview check that failed
+/// (preview_refusal_name).
 struct ResolutionFailure {
     ResolutionError error = ResolutionError::Unavailable;
     std::optional<RequestState> current_state;
@@ -451,6 +466,7 @@ public:
     /// NotReplayable, PreviewStale, then QueueFull, and WrongState, AttemptMismatch or
     /// PayloadExpired again when the request moved between the checks and the change. NotFound and
     /// Unavailable answer a failed read or write, and Unavailable also an audit store that is down.
+    /// OutcomeUnknown answers a change whose commit is not confirmed (see UNKNOWN OUTCOME).
     [[nodiscard]] Result<ResolutionResult> replay(const Actor& actor, const ReplayCommand& command);
 
     /// What the next send of request `id` would be, with personal values masked, and the token a

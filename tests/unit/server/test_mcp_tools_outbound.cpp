@@ -1966,7 +1966,8 @@ TEST_CASE("outbound resolution tools: the descriptions and schemas answer the ag
     for (const char* needle :
          {"send_again", "confirm_duplicate_risk", "needs_resolution", "expected_attempt_no",
           "attempt_mismatch", "abandon", "approval_id", "retry_after_ms", "repeat true",
-          "caller_key", "cannot verify", "OutboundRequest:Write"})
+          "caller_key", "cannot verify", "OutboundRequest:Write", "outcome_unknown",
+          "preview_stale", "not_replayable"})
         CHECK(description.find(needle) != std::string::npos);
     const auto& schema = resolve["inputSchema"];
     CHECK(schema["additionalProperties"] == false);
@@ -1985,8 +1986,9 @@ TEST_CASE("outbound resolution tools: the descriptions and schemas answer the ag
 
     const auto cancel = h.served_tool(kCancel);
     const std::string cancel_text = cancel["description"].get<std::string>();
-    for (const char* needle : {"pending or retry_wait", "in_flight", "caller_key", "approval_id",
-                               "retry_after_ms", "repeat true", "OutboundRequest:Write"})
+    for (const char* needle :
+         {"pending or retry_wait", "in_flight", "caller_key", "approval_id", "retry_after_ms",
+          "repeat true", "OutboundRequest:Write", "outcome_unknown"})
         CHECK(cancel_text.find(needle) != std::string::npos);
     // A dead request with an ordering key can be cancelled, and doing so lets the key's later
     // requests be sent; one without a key cannot be cancelled.
@@ -2457,10 +2459,17 @@ TEST_CASE("outbound replay tools: the schemas and descriptions answer the agenti
          {"dead", "preview_outbound_request", "preview_token", "preview_stale", "payload_expired",
           "effect_unknown", "not_replayable", "queue_full", "expected_attempt_no",
           "attempt_mismatch", "new idempotency key", "approval_id", "repeat true", "retry_after_ms",
-          "OutboundRequest:Write"})
+          "OutboundRequest:Write", "outcome_unknown"})
         CHECK(description.find(needle) != std::string::npos);
     // A replay needs no duplicate-risk confirmation, and the description says why.
     CHECK(description.find("no duplicate-risk confirmation") != std::string::npos);
+    // Only the attempt of the latest claim is checked for an effect, and a replay on a paused
+    // connection waits at most its lifetime, then ends expired.
+    CHECK(description.find("Only the attempt of the latest claim is checked") != std::string::npos);
+    CHECK(description.find("24 hour lifetime") != std::string::npos);
+    CHECK(description.find("resume the connection first") != std::string::npos);
+    // The pack is not an input of the token: a changed pack is not_replayable, not preview_stale.
+    CHECK(description.find("its pack") == std::string::npos);
     const auto& schema = replay["inputSchema"];
     CHECK(schema["additionalProperties"] == false);
     CHECK(schema["required"] == json::array({"id", "expected_attempt_no", "preview_token"}));
@@ -2739,6 +2748,46 @@ TEST_CASE("outbound replay[pg]: every refusal of the service maps to a fixed ans
         }
         CHECK(e.dump().find(kNoteMarker) == std::string::npos);
         CHECK(e.dump().find(kPreviewToken) == std::string::npos);
+    }
+}
+
+TEST_CASE("outbound replay[pg]: an unknown outcome is an internal error with no retry hint on "
+          "replay, cancel and resolve",
+          "[pg][mcp][outbound_replay][outcome_unknown]") {
+    // The commit of a matched change is not confirmed: waiting does not help, so no retry_after_ms
+    // (null, not 0), and the text says to read the request. Not the plain unavailable answer,
+    // which promises that nothing was changed.
+    const auto check = [](const json& e) {
+        CHECK(e["code"] == kInternalError);
+        CHECK(e["message"] == "it is not known whether the change was made");
+        const auto& data = e["data"];
+        CHECK((!data.contains("retry_after_ms") || data["retry_after_ms"].is_null()));
+        CHECK(data["remediation"] ==
+              "read the request: its state, reason and generation show whether the change was "
+              "made; the same call can then be made again, and answers a repeat when the change "
+              "was made and the request has not moved on");
+        CHECK(e.dump().find("nothing was changed") == std::string::npos);
+        CHECK(e.dump().find(kNoteMarker) == std::string::npos);
+    };
+    const ob::ResolutionFailure unknown{ob::ResolutionError::OutcomeUnknown, std::nullopt};
+    {
+        Supervised s;
+        s.h.failure = unknown;
+        check(error_of(s.approved_call(kReplay, replay_args())));
+        bool failure_row = false;
+        for (const auto& row : s.h.audit_rows_of(kReplay))
+            failure_row = failure_row || row.find("reason=outcome_unknown") != std::string::npos;
+        CHECK(failure_row);
+    }
+    {
+        Supervised s;
+        s.h.failure = unknown;
+        check(error_of(s.approved_call(kCancel, cancel_args())));
+    }
+    {
+        Supervised s;
+        s.h.failure = unknown;
+        check(error_of(s.approved_call(kResolve, resolve_args("abandon"))));
     }
 }
 

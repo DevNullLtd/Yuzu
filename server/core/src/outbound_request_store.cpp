@@ -2188,6 +2188,9 @@ run_transition(pg::PgPool& pool, const std::string& sql,
         outcome.applied = true;
         outcome.state_after = *state;
         outcome.generation = static_cast<std::int32_t>(*generation);
+        // From here a failed COMMIT leaves it unknown whether the change was made: say so, never
+        // "failed".
+        fault = Error::OutcomeUnknown;
         return true;
     });
     if (!done)
@@ -2444,6 +2447,9 @@ OutboundRequestStore::replay_dead(std::string_view id, std::int32_t attempt_no,
         outcome.applied = true;
         outcome.state_after = *state_after;
         outcome.generation = static_cast<std::int32_t>(*generation);
+        // From here a failed COMMIT leaves it unknown whether the replay was made: say so, never
+        // "failed".
+        fault = Error::OutcomeUnknown;
         return true;
     });
     if (!done)

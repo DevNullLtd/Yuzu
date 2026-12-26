@@ -12506,7 +12506,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                   "status_url), with MFA; the person who made the call cannot "
                                   "approve it. Then call again with the SAME arguments plus "
                                   "approval_id. The approval covers this one action on this "
-                                  "request; a call without approval_id mints a new approval"}
+                                  "request; a call without approval_id returns the pending ticket "
+                                  "for the same arguments, or mints a new one"}
                             : std::string{
                                   "an admin must approve this approval_id (see status_url), then "
                                   "re-call this tool with the approval_id argument to execute"};

@@ -218,7 +218,10 @@ enum class RequestError : std::uint8_t {
     NotFound,
     DbError,
     /// The enqueue transaction was sent but whether it committed is not known. The request may
-    /// exist: the caller reads it by its caller key, never resubmits without the same key.
+    /// exist: the caller reads it by its caller key, never resubmits without the same key. An
+    /// operator change (cancel, delivered, send again, abandon, replay) answers it too, when its
+    /// statement matched and the commit then failed: the caller reads the request to see whether
+    /// the change was made.
     OutcomeUnknown,
     kCount,
 };
@@ -482,6 +485,14 @@ inline constexpr std::string_view kOperatorResend = "operator_resend";
 inline constexpr std::string_view kOperatorReplayed = "operator_replayed";
 inline constexpr std::string_view kOperatorAbandoned = "operator_abandoned";
 } // namespace reason
+
+/// The two attempt results (the `result` text of an attempt row) with which the sender ends an
+/// attempt whose effect on the vendor is unknown. The sender writes them and the resolution
+/// service's check of an earlier attempt reads them, so both use these.
+namespace attempt_result {
+inline constexpr std::string_view kAmbiguous = "ambiguous";
+inline constexpr std::string_view kException = "exception";
+} // namespace attempt_result
 
 /// Longest `external_ref` the store accepts (the column's own bound, in bytes here).
 inline constexpr std::size_t kMaxExternalRefBytes = 256;

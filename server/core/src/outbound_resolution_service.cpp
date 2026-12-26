@@ -43,17 +43,6 @@ bool looks_like_uuid(std::string_view text) {
     return true;
 }
 
-/// The preview token's shape: 32 lower-case hex digits.
-bool looks_like_token(std::string_view text) {
-    if (text.size() != 32)
-        return false;
-    for (const char c : text) {
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
-            return false;
-    }
-    return true;
-}
-
 /// Equal tokens, compared without stopping at the first difference.
 bool tokens_equal(std::string_view a, std::string_view b) {
     if (a.size() != b.size())
@@ -64,14 +53,15 @@ bool tokens_equal(std::string_view a, std::string_view b) {
     return diff == 0;
 }
 
-/// The result labels the sender gives an attempt whose effect on the vendor is unknown.
-constexpr std::string_view kAmbiguousAttemptResult = "ambiguous";
-constexpr std::string_view kExceptionAttemptResult = "exception";
-
-/// Does the request's latest claim leave an effect the engine cannot rule out? The attempt row with
-/// the highest attempt number counts only when it belongs to the request's own latest claim (its
-/// number is `current_attempt_no`); a claim refused before the send writes no attempt row, and an
-/// earlier row is then an earlier generation that a send again already settled. For that row the
+/// Does the request's latest claim leave an effect the engine cannot rule out? Only the attempt of
+/// the latest claim is looked at: the attempt row with the highest attempt number counts when its
+/// number is `current_attempt_no`. A claim refused before the send writes no attempt row, and the
+/// highest row is then an earlier claim's, which is not looked at: an earlier attempt that may have
+/// had an effect ended in `needs_resolution`, and the request left it only by an operator's send
+/// again, who accepted the duplicate risk then. So a replay of a request that an operator sent
+/// again, whose latest claim was then refused before the send, is not refused here: the operator
+/// who replays it reads the request's audit rows (the outcome rows of its attempts and the resolve
+/// rows) and searches the vendor first. For the latest claim's row the
 /// answer is true when it has no settled result, arrived late, or ended ambiguous or by an
 /// exception. No such row (a request refused before any send) is false.
 bool effect_unknown(const std::vector<AttemptEvidence>& attempts, std::int32_t current_attempt_no) {
@@ -83,7 +73,8 @@ bool effect_unknown(const std::vector<AttemptEvidence>& attempts, std::int32_t c
     if (latest == nullptr || latest->attempt_no != current_attempt_no)
         return false;
     return !latest->result || !latest->settled_at_ms || latest->late_result ||
-           *latest->result == kAmbiguousAttemptResult || *latest->result == kExceptionAttemptResult;
+           *latest->result == attempt_result::kAmbiguous ||
+           *latest->result == attempt_result::kException;
 }
 
 /// A read failure of the store as the service reports it.
@@ -341,7 +332,7 @@ ResolutionService::resolve(const Actor& actor, const ResolveCommand& command) {
                                                   !valid_external_ref(*command.external_ref));
     // A preview token belongs to `send_again` only, and must have the token's shape.
     const bool token_bad = command.preview_token && (plan.kind != Plan::Kind::SendAgain ||
-                                                     !looks_like_token(*command.preview_token));
+                                                     !valid_preview_token(*command.preview_token));
     if (actor.principal.empty() || !looks_like_uuid(command.id) ||
         command.expected_attempt_no < 0 || ref_bad || token_bad ||
         (command.note && !valid_note(*command.note))) {
@@ -367,7 +358,7 @@ ResolutionService::resolve(const Actor& actor, const ResolveCommand& command) {
 ResolutionService::Result<ResolutionResult>
 ResolutionService::replay(const Actor& actor, const ReplayCommand& command) {
     if (actor.principal.empty() || !looks_like_uuid(command.id) ||
-        command.expected_attempt_no < 0 || !looks_like_token(command.preview_token) ||
+        command.expected_attempt_no < 0 || !valid_preview_token(command.preview_token) ||
         (command.note && !valid_note(*command.note))) {
         count("replay", "refused");
         return std::unexpected(ResolutionFailure{ResolutionError::BadRequest, std::nullopt});
@@ -708,6 +699,11 @@ ResolutionService::Result<ResolutionResult> ResolutionService::run(const Actor& 
                 return fail(ResolutionError::NotFound, std::nullopt, "refused");
             if (change.error() == RequestError::QueueFull)
                 return fail(ResolutionError::QueueFull, std::nullopt, "refused");
+            // The statement matched and the commit then failed: whether the change was made is not
+            // known. It is not made again and the request is not read again here; the caller reads
+            // it. Unavailable would say that nothing was changed.
+            if (change.error() == RequestError::OutcomeUnknown)
+                return fail(ResolutionError::OutcomeUnknown, std::nullopt, "failed");
             return fail(ResolutionError::Unavailable, std::nullopt, "failed");
         }
         if (change->applied)
