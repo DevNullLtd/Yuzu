@@ -7214,6 +7214,55 @@ TEST_CASE("ScimRoutes: a revive that loses the externalId race undoes its reacti
     CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
 }
 
+TEST_CASE("ScimRoutes: the externalId pre-check deactivates an account left active with no mapping",
+          "[pg][scim][routes][compensation][revive]") {
+    Fixture f;
+    // A holder of the externalId, and a tombstone for the userName that asks for it.
+    REQUIRE(f.post("/scim/v2/Users", {{"userName", "xavi"}, {"externalId", "ext-heal"}})->status ==
+            201);
+    auto created = json::parse(f.post("/scim/v2/Users", {{"userName", "ivo"}})->body);
+    REQUIRE(f.del("/scim/v2/Users/" + created["id"].get<std::string>())->status == 204);
+    REQUIRE_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
+
+    SECTION("an inactive tombstone is left alone") {
+        const auto res = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
+        REQUIRE(res);
+        CHECK(res->status == 409);
+        CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
+        CHECK(audit_rows(f, "scim.user.compensation_failed", "ivo").empty());
+        const auto denied = audit_rows(f, "scim.user.provisioned", "ivo");
+        REQUIRE_FALSE(denied.empty());
+        CHECK(denied.back().detail.find("unmapped active account deactivated") ==
+              std::string::npos);
+    }
+    SECTION("an active unmapped account is deactivated by the refusal") {
+        // The state an earlier revive leaves when its undo is refused or its mapping read faults.
+        REQUIRE(f.auth_mgr.reactivate_user("ivo"));
+        REQUIRE(f.auth_mgr.get_user_role("ivo").has_value());
+        REQUIRE_FALSE(f.scim_store->get_by_username("ivo").has_value());
+
+        const auto res = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
+        REQUIRE(res);
+        CHECK(res->status == 409);
+        CHECK(json::parse(res->body)["scimType"] == "uniqueness");
+        CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
+        CHECK_FALSE(f.scim_store->get_by_username("ivo").has_value());
+        CHECK(compensation_failed(f, "guard_refused_last_administrator") == 0.0);
+        CHECK(audit_rows(f, "scim.user.compensation_failed", "ivo").empty());
+        const auto denied = audit_rows(f, "scim.user.provisioned", "ivo");
+        REQUIRE_FALSE(denied.empty());
+        CHECK(denied.back().result == "denied");
+        CHECK(denied.back().detail.find("unmapped active account deactivated") !=
+              std::string::npos);
+
+        // A repeat finds the account already down and changes nothing.
+        const auto again = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
+        REQUIRE(again);
+        CHECK(again->status == 409);
+        CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
+    }
+}
+
 TEST_CASE("ScimRoutes: a compensation that SUCCEEDS still answers the original 409 and "
           "deactivates the just-created account (#4966)",
           "[pg][scim][routes][lastadmin][compensation]") {

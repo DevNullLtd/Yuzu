@@ -2615,11 +2615,44 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             if (!input.external_id.empty()) {
                 if (auto colliding = scim_store->find_by_external_id(input.external_id);
                     colliding.has_value() && colliding->username != input.user_name) {
+                    // This userName has no mapping (the check above) and its account may still be
+                    // ACTIVE: an earlier revive whose undo was refused, or whose mapping read
+                    // faulted, leaves exactly that. Such an account has no scim_id to DELETE or
+                    // PATCH, so it could not be deprovisioned through SCIM while this 409 keeps
+                    // answering. Run the same guarded undo the collision branch below runs, so
+                    // the 409 leaves the account down. An account that is already inactive (the
+                    // ordinary tombstone) is left alone. The state read is not atomic with the
+                    // undo: a concurrent request that reactivated this userName and has not yet
+                    // written its mapping is deactivated too, and then maps an inactive account
+                    // (the accepted narrowed race: it fails closed, and a PATCH or PUT that sets
+                    // `active` heals it). An unanswerable state read skips the undo and answers
+                    // the 409, which is the answer without this heal.
+                    const auto active = auth_mgr->account_is_active(input.user_name);
+                    bool healed = false;
+                    if (!active.has_value()) {
+                        spdlog::warn("SCIM: could not read whether '{}' is active before the "
+                                     "externalId refusal; no undo attempted",
+                                     ::yuzu::log_key_token(input.user_name));
+                    } else if (*active) {
+                        if (!compensate_created_account(auth_mgr, audit_store, analytics_store,
+                                                        req, input.user_name,
+                                                        "revive_precheck_unmapped_active")) {
+                            send_scim_error(res, 500, "failed to deactivate the unmapped account");
+                            audit(auth_mgr, audit_store, req, "scim.user.provisioned", "failure",
+                                  input.user_name,
+                                  "externalId held by another resource; undo did not complete; "
+                                  "see scim.user.compensation_failed");
+                            record_request(auth_mgr, "create", 500);
+                            return;
+                        }
+                        healed = true;
+                    }
                     send_scim_error(res, 409, "externalId already mapped to another resource",
                                     "uniqueness");
                     audit(auth_mgr, audit_store, req, "scim.user.provisioned", "denied",
                           input.user_name,
-                          "externalId already mapped to scim_id=" + colliding->scim_id);
+                          "externalId already mapped to scim_id=" + colliding->scim_id +
+                              (healed ? "; unmapped active account deactivated" : ""));
                     record_request(auth_mgr, "create", 409);
                     return;
                 }
@@ -2849,8 +2882,8 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     // reactivation too: the answer is a 409 the IdP cannot act on until the
                     // holder is gone, and an account left ACTIVE with no mapping could never be
                     // deprovisioned through SCIM (no scim_id to DELETE or PATCH). The next POST
-                    // meets the pre-check 409 above with nothing to undo, and converges once the
-                    // holder's mapping is deleted. Same guarded undo; a refusal is the 500 below.
+                    // meets the pre-check 409 above, which converges once the holder's mapping is
+                    // deleted. Same guarded undo; a refusal is the 500 below.
                     const bool revived_this_call = source_result.has_value();
                     // A concurrent request for the SAME userName may have mapped it since the
                     // `get_by_username` check above: that account is its winner's, and the undo
