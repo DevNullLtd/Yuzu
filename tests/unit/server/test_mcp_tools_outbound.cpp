@@ -25,6 +25,8 @@
 #include "mcp_tool_deps.hpp"
 #include "outbound_connection_admin.hpp"
 #include "outbound_connection_health.hpp"
+#include "openapi_spec_access.hpp"
+#include "outbound_registry.hpp"
 
 #include "outbound_connection_pg_support.hpp"
 #include "approval_manager.hpp"
@@ -2409,6 +2411,38 @@ TEST_CASE("outbound replay tools: classification, annotations and the write set"
     // The preview changes nothing; the registry marks it a write only because it holds Write.
     CHECK(preview["annotations"]["destructiveHint"] == false);
     CHECK(preview["annotations"]["idempotentHint"] == true);
+}
+
+TEST_CASE("outbound preview: the served guarantee schema lists every guarantee class",
+          "[mcp][outbound_replay][preview]") {
+    Harness h;
+    const auto schema = h.served_tool(kPreview)["outputSchema"]["properties"]["guarantee"];
+    REQUIRE(schema.contains("enum"));
+    // The served list is the registry's list, in registry order: a class added to the registry
+    // without this schema fails here.
+    json expected = json::array();
+    for (std::size_t i = 0; i < static_cast<std::size_t>(ob::GuaranteeClass::kCount); ++i)
+        expected.push_back(std::string{ob::name(static_cast<ob::GuaranteeClass>(i))});
+    CHECK(schema["enum"] == expected);
+    CHECK(schema["enum"] == json::array({"receiver_dedup", "none", "probe_reconcile"}));
+    CHECK(yuzu::test::schema_violation(schema, "probe_reconcile") == "");
+    CHECK_FALSE(yuzu::test::schema_violation(schema, "probe-reconcile").empty());
+    CHECK_FALSE(yuzu::test::schema_violation(schema, "hold").empty());
+}
+
+TEST_CASE("outbound preview: the OpenAPI guarantee schema lists the same classes as the MCP tool",
+          "[rest][outbound_replay][preview]") {
+    const auto spec = json::parse(yuzu::server::openapi_spec_json());
+    const auto& guarantee = spec["components"]["schemas"]["OutboundRequestPreview"]["properties"]
+                                ["data"]["properties"]["guarantee"];
+    REQUIRE(guarantee.contains("enum"));
+    json expected = json::array();
+    for (std::size_t i = 0; i < static_cast<std::size_t>(ob::GuaranteeClass::kCount); ++i)
+        expected.push_back(std::string{ob::name(static_cast<ob::GuaranteeClass>(i))});
+    CHECK(guarantee["enum"] == expected);
+    Harness h;
+    CHECK(guarantee["enum"] ==
+          h.served_tool(kPreview)["outputSchema"]["properties"]["guarantee"]["enum"]);
 }
 
 TEST_CASE("outbound replay tools: the replay and the preview both need a ticket at the supervised "

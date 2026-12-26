@@ -40,7 +40,7 @@ namespace {
 
 const char* sender_pack_json() {
     return R"json({
-  "pack_format": 1, "registry_version": 5, "name": "example_api", "version": 1,
+  "pack_format": 1, "registry_version": 6, "name": "example_api", "version": 1,
   "evidence": {"receiver_dedup": {"source": "vendor_documentation",
       "reference": "Example API guide, section 4", "note": "One effect per key for 24 hours."}},
   "definitions": [
@@ -91,7 +91,7 @@ std::string budget_pack_json(const std::string& name, const std::string& scope) 
         return text;
     };
     return R"json({
-  "pack_format": 1, "registry_version": 5, "name": ")json" +
+  "pack_format": 1, "registry_version": 6, "name": ")json" +
            name + R"json(", "version": 1,
   "evidence": {"receiver_dedup": {"source": "vendor_documentation",
       "reference": "Example API guide, section 4", "note": "One effect per key for 24 hours."}},

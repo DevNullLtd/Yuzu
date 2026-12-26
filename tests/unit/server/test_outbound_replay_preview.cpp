@@ -27,7 +27,7 @@ namespace {
 
 const char* preview_pack_json() {
     return R"json({
-  "pack_format": 1, "registry_version": 5, "name": "preview_api", "version": 1,
+  "pack_format": 1, "registry_version": 6, "name": "preview_api", "version": 1,
   "evidence": {"receiver_dedup": {"source": "vendor_documentation",
       "reference": "Example API guide, section 4", "note": "One effect per key for 24 hours."}},
   "definitions": [

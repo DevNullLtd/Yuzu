@@ -14,11 +14,12 @@
 /// this one; none defines another spelling of an enumerator or another copy of a bound listed
 /// below.
 ///
-/// What this registry leaves out on purpose: a lookup or probe read role, an equality filter
-/// dialect, a response-cardinality check and the two guarantee classes that need a lookup or a
-/// probe to resolve an uncertain send (a unique-key class and a probe-and-reconcile class). None
-/// has a caller yet; each would arrive with its caller, as new enumerators, under a new registry
-/// version.
+/// What this registry leaves out on purpose: a general lookup read role, a general equality filter
+/// dialect and the guarantee class that needs a lookup to resolve an uncertain send (a unique-key
+/// class). None has a caller yet; each would arrive with its caller, as new enumerators, under a
+/// new registry version. The probe-and-reconcile class is here: its check is a read that declares
+/// how to match its answer to the key (`ProbeMatch`, outbound_request_definition.hpp) and holds one
+/// key filter, and nothing else in this registry is a lookup.
 ///
 /// Used by the pack parser (outbound_pack.hpp), the definition model
 /// (outbound_request_definition.hpp), the renderer
@@ -47,8 +48,9 @@ namespace yuzu::server::outbound {
 /// kMaxExtractedBytes. Version 4 (PR 1.2) added the pack bounds, EvidenceSource and more reserved
 /// headers, and tightened what a definition may hold (see outbound_request_definition.hpp).
 /// Version 5 includes the throttle declaration: ResetForm, ThrottleScope and the two bounds that
-/// follow kMaxEvidenceNoteBytes.
-inline constexpr std::uint32_t kOutboundRegistryVersion = 5;
+/// follow kMaxEvidenceNoteBytes. Version 6 includes the probe-and-reconcile guarantee class, its
+/// `OnAbsent` enum and the two settle-delay bounds that follow kMaxDedupWindow.
+inline constexpr std::uint32_t kOutboundRegistryVersion = 6;
 
 /// Whether a request may change the vendor's state.
 enum class Effect : std::uint8_t { Read, Mutation, kCount };
@@ -74,7 +76,14 @@ enum class BodyEncoding : std::uint8_t { Json, kCount };
 /// What protects a mutation from being applied twice after an uncertain send.
 ///   ReceiverDedup: the vendor deduplicates on a key we send (the wire key).
 ///   None: nothing; an uncertain send waits for an operator.
-enum class GuaranteeClass : std::uint8_t { ReceiverDedup, None, kCount };
+///   ProbeReconcile: the vendor has no dedup key, but the mutation carries the wire key in its
+///   body and the pack names a read (the check) that finds the record by it. The sender sends no
+///   check: an uncertain send waits for an operator, as for None.
+enum class GuaranteeClass : std::uint8_t { ReceiverDedup, None, ProbeReconcile, kCount };
+
+/// What a probe-and-reconcile request does when its check finds no record.
+///   Hold: wait for an operator; the request is never sent again by itself.
+enum class OnAbsent : std::uint8_t { Hold, kCount };
 
 /// Where a receiver-dedup mutation carries its wire key.
 enum class KeyCarrier : std::uint8_t { Header, BodyPointer, kCount };
@@ -167,7 +176,10 @@ template <class E, std::size_t N> struct NameTable {
     return NameTable<BodyEncoding, 1>{{"json"}}(v);
 }
 [[nodiscard]] constexpr std::string_view name(GuaranteeClass v) noexcept {
-    return NameTable<GuaranteeClass, 2>{{"receiver_dedup", "none"}}(v);
+    return NameTable<GuaranteeClass, 3>{{"receiver_dedup", "none", "probe_reconcile"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(OnAbsent v) noexcept {
+    return NameTable<OnAbsent, 1>{{"hold"}}(v);
 }
 [[nodiscard]] constexpr std::string_view name(KeyCarrier v) noexcept {
     return NameTable<KeyCarrier, 2>{{"header", "body_pointer"}}(v);
@@ -272,6 +284,9 @@ inline constexpr std::size_t kMaxExtractedBytes = 1024;
 /// Shortest and longest window in which a vendor treats a repeated key as a repeat.
 inline constexpr std::chrono::seconds kMinDedupWindow{1};
 inline constexpr std::chrono::seconds kMaxDedupWindow{30 * 24 * 3600};
+/// Shortest and longest wait between an uncertain send and the check that looks for its record.
+inline constexpr std::chrono::seconds kMinProbeSettleDelay{1};
+inline constexpr std::chrono::seconds kMaxProbeSettleDelay{3600};
 
 // Pack bounds (outbound_pack.hpp).
 /// Largest pack document, in bytes.

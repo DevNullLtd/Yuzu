@@ -564,3 +564,79 @@ TEST_CASE("wire key: length cap kMaxWireKeyLen", "[outbound_encoders]") {
     CHECK(!is_wire_key(std::string(10000, 'a')));
     CHECK(is_wire_key("a"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Key filter: the field name and the equality text
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("key filter: is_key_filter_field is a letter then letters, digits and underscore",
+          "[outbound_encoders]") {
+    STATIC_REQUIRE(kMaxKeyFilterFieldLen == 64);
+    STATIC_REQUIRE(is_key_filter_field("ref"));
+    STATIC_REQUIRE(is_key_filter_field("u_ref_2"));
+    STATIC_REQUIRE(is_key_filter_field("X"));
+    STATIC_REQUIRE(!is_key_filter_field(""));
+    // Every byte at the first position: only a letter passes.
+    int first_ok = 0;
+    int later_ok = 0;
+    std::vector<unsigned> wrong;
+    for (unsigned b = 0; b < 256; ++b) {
+        const char c = static_cast<char>(b);
+        const bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        const bool other = (c >= '0' && c <= '9') || c == '_';
+        if (is_key_filter_field(std::string(1, c)) != letter)
+            wrong.push_back(b);
+        if (is_key_filter_field("a" + std::string(1, c)) != (letter || other))
+            wrong.push_back(b + 1000);
+        first_ok += letter ? 1 : 0;
+        later_ok += (letter || other) ? 1 : 0;
+    }
+    CHECK(wrong.empty());
+    CHECK(first_ok == 52);
+    CHECK(later_ok == 63);
+    // Other spellings a filter must never carry.
+    for (const auto& f : {"1a"s, "_a"s, "a b"s, "a=b"s, "a&b"s, "a.b"s, "a-b"s, "a%3D"s, "a\0b"s,
+                          "caf\xC3\xA9"s, "a\n"s, "a/b"s})
+        CHECK(!is_key_filter_field(f));
+}
+
+TEST_CASE("key filter: the length cap kMaxKeyFilterFieldLen", "[outbound_encoders]") {
+    CHECK(is_key_filter_field(std::string(kMaxKeyFilterFieldLen, 'a')));
+    CHECK(is_key_filter_field("a" + std::string(kMaxKeyFilterFieldLen - 1, '_')));
+    CHECK(!is_key_filter_field(std::string(kMaxKeyFilterFieldLen + 1, 'a')));
+    CHECK(!is_key_filter_field(std::string(kMaxKeyFilterFieldLen - 1, 'a') + "."));
+    CHECK(!is_key_filter_field(std::string(10000, 'a')));
+}
+
+TEST_CASE("key filter: build_equality_filter gives the unencoded field=key text",
+          "[outbound_encoders]") {
+    const auto r = build_equality_filter("u_ref", "abc-123_X");
+    REQUIRE(r.has_value());
+    CHECK(*r == "u_ref=abc-123_X");
+    // The caller encodes it as one query value: the '=' is data there.
+    CHECK(encode_query_value(*r).value() == "u_ref%3Dabc-123_X");
+    // The longest field and the longest key.
+    const std::string field(kMaxKeyFilterFieldLen, 'f');
+    const std::string key(kMaxWireKeyLen, 'k');
+    CHECK(build_equality_filter(field, key).value() == field + "=" + key);
+}
+
+TEST_CASE("key filter: build_equality_filter refuses a bad field or a bad wire key",
+          "[outbound_encoders]") {
+    for (const auto& f : {""s, "1a"s, "a=b"s, "a b"s, "a&b"s, "a%3D"s, "a\nb"s,
+                          std::string(kMaxKeyFilterFieldLen + 1, 'a')}) {
+        const auto r = build_equality_filter(f, "key");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == EncodeFault::InvalidFilterField);
+    }
+    for (const auto& k : {""s, "a b"s, "a&b=c"s, "a.b"s, "a%2D"s, "a/b"s, "a\nb"s, "caf\xC3\xA9"s,
+                          std::string(kMaxWireKeyLen + 1, 'k')}) {
+        const auto r = build_equality_filter("ref", k);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == EncodeFault::InvalidWireKey);
+    }
+    // Both bad: the field is checked first.
+    CHECK(build_equality_filter("", "").error() == EncodeFault::InvalidFilterField);
+    CHECK(encode_fault_name(EncodeFault::InvalidFilterField) == "invalid_filter_field");
+    CHECK(encode_fault_name(EncodeFault::InvalidWireKey) == "invalid_wire_key");
+}
