@@ -1018,20 +1018,15 @@ std::uint64_t own_start_token() {
     return token;
 }
 
-/// The row the listing of this process gives `handle`, an empty row when there is none.
+/// The row the listing of this process gives `handle`; the case fails when there is none.
 sh::OpenDescriptor listed_row(const WinHandle& handle) {
     const auto read = yuzu::agent::read_open_descriptors(static_cast<std::uint32_t>(::GetCurrentProcessId()), 20s);
     REQUIRE(read.status == BoundedStatus::Completed);
     REQUIRE(read.list.processes.size() == 1);
-    for (const auto& row : read.list.processes[0].rows)
-        if (row.number == value_of(handle))
-            return row;
-    return {};
-}
-
-/// The file index the listing gives `handle`: its row's object id, 0 when the row has none.
-std::uint64_t listed_file_index(const WinHandle& handle) {
-    return listed_row(handle).object_id;
+    const auto& rows = read.list.processes[0].rows;
+    const auto row = std::ranges::find(rows, value_of(handle), &sh::OpenDescriptor::number);
+    REQUIRE(row != rows.end());
+    return *row;
 }
 
 /// The handle's value in this process, the process's stamp, the action's token and the file index and volume serial
@@ -1233,7 +1228,7 @@ TEST_CASE("a file index or volume serial that is not the handle's is descriptor_
     // (the reopen refuses a remote device first); the request that matches goes on to that rule, and has a digest only
     // where the volume's stamp is trusted.
     const bool trusted = volume_trusted(holder);
-    const std::uint64_t index = listed_file_index(holder);
+    const std::uint64_t index = listed_row(holder).object_id;
     REQUIRE(index != 0); // the listing gives a disk file its index
 
     auto wrong = handle_request(holder);
@@ -1285,7 +1280,7 @@ TEST_CASE("a handle value reused for another file is descriptor_reused, then has
         if (!volume_trusted(holder))
             YUZU_SKIP_OR_FAIL_OVERSIZE_IMAGE(no_trusted_volume(second, "no digest is given on it"));
         value = value_of(holder);
-        first_index = listed_file_index(holder);
+        first_index = listed_row(holder).object_id;
         REQUIRE(first_index != 0);
         auto request = handle_request(holder, token);
         request.expected_object_id = first_index;
@@ -1311,7 +1306,7 @@ TEST_CASE("a handle value reused for another file is descriptor_reused, then has
     CHECK(refused.hex.empty());
     // Asked with what a listing of the new file says, the new file is hashed and the first file's digest is not served.
     auto fresh = handle_request(reused, token);
-    fresh.expected_object_id = listed_file_index(reused);
+    fresh.expected_object_id = listed_row(reused).object_id;
     REQUIRE(fresh.expected_object_id != first_index);
     const auto again = yuzu::agent::hash_open_descriptor(fresh, 20s);
     CHECK(again.outcome == DescriptorHashOutcome::ok);
