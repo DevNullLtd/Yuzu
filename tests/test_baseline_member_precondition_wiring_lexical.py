@@ -23,14 +23,15 @@ SRC = REPO_ROOT / "server" / "core" / "src"
 SETS = re.compile(r"\.members_need_precondition\s*=\s*true\s*;")
 
 
+_LEX = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"', re.DOTALL)
+
+
 def code_only(text: str) -> str:
-    """Drop // comments and string literal contents, enough for this one pattern."""
-    out = []
-    for line in text.splitlines():
-        line = re.sub(r'"(?:\\.|[^"\\])*"', '""', line)
-        line = line.split("//", 1)[0]
-        out.append(line)
-    return "\n".join(out)
+    """Drop // and /* */ comments and string literal contents, enough for this one pattern.
+
+    One left-to-right pass, so whichever of a comment or a string starts first wins: a quote
+    inside a comment and a comment marker inside a string both stay inert."""
+    return _LEX.sub(lambda m: '""' if m.group(0).startswith('"') else " ", text)
 
 
 def sets_flag(text: str) -> bool:
@@ -42,6 +43,11 @@ def selftest() -> None:
     assert not sets_flag("// deps.members_need_precondition = true;")
     assert not sets_flag('auto s = "deps.members_need_precondition = true;";')
     assert not sets_flag("deps.members_need_precondition = false;")
+    assert not sets_flag("/* deps.members_need_precondition = true; */")
+    assert not sets_flag("/*\n deps.members_need_precondition = true;\n*/\nint x = 1;")
+    assert not sets_flag("/* it's */ // deps.members_need_precondition = true;")
+    assert sets_flag('log("a // b"); deps.members_need_precondition = true;')
+    assert sets_flag("/* note */ deps.members_need_precondition = true;")
 
 
 def main() -> int:
