@@ -1,0 +1,12 @@
+- **Approve and reject answer a person-mapping fault with a retryable `503` or a final `409`.** When
+  the person mapping behind an approval could not be read, `POST /api/v1/approvals/{id}/approve`
+  and `/reject` answer `503` with `retry_after_ms` `5000` and the ticket is unchanged (a failed
+  read of the excluded accounts refuses approve only; a failed read of the submitter's mapping
+  refuses both). When the mapping can never be decided (an ambiguous SCIM link, more than 32 `#`
+  splits in a name, or an invalid name), approve answers `409` with `retry_after_ms` null and the
+  request should be rejected; reject goes ahead and its audit detail records
+  `person_mapping_undecidable=<cause>`. An MCP redemption in the same state answers
+  `mapping_undecidable` with no retry hint and does not consume the ticket. The Approvals page
+  hides Approve and offers Reject when only Approve is held back. The continuation cover of a multi-slice read also refuses a reviewer the mapping places
+  on the submitter's person, and an unreadable mapping is the retryable store error. A client that
+  retried every failure unchanged must stop on the `409`.

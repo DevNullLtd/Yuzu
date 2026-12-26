@@ -1455,6 +1455,16 @@ an operational caveat of the rotation, not a code defect; plan an
 entity_id rotation with a brief window where you also expect to
 re-validate SAML session coverage for affected users.
 
+## SCIM links and the four-eyes person
+
+A SCIM link also decides who counts as the same human in a four-eyes approval. An OIDC or SAML identity that is linked to a SCIM user has the person `scim:<scim id>` (the SCIM resource id), so two identities linked to one SCIM user are one human for approvals, and an administrator can set a local account to that same person (see [Who counts as the same person](instructions.md#who-counts-as-the-same-person) and the Person column in [RBAC](rbac.md#account-to-person-mapping-four-eyes)). An account with no person is compared by its account name.
+
+- **Both sources count.** A person set by hand on an identity and the person its SCIM link gives are both used in the comparison, so a link that forms later does not split the identity from the account it was set to match. The mapping list marks such an identity `shadowed` when the two differ.
+- **A change at the identity provider changes the person.** When the identity provider moves a linked identity to another SCIM user, deletes the link or truncates the table, the identity's person changes with it. Every such change is written by a database trigger into the append-only table `account_person_store.link_change_history` (`principal`, `op`, `old_scim_id`, `new_scim_id`, `version`, `changed_at`); that table, not an `account_person.*` audit row, is the record of the change. See [Reconstructing who counted as the same person](audit-log.md#reconstructing-who-counted-as-the-same-person-four-eyes) for the query.
+- **A residual that stays open.** A local account set by hand to `scim:X` and an SSO identity that is never set by hand read as two people after the identity provider moves that identity to another SCIM user Y. The move is in `link_change_history`. Setting both accounts by hand to one person closes it.
+- **Deprovisioning does not remove the person.** A SCIM resource delete or an inactive user does not delete or change the link row, so the identity keeps its `scim:<id>` person; the link is not a sign that the person is still active.
+- **The triggers live on the SCIM link tables.** The account-to-person store's migration attaches two triggers each to `scim_store.identity_links` and `scim_store.saml_identity_links`; the SCIM store's own code and migrations are unchanged. A later change to the SCIM store that drops or recreates either link table removes those triggers, and the server then refuses to start until they are restored (see the [server administration guide](server-admin.md#account-to-person-store-link-triggers)). An operator who restores or migrates the SCIM store must restore the account-to-person store with it.
+
 ## Reprovisioning a returning employee
 
 If someone leaves and is later re-hired, and your IdP re-issues a `POST`

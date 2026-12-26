@@ -836,11 +836,11 @@ by each handler.
 - **One table.** `step_up_policy.hpp`'s `kStepUpPolicy` classifies every
   mutating (`POST`/`PUT`/`PATCH`/`DELETE`) route by its exact `(method,
   registered pattern)`; there are no prefixes or wildcards. The classes are
-  `kRequired` (a fresh proof is needed; 49 rows), `kFactorCredential` (the two
+  `kRequired` (a fresh proof is needed; 51 rows), `kFactorCredential` (the two
   rows that issue or retire a second factor, recovery-code regeneration and MFA
   disable: a fresh proof bound to the current factor, a local interactive
   session only, and never the window-0 hatch; a `static_assert` closes the class
-  to those two rows, which together with the 49 are the 51 enforced routes),
+  to those two rows, which together with the 51 are the 53 enforced routes),
   `kOwnGate` (the three JIT-elevation routes,
   whose handler applies a stricter gate that the chokepoint leaves alone),
   `kExempt` (a recorded reason: pre-session, self-service, read-shaped,
@@ -1109,7 +1109,7 @@ by each handler.
   server's route table is sealed: a later mutating registration through the
   route sink that has no row is not registered, is logged as critical and
   makes the sink throw. Adding a mutating route therefore means adding a row.
-- **Scope.** A fresh MFA proof is required on 51 named high-risk routes (plus
+- **Scope.** A fresh MFA proof is required on 53 named high-risk routes (plus
   the three JIT-elevation routes, whose handlers apply their own gate) for
   MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`;
   un-enrolled accounts and API/MCP tokens pass (except on the two
@@ -1425,8 +1425,11 @@ the dashboard Approvals page (which posts to the same routes) and the MCP tools 
   are enrolled by validation and are judged like any local account;
 - a **human principal**, never an engine principal;
 - a reviewer that is **not the submitter** (unchanged, enforced in `ApprovalManager`). The comparison is
-  reviewer account name against submitter account name, so one person holding two identities counts as two
-  reviewers; this is a recorded exception (ADR-1005, 2026-10-19 addendum), not a guarantee of distinct people;
+  by person where an account is mapped to one (a SCIM link or an administrator-set person; two accounts are one human
+  when any person id of one equals any person id of the other) and by account name where it is not, so one person
+  holding two identities counts as two reviewers until every account is mapped to that person; this is a recorded
+  exception (ADR-1005, 2026-10-19 addendum), not a guarantee of distinct people (see "Who counts as the same person"
+  in the instructions manual);
 - on the REST routes (the dashboard page included), a **same-site `Origin` (or `Referer`)** on the
   cookie `POST`, decided centrally by the server-wide check (after authentication and before step-up
   evaluation, challenge emission and route-handler effects; the route's own copy, after the permission
@@ -2908,11 +2911,11 @@ applies to these two flags).
 ### MFA enforcement with SAML
 
 **MFA step-up is not supported for SAML sessions in this release.** A SAML
-session hitting any step-up-gated route (the 51 listed in the REST API
+session hitting any step-up-gated route (the 53 listed in the REST API
 reference under "Step-up envelope on high-risk endpoints": token, session,
 engine-principal and RBAC lifecycle, Guardian rule and guard writes, software
 deploy, approval approve/reject, user delete/role change, MFA recovery-code regeneration and disable),
-or any of the three JIT-elevation routes (53 routes in all; the elevation routes apply the same check in their own handler),
+or any of the three JIT-elevation routes (56 routes in all; the elevation routes apply the same check in their own handler),
 receives a `403` with `"MFA step-up is not available for SAML sessions in this
 release"`, regardless of `--mfa-enforcement` mode (the one exception is a disabled window: with
 `--mfa-step-up-window-secs` at `0` or less, SAML sessions pass the 51 `kRequired` routes enforced by the

@@ -118,8 +118,7 @@ JSON-RPC error responses from the denial paths (read-only mode, tier policy, app
 > canonical JSON of the tool arguments, with every `secret`, `grant_secret`, `grant_id` and `client_secret` value at any depth replaced by a `<redacted:sha256:...>` marker, so the approvals reads never return a secret and a recall with a different secret does not match. The marker hashes the value's JSON text for every type, so the string "5" and the number 5 bind different markers and a recall must repeat each argument exactly; invalid UTF-8 in a value is replaced, never thrown. The marker is an unkeyed SHA-256, so a low-entropy value could be confirmed offline by a reader of the approvals (an accepted trade-off: `grant_id` is only a lookup key and `secret` is a high-entropy bearer value). A string value under any key named `url`, at any depth, has only its userinfo (`user:pass@`) replaced by such a marker (the scheme, host and path stay readable); it is redacted, not refused.) and returns the envelope above. A person
 > approves it (dashboard Approvals page / REST `POST /api/approvals/{id}/approve` on an
 > interactive session with an enrolled MFA factor and a fresh proof (#6079); an MCP or API token cannot approve;
-> the store requires the reviewer's account name to differ from the submitter's, which does not
-> prove two different people when one person holds two identities). The caller then
+> the store requires the reviewer to be a different human than the submitter: a different account name, and not the same person by the account-to-person mapping; an account with no mapping is compared by name, so two unmapped identities of one person are not caught). The caller then
 > **re-calls the same tool** passing the returned `approval_id` as an argument;
 > the server verifies the approval is (a) approved, (b) for this exact tool
 > (`definition_id`), (c) for these exact arguments (canonical-args match,

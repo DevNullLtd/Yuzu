@@ -40,6 +40,27 @@ Behind a reverse proxy, load balancer or NAT the key is the proxy's address unti
 
 During a flood of about 1,048,576 keys or more, new clients are denied almost entirely (per replica); reserved sources (above) are not in that key space. The login and API limiters also hold at most 1,048,576 keys each; beyond that new clients share one overflow bucket per replica and are answered `429` once it is spent (near-total denial for new clients while a many-address flood lasts; clients active in the last 60 seconds are unaffected). Counters: `yuzu_auth_client_key_degraded_total{reason}` and `yuzu_rate_limiter_overflow_total{limiter}`. A flood from many distinct addresses can fill the unauthenticated login lane (#8307 stays open). See [Authentication](authentication.md) "The client key".
 
+## Behaviour change: four-eyes compares people, a new `account_person_store` schema, new ways a server refuses, and new approve and reject answers
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build. This is a note on what changed, not an upgrade procedure; a database written by an earlier build is not a supported starting point.
+
+**In short.** Affected: anyone who approves or rejects requests, every operator of a server, and any agentic worker that decides or redeems approvals. To do: map the accounts of each human to one person (see [Who counts as the same person](instructions.md#who-counts-as-the-same-person)), and read the boot-refusal runbook before you restore a database.
+
+**What this build does.**
+
+* **Approvals compare people, not only names.** A mapped account is compared by person and an unmapped account by account name. Two accounts are one human when any person id of one equals any person id of the other (compared byte for byte). A request already pending is decided under the new rule, so a reviewer whose account is mapped to the submitter's person can no longer approve it. An account with no person still compares by name, so nothing changes for it.
+* **A new schema and four triggers.** The server creates `account_person_store` (tables `principal_version` and `link_change_history`, a sequence and two trigger functions) and attaches four triggers, set to `ENABLE ALWAYS`, to the SCIM link tables `scim_store.identity_links` and `scim_store.saml_identity_links`. It is built after the SCIM store.
+* **The server refuses to start** when that schema cannot be opened, or when any of its tables, its sequence, its functions or its four triggers is missing or a trigger is not `ENABLE ALWAYS`. A restart does not repair it: see [Account-to-person store: link triggers](server-admin.md#account-to-person-store-link-triggers) for what the log says and the repair. A restore made with `pg_restore --disable-triggers` causes it.
+* **Approve and reject have two new answers.** `503` (`retry_after_ms` `5000`, retryable) when the person mapping could not be read (on approve, and on reject when the submitter's mapping is the one that could not be read), with the ticket unchanged. `409` with `retry_after_ms` null (not retryable) when the mapping can never be decided (an ambiguous SCIM link, a name that splits at more than 32 `#` characters, or an invalid name): approve is refused for good and the request should be rejected, which goes ahead. An MCP redemption in the same state answers `mapping_undecidable` with no retry hint and the approved ticket is not consumed; an unreadable mapping is the retryable store error. A client that retried every failure unchanged must stop on the `409`.
+* **The Approvals page** hides Approve and keeps Reject, with a hint, when the person mapping holds back only Approve; it shows neither button when the submitter's mapping cannot be read.
+* **New administrator surface:** `GET` and `PUT /api/v1/account-persons`, `POST /api/v1/account-persons/clear`, the three MCP tools and the Person column of the Users and roles page. One administrator can set or clear any account's person, their own accounts included; no second person approves it.
+
+**Mixed builds and rollback.** A build without this change compares account names only, so during a rolling upgrade, or after a rollback, two servers can decide one request differently. Run one build at a time. After a rollback the schema and the four triggers stay in the database and keep recording link changes; an older build ignores them. Do not drop the `account_person_store` schema while the triggers exist: a plain `DROP SCHEMA` is refused, and `DROP SCHEMA account_person_store CASCADE` removes the triggers with it and discards every administrator-set person and the history.
+
+**Who is affected.** Reviewers and submitters with more than one account; agentic workers that approve, reject or redeem; operators who restore a database.
+
+**What to do.** Map the accounts of each human to one person, then check the list read (`GET /api/v1/account-persons`) for `shadowed` rows. Treat a `409` from approve as final. Before starting a restored server, check that the four link triggers read `A`.
+
 ## Behaviour change: the four-eyes preview flag, a new database table, and two new ways a server refuses (#6498)
 
 This release adds `--four-eyes-mandatory` (`YUZU_FOUR_EYES_MANDATORY`), a preview flag that is **off by

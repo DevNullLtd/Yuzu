@@ -5266,6 +5266,57 @@ sudo bash install-server-postgres.sh
 
 The helper is **non-fatal when no local cluster is found** (prints install hints and exits 0) — this posture flips to a hard failure when the server starts requiring the DSN. The app role's credential is freshly random and never shared with the `postgres` superuser. Per-store schemas are *not* created by the helper; the server's migration runner owns those at startup (ADR-0008). The database should be UTF8-encoded: the access-review history read cuts a superseded justification by characters, which assumes UTF8. The HA image sets UTF8 explicitly, and the single-node image, measured on 2026-11-04 with the image built from `Dockerfile.postgres` (the published `yuzu-postgres` image is built from the same Dockerfile; the CI image `postgres:18.4-bookworm` and `postgres:18` were measured as well), created a UTF8 database. The helper creates a database in an existing cluster (`CREATE DATABASE`, which inherits the encoding of `template1`) and sets no encoding of its own, so a native cluster follows its `initdb` locale and a host in the `C` locale yields `SQL_ASCII`. Check with `SHOW server_encoding;` in the Yuzu database, which must answer `UTF8`. An existing database cannot be converted in place: back up first, create a NEW database under a different name (for example `CREATE DATABASE yuzu_utf8 OWNER yuzu ENCODING 'UTF8' TEMPLATE template0;`, verified on a `postgres:18` cluster initialised with the `C` locale; the same command against the existing name fails with "already exists"), move the data across (a dump taken from a single-byte database can contain bytes that are not valid UTF8 and may need cleaning; not verified in detail), and repoint the DSN at the new database. On a database with a single-byte encoding a cut counts bytes and can fall inside a multibyte sequence; the effect on the validity of the JSON response was not verified. Sizing: one read of a campaign of 1000 frozen grants with 100 decisions each needed a server peak of about 331 MB to 779 MB on 2026-11-04 (see `docs/auth-architecture.md`, "The decision history"), the cost grows linearly with the number of frozen grants (no cap), and each concurrent read holds its own copies, so set a server memory limit above that peak for the number of such reads you expect at once. No shipped deployment file sets a limit. Alert on `yuzu_server_memory_bytes{type="rss"}` (exposed on `/metrics`) and on restarts; one out-of-memory kill is one reset of `yuzu_server_uptime_seconds`, below the `YuzuServerRestartLoop` threshold (more than 3 resets in 3 hours), so that alert does not fire on a single kill.
 
+### Account-to-person store: link triggers
+
+The four-eyes account-to-person store (schema `account_person_store`) records every change a SCIM link makes to an identity's person (see [Who counts as the same person](instructions.md#who-counts-as-the-same-person)). It does so with four triggers it owns on the SCIM link tables, `scim_store.identity_links` and `scim_store.saml_identity_links`. At boot the server checks that its three tables and sequence (`principal_version`, `link_change_history`, `mapping_version_seq`), both trigger functions (`bump_link_version`, `bump_truncated_links`) and all four triggers exist, and that every trigger is `ENABLE ALWAYS`. If any is missing, or enabled in another state, the server does not start: without them a link change would not raise a mapping version or write its history row.
+
+**What you see.** The server logs `[PG] Refusing to start: account-to-person mapping store failed to open (<reason>)` and stops. `<reason>` is one of:
+
+* `the account-to-person link machinery is missing, or a link trigger is not ENABLE ALWAYS (<list>); account-to-person versions and history would miss link changes`. The list names each missing object as `account_person_store.<name>` and each missing or wrongly enabled trigger as `scim_store.<table> <trigger>`. This is the case this section repairs.
+* `schema migration failed: the PgMigrationRunner error line just above names the cause. If it is a lock timeout, another transaction holds a lock on scim_store.identity_links or scim_store.saml_identity_links: let it finish and start the server again (nothing was half applied); otherwise the scim_store schema must exist first`. The migration could not run. The usual cause is a lock wait longer than the pool's lock timeout (10 seconds unless you set one): the migration attaches triggers to the two SCIM link tables, so a long transaction on either blocks it. Wait for that transaction to finish (or end it), then start the server again; the migration runs in one transaction, so a failed attempt leaves nothing half applied. The other cause is a missing `scim_store` schema. The `PgMigrationRunner` log line just above the refusal names the database error, so read it before choosing.
+* `no database connection at construction: ...` or `link machinery check failed: ...`. The database could not be reached or read: fix that first.
+
+A restart does not repair the first case. The migration that creates the triggers is applied once and its version is recorded in `public.schema_meta`, so it is not run again.
+
+**Check.** All four rows must show `A`:
+
+```sql
+SELECT c.relname AS table_name, t.tgname AS trigger_name, t.tgenabled
+FROM pg_catalog.pg_trigger t
+JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'scim_store'
+  AND c.relname IN ('identity_links', 'saml_identity_links')
+  AND NOT t.tgisinternal
+ORDER BY 1, 2;
+```
+
+**Remedy: a trigger is present but not `A`** (`O` is what `pg_restore --disable-triggers` leaves behind: it disables every trigger of a restored table and re-enables them as ordinary; `D` is disabled by hand). As the table owner or a superuser, with the server stopped:
+
+```sql
+ALTER TABLE scim_store.identity_links      ENABLE ALWAYS TRIGGER account_person_link_version;
+ALTER TABLE scim_store.identity_links      ENABLE ALWAYS TRIGGER account_person_link_truncate;
+ALTER TABLE scim_store.saml_identity_links ENABLE ALWAYS TRIGGER account_person_link_version;
+ALTER TABLE scim_store.saml_identity_links ENABLE ALWAYS TRIGGER account_person_link_truncate;
+```
+
+**Remedy: a trigger is missing** (a restore or a change to the SCIM store dropped or recreated a link table, which removes its triggers). Recreate it, then mark it `ENABLE ALWAYS` as above (the statements are the ones the migration ran; repeat for `saml_identity_links` with the same names):
+
+```sql
+CREATE TRIGGER account_person_link_version
+  AFTER INSERT OR UPDATE OR DELETE ON scim_store.identity_links
+  FOR EACH ROW EXECUTE FUNCTION account_person_store.bump_link_version();
+CREATE TRIGGER account_person_link_truncate
+  AFTER TRUNCATE ON scim_store.identity_links
+  FOR EACH STATEMENT EXECUTE FUNCTION account_person_store.bump_truncated_links();
+```
+
+A link change made while the triggers were missing or disabled has no history row and did not raise a version. Approval decisions are not affected, because they read the link rows at the moment of the decision; what is missing is the record of the change, so note the window in the change ticket.
+
+**If a table, the sequence or a function is missing,** restore the `account_person_store` schema from the backup taken with the rest of the database. Do not drop the schema to start over: every administrator-set person and the whole link history are in it, and a restart would not recreate it, because the applied migration version stays recorded in `public.schema_meta`. If no backup exists, stop and keep the database as it is until the maintainers have advised.
+
+**Backup and restore.** Back up and restore `scim_store` and `account_person_store` together, from one dump (the whole-database recipe below does): the versions, the history and the triggers all refer to the SCIM link tables. Restore schema and data together with the recipe below. A data-only restore into a database the server already migrated makes the triggers fire for every restored link row, and `pg_restore --disable-triggers` leaves the four triggers ordinary (`O`), so the next start refuses: apply the first remedy above before you start the server. A restore that runs under `session_replication_role = replica` does not skip them, because they are `ENABLE ALWAYS`.
+
 ### Backing up PostgreSQL state
 
 A complete backup is the Postgres dump below **plus** the whole `--ca-dir`, taken at the same point in time and restored as a pair (see the restore-pairing invariant under [Key management](#key-management-secrets-kek)), together with the `--data-dir` state files, the NVD cache `nvd_cves.db`, and the blob directories `agent-updates/` (or `--update-dir`) and `upload-blobs/` listed in [Configuration Files](#configuration-files). The dump holds only the OTA-package and completed-upload records; restoring it without those two directories leaves records that point at files that no longer exist.
@@ -5304,6 +5355,8 @@ docker exec -i yuzu-postgres pg_restore --clean --if-exists --no-owner \
 ```
 
 **MFA binding after a restore.** Follow the restore procedure in `docs/ops-runbooks/auth-db-recovery.md` (end every session after any restore of the `auth` schema; a restart is not enough), then run its "Post-restore verification": the two binding triggers are enabled and no enrolled account reads factor generation `0`.
+
+**Account-to-person store after a restore.** Restore `scim_store` and `account_person_store` from the same dump, and check that the four link triggers are `ENABLE ALWAYS` before you start the server (a restore made with `--disable-triggers` leaves them ordinary and the server then refuses to start): see [Account-to-person store: link triggers](#account-to-person-store-link-triggers).
 
 **Leader epoch after a restore.** The leader epoch packs the Postgres timeline of the cluster that minted it, and a restore into a fresh cluster may start on a lower timeline (it does when the source cluster had ever failed over). The server floors every new epoch by the `leader_elector.leader_state` row the dump carries, so the restore works as written; while the stored epoch carries a higher timeline than the new cluster's, the server logs a `leader_elector: minted epoch's timeline part ... is above the real Postgres timeline` warning at each election (only the sequence, not the timeline, separates epochs against a lossy promotion until the cluster's timeline reaches it, and a sequence behind the stored epoch is advanced automatically: see `ha-postgres.md`). Only if `leader_elector.leader_state` was lost or recreated while `plugin_config_store.enablement_meta` was restored, run the `issuer_epoch` reset from [Upgrading](upgrading.md#behaviour-change-the-leader-epoch-now-carries-the-postgres-timeline-ha-6535).
 

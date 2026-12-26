@@ -675,6 +675,16 @@ Settings uses, so the two stay equivalent.
   message with a Retry button. It never shows an empty list in that case, so a degraded store
   cannot be mistaken for "nobody is here".
 
+### Account-to-person mapping (four-eyes)
+
+Four-eyes approvals ask whether a reviewer is the same human as the submitter. The **Person** column of the Users panel is where an administrator tells Yuzu which accounts belong to one human, so that a person with a local account and a single sign-on identity (or two sign-on identities) is not counted as two reviewers. The rules are in [Who counts as the same person](instructions.md#who-counts-as-the-same-person); the routes are in the [REST API reference](rest-api.md#account-to-person-mapping-four-eyes).
+
+- **What the cell shows.** The person id, with "(SCIM link)" after it when the person comes from a SCIM link (a linked identity's person is `scim:<scim id>`). "also counts as `<id>` (set here)" appears when a person set by hand exists beside a SCIM link that names a different one: the link is shown, and both count. "Not a person account" is an engine or system principal. "Unresolved" means the link data for that account is ambiguous. "None" appears only when the whole mapping was read and the account has no person. "Not shown" means the mapping was refused to your session or the account is not among the first 1000 the read returned (it has no Edit control, so that page cannot overwrite a person it never saw). "Unknown" means the read failed; reload the panel.
+- **Edit.** Asks for a person id (1 to 128 letters, digits and `. _ @ + : -`). Saving sets the person of that account; leaving the field empty clears the person set by hand (a person from a SCIM link is not changed). You may be asked for an authenticator code. The page is a front end of `PUT /api/v1/account-persons` and `POST /api/v1/account-persons/clear`, and the MCP tools `set_account_person` and `clear_account_person` do the same.
+- **To make two accounts one human.** Give both accounts the same person id, or set the local account's person to the `scim:<scim id>` that the single sign-on identity's row shows. Person ids are compared byte for byte, so `Alice` and `alice` are two different persons. An account that is not mapped is compared by its account name.
+- **Who can change it.** Administrator only, in both RBAC states. One administrator can set or clear the person of any account, their own accounts included, and no second person approves the change; the audit rows (`account_person.set`, `account_person.cleared`) and the SCIM link history table are what keep it visible, and an alert on them is planned (no date). The reconstruction query is in the [audit log guide](audit-log.md#reconstructing-who-counted-as-the-same-person-four-eyes).
+- **Large directories.** The mapping read returns at most 1000 accounts (500 by default over REST); the page asks for 1000. An account past that is not reachable from this page: use the REST route, which takes the principal in its body.
+
 ## Managing groups from the dashboard
 
 The **Groups and enrolment** page (`/groups`, in the **Estate** section of the sidebar) reads the
