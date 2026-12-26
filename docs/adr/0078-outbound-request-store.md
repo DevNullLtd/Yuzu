@@ -231,7 +231,8 @@ residual of ADR-0079), and two submitters' requests for one record are not order
    from two principals are not ordered against each other.
 4. **`dead` holds the key, and an operator cancels or replays it.** Skipping a request that failed or whose
    outcome is unknown would break the order, so `dead` blocks. A request that expires unsent releases the
-   key, because its lifetime is the bound the caller chose for how long it may wait. An operator can also send a `dead` head again by replay (a replay keeps its place in the order). The
+   key, because its lifetime is the bound the caller chose for how long it may wait. An operator can
+   also send a `dead` head again by replay (a replay keeps its place in the order). The
    operator cancel (same permission, step-up and audit as for a queued request) also accepts a `dead` request
    that has an ordering key and moves it to `cancelled` with the reason `operator_cancelled`, keeping the
    `outcome` of the failure; the transition table gains `dead -> cancelled` and the store enforces it only
@@ -241,10 +242,9 @@ residual of ADR-0079), and two submitters' requests for one record are not order
 5. **Retention never prunes a blocking head.** Both selecting expressions, `kPrunableAtSql` and
    `kPayloadDroppableAtSql`, select `dead` only when `ordering_key IS NULL`. A keyed `dead` request keeps its
    row and its variable values at any age until it is cancelled, or replayed and then ends, then ages like
-   the other ended states. The
-   expressions stay row-local, so they remain valid index expressions. Migration 5 drops and recreates
-   `request_prune_idx` and `request_payload_drop_idx` for the new expressions; migrations 3 and 4 keep their
-   frozen literal text.
+   the other ended states. The expressions stay row-local, so they remain valid index expressions.
+   Migration 5 drops and recreates `request_prune_idx` and `request_payload_drop_idx` for the new
+   expressions; migrations 3 and 4 keep their frozen literal text.
 6. **An unreleased keyed `dead` request counts toward its own submitter's queue cap only.** The
    per-submitter cap counts `dead` rows with an ordering key as it counts the four queued states; the
    global count cap and the body-byte cap count the four queued states only, as before, so the queue
@@ -291,15 +291,16 @@ connection and one submitter only.
 
 ## Update (2026-12-26): replay and preview of a `dead` request
 
-An operator can send a `dead` request again, and can see what the next send would be first. Replay was
-deferred by the earlier decisions; it is built now, and the decisions below hold for it and the preview.
+An operator can send a `dead` request again, and can see what the next send would be first. The
+decisions below hold for the replay and the preview.
 
-1. **Replay moves `dead` to `pending`.** The transition table already allowed `dead -> pending`, and nothing
-   made the move until now. The store makes it one guarded update: the request must be `dead`, at the
-   attempt number the caller read, with its variables still held, and it must not owe the sender's outcome row. The generation rises by one (so the
-   vendor sees a new idempotency key), the reason is `operator_replayed`, and the queue caps are checked in
-   the same transaction under the enqueue lock. The request keeps its `ordering_key` and `ordering_seq`, so
-   a keyed request keeps its place and is sent before the requests queued after it.
+1. **Replay moves `dead` to `pending`.** The transition table allows `dead -> pending`, and the replay
+   makes that move. The store makes it one guarded update: the request must be `dead`, at the attempt
+   number the caller read, with its variables still held, and it must not owe the sender's outcome row.
+   The generation rises by one (so the vendor sees a new idempotency key), the reason is
+   `operator_replayed`, and the queue caps are checked in the same transaction under the enqueue lock.
+   The request keeps its `ordering_key` and `ordering_seq`, so a keyed request keeps its place and is
+   sent before the requests queued after it.
 2. **The lifetime restarts.** A replay gives the request a full default lifetime (24 hours), as `send_again`
    does; the lifetime it was submitted with is not kept. A replayed request on a paused connection waits at
    most that lifetime, then ends `expired`, cannot be replayed and releases its key.
@@ -324,5 +325,5 @@ deferred by the earlier decisions; it is built now, and the decisions below hold
    so its retention windows restart at its last end, and no count limit is set on replays. A keyed
    `dead` request holds its key until it is cancelled, or replayed and it then ends.
 
-ADR-0079 decision 4 now says that a `dead` request can be sent again, and its decision 13 names the replay
+ADR-0079 decision 4 says that a `dead` request can be sent again, and its decision 13 names the replay
 among the operator changes that write a request's owed row first.

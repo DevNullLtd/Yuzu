@@ -202,9 +202,10 @@ struct ResolutionRefusal {
                                  resolution_error_name(error),
                                  resolution_error_message(error),
                                  "read the request: its state, reason and generation show whether "
-                                 "the change was made; the same call can then be made again, and "
-                                 "answers a repeat when the change was made and the request has "
-                                 "not moved on",
+                                 "the change was made; the same call can then be made again (a "
+                                 "supervised MCP token needs a new approval for it, because the "
+                                 "first call used its ticket), and answers a repeat when the "
+                                 "change was made and the request has not moved on",
                                  0,
                                  false};
     case ResolutionError::Unavailable:

@@ -863,8 +863,9 @@ TEST_CASE("an unknown outcome is a 503 with no wait and the fixed text on every 
         CHECK(j["error"]["message"] == "it is not known whether the change was made");
         CHECK(j["error"]["remediation"] ==
               "read the request: its state, reason and generation show whether the change was "
-              "made; the same call can then be made again, and answers a repeat when the change "
-              "was made and the request has not moved on");
+              "made; the same call can then be made again (a supervised MCP token needs a new "
+              "approval for it, because the first call used its ticket), and answers a repeat when "
+              "the change was made and the request has not moved on");
         CHECK(j["error"]["retry_after_ms"].is_null());
         CHECK_FALSE(j.contains("data"));
     }

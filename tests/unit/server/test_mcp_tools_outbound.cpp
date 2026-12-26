@@ -2764,8 +2764,9 @@ TEST_CASE("outbound replay[pg]: an unknown outcome is an internal error with no 
         CHECK((!data.contains("retry_after_ms") || data["retry_after_ms"].is_null()));
         CHECK(data["remediation"] ==
               "read the request: its state, reason and generation show whether the change was "
-              "made; the same call can then be made again, and answers a repeat when the change "
-              "was made and the request has not moved on");
+              "made; the same call can then be made again (a supervised MCP token needs a new "
+              "approval for it, because the first call used its ticket), and answers a repeat when "
+              "the change was made and the request has not moved on");
         CHECK(e.dump().find("nothing was changed") == std::string::npos);
         CHECK(e.dump().find(kNoteMarker) == std::string::npos);
     };

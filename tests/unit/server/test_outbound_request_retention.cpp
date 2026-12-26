@@ -31,6 +31,7 @@
 #include <libpq-fe.h>
 #include <yuzu/metrics.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -38,6 +39,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -387,6 +389,64 @@ NewRequest resubmit(const std::string& key) {
     r.variables = "";
     r.body_bytes = 10;
     return r;
+}
+
+/// Threads that are joined when the object goes away, on every exit path.
+struct Joiner {
+    std::vector<std::thread> threads;
+    Joiner() = default;
+    Joiner(const Joiner&) = delete;
+    Joiner& operator=(const Joiner&) = delete;
+    void join_all() {
+        for (auto& thread : threads) {
+            if (thread.joinable())
+                thread.join();
+        }
+    }
+    ~Joiner() { join_all(); }
+};
+
+/// A session-level advisory lock held by a connection of its own. Destroying the object closes the
+/// connection, which releases the lock, so a failed check cannot leave a waiter stuck.
+class AdvisoryGate {
+public:
+    AdvisoryGate(const std::string& dsn, std::string key_sql)
+        : conn_{PQconnectdb(dsn.c_str())}, key_sql_(std::move(key_sql)) {
+        REQUIRE(PQstatus(conn_.get()) == CONNECTION_OK);
+        run("SELECT pg_advisory_lock(" + key_sql_ + ")");
+        held_ = true;
+    }
+    AdvisoryGate(const AdvisoryGate&) = delete;
+    AdvisoryGate& operator=(const AdvisoryGate&) = delete;
+    ~AdvisoryGate() = default;
+    void release() {
+        if (held_) {
+            held_ = false;
+            run("SELECT pg_advisory_unlock(" + key_sql_ + ")");
+        }
+    }
+
+private:
+    void run(const std::string& sql) {
+        PgResult res{PQexec(conn_.get(), sql.c_str())};
+        INFO(sql << " -> " << PQerrorMessage(conn_.get()));
+        REQUIRE(res.ok());
+    }
+    PgConn conn_;
+    std::string key_sql_;
+    bool held_ = false;
+};
+
+/// True once the scalar `sql` answers `want`, or false after ten seconds. Used to see that a
+/// session is waiting, so a case orders two calls by what the database shows, never by a sleep.
+bool wait_for_value(const Fixture& f, const std::string& sql, const std::string& want) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (f.value(sql) == want)
+            return true;
+        std::this_thread::yield();
+    }
+    return false;
 }
 
 } // namespace
@@ -1473,6 +1533,126 @@ TEST_CASE("request retention[pg]: a held pass lock skips; the tombstone pass has
     PgResult unlock2{PQexec(holder.get(), "SELECT pg_advisory_unlock(hashtextextended("
                                           "'outbound_request_store:retention_tombstone', 0))")};
     CHECK(unlock2.ok());
+}
+
+TEST_CASE("request retention[pg]: a replay and a request pass that overlap on one old dead "
+          "request leave one winner, and a pending request is never deleted",
+          "[pg][outbound_request][outbound_retention][outbound_replay]") {
+    Fixture f;
+    // The one state in which a request is both prunable and replayable: it has ended as `dead`
+    // with no ordering key (a keyed dead head is never pruned), it carries a caller key (so a
+    // delete leaves a tombstone) and its payload is still held, because the payload pass has not
+    // reached it. That is reachable: the payload pass runs on its own anchor and may decline or
+    // not have run for the whole of a 180 day window, and the request pass does not look at the
+    // payload. A replay then needs only the state, the attempt number and the held payload.
+    const std::string id = add(f, {.state = "dead", .age_days = 181, .key = "k-replay-prune"});
+    add_attempt(f, id);
+    add(f, {.age_days = 1, .key = "k-recent"});
+    f.settle("request");
+    REQUIRE(f.requests("id = '" + id +
+                       "' AND payload_dropped_at IS NULL AND ordering_key IS NULL "
+                       "AND " +
+                       std::string{kPrunableAtSql} + " < " +
+                       std::to_string(f.now_ms() - kRowRetentionMs)) == "1");
+
+    // -1 while the call runs; 0 not applied; 1 applied; 100 plus the error otherwise.
+    std::atomic<int> replay_result{-1};
+    std::atomic<int> replay_generation{0};
+    std::atomic<int> pruned{-100};
+    const auto start_replay = [&](Joiner& joiner) {
+        joiner.threads.emplace_back([&] {
+            const auto out = f.store->replay_dead(id, 0, kDefaultTtl);
+            if (!out) {
+                replay_result.store(100 + static_cast<int>(out.error()));
+                return;
+            }
+            replay_generation.store(out->generation);
+            replay_result.store(out->applied ? 1 : 0);
+        });
+    };
+    const std::string waiting_on_advisory =
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND "
+        "wait_event_type = 'Lock' AND wait_event = 'advisory'";
+    const std::string id_text = "id = '" + id + "'";
+
+    SECTION("the replay holds the row first and the pass waits for it") {
+        // The replay's UPDATE is stalled, inside its transaction and after it has locked the row,
+        // by a trigger that waits for an advisory lock this case holds. The trigger lifts the lock
+        // wait bound of that one transaction (the store sets two seconds) so that a slow runner
+        // cannot turn the stall into a refusal; the statement bound still ends it.
+        f.sql("CREATE FUNCTION outbound_request_store.stall_replay() RETURNS trigger AS $$ BEGIN "
+              "IF OLD.state = 'dead' AND NEW.state = 'pending' THEN "
+              "PERFORM set_config('lock_timeout', '0', true); "
+              "PERFORM pg_advisory_xact_lock(7240417::bigint); END IF; RETURN NEW; END $$ "
+              "LANGUAGE plpgsql");
+        f.sql("CREATE TRIGGER stall_replay BEFORE UPDATE ON outbound_request_store.request FOR "
+              "EACH ROW EXECUTE FUNCTION outbound_request_store.stall_replay()");
+
+        Joiner
+            joiner; // declared before the gate: the gate is released first, then the threads join
+        AdvisoryGate gate{f.dsn(), "7240417::bigint"};
+        start_replay(joiner);
+        // The replay is inside its transaction, stalled at its UPDATE, with the row locked.
+        REQUIRE(wait_for_value(f, waiting_on_advisory, "1"));
+        CHECK(replay_result.load() == -1);
+
+        joiner.threads.emplace_back([&] { pruned.store(f.retention->run_request_pass()); });
+        // The pass has selected the old row and its DELETE waits for the row the replay holds:
+        // both calls are in flight at once, and neither has changed the row.
+        REQUIRE(wait_for_value(f,
+                               "SELECT count(*) FROM pg_stat_activity WHERE datname = "
+                               "current_database() AND wait_event_type = 'Lock' AND query LIKE "
+                               "'DELETE FROM%'",
+                               "1"));
+        CHECK(pruned.load() == -100);
+        CHECK(replay_result.load() == -1);
+        CHECK(f.requests(id_text + " AND state = 'dead' AND generation = 1") == "1");
+
+        gate.release();
+        joiner.join_all();
+
+        // The replay won: the row is there, pending, one generation on, with its attempt record
+        // and without a tombstone; the pass deleted nothing and did not decline.
+        CHECK(replay_result.load() == 1);
+        CHECK(replay_generation.load() == 2);
+        CHECK(pruned.load() == 0);
+        CHECK(f.requests(id_text + " AND state = 'pending' AND generation = 2 AND "
+                                   "outcome_reason = 'operator_replayed'") == "1");
+        CHECK(f.requests() == "2");
+        CHECK(f.attempts() == "1");
+        CHECK(f.tombstones() == "0");
+        CHECK(f.passes("request", "nothing_due") == 1);
+        CHECK(f.deleted_total("request") == 0);
+        CHECK(f.all_declines() == 0);
+        // A pending request has no retention timestamp, so no later pass selects it either.
+        CHECK(f.retention->run_request_pass() == 0);
+        CHECK(f.requests(id_text) == "1");
+    }
+
+    SECTION("the pass deletes first and the replay finds nothing to replay") {
+        // The replay is held at the first thing it does, the enqueue lock, so it is in flight but
+        // has not looked at the row when the pass runs. The pass deletes the old row and writes
+        // its tombstone; the replay then answers not found and brings nothing back.
+        Joiner joiner;
+        AdvisoryGate gate{f.dsn(), "hashtextextended('outbound_request_store:enqueue', 0)"};
+        start_replay(joiner);
+        REQUIRE(wait_for_value(f, waiting_on_advisory, "1"));
+        CHECK(replay_result.load() == -1);
+
+        CHECK(f.retention->run_request_pass() == 1);
+        CHECK(f.requests(id_text) == "0");
+        CHECK(f.tombstones("caller_key = 'k-replay-prune'") == "1");
+
+        gate.release();
+        joiner.join_all();
+
+        CHECK(replay_result.load() == 100 + static_cast<int>(RequestError::NotFound));
+        CHECK(f.requests(id_text) == "0");
+        CHECK(f.requests("state = 'pending'") == "0");
+        CHECK(f.requests() == "1");
+        CHECK(f.attempts() == "0");
+        CHECK(f.tombstones() == "1");
+    }
 }
 
 TEST_CASE("request retention[pg]: a second replica's pass finds the anchor the first one stored",

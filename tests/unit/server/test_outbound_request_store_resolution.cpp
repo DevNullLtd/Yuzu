@@ -127,9 +127,9 @@ struct Fixture {
                      id + "'");
     }
 
-    /// `connection` 0 gives each request a connection of its own, so the one-in-flight rule does
-    /// not hold back a case that claims several requests.
-    std::string enqueue(const std::string& key, std::int64_t connection = 0) {
+    /// A request ready to enqueue, as `enqueue` builds it, for a case that enqueues from a thread
+    /// of its own (the REQUIRE of `enqueue` is not safe off the main thread).
+    NewRequest new_request(const std::string& key, std::int64_t connection = 0) {
         if (connection == 0)
             connection = 1000 + next_connection++;
         NewRequest r;
@@ -145,7 +145,12 @@ struct Fixture {
                                            connection, 4, "payload-" + key);
         r.variables = std::string{"\0\0\0\1x", 5} + key;
         r.body_bytes = 10;
-        const auto out = store->enqueue(r);
+        return r;
+    }
+    /// `connection` 0 gives each request a connection of its own, so the one-in-flight rule does
+    /// not hold back a case that claims several requests.
+    std::string enqueue(const std::string& key, std::int64_t connection = 0) {
+        const auto out = store->enqueue(new_request(key, connection));
         REQUIRE(out.has_value());
         return out->id;
     }
@@ -1352,6 +1357,8 @@ public:
             PgResult res{PQexec(conn_.get(), "ROLLBACK")};
         }
     }
+    /// A change the holder makes inside its own transaction, while it holds the row.
+    void execute(const std::string& sql) { run(sql); }
     void release() {
         if (held_) {
             held_ = false;
@@ -1476,6 +1483,207 @@ TEST_CASE("resolution service[pg]: a cancel that read a dead keyed head does not
     CHECK(rig.rows[0].result == "attempted");
     CHECK(rig.rows[1].result == "denied");
     CHECK(rig.rows[1].detail.find("reason=wrong_state") != std::string::npos);
+}
+
+TEST_CASE("resolution service[pg]: a cancel made after another operator's replay ends the queued "
+          "replay unsent, and one made while the replay is being sent is in_flight",
+          "[pg][outbound_request][outbound_resolution][outbound_replay][outbound_ordering]") {
+    Fixture f;
+    // A cancel whose approval is made while the request is dead reaches the service after
+    // another operator has replayed it. The service reads the request as it is at that moment:
+    // the cancel is a fresh one on a queued request, not a repeat of the one that was approved.
+    const auto head = f.enqueue_ordered("k-late-cancel", "order-lc", 7);
+    const auto follower = f.enqueue_ordered("k-late-cancel-next", "order-lc", 7);
+    f.make_dead(head);
+    REQUIRE(replay_applied(f, head, 1, kDefaultTtl));
+    REQUIRE(f.column(head, "state") == "pending");
+
+    ServiceRig rig{*f.store};
+    const auto cancelled = rig.service.cancel(rig.actor, head, std::nullopt);
+    REQUIRE(cancelled.has_value());
+    CHECK_FALSE(cancelled->repeat);
+    CHECK(cancelled->state == S::Cancelled);
+    CHECK(cancelled->generation == 2);
+    // The replayed request ended unsent: no attempt was made, and the key it held is free.
+    CHECK(f.column(head, "state") == "cancelled");
+    CHECK(f.column(head, "outcome_reason") == "operator_cancelled");
+    CHECK(f.attempt_rows(head) == "0");
+    REQUIRE(rig.rows.size() == 2);
+    CHECK(rig.rows[0].result == "attempted");
+    CHECK(rig.rows[1].result == "success");
+    const auto next = f.claim();
+    CHECK(next.id == follower);
+
+    // The replay is being sent: the same late cancel answers in_flight and changes nothing.
+    const auto sent = f.enqueue_ordered("k-late-cancel-sent", "order-lc-2", 8);
+    f.make_dead(sent);
+    REQUIRE(replay_applied(f, sent, 1, kDefaultTtl));
+    const auto claimed = f.claim();
+    REQUIRE(claimed.id == sent);
+    REQUIRE(claimed.attempt_token.has_value());
+    ServiceRig second{*f.store};
+    const auto refused = second.service.cancel(second.actor, sent, std::nullopt);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().error == ResolutionError::InFlight);
+    REQUIRE(refused.error().current_state.has_value());
+    CHECK(*refused.error().current_state == S::Sending);
+    CHECK(f.column(sent, "state") == "sending");
+    CHECK(f.column(sent, "generation") == "2");
+    CHECK(f.column(sent, "attempt_token") == *claimed.attempt_token);
+    REQUIRE(second.rows.size() == 2);
+    CHECK(second.rows[0].result == "attempted");
+    CHECK(second.rows[1].result == "denied");
+}
+
+TEST_CASE("resolution service[pg]: a replayed head whose claim is lost after the send intent waits "
+          "for an operator, is not replayed again and keeps holding its key",
+          "[pg][outbound_request][outbound_resolution][outbound_replay][outbound_ordering]") {
+    Fixture f;
+    const auto head = f.enqueue_ordered("k-lost-replay", "order-lr", 7);
+    const auto follower = f.enqueue_ordered("k-lost-replay-next", "order-lr", 7);
+    f.make_dead(head);
+    REQUIRE(replay_applied(f, head, 1, kDefaultTtl));
+
+    // The sender claims the replayed head and records the send intent; its process is then lost
+    // (the claim runs out), as a killed server would leave it. The intent is the last write before
+    // the send, so at most one call to the vendor can have been made for this generation.
+    const auto rec = f.claim();
+    REQUIRE(rec.id == head);
+    CHECK(rec.generation == 2);
+    CHECK(rec.attempt_no == 2);
+    REQUIRE(rec.attempt_token.has_value());
+    REQUIRE(f.store->record_send_intent(head, *rec.attempt_token, fence()).value());
+    f.sql(
+        "UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 second' "
+        "WHERE id = '" +
+        head + "'");
+    const auto counts = f.store->reclaim_expired(10, fence());
+    REQUIRE(counts.has_value());
+    CHECK(counts->ambiguous == 1);
+    CHECK(counts->unsent == 0);
+    CHECK(f.column(head, "state") == "needs_resolution");
+    CHECK(f.column(head, "outcome_reason") == "claim_lost_after_intent");
+    CHECK(f.column(head, "generation") == "2");
+    CHECK(f.attempt_rows(head) == "1");
+
+    // A further replay matches nothing, and the service says why from the state it reads.
+    CHECK_FALSE(replay_applied(f, head, 2, kDefaultTtl));
+    ServiceRig rig{*f.store};
+    ReplayCommand command;
+    command.id = head;
+    command.expected_attempt_no = 2;
+    command.preview_token = std::string(kPreviewTokenBytes, 'a');
+    const auto refused = rig.service.replay(rig.actor, command);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().error == ResolutionError::WrongState);
+    REQUIRE(refused.error().current_state.has_value());
+    CHECK(*refused.error().current_state == S::NeedsResolution);
+    CHECK(f.column(head, "state") == "needs_resolution");
+    CHECK(f.column(head, "generation") == "2");
+    REQUIRE(rig.rows.size() == 2);
+    CHECK(rig.rows[0].result == "attempted");
+    CHECK(rig.rows[1].result == "denied");
+
+    // The follower stays held behind the head, and nothing is claimed: one attempt for the
+    // generation and no second one.
+    const auto held = f.store->get(follower, false);
+    REQUIRE(held.has_value());
+    REQUIRE(held->blocked_by.has_value());
+    CHECK(*held->blocked_by == head);
+    const auto none = f.store->claim_next(fence());
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->has_value());
+    CHECK(f.attempt_rows(head) == "1");
+}
+
+TEST_CASE(
+    "request store[pg]: a payload dropped while a replay waits on the row is not replayed and "
+    "is told apart from a missing request",
+    "[pg][outbound_request][outbound_resolution][outbound_replay]") {
+    Fixture f;
+    const auto id = f.enqueue("k-drop-while-waiting");
+    f.make_dead(id);
+    REQUIRE_FALSE(f.store->payload_dropped(id).value());
+
+    std::atomic<int> replay_result{-1}; // -1 running; 0 not applied; 1 applied; 100 + error
+    Joiner joiner;                      // declared before the hold: released first, then joined
+    RowHold hold{f.db->dsn(), id};
+    joiner.threads.emplace_back([&] {
+        const auto out = f.store->replay_dead(id, 1, kDefaultTtl);
+        replay_result.store(!out ? 100 + static_cast<int>(out.error()) : out->applied ? 1 : 0);
+    });
+    // The replay waits for the row, and has changed nothing.
+    REQUIRE(lock_waiters_reach(f, 1));
+    CHECK(replay_result.load() == -1);
+    // The retention pass's own update, made by the holder while it holds the row: the variables go
+    // and the drop is stamped.
+    hold.execute("UPDATE outbound_request_store.request SET variables = ''::bytea, "
+                 "payload_dropped_at = now() WHERE id = '" +
+                 id + "'");
+    hold.release();
+    joiner.join_all();
+
+    // The replay read the row again after the wait: it found the drop and queued nothing.
+    CHECK(replay_result.load() == 0);
+    CHECK(f.column(id, "state") == "dead");
+    CHECK(f.column(id, "generation") == "1");
+    CHECK(f.column(id, "outcome_reason") == "rejected_by_vendor");
+    CHECK(f.value("SELECT count(*) FROM outbound_request_store.request WHERE state = 'pending'") ==
+          "0");
+    // The answer the service turns into payload_expired: the request is there and its payload is
+    // not.
+    CHECK(f.store->payload_dropped(id).value());
+}
+
+TEST_CASE("request store[pg]: a replay that waits on a held row past the lock bound is refused as "
+          "busy, changes nothing and does not stop an enqueue",
+          "[pg][outbound_request][outbound_resolution][outbound_replay]") {
+    Fixture f;
+    const auto id = f.enqueue("k-held-past-bound");
+    f.make_dead(id);
+    const auto unrelated = f.new_request("k-unrelated-enqueue");
+
+    std::atomic<int> replay_result{-1};  // -1 running; 0 not applied; 1 applied; 100 + error
+    std::atomic<int> enqueue_result{-1}; // -1 running; 1 stored; 100 + error
+    std::atomic<std::int64_t> enqueue_ms{-1};
+    Joiner joiner;
+    RowHold hold{f.db->dsn(), id};
+    joiner.threads.emplace_back([&] {
+        const auto out = f.store->replay_dead(id, 1, kDefaultTtl);
+        replay_result.store(!out ? 100 + static_cast<int>(out.error()) : out->applied ? 1 : 0);
+    });
+    // The replay holds the enqueue lock and waits for the row.
+    REQUIRE(lock_waiters_reach(f, 1));
+    joiner.threads.emplace_back([&] {
+        const auto begin = std::chrono::steady_clock::now();
+        const auto out = f.store->enqueue(unrelated);
+        enqueue_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - begin)
+                             .count());
+        enqueue_result.store(out ? 1 : 100 + static_cast<int>(out.error()));
+    });
+    // The store's own lock bound (two seconds) ends the replay while the row is still held.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+    while (replay_result.load() == -1 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    REQUIRE(replay_result.load() != -1);
+    CHECK(replay_result.load() == 100 + static_cast<int>(Err::Busy));
+    CHECK(f.column(id, "state") == "dead");
+    CHECK(f.column(id, "generation") == "1");
+    CHECK(f.column(id, "outcome_reason") == "rejected_by_vendor");
+    hold.release();
+    joiner.join_all();
+
+    // The other enqueue was stored, or refused as busy within its own bound; it never waited on
+    // the held row itself, so it is never stuck behind it.
+    const bool stored = enqueue_result.load() == 1;
+    CHECK((stored || enqueue_result.load() == 100 + static_cast<int>(Err::Busy)));
+    CHECK(enqueue_ms.load() < 5000);
+    CHECK(f.value("SELECT count(*) FROM outbound_request_store.request WHERE caller_key = "
+                  "'k-unrelated-enqueue'") == (stored ? "1" : "0"));
+    // With the row free, the same replay applies.
+    CHECK(replay_applied(f, id, 1, kDefaultTtl));
+    CHECK(f.column(id, "state") == "pending");
 }
 
 namespace {

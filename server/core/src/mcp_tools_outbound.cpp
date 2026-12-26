@@ -925,8 +925,8 @@ constexpr ToolRecord kToolRecords[] = {
      "carries retry_after_ms 5000; outcome_unknown (the change was sent but its commit is not "
      "confirmed, so it is not known whether the request was cancelled) is an internal error with "
      "retry_after_ms null: read the request, whose state, reason and generation show whether it "
-     "was, "
-     "and the same call can then be made again. Requires OutboundRequest:Write.",
+     "was, and the same call can then be made again, with a new approval because the first call "
+     "used its ticket. Requires OutboundRequest:Write.",
      kCancelInputSchema, kResolutionOutputSchema, "OutboundRequest", "Write",
      ServiceScopeClass::denied, ToolEffect::Destructive, true, "Cancel outbound request",
      &handle_cancel_outbound_request},
@@ -961,9 +961,9 @@ constexpr ToolRecord kToolRecords[] = {
      "decide again); a store or audit fault changed nothing and carries retry_after_ms 5000; "
      "outcome_unknown (the change was sent but its commit is not confirmed, so it is not known "
      "whether the change was made) is an internal error with retry_after_ms null: read the "
-     "request, "
-     "whose state, reason and generation show whether it was, and the same call can then be "
-     "made again. Requires OutboundRequest:Write.",
+     "request, whose state, reason and generation show whether it was, and the same call can "
+     "then be made again, with a new approval because the first call used its ticket. Requires "
+     "OutboundRequest:Write.",
      kResolveInputSchema, kResolutionOutputSchema, "OutboundRequest", "Write",
      ServiceScopeClass::denied, ToolEffect::Destructive, true, "Resolve outbound request",
      &handle_resolve_outbound_request},
@@ -1031,8 +1031,8 @@ constexpr ToolRecord kToolRecords[] = {
      "fault changed nothing and carries retry_after_ms 5000; outcome_unknown (the change was "
      "sent but its commit is not confirmed, so it is not known whether the replay was made) is "
      "an internal error with retry_after_ms null: read the request, whose state, reason and "
-     "generation show whether it was, and the same call can then be made again. Requires "
-     "OutboundRequest:Write.",
+     "generation show whether it was, and the same call can then be made again, with a new "
+     "approval because the first call used its ticket. Requires OutboundRequest:Write.",
      kReplayInputSchema, kResolutionOutputSchema, "OutboundRequest", "Write",
      ServiceScopeClass::denied, ToolEffect::Destructive, true, "Replay outbound request",
      &handle_replay_outbound_request},
