@@ -3092,9 +3092,10 @@ ClaimState read_claim(pg::PgPool& pool, const std::string& agent_id) {
 }
 
 // Runs `tracker.reconcile_stale_concurrency_claims(now)` while another connection holds an open
-// transaction that has run `writer_sql` against a claim the pass has already selected. The pass's
-// UPDATE therefore waits on that row's lock. Once the pass is seen waiting, the writer commits and
-// the pass finishes. Returns the pass's release count.
+// transaction that has already run `writer_sql`, uncommitted, against a claim. The pass still sees
+// the last committed version of that claim and selects it, and its UPDATE then waits on the
+// writer's row lock. Once the pass is seen waiting, the writer commits and the pass finishes.
+// Returns the pass's release count.
 int reconcile_blocked_by(ExecutionTracker& tracker, pg::PgPool& writer_pool,
                          const std::string& writer_sql, int64_t now) {
     auto writer = writer_pool.acquire();

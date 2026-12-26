@@ -15,16 +15,22 @@ This gate pins, on code with comments removed and adjacent string literals joine
   A. each function holds exactly ONE statement of the named shape;
   B. that statement carries the repeated condition AFTER its subselect has closed (in the outer
      WHERE), as a parenthesised AND of exactly the conjuncts listed in TARGETS, followed by
-     `IS TRUE`.
+     `IS TRUE`;
+  C. the subselect's own WHERE (from its WHERE up to its LIMIT, ORDER BY or closing parenthesis,
+     whichever comes first) is an AND of exactly the same conjuncts, so a condition added to or
+     removed from only one of the two is a finding.
 
-Fails closed: a missing file, function or statement is a finding.
+Fails closed: a missing file, function or statement, or a subselect WHERE that cannot be
+extracted, is a finding.
 
 WHAT THIS DOES NOT PROVE (a lexical gate is not a SQL parser): a condition that is present but
 wrong in a way the conjunct comparison still accepts, or a statement built at run time from pieces
 this gate does not join, passes or is missed. The behavioural tests (the blocked-writer cases in
 test_result_set_store.cpp and test_execution_tracker.cpp) are the real control where the planner
-produces the defect; on some PostgreSQL versions those cases pass with or without the repeat, which
-is why this source check exists.
+produces the defect. The claims cases in test_execution_tracker.cpp were seen to pass without the
+repeat on PostgreSQL 18.4 (and to fail without it on 16.10), which is why this source check
+exists; the result-set case in test_result_set_store.cpp was seen to fail without the repeat on
+both versions.
 
 Usage: python3 -I tests/test_sweep_recheck_lexical.py
 Self-test: python3 -I tests/test_sweep_recheck_lexical.py --selftest
@@ -81,8 +87,9 @@ def statements(func: str, prefix: str):
     return out
 
 
-def subselect_end(sql: str):
-    """Index just past the parenthesis that closes the `IN (` subselect, or None."""
+def subselect_span(sql: str):
+    """(index just after the `(` of the `IN (` subselect, index just past the parenthesis that
+    closes it), or None."""
     m = re.search(r"\bIN\s*\(", sql)
     if not m:
         return None
@@ -93,8 +100,17 @@ def subselect_end(sql: str):
         elif sql[j] == ")":
             depth -= 1
             if depth == 0:
-                return j + 1
+                return m.end(), j + 1
     return None
+
+
+def subselect_conjuncts(inner: str):
+    """The AND-separated conjuncts of the subselect's WHERE, up to its LIMIT or ORDER BY or the end
+    of its text; None if it has no WHERE."""
+    m = re.search(r"\bWHERE\b(.*?)(?=\bLIMIT\b|\bORDER\s+BY\b|$)", inner, re.I | re.S)
+    if not m or not squash(m.group(1)):
+        return None
+    return frozenset(squash(c).lower() for c in re.split(r"\bAND\b", m.group(1), flags=re.I))
 
 
 def check_target(key, files):
@@ -109,10 +125,10 @@ def check_target(key, files):
         return ["%s: expected exactly one statement starting with %r, found %d"
                 % (key, prefix, len(found))]
     sql = found[0]
-    end = subselect_end(sql)
-    if end is None:
+    span = subselect_span(sql)
+    if span is None:
         return ["%s: the statement has no closed `IN (` subselect" % key]
-    tail = sql[end:]
+    tail = sql[span[1]:]
     m = re.search(r"\bAND\s*\(([^()]*)\)\s*IS\s+TRUE\b", tail, re.I)
     if not m:
         return ["%s: the outer statement does not repeat the condition as `AND (...) IS TRUE` "
@@ -122,6 +138,12 @@ def check_target(key, files):
     if got != want:
         return ["%s: the repeated condition's conjuncts are %s, expected %s"
                 % (key, sorted(got), sorted(want))]
+    inner = subselect_conjuncts(sql[span[0]:span[1] - 1])
+    if inner is None:
+        return ["%s: could not extract the WHERE of the subselect" % key]
+    if inner != want:
+        return ["%s: the subselect's WHERE conjuncts are %s, expected %s"
+                % (key, sorted(inner), sorted(want))]
     return []
 
 
@@ -147,7 +169,8 @@ def selftest():
     failures = []
     count = 0
 
-    def mutate(label, rel, *pairs):
+    def mutate(label, rel, *pairs, expect=None):
+        """`expect`, when given, must appear in a finding: the mutation is caught by that check."""
         nonlocal count
         count += 1
         text = base[rel]
@@ -158,8 +181,12 @@ def selftest():
             text = text.replace(old, new)
         files = dict(base)
         files[rel] = text
-        if not check(files):
+        found = check(files)
+        if not found:
             failures.append("mutation not caught: " + label)
+        elif expect and not any(expect in f for f in found):
+            failures.append("mutation not caught by the expected check (%r): %s: %s"
+                            % (expect, label, found))
 
     # result_set_store.cpp
     rs = SRC + "result_set_store.cpp"
@@ -176,6 +203,11 @@ def selftest():
            (rs_repeat, '"RETURNING id"'),
            (rs_sub, '"WHERE pinned = false AND ttl_at < $1::bigint '
                     'AND (pinned = false AND ttl_at < $1::bigint) IS TRUE "'))
+    mutate("result_set: condition added to the subselect only", rs,
+           (rs_sub, '"WHERE pinned = false AND ttl_at < $1::bigint AND id > 0 "'),
+           expect="subselect's WHERE conjuncts")
+    mutate("result_set: condition removed from the subselect only", rs,
+           (rs_sub, '"WHERE pinned = false "'), expect="subselect's WHERE conjuncts")
     mutate("result_set: repeat only in a comment", rs,
            (rs_repeat, '"RETURNING id" /* AND (pinned = false AND ttl_at < $1::bigint) IS TRUE */'))
     mutate("result_set: a second statement", rs,
@@ -200,6 +232,13 @@ def selftest():
            (et_repeat, '""'),
            (et_sub, '"  WHERE released_at IS NULL AND expires_at < $1 AND (released_at IS NULL '
                     'AND expires_at < $1) IS TRUE LIMIT $2::integer) "'))
+    mutate("tracker: condition added to the subselect only", et,
+           (et_sub, '"  WHERE released_at IS NULL AND expires_at < $1 AND expires_at > 0 '
+                    'LIMIT $2::integer) "'),
+           expect="subselect's WHERE conjuncts")
+    mutate("tracker: condition removed from the subselect only", et,
+           (et_sub, '"  WHERE released_at IS NULL LIMIT $2::integer) "'),
+           expect="subselect's WHERE conjuncts")
     mutate("tracker: repeat only in a comment", et,
            (et_repeat, '"" /* AND (released_at IS NULL AND expires_at < $1) IS TRUE */'))
     mutate("tracker: a second statement", et,
