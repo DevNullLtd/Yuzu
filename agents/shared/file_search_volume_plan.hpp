@@ -727,6 +727,12 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
                under_network_overlay(yuzu::shared::detail::without_trailing_separators(m.mount_point));
     };
 
+    // A local mount of a type no search enters, outside /System/Volumes (`listed`: its mount point, separators dropped).
+    const auto refused_local = [&](const MountEntry& m, std::string_view listed) {
+        return listed.size() > 1 && listed.front() == '/' && !network_typed(m) &&
+               !yuzu::shared::is_searchable_local_fstype(m.fstype) && !in(listed, "/System/Volumes");
+    };
+
     // A root spelled through the Data volume can lie on a volume of a type no search enters, listed under its
     // root-relative path: refused when named as listed, so refused here too. The firmlink list is not consulted: a
     // pair on or under a mount is never verified, so the list cannot show that the two spellings are two directories.
@@ -737,8 +743,7 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
         if (os == Os::macos && in(walk_root, detail::kMacosDataVolume))
             for (const auto& m : table.entries) {
                 const std::string listed{yuzu::shared::detail::without_trailing_separators(m.mount_point)};
-                if (listed.size() > 1 && !network_typed(m) && !yuzu::shared::is_searchable_local_fstype(m.fstype) &&
-                    !in(listed, "/System/Volumes") && fold(listed).size() > inner_size &&
+                if (refused_local(m, listed) && fold(listed).size() > inner_size &&
                     in(walk_root, std::string{detail::kMacosDataVolume} + listed)) {
                     inner = &m;
                     inner_size = fold(listed).size();
@@ -896,8 +901,7 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
         if (data_unit && !has_verified_firmlinks)
             for (const auto& m : table.entries) {
                 const std::string listed{yuzu::shared::detail::without_trailing_separators(m.mount_point)};
-                if (listed.size() <= 1 || listed.front() != '/' || network_typed(m) || in(listed, "/System/Volumes") ||
-                    yuzu::shared::is_searchable_local_fstype(m.fstype))
+                if (!refused_local(m, listed))
                     continue;
                 const std::string alias = std::string{detail::kMacosDataVolume} + listed;
                 if (!strictly_in(alias, u.walk_root))
