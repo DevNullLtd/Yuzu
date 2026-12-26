@@ -120,7 +120,7 @@ struct DescriptorHashRequest {
     std::uint64_t start_token = 0;        ///< the listing's ProcessDescriptors::start_token: a different one is pid_reused
     std::uint64_t descriptor = 0;         ///< the descriptor number (Windows: the handle value)
     std::uint64_t expected_object_id = 0; ///< the listing's object_id (the inode, on Windows the file index); 0 = not checked on macOS and Linux, refused as `descriptor_reused` on Windows
-    std::uint64_t expected_object_dev = 0; ///< the listing's object_dev (the device, on Windows the volume serial); 0 = not checked
+    std::uint64_t expected_object_dev = 0; ///< the listing's object_dev (the device, on Windows the volume serial); 0 = not checked on macOS and Linux, refused as `descriptor_reused` on Windows
     std::uint64_t max_bytes = kDescriptorHashByteCeiling; ///< clamped to kDescriptorHashByteCeiling
     std::uint64_t action_token = 0; ///< scopes the digest cache to one action; 0 = no cache
 };

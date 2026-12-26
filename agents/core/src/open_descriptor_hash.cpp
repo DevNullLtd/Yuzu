@@ -459,14 +459,16 @@ constexpr std::size_t kMaxNameUnits = 32768;
 
 /// Why the agent's own handle (the attribute-only reopen) is not hashed, from what the handle says about itself
 /// and before any data-right open or cache lookup; nothing when it may be. In this order: a request that carries
-/// no file index (0), or a file whose index or volume is not the one the listing saw, is `descriptor_reused`; a
+/// no file index or no volume serial (0), or a file whose index or volume is not the one the listing saw, is
+/// `descriptor_reused`; a
 /// name that is not the file's default data stream is `named_stream`; a volume that is not NTFS is
 /// `unverifiable_filesystem` (a remote volume was refused by the reopen). A query that fails, or a name that does
 /// not fit, is `failed` with its code.
 [[nodiscard]] std::optional<DescriptorHashRead> refuse_own_handle(HANDLE own, std::uint64_t expected_object_id,
                                                          std::uint64_t expected_object_dev) {
-    // A listing that read no file index names no file to compare: the handle is refused, never hashed unchecked.
-    if (expected_object_id == 0)
+    // A listing that read no file index or no volume serial names no file to compare (an index is unique on one
+    // volume only): the handle is refused, never hashed unchecked.
+    if (expected_object_id == 0 || expected_object_dev == 0)
         return refusal(sh::DescriptorHashOutcome::descriptor_reused);
     BY_HANDLE_FILE_INFORMATION file{};
     if (!::GetFileInformationByHandle(own, &file))

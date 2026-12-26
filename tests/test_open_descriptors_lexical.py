@@ -949,10 +949,10 @@ HASH_WIN_OWN = re.compile(r"const\s+HANDLE\s+own\s*=\s*reopened\.file\.get\s*\(\
 HASH_WIN_REFUSAL = re.compile(r"if\s*\(\s*auto\s+refused\s*=\s*refuse_own_handle\s*\(\s*own\s*,\s*request\.expected_object_id\s*,"
                               r"\s*request\.expected_object_dev\s*\)\s*\)"
                               r"\s*return\s+\*refused\s*;")
-# The object id the listing saw (a request without one is refused) is compared with the file index of the agent's OWN attribute handle,
+# The object id and volume serial the listing saw (a request without either is refused) are compared with the file index of the agent's OWN attribute handle,
 # before the name, stream and volume refusals and before the cache is asked or the data right is taken (ADR-3012 D4).
 HASH_WIN_ID = re.compile(
-    r"if\s*\(\s*expected_object_id\s*==\s*0\s*\)\s*return\s+refusal\s*\(\s*sh::DescriptorHashOutcome::descriptor_reused\s*\)\s*;\s*"
+    r"if\s*\(\s*expected_object_id\s*==\s*0\s*\|\|\s*expected_object_dev\s*==\s*0\s*\)\s*return\s+refusal\s*\(\s*sh::DescriptorHashOutcome::descriptor_reused\s*\)\s*;\s*"
     r"BY_HANDLE_FILE_INFORMATION\s+file\s*\{\s*\}\s*;\s*"
     r"if\s*\(\s*!\s*::\s*GetFileInformationByHandle\s*\(\s*own\s*,\s*&file\s*\)\s*\)\s*return\s+refusal\s*\(\s*"
     r"sh::DescriptorHashOutcome::failed\s*,\s*static_cast\s*<\s*int\s*>\s*\(\s*::\s*GetLastError\s*\(\s*\)\s*\)\s*\)\s*;\s*"
@@ -1172,8 +1172,9 @@ def hash_self_check(hash_tu: str) -> list[str]:
         ("the own handle's refusals not returned", swap(refusal, ""), "refusals are returned"),
         ("the listing's object id not passed", swap("refuse_own_handle(own, request.expected_object_id, request.expected_object_dev)", "refuse_own_handle(own, 0, request.expected_object_dev)"),
          "refusals are returned"),
-        ("an object id never compared", swap("if (expected_object_id == 0)", "if (false)"), "file index of the agent's own handle"),
-        ("an object id of 0 passed", swap("if (expected_object_id == 0)", "if (expected_object_id == 1)"), "file index of the agent's own handle"),
+        ("an object id never compared", swap("if (expected_object_id == 0 || expected_object_dev == 0)", "if (false)"), "file index of the agent's own handle"),
+        ("an object id of 0 passed", swap("if (expected_object_id == 0 || expected_object_dev == 0)", "if (expected_object_dev == 0)"), "file index of the agent's own handle"),
+        ("a volume serial of 0 passed", swap("if (expected_object_id == 0 || expected_object_dev == 0)", "if (expected_object_id == 0)"), "file index of the agent's own handle"),
         ("an index asked of another handle", swap("::GetFileInformationByHandle(own, &file)", "::GetFileInformationByHandle(other, &file)"),
          "file index of the agent's own handle"),
         ("an index that must differ", swap("if (!sh::same_listed_object(index,", "if (sh::same_listed_object(index,"),

@@ -401,7 +401,7 @@ The hash (`hash_open_descriptor`) adds no grant on any OS and asks of another pr
   attribute handle, in agent-core's held-file hash body, and the hash is made from that handle only. A request
   that carries the file index the listing gave is compared with the file index of the agent's own attribute
   handle (`GetFileInformationByHandle`) before the data reopen: another file is `descriptor_reused`, and a request that
-  carries 0 is refused as `descriptor_reused`. Nothing is
+  carries 0 as the file index or as the volume serial is refused as `descriptor_reused`. Nothing is
   opened by id or by path: `OpenFileById` would open the main stream when the handle names a named one. A file
   the owner opened with `FILE_SHARE_NONE` refuses the data reopen with `ERROR_SHARING_VIOLATION`, and the answer is
   `sharing_violation`. Measured 2026-12-18 on one Windows host (OS build 26300, NTFS, an elevated administrator

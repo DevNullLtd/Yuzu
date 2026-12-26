@@ -1018,26 +1018,33 @@ std::uint64_t own_start_token() {
     return token;
 }
 
-/// The file index the listing of this process gives `handle`: its row's object id, 0 when the row has none.
-std::uint64_t listed_file_index(const WinHandle& handle) {
+/// The row the listing of this process gives `handle`, an empty row when there is none.
+sh::OpenDescriptor listed_row(const WinHandle& handle) {
     const auto read = yuzu::agent::read_open_descriptors(static_cast<std::uint32_t>(::GetCurrentProcessId()), 20s);
     REQUIRE(read.status == BoundedStatus::Completed);
     REQUIRE(read.list.processes.size() == 1);
     for (const auto& row : read.list.processes[0].rows)
         if (row.number == value_of(handle))
-            return row.object_id;
-    return 0;
+            return row;
+    return {};
 }
 
-/// The handle's value in this process, the process's stamp, the action's token and the file index the listing gives
-/// the handle: a request without one is refused.
+/// The file index the listing gives `handle`: its row's object id, 0 when the row has none.
+std::uint64_t listed_file_index(const WinHandle& handle) {
+    return listed_row(handle).object_id;
+}
+
+/// The handle's value in this process, the process's stamp, the action's token and the file index and volume serial
+/// the listing gives the handle: a request without either is refused.
 DescriptorHashRequest handle_request(const WinHandle& handle, std::uint64_t action_token = 0) {
     DescriptorHashRequest request;
     request.pid = static_cast<std::uint32_t>(::GetCurrentProcessId());
     request.start_token = own_start_token();
     request.descriptor = value_of(handle);
     request.action_token = action_token;
-    request.expected_object_id = listed_file_index(handle);
+    const sh::OpenDescriptor row = listed_row(handle);
+    request.expected_object_id = row.object_id;
+    request.expected_object_dev = row.object_dev;
     return request;
 }
 
@@ -1217,7 +1224,7 @@ TEST_CASE("a file on a volume the leg does not trust is unverifiable_filesystem 
     CHECK(hashed.bytes == 0);
 }
 
-TEST_CASE("a file index that is not the handle's is descriptor_reused, and so is 0",
+TEST_CASE("a file index or volume serial that is not the handle's is descriptor_reused, and so is 0",
           "[open_descriptors][bounded_os_call][agent]") {
     WinFile file;
     const WinHandle holder = open_for_read(file.file.path, kShareAll);
@@ -1248,6 +1255,17 @@ TEST_CASE("a file index that is not the handle's is descriptor_reused, and so is
     CHECK(refused_none.outcome == DescriptorHashOutcome::descriptor_reused);
     CHECK(refused_none.hex.empty());
     CHECK(refused_none.bytes == 0);
+
+    const std::uint64_t serial = right.expected_object_dev;
+    REQUIRE(serial != 0); // the listing gives a disk file its volume serial
+    for (const std::uint64_t wrong_serial : {serial + 1, std::uint64_t{0}}) { // another volume, and none read
+        auto elsewhere = handle_request(holder);
+        elsewhere.expected_object_dev = wrong_serial;
+        const auto refused_volume = yuzu::agent::hash_open_descriptor(elsewhere, 20s);
+        REQUIRE(refused_volume.status == BoundedStatus::Completed);
+        CHECK(refused_volume.outcome == DescriptorHashOutcome::descriptor_reused);
+        CHECK(refused_volume.hex.empty());
+    }
 }
 
 TEST_CASE("a handle value reused for another file is descriptor_reused, then hashes the new file and misses the cache",
