@@ -57,8 +57,10 @@
 #include "capability_decls/plugin_action_catalogue_interaction.hpp"
 #include "approval_continuation.hpp"
 #include "command_capability.hpp"
+#include "dispatch_destructive_gate.hpp"
 #include "forensics_plugin_set.hpp"
 #include "live_model.hpp" // the live kind table the pairs below are read from
+#include "schedule_arming_check.hpp"
 #include "sensitive_instruction_params.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -785,6 +787,78 @@ TEST_CASE("capability catalogue: process_introspect.inspect pins its exact class
     check_row(*classified);
 }
 
+/// Exact-row pin for `app_usage.foreground_switch` (ADR-3020): the one switch of the foreground
+/// collector. Mutating and Reversible (the opposite call undoes it), on the single-target
+/// `Forensics` securable at `Write`, `Medium` (the floor for a write), behind `AdminOrApproval`
+/// (which also keeps a policy from dispatching it). Checked on the fragment AND as the composed
+/// registry classifies it. Moving it off the Forensics securable would make it fleet-wide; dropping
+/// the gate would let a policy or an unapproved caller start collecting on a device.
+TEST_CASE("capability catalogue: app_usage.foreground_switch pins its exact classification",
+          "[server][dispatch][capability]") {
+    const auto rows = capdecls::plugin_action_catalogue_app_usage();
+    REQUIRE(rows.size() == 4);
+    const auto check_row = [](const CommandCapability& r) {
+        CHECK(r.plugin == "app_usage");
+        CHECK(r.action == "foreground_switch");
+        CHECK(r.dispatch_class == DispatchClass::Mutating);
+        CHECK(r.mutability == Mutability::Reversible);
+        CHECK(r.securable == "Forensics");
+        CHECK(r.operation == authz::Operation::Write);
+        CHECK(r.risk_tier == authz::RiskTier::Medium);
+        CHECK(r.execute_gate == ExecuteGate::AdminOrApproval);
+        CHECK_FALSE(r.system_reserved);
+    };
+    const auto it = std::ranges::find_if(
+        rows, [](const CommandCapability& r) { return r.action == "foreground_switch"; });
+    REQUIRE(it != rows.end());
+    check_row(*it);
+    auto registry = build_registry(all_labeled_sources());
+    const auto classified = registry.classify("app_usage", "foreground_switch");
+    REQUIRE(classified.has_value());
+    check_row(*classified);
+}
+
+/// ADR-3020 D5: the switch is on one explicit device, never a group or the fleet. The row is
+/// Mutating, not Destructive, so it is the Forensics securable that puts it under the single-target
+/// rule: the first Mutating row there, and the one place that pins it. A route that omits the target,
+/// names two, or names a scope is refused by the shared gate. (The schedule path is a separate matter.)
+TEST_CASE("capability catalogue: app_usage.foreground_switch requires one explicit target",
+          "[server][dispatch][capability]") {
+    auto registry = build_registry(all_labeled_sources());
+    const auto classified = registry.classify("app_usage", "foreground_switch");
+    REQUIRE(classified.has_value());
+    CHECK(yuzu::server::requires_explicit_targets(*classified));
+    using yuzu::server::DestructiveTargetingVerdict;
+    const auto verdict = [&](bool agent_ids, bool scope, std::size_t count) {
+        return yuzu::server::evaluate_destructive_targeting(classified, agent_ids, scope, count).verdict;
+    };
+    CHECK(verdict(true, false, 1) == DestructiveTargetingVerdict::Targeted);
+    CHECK(verdict(false, false, 0) == DestructiveTargetingVerdict::RefuseUntargeted);
+    CHECK(verdict(true, false, 2) == DestructiveTargetingVerdict::RefuseUntargeted);
+    CHECK(verdict(true, true, 1) == DestructiveTargetingVerdict::RefuseUntargeted);
+}
+
+/// The schedule path dispatches by scope and never names the device, so a scheduled or queued
+/// `foreground_switch` is refused at arming (a definitive denial, not a held answer), whatever the
+/// store says; a Forensics read keeps the scheduled-read posture and reaches the store.
+TEST_CASE("capability catalogue: a scheduled foreground_switch is refused at arming",
+          "[server][dispatch][capability][schedule]") {
+    auto registry = build_registry(all_labeled_sources());
+    const auto sw = registry.classify("app_usage", "foreground_switch");
+    const auto rd = registry.classify("app_usage", "foreground");
+    REQUIRE(sw.has_value());
+    REQUIRE(rd.has_value());
+    CHECK(yuzu::server::forensics_write_names_one_device(*sw));
+    CHECK_FALSE(yuzu::server::forensics_write_names_one_device(*rd));
+    const auto armed = yuzu::server::schedule_arming_permitted(registry, nullptr, "alice", "app_usage",
+                                                               "foreground_switch", {{"state", "on"}});
+    REQUIRE(armed.has_value()); // a denial, never "unavailable: held and tried again"
+    CHECK_FALSE(*armed);
+    const auto read = yuzu::server::schedule_arming_permitted(registry, nullptr, "alice", "app_usage",
+                                                              "foreground", {});
+    CHECK_FALSE(read.has_value()); // the read reaches the store, which is absent here: held
+}
+
 /// Exact-row pin for the `files` rows. `search` and `package_files`: dispatched under the existing
 /// `FileRetrieval` securable with AdminOrApproval (NOT the single-target Forensics securable, so a
 /// search stays launchable at a group or the fleet), High risk, and ordinary stored rows. The
@@ -1467,7 +1541,7 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
     // The row count is pinned too: a new Forensics ACTION on an existing plugin changes no plugin
     // name, so the set below would not notice it, but it widens what the tier's audit and error
     // handling must cover. Update this number in the same change that adds the row.
-    CHECK(forensics_rows == 11);
+    CHECK(forensics_rows == 12);
 
     // A NEW Forensics plugin must be acknowledged HERE (and in test_response_tier_filter.cpp):
     // its stored rows become Forensics-tier on every operator read, which is a user-visible

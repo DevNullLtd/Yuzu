@@ -373,7 +373,8 @@ path:
 |---|---|---|
 | `summary` | `crossplatform.app_usage.summary` | Totals per executable over the trailing `days` (default 30), ranked by `run_time` or `run_count`, with a health row for the fold. |
 | `last_used` | `crossplatform.app_usage.last_used` | First and last seen per executable and runs over the trailing 30 days. `exe` narrows it to one executable. |
-| `foreground` | `crossplatform.app_usage.foreground` | Always "not captured". Focus time is not collected. |
+| `foreground` | `crossplatform.app_usage.foreground` | On Windows, the seconds each application held the foreground for each signed-in account (the account's SID), per UTC day, with `unobserved` rows for time no application is credited and `gap` rows for time that was not collected. On Linux and macOS, a `constrained` row (`foreground_not_captured`). One device per run. |
+| `foreground_switch` | `crossplatform.app_usage.foreground_switch` | `state=on` or `state=off` for one explicit device. Collection is off until it is switched on. |
 
 Read the health row of `summary` before treating a result as complete.
 
@@ -395,7 +396,8 @@ no usage figures to a service-scoped token.
 - This is behavioural data about what people run. That is why access to these
   reads is limited to the Forensics permission and every read is audited.
 - The app-usage reads never return a process id, command line or user name.
-  Users appear only as a count in the plugin's `summary`. The data they come
+  Users appear only as a count in the plugin's `summary`, and the `foreground` action's
+  rows name an account by its SID. No read returns a window title. The data they come
   from is wider, on the device. Echo's process source sees process ids and the
   owning user, and on Linux its collector also reads each command line; Windows
   and macOS capture none. The usage tables that hold process ids and user names

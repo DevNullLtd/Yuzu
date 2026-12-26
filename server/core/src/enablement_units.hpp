@@ -132,8 +132,10 @@ inline constexpr ProtectivePredicate kProtectivePredicate = &yuzu::protective::i
 
 // Requirement edges, per action. app_usage.summary and app_usage.last_used
 // open echo.db read-only (app_usage_plugin.cpp:112-160). app_usage.foreground
-// has NO edge: do_foreground (app_usage_plugin.cpp:572) emits a constant
-// constrained line and never touches echo.db.
+// and app_usage.foreground_switch have NO edge: they never touch echo.db. On
+// Windows the agent daemon answers both through the user-session bridge; on
+// every other OS do_foreground (app_usage_plugin.cpp) emits a constant
+// constrained line.
 inline constexpr std::array<RequirementEdge, 2> kRequirements{{
     {"app_usage.summary", "echo"},
     {"app_usage.last_used", "echo"},
@@ -156,6 +158,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"app_usage", "summary", kWin | kLin | kMac},
     {"app_usage", "last_used", kWin | kLin | kMac},
     {"app_usage", "foreground", kWin | kLin | kMac},
+    {"app_usage", "foreground_switch", kWin | kLin | kMac},
     {"asset_tags", "sync", kWin | kLin | kMac},
     {"asset_tags", "status", kWin | kLin | kMac},
     {"asset_tags", "get", kWin | kLin | kMac},

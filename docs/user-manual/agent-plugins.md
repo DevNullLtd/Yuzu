@@ -17,7 +17,7 @@ The `echo` plugin was named `tar` before 2026-10 (`tar.dll`, `tar.so`, `tar.dyli
 | `agent_logging` | ✅ ✅ ✅ | Remote agent log access — retrieve log tail, list key agent files | [README](../../agents/plugins/agent_logging/README.md) |
 | `antivirus` | ✅ ✅ ✅ | Antivirus product detection, status, and Defender exclusions | [README](../../agents/plugins/antivirus/README.md) |
 | `app_control` | ✅ ⛔ ⛔ | Read-only WDAC and AppLocker application-control policy posture as configured (Windows-only) | [README](../../agents/plugins/app_control/README.md) |
-| `app_usage` | ✅ 🟡 ✅ | Read-only machine-scope app usage inventory derived from Echo's usage fold (no pid, command line, or user names in output) | [README](../../agents/plugins/app_usage/README.md) |
+| `app_usage` | ✅ 🟡 ✅ | Machine-scope app usage derived from Echo's usage fold (no pid, command line, or user names in output), and per-user foreground time on Windows once switched on | [README](../../agents/plugins/app_usage/README.md) |
 | `asset_tags` | ✅ ✅ ✅ | Structured asset tag awareness — syncs server-assigned tags locally and detects changes | [README](../../agents/plugins/asset_tags/README.md) |
 | `autoruns` | ✅ ✅ ✅ | Enumerates persistence sources (what starts automatically) across Windows, Linux and macOS | [README](../../agents/plugins/autoruns/README.md) |
 | `bitlocker` | ✅ ✅ ✅ | Disk encryption status — BitLocker, LUKS, FileVault | [README](../../agents/plugins/bitlocker/README.md) |

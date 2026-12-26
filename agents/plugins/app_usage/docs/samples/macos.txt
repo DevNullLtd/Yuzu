@@ -1,4 +1,4 @@
-captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-15 · euid 501 · leg-hash abdc9bc615f2
+captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-26 · euid 501 · leg-hash 0af4bf4d1738
 == action=summary
 constrained|echo_db_unavailable|/var/lib/yuzu/agent/echo.db|unable to open database file
 [result_status] UNAVAILABLE / PARTIAL / unable to open database file
@@ -10,6 +10,10 @@ constrained|echo_db_unavailable|/var/lib/yuzu/agent/echo.db|unable to open datab
 [rc] 1
 
 == action=foreground
-constrained|foreground_not_captured|user-context-bridge roadmap (session-scope attribution)
-[result_status] CONSTRAINED / PARTIAL / foreground/focus attribution not captured by this source
+constrained|foreground_not_captured|foreground time is not collected on this OS
+[result_status] CONSTRAINED / PARTIAL / foreground time is not collected on this OS
+
+== action=foreground_switch state=on
+constrained|foreground_not_captured|foreground time is not collected on this OS
+[result_status] CONSTRAINED / PARTIAL / foreground time is not collected on this OS
 

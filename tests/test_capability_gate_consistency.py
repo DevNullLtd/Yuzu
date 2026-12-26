@@ -288,7 +288,9 @@ FRAGMENT_FILES = [
 # Both ship enabled: no kill-switch seed.
 # hardware.model_name (ReadOnly/None, Inventory:Read, Low, gate None): +1 on top of 280 = 281.
 # device_identity.site (ReadOnly/None, Inventory:Read, Low, gate None): +1 on top of 281 = 282, re-derived on the merged tree before a push.
-EXPECTED_TOTAL_ROWS = 282
+# app_usage.foreground_switch (Mutating/Reversible, Forensics:Write, Medium, gate AdminOrApproval): +1 on top of 282 = 283,
+# re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES). Ships enabled: no kill-switch seed.
+EXPECTED_TOTAL_ROWS = 283
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no
