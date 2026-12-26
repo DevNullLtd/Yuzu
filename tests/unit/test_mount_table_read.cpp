@@ -284,6 +284,30 @@ TEST_CASE("keep_mounts: a covered network mount point is recorded once and the l
     CHECK(shares.table.covered_network.empty());
 }
 
+TEST_CASE("keep_mounts: a covered autofs trigger leaves no covered point and takes no room in the bound",
+          "[mount_table_read]") {
+    KeptMounts replaced;
+    MountTable t;
+    t.entries = {mount("/n", "autofs"), mount("/n")};
+    REQUIRE(keep_mounts(replaced, std::move(t), {}, 1));
+    CHECK(replaced.table.covered_network.empty());
+
+    KeptMounts erased;
+    const MountKeep not_tmpfs = [](const MountEntry& e) { return e.fstype != "tmpfs"; };
+    MountTable over;
+    over.entries = {mount("/n", "autofs"), mount("/n", "tmpfs"), mount("/b")};
+    REQUIRE(keep_mounts(erased, std::move(over), not_tmpfs, 1));
+    CHECK(erased.table.covered_network.empty());
+
+    KeptMounts share; // a share over the trigger is kept as the point's entry
+    MountTable two;
+    two.entries = {mount("/n", "autofs"), mount("/n", "nfs4")};
+    REQUIRE(keep_mounts(share, std::move(two), {}, 1));
+    CHECK(share.table.covered_network.empty());
+    REQUIRE(share.table.entries.size() == 1);
+    CHECK(share.table.entries[0].fstype == "nfs4");
+}
+
 TEST_CASE("keep_mounts: the covered network points count against the bound on every path", "[mount_table_read]") {
     const auto batch = [](std::vector<MountEntry> entries) {
         MountTable t;

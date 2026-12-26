@@ -2008,6 +2008,21 @@ TEST_CASE("file_search volumes: a share covered by a local mount still makes the
 }
 #endif
 
+#if !defined(_WIN32)
+TEST_CASE("file_search volumes: an overlay layer on a local disk mounted over an autofs trigger stays local",
+          "[file_search][file_search_volumes][overlay]") {
+    Mounts m;
+    add_overlay(m, "/", "rw,lowerdir=/mnt/a/lower,upperdir=/u,workdir=/w");
+    m.add("/mnt/a", "autofs", "0:60", "/", "auto.map").add("/mnt/a", "ext4", "8:3");
+    const auto table = read_kept(m, "/", Os::linux_os);
+    REQUIRE(table);
+    const VolumePlan p = build_plan(*table, "/", Os::linux_os);
+    REQUIRE(p.valid);
+    CHECK(mount_points(p) == Strs{"/", "/mnt/a"});
+    CHECK(p.refused.empty());
+}
+#endif
+
 TEST_CASE("file_search volumes: a named Data root has a row for a refused volume mounted on a firmlinked directory",
           "[file_search][file_search_volumes][firmlinks]") {
     Mounts m = boot_container();

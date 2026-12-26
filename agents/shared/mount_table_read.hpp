@@ -130,7 +130,8 @@ struct KeptMounts {
 /// THE keep-and-bound rule of a mount-table read, applied to one parsed batch: an entry `keep` accepts (an empty
 /// `keep` accepts all) is kept, the last entry of a mount point replacing an earlier one (an overmount shadows what it
 /// covers, and one `keep` refuses removes the entry it covers), and the malformed-line count is added up. A network or
-/// strict-network entry that is covered by one that is not leaves its mount point in table.covered_network, once. false
+/// strict-network entry that is covered by one that is not leaves its mount point in table.covered_network, once; an
+/// autofs trigger leaves none (the mount over it decides by its own type). false
 /// when the entries and the covered points together would pass `max_kept`, so a batch of more than `max_kept` DISTINCT
 /// mount points does: the read has then failed, and what `kept` holds is never to be used. Pure: no read, no OS call.
 [[nodiscard]] inline bool keep_mounts(KeptMounts& kept, shared::MountTable batch, const MountKeep& keep,
@@ -143,6 +144,10 @@ struct KeptMounts {
     };
     const auto network_typed = [](const shared::MountEntry& m) {
         return shared::is_network_mount_fstype(m.fstype) || shared::is_strict_network_fstype(m.fstype);
+    };
+    // Which covered entries leave their point as evidence: the network types, but for an autofs trigger.
+    const auto leaves_point = [&network_typed](const shared::MountEntry& m) {
+        return m.fstype != "autofs" && network_typed(m);
     };
     // Records a covered network mount point, once; false when the bound is full.
     const auto cover = [&kept, max_kept](const std::string& point) {
@@ -160,14 +165,14 @@ struct KeptMounts {
             // A later mount the rule refuses still covers the earlier one at its mount point: drop what it shadows.
             if (it != kept.at.end()) {
                 const std::size_t gone = it->second;
-                const bool was_network = network_typed(kept.table.entries[gone]);
+                const bool was_evidence = leaves_point(kept.table.entries[gone]);
                 release(kept.table.entries[gone]);
                 kept.table.entries.erase(kept.table.entries.begin() + static_cast<std::ptrdiff_t>(gone));
                 kept.at.erase(it);
                 for (auto& [point, index] : kept.at)
                     if (index > gone)
                         --index;
-                if (was_network && !cover(e.mount_point))
+                if (was_evidence && !cover(e.mount_point))
                     return false;
             }
             continue;
@@ -184,7 +189,7 @@ struct KeptMounts {
         else if (!overlay || e.mount_point != "/")
             std::string().swap(e.super_options);
         if (it != kept.at.end()) {
-            if (network_typed(kept.table.entries[it->second]) && !network_typed(e) && !cover(e.mount_point))
+            if (leaves_point(kept.table.entries[it->second]) && !network_typed(e) && !cover(e.mount_point))
                 return false;
             kept.table.entries[it->second] = std::move(e);
             continue;
