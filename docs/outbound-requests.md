@@ -136,12 +136,17 @@ The enqueue service refuses a submit, and stores nothing, when:
 1. the request store or the connection store is not open;
 2. the submitter is empty or over 256 bytes, the caller key or the ordering key is not 1 to 128
    characters of letters, digits and `. _ : -`, or the lifetime is not between one second and 7 days (default 24 hours);
-3. no loaded pack has the definition;
+3. no loaded pack has the definition (`unknown_definition`), or the definition is a check request, a
+   read that declares `matches` (the probe of a `probe_reconcile` mutation, see the [pack
+   format](outbound-pack-format.md#class-c-probe_reconcile-and-its-check-request)). A check request is
+   refused as `definition_not_allowed` before the connection is read, whatever the connection allows:
+   no submitter queues a check. The sender does not send checks either, so a `probe_reconcile`
+   mutation of unclear outcome waits in `needs_resolution` for an operator, as a class D one does;
 4. the connection does not exist (a connection store failure is an error, never "no such
    connection"), is paused, or does not allow the definition;
 5. the variables are refused by the definition, or the rendered request would be over the size
    limit. The request is rendered once to find out, with a placeholder in place of the key that a
-   receiver-dedup definition sends; the rendered bytes are discarded;
+   receiver-dedup or probe-reconcile definition sends; the rendered bytes are discarded;
 6. the audit store cannot store the `attempted` row. No row, no queued request.
 
 Every one of these checks is advisory. A connection can be paused, changed or deleted after the

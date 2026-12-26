@@ -15025,7 +15025,7 @@ token, an engine principal and an MCP-tier token are refused with `403`. A previ
 |---|---|
 | `request_id`, `state` | the request and the state it is in |
 | `next_generation` | the generation the next send would carry: it gives the vendor a new idempotency key |
-| `guarantee` | `receiver_dedup` or `none`, the definition's delivery guarantee class |
+| `guarantee` | `receiver_dedup`, `none` or `probe_reconcile`, the definition's delivery guarantee class |
 | `method`, `url` | the method and the URL (`https`, the connection's host and port, then the path and query as rendered) |
 | `headers` | `[{name, value, credential}]` in send order; the header that would carry the connection's credential is listed by name with the value `[credential]` and `credential: true`. The credential is never read |
 | `content_type`, `body` | the rendered body, or empty when there is none or it is not shown |

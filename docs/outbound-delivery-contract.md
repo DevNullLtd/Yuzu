@@ -7,6 +7,17 @@ Retry-After in 1.1c-1; response evaluation and the rest in 1.1c-2) extend it, an
 pack format ([`outbound-pack-format.md`](outbound-pack-format.md)). The bounds the engine
 enforces are listed here and there; the pack parser uses the registry's constants.
 
+## What the probe-and-reconcile class does in this build
+
+Guarantee class C is `probe_reconcile`. A class C mutation is for a vendor that keeps no idempotency
+key but lets a client find a record by a value it chose: the mutation carries the wire key in its
+body, and a separate read (the check request, or probe) filters on a field that holds that key.
+This build declares the class, validates it, renders both requests and reads the answer to a check
+(`evaluate_probe`). It does **not** send a check. The sender does not know the class: a class C
+mutation whose outcome is unclear goes to `needs_resolution` and waits for an operator, as a class D
+mutation does. A check request cannot be submitted: the enqueue service refuses it
+(`DefinitionNotAllowed`). No shipped pack uses the class.
+
 ## The rule
 
 Every caller must pass a variable through the encoder for the position it lands in. The renderer
@@ -22,6 +33,13 @@ for a variable in any of those places.
 - Charset `A-Za-z0-9-_` (`kWireKeyCharset`, `is_wire_key_byte`).
 - Length 1 to 64 bytes (`kMaxWireKeyLen`, `is_wire_key`). Empty and 65 bytes are refused.
 - Owner: `server/core/src/outbound_encoders.hpp`. Users include it and never redefine it.
+- A key filter field (the column a check request compares with the wire key) is
+  `[A-Za-z][A-Za-z0-9_]{0,63}` (`kMaxKeyFilterFieldLen` 64, `is_key_filter_field`): a letter, then
+  letters, digits and `_`. Anything else is `InvalidFilterField` (`invalid_filter_field`).
+- `build_equality_filter(field, wire_key)` returns the text `field=key`, unencoded. It checks the
+  field first (`InvalidFilterField`), then the key (`InvalidWireKey`, `invalid_wire_key`). The caller
+  passes the text through the query value encoder, so the `=` reaches the wire as `%3D` inside one
+  query value.
 
 ## Strict JSON
 
@@ -57,7 +75,7 @@ Owner: `server/core/src/outbound_encoders.hpp`.
 
 ## Registry
 
-Owner: `server/core/src/outbound_registry.hpp`. Registry version 5 (`kOutboundRegistryVersion`).
+Owner: `server/core/src/outbound_registry.hpp`. Registry version 6 (`kOutboundRegistryVersion`).
 Each enum is closed: a fixed number of enumerators, one stable snake_case `name()` each, and
 `"unknown"` for anything else. A pack names an enumerator by that text, except for `AuthScheme`,
 which a pack never names. Adding an enumerator raises the version, unless it is an `AuthScheme`
@@ -70,7 +88,8 @@ in the PR that adds it.
 | `HttpMethod` | `get`, `post`, `put`, `patch`, `delete`, `head` |
 | `AuthScheme` | `none`, `basic`, `bearer_static`, `api_key_header`, `oauth2_client_credentials` |
 | `BodyEncoding` | `json` |
-| `GuaranteeClass` | `receiver_dedup`, `none` |
+| `GuaranteeClass` | `receiver_dedup`, `none`, `probe_reconcile` |
+| `OnAbsent` | `hold` |
 | `KeyCarrier` | `header`, `body_pointer` |
 | `DedupScope` | `credential`, `account`, `endpoint` |
 | `SameKeyDifferentPayload` | `refused`, `returns_original`, `undocumented` |
@@ -94,16 +113,20 @@ Registry version 2 (PR 1.1c-1) added three bounds (below) and widened what
 Registry version 3 (PR 1.1c-2) added two bounds (below): the response body the evaluator parses
 and one extracted value. Registry version 4 (PR 1.2) added the pack bounds, `EvidenceSource`,
 more reserved headers and the stricter definition rules below. Registry version 5 includes the
-throttle declaration of a pack: `ResetForm`, `ThrottleScope` and two bounds (below). A change to
-the list of statuses that may be read as "the vendor did not act" (`kNoEffectStatuses`) raises the
-version too.
+throttle declaration of a pack: `ResetForm`, `ThrottleScope` and two bounds (below). Registry
+version 6 includes the guarantee class `probe_reconcile`, the `OnAbsent` enum and two settle-delay
+bounds (below). A change to the list of statuses that may be read as "the vendor did not act"
+(`kNoEffectStatuses`) raises the version too.
 
-Left out of the registry on purpose, because nothing in the first release calls them: a lookup
-or probe read role, an equality filter dialect, a response-cardinality check, and the two
-guarantee classes that resolve an uncertain send with a lookup or a probe. They arrive with
-their caller, as new enumerators under a new registry version. So the first release has two
-guarantee classes: `receiver_dedup` (the vendor deduplicates on a key we send) and `none` (an
-uncertain send waits for an operator).
+Left out of the registry on purpose, because nothing calls them: a general lookup read role, a
+general equality filter dialect (the only filter is the single key filter of a check request) and
+the guarantee class that resolves an uncertain send by a unique key. They arrive with their caller,
+as new enumerators under a new registry version. The registry has three guarantee classes:
+`receiver_dedup` (class A: the vendor deduplicates on a key we send), `probe_reconcile` (class C:
+the vendor can be asked for the record that carries the wire key) and `none` (class D: an uncertain
+send waits for an operator). `OnAbsent` has one value, `hold`: when a check finds no record, the
+request waits for an operator and is never sent again by itself. That behaviour belongs to the
+sender; this build only declares the value.
 
 ## Definition rules
 
@@ -119,13 +142,17 @@ fault is reported.
 - Reads use GET or HEAD, carry no body, no guarantee and are not `repeat_safe`. Mutations use
   POST, PUT, PATCH or DELETE; only POST, PUT and PATCH take a body. A mutation names a
   guarantee class or says `repeat_safe`, never both and never neither.
+- A read may declare `matches`, which makes it a check request (see "Class C" below). Only a GET
+  read with no variables may (`ProbeMatchFault` otherwise); a mutation may not.
 - A variable lands in one of four places only: a whole path segment, a query value, part of a
   header value, or a whole JSON leaf of the body (`{"$var":"<name>"}`). Everything else
   (method, header names, query names, JSON keys, JSON structure) is a constant. Every variable
   is required. A variable whose data class is `personal` is refused (`BadVariable`) when a path
   segment or a query value uses it; a header value or a body leaf may carry it. The data class
   is the pack author's own declaration for each variable; validation cannot check that a
-  variable declared `operational` holds no personal data.
+  variable declared `operational` holds no personal data. A key filter is a fourth kind of
+  template part, not a variable: it is allowed only as the whole value of one query parameter of a
+  check request (see "Class C" below).
 - A constant is at most 256 bytes of text without control bytes: well-formed UTF-8 in a query
   value, the body or a rule's string literal, ASCII only in a header value. A path constant is
   unreserved bytes only, non-empty, not `.` and not holding `..`, so it needs no encoding. A
@@ -171,7 +198,9 @@ fault is reported.
   header value ([`outbound-pack-format.md`](outbound-pack-format.md)). Registry version 5 holds, for
   the budget reader (below): a throttle header name of at most 64 bytes
   (`kMaxThrottleHeaderNameBytes`) and a declared limit or remaining count held at 1,000,000,000
-  (`kMaxBudgetCount`).
+  (`kMaxBudgetCount`). Registry version 6 holds, for class C, a settle delay of 1 second to 1 hour
+  (`kMinProbeSettleDelay`, `kMaxProbeSettleDelay`). A key filter field is at most 64 bytes
+  (`kMaxKeyFilterFieldLen`, in the encoders).
 - Reserved headers (any letter case, plus every name starting `Proxy-` or `X-Forwarded-`):
   Host, Content-Length, Transfer-Encoding, Connection, Expect, Accept-Encoding, Authorization,
   Cookie, Content-Type, TE, Upgrade, Keep-Alive, Trailer, X-HTTP-Method-Override,
@@ -211,16 +240,44 @@ allow-listed statuses other than 401 and 429, with no repeat, and has at most 16
 
 ### Wire key placement
 
-The wire key is the key a `receiver_dedup` mutation sends so the vendor can recognise a repeat.
-It may appear only in a `receiver_dedup` mutation, and where it appears depends on the declared
-carrier. With carrier `body_pointer` it may be a whole path segment and must appear once in the
+The wire key is the key a `receiver_dedup` mutation sends so the vendor can recognise a repeat. A
+`probe_reconcile` mutation carries it too, so a later check can find the record. It may appear only
+in a `receiver_dedup` or `probe_reconcile` mutation, and where it appears depends on the declared
+carrier (a class C mutation always carries it in the body, as a `body_pointer` carrier does). With carrier `body_pointer` it may be a whole path segment and must appear once in the
 body at exactly the declared pointer (placeholder `{"$wire_key":true}`); at most one path segment
 may hold it. With carrier `header` the
 renderer adds the header (the name must be letters, digits and `-`, not reserved, and not among the
 definition's headers) and the wire key may not appear anywhere in the definition, path included.
 Refusing a wire key in the path of a header-carrier mutation is a deliberate fail-closed rule,
 kept until a pack needs it. The refusal code is `WireKeyWithoutClass`.
-A window of 1 second to 30 days is declared with it.
+A window of 1 second to 30 days is declared with a `receiver_dedup` mutation. A check request is a
+read, so it holds no wire key as a placeholder: the key reaches it only through its key filter.
+
+### Class C: the mutation and its check request
+
+A `probe_reconcile` mutation declares `body_pointer`, `probe`, `settle_delay` and `on_absent` (in a
+pack: `body_pointer`, `probe`, `settle_delay_seconds`, `on_absent`;
+[`outbound-pack-format.md`](outbound-pack-format.md)). It adds no request header. The validator
+refuses:
+
+- an `on_absent` outside the enum or a settle delay outside 1 second to 1 hour
+  (`BoundOutOfRange`);
+- a `body_pointer` that is not a well-formed pointer (`CarrierFault`) and a body that does not hold
+  `{"$wire_key":true}` exactly once, at exactly that pointer (`KeyPointerFault`); the key may also be
+  one whole path segment, at most one, as for a body-carried class A key;
+- a `probe` that is not an identifier, or, in `validate_definitions` after every member passed on its
+  own, that names no member of the set with `matches` (`ProbeReferenceFault`, place
+  `guarantee.probe`, index of the mutation).
+
+A **check request** is a GET read that declares `matches`: `result_pointer` (the array of rows in the
+answer, root pointer allowed), `key_pointer` (the field of one row that holds the key) and an
+optional `reference_pointer` (the vendor's record reference in one row). `key_pointer` and
+`reference_pointer` may not be the root pointer; all three must be well-formed (`ProbeMatchFault`).
+Its query holds exactly one key filter, `{"$key_filter":"<field>"}` in a pack, as the whole value of
+one parameter: none or two is `KeyFilterFault`; a key filter in a path segment or a header, in a
+definition without `matches`, or with a field that is not `is_key_filter_field`, is `KeyFilterFault`
+too (a read has no body). The pointers of a row are relative to the row. The check request declares no
+variables, so nothing a submitter supplied reaches it.
 
 ### Extraction
 
@@ -245,12 +302,15 @@ it is total on one that was never validated, and a definition it cannot render a
   Boolean is exactly `true` or `false`. A refusal is `BadValue`. A control byte other than NUL in
   a String is refused where its position refuses it and is escaped in a JSON leaf.
 - Path: a constant is used as is, a variable is one encoded segment and so is the wire key (where
-  the definition allows it, below); then the segments are joined under the connection's prefix. A constant that is
+  the definition allows it, below; a key filter in a path is `BadDefinition`); then the segments are joined under the connection's prefix. A constant that is
   `.` or holds `..` gives `Path` (the join alone accepts `...` and `a..b`); a variable the
   encoder refuses gives `Encode`.
 - Query: `name=value` joined by `&` after one `?`, in definition order; values are percent-encoded
   (space is `%20`, `%` is `%25`); an empty value gives `name=`; no query, no `?`. The path and
-  query together are at most 8192 bytes (`PathAndQueryTooLong`).
+  query together are at most 8192 bytes (`PathAndQueryTooLong`). A key filter value is built as
+  `field=<wire key>` (`build_equality_filter`) and then encoded as one query value, so the check
+  request of a class C mutation holds `name=field%3Dkey`. It renders only in a query value of a read
+  with `matches`; anywhere else it is `BadDefinition`. A key the filter refuses is `BadWireKey`.
 - Headers: in definition order; the value is the parts joined, and the whole value is checked (no
   control byte, no byte of 0x80 or above, no leading or trailing space) and is at most 4096
   bytes (`HeaderValue`). An empty value is allowed. `Content-Type` is never a definition header:
@@ -266,10 +326,13 @@ it is total on one that was never validated, and a definition it cannot render a
   compact, so equal input gives equal bytes. A body that is one placeholder is allowed. The
   256 KiB bound is on the RENDERED bytes, escapes counted: the writer keeps a running size and
   stops with `BodyTooLarge` as soon as it passes the bound. Exactly 256 KiB is accepted.
-- Wire key: used only by a definition with a `receiver_dedup` guarantee, which needs a key of 1
-  to 64 bytes of `A-Za-z0-9-_` (`BadWireKey`). Any other definition ignores the key and never
-  writes it. With the `header` carrier the renderer adds `<header>: <key>` after the definition's
-  headers, once. A wire key where the validator would refuse one (a path segment of a
+- Wire key: used only by a keyed definition: a mutation with a `receiver_dedup` or `probe_reconcile`
+  guarantee, or a read with `matches`. A keyed definition needs a key of 1 to 64 bytes of
+  `A-Za-z0-9-_` (`BadWireKey`). Any other definition ignores the key and never writes it. A class C
+  mutation puts the key in the body, and in the path when the definition has a wire key segment,
+  like a class A body carrier; it adds no header. A read with `matches` carries the key in its key
+  filter only. With the class A `header` carrier the renderer adds `<header>: <key>` after the
+  definition's headers, once. A wire key where the validator would refuse one (a path segment of a
   header-carrier definition, a header or query value, `$wire_key` outside a body carrier) gives
   `BadDefinition`. The request id is the server's own identifier of the request, given to the
   renderer with the wire key; it is written only where a definition has `{"$request_id":true}`, and
@@ -392,7 +455,7 @@ The steps, in order:
 
 | Status | Mutation | Read |
 |---|---|---|
-| 200-299 | `effect_assumed` | `delivered` |
+| 200-299 | `effect_assumed` | `delivered` (a read with `matches`: `read_failed`, see below) |
 | 300-399 | `effect_assumed` | `read_failed` |
 | 401 | `auth_failed` | `auth_failed` |
 | 408 | `ambiguous` | `read_failed` |
@@ -411,6 +474,13 @@ The steps, in order:
 as `auth_failed` can end in an early retry with a new token, and one the status table decided keeps
 the 15-minute hold ([outbound sender](outbound-sender.md#a-rejected-token)). The evaluator itself
 does the same for both.
+
+A read that declares `matches` is never `delivered` here: where the rules or the table would say
+`delivered`, `evaluate_response` answers `read_failed`, `undecidable` set, `by_rule` false and no
+`rule_index`, because the answer to such a read is a count of rows and means nothing until every row
+has been checked (`evaluate_probe`, "Probe evaluation" below). Every other outcome (`auth_failed`,
+`throttled`, `rejected`, the table's `read_failed`) is as for any read. `classify_send_result` reaches
+this through `evaluate_response`, so it too never says `delivered` for a check request.
 
 A rule may map a status range to `ambiguous` on a mutation, which overrides the status default. A
 rule that yields `ambiguous` has `by_rule` set. What happens after an `ambiguous` (waiting for an
@@ -433,6 +503,33 @@ the steps above are as written. These functions do not throw a JSON error; an al
 An exception that leaves `evaluate_response` or `classify_send_result` after the request was sent
 says nothing about what the vendor did: a caller that catches it records the mutation as
 `ambiguous` and never retries it.
+
+## Probe evaluation
+
+Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`evaluate_probe`). It reads the answer to
+a check request and says how many rows carry the request's wire key. It sends nothing, and this
+build has no caller that sends a check; it is given a response the caller already holds.
+
+`evaluate_probe(def, wire_key, response, ctx)` returns a `ProbeVerdict`: an `Evaluation` like
+`evaluate_response`'s, and a `finding` of `none`, `one` or `many` that is set exactly when the
+evaluation is `delivered`. Retry-After is read from every response. The answer is a finding only
+when all of these hold:
+
+- the definition passes `validate_definition`, declares `matches`, and the wire key is a valid wire
+  key;
+- the read's own rules and status table say `delivered`; any other outcome (`auth_failed`,
+  `throttled`, `rejected`, `read_failed`) is passed through unchanged, with no finding;
+- the status is exactly 200: another 2xx, 206 included, is not a complete list;
+- the body is usable (identity-encoded, non-empty, strict JSON) and `result_pointer` holds an array;
+- **every** element of the array is an object whose `key_pointer` is a string equal to the wire key,
+  byte for byte. A vendor that ignores a filter it does not know answers rows of other requests, and
+  those must never read as "none", "one" or "many".
+
+When the definition or key is invalid, or the status, body or rows fail their conditions, the verdict
+is `read_failed`, `undecidable`, `by_rule` false, no `rule_index` and no finding. An empty array is `none`, one element `one`, more than one `many`. For
+`one`, a declared `reference_pointer` is read from that row by the rules for a reference (a
+non-empty string or integer of at most 1 KiB, without control bytes); a reference that cannot be read leaves the
+finding `one` with no reference and the fault in `reference_fault`.
 
 ## Extraction values
 
@@ -546,6 +643,14 @@ secret; this is the one place a credential is put into a request.
   effect.
 - `Definite` from the transport means a complete response was read, not that the server acted on
   the request body.
+- A class C pack should ask the vendor for at least two rows: with a limit of one, a duplicate is
+  hidden and the answer reads as `one`. The engine does not enforce this, because the limit
+  parameter is vendor-specific. The key column must also hold the whole key (up to 64 bytes): a
+  vendor that truncates it makes the rows differ from the key, and the answer is undecidable. The
+  engine does not check this either.
+- The sender does not send a check request. A class C mutation whose outcome is unclear waits for an
+  operator, as a class D mutation does; no caller reads the finding or the reference of
+  `evaluate_probe` yet.
 - The evaluator reports facts. It does not retry, wait, probe or give up, and it does not check a
   request's expiry itself.
 - The evaluator and the renderer hold no retention rule and no queue cap. The request store keeps

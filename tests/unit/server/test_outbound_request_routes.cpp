@@ -270,6 +270,12 @@ TEST_CASE("submit_refusal_of: every error has a fixed answer and the hints are t
     CHECK(submit_refusal_of(RequestError::KeyConflict).status == 409);
     CHECK(submit_refusal_of(RequestError::ConnectionPaused).status == 409);
     CHECK(submit_refusal_of(RequestError::DefinitionNotAllowed).status == 409);
+    // Its remediation names the connection's allowed definitions and says a check request cannot be
+    // submitted.
+    const auto not_allowed =
+        std::string{submit_refusal_of(RequestError::DefinitionNotAllowed).remediation};
+    CHECK(has(not_allowed, "allowed definitions"));
+    CHECK(has(not_allowed, "check request cannot be submitted"));
     for (const auto e :
          {RequestError::BadSubmitter, RequestError::BadCallerKey, RequestError::BadOrderingKey,
           RequestError::BadTtl, RequestError::UnknownDefinition, RequestError::UnknownConnection,

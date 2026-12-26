@@ -253,7 +253,7 @@ to ServiceNow, because a class D definition carries none.
 
 - Every ambiguous send waits for an operator, and a "send again" may create a duplicate. Mitigation:
   the runbook walk-through and the explicit duplicate confirmation.
-- There is no lookup or probe: the operator searches ServiceNow by hand.
+- There is no lookup or probe: this pack declares no check request, and the sender does not send one. The operator searches ServiceNow by hand.
 - Basic authentication with a static service-account password. The credential is sealed in the
   connection store and exists in a request header only while a send runs.
 - OAuth client credentials: the access token is held in the server's memory, per connection and per

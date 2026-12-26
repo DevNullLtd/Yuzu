@@ -12,6 +12,13 @@ One pack ships, [`servicenow_table`](outbound-servicenow-pack.md). A request is 
 administrator has created a connection that allows one of its definitions and has submitted a request
 for it.
 
+The format can declare the guarantee class `probe_reconcile` (class C) and the check request it
+needs ([Class C](#class-c-probe_reconcile-and-its-check-request)). That is as far as this build
+goes: it parses and validates the declaration, renders both requests and reads the answer to a
+check, and it refuses the direct submission of a check request. The sender does not send checks, so a
+class C mutation whose outcome is unclear waits for an operator, as a class D mutation does. No
+shipped pack uses the class.
+
 ## Adding a pack
 
 1. Put the file at `content/packs/<name>.json` (any `*.json` under `content/packs/` is an outbound
@@ -39,7 +46,7 @@ packs were validated.
 
 ## Schema
 
-Apart from the placeholder keys `$var`, `$wire_key` and `$request_id`, the keys inside a definition are the member
+Apart from the placeholder keys `$var`, `$wire_key`, `$key_filter` and `$request_id`, the keys inside a definition are the member
 names of the definition model, except `window_seconds` (the member is `window`) and
 `guarantee.class` (the model holds the class as the declaration's type). Enumerator values
 are the registry names, exact case. Every object refuses a key that is not listed for it. Nothing
@@ -51,7 +58,7 @@ and inside a body template (not as the whole template).
 | Key | Type | Required | Rule |
 |---|---|---|---|
 | `pack_format` | integer | yes | exactly 1 |
-| `registry_version` | integer | yes | exactly the server's registry version (5) |
+| `registry_version` | integer | yes | exactly the server's registry version (6) |
 | `name` | string | yes | `[a-z][a-z0-9_]{0,63}`, unique among the shipped packs |
 | `version` | integer | yes | 1 to 4294967295; the pack author's revision number |
 | `throttle` | object | optional | the response headers that carry a request budget; see Throttle declaration |
@@ -75,13 +82,16 @@ and inside a body template (not as the whole template).
 | `not_processed` | array of integers | optional | at most 16, mutation only; allow-listed 4xx except 401 and 429; no repeats |
 | `extraction` | array of Extraction | optional | at most 16, mutations only; no name shared with a variable |
 | `guarantee` | object | optional | a mutation has exactly one of `guarantee` and `repeat_safe: true` |
+| `matches` | object | optional | a read only, and only a GET read with no variables; see Matches |
 
 **Part** (a path segment, a query value, an element of a header value): a JSON string is a constant
-(at most 256 bytes); an object with exactly one key is a placeholder, `{"$var":"<name>"}` or
-`{"$wire_key":true}`. `{"$request_id":true}` is not a Part placeholder: it is accepted only as a whole
+(at most 256 bytes); an object with exactly one key is a placeholder, `{"$var":"<name>"}`,
+`{"$wire_key":true}` or `{"$key_filter":"<field>"}`. `{"$request_id":true}` is not a Part placeholder: it is accepted only as a whole
 leaf of the body template, where the renderer writes the Yuzu request id as a string, for the
 vendor to store as a trace. Its value must be `true`. It needs no variable, no guarantee class and
-no `pack_format` or registry change.
+no `pack_format` or registry change. `{"$key_filter":"<field>"}` is accepted only as the whole value
+of one query parameter of a check request (a read with `matches`); `<field>` is `[A-Za-z][A-Za-z0-9_]{0,63}`. The pack parser only reads the shape; the definition
+rules refuse it anywhere else, or with another field, as `key_filter_fault`.
 
 **Variable**: `name`, `type` (`string`, `integer`, `boolean`) and `data_class` (`operational`,
 `personal`) are required. A `string` also requires `max_len` (1 to 4096); an `integer` requires
@@ -98,11 +108,57 @@ int64. No `literal` key means no literal; `"literal": null` compares with JSON n
 `json_pointer` requires `pointer` and refuses `header`; `response_header` requires `header` and
 refuses `pointer`; `is_reference` (boolean) is optional.
 
-**Guarantee**: `class` (`receiver_dedup`, `none`) is required. `none` takes no other key.
-`receiver_dedup` requires `carrier` (`header`, `body_pointer`), `scope` (`credential`, `account`,
-`endpoint`), `same_key_diff` (`refused`, `returns_original`, `undocumented`) and `window_seconds`
-(1 to 2,592,000), plus `header` for the `header` carrier or `body_pointer` for the
-`body_pointer` carrier.
+**Guarantee**: `class` (`receiver_dedup`, `none`, `probe_reconcile`) is required. `none` takes no
+other key. `receiver_dedup` requires `carrier` (`header`, `body_pointer`), `scope` (`credential`,
+`account`, `endpoint`), `same_key_diff` (`refused`, `returns_original`, `undocumented`) and
+`window_seconds` (1 to 2,592,000), plus `header` for the `header` carrier or `body_pointer` for the
+`body_pointer` carrier, and refuses the keys of `probe_reconcile` that no other class takes
+(`probe`, `settle_delay_seconds`, `on_absent`). `probe_reconcile` requires `body_pointer`, `probe`,
+`settle_delay_seconds` and `on_absent`, and refuses `carrier`, `scope`, `same_key_diff`,
+`window_seconds` and `header`; see Class C.
+
+**Matches**: `result_pointer` and `key_pointer` (JSON pointer strings) are required;
+`reference_pointer` is optional. No other key.
+
+## Class C: `probe_reconcile` and its check request
+
+For a vendor that keeps no idempotency key but can be asked for a record by a value of the caller's
+choice. The mutation carries the wire key (`{"$wire_key":true}`) once in its body, at the pointer
+`body_pointer` names (and, as for a body-carried dedup key, may also use it as one whole path
+segment). The `probe` is the id of another definition of the same pack: a GET read that declares
+`matches` and puts the key in a filter.
+
+| Key | Where | Rule |
+|---|---|---|
+| `body_pointer` | `guarantee` | a JSON pointer; the key must be in the body exactly once, there |
+| `probe` | `guarantee` | the id of a read in the same pack that has `matches` |
+| `settle_delay_seconds` | `guarantee` | integer, 1 to 3,600: the wait before a check |
+| `on_absent` | `guarantee` | `hold`, the only value: a check that finds nothing leaves the request for an operator, and it is never sent again by itself |
+| `result_pointer` | `matches` | where the answer holds the array of rows; the root pointer is allowed |
+| `key_pointer` | `matches` | where one row holds the key, as a string; not the root pointer |
+| `reference_pointer` | `matches` | optional; where one row holds the vendor's record reference; not the root pointer |
+| `{"$key_filter":"<field>"}` | one query value of the read | rendered `field=<wire key>`, then encoded as one value (`field%3Dkey`) |
+
+All four `guarantee` keys and the class are required, and no other key is allowed. The check
+request is a GET read with no variables and exactly one key filter in its query; `key_pointer` and
+`reference_pointer` are read against one row. A class C pack needs no evidence note.
+
+How the answer is read (`evaluate_probe`): a record count of none, one or many is stated only for a
+status of exactly 200 whose body holds an array at `result_pointer` in which **every** row is an
+object with our exact key at `key_pointer`. Any other answer (another 2xx, an unusable body, a row
+without the key or with another one) is a failed read, never "none", "one" or "many". Details:
+[`outbound-delivery-contract.md`](outbound-delivery-contract.md#probe-evaluation).
+
+Two limits are documented and not enforced, because they depend on the vendor:
+
+- Ask the vendor for at least two rows (its limit parameter, spelled as the vendor spells it): one
+  row hides a duplicate, and the answer reads as one record.
+- The key column must hold the whole key (up to 64 bytes). A vendor that truncates it gives rows that
+  differ from the key, and the answer is undecidable.
+
+What this build does not do: send a check. The sender does not know the class, so an unclear send of
+a class C mutation goes to `needs_resolution` as a class D one does, and a check request cannot be
+submitted (the submit refuses it as `definition_not_allowed`, whatever the connection allows).
 
 ## Throttle declaration
 
@@ -155,7 +211,7 @@ A pack with a definition of class `receiver_dedup` must have `evidence.receiver_
 | `reference` | 1 to 256 bytes of UTF-8 without control bytes |
 | `note` | 1 to 1,024 bytes of UTF-8 without control bytes |
 
-A note for a class no definition claims is refused. Class `none` needs no note. The parser checks
+A note for a class no definition claims is refused. Classes `none` and `probe_reconcile` need no note. The parser checks
 that a note is present and well formed; whether it is true is a matter for review.
 
 ## Caps and versions
@@ -203,7 +259,7 @@ them; then the evidence. An exception raised while parsing is returned as `inter
 
 ```json
 {
-  "pack_format": 1, "registry_version": 5, "name": "example_api", "version": 1,
+  "pack_format": 1, "registry_version": 6, "name": "example_api", "version": 1,
   "evidence": {"receiver_dedup": {"source": "vendor_documentation",
       "reference": "Example API guide, section 4", "note": "One effect per key for 24 hours."}},
   "definitions": [{
@@ -219,3 +275,28 @@ them; then the evidence. An exception raised while parsing is returned as `inter
   }]
 }
 ```
+
+A class C pack (the example is made up; no shipped pack declares the class):
+
+```json
+{
+  "pack_format": 1, "registry_version": 6, "name": "example_probe_api", "version": 1,
+  "definitions": [{
+    "id": "create_record", "effect": "mutation", "method": "post",
+    "path_segments": ["records"],
+    "variables": [{"name": "title", "type": "string", "data_class": "operational", "max_len": 200}],
+    "body_template": {"ref": {"$wire_key": true}, "title": {"$var": "title"}},
+    "rules": [{"status_lo": 201, "status_hi": 201, "outcome": "delivered"}],
+    "guarantee": {"class": "probe_reconcile", "body_pointer": "/ref", "probe": "find_record",
+                  "settle_delay_seconds": 30, "on_absent": "hold"}
+  }, {
+    "id": "find_record", "effect": "read", "method": "get",
+    "path_segments": ["records"],
+    "query": [{"name": "filter", "value": {"$key_filter": "ref"}},
+              {"name": "limit", "value": "2"}],
+    "matches": {"result_pointer": "/result", "key_pointer": "/ref", "reference_pointer": "/id"}
+  }]
+}
+```
+
+The check request renders its query as `?filter=ref%3D<key>&limit=2`.

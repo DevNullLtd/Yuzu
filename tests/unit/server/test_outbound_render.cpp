@@ -997,6 +997,20 @@ TEST_CASE("T33r render keyed: a class C or probe definition never reads a dedup 
     CHECK(fault_of(minimal, kHello, "", "") == Fault::BadWireKey);
 }
 
+TEST_CASE("T33r render key filter: a path segment of a body-carried key is BadDefinition",
+          "[outbound_render]") {
+    // The key of these definitions is allowed in the path, so only the part's kind keeps a key
+    // filter out of it: it is never read as the wire key.
+    for (RequestDefinition d : {probe_mutation(), mutation_a_body()}) {
+        INFO(d.id);
+        REQUIRE(go(d, kHello, "", "ZZ-sentinel-key").has_value());
+        d.path_segments.emplace_back(KeyFilter{"ref"});
+        const auto r = go(d, kHello, "", "ZZ-sentinel-key");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == Fault::BadDefinition);
+    }
+}
+
 TEST_CASE("T33r render request id: a body leaf the server fills", "[outbound_render]") {
     const std::string id = "11111111-2222-3333-4444-555555555555"; // 36 bytes, a canonical id
     const auto with_trace = [] {
