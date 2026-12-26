@@ -5317,45 +5317,15 @@ A link change made while the triggers were missing or disabled has no history ro
 
 **Backup and restore.** Back up and restore `scim_store` and `account_person_store` together, from one dump (the whole-database recipe below does): the versions, the history and the triggers all refer to the SCIM link tables. Restore schema and data together with the recipe below. A data-only restore into a database the server already migrated makes the triggers fire for every restored link row, and `pg_restore --disable-triggers` leaves the four triggers ordinary (`O`), so the next start refuses: apply the first remedy above before you start the server. A restore that runs under `session_replication_role = replica` does not skip them, because they are `ENABLE ALWAYS`.
 
-#### Repairing an ambiguous account link
+#### An ambiguous account link
 
-A principal is **ambiguous** (`ambiguous_link`) when two SCIM link rows spell the same principal name but name different SCIM users. That account then cannot approve, and a request with it as submitter or excluded reviewer cannot be approved.
+A principal is **ambiguous** (`ambiguous_link`) when two SCIM link rows spell the same principal name but name different SCIM users. In practice this is a SAML case: `saml:<entity id>#<name id>` reads the same for entity id `a#b` with NameID `c` and for entity id `a` with NameID `b#c`. An OIDC issuer cannot contain `#` (the server refuses one), so two links the server wrote cannot spell one `oidc:` name.
 
-**The two identities are one Yuzu account.** Yuzu knows a single sign-on identity only by its principal name, so both share the account's roles, sessions and API tokens, and a revocation by name hits both. If both people need access, deleting a row does not repair this: the names still collide, so one of them needs a different IdP entity id or NameID first.
+**The two identities are one Yuzu account.** Yuzu knows a single sign-on identity only by its principal name, so both share the account's roles, sessions and API tokens, and a revocation by name hits both.
 
-In practice this is a SAML case: `saml:<entity id>#<name id>` reads the same for entity id `a#b` with NameID `c` and for entity id `a` with NameID `b#c`. An OIDC issuer cannot contain `#` (the server refuses one), so two links the server wrote cannot spell one `oidc:` name. No product route edits a link row (a row is only written by its own identity's sign-in), so the repair is in the database. It can be done with the server running.
+**The effect fails closed.** That account cannot approve, and a request with it as submitter or excluded reviewer cannot be approved. Rejecting still works. This does not clear on retry or by waiting.
 
-1. **Find the rows.** `GET /api/v1/account-persons?limit=1000` (MCP `list_account_persons`) shows the affected principal with kind `unresolved`, but the list does not page past 1000 accounts; the query works whether or not the list shows it.
-
-   ```sql
-   SELECT l.entity_id, l.name_id, l.scim_id, r.active AS scim_user_active,
-          to_timestamp(l.linked_at) AS linked
-   FROM scim_store.saml_identity_links l
-   LEFT JOIN scim_store.scim_resources r ON r.scim_id = l.scim_id
-   WHERE 'saml:' || l.entity_id || '#' || l.name_id = 'saml:a#b#c';
-   ```
-
-   An empty `scim_user_active` means the SCIM user is gone. Save the full output. The row to keep is the one whose `entity_id` is the configured SAML IdP entity id (`--saml-idp-entity-id`); do not choose by which identity has been signing in. If neither row carries it, keep the row whose SCIM user is the person who should hold the account. For an `oidc:` name (a row the server did not write), run the same query on `scim_store.identity_links` (columns `iss`, `sub`) and keep the row whose `iss` is the configured OIDC issuer.
-
-2. **Before deleting, stop the identity you are removing from authenticating.** Disable it at its identity provider, or remove that IdP configuration. This is required:
-   * Sign-in is refused for a deprovisioned identity only while its link row exists. After the delete, an identity whose SCIM user is inactive or missing signs in again, under this same name, with no deprovision block, if its IdP still authenticates it.
-   * If its SCIM user is active and still matches, its next sign-in writes the row again and the ambiguity returns.
-
-   Deactivating its SCIM user is **not** a substitute. Do **not** deactivate or delete either SCIM user while both rows exist: deprovisioning revokes the sessions and API tokens of the shared name, including those of the identity you keep.
-
-3. **Delete the other row**, naming both key columns:
-
-   ```sql
-   DELETE FROM scim_store.saml_identity_links WHERE entity_id = 'a#b' AND name_id = 'c';
-   ```
-
-   Double any single quote inside a value (`O'Brien` is written `'O''Brien'`), or pass the values as psql variables (`-v entity=... -v name=...`, then `:'entity'` and `:'name'` in a script or interactive session; `-c` does not expand them).
-
-4. **Check.** The account-person list shows the principal with kind `person` **and** `person_id` equal to `scim:` followed by the `scim_id` of the row you kept. The delete is now the last history row for this principal (`new_scim_id` NULL), so for this principal read the history by hand, as [the audit log guide](audit-log.md#reconstructing-who-counted-as-the-same-person-four-eyes) says under "An ambiguous principal".
-
-5. **Sessions and tokens.** Nothing is revoked by the delete, and sessions and API tokens held under the name cannot be told apart by identity. If the removed identity may have used the account, end all the name's sessions (`DELETE /api/v1/sessions?username=<name>`, percent-encoded) and revoke each of its API tokens (`DELETE /api/v1/tokens/{token_id}`; the ids are in `SELECT token_id FROM api_token_store.api_tokens WHERE principal_id = 'saml:a#b#c' AND NOT revoked;`); the person you keep signs in again.
-
-**Evidence.** The database change writes no audit row. The change ticket should hold the full step 1 output, the operator, the approver and the reason, and each access review should match every `delete` row in `account_person_store.link_change_history` to a ticket.
+**There is no supported repair in this release.** Reject the affected pending requests; a ticket already approved cannot be rejected and cannot be redeemed, so leave it to lapse (7 days after its review). Do not edit or delete rows in the `scim_store` link tables: a deleted row removes the sign-in refusal for a deprovisioned identity and changes who pending requests resolve to. If one of the two identities must lose access, disable it at its identity provider. Be aware that an identity provider that also provisions over SCIM may then deprovision the shared account, which revokes the sessions and API tokens held under the name, including those the other identity uses.
 
 Too many `#` characters (`too_many_splits`) and a name over 2048 bytes or holding a NUL byte (`name_invalid`) are faults of the account name itself; no link change clears them.
 
