@@ -639,7 +639,7 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
             const auto differs = std::ranges::mismatch(it->second, listed).in1;
             const std::ptrdiff_t part = std::ranges::count(it->second.begin(), differs, '/');
             auto& from = twins.try_emplace(std::string{it->first}, part).first->second;
-            from = std::min(from, part);
+            from = (std::min)(from, part);
         }
     }
     // in() for the placement of a local mount: for every twin spelling at or above the prefix, the components from the
