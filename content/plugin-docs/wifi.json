@@ -352,6 +352,12 @@
     },
     {
       "completeness": "PARTIAL",
+      "provenance": "`wifi:channel_unavailable`",
+      "status": "`CONSTRAINED`",
+      "when": "All three OSes, `connected`: a connected row is written with no channel (the Windows channel query failed or gave 0, the Linux iwconfig rung, or a leg whose read carried none)"
+    },
+    {
+      "completeness": "PARTIAL",
       "provenance": "`wifi:no_wireless_tools`",
       "status": "`UNAVAILABLE`",
       "when": "Linux `list_networks`: neither nmcli nor `iw` answered and no runner-level failure was already forwarded"
