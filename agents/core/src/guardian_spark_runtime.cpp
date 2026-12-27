@@ -450,6 +450,7 @@ void GuardianSparkRuntime::submit_disarm_off_lock(const std::shared_ptr<KeyClaim
             return; // another caller (or a prior admission-refusal retry) is already
                     // driving it, or it already completed
         claim->dispatch = ClaimDispatch::Dispatching;
+        claim->release_epoch_at_flip = class_release_epoch_[io_class_index(claim->io_class)];
     }
     drive_dispatching_disarm_off_lock(claim);
 }
@@ -471,28 +472,40 @@ void GuardianSparkRuntime::drive_dispatching_disarm_off_lock(
     // the claim while the backend call remains running... this is not the stronger
     // R5.2 guarantee that teardown finishes before rearm dispatch" - fixed by
     // construction, not by adding a new check).
-    IoResult<void> adm{std::unexpect, IoFailure::LaunchFailed};
-    try {
-        auto self = shared_from_this();
-        adm = io_executor_.submit(
-            claim->io_class, key,
-            [backend = backend_, sub = claim->subscription]() -> int {
-                backend->disarm(sub);
-                return 0;
-            },
-            [self, key, claim](IoResult<int>&& r) {
-                self->on_disarm_complete(key, claim, std::move(r));
-            });
-    } catch (const std::exception& e) {
+    // #10874: a redrivable refusal that raced a slot release is submitted again here, at
+    // most once per slot of the class (then it waits on the deque like any other).
+    for (int recheck = 0;;) {
+        IoResult<void> adm{std::unexpect, IoFailure::LaunchFailed};
         try {
-            spdlog::error("Guardian spark: building the disarm submission for key '{}' threw ({}) - "
-                         "the disarm attempt itself failed, not just the backend call; the claim "
-                         "is retained for the next same-key event",
-                         ::yuzu::log_key_token(key), e.what());
-        } catch (...) {
+            auto self = shared_from_this();
+            adm = io_executor_.submit(
+                claim->io_class, key,
+                [backend = backend_, sub = claim->subscription]() -> int {
+                    backend->disarm(sub);
+                    return 0;
+                },
+                [self, key, claim](IoResult<int>&& r) {
+                    self->on_disarm_complete(key, claim, std::move(r));
+                });
+        } catch (const std::exception& e) {
+            try {
+                spdlog::error(
+                    "Guardian spark: building the disarm submission for key '{}' threw ({}) - "
+                    "the disarm attempt itself failed, not just the backend call; the claim "
+                    "is retained for the next same-key event",
+                    ::yuzu::log_key_token(key), e.what());
+            } catch (...) {}
         }
-    }
-    {
+        {
+            std::function<void()> hook;
+            {
+                std::lock_guard<std::mutex> lk{registry_mu_};
+                hook = std::move(disarm_post_submit_hook_for_test_);
+                disarm_post_submit_hook_for_test_ = nullptr;
+            }
+            if (hook)
+                hook();
+        }
         std::lock_guard<std::mutex> lk{registry_mu_};
         const auto eit = claims_.find(key);
         if (eit == claims_.end() || eit->second.fifo.empty() || eit->second.fifo.front() != claim)
@@ -513,15 +526,16 @@ void GuardianSparkRuntime::drive_dispatching_disarm_off_lock(
             // Any OTHER synchronous admission refusal (capacity, key, ceiling,
             // launch, or the throw above): the backend call never ran. Retain the
             // claim at the head - never drop a disarm for capacity reasons (rung 9c
-            // R5.2; before it the drop was one that #3415's missing counter egress
-            // left invisible - #3415 stays OPEN, it is the egress issue, not this
-            // drop) - and count it. The next same-key event (an attach, which then
-            // queues its own arm behind this claim) re-drives it, and so does
-            // redrive_retained_disarms() below, bounded and on demand.
-            claim->dispatch = ClaimDispatch::Queued;
-            ++claim->admission_rejections;
-            mark_retained_locked(*claim);
+            // R5.2). A capacity or ceiling refusal is redriven when a slot frees
+            // (#10874); the rest by the next same-key event or
+            // redrive_retained_disarms().
+            const bool may_recheck = recheck < compensation_capacity_for(claim->io_class);
+            if (retain_disarm_locked(claim, adm.error(), may_recheck)) {
+                ++recheck;
+                continue;
+            }
         }
+        break;
     }
     claim_cv_.notify_all();
 }
@@ -560,11 +574,11 @@ void GuardianSparkRuntime::on_disarm_complete(const std::string& key,
                              ::yuzu::log_key_token(key));
             } catch (...) {
             }
-            claim->dispatch = ClaimDispatch::Queued;
-            ++claim->admission_rejections;
-            mark_retained_locked(*claim);
-            // #5168: the worker finished, so the class quota it held is free.
-            class_refill = take_parked_arm_after_release_locked(claim->io_class, 0);
+            // Not redrivable (a worker throw), so never queued and never redriven by
+            // its own completion.
+            (void)retain_disarm_locked(claim, r.error(), false);
+            // #5168/#10874: the worker finished, so the class quota it held is free.
+            class_refill = take_after_release_locked(claim->io_class, true, false, claim.get());
         } else {
             clear_retained_locked(*claim); // up-5: a retained claim's own successful
                                            // completion is exactly the moment it stops
@@ -579,15 +593,15 @@ void GuardianSparkRuntime::on_disarm_complete(const std::string& key,
                 refill = try_dispatch_head_locked(key); // an arm queued behind this disarm
             // #5168: this disarm just freed executor quota of its class; a parked arm
             // refused for executor capacity (not only for the reservation pool) can go now.
-            class_refill = take_parked_arm_after_release_locked(
-                claim->io_class, refill && refill->io_class == claim->io_class ? 1 : 0);
+            class_refill = take_after_release_locked(
+                claim->io_class, true, refill && refill->io_class == claim->io_class, nullptr);
         }
     }
     claim_cv_.notify_all();
     if (refill)
         dispatch_arm_off_lock(key, refill);
     if (class_refill)
-        dispatch_parked_arm_guarded(class_refill);
+        dispatch_taken_guarded(class_refill);
 }
 
 std::size_t GuardianSparkRuntime::redrive_retained_disarms() {
@@ -620,6 +634,151 @@ std::size_t GuardianSparkRuntime::redrive_retained_disarms() {
     for (const auto& c : retained)
         submit_disarm_off_lock(c);
     return retained.size();
+}
+
+bool GuardianSparkRuntime::retained_disarm_entry_valid_locked(
+    const std::shared_ptr<KeyClaim>& c) const noexcept {
+    if (!c || c->kind != ClaimKind::Disarm || c->dispatch != ClaimDispatch::Queued || c->outcome ||
+        !c->retained_guard)
+        return false;
+    const auto eit = claims_.find(c->key);
+    return eit != claims_.end() && !eit->second.fifo.empty() && eit->second.fifo.front() == c;
+}
+
+void GuardianSparkRuntime::enqueue_retained_disarm_locked(const std::shared_ptr<KeyClaim>& claim,
+                                                          bool front) noexcept {
+    if (claim->redrive_queued)
+        return;
+    auto& dq = retained_disarm_waiters_[io_class_index(claim->io_class)];
+    // Trim stale entries at the front; compact the whole deque only once it holds more
+    // than twice the live retained count, so a push is not O(n) under a long backlog.
+    while (!dq.empty()) {
+        const auto c = dq.front().lock();
+        if (retained_disarm_entry_valid_locked(c))
+            break;
+        if (c)
+            c->redrive_queued = false;
+        dq.pop_front();
+    }
+    if (dq.size() > 2 * disarm_retained_.load(std::memory_order_relaxed)) {
+        std::erase_if(dq, [&](const std::weak_ptr<KeyClaim>& w) {
+            const auto c = w.lock();
+            if (retained_disarm_entry_valid_locked(c))
+                return false;
+            if (c)
+                c->redrive_queued = false;
+            return true;
+        });
+    }
+    try {
+        fault_here_for_test(11); // test seam: the deque push failing
+        if (front)
+            dq.push_front(claim);
+        else
+            dq.push_back(claim);
+        claim->redrive_queued = true;
+    } catch (...) {
+        // Still a retained Queued head: redrive_retained_disarms() reaches it.
+        claim_drain_failures_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+bool GuardianSparkRuntime::retain_disarm_locked(const std::shared_ptr<KeyClaim>& claim,
+                                                IoFailure why, bool may_recheck) noexcept {
+    const bool redrivable = is_redrivable_refusal(why);
+    if (redrivable && stopping_) {
+        // begin_stop()'s walk has passed (it skipped this Dispatching claim) and nothing
+        // redrives after a sticky stop.
+        claims_dropped_at_stop_.fetch_add(1, std::memory_order_relaxed);
+        fail_all_claims_locked(claim->key, "stopping", ClaimEnd::Stopped);
+        return false;
+    }
+    claim->dispatch = ClaimDispatch::Queued;
+    ++claim->admission_rejections;
+    mark_retained_locked(*claim);
+    if (!redrivable || stopping_)
+        return false;
+    const auto epoch = class_release_epoch_[io_class_index(claim->io_class)];
+    if (may_recheck && epoch != claim->release_epoch_at_flip) {
+        // A slot freed between the refusal and this lock, and its hook found nothing
+        // queued for this claim.
+        claim->dispatch = ClaimDispatch::Dispatching;
+        claim->release_epoch_at_flip = epoch;
+        return true;
+    }
+    // Ordered by first refusal: a claim refused again goes back to the front.
+    enqueue_retained_disarm_locked(claim, claim->admission_rejections > 1);
+    return false;
+}
+
+std::shared_ptr<GuardianSparkRuntime::KeyClaim> GuardianSparkRuntime::take_after_release_locked(
+    IoClass freed, bool slot_freed, bool refill_takes_slot, const KeyClaim* skip) noexcept {
+    const int reserved_extra = refill_takes_slot ? 1 : 0;
+    if (!slot_freed)
+        return take_parked_arm_after_release_locked(freed, reserved_extra);
+    const auto idx = io_class_index(freed);
+    ++class_release_epoch_[idx];
+    auto& dq = retained_disarm_waiters_[idx];
+    if (stopping_) {
+        dq.clear();
+        return nullptr;
+    }
+    while (!refill_takes_slot && !dq.empty()) {
+        std::shared_ptr<KeyClaim> cand = dq.front().lock();
+        dq.pop_front();
+        if (cand)
+            cand->redrive_queued = false;
+        if (cand.get() == skip || !retained_disarm_entry_valid_locked(cand))
+            continue;
+        cand->dispatch = ClaimDispatch::Dispatching; // exactly one submitter from here
+        cand->release_epoch_at_flip = class_release_epoch_[idx];
+        return cand;
+    }
+    return take_parked_arm_after_release_locked(freed, reserved_extra);
+}
+
+void GuardianSparkRuntime::dispatch_taken_guarded(const std::shared_ptr<KeyClaim>& c) noexcept {
+    if (c->kind == ClaimKind::Disarm)
+        dispatch_retained_disarm_guarded(c);
+    else
+        dispatch_parked_arm_guarded(c);
+}
+
+void GuardianSparkRuntime::dispatch_retained_disarm_guarded(
+    const std::shared_ptr<KeyClaim>& c) noexcept {
+    disarm_redrives_on_release_.fetch_add(1, std::memory_order_relaxed);
+    try {
+        fault_here_for_test(10); // test seam: a throw between the take and the dispatch
+        drive_dispatching_disarm_off_lock(c);
+    } catch (...) {
+        // Nothing completes a Dispatching claim that was never submitted: hand it back to
+        // the front of its deque.
+        claim_drain_failures_.fetch_add(1, std::memory_order_relaxed);
+        try {
+            std::lock_guard<std::mutex> lk{registry_mu_};
+            const auto eit = claims_.find(c->key);
+            if (eit != claims_.end() && !eit->second.fifo.empty() &&
+                eit->second.fifo.front() == c && c->dispatch == ClaimDispatch::Dispatching &&
+                !c->outcome) {
+                if (stopping_) {
+                    claims_dropped_at_stop_.fetch_add(1, std::memory_order_relaxed);
+                    fail_all_claims_locked(c->key, "stopping", ClaimEnd::Stopped);
+                    claim_cv_.notify_all();
+                } else {
+                    c->dispatch = ClaimDispatch::Queued;
+                    enqueue_retained_disarm_locked(c, true);
+                }
+            }
+        } catch (...) {}
+    }
+}
+
+std::size_t GuardianSparkRuntime::retained_disarm_waiter_depth_for_test() const {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    std::size_t n = 0;
+    for (const auto& dq : retained_disarm_waiters_)
+        n += dq.size();
+    return n;
 }
 
 bool GuardianSparkRuntime::parked_arm_entry_valid_locked(
@@ -747,11 +906,11 @@ GuardianSparkRuntime::take_parked_arm_after_release_locked(IoClass freed,
 
 void GuardianSparkRuntime::release_compensation_and_drain_locked(
     KeyClaim& claim, const std::shared_ptr<KeyClaim>& refill,
-    std::shared_ptr<KeyClaim>& class_refill) noexcept {
+    std::shared_ptr<KeyClaim>& class_refill, bool slot_freed) noexcept {
     release_compensation_locked(claim);
     if (!class_refill)
-        class_refill = take_parked_arm_after_release_locked(
-            claim.io_class, refill && refill->io_class == claim.io_class ? 1 : 0);
+        class_refill = take_after_release_locked(
+            claim.io_class, slot_freed, refill && refill->io_class == claim.io_class, nullptr);
 }
 
 std::size_t GuardianSparkRuntime::arms_parked() const {
@@ -1148,10 +1307,10 @@ void GuardianSparkRuntime::dispatch_arm_off_lock(const std::string& key,
             // will ever release this claim's reservation, so this call must, and the
             // freed permit may admit a parked arm (dispatched after the lock is dropped).
             if (!adm) {
-                release_compensation_and_drain_locked(*claim, nullptr, parked_refill);
+                release_compensation_and_drain_locked(*claim, nullptr, parked_refill, false);
                 lk.unlock();
                 if (parked_refill)
-                    dispatch_parked_arm_guarded(parked_refill);
+                    dispatch_taken_guarded(parked_refill);
             }
             return;
         }
@@ -1211,7 +1370,7 @@ void GuardianSparkRuntime::dispatch_arm_off_lock(const std::string& key,
     }
     claim_cv_.notify_all();
     if (parked_refill)
-        dispatch_parked_arm_guarded(parked_refill);
+        dispatch_taken_guarded(parked_refill);
 }
 
 void GuardianSparkRuntime::fault_here_for_test(int point) {
@@ -1343,7 +1502,8 @@ void GuardianSparkRuntime::direct_disarm_fallback(const std::string& key, std::u
     }
 }
 
-void GuardianSparkRuntime::finalize_arm_compensation(std::shared_ptr<ArmCompensation> cont) noexcept {
+void GuardianSparkRuntime::finalize_arm_compensation(std::shared_ptr<ArmCompensation> cont,
+                                                     bool slot_freed) noexcept {
     // Runs on the detached io_executor_ worker that completed the compensating
     // disarm (or, on a synchronous admission refusal, on-the-arm-completion worker
     // that called this directly) - same thread-role guarantees as on_arm_complete
@@ -1364,13 +1524,13 @@ void GuardianSparkRuntime::finalize_arm_compensation(std::shared_ptr<ArmCompensa
         // completed (successfully or best-effort-failed - direct_disarm_fallback's
         // own contract) and its verdict is published. Same critical section as the
         // pop above.
-        release_compensation_and_drain_locked(*cont->claim, refill, class_refill);
+        release_compensation_and_drain_locked(*cont->claim, refill, class_refill, slot_freed);
         cont->claim->compensation_finished = true;
     } catch (...) {
         claim_drain_failures_.fetch_add(1, std::memory_order_relaxed);
         try {
             std::lock_guard<std::mutex> lk{registry_mu_};
-            release_compensation_and_drain_locked(*cont->claim, refill, class_refill);
+            release_compensation_and_drain_locked(*cont->claim, refill, class_refill, slot_freed);
             cont->claim->compensation_finished = true;
             const auto eit = claims_.find(cont->key);
             if (eit != claims_.end() && !eit->second.fifo.empty() &&
@@ -1400,7 +1560,7 @@ void GuardianSparkRuntime::finalize_arm_compensation(std::shared_ptr<ArmCompensa
     if (refill)
         dispatch_arm_off_lock(cont->key, refill);
     if (class_refill)
-        dispatch_parked_arm_guarded(class_refill);
+        dispatch_taken_guarded(class_refill);
 }
 
 void GuardianSparkRuntime::on_arm_complete(const std::string& key,
@@ -1855,7 +2015,7 @@ void GuardianSparkRuntime::on_arm_complete(const std::string& key,
                 // section as the pop inside it. The `if (!published)` recovery path
                 // below has its own release calls for when THIS call throws instead.
                 // #5168: the freed permit may admit a parked arm of this class.
-                release_compensation_and_drain_locked(*claim, refill, class_refill);
+                release_compensation_and_drain_locked(*claim, refill, class_refill, true);
                 claim->compensation_finished = true;
             }
         }
@@ -1967,7 +2127,7 @@ void GuardianSparkRuntime::on_arm_complete(const std::string& key,
                             }
                             self->direct_disarm_fallback(cont->key, cont->sub);
                         }
-                        self->finalize_arm_compensation(cont);
+                        self->finalize_arm_compensation(cont, true);
                     });
             } catch (const std::exception& e) {
                 try {
@@ -1984,7 +2144,8 @@ void GuardianSparkRuntime::on_arm_complete(const std::string& key,
                 // it right here, off-lock, on this already-detached worker (never the
                 // engine caller, never under registry_mu_).
                 direct_disarm_fallback(key, sub);
-                finalize_arm_compensation(cont);
+                // No executor slot was taken or freed here: only the permit is released.
+                finalize_arm_compensation(cont, false);
             }
             return;
         }
@@ -2007,7 +2168,7 @@ void GuardianSparkRuntime::on_arm_complete(const std::string& key,
             // synchronous direct_disarm_fallback() already resolved it above (the
             // `cont`-never-built fallthrough) - either way its compensation is fully
             // resolved by this point. Same critical section as the pop above.
-            release_compensation_and_drain_locked(*claim, refill, class_refill);
+            release_compensation_and_drain_locked(*claim, refill, class_refill, true);
             claim->compensation_finished = true;
         } catch (...) {
             // A throw here (the lock, or the fill-in allocations, now the only
@@ -2027,7 +2188,7 @@ void GuardianSparkRuntime::on_arm_complete(const std::string& key,
                 // compensation (if any was ever owed) is already resolved by this
                 // point on every path that reaches here - see this catch's own doc
                 // comment above.
-                release_compensation_and_drain_locked(*claim, refill, class_refill);
+                release_compensation_and_drain_locked(*claim, refill, class_refill, true);
                 claim->compensation_finished = true;
                 const auto eit = claims_.find(key);
                 if (eit != claims_.end() && !eit->second.fifo.empty() &&
@@ -2063,7 +2224,7 @@ void GuardianSparkRuntime::on_arm_complete(const std::string& key,
     if (refill)
         dispatch_arm_off_lock(key, refill);
     if (class_refill)
-        dispatch_parked_arm_guarded(class_refill);
+        dispatch_taken_guarded(class_refill);
 }
 
 std::size_t GuardianSparkRuntime::claim_queue_depth_for_test(const std::string& key) const {
@@ -5778,6 +5939,8 @@ void GuardianSparkRuntime::begin_stop() {
         // counted "stopping" outcome; the weak waiter entries just die with them.
         for (auto& dq : parked_arm_waiters_)
             dq.clear();
+        for (auto& dq : retained_disarm_waiters_)
+            dq.clear();
         for (auto& [rid, rg] : rules_)
             rg->active = false;
         // rung 9c R5.2: every QUEUED (never dispatched) claim is dropped here with a
@@ -6038,6 +6201,11 @@ void GuardianSparkRuntime::set_drain_gap_hook_for_test(std::function<void()> hoo
 void GuardianSparkRuntime::set_dispatch_entry_hook_for_test(std::function<void()> hook) {
     std::lock_guard<std::mutex> lk{registry_mu_};
     dispatch_entry_hook_for_test_ = std::move(hook);
+}
+
+void GuardianSparkRuntime::set_disarm_post_submit_hook_for_test(std::function<void()> hook) {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    disarm_post_submit_hook_for_test_ = std::move(hook);
 }
 
 void GuardianSparkRuntime::set_attach_resume_hook_for_test(std::function<void()> hook) {
