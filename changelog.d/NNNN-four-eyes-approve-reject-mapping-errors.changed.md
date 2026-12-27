@@ -17,7 +17,7 @@
   decided is counted and its MCP audit row adds `person_mapping_undecidable=<cause>`. A schedule
   firing an approved ticket applies the same check: a ticket that fails it is retired without firing, the
   occurrence writes an `instruction.schedule_fired` `denied` row (detail
-  `approval_person_mapping_refused`) and asks for a fresh approval, and a mapping that cannot be
+  `approval_person_mapping_refused`) and asks for a fresh approval unless the occurrence is already covered, and a mapping that cannot be
   read holds the occurrence. A client that retried every failure unchanged
   must stop on the `409`. An ambiguous account link has
   no supported repair in this release (see "An ambiguous account link" in the server
