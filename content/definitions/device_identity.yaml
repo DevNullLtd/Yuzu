@@ -1,6 +1,6 @@
 ## Device Identity Plugin Definitions
-## Queries device hostname, DNS/AD domain membership, and Active
-## Directory organizational unit from each endpoint.
+## Queries device hostname, AD domain membership, Active Directory
+## organizational unit and Active Directory site from each endpoint.
 
 ---
 apiVersion: yuzu.io/v1alpha1
@@ -62,13 +62,15 @@ metadata:
   displayName: Domain Membership
   version: 1.0.0
   description: >
-    Returns the DNS or Active Directory domain name and whether the
-    device is domain-joined. On Windows, uses NetGetJoinInformation. On
-    Linux, reads /etc/resolv.conf for the DNS domain and checks AD-join
-    status via sssd's D-Bus InfoPipe, falling back to `realm list` and
-    then /etc/sssd/sssd.conf. On macOS, runs `dsconfigad -show`, falling
-    back to a native gethostname()+getaddrinfo(AI_CANONNAME) lookup if
-    the device is not AD-bound.
+    Returns the domain name and whether the device is domain-joined. On
+    Windows, uses NetGetJoinInformation; a read that fails writes no row
+    and returns a non-zero code, so a failed query is never reported as
+    not joined. On Linux, the domain is the directory domain the host is
+    joined to, read from sssd's D-Bus InfoPipe, then `realm list`, then
+    /etc/sssd/sssd.conf, and is "N/A" when none of them names one; it never
+    comes from DNS configuration. On macOS, runs `dsconfigad -show`,
+    falling back to a native gethostname()+getaddrinfo(AI_CANONNAME)
+    lookup if the device is not AD-bound.
   tags: [identity, inventory, directory]
 
 spec:
@@ -125,10 +127,13 @@ metadata:
   version: 1.0.0
   description: >
     Returns the Active Directory organizational unit (OU) path for the
-    device. On Windows, uses GetComputerObjectNameA with
-    NameFullyQualifiedDN and extracts the OU= components. On Linux,
-    checks realm list and sssd.conf. On macOS, parses dsconfigad -show.
-    Returns "N/A" if the device is not domain-joined.
+    device. On Windows, a domain-joined host asks GetComputerObjectNameW
+    for its distinguished name, bounded by a deadline, and returns it from
+    the first OU=; a host that is not domain-joined returns "N/A", and a
+    joined host whose directory does not answer writes no row and returns
+    a non-zero code. On Linux, checks realm list and sssd.conf. On macOS,
+    parses dsconfigad -show. Returns "N/A" if the device is not
+    domain-joined.
   tags: [identity, inventory, directory]
 
 spec:
@@ -153,6 +158,60 @@ spec:
         platforms: [windows, linux, darwin]
 
   readablePayload: "Get Active Directory organizational unit"
+
+  gather:
+    ttlSeconds: 3600
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.1.0
+    requiredPlugins: [device_identity]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: device.device_identity.site
+  displayName: Active Directory Site
+  version: 1.0.0
+  description: >
+    Returns the Active Directory site of the device. Windows only: uses
+    DsGetSiteNameW, bounded by a deadline. A device in no site returns
+    "N/A"; a read that fails returns "-". Linux and macOS write no row and
+    report the action as unsupported there.
+  tags: [identity, inventory, directory]
+
+spec:
+  type: question
+  platforms: [windows]
+
+  execution:
+    plugin: device_identity
+    action: site
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties: {}
+
+  result:
+    columns:
+      - name: site
+        type: string
+        description: 'The Active Directory site name, "N/A" if the device is in no site, or "-" if the read failed. Values: free text, "N/A" or "-".'
+        example: "Default-First-Site-Name"
+        platforms: [windows]
+
+  readablePayload: "Get Active Directory site"
 
   gather:
     ttlSeconds: 3600

@@ -5,6 +5,7 @@
  *   "device_name" — Returns the machine hostname.
  *   "domain"      — Returns DNS/AD domain and join status.
  *   "ou"          — Returns Active Directory organizational unit path.
+ *   "site"        — Returns the Active Directory site (Windows only).
  *
  * Output is pipe-delimited, one field per line via write_output():
  *   key|value
@@ -26,8 +27,20 @@
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess/probe_tool_path (Wave 3, ADR-3002)
 #endif
 
+#ifdef __linux__
+#include <cerrno>
+#include <cstddef>
+
+#include <posix_secure_read.hpp> // yuzu::shared::read_file_no_follow (byte-capped, link-refusing)
+
+#include "device_identity_linux.hpp"
+#endif
+
 #if defined(__linux__) && defined(YUZU_HAVE_LIBSYSTEMD)
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <memory>
 
 #include <systemd/sd-bus.h>
 #endif
@@ -48,10 +61,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#define SECURITY_WIN32
 #include <windows.h>
-#include <lm.h>       // NETSETUP_JOIN_STATUS
-#include <security.h> // GetComputerObjectNameA
+#include <lm.h> // NETSETUP_JOIN_STATUS
 
 #include "device_identity_win.hpp"
 #endif
@@ -74,17 +85,19 @@ namespace {
 constexpr const char* kSssdInfoPipeDest = "org.freedesktop.sssd.infopipe";
 constexpr const char* kSssdInfoPipePath = "/org/freedesktop/sssd/infopipe";
 constexpr const char* kSssdInfoPipeIface = "org.freedesktop.sssd.infopipe";
-// device_identity's do_domain read is a single, short, read-only query --
-// generous relative to guardian_state_reader.cpp's 5s (which splits its
-// budget across TWO sequential calls); this call makes only one.
+constexpr const char* kSssdDomainIface = "org.freedesktop.sssd.infopipe.Domains.Domain";
+// One budget for the whole read: the ListDomains call and the `provider`
+// read of each listed domain share it (each call gets what remains).
 constexpr std::uint64_t kSdBusBudgetUs = 3'000'000; // 3s
 
-// Returns the sssd-known domain list on success; std::nullopt on ANY
-// error/timeout/absence (bus unreachable, sssd not installed, InfoPipe not
-// registered, method-call timeout). The caller MUST fall through
-// unconditionally to the existing sssd.conf ifstream parse on nullopt --
-// never treat an sd-bus failure as "not joined".
-std::optional<std::vector<std::string>> sssd_list_domains_via_sdbus() {
+// Returns the sssd-known domains (object path and `provider`) on success;
+// std::nullopt on ANY error/timeout/absence (bus unreachable, sssd not
+// installed, InfoPipe not registered, method-call timeout, a provider that
+// cannot be read). The caller MUST fall through unconditionally to the next
+// source on nullopt -- never treat an sd-bus failure as "not joined".
+std::optional<std::vector<yuzu::device_identity::linux_dir::InfoPipeDomain>>
+sssd_list_domains_via_sdbus() {
+    const auto started = std::chrono::steady_clock::now();
     sd_bus* bus = nullptr;
     int r = sd_bus_open_system(&bus);
     if (r < 0 || bus == nullptr)
@@ -137,21 +150,44 @@ std::optional<std::vector<std::string>> sssd_list_domains_via_sdbus() {
     // domain (e.g. "/org/freedesktop/sssd/infopipe/Domains/example_2ecom") --
     // NOT an array of domain-name strings ("as"). Reading "s" against an "ao"
     // reply fails the container read on every conforming SSSD host, silently
-    // sending every real join through the sssd.conf fallback. This caller
-    // only needs "is the array non-empty" (the do_domain AD-join signal), so
-    // the path values themselves are never decoded into domain names.
+    // sending every real join through the fallbacks. The caller decodes the
+    // paths into domain names (device_identity_linux.hpp).
     if (sd_bus_message_enter_container(reply, SD_BUS_TYPE_ARRAY, "o") < 0)
         return std::nullopt;
-    std::vector<std::string> domains;
+    std::vector<std::string> paths;
     const char* path = nullptr;
     int rr;
     while ((rr = sd_bus_message_read(reply, "o", &path)) > 0) {
         if (path)
-            domains.emplace_back(path);
+            paths.emplace_back(path);
     }
     sd_bus_message_exit_container(reply);
     if (rr < 0)
         return std::nullopt; // malformed reply mid-array -- honest failure, never a partial list
+
+    // Only an Active Directory domain is a join, and the domain's `provider`
+    // property says which kind it is ("ad" for AD). A provider that cannot be
+    // read within the budget fails the whole read: a partial list could hide
+    // the AD domain.
+    std::vector<yuzu::device_identity::linux_dir::InfoPipeDomain> domains;
+    for (auto& domain_path : paths) {
+        const auto elapsed_us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - started)
+                .count());
+        if (elapsed_us >= kSdBusBudgetUs)
+            return std::nullopt;
+        sd_bus_set_method_call_timeout(bus, kSdBusBudgetUs - elapsed_us);
+        sd_bus_error perr = SD_BUS_ERROR_NULL;
+        ErrGuard perr_guard{&perr};
+        char* raw_provider = nullptr;
+        r = sd_bus_get_property_string(bus, kSssdInfoPipeDest, domain_path.c_str(),
+                                       kSssdDomainIface, "provider", &perr, &raw_provider);
+        const std::unique_ptr<char, void (*)(void*)> provider{raw_provider, &std::free};
+        if (r < 0 || !provider)
+            return std::nullopt;
+        domains.push_back({std::move(domain_path), provider.get()});
+    }
     return domains;
 }
 #endif // __linux__ && YUZU_HAVE_LIBSYSTEMD
@@ -214,100 +250,56 @@ int do_device_name(yuzu::CommandContext& ctx) {
 // ── domain action ──────────────────────────────────────────────────────────
 
 #ifdef __linux__
+/// sssd.conf is a few KiB; a larger file is not read.
+constexpr std::size_t kSssdConfCap = 64 * 1024;
+
+/// sssd.conf's text. An absent file reads as "" (the host has no sssd configuration); a file the
+/// agent may not read or that is over the cap is nullopt.
+std::optional<std::string> read_sssd_conf() {
+    auto conf = yuzu::shared::read_file_no_follow("/etc/sssd/sssd.conf", kSssdConfCap);
+    if (conf.ok())
+        return std::move(conf.data);
+    if (conf.error == yuzu::shared::ReadError::io && conf.err == ENOENT)
+        return std::string{};
+    return std::nullopt;
+}
+
+/// `realm list` output, unprivileged and bounded. nullopt when the tool is absent or did not run
+/// to a clean exit. This is the second call site of the same binary (do_ou has the first).
+std::optional<std::string> realm_list_output() {
+    auto realm_path = yuzu::agent::probe_tool_path({"/usr/sbin/realm", "/usr/bin/realm"});
+    if (realm_path.empty())
+        return std::nullopt;
+    auto res = yuzu::agent::run_bounded_subprocess(
+        {realm_path, "list"},
+        yuzu::agent::SubprocessOptions{.deadline = std::chrono::seconds(10)});
+    if (res.tool_ran && !res.timed_out && !res.output_truncated && res.exit_code == 0)
+        return std::move(res.output);
+    spdlog::warn("device_identity: degraded shell-out (timed_out={}, tool_ran={}, "
+                 "truncated={}, exit_code={}): {} list",
+                 res.timed_out, res.tool_ran, res.output_truncated, res.exit_code, realm_path);
+    return std::nullopt;
+}
+
+// The domain is the directory domain the host is joined to: sssd's InfoPipe over sd-bus (rung 1),
+// then `realm list`, then sssd.conf, each read only when the one before did not settle it. Never
+// DNS configuration. BR-011 (found in /adversarial-review): InfoPipe's `allowed_uids` defaults to
+// root only (sssd-ifp(5)) and sssd.conf ships root:root 0600, so on a stock host the unprivileged
+// agent is denied both and `realm list` (unprivileged, as do_ou's call is) is the source that
+// answers. An sd-bus error is a closed source, never "not joined".
 int do_domain(yuzu::CommandContext& ctx) {
-    // Try /etc/resolv.conf for DNS domain
-    std::string domain;
-    {
-        std::ifstream resolv("/etc/resolv.conf");
-        std::string line;
-        while (std::getline(resolv, line)) {
-            // "domain example.com" or "search example.com other.com"
-            if (line.starts_with("domain ") || line.starts_with("search ")) {
-                auto pos = line.find(' ');
-                if (pos != std::string::npos) {
-                    auto val_start = line.find_first_not_of(' ', pos);
-                    if (val_start != std::string::npos) {
-                        // For "search", take the first entry
-                        auto val_end = line.find_first_of(" \t", val_start);
-                        domain = line.substr(val_start, val_end == std::string::npos
-                                                            ? std::string::npos
-                                                            : val_end - val_start);
-                    }
-                }
-                if (line.starts_with("domain "))
-                    break; // prefer "domain" over "search"
-            }
-        }
-    }
-
-    if (domain.empty()) {
-        domain = "N/A";
-    }
-    ctx.write_output(std::format("domain|{}", domain));
-
-    // Check AD join via sssd's InfoPipe over sd-bus (rung 1) instead of
-    // shelling out to `realm list`. On ANY sd-bus error/timeout/absence
-    // (sssd not installed, InfoPipe not registered, no libsystemd at build
-    // time), fall through unconditionally -- never treat an sd-bus failure
-    // as "not joined".
-    //
-    // BR-011 (found in /adversarial-review, cross-checked against SSSD's own
-    // docs): InfoPipe's `allowed_uids` defaults to "0 (only the root user is
-    // allowed to access the InfoPipe responder)" (sssd-ifp(5)), and
-    // /etc/sssd/sssd.conf ships root:root mode 0600 (sssd.io's AD-provider
-    // and not-root-sssd design docs). Yuzu's own agent-privilege-model.md
-    // runs the Linux agent as the unprivileged `yuzu` account with no
-    // InfoPipe/D-Bus grant -- so on a stock, default-configured SSSD/AD host
-    // the sd-bus call is denied AND the sssd.conf fallback can't open,
-    // and a genuinely joined host would silently report "not joined". The
-    // pre-migration code never had this gap: it read `realm list`'s output
-    // directly (unprivileged, confirmed by do_ou's identical, still-live
-    // call a few lines below). Restore that as the fallback ahead of the
-    // sssd.conf read, using the same bounded-runner call site do_ou already
-    // uses (device_identity/do_ou#1 in docs/agent-spawn-sink-manifest.md --
-    // this is that same site, a second call from a second action, not a new
-    // spawn site) rather than only the file read that shares its 0600 fate.
-    bool joined = false;
-    bool resolved = false;
+    const auto answer = yuzu::device_identity::linux_dir::linux_domain_rows(
+        []() -> std::optional<std::vector<yuzu::device_identity::linux_dir::InfoPipeDomain>> {
 #if defined(YUZU_HAVE_LIBSYSTEMD)
-    if (auto domains = sssd_list_domains_via_sdbus()) {
-        joined = !domains->empty();
-        resolved = true;
-    }
+            return sssd_list_domains_via_sdbus();
+#else
+            return std::nullopt;
 #endif
-    if (!resolved) {
-        auto realm_path = yuzu::agent::probe_tool_path({"/usr/sbin/realm", "/usr/bin/realm"});
-        if (!realm_path.empty()) {
-            auto res = yuzu::agent::run_bounded_subprocess(
-                {realm_path, "list"},
-                yuzu::agent::SubprocessOptions{.deadline = std::chrono::seconds(10)});
-            if (res.tool_ran && !res.timed_out && !res.output_truncated &&
-                res.exit_code == 0 && !res.output.empty()) {
-                joined = true;
-                resolved = true;
-            } else if (!res.tool_ran || res.timed_out || res.output_truncated ||
-                       res.exit_code != 0) {
-                spdlog::warn("device_identity: degraded shell-out (timed_out={}, "
-                             "tool_ran={}, truncated={}, exit_code={}): {} list",
-                             res.timed_out, res.tool_ran, res.output_truncated,
-                             res.exit_code, realm_path);
-            }
-        }
-    }
-    if (!resolved) {
-        std::ifstream sssd("/etc/sssd/sssd.conf");
-        if (sssd.good()) {
-            std::string line;
-            while (std::getline(sssd, line)) {
-                if (line.find("ad_domain") != std::string::npos) {
-                    joined = true;
-                    break;
-                }
-            }
-        }
-    }
-    ctx.write_output(std::format("joined|{}", joined ? "true" : "false"));
-    return 0;
+        },
+        realm_list_output, read_sssd_conf);
+    for (const auto& row : answer.rows)
+        ctx.write_output(row);
+    return answer.rc;
 }
 #endif
 
@@ -359,15 +351,22 @@ int do_domain(yuzu::CommandContext& ctx) {
 static_assert(static_cast<std::uint32_t>(NetSetupDomainName) ==
               yuzu::device_identity::win::kJoinStatusDomain);
 
-int do_domain(yuzu::CommandContext& ctx) {
+/// The one bounded join read; `domain` and `ou` both come here. A call that did not answer is
+/// forwarded as its bounded cause.
+yuzu::agent::win::JoinInfoRead read_join(yuzu::CommandContext& ctx) {
     // The join read has no deadline of its own, so agent-core bounds it (win_join_info.hpp).
     const auto read = yuzu::agent::win::read_join_info(yuzu::agent::win::kJoinInfoDeadline);
-    const auto answer = yuzu::device_identity::win::domain_answer(read);
-    for (const auto& row : answer.rows)
-        ctx.write_output(row);
     // Sets nothing for a completed read.
     yuzu::agent::forward_bounded_failure(ctx, read.status,
                                          "windows:device_identity:join_information");
+    return read;
+}
+
+int do_domain(yuzu::CommandContext& ctx) {
+    const auto answer = yuzu::device_identity::win::domain_answer(read_join(ctx));
+    for (const auto& row : answer.rows)
+        ctx.write_output(row);
+    yuzu::device_identity::win::emit_status(ctx, answer);
     return answer.rc;
 }
 #endif
@@ -475,40 +474,63 @@ int do_ou(yuzu::CommandContext& ctx) {
 
 #ifdef _WIN32
 int do_ou(yuzu::CommandContext& ctx) {
-    // GetComputerObjectNameA with NameFullyQualifiedDN returns the full DN,
-    // e.g. "CN=WORKSTATION01,OU=Workstations,DC=corp,DC=example,DC=com"
-    // We extract the OU components from the DN.
-    DWORD size = 0;
-    GetComputerObjectNameA(NameFullyQualifiedDN, nullptr, &size);
-    if (size > 0) {
-        std::string dn(size, '\0');
-        if (GetComputerObjectNameA(NameFullyQualifiedDN, dn.data(), &size)) {
-            dn.resize(size);
-            // Extract OU= components from the DN
-            // Find first OU= after the CN= prefix
-            auto ou_start = dn.find("OU=");
-            if (ou_start != std::string::npos) {
-                ctx.write_output(std::format("ou|{}", dn.substr(ou_start)));
-                return 0;
-            }
-        }
-    }
-    ctx.write_output("ou|N/A");
+    // The computer object's DN has no deadline of its own, so agent-core bounds it
+    // (win_directory_read.hpp); a workgroup host makes no DN read at all.
+    const auto answer = yuzu::device_identity::win::ou_answer(read_join(ctx), [&ctx] {
+        const auto dn =
+            yuzu::agent::win::read_computer_dn(yuzu::agent::win::kComputerDnDeadline);
+        // Sets nothing for a completed read. TimedOut and Rejected share one token (bounded_cause).
+        yuzu::agent::forward_bounded_failure(ctx, dn.status,
+                                             "windows:device_identity:computer_object_name");
+        return dn;
+    });
+    for (const auto& row : answer.rows)
+        ctx.write_output(row);
+    yuzu::device_identity::win::emit_status(ctx, answer);
+    return answer.rc;
+}
+#endif
+
+// ── site action ────────────────────────────────────────────────────────────
+
+#ifdef _WIN32
+static_assert(static_cast<std::uint32_t>(ERROR_NO_SITENAME) ==
+              yuzu::device_identity::win::kErrorNoSiteName);
+
+int do_site(yuzu::CommandContext& ctx) {
+    // DsGetSiteNameW has no deadline of its own, so agent-core bounds it (win_directory_read.hpp).
+    const auto read =
+        yuzu::agent::win::read_directory_site(yuzu::agent::win::kDirectorySiteDeadline);
+    // Sets nothing for a completed read. TimedOut and Rejected share one token (bounded_cause).
+    yuzu::agent::forward_bounded_failure(ctx, read.status,
+                                         "windows:device_identity:directory_site");
+    const auto answer = yuzu::device_identity::win::site_answer(read);
+    for (const auto& row : answer.rows)
+        ctx.write_output(row);
+    yuzu::device_identity::win::emit_status(ctx, answer);
+    return answer.rc;
+}
+#else
+// The directory site is a Windows fact: no row, and a typed status that says why.
+int do_site(yuzu::CommandContext& ctx) {
+    ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                          "device_identity:site:unsupported_os");
     return 0;
 }
 #endif
 
 // ABI4 capability declarations (#2204). "device_name" is a native call on
 // every OS. Wave 3 (#2380/ADR-3002 promotion): "domain"'s Linux AD-join
-// check moved onto a bounded sd-bus call to sssd's InfoPipe (rung 1, no
-// subprocess at all) with the sssd.conf fallback preserved unconditionally;
+// check is a bounded sd-bus call to sssd's InfoPipe (rung 1, no subprocess
+// at all), with `realm list` and the sssd.conf read behind it;
 // "ou"'s Linux realm-list call and both macOS "domain"/"ou" dsconfigad calls
 // moved onto the bounded runner (rung 2) instead of raw popen — dsconfigad
 // stays at rung 2 as the SHIPPED FLOOR (an OpenDirectory .mm native
 // implementation is explicitly deferred, coordinated with a parallel Wave-2
 // effort), and InfoPipe has no OU surface so "ou" on Linux stays on the
 // realm CLI rather than following "domain" onto sd-bus. Windows uses only
-// native NetGetJoinInformation (bounded, in agent-core) / GetComputerObjectNameA — rung 1.
+// native NetGetJoinInformation / GetComputerObjectNameW / DsGetSiteNameW, each
+// bounded in agent-core — rung 1.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {
         /* .action      = */ "device_name",
@@ -520,16 +542,16 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .action      = */ "domain",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
-         "/etc/resolv.conf read + sd-bus org.freedesktop.sssd.infopipe ListDomains "
+         "sd-bus org.freedesktop.sssd.infopipe ListDomains + Domain provider "
          "[fallback: run_bounded_subprocess(realm list); further fallback: "
-         "/etc/sssd/sssd.conf read]",
+         "/etc/sssd/sssd.conf byte-capped read]",
          nullptr},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 2,
          "run_bounded_subprocess(dsconfigad -show) + native parser "
          "(device_identity_macos.hpp) [fallback: gethostname(3) + getaddrinfo(AI_CANONNAME)]",
          nullptr},
-        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "NetGetJoinInformation", nullptr},
+        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "NetGetJoinInformation (bounded, in agent-core)", nullptr},
     },
     {
         /* .action      = */ "ou",
@@ -541,7 +563,15 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "run_bounded_subprocess(dsconfigad -show) + native parser "
          "(device_identity_macos.hpp)",
          nullptr},
-        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "GetComputerObjectNameA", nullptr},
+        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "GetComputerObjectNameW (bounded, in agent-core)", nullptr},
+    },
+    {
+        /* .action      = */ "site",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, "the directory site is read on Windows only"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, "the directory site is read on Windows only"},
+        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "DsGetSiteNameW (bounded, in agent-core)", nullptr},
     },
 };
 
@@ -552,11 +582,11 @@ public:
     std::string_view name() const noexcept override { return "device_identity"; }
     std::string_view version() const noexcept override { return "1.0.0"; }
     std::string_view description() const noexcept override {
-        return "Reports device hostname, domain membership, and AD organizational unit";
+        return "Reports device hostname, domain membership, AD organizational unit and directory site";
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"device_name", "domain", "ou", nullptr};
+        static const char* acts[] = {"device_name", "domain", "ou", "site", nullptr};
         return acts;
     }
 
@@ -580,6 +610,8 @@ public:
             return do_domain(ctx);
         if (action == "ou")
             return do_ou(ctx);
+        if (action == "site")
+            return do_site(ctx);
 
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;

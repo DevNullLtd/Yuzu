@@ -152,11 +152,15 @@ def check_gate_order(t, hpp="", server=""):
     if applied < 0 or applied < verify:
         bad.append("auth.lockout.applied must be emitted only AFTER verify_password( failed, never "
                    "at reserve time")
-    if not re.search(r"if \(armed_the_lock\)\s*emit_lock_applied\(\"\"\);", fn[verify:]):
-        bad.append("auth.lockout.applied must be gated on the reservation that armed the lock")
-    if not re.search(r"if \(armed_the_lock && !refunded\)\s*emit_lock_applied\(\" refund failed, lock stands\"\);", fn):
-        bad.append("an ARMING attempt whose refund failed must still write the applied evidence "
-                   "(marker: refund failed, lock stands)")
+    if not re.search(r'if \(armed_source\)\s*emit_lock_applied\("source", cfg_\.auth_lockout_threshold, ""\);'
+                     r'\s*if \(armed_account\)\s*emit_lock_applied\("account", '
+                     r'cfg_\.auth_lockout_account_threshold, ""\);', fn[verify:]):
+        bad.append("auth.lockout.applied must be gated on the reservation that armed each lock")
+    if ('const char* note = r ? " lock stands" : " refund failed, lock stands";' not in fn or
+            not re.search(r'if \(armed_source && \(!r \|\| r->source_locked\)\)\s*emit_lock_applied\("source"', fn) or
+            not re.search(r'if \(armed_account && \(!r \|\| r->account_locked\)\)\s*emit_lock_applied\("account"', fn)):
+        bad.append("an ARMING attempt whose lock stands after a non-failed verify (or whose refund "
+                   "failed) must still write the applied evidence, per tier")
     guard = fn.find("ReservationGuard")
     if guard < 0 or not (reserve < guard < verify):
         bad.append("the ReservationGuard (the single release point on an unwinding exit) must be "
@@ -172,12 +176,12 @@ def check_gate_order(t, hpp="", server=""):
                    "runs (the strike stands even if that evidence throws)")
     if guard >= 0 and "catch (...)" not in fn[guard:guard + 900]:
         bad.append("the guard's destructor must swallow every exception (noexcept release)")
-    if not re.search(r"reservation_guard\.resolve\(\);\s*const bool refunded = refund\(reserved_count, true\);", fn):
+    if not re.search(r"reservation_guard\.resolve\(\);\s*const auto refunded = refund\(reserved_count, true\);\s*(?://[^\n]*\s*)*emit_standing_locks\(refunded\);", fn):
         bad.append("a verified password must resolve the guard BEFORE its refund and refund the "
                    "count the reserve returned, with the one bounded retry (refund(reserved_count, true))")
     if "reserved_count > 1" not in fn:
         bad.append("auth.lockout.cleared must need a returned count above 1")
-    if not re.search(r"reservation_guard\.resolve\(\);\s*const bool transient_refunded = refund\(1, false\);\s*(?://[^\n]*\s*)*if \(armed_the_lock && !transient_refunded\)\s*emit_lock_applied\(\" refund failed, lock stands\"\);", fn):
+    if not re.search(r"reservation_guard\.resolve\(\);\s*const auto transient_refund = refund\(1, false\);\s*(?://[^\n]*\s*)*emit_standing_locks\(transient_refund\);", fn):
         bad.append("a transient verify failure must resolve the guard BEFORE refunding exactly 1, "
                    "without a retry")
     if "release(1, false)" not in fn:
@@ -201,6 +205,19 @@ def check_gate_order(t, hpp="", server=""):
         if "stripe" in server.lower():
             bad.append("server.cpp must no longer mention the login stripe (series, gauges, log lines)")
     return bad
+
+
+SOURCE_WRITE = re.compile(r"(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?)\s+"
+                          r"auth\.login_source_attempts")
+
+
+def check_source_writes(files):
+    """#10879: every write to auth.login_source_attempts is made under the account's row lock. The
+    SQL lives in ONE header so that rule has one place to hold (the behaviour is pinned by the
+    held-row-lock test in test_auth_lockout.cpp)."""
+    return [f"{name} writes auth.login_source_attempts: that SQL belongs in auth_db_sql_helpers.hpp"
+            for name, t in files.items()
+            if isinstance(t, str) and name != "auth_db_sql_helpers.hpp" and SOURCE_WRITE.search(re.sub(r'"\s*"', "", t))]
 
 
 GATE1 = "const SsoOnlyGateResult gate1 = sso_only_local_password_gate(entry.username);"
@@ -519,6 +536,7 @@ def check(files):
         bad += check_arm_recheck(files)
     else:
         bad.append("auth_routes.cpp missing")
+    bad += check_source_writes(files)
     return bad
 
 
@@ -603,21 +621,23 @@ def selftest(files):
         return True
     mut("reserve error answers kBadCredential", err_to_bad)
     mut("applied emitted at reserve time", sub_cpp("    int reserved_count = 0;", "    (void)audit_log_for_principal(req, \"auth.lockout.applied\", \"ok\", username, \"\", \"User\", username, \"\");\n    int reserved_count = 0;"))
-    mut("applied not gated on the arming reservation", sub_cpp('if (armed_the_lock)\n            emit_lock_applied("");', 'if (true)\n            emit_lock_applied("");'))
-    mut("refund resets instead of subtracting", sub_cpp("const bool refunded = refund(reserved_count, true);", "const bool refunded = refund(1, true);"))
-    mut("success refund not retried", sub_cpp("const bool refunded = refund(reserved_count, true);", "const bool refunded = refund(reserved_count, false);"))
-    mut("transient refund retried", sub_cpp("const bool transient_refunded = refund(1, false);", "const bool transient_refunded = refund(1, true);"))
-    mut("guard resolved AFTER the success refund", sub_cpp("reservation_guard.resolve();\n        const bool refunded = refund(reserved_count, true);", "const bool refunded = refund(reserved_count, true);\n        reservation_guard.resolve();"))
-    mut("guard resolved AFTER the transient refund", sub_cpp("reservation_guard.resolve();\n        const bool transient_refunded = refund(1, false);", "const bool transient_refunded = refund(1, false);\n        reservation_guard.resolve();"))
-    mut("no applied evidence for an arming attempt whose refund failed", sub_cpp("if (armed_the_lock && !refunded)", "if (false && armed_the_lock && !refunded)"))
+    mut("applied not gated on the arming reservation", sub_cpp('if (armed_source)\n            emit_lock_applied("source"', 'if (true)\n            emit_lock_applied("source"'))
+    mut("refund resets instead of subtracting", sub_cpp("const auto refunded = refund(reserved_count, true);", "const auto refunded = refund(1, true);"))
+    mut("success refund not retried", sub_cpp("const auto refunded = refund(reserved_count, true);", "const auto refunded = refund(reserved_count, false);"))
+    mut("transient refund retried", sub_cpp("const auto transient_refund = refund(1, false);", "const auto transient_refund = refund(1, true);"))
+    mut("guard resolved AFTER the success refund", sub_cpp("reservation_guard.resolve();\n        const auto refunded = refund(reserved_count, true);", "const auto refunded = refund(reserved_count, true);\n        reservation_guard.resolve();"))
+    mut("guard resolved AFTER the transient refund", sub_cpp("reservation_guard.resolve();\n        const auto transient_refund = refund(1, false);", "const auto transient_refund = refund(1, false);\n        reservation_guard.resolve();"))
+    mut("no applied evidence for an arming attempt whose refund failed", sub_cpp("emit_standing_locks(refunded);", ""))
+    mut("standing source lock not evidenced", sub_cpp("if (armed_source && (!r || r->source_locked))", "if (false)"))
     mut("the guard's refund retried", sub_cpp("(void)release(1, false);", "(void)release(1, true);"))
     mut("the reservation guard removed", sub_cpp("} reservation_guard{refund, reserved_count > 0};", "} reservation_guard{refund, false};"))
     mut("guard not resolved on a wrong password", sub_cpp("        reservation_guard.resolve();\n        if (opts.on_bad_credential)", "        if (opts.on_bad_credential)"))
     mut("guard destructor may throw", sub_cpp("            } catch (...) {\n            }", "            } catch (int) {\n            }"))
     mut("record_failed_login comes back", sub_cpp("    int reserved_count = 0;", "    (void)auth_mgr_.auth_db_ptr()->record_failed_login(username, 1, 1);\n    int reserved_count = 0;"))
     mut("cleared written for every success", sub_cpp("reserved_count > 1", "reserved_count > 0"))
-    mut("transient not refunded", sub_cpp("const bool transient_refunded = refund(1, false);", "const bool transient_refunded = true;"))
-    mut("no evidence for an arming transient whose refund failed", sub_cpp("if (armed_the_lock && !transient_refunded)", "if (false && armed_the_lock && !transient_refunded)"))
+    mut("transient not refunded", sub_cpp("const auto transient_refund = refund(1, false);", "const std::optional<AuthDB::PasswordRefund> transient_refund{};"))
+    mut("no evidence for an arming transient whose refund failed", sub_cpp("emit_standing_locks(transient_refund);", ""))
+    mut("a source-row write outside the helpers", sub_cpp("    int reserved_count = 0;", '    exec("DELETE FROM " "auth.login_source_attempts");\n    int reserved_count = 0;'))
     mut("a stripe lock comes back", sub_cpp("    int reserved_count = 0;", "    std::timed_mutex login_lk; login_lk.try_lock_for(std::chrono::milliseconds(150));\n    int reserved_count = 0;"))
     mut("the old pre-check comes back", sub_cpp("    int reserved_count = 0;", "    (void)auth_mgr_.auth_db_ptr()->lockout_status(username);\n    int reserved_count = 0;"))
     mut("stripe waiter state back in the header", sub_cpp("    void count_budget_refusal(", "    std::atomic<int> stripe_waiters_{0};\n    void count_budget_refusal(", key="auth_routes.hpp"))
