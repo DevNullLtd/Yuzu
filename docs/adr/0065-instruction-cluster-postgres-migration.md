@@ -285,7 +285,8 @@ occurrence, and a change of leader cannot commit while the retire runs. What rem
 isolation window (`leader_elector.hpp`; that claim uses the non-strict fence): an earlier leader's queue statement
 still in flight across the change of leader can commit after this leader read the ledger, so the ticket runs once
 and its `consumed_by` still reads `person-mapping-refused`; the refusing runner writes no denied row when its second
-ledger read shows that queue. Retire-ok
+ledger read shows that queue. This window is an accepted known risk (owner ruling 2026-12-27): closing it would
+make the outbox claim, which every scheduled run uses, take the strict fence. Retire-ok
 with a failed advance burns one approval, accepted. `consume_ticket` still refuses `kSchedule` origins.
 `ScheduleEngine`'s own stamps stay process clock (due-ness bookkeeping, informational for approvals).
 The approvals ladder gains **v2**, a clock-free data migration that retires every pre-upgrade
