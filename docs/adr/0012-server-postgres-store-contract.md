@@ -734,7 +734,7 @@ exception:
 - **Bounded count.** At most `(pool size - 1) / 2` turns are held per replica; a pool of 2 or fewer
   takes no turn and the in-process lock serialises alone. A slot is reserved before a connection is
   leased, so the pinned connections never exceed the cap and a request that cannot get a slot leases
-  nothing. A poll holds its slot while it waits for a connection (up to the pool's read timeout, 1.5
+  nothing. A poll holds its slot while it waits for a connection (up to `ScimStore::kReadTimeout`, 1.5
   seconds, or a connect) and for one try-lock statement, and returns it before it sleeps, so sleeping
   waiters do not occupy the budget. The pinned connection is never used by the handler's own SQL, so
   the handler's work needs the connections the cap leaves free.
@@ -752,8 +752,11 @@ exception:
   session, or ends it when the unlock fails, if anything between the grant and the owning guard throws
   or the answer cannot be read. Constructing the owning guard allocates and can throw; the scope guard
   stays armed until that construction returns, so the throw releases the lock. Ending the session is
-  best-effort: when both the unlock and the end fail on a live connection, the failure is logged and
-  the connection can return to the pool holding the lock.
+  best-effort: when the unlock fails on a live connection and the end is neither answered nor seen to
+  close the connection, the failure is logged and the connection can return to the pool holding the
+  lock. A connection this process sees dead does not prove the server has dropped its session: after a
+  network partition the server keeps the session, and the lock, until it notices the lost client (TCP
+  keepalive on the server), and creates for that `userName` answer 503 on every replica until then.
 - **Released before the lease returns.** `PgSessionAdvisoryLockGuard` releases the lock, then the
   lease returns, then the slot is freed.
 - **A lost session loses the exclusion, and that is stated.** A failover or a killed backend releases

@@ -1424,10 +1424,13 @@ bool turn_username_ok(const std::string& u) {
 /// session when the unlock statement fails, so a granted lock cannot go back to the pool with its
 /// connection (a session lock outlives the statement that took it). noexcept and allocation-free
 /// on every path but one: the unlock text is built by the caller beforehand and the guard borrows
-/// it, and only when the unlock fails AND the session is still alive after the end does it log, a bare literal inside a
-/// catch-all (the same failure the shared `PgSessionAdvisoryLockGuard` logs). A temporary cannot
-/// be passed as the unlock text. Declare it AFTER the lease so it runs first. `dismiss()` is for
-/// the two cases where no lock is held, or where `PgSessionAdvisoryLockGuard` has taken over.
+/// it. The one exception is the log, written only when the unlock fails on a live connection and
+/// the end of the session is then neither answered nor seen to close the connection (a bare
+/// literal inside a catch-all; a similar failure to the one the shared `PgSessionAdvisoryLockGuard`
+/// logs, at `error` rather than `critical`, and without its rollback and retried unlock, which a
+/// connection that only ever runs the try-lock statement does not need). A temporary cannot be
+/// passed as the unlock text. Declare it AFTER the lease so it runs first. `dismiss()` is for the
+/// two cases where no lock is held, or where `PgSessionAdvisoryLockGuard` has taken over.
 class TurnLockRelease {
 public:
     TurnLockRelease(PGconn* conn, const std::string& unlock_sql) noexcept
@@ -1441,18 +1444,21 @@ public:
         pg::PgResult unlocked{PQexec(conn_, unlock_sql_.c_str())};
         if (unlocked.ok())
             return;
-        // A dead connection took its session, and the lock, with it. Otherwise end the session:
-        // when that works the connection is dead afterwards (the pool discards it).
+        // A connection this process sees dead usually took its session, and the lock, with it;
+        // after a network partition the server can keep that session, and the lock, until it
+        // notices (TCP keepalive, or idle_session_timeout), which this process cannot hasten.
+        // Otherwise end the session. An answered end, or a connection that closed under it, means
+        // the backend is exiting: libpq may still read the status as OK for a moment after the
+        // answer, so the answer, not the status, decides whether to log.
         if (PQstatus(conn_) != CONNECTION_OK)
             return;
         pg::PgResult ended{PQexec(conn_, "SELECT pg_terminate_backend(pg_backend_pid())")};
-        if (PQstatus(conn_) != CONNECTION_OK)
+        if (ended.ok() || PQstatus(conn_) != CONNECTION_OK)
             return;
         try {
             spdlog::error("ScimStore: the username turn lock could not be released or its session "
                           "ended; the connection may return to the pool holding it");
-        } catch (...) {
-        }
+        } catch (...) {}
     }
     void dismiss() noexcept { armed_ = false; }
 
