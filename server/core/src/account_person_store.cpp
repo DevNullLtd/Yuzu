@@ -38,7 +38,7 @@ constexpr std::size_t kMaxPrincipalBytes = 2048;
 constexpr std::size_t kMaxLinkCandidates = 32;
 
 constexpr const char* kTriggerNames[] = {"account_person_link_version",
-                                         "account_person_link_truncate"};
+                                         "account_person_link_no_truncate"};
 constexpr const char* kLinkTables[] = {"identity_links", "saml_identity_links"};
 
 /// The closed label sets of the two counters (account_person_store.hpp, `set_metrics`).
@@ -88,12 +88,12 @@ const std::vector<pg::PgMigration>& migrations() {
          // The link change history: one row for every change a SCIM link makes to a principal's
          // link person, written by the row trigger below in the same statement as the link
          // change. APPEND-ONLY by design: the server has no UPDATE or DELETE path on it and no
-         // prune (one row per link change, so it grows with link churn, not with logins). A
-         // TRUNCATE row names no scim ids (the rows are gone when the statement trigger runs).
+         // prune (one row per link change, so it grows with link churn, not with logins). There is
+         // no 'truncate' op: a TRUNCATE of a link table is refused (the statement trigger below).
          "CREATE TABLE link_change_history ("
          "  id           BIGSERIAL PRIMARY KEY,"
          "  principal    TEXT NOT NULL,"
-         "  op           TEXT NOT NULL CHECK (op IN ('insert', 'update', 'delete', 'truncate')),"
+         "  op           TEXT NOT NULL CHECK (op IN ('insert', 'update', 'delete')),"
          "  old_scim_id  TEXT,"
          "  new_scim_id  TEXT,"
          "  version      BIGINT NOT NULL,"
@@ -151,52 +151,47 @@ const std::vector<pg::PgMigration>& migrations() {
          "  RETURN NULL; "
          "END $fn$;"
 
-         // The statement trigger on TRUNCATE: every principal that ever had a link of that kind
-         // gets a new link high-water (a TRUNCATE names no rows) and one 'truncate' history row
-         // carrying the version that principal's row was given. Each row draws its own number in
-         // the SET of this plain UPDATE, which is evaluated BEFORE the row lock wait; if a
-         // concurrent update of that row committed during the wait, Postgres re-evaluates the SET
-         // on the new row version and draws again. So the stored version is never lower than an
-         // earlier committed one. RETURNING feeds the history row in the same statement.
-         "CREATE FUNCTION account_person_store.bump_truncated_links() RETURNS trigger "
+         // The statement trigger that REFUSES a TRUNCATE of either link table. A TRUNCATE names no
+         // rows, so a statement trigger cannot record what it removed: an AFTER TRUNCATE bump could
+         // only update the principal_version rows its own snapshot sees, and under REPEATABLE READ
+         // a first link committed after that snapshot would be removed with no version bump and no
+         // history row. Every link change therefore goes through a row write, which the row
+         // trigger above records. BEFORE TRUNCATE fires for a table reached by TRUNCATE ... CASCADE
+         // too. The four_eyes_state guard (approval_manager.cpp) uses the same refusal.
+         "CREATE FUNCTION account_person_store.refuse_link_truncate() RETURNS trigger "
          "LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$ "
          "BEGIN "
-         "  WITH bumped AS ("
-         "    UPDATE account_person_store.principal_version "
-         "       SET link_version = nextval('account_person_store.mapping_version_seq'), "
-         "           link_changed_at = now() "
-         "     WHERE link_version > 0 AND principal LIKE "
-         "       (CASE WHEN TG_TABLE_NAME = 'identity_links' THEN 'oidc:%' ELSE 'saml:%' END) "
-         "    RETURNING principal, link_version) "
-         "  INSERT INTO account_person_store.link_change_history (principal, op, version) "
-         "    SELECT principal, 'truncate', link_version FROM bumped ORDER BY principal; "
-         "  RETURN NULL; "
+         "  RAISE EXCEPTION 'account_person_store: scim_store.% cannot be truncated: a TRUNCATE "
+         "would remove links without recording their mapping version or history (see "
+         "docs/user-manual/server-admin.md, Account-to-person store: link triggers)', "
+         "TG_TABLE_NAME USING ERRCODE = 'integrity_constraint_violation'; "
          "END $fn$;"
 
          "CREATE TRIGGER account_person_link_version "
          "  AFTER INSERT OR UPDATE OR DELETE ON scim_store.identity_links "
          "  FOR EACH ROW EXECUTE FUNCTION account_person_store.bump_link_version();"
-         "CREATE TRIGGER account_person_link_truncate "
-         "  AFTER TRUNCATE ON scim_store.identity_links "
-         "  FOR EACH STATEMENT EXECUTE FUNCTION account_person_store.bump_truncated_links();"
+         "CREATE TRIGGER account_person_link_no_truncate "
+         "  BEFORE TRUNCATE ON scim_store.identity_links "
+         "  FOR EACH STATEMENT EXECUTE FUNCTION account_person_store.refuse_link_truncate();"
          "CREATE TRIGGER account_person_link_version "
          "  AFTER INSERT OR UPDATE OR DELETE ON scim_store.saml_identity_links "
          "  FOR EACH ROW EXECUTE FUNCTION account_person_store.bump_link_version();"
-         "CREATE TRIGGER account_person_link_truncate "
-         "  AFTER TRUNCATE ON scim_store.saml_identity_links "
-         "  FOR EACH STATEMENT EXECUTE FUNCTION account_person_store.bump_truncated_links();"
+         "CREATE TRIGGER account_person_link_no_truncate "
+         "  BEFORE TRUNCATE ON scim_store.saml_identity_links "
+         "  FOR EACH STATEMENT EXECUTE FUNCTION account_person_store.refuse_link_truncate();"
          // ENABLE ALWAYS (tgenabled 'A'): the triggers also fire under session_replication_role =
          // replica (a pg_restore or a logical apply), where an ordinary trigger ('O') is skipped
-         // and a link change would then miss its version and its history row. The boot check
+         // and a link change would then miss its version and its history row (and a TRUNCATE
+         // would not be refused). The boot check
          // refuses any other state.
          "ALTER TABLE scim_store.identity_links "
          "  ENABLE ALWAYS TRIGGER account_person_link_version;"
          "ALTER TABLE scim_store.identity_links "
-         "  ENABLE ALWAYS TRIGGER account_person_link_truncate;"
+         "  ENABLE ALWAYS TRIGGER account_person_link_no_truncate;"
          "ALTER TABLE scim_store.saml_identity_links "
          "  ENABLE ALWAYS TRIGGER account_person_link_version;"
          "ALTER TABLE scim_store.saml_identity_links "
-         "  ENABLE ALWAYS TRIGGER account_person_link_truncate;"
+         "  ENABLE ALWAYS TRIGGER account_person_link_no_truncate;"
 
          // Links that already exist get a high-water row, so the locking read has a row to lock
          // and a later change raises a version that is already above zero.
@@ -221,7 +216,7 @@ const std::vector<pg::PgMigration>& migrations() {
 /// the order of `kMachineryObjects`.
 constexpr const char* kMachineryObjects[] = {"principal_version", "link_change_history",
                                              "mapping_version_seq", "function bump_link_version",
-                                             "function bump_truncated_links"};
+                                             "function refuse_link_truncate"};
 constexpr const char* kMachineryCheckSql =
     "SELECT to_regclass('account_person_store.principal_version') IS NOT NULL, "
     "       to_regclass('account_person_store.link_change_history') IS NOT NULL, "
@@ -232,7 +227,7 @@ constexpr const char* kMachineryCheckSql =
     "       EXISTS (SELECT 1 FROM pg_catalog.pg_proc p "
     "               JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
     "               WHERE n.nspname = 'account_person_store' "
-    "                 AND p.proname = 'bump_truncated_links')";
+    "                 AND p.proname = 'refuse_link_truncate')";
 
 constexpr const char* kTriggerCheckSql =
     "SELECT c.relname, t.tgname, t.tgenabled "
@@ -246,7 +241,7 @@ constexpr const char* kTriggerCheckSql =
     "  AND NOT t.tgisinternal "
     "  AND fn.nspname = 'account_person_store' "
     "  AND ((t.tgname = 'account_person_link_version' AND f.proname = 'bump_link_version') OR "
-    "       (t.tgname = 'account_person_link_truncate' AND f.proname = 'bump_truncated_links'))";
+    "       (t.tgname = 'account_person_link_no_truncate' AND f.proname = 'refuse_link_truncate'))";
 
 /// The columns of the principal_version read, in order.
 constexpr const char* kVersionCols =

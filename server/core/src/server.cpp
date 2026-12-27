@@ -8326,12 +8326,12 @@ public:
         }
 
         // Four-eyes P3: the governed account-to-person mapping (schema account_person_store).
-        // Its migration attaches row and TRUNCATE triggers to scim_store's two link tables, so
-        // it is built AFTER scim_store_ (above), and its construction refuses when a trigger is
-        // missing or disabled: without them a link change would not raise a mapping version.
-        // Fail closed: no mapping store means no server (an approval decided without it would
-        // fall back to comparing raw names). audit_store_ records every mapping change in the
-        // same transaction; a null audit store makes every change fail closed.
+        // Its migration attaches a row trigger and a TRUNCATE refusal to scim_store's two link
+        // tables, so it is built AFTER scim_store_ (above), and its construction refuses when a
+        // trigger is missing or disabled: without them a link change would not raise a mapping
+        // version. Fail closed: no mapping store means no server (an approval decided without it
+        // would fall back to comparing raw names). audit_store_ records every mapping change in
+        // the same transaction; a null audit store makes every change fail closed.
         if (pg_pool_ && !startup_failed_) {
             account_person_store_ =
                 std::make_unique<AccountPersonStore>(*pg_pool_, audit_store_.get());

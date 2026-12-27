@@ -70,8 +70,8 @@
 /// effective change takes a fresh value from one sequence, so any change raises it. 0 means no
 /// source has ever recorded anything for this principal. A stored version is never lower than
 /// an earlier committed one for the same principal (account_person_store.hpp): the link
-/// trigger's ON CONFLICT arm and the hand-set writer draw after the row lock; the TRUNCATE
-/// UPDATE draws before the lock wait and redraws if a concurrent update committed.
+/// trigger's ON CONFLICT arm and the hand-set writer draw after the row lock (a TRUNCATE of a
+/// link table is refused, so it draws nothing).
 /// `changed_at_ms` is the database clock of that greatest value (0 when `version` is 0).
 ///
 /// Pure decision code: no I/O here. The resolver that reads the database is

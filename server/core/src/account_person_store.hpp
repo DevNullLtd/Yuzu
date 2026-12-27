@@ -12,29 +12,28 @@
 ///     link high-water (`link_version`, `link_changed_at`). A row is never deleted: a clear
 ///     writes NULL with a new version (a tombstone), and a link delete bumps `link_version`.
 ///   - `link_change_history`: the durable record of every change a SCIM link makes to a
-///     principal's link person: `id` (bigserial), `principal`, `op` (insert, update, delete or
-///     truncate), `old_scim_id` and `new_scim_id` (NULL where the identity had no link before or
-///     has none after; both NULL on a truncate, whose rows are gone when the trigger runs),
-///     `version` (the same value the principal's `link_version` took in that change) and
-///     `changed_at` (the database clock at the start of the writer's transaction). Written by the row
-///     trigger in the link writer's own statement, so no writer can change a link without it. A
+///     principal's link person: `id` (bigserial), `principal`, `op` (insert, update or
+///     delete), `old_scim_id` and `new_scim_id` (NULL where the identity had no link before or
+///     has none after), `version` (the same value the principal's `link_version` took in that
+///     change) and `changed_at` (the database clock at the start of the writer's transaction).
+///     Written by the row trigger in the link writer's own statement, so no writer can change a
+///     link without it (a TRUNCATE of a link table is refused, below). A
 ///     link that existed when the store was created is recorded as an `insert` at its backfill
 ///     version. APPEND-ONLY by design: the server has no UPDATE or DELETE path on it and there is
 ///     NO prune (one row per link change, so it grows with link churn, never with logins); a
 ///     prune would be a separate clock-guarded-retention decision. "Which link person did this
 ///     principal have on date D" is the `new_scim_id` of its last history row at or before D
-///     (NULL or no row: no link; a 'truncate' row: no link). The hand-set person on date D is
-///     read from the `account_person.set` and `account_person.cleared` audit rows, whose detail
-///     records the person and the previous one.
+///     (NULL or no row: no link). The hand-set person on date D is read from the
+///     `account_person.set` and `account_person.cleared` audit rows, whose detail records the
+///     person and the previous one.
 ///   - `mapping_version_seq`: the ONE sequence every version is drawn from (never reused, no
 ///     cycle), so any effective change strictly raises the effective version. THE RULE: a stored
 ///     version is never lower than an earlier committed one for the same principal. The link
 ///     trigger draws in the `SET` of its `ON CONFLICT DO UPDATE`, which runs after the row lock,
-///     and the hand-set writer draws in an UPDATE after `SELECT ... FOR UPDATE`. The TRUNCATE
-///     trigger's plain UPDATE draws BEFORE the row lock wait and draws again if a concurrent
-///     update of that row committed during the wait. A number drawn before a wait and not redrawn
-///     would let a writer that waited behind a later-drawn, earlier-committed change overwrite it
-///     with a LOWER one, and a reader that had seen the higher one would then see no change.
+///     and the hand-set writer draws in an UPDATE after `SELECT ... FOR UPDATE`. A number drawn
+///     before a wait and not redrawn would let a writer that waited behind a later-drawn,
+///     earlier-committed change overwrite it with a LOWER one, and a reader that had seen the
+///     higher one would then see no change.
 ///     (Across DIFFERENT principals the order of versions carries no meaning.)
 ///   - the link triggers: migration v1 creates the trigger functions and attaches them to
 ///     `scim_store.identity_links` and `scim_store.saml_identity_links` (owner ruling
@@ -44,12 +43,14 @@
 ///     and on an UPDATE that changes the identity or its `scim_id` (the `ON CONFLICT ... DO
 ///     UPDATE` of `ScimStore::upsert_link` and `upsert_saml_link` re-runs at every login with
 ///     the same resource: that is not a change and does not bump, so a re-login never moves a
-///     version). A statement trigger on TRUNCATE bumps every principal that ever had a link.
-///     Because the triggers run inside the writer's own statement, no writer, present or future,
-///     can change a link without the bump. The SCIM store never deletes a link row today, and
-///     a SCIM resource delete does not cascade to its links (no foreign key): the resolver reads
-///     the link rows only, never the resource, so a resource delete or an active-state change
-///     does not change a resolution and is not a source.
+///     version). A BEFORE TRUNCATE statement trigger refuses a TRUNCATE of either table: a
+///     TRUNCATE names no rows, and a statement trigger reading under the truncating
+///     transaction's snapshot could miss a link committed after it. Because the row trigger runs
+///     inside the writer's own statement and a TRUNCATE is refused, no writer, present or future,
+///     can change a link without the bump while the triggers are in place. The SCIM store never
+///     deletes a link row today, and a SCIM resource delete does not cascade to its links (no
+///     foreign key): the resolver reads the link rows only, never the resource, so a resource
+///     delete or an active-state change does not change a resolution and is not a source.
 ///     A link write that CHANGES a link updates the version row of the identity it names
 ///     (an `INSERT ... ON CONFLICT DO UPDATE` inside the trigger, so it takes that row's lock),
 ///     and so it WAITS behind a mapping writer or a

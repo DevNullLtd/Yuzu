@@ -12487,6 +12487,46 @@ McpServer::HandlerFn McpServer::build_handler(
                             }
                         }
                     }
+                    // Four-eyes P3: set_account_person and clear_account_person gate on the
+                    // durable Administrator (revocation_source::decide_admin over
+                    // is_rbac_administrator(kMcp)), not on perm_fn. Run that check HERE, before a
+                    // ticket is minted or consumed, as the authoring tools do (UP-3 above):
+                    // otherwise a caller who is not an Administrator mints tickets for a human to
+                    // approve, and the handler's check then refuses the recall and the approval is
+                    // spent. The handler keeps its check as defence in depth.
+                    if (tool_name == "set_account_person" || tool_name == "clear_account_person") {
+                        namespace rs_pre = yuzu::server::revocation_source;
+                        const auto decision =
+                            rs_pre::decide_admin(*session, auth_db, rbac_store,
+                                                 RbacAdminSurface::kMcp, /*is_write=*/true);
+                        if (decision.outcome != rs_pre::AdminDecision::Outcome::kAdmin) {
+                            const std::string verb =
+                                tool_name == "set_account_person"
+                                    ? std::string(yuzu::server::AccountPersonStore::kSetAction)
+                                    : std::string(yuzu::server::AccountPersonStore::kClearAction);
+                            (void)audit_fn(req, verb, "denied", "AccountPerson", "account",
+                                           decision.audit_reason +
+                                               " (before the approval ticket)");
+                            if (decision.outcome == rs_pre::AdminDecision::Outcome::kUnavailable) {
+                                spdlog::warn("{}: {} (user={})", tool_name, decision.audit_reason,
+                                             session->username);
+                                res.set_content(
+                                    a4_error(kInternalError, decision.message,
+                                             "retry shortly; no approval ticket was created or "
+                                             "consumed",
+                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
+                            } else {
+                                res.set_content(
+                                    a4_error(kPermissionDenied, decision.message,
+                                             "only a durable Administrator may change the "
+                                             "account-to-person mapping; no approval ticket was "
+                                             "created or consumed"),
+                                    "application/json"); // retry-hint-exempt: permission denial
+                            }
+                            return;
+                        }
+                    }
                     // #3893 fix round (Doomgoose review, blocking findings
                     // 1+2): generalized from the #3687 Gate 6 UP-5 fix,
                     // execute_instruction-only, to every dispatch-capable

@@ -414,8 +414,8 @@ TEST_CASE("account person MCP twins: an administrator sets, lists and clears thr
     }
 }
 
-TEST_CASE("account person MCP twins: a non-administrator is refused every tool, and a write "
-          "without an MCP tier is refused",
+TEST_CASE("account person MCP twins: a non-administrator is refused every tool before any approval "
+          "ticket, and a write without an MCP tier is refused",
           "[server][mcp][account_person][pg]") {
     for (const bool rbac_on : {false, true}) {
         INFO("rbac_on=" << rbac_on);
@@ -434,10 +434,29 @@ TEST_CASE("account person MCP twins: a non-administrator is refused every tool, 
         const auto list = mcp_body(fx.h.mcp_call_tool("list_account_persons", json::object()));
         CHECK(list.contains("error"));
         CHECK(list.dump().find("p-alice") == std::string::npos);
-        const auto set = mcp_body(fx.h.mcp_call_tool_approved(
+        // The durable-Administrator check runs before the ticket is minted (adversarial review
+        // CODEX-03): the refusal is a permission denial, not approval_required, and no approval
+        // row exists for a human to approve and the handler then to refuse.
+        const auto set = mcp_body(fx.h.mcp_call_tool(
             "set_account_person", json{{"principal", "alice"}, {"person_id", "p-bob"}}));
-        CHECK(set.contains("error"));
+        INFO(set.dump());
+        REQUIRE(set.contains("error"));
+        CHECK(set["error"]["code"] == mcp::kPermissionDenied);
+        CHECK(set["error"]["data"]["remediation"].get<std::string>().find(
+                  "no approval ticket was created or consumed") != std::string::npos);
+        const auto clear =
+            mcp_body(fx.h.mcp_call_tool("clear_account_person", json{{"principal", "alice"}}));
+        REQUIRE(clear.contains("error"));
+        CHECK(clear["error"]["code"] == mcp::kPermissionDenied);
+        CHECK(fx.h.appr->pending_count() == 0);
         CHECK(fx.root("alice").person_id == "p-alice");
+        bool denied_row = false;
+        for (const auto& row : fx.h.audit_log)
+            denied_row = denied_row || (row.action == AccountPersonStore::kSetAction &&
+                                        row.result == "denied" &&
+                                        row.detail.find("(before the approval ticket)") !=
+                                            std::string::npos);
+        CHECK(denied_row);
     }
     SECTION("an administrator with no MCP tier") {
         Fx fx;

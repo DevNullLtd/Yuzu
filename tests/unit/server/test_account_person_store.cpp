@@ -343,6 +343,17 @@ void exec(pg::PgPool& pool, const std::string& sql) {
     REQUIRE(r.ok());
 }
 
+/// Runs `sql` on `conn` and returns the SQLSTATE of its failure, or "" when it succeeded.
+std::string failure_sqlstate(PGconn* conn, const std::string& sql) {
+    auto r = pg::exec_params(conn, sql.c_str(), std::vector<std::string>{});
+    if (r.ok())
+        return "";
+    const char* state = r.get() ? PQresultErrorField(r.get(), PG_DIAG_SQLSTATE) : nullptr;
+    INFO(sql << " -> " << PQerrorMessage(conn));
+    CHECK(std::string(PQerrorMessage(conn)).find("cannot be truncated") != std::string::npos);
+    return state ? state : "?";
+}
+
 int audit_rows(pg::PgPool& pool, const std::string& action) {
     return std::stoi(scalar(
         pool, "SELECT count(*) FROM audit_store.audit_events WHERE action = '" + action + "'"));
@@ -509,13 +520,16 @@ TEST_CASE("account_person: link triggers version every link change, a re-login i
     CHECK(fx.root(px).kind == HumanRootKind::kUnmapped);
     CHECK(fx.root(py).person_id == scim_person_id(carol));
 
-    // TRUNCATE bumps every principal that ever had a link of that kind.
+    // A TRUNCATE is refused: it would remove links that no row trigger records, and it changes
+    // nothing.
     const auto y1 = fx.root(py);
-    const auto pv = fx.root(p);
-    exec(fx.pool, "TRUNCATE scim_store.identity_links");
-    CHECK(fx.root(py).version > y1.version);
-    CHECK(fx.root(py).kind == HumanRootKind::kUnmapped);
-    CHECK(fx.root(p).version > pv.version);
+    {
+        auto lease = fx.pool.acquire();
+        REQUIRE(lease);
+        CHECK(failure_sqlstate(lease.get(), "TRUNCATE scim_store.identity_links") == "23000");
+    }
+    CHECK(fx.root(py).version == y1.version);
+    CHECK(fx.root(py).person_id == scim_person_id(carol));
 }
 
 TEST_CASE("account_person: SAML links resolve and version the same way", "[account_person][pg]") {
@@ -591,10 +605,11 @@ TEST_CASE("account_person: a missing or disabled link trigger refuses constructi
         CHECK(s.resolve(names)[0].kind == HumanRootKind::kUnresolved);
     }
     SECTION("disabled") {
-        exec(pool, "ALTER TABLE scim_store.identity_links DISABLE TRIGGER account_person_link_truncate");
+        exec(pool, "ALTER TABLE scim_store.identity_links "
+                   "DISABLE TRIGGER account_person_link_no_truncate");
         AccountPersonStore s(pool, &audit);
         CHECK_FALSE(s.is_open());
-        CHECK(s.open_error().find("identity_links account_person_link_truncate") !=
+        CHECK(s.open_error().find("identity_links account_person_link_no_truncate") !=
               std::string::npos);
     }
     SECTION("re-pointed at another function") {
@@ -765,34 +780,61 @@ TEST_CASE("account_person: every link change writes one history row, a re-login 
     CHECK(history_of(fx.pool, "saml:urn:idp:x#erin@example.com") == "insert:-" + std::string(">") + erin);
 }
 
-TEST_CASE("account_person: a TRUNCATE writes one history row per affected principal",
+TEST_CASE("account_person: a TRUNCATE of either link table is refused and changes nothing",
           "[account_person][pg]") {
     YUZU_REQUIRE_PG_DB(db);
     Fx fx(db.dsn());
-    const std::string a = fx.scim_id("t-a");
+    const std::string a = fx.scim_id("tr-a");
     REQUIRE(fx.scim.upsert_link("https://idp", "s1", a));
-    REQUIRE(fx.scim.upsert_link("https://idp", "s2", a));
-    REQUIRE(fx.scim.upsert_link("https://idp", "s3", a));
     REQUIRE(fx.scim.upsert_saml_link("urn:idp:x", "t@example.com", a));
-    exec(fx.pool, "TRUNCATE scim_store.identity_links");
-    CHECK(scalar(fx.pool, "SELECT count(*) FROM account_person_store.link_change_history "
-                          "WHERE op = 'truncate'") == "3");
-    // Each principal draws its own version (under its row lock), and the principals are the
-    // oidc ones only.
-    CHECK(scalar(fx.pool, "SELECT count(DISTINCT version) FROM "
-                          "account_person_store.link_change_history WHERE op = 'truncate'") == "3");
-    CHECK(scalar(fx.pool, "SELECT count(*) FROM account_person_store.link_change_history "
-                          "WHERE op = 'truncate' AND principal NOT LIKE 'oidc:%'") == "0");
-    CHECK(history_of(fx.pool, "oidc:https://idp#s2") == "insert:-" + std::string(">") + a + ";truncate:->-");
-    CHECK(history_version_of(fx.pool, "oidc:https://idp#s2", "1") ==
-          std::to_string(fx.root("oidc:https://idp#s2").version));
-    // The SAML principal is untouched by an oidc truncate.
-    CHECK(history_of(fx.pool, "saml:urn:idp:x#t@example.com") == "insert:-" + std::string(">") + a);
-    // A second truncate appends again: every principal still holds a link high-water above zero,
-    // and the history is only ever appended to.
-    exec(fx.pool, "TRUNCATE scim_store.identity_links");
-    CHECK(scalar(fx.pool, "SELECT count(*) FROM account_person_store.link_change_history "
-                          "WHERE op = 'truncate'") == "6");
+    const auto before_history = scalar(fx.pool, "SELECT count(*) FROM "
+                                                "account_person_store.link_change_history");
+    const auto oidc_before = fx.root("oidc:https://idp#s1");
+    const auto saml_before = fx.root("saml:urn:idp:x#t@example.com");
+    {
+        auto lease = fx.pool.acquire();
+        REQUIRE(lease);
+        CHECK(failure_sqlstate(lease.get(), "TRUNCATE scim_store.identity_links") == "23000");
+        CHECK(failure_sqlstate(lease.get(), "TRUNCATE scim_store.saml_identity_links") == "23000");
+        CHECK(failure_sqlstate(lease.get(), "TRUNCATE scim_store.identity_links, "
+                                            "scim_store.saml_identity_links CASCADE") == "23000");
+    }
+    CHECK(scalar(fx.pool, "SELECT count(*) FROM scim_store.identity_links") == "1");
+    CHECK(scalar(fx.pool, "SELECT count(*) FROM scim_store.saml_identity_links") == "1");
+    CHECK(scalar(fx.pool, "SELECT count(*) FROM account_person_store.link_change_history") ==
+          before_history);
+    CHECK(fx.root("oidc:https://idp#s1").version == oidc_before.version);
+    CHECK(fx.root("saml:urn:idp:x#t@example.com").version == saml_before.version);
+    // The history has no 'truncate' op to write.
+    CHECK(scalar(fx.pool, "SELECT count(*) FROM pg_catalog.pg_constraint WHERE conrelid = "
+                          "'account_person_store.link_change_history'::regclass AND "
+                          "pg_get_constraintdef(oid) LIKE '%truncate%'") == "0");
+}
+
+// The adversarial review's order (CODEX-01): a REPEATABLE READ transaction takes its snapshot, a
+// first link commits after it, and the transaction then truncates. An AFTER TRUNCATE bump would
+// update only the version rows its snapshot sees, so the new link would go with no version and no
+// history row. The refusal means the link stays and its history row stands.
+TEST_CASE("account_person: a TRUNCATE under an older REPEATABLE READ snapshot is refused",
+          "[account_person][pg]") {
+    YUZU_REQUIRE_PG_DB(db);
+    Fx fx(db.dsn());
+    const std::string a = fx.scim_id("rr-a");
+    auto old_snapshot = fx.pool.acquire();
+    REQUIRE(old_snapshot);
+    const auto run = [&](const char* sql) {
+        auto r = pg::exec_params(old_snapshot.get(), sql, std::vector<std::string>{});
+        INFO(sql << " -> " << PQerrorMessage(old_snapshot.get()));
+        REQUIRE(r.ok());
+    };
+    run("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    run("SELECT count(*) FROM account_person_store.principal_version"); // takes the snapshot
+    REQUIRE(fx.scim.upsert_link("https://idp", "late", a));             // commits after it
+    CHECK(failure_sqlstate(old_snapshot.get(), "TRUNCATE scim_store.identity_links") == "23000");
+    run("ROLLBACK");
+    old_snapshot = {};
+    CHECK(fx.root("oidc:https://idp#late").person_id == scim_person_id(a));
+    CHECK(history_of(fx.pool, "oidc:https://idp#late") == "insert:-" + std::string(">") + a);
 }
 
 TEST_CASE("account_person: a link already present when the store first opens is in the history",
@@ -917,10 +959,10 @@ TEST_CASE("account_person: the boot check refuses a link trigger that is not ENA
     }
     SECTION("ENABLE REPLICA TRIGGER") {
         exec(pool, "ALTER TABLE scim_store.saml_identity_links "
-                   "ENABLE REPLICA TRIGGER account_person_link_truncate");
+                   "ENABLE REPLICA TRIGGER account_person_link_no_truncate");
         AccountPersonStore s(pool, &audit);
         CHECK_FALSE(s.is_open());
-        CHECK(s.open_error().find("saml_identity_links account_person_link_truncate") !=
+        CHECK(s.open_error().find("saml_identity_links account_person_link_no_truncate") !=
               std::string::npos);
     }
     SECTION("plain ENABLE TRIGGER (origin only)") {
@@ -948,7 +990,7 @@ TEST_CASE("account_person: the boot check refuses a link trigger that is not ENA
         CHECK(s.open_error().find("mapping_version_seq") != std::string::npos);
     }
     SECTION("a trigger function missing") {
-        exec(pool, "ALTER FUNCTION account_person_store.bump_truncated_links() RENAME TO gone_fn");
+        exec(pool, "ALTER FUNCTION account_person_store.refuse_link_truncate() RENAME TO gone_fn");
         AccountPersonStore s(pool, &audit);
         CHECK_FALSE(s.is_open());
     }
@@ -1103,22 +1145,6 @@ BEGIN
   RETURN NULL;
 END $fn$;)SQL";
 
-constexpr const char* kOldTruncateTrigger = R"SQL(
-CREATE OR REPLACE FUNCTION account_person_store.bump_truncated_links() RETURNS trigger
-LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $fn$
-DECLARE v bigint;
-BEGIN
-  v := nextval('account_person_store.mapping_version_seq');
-  WITH bumped AS (
-    UPDATE account_person_store.principal_version SET link_version = v, link_changed_at = now()
-     WHERE link_version > 0 AND principal LIKE
-       (CASE WHEN TG_TABLE_NAME = 'identity_links' THEN 'oidc:%' ELSE 'saml:%' END)
-    RETURNING principal)
-  INSERT INTO account_person_store.link_change_history (principal, op, version)
-    SELECT principal, 'truncate', v FROM bumped ORDER BY principal;
-  RETURN NULL;
-END $fn$;)SQL";
-
 struct RaceResult {
     std::int64_t other_writer_version{0}; ///< the version the lock holder committed
     std::int64_t effective_after{0};      ///< the principal's effective version once both finished
@@ -1204,37 +1230,6 @@ TEST_CASE("account_person: a link write that waits for the row lock draws its ve
     const auto old = race_with_lock_holder(fx, principal, [&] {
         return static_cast<bool>(fx.scim.upsert_link("i", "j", c));
     });
-    REQUIRE(old.link_write_ok);
-    CHECK(old.effective_after == old.other_writer_version);
-}
-
-TEST_CASE("account_person: a TRUNCATE of the link table draws each version under that row's lock",
-          "[account_person][pg]") {
-    YUZU_REQUIRE_PG_DB(db);
-    Fx fx(db.dsn());
-    const std::string a = fx.scim_id("trunc-a");
-    const std::string principal = "oidc:i#j";
-    REQUIRE(fx.scim.upsert_link("i", "j", a));
-
-    const auto truncate = [&] {
-        auto lease = fx.pool.acquire();
-        if (!lease)
-            return false;
-        return pg::exec_params(lease.get(), "TRUNCATE scim_store.identity_links",
-                               std::vector<std::string>{})
-            .ok();
-    };
-    const auto r = race_with_lock_holder(fx, principal, truncate);
-    REQUIRE(r.link_write_ok);
-    CHECK(r.effective_after > r.other_writer_version);
-    CHECK(history_of(fx.pool, principal) == "insert:->" + a + ";truncate:->-");
-    CHECK(std::stoll(history_version_of(fx.pool, principal, "1")) == r.effective_after);
-
-    // Control: the pre-fix statement trigger drew one number before the UPDATE waited.
-    exec(fx.pool, kOldTruncateTrigger);
-    const std::string b = fx.scim_id("trunc-b");
-    REQUIRE(fx.scim.upsert_link("i", "j", b));
-    const auto old = race_with_lock_holder(fx, principal, truncate);
     REQUIRE(old.link_write_ok);
     CHECK(old.effective_after == old.other_writer_version);
 }
@@ -1440,27 +1435,6 @@ TEST_CASE("account_person: SAML links version, record history and survive a re-l
                           "principal LIKE 'oidc:%'") == "0");
 }
 
-TEST_CASE("account_person: a SAML TRUNCATE writes one history row per SAML principal only",
-          "[account_person][pg]") {
-    YUZU_REQUIRE_PG_DB(db);
-    Fx fx(db.dsn());
-    const std::string a = fx.scim_id("st-a");
-    REQUIRE(fx.scim.upsert_saml_link("urn:idp:x", "one@example.com", a));
-    REQUIRE(fx.scim.upsert_saml_link("urn:idp:x", "two@example.com", a));
-    REQUIRE(fx.scim.upsert_link("https://idp", "o1", a));
-    exec(fx.pool, "TRUNCATE scim_store.saml_identity_links");
-    CHECK(scalar(fx.pool, "SELECT count(*) FROM account_person_store.link_change_history "
-                          "WHERE op = 'truncate'") == "2");
-    CHECK(scalar(fx.pool, "SELECT count(*) FROM account_person_store.link_change_history "
-                          "WHERE op = 'truncate' AND principal NOT LIKE 'saml:%'") == "0");
-    CHECK(scalar(fx.pool, "SELECT count(DISTINCT version) FROM "
-                          "account_person_store.link_change_history WHERE op = 'truncate'") == "2");
-    CHECK(history_of(fx.pool, "saml:urn:idp:x#one@example.com") ==
-          "insert:-" + std::string(">") + a + ";truncate:->-");
-    CHECK(history_of(fx.pool, "oidc:https://idp#o1") == "insert:-" + std::string(">") + a);
-    CHECK(fx.root("saml:urn:idp:x#one@example.com").kind == HumanRootKind::kUnmapped);
-}
-
 TEST_CASE("account_person: a SAML link present when the store first opens is in the history",
           "[account_person][pg]") {
     YUZU_REQUIRE_PG_DB(db);
@@ -1501,6 +1475,8 @@ TEST_CASE("account_person: a replica-role session still fires the link triggers"
             "('https://idp', 'rep', $1, 1)",
             std::vector<std::string>{a});
         REQUIRE(ins.ok());
+        // The TRUNCATE refusal is ENABLE ALWAYS too: a replica session cannot skip it.
+        CHECK(failure_sqlstate(lease.get(), "TRUNCATE scim_store.identity_links") == "23000");
         // The lease goes back to the pool: reset the role so no other test sees a replica session.
         auto reset = pg::exec_params(lease.get(), "SET session_replication_role = origin",
                                      std::vector<std::string>{});
