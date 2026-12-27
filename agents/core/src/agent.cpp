@@ -72,6 +72,7 @@ __declspec(allocate(".CRT$XCB"))
 #include "sync_source_device_ci.hpp"          // ADR-0016 device-CI inventory source
 #include "sync_source_software_licensing.hpp" // SLE (ADR-3018) software_licensing source
 #include "sync_source_app_usage.hpp"          // Wave 7 PR7.2 app_usage (last_used) source
+#include "sync_source_protection.hpp"         // ADR-0016 protection (antivirus + disk encryption) source
 #include "dex_event.hpp" // SignalObservation -> GuaranteedStateEvent mapping (proto-aware)
 #include "dex_linux_proc.hpp" // A4 Linux heartbeat perf reads (parse_proc_stat / parse_commit_pct)
 #include "dex_perf_breach.hpp" // A4: heartbeat device-utilization tags (perf counter reads)
@@ -2949,6 +2950,9 @@ public:
                     // Wave 7 PR7.2: the app_usage source's backing plugin (last-used
                     // state, read-only over Echo's usage_daily fold).
                     const YuzuPluginDescriptor* app_usage_descriptor = nullptr;
+                    // The protection source's backing plugins (antivirus products and status,
+                    // bitlocker state). Either may be absent: its sections then read not loaded.
+                    ProtectionPlugins protection_plugins;
                     for (const auto& handle : plugins_) {
                         const std::string_view pname{handle.descriptor()->name};
                         // The loader rejects duplicate names at scan (kDuplicateNameReason),
@@ -2973,6 +2977,10 @@ public:
                             license_descriptor = handle.descriptor();
                         else if (pname == "app_usage")
                             app_usage_descriptor = handle.descriptor();
+                        else if (pname == "antivirus")
+                            protection_plugins.antivirus = handle.descriptor();
+                        else if (pname == "bitlocker")
+                            protection_plugins.bitlocker = handle.descriptor();
                     }
                     if (cfg_.inventory_disable) {
                         // Deploy-time opt-out (ADR-0016 / works-council co-determination
@@ -2981,7 +2989,7 @@ public:
                         spdlog::info("Daily-sync disabled (--inventory-disable / "
                                      "YUZU_AGENT_INVENTORY_DISABLE) — no inventory collected or "
                                      "pushed (sources: installed_software, app_perf, device_ci, "
-                                     "software_licensing, app_usage)");
+                                     "software_licensing, app_usage, protection)");
                     } else {
                     sync_stop_.store(false, std::memory_order_release);
                     auto sync_stub = pb::AgentService::NewStub(channel);
@@ -2989,7 +2997,7 @@ public:
                                                 devid_descriptor, osinfo_descriptor,
                                                 netcfg_descriptor, diskact_descriptor,
                                                 san_descriptor, license_descriptor,
-                                                app_usage_descriptor,
+                                                app_usage_descriptor, protection_plugins,
                                                 sync_stub = std::move(sync_stub)]() {
                         auto should_stop = [this]() {
                             return stop_requested_.load(std::memory_order_acquire) ||
@@ -3115,6 +3123,11 @@ public:
                         // a fast, local SQLite read, not the slow collector the reorder below
                         // exists to deprioritize.
                         scheduler.add_source(make_app_usage_source(app_usage_descriptor));
+                        // Endpoint protection and disk encryption state: the antivirus and
+                        // bitlocker plugins' schema answers, read on the shared collector workers
+                        // and gated by the same fleet switches as the plugins themselves.
+                        scheduler.add_source(make_protection_source(
+                            protection_plugins, collector_workers_, collector_enabled_));
                         // Registers LAST (round-3 item 4 / sync-speed fix): SyncScheduler's
                         // per-forced-source immediate-RPC pass (tick()) processes forced
                         // indices in ascending registration order, so when the header's
@@ -3159,8 +3172,9 @@ public:
                             std::lock_guard<std::mutex> lk(sync_sched_mu_);
                             sync_scheduler_ = scheduler_ptr;
                         }
-                        spdlog::info("Daily-sync thread started (sources=5: installed_software, "
-                                     "app_perf, device_ci, software_licensing, app_usage)");
+                        spdlog::info("Daily-sync thread started (sources=6: installed_software, "
+                                     "app_perf, device_ci, software_licensing, app_usage, "
+                                     "protection)");
                         while (!should_stop()) {
                             auto now_secs = std::chrono::duration_cast<std::chrono::seconds>(
                                                 std::chrono::system_clock::now().time_since_epoch())

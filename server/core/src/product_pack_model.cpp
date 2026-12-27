@@ -63,18 +63,44 @@ int product_pack_error_status(const std::string& err) {
     return 400;
 }
 
+std::string_view product_pack_compensation_suffix(std::string_view err) {
+    // The exact form compensate_and_fail appends: " (compensated <digits>/<digits> item(s))".
+    constexpr std::string_view kHead = " (compensated ";
+    constexpr std::string_view kTail = " item(s))";
+    if (!err.ends_with(kTail))
+        return {};
+    const auto head = err.rfind(kHead);
+    if (head == std::string_view::npos)
+        return {};
+    const auto counts =
+        err.substr(head + kHead.size(), err.size() - kTail.size() - head - kHead.size());
+    const auto slash = counts.find('/');
+    const auto digits = [](std::string_view s) {
+        return !s.empty() && s.find_first_not_of("0123456789") == std::string_view::npos;
+    };
+    if (slash == std::string_view::npos || !digits(counts.substr(0, slash)) ||
+        !digits(counts.substr(slash + 1)))
+        return {};
+    return err.substr(head);
+}
+
+std::string product_pack_db_error_text(const char* op, const std::string& err) {
+    spdlog::error("{}: {}", op, err);
+    // The undo count carries no database text, and it is the only sign in the answer and the
+    // audit row that a stored item was left behind (#3481, #10614).
+    return "service unavailable" + std::string(product_pack_compensation_suffix(err));
+}
+
 // Mirrors rest_api_v1.cpp's sw_deploy_client_message/device_token_client_message:
 // a kProductPackDbErrorPrefix error carries a raw PQerrorMessage() fragment
 // (connection string detail, occasionally host:port) that is internal
 // implementation detail, not caller-actionable feedback. Logs the real error
-// server-side and returns a generic constant instead. A not_found/validation
-// error (never carries the prefix) is safe to echo verbatim — it's
+// server-side and returns "service unavailable" (plus the undo count, if any) instead. A
+// not_found/validation error (never carries the prefix) is safe to echo verbatim — it's
 // operator-authored request feedback, not database internals.
 std::string product_pack_client_message(const char* op, const std::string& err) {
-    if (err.starts_with(yuzu::server::kProductPackDbErrorPrefix)) {
-        spdlog::error("{}: {}", op, err);
-        return "service unavailable";
-    }
+    if (err.starts_with(yuzu::server::kProductPackDbErrorPrefix))
+        return product_pack_db_error_text(op, err);
     // The authz prefixes only select the status; the message the caller sees is the reason.
     for (const std::string_view prefix :
          {kProductPackAuthzDeniedPrefix, kProductPackAuthzUnavailablePrefix,
