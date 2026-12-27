@@ -830,7 +830,7 @@ def baseline_writer_problems(src):
             elif depth != 1:
                 out.append(f"BaselineStore::{name} calls notify_baseline_mutation() inside a branch: it must fire on "
                            f"every committed {name} (bw)")
-    for name in ("create_baseline_atomic", "update_baseline", "delete_baseline"):
+    for name in ("create_baseline_atomic", "update_baseline_atomic", "update_baseline", "delete_baseline"):
         if name not in writers:
             out.append(f"BaselineStore::{name} no longer writes baseline_store.baselines where expected (bw)")
     return out
