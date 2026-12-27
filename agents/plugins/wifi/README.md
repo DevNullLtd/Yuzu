@@ -128,7 +128,7 @@ Rows are pipe-delimited. `list_networks` emits zero or more `wifi|...` rows, or 
 
 | Status | Completeness | Provenance | When |
 |---|---|---|---|
-| `UNDECLARED` (default) | UNKNOWN | (empty) | Windows `list_networks` when every interface answered (its rows, or the `No wireless interfaces found` row for a host with none), Windows `connected` when its read completed without a failure (connected rows, `Not connected` or `No wireless interface`), macOS `connected`, and every Linux or macOS result that completed without a degrade. The plugin sets no status on these paths. |
+| `UNDECLARED` (default) | UNKNOWN | (empty) | Windows `list_networks` when every interface answered (its rows, or the `No wireless interfaces found` row for a host with none), Windows `connected` when its read completed without a failure (connected rows with a channel, `Not connected` or `No wireless interface`), macOS `connected` except a connected row with no channel, and every Linux or macOS result that completed without a degrade. The plugin sets no status on these paths. |
 | `OK` | FULL | `wifi:nm_dbus_fallthrough` | Linux, both actions: the NetworkManager D-Bus rung did not answer and the action fell through to nmcli. This is provenance, not a failure, because the next rung answers in full. |
 | `CONSTRAINED` | PARTIAL | `wifi:action_budget_exhausted` | Linux, both actions: the 45 second budget was spent before a rung could start (`list_networks` with a status row; `connected` with a `connected\|unknown` row) |
 | `CONSTRAINED` | PARTIAL | `wifi:macos_scan_requires_location_services` | macOS `list_networks`: neither `airport` nor `system_profiler` produced rows |
