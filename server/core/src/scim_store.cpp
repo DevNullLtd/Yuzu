@@ -474,21 +474,33 @@ ScimStore::get_by_username_checked(const std::string& username) const {
     return std::optional<ScimResource>{read_resource(res.get(), 0)};
 }
 
-std::optional<ScimResource> ScimStore::find_by_external_id(const std::string& external_id) const {
-    if (!open_ || external_id.empty())
-        return std::nullopt;
+std::optional<std::optional<ScimResource>>
+ScimStore::find_by_external_id_checked(const std::string& external_id) const {
+    if (external_id.empty())
+        return std::optional<ScimResource>{}; // nothing asked for: a definitive non-match
+    if (!open_)
+        return std::nullopt; // a closed store cannot answer
 
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease)
-        return std::nullopt;
+        return std::nullopt; // lease timeout: store error, not "no holder"
 
     std::string sql = std::string("SELECT ") + kResourceCols +
                       " FROM scim_store.scim_resources WHERE external_id = $1 LIMIT 1";
     pg::PgResult res =
         pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{external_id});
-    if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0)
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::nullopt; // query failed: store error, not "no holder"
+    if (PQntuples(res.get()) == 0)
+        return std::optional<ScimResource>{}; // store answered: no resource holds it
+    return std::optional<ScimResource>{read_resource(res.get(), 0)};
+}
+
+std::optional<ScimResource> ScimStore::find_by_external_id(const std::string& external_id) const {
+    if (external_id.empty())
         return std::nullopt;
-    return read_resource(res.get(), 0);
+    auto checked = find_by_external_id_checked(external_id);
+    return checked.has_value() ? std::move(*checked) : std::nullopt;
 }
 
 std::optional<ScimResource>

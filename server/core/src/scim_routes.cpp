@@ -2856,8 +2856,25 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             // request that is going to be refused, so answer that 409 first (only the sweep
             // below runs, on an account that is down). The check after `create_resource` stays:
             // it decides the same case when the holder appears between the two reads.
+            //
+            // The read is checked: a store fault is not "no holder". Answering as if nothing
+            // holds the externalId would run the revive's credential revoke and reactivation for
+            // a request that may be refused, so a fault answers a retryable 503 first, with
+            // nothing revoked, reactivated or undone.
+            std::optional<ScimResource> colliding_holder;
             if (!input.external_id.empty()) {
-                if (auto colliding = scim_store->find_by_external_id(input.external_id);
+                const auto holder = scim_store->find_by_external_id_checked(input.external_id);
+                if (!holder.has_value()) {
+                    respond_store_read_unavailable(
+                        auth_mgr, audit_store, req, res, "externalId check (create, revive)",
+                        "scim.user.provisioned", input.user_name, "User");
+                    record_request(auth_mgr, "create", 503);
+                    return;
+                }
+                colliding_holder = *holder;
+            }
+            if (!input.external_id.empty()) {
+                if (const auto& colliding = colliding_holder;
                     colliding.has_value() && colliding->username != input.user_name) {
                     // This userName had no mapping at the check above and its account may still
                     // be ACTIVE: a revive whose undo was refused, or the generic mapping-write
@@ -3188,8 +3205,21 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             // holds the externalId. Same M-ORPHAN rollback rule as the 500
             // branch just below applies here too — this IS a genuine create
             // failure, just a distinguishable one.
+            //
+            // The read is checked. A fault is not "no holder": the 409 below is final for the
+            // IdP and the generic 500 is not, so a fault takes the generic undo rule and answers
+            // a retryable 503 instead of a final-looking error for a state not read.
+            bool external_id_read_failed = false;
+            std::optional<ScimResource> colliding_holder;
             if (!input.external_id.empty()) {
-                if (auto colliding = scim_store->find_by_external_id(input.external_id);
+                const auto holder = scim_store->find_by_external_id_checked(input.external_id);
+                if (holder.has_value())
+                    colliding_holder = *holder;
+                else
+                    external_id_read_failed = true;
+            }
+            if (!input.external_id.empty()) {
+                if (const auto& colliding = colliding_holder;
                     colliding.has_value() && colliding->username != input.user_name) {
                     // A fresh create undoes the account it made. A REVIVE undoes the
                     // reactivation too: the answer is a 409 the IdP cannot act on until the
@@ -3273,6 +3303,24 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                 !created_auth_row_this_call ||
                 compensate_created_account(auth_mgr, audit_store, analytics_store, req,
                                            input.user_name, "create_resource_failed");
+            if (external_id_read_failed && undone) {
+                // The failed mapping write and an unreadable externalId holder: the cause is
+                // unknown and the retry reads it. Retryable, and the undo above has run (or a
+                // revive is left active by design, as in the 500 below).
+                spdlog::error("ScimRoutes: externalId check (create) - SCIM store unavailable "
+                              "reading the holder of '{}'; answering 503, not a 500",
+                              ::yuzu::log_token(input.external_id));
+                bump_guard_store_unavailable(auth_mgr, kScimGuardResource);
+                send_scim_unavailable(res, "temporarily unable to read the SCIM store (store "
+                                           "unavailable); retry");
+                audit(auth_mgr, audit_store, req, "scim.user.provisioned", "failure",
+                      input.user_name,
+                      !created_auth_row_this_call
+                          ? "store_unavailable: externalId check; revived account left active"
+                          : "store_unavailable: externalId check");
+                record_request(auth_mgr, "create", 503);
+                return;
+            }
             send_scim_error(res, 500, "failed to create the SCIM resource mapping");
             audit(auth_mgr, audit_store, req, "scim.user.provisioned", "failure",
                  input.user_name,

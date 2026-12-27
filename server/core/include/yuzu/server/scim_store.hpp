@@ -238,8 +238,16 @@ public:
     get_by_username_checked(const std::string& username) const;
 
     /// Empty `external_id` always returns `nullopt` (an empty externalId is
-    /// not a meaningful lookup key).
+    /// not a meaningful lookup key). Collapses a store fault into `nullopt` too: a caller whose
+    /// answer would be wrong on a fault uses `find_by_external_id_checked`.
     std::optional<ScimResource> find_by_external_id(const std::string& external_id) const;
+
+    /// Tri-state variant of `find_by_external_id`, mirroring `get_by_username_checked`: outer
+    /// `nullopt` = the store could not answer (closed, no connection in time, a failed
+    /// statement); present-empty = the store answered and no resource holds the externalId (an
+    /// empty `external_id` is that answer too); present-value = the holder (active or not).
+    std::optional<std::optional<ScimResource>>
+    find_by_external_id_checked(const std::string& external_id) const;
 
     /// ADR-2001 §2 mis-link guard (codex-sol plan-review BLOCK): forms a
     /// result ONLY when exactly one ACTIVE resource matches `external_id`.
