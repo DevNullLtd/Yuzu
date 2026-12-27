@@ -17,7 +17,7 @@ The `echo` plugin was named `tar` before 2026-10 (`tar.dll`, `tar.so`, `tar.dyli
 | `agent_logging` | ✅ ✅ ✅ | Remote agent log access — retrieve log tail, list key agent files | [README](../../agents/plugins/agent_logging/README.md) |
 | `antivirus` | ✅ ✅ ✅ | Antivirus product detection, status, and Defender exclusions | [README](../../agents/plugins/antivirus/README.md) |
 | `app_control` | ✅ ⛔ ⛔ | Read-only WDAC and AppLocker application-control policy posture as configured (Windows-only) | [README](../../agents/plugins/app_control/README.md) |
-| `app_usage` | ✅ 🟡 ✅ | Read-only machine-scope app usage inventory derived from Echo's usage fold (no pid, command line, or user names in output) | [README](../../agents/plugins/app_usage/README.md) |
+| `app_usage` | ✅ 🟡 ✅ | Machine-scope app usage derived from Echo's usage fold (no pid, command line, or user names in output), and per-user foreground time on Windows once switched on | [README](../../agents/plugins/app_usage/README.md) |
 | `asset_tags` | ✅ ✅ ✅ | Structured asset tag awareness — syncs server-assigned tags locally and detects changes | [README](../../agents/plugins/asset_tags/README.md) |
 | `autoruns` | ✅ ✅ ✅ | Enumerates persistence sources (what starts automatically) across Windows, Linux and macOS | [README](../../agents/plugins/autoruns/README.md) |
 | `bitlocker` | ✅ ✅ ✅ | Disk encryption status — BitLocker, LUKS, FileVault | [README](../../agents/plugins/bitlocker/README.md) |
@@ -27,7 +27,7 @@ The `echo` plugin was named `tar` before 2026-10 (`tar.dll`, `tar.so`, `tar.dyli
 | `chargen` | ✅ ✅ ✅ | RFC 864 character generator — streams rotating ASCII lines | [README](../../agents/plugins/chargen/README.md) |
 | `components` | ✅ ✅ ✅ | Installed software components found in application trees (Java archives, native libraries, Python distributions, Node packages) | [README](../../agents/plugins/components/README.md) |
 | `content_dist` | ✅ ✅ ✅ | Content staging — download, verify, execute, and manage staged files (no shell-out) | [README](../../agents/plugins/content_dist/README.md) |
-| `device_identity` | ✅ ✅ ✅ | Reports device hostname, domain membership, and AD organizational unit | [README](../../agents/plugins/device_identity/README.md) |
+| `device_identity` | ✅ ✅ ✅ | Reports device hostname, domain membership, AD organizational unit and directory site | [README](../../agents/plugins/device_identity/README.md) |
 | `diagnostics` | ✅ ✅ ✅ | Agent diagnostics — log level, certificates, connection info | [README](../../agents/plugins/diagnostics/README.md) |
 | `discovery` | ✅ ✅ 🟡 | Network device discovery — ARP scan and ping sweep | [README](../../agents/plugins/discovery/README.md) |
 | `disk_actions` | ✅ 🟡 ✅ | Reports physical drive health and the mapping between drives and the logical volumes they back | [README](../../agents/plugins/disk_actions/README.md) |

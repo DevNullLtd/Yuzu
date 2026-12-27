@@ -810,6 +810,21 @@ TEST_CASE("overlay_backing: a layer on a network mount wins over an earlier one 
     CHECK(backing("rw,lowerdir=/s/a:/plain", stacked) == OverlayBacking::unjudged);
 }
 
+TEST_CASE("overlay_backing: a layer under a covered network mount point is network", "[network_fstype][overlay]") {
+    OverlayCase c = overlay_case("rw,lowerdir=/mnt/n/lower,upperdir=/u,workdir=/w",
+                                 "30 22 8:1 / /mnt/n rw - ext4 /dev/sda1 rw\n");
+    CHECK(overlay_backing(*c.overlay, c.table) == OverlayBacking::local); // nothing covered: the entry decides
+    c.table.covered_network = {"/mnt/n"};
+    CHECK(overlay_backing(*c.overlay, c.table) == OverlayBacking::network);
+
+    // the same point reached through the overlay that backs this one
+    OverlayCase through = overlay_case("rw,lowerdir=/s/lower,upperdir=/u,workdir=/w",
+                                       "50 22 0:40 / /s rw - overlay overlay rw,lowerdir=/mnt/n/x\n");
+    CHECK(overlay_backing(*through.overlay, through.table) == OverlayBacking::local);
+    through.table.covered_network = {"/mnt/n"};
+    CHECK(overlay_backing(*through.overlay, through.table) == OverlayBacking::network);
+}
+
 TEST_CASE("overlay_backing: an escaped layer is decoded before it is compared", "[network_fstype][overlay]") {
     const std::string nfs = "30 22 0:25 / /mnt/my\\040share rw - nfs4 srv:/e rw\n";
     CHECK(backing("rw,lowerdir=/mnt/my\\040share/lower,upperdir=/u,workdir=/w", nfs) == OverlayBacking::network);

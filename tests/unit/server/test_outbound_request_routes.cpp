@@ -271,10 +271,12 @@ TEST_CASE("submit_refusal_of: every error has a fixed answer and the hints are t
     CHECK(submit_refusal_of(RequestError::ConnectionPaused).status == 409);
     CHECK(submit_refusal_of(RequestError::DefinitionNotAllowed).status == 409);
     for (const auto e :
-         {RequestError::BadSubmitter, RequestError::BadCallerKey, RequestError::BadTtl,
-          RequestError::UnknownDefinition, RequestError::UnknownConnection,
+         {RequestError::BadSubmitter, RequestError::BadCallerKey, RequestError::BadOrderingKey,
+          RequestError::BadTtl, RequestError::UnknownDefinition, RequestError::UnknownConnection,
           RequestError::BadVariables, RequestError::BodyTooLarge})
         CHECK(submit_refusal_of(e).status == 400);
+    CHECK(submit_refusal_of(RequestError::BadOrderingKey).caller_fault);
+    CHECK(submit_refusal_of(RequestError::BadOrderingKey).retry_after_seconds == 0);
 }
 
 TEST_CASE("neutral_outcome_reason: the three credential reasons become one, others stay",
@@ -482,7 +484,19 @@ TEST_CASE("parse_submit_body: the happy path", "[outbound_request_routes][parser
     CHECK(body->definition_id == "create_record");
     CHECK(body->variables.at("title") == "hello");
     CHECK(body->caller_key == "key-1");
+    CHECK_FALSE(body->ordering_key.has_value());
     CHECK(body->ttl_seconds == 600);
+
+    auto ordered = valid_body();
+    ordered["ordering_key"] = "record:42";
+    const auto o = parse_submit_body(ordered.dump());
+    REQUIRE(o.has_value());
+    CHECK(o->ordering_key == "record:42");
+    // The charset and the length are the service's to judge, not the parser's.
+    ordered["ordering_key"] = "not a valid key";
+    const auto odd = parse_submit_body(ordered.dump());
+    REQUIRE(odd.has_value());
+    CHECK(odd->ordering_key == "not a valid key");
 
     auto minimal = valid_body();
     minimal.erase("caller_key");
@@ -531,6 +545,9 @@ TEST_CASE("parse_submit_body: every shape fault is refused with fixed text",
         with("variables", json{{"title", nullptr}}),
         with("variables", json{{"title", json::object()}}),
         with("caller_key", 5),
+        with("ordering_key", 5),
+        with("ordering_key", json::array()),
+        with("ordering_key", nullptr),
         with("ttl_seconds", "600"),
         with("ttl_seconds", 1.5),
         // A raw NUL and an escaped NUL.
@@ -547,6 +564,42 @@ TEST_CASE("parse_submit_body: every shape fault is refused with fixed text",
         // The text names a field at most, never a value.
         CHECK_FALSE(has(std::string{r.error().message}, "hello"));
     }
+}
+
+TEST_CASE("parse_submit_body: an ordering key that is not a string answers bad_ordering_key, "
+          "any other fault bad_body",
+          "[outbound_request_routes][parser][outbound_ordering]") {
+    auto b = valid_body();
+    b["ordering_key"] = 5;
+    const auto bad_key = parse_submit_body(b.dump());
+    REQUIRE_FALSE(bad_key.has_value());
+    CHECK(bad_key.error().reason == "bad_ordering_key");
+    CHECK(bad_key.error().message == "ordering_key must be a string");
+    b = valid_body();
+    b["extra"] = 1;
+    const auto other = parse_submit_body(b.dump());
+    REQUIRE_FALSE(other.has_value());
+    CHECK(other.error().reason == "bad_body");
+}
+
+TEST_CASE("parse_submit_body: an ordering key without a caller key answers "
+          "ordering_key_needs_caller_key",
+          "[outbound_request_routes][parser][outbound_ordering]") {
+    auto b = valid_body();
+    b["ordering_key"] = "record:42";
+    b.erase("caller_key");
+    const auto refused = parse_submit_body(b.dump());
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().reason == "ordering_key_needs_caller_key");
+    // The text names the field, never the key's value.
+    CHECK_FALSE(has(std::string{refused.error().message}, "record:42"));
+    // With a caller key, or with neither key, the body is read.
+    b["caller_key"] = "key-1";
+    CHECK(parse_submit_body(b.dump()).has_value());
+    b.erase("ordering_key");
+    CHECK(parse_submit_body(b.dump()).has_value());
+    b.erase("caller_key");
+    CHECK(parse_submit_body(b.dump()).has_value());
 }
 
 TEST_CASE("parse_submit_body: a duplicate key is refused at any depth",
@@ -675,6 +728,61 @@ TEST_CASE("submit: without a key, a lifetime or a token id none is passed",
     CHECK_FALSE(h.submitted[0].token_id.has_value());
 }
 
+TEST_CASE("submit: an ordering key reaches the service; none is passed when none is given",
+          "[outbound_request_routes][submit][outbound_ordering]") {
+    Harness h;
+    h.start();
+    auto b = valid_body();
+    b["ordering_key"] = "record:42";
+    REQUIRE(h.post(b.dump())->status == 202);
+    REQUIRE(h.post(valid_body().dump())->status == 202);
+    REQUIRE(h.submitted.size() == 2);
+    CHECK(h.submitted[0].ordering_key == "record:42");
+    CHECK_FALSE(h.submitted[1].ordering_key.has_value());
+}
+
+TEST_CASE("submit: an ordering key that is not a string is 400 bad_ordering_key, audited once, "
+          "never submitted",
+          "[outbound_request_routes][submit][outbound_ordering]") {
+    Harness h;
+    h.start();
+    auto b = valid_body();
+    b["ordering_key"] = 12345;
+    const auto res = h.post(b.dump());
+    CHECK(res->status == 400);
+    CHECK(body_of(*res)["error"]["reason"] == "bad_ordering_key");
+    CHECK(h.submitted.empty());
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "denied");
+    CHECK(has(h.audit[0].detail, "reason=bad_ordering_key"));
+    CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"bad_request\"} 1"));
+}
+
+TEST_CASE("submit: an ordering key without a caller key is 400 ordering_key_needs_caller_key, "
+          "audited once, never submitted",
+          "[outbound_request_routes][submit][outbound_ordering]") {
+    Harness h;
+    h.start();
+    auto b = valid_body();
+    b["ordering_key"] = "record:42";
+    b.erase("caller_key");
+    const auto res = h.post(b.dump());
+    CHECK(res->status == 400);
+    CHECK(body_of(*res)["error"]["reason"] == "ordering_key_needs_caller_key");
+    CHECK_FALSE(has(res->body, "record:42"));
+    CHECK(h.submitted.empty());
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "denied");
+    CHECK(has(h.audit[0].detail, "reason=ordering_key_needs_caller_key"));
+    CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"bad_request\"} 1"));
+    // The same body with a caller key is queued.
+    b["caller_key"] = "key-1";
+    CHECK(h.post(b.dump())->status == 202);
+    REQUIRE(h.submitted.size() == 1);
+    CHECK(h.submitted[0].ordering_key == "record:42");
+    CHECK(h.submitted[0].caller_key == "key-1");
+}
+
 TEST_CASE("submit: the same key and payload again is 200 with existing true",
           "[outbound_request_routes][submit]") {
     Harness h;
@@ -766,6 +874,7 @@ TEST_CASE("submit: the named statuses of the answers", "[outbound_request_routes
         {RequestError::UnknownConnection, 400},
         {RequestError::BadVariables, 400},
         {RequestError::BadCallerKey, 400},
+        {RequestError::BadOrderingKey, 400},
         {RequestError::BadTtl, 400},
         {RequestError::BodyTooLarge, 400},
         {RequestError::BadSubmitter, 400},
@@ -989,6 +1098,76 @@ TEST_CASE("get: a store fault whose columns do not read either stays a 503; othe
     CHECK(h.head_calls == 1);
 }
 
+TEST_CASE("views: has_ordering_key always, blocked_by only when the store read one, never the key",
+          "[outbound_request_routes][views][outbound_ordering]") {
+    Harness h;
+    h.start();
+    const auto path = std::string{kBase} + "/abc";
+
+    // An unkeyed request: has_ordering_key false and no blocked_by.
+    auto j = body_of(*h.call("GET", path))["data"];
+    CHECK(j["has_ordering_key"] == false);
+    CHECK_FALSE(j.contains("blocked_by"));
+
+    // A keyed request that is not held back.
+    auto r = sample_record();
+    r.ordering_key = "ORDERINGKEYMARKER";
+    r.ordering_seq = 41;
+    h.get_answer = r;
+    const auto head = h.call("GET", path);
+    j = body_of(*head)["data"];
+    CHECK(j["has_ordering_key"] == true);
+    CHECK_FALSE(j.contains("blocked_by"));
+
+    // A keyed request held back by another: the id of the blocker, and still never the key.
+    r.state = RequestState::Pending;
+    r.blocked_by = "99999999-2222-3333-4444-555555555555";
+    h.get_answer = r;
+    const auto waiting = h.call("GET", path);
+    j = body_of(*waiting)["data"];
+    CHECK(j["blocked_by"] == "99999999-2222-3333-4444-555555555555");
+    for (const auto* res : {head.get(), waiting.get()}) {
+        CHECK_FALSE(has(res->body, "ORDERINGKEYMARKER"));
+        CHECK_FALSE(has(res->body, "\"ordering_key\""));
+        CHECK_FALSE(has(res->body, "ordering_seq"));
+    }
+
+    // The list item carries neither field (the store fills blocked_by on a single read only).
+    const auto item = request_item_view(r, "records");
+    CHECK_FALSE(item.contains("has_ordering_key"));
+    CHECK_FALSE(item.contains("blocked_by"));
+}
+
+TEST_CASE("views: a dead request accepts replay, and cancel as well when it has an ordering key",
+          "[outbound_request_routes][views][outbound_ordering][replay]") {
+    using std::string_view;
+    // A keyed dead request lists the release of its key first, then the replay.
+    CHECK(accepted_actions(RequestState::Dead, true) ==
+          std::vector<string_view>{"cancel", "replay"});
+    CHECK(accepted_actions(RequestState::Dead, false) == std::vector<string_view>{"replay"});
+    CHECK(accepted_actions(RequestState::Dead) == std::vector<string_view>{"replay"});
+    // The flag changes nothing for any other state.
+    for (const auto s : {RequestState::Sending, RequestState::Delivered, RequestState::Cancelled,
+                         RequestState::Expired, RequestState::Abandoned})
+        CHECK(accepted_actions(s, true).empty());
+    CHECK(accepted_actions(RequestState::Pending, true) == std::vector<string_view>{"cancel"});
+
+    Harness h;
+    h.start();
+    auto r = sample_record();
+    r.state = RequestState::Dead;
+    r.ordering_key = "k";
+    r.ordering_seq = 1;
+    h.get_answer = r;
+    auto j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK(j["accepted_actions"] == json::array({"cancel", "replay"}));
+    r.ordering_key.reset();
+    r.ordering_seq.reset();
+    h.get_answer = r;
+    j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK(j["accepted_actions"] == json::array({"replay"}));
+}
+
 TEST_CASE("views: accepted actions follow the state, and an operator's reason is marked",
           "[outbound_request_routes][views][resolution]") {
     using std::string_view;
@@ -996,8 +1175,9 @@ TEST_CASE("views: accepted actions follow the state, and an operator's reason is
     CHECK(accepted_actions(RequestState::RetryWait) == std::vector<string_view>{"cancel"});
     CHECK(accepted_actions(RequestState::NeedsResolution) ==
           std::vector<string_view>{"delivered", "send_again", "abandon"});
-    for (const auto s : {RequestState::Sending, RequestState::Delivered, RequestState::Dead,
-                         RequestState::Cancelled, RequestState::Expired, RequestState::Abandoned})
+    CHECK(accepted_actions(RequestState::Dead) == std::vector<string_view>{"replay"});
+    for (const auto s : {RequestState::Sending, RequestState::Delivered, RequestState::Cancelled,
+                         RequestState::Expired, RequestState::Abandoned})
         CHECK(accepted_actions(s).empty());
 
     Harness h;
@@ -1011,7 +1191,7 @@ TEST_CASE("views: accepted actions follow the state, and an operator's reason is
     CHECK(j["resolved_by_operator"] == false);
 
     for (const auto* reason : {"operator_delivered", "operator_cancelled", "operator_abandoned",
-                               "operator_resend"}) {
+                               "operator_resend", "operator_replayed"}) {
         r.state = RequestState::Delivered;
         r.outcome_reason = reason;
         h.get_answer = r;

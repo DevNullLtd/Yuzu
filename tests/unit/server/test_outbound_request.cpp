@@ -11,6 +11,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstddef>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -75,6 +76,7 @@ TEST_CASE("request state: transition_allowed over every pair", "[outbound_reques
         {S::NeedsResolution, S::Pending},
         {S::NeedsResolution, S::Abandoned},
         {S::Dead, S::Pending},
+        {S::Dead, S::Cancelled},
     };
     std::size_t counted = 0;
     for (std::size_t f = 0; f < kRequestStateCount; ++f) {
@@ -88,6 +90,9 @@ TEST_CASE("request state: transition_allowed over every pair", "[outbound_reques
         }
     }
     CHECK(counted == allowed.size());
+    // A dead request is released only by a cancel (a keyed head) or replayed to pending.
+    CHECK_FALSE(transition_allowed(S::Dead, S::Delivered));
+    CHECK_FALSE(transition_allowed(S::Dead, S::Abandoned));
     // A claimed request finishes its attempt first.
     CHECK_FALSE(transition_allowed(S::Sending, S::Expired));
     // An ambiguous request is resolved by an operator, never claimed again.
@@ -114,6 +119,10 @@ TEST_CASE("request errors: every code has a distinct name and a fixed message",
     CHECK(retry_after_seconds(RequestError::Busy) == 5);
     CHECK(retry_after_seconds(RequestError::KeyConflict) == 0);
     CHECK(retry_after_seconds(RequestError::BadCallerKey) == 0);
+    CHECK(request_error_name(RequestError::BadOrderingKey) == "bad_ordering_key");
+    CHECK(request_error_message(RequestError::BadOrderingKey) ==
+          "the ordering key is not 1 to 128 characters of letters, digits and . _ : -");
+    CHECK(retry_after_seconds(RequestError::BadOrderingKey) == 0);
 }
 
 TEST_CASE("caller key syntax", "[outbound_request]") {
@@ -127,6 +136,20 @@ TEST_CASE("caller key syntax", "[outbound_request]") {
     CHECK_FALSE(valid_caller_key("new\nline"));
     CHECK_FALSE(valid_caller_key(std::string{"nul\0byte", 8}));
     CHECK_FALSE(valid_caller_key("caf\xC3\xA9"));
+}
+
+TEST_CASE("ordering key syntax: the same rule as a caller key", "[outbound_request]") {
+    CHECK(kMaxOrderingKeyBytes == 128);
+    CHECK(valid_ordering_key("a"));
+    CHECK(valid_ordering_key("record:42.v1_x-y"));
+    CHECK(valid_ordering_key(std::string(128, 'k')));
+    CHECK_FALSE(valid_ordering_key(""));
+    CHECK_FALSE(valid_ordering_key(std::string(129, 'k')));
+    CHECK_FALSE(valid_ordering_key("has space"));
+    CHECK_FALSE(valid_ordering_key("slash/"));
+    CHECK_FALSE(valid_ordering_key("new\nline"));
+    CHECK_FALSE(valid_ordering_key(std::string{"nul\0byte", 8}));
+    CHECK_FALSE(valid_ordering_key("caf\xC3\xA9"));
 }
 
 TEST_CASE("digest_fields: golden vector and length prefixes", "[outbound_request]") {
@@ -167,6 +190,29 @@ TEST_CASE("payload digest: golden vector, and every bound field changes it", "[o
     CHECK(*base != *payload_digest("example_api", 1, d, "create_record", 8, 4, vars));
     CHECK(*base != *payload_digest("example_api", 1, d, "create_record", 7, 5, vars));
     CHECK(*base != *payload_digest("example_api", 1, d, "create_record", 7, 4, vars + "x"));
+}
+
+TEST_CASE("payload digest: an ordering key is bound, an absent one changes nothing",
+          "[outbound_request]") {
+    const auto d = sequence_digest();
+    const std::string vars{"\0\0\0\5title", 9};
+    // The unkeyed value is the vector of the test above, computed before ordering keys existed
+    // and again with an independent SHA-256: appending an absent key must not move it.
+    const auto unkeyed = payload_digest("example_api", 1, d, "create_record", 7, 4, vars);
+    const auto explicit_none =
+        payload_digest("example_api", 1, d, "create_record", 7, 4, vars, std::nullopt);
+    REQUIRE(unkeyed.has_value());
+    CHECK(to_hex(*unkeyed) == "2196f9bc75839301d093e7879a11023d56ef8119b40cb826572fd79f6524966a");
+    CHECK(unkeyed == explicit_none);
+
+    const auto keyed = payload_digest("example_api", 1, d, "create_record", 7, 4, vars, "rec-1");
+    const auto other = payload_digest("example_api", 1, d, "create_record", 7, 4, vars, "rec-2");
+    REQUIRE(keyed.has_value());
+    REQUIRE(other.has_value());
+    CHECK(to_hex(*keyed) == "5372334576e4b30725687b7dc62934fce94f3f26f8f2bb850a49254804105d8b");
+    CHECK(to_hex(*other) == "ceb17a639e6e47713c8ff4e42aaaa72b7a65c02929f83639e395ec0e62ced010");
+    CHECK(*keyed != *unkeyed);
+    CHECK(*keyed != *other);
 }
 
 TEST_CASE("pack digest: the SHA-256 of the pack bytes", "[outbound_request]") {

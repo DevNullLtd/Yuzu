@@ -41,8 +41,8 @@ struct InstructionAuthority {
     bool ok{false};
     int status{403};     ///< HTTP status to answer when !ok (400 unknown, 401, 403 refused, 503)
     std::string message; ///< operator-facing refusal text when !ok
-    std::string plugin;  ///< the plugin the instruction id resolved to (when ok)
-    std::string action;  ///< the action the instruction id resolved to (when ok)
+    std::string plugin;  ///< the plugin the instruction id resolved to (when ok, or a 403 refusal)
+    std::string action;  ///< the action the instruction id resolved to (when ok, or a 403 refusal)
     /// When `status` is 403 from the dispatch dry run: its reason token (`forbidden`,
     /// `kill_switched`, ...), for the audit row. Empty otherwise.
     std::string denial_reason;

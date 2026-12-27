@@ -72,6 +72,8 @@
 #include "hardware_list_model.hpp" // HardwareCiDetail
 #include "inventory_types.hpp"    // InventoryDevicesResult
 #include "outbound_connection.hpp" // outbound::Connection / ConnectionError (store-free)
+#include "outbound_replay_preview.hpp" // outbound::ReplayPreview
+#include "outbound_connection_health.hpp" // outbound::HealthFn (pure, store-free)
 #include "outbound_resolution_service.hpp" // outbound::ResolutionService's result and argument types
 #include "outbound_submit_ticket.hpp" // outbound::OutboundRequestPorts (closures only, store-free)
 #include "quarantine_visible.hpp" // QuarantineListFn
@@ -229,8 +231,8 @@ struct ToolDeps {
     DexAppsUsageFn dex_apps_usage_fn;
 
     // Outbound connections (mcp_tools_outbound.cpp): the two reads of the connection store that
-    // REST GET /api/v1/outbound/connections[/{id}] makes. Read-only. Empty when the store is not
-    // wired.
+    // REST GET /api/v1/outbound/connections[/{id}] makes, and the health read that REST GET
+    // /api/v1/outbound/connections/health makes. Read-only. Empty when the store is not wired.
     using OutboundListFn = std::function<
         std::expected<std::vector<outbound::Connection>, outbound::ConnectionError>()>;
     using OutboundGetFn =
@@ -238,6 +240,8 @@ struct ToolDeps {
             std::int64_t id)>;
     OutboundListFn outbound_list_fn;
     OutboundGetFn outbound_get_fn;
+    using OutboundHealthFn = outbound::HealthFn;
+    OutboundHealthFn outbound_health_fn;
 
     // Outbound requests (mcp_tools_outbound.cpp, and the approval gate in mcp_server.cpp): the
     // closures of the enqueue service and the request store that REST /api/v1/outbound/requests
@@ -257,6 +261,18 @@ struct ToolDeps {
             const outbound::Actor&, const outbound::ResolveCommand&)>;
     OutboundCancelFn outbound_cancel_fn;
     OutboundResolveFn outbound_resolve_fn;
+
+    // Replay and preview of an outbound request (PR 2.4; mcp_tools_outbound.cpp): the two closures
+    // of the same ResolutionService that REST POST .../replay and GET .../preview use. The preview
+    // opens no credential and sends nothing. Unset means "not wired", as above.
+    using OutboundReplayFn =
+        std::function<outbound::ResolutionService::Result<outbound::ResolutionResult>(
+            const outbound::Actor&, const outbound::ReplayCommand&)>;
+    using OutboundPreviewFn =
+        std::function<outbound::ResolutionService::Result<outbound::ReplayPreview>(
+            const outbound::Actor&, std::string_view id)>;
+    OutboundReplayFn outbound_replay_fn;
+    OutboundPreviewFn outbound_preview_fn;
 };
 
 } // namespace yuzu::server::mcp

@@ -902,3 +902,152 @@ TEST_CASE("breaker: the metrics are described and seeded at zero", "[outbound_br
     CHECK(std::ranges::all_of(text, [](char ch) { return static_cast<unsigned char>(ch) < 0x80; }));
     CHECK(text.find("# HELP yuzu_server_outbound_circuit_connections ") != std::string::npos);
 }
+
+// ---- snapshot --------------------------------------------------------------------------------
+
+TEST_CASE("snapshot: nothing is tracked, nothing is listed", "[outbound_breaker][snapshot]") {
+    OutboundCircuitBreaker b;
+    CHECK(b.snapshot(1, t0).empty());
+    CHECK(b.snapshot(0, t0).empty());
+    CHECK(b.snapshot(-1, t0).empty());
+    // A connection that only ever succeeded or was neutral is not tracked, so it is not listed.
+    CHECK_FALSE(send(b, S::Success, t0).changed);
+    CHECK_FALSE(send(b, S::Neutral, t0).changed);
+    CHECK(b.snapshot(1, t0).empty());
+}
+
+TEST_CASE("snapshot: a table with an entry answers only for its own term",
+          "[outbound_breaker][snapshot]") {
+    OutboundCircuitBreaker b;
+    open_breaker(b);
+    REQUIRE(b.snapshot(1, t0 + 5s).size() == 1);
+    // Epoch 0 is no fence: never answered, even by a table whose own epoch is not 0.
+    CHECK(b.snapshot(0, t0 + 5s).empty());
+    CHECK(b.snapshot(-1, t0 + 5s).empty());
+    // A caller in a newer term than the table (no claim has been made under it yet) is told
+    // nothing, not the earlier term's entries; so is a caller in an older term.
+    CHECK(b.snapshot(2, t0 + 5s).empty());
+    CHECK(b.snapshot(3, t0 + 5s).empty());
+    // Once the new term has started the old term's entries are gone and its reader is refused.
+    auto a = b.admit(key(kConn, 2), t0 + 6s);
+    CHECK(a.transition.cleared);
+    CHECK(b.snapshot(2, t0 + 6s).empty());
+    CHECK(b.snapshot(1, t0 + 6s).empty());
+    send(b, S::Failure, t0 + 7s, kConn, 2);
+    CHECK(b.snapshot(2, t0 + 7s).size() == 1);
+    CHECK(b.snapshot(1, t0 + 7s).empty());
+}
+
+TEST_CASE("snapshot: one row per tracked connection, ordered by connection id",
+          "[outbound_breaker][snapshot]") {
+    OutboundCircuitBreaker b;
+    open_breaker(b, t0, 9);
+    send(b, S::Failure, t0, 3);
+    send(b, S::Failure, t0 + 1s, 3);
+    send(b, S::Failure, t0, 5);
+    // A success erases a run, so connection 4 is not listed.
+    send(b, S::Failure, t0, 4);
+    send(b, S::Success, t0 + 1s, 4);
+
+    const auto rows = b.snapshot(1, t0 + 10s);
+    REQUIRE(rows.size() == 3);
+    CHECK(rows[0].connection_id == 3);
+    CHECK(rows[0].state == CircuitState::Closed);
+    CHECK(rows[0].failures == 2);
+    CHECK(rows[0].trips == 0);
+    CHECK(rows[0].retry_in == 0s);
+    CHECK(rows[1].connection_id == 5);
+    CHECK(rows[1].state == CircuitState::Closed);
+    CHECK(rows[1].failures == 1);
+    CHECK(rows[2].connection_id == 9);
+    CHECK(rows[2].state == CircuitState::Open);
+    CHECK(rows[2].failures == 5);
+    CHECK(rows[2].trips == 1);
+}
+
+TEST_CASE("snapshot: the time left on an open breaker rounds up and is 0 once due",
+          "[outbound_breaker][snapshot]") {
+    OutboundCircuitBreaker b;
+    const auto due = open_breaker(b); // opened at t0 + 4s for 30 s
+    REQUIRE(due == t0 + 34s);
+    const auto retry_at = [&](Clock::duration at) {
+        const auto rows = b.snapshot(1, due + at);
+        REQUIRE(rows.size() == 1);
+        REQUIRE(rows[0].state == CircuitState::Open);
+        return rows[0].retry_in;
+    };
+    CHECK(retry_at(-30s) == 30s);
+    CHECK(retry_at(-29s - 500ms) == 30s);
+    CHECK(retry_at(-29s) == 29s);
+    CHECK(retry_at(-1001ms) == 2s);
+    CHECK(retry_at(-1s) == 1s);
+    CHECK(retry_at(-1ms) == 1s);
+    CHECK(retry_at(0s) == 0s);
+    CHECK(retry_at(1ms) == 0s);
+    CHECK(retry_at(90s) == 0s);
+}
+
+TEST_CASE("snapshot: a half-open breaker and a doubled open time are reported",
+          "[outbound_breaker][snapshot]") {
+    OutboundCircuitBreaker b;
+    const auto due = open_breaker(b);
+    auto trial = b.admit(key(), due);
+    REQUIRE(trial.kind == Kind::Trial);
+    auto rows = b.snapshot(1, due);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].state == CircuitState::HalfOpen);
+    CHECK(rows[0].failures == 5);
+    CHECK(rows[0].trips == 1);
+    CHECK(rows[0].retry_in == 0s);
+
+    const auto failed = trial.permit.resolve(S::Failure, due + 1s);
+    REQUIRE(failed.changed);
+    REQUIRE(failed.to == CircuitState::Open);
+    rows = b.snapshot(1, due + 1s);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].state == CircuitState::Open);
+    CHECK(rows[0].trips == 2);
+    CHECK(rows[0].retry_in == 60s);
+}
+
+TEST_CASE("snapshot: it reads and changes nothing", "[outbound_breaker][snapshot]") {
+    OutboundCircuitBreaker b;
+    const auto due = open_breaker(b);
+    send(b, S::Failure, t0, 3);
+    REQUIRE(b.tracked() == 2);
+    const auto before = b.counts();
+
+    // Reading at and after the due time grants no trial: the breaker is still Open, so the next
+    // admission is the one that grants it and reports the transition.
+    for (int i = 0; i < 3; ++i) {
+        const auto rows = b.snapshot(1, due + 5s);
+        REQUIRE(rows.size() == 2);
+        CHECK(rows[1].state == CircuitState::Open);
+    }
+    CHECK(b.tracked() == 2);
+    CHECK(b.counts().open == before.open);
+    CHECK(b.counts().half_open == before.half_open);
+
+    // A reader in another term does not start that term: the breaker's own epoch is unchanged,
+    // so its entries survive and a send of the current term still finds them.
+    CHECK(b.snapshot(7, due + 5s).empty());
+    CHECK(b.tracked() == 2);
+    const auto a = b.admit(key(), due + 5s);
+    CHECK(a.kind == Kind::Trial);
+    CHECK(a.transition.changed);
+    CHECK(a.transition.from == CircuitState::Open);
+    CHECK_FALSE(a.transition.cleared);
+}
+
+TEST_CASE("snapshot: a permit issued before the read still resolves after it",
+          "[outbound_breaker][snapshot]") {
+    OutboundCircuitBreaker b;
+    auto a = b.admit(key(), t0);
+    REQUIRE(a.kind == Kind::Closed);
+    CHECK(b.snapshot(1, t0).empty());
+    CHECK(b.snapshot(9, t0).empty());
+    CHECK_FALSE(a.permit.resolve(S::Failure, t0).changed);
+    const auto rows = b.snapshot(1, t0);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].failures == 1);
+}

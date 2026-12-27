@@ -408,6 +408,13 @@ TEST_CASE("collection settings resolve: carried component kill switches",
               with_lines(line("components") + line("components_java") +
                          line("components_node") + line("components_python")));
     }
+    SECTION("an antivirus or bitlocker kill adds exactly its own line, ascending") {
+        CHECK(text({{"antivirus", true}}) == with_lines(line("antivirus")));
+        CHECK(text({{"bitlocker", true}}) == with_lines(line("bitlocker")));
+        CHECK(text({{"antivirus", true}, {"bitlocker", true}, {"components", true}}) ==
+              with_lines(line("antivirus") + line("bitlocker") + line("components")));
+        CHECK(text({{"antivirus", false}, {"bitlocker", false}}) == base);
+    }
     SECTION("an action=native kill adds exactly the native line") {
         CHECK(text({{"components_native", true}}) ==
               with_lines(line("components_native")));
@@ -453,8 +460,8 @@ TEST_CASE("collection settings resolve: the kill fold ORs a key's entries and fa
     SECTION("nothing off: every plugin and carried key reads on") {
         const auto killed = cs::fold_kill_switches(get);
         REQUIRE(killed.has_value());
-        // 5: the distinct kKillCarried keys (components is listed twice).
-        CHECK(killed->size() == cs::kCollectionPlugins.size() + 5);
+        // 7: the distinct kKillCarried keys (components is listed twice).
+        CHECK(killed->size() == cs::kCollectionPlugins.size() + 7);
         CHECK(std::ranges::none_of(*killed, [](const auto& kv) { return kv.second; }));
     }
     SECTION("the plugin-wide switch off and sweep on: the collector key reads off") {
@@ -469,6 +476,19 @@ TEST_CASE("collection settings resolve: the kill fold ORs a key's entries and fa
         const auto killed = cs::fold_kill_switches(get);
         REQUIRE(killed.has_value());
         CHECK(killed->at("components"));
+    }
+    SECTION("the antivirus and bitlocker switches read through their plugin-wide row") {
+        off = {{"antivirus", ""}};
+        const auto killed = cs::fold_kill_switches(get);
+        REQUIRE(killed.has_value());
+        CHECK(killed->at("antivirus"));
+        CHECK_FALSE(killed->at("bitlocker"));
+    }
+    SECTION("an antivirus or bitlocker switch that cannot be read answers nothing") {
+        broken = {"antivirus", ""};
+        CHECK_FALSE(cs::fold_kill_switches(get).has_value());
+        broken = {"bitlocker", ""};
+        CHECK_FALSE(cs::fold_kill_switches(get).has_value());
     }
     SECTION("one carried key that cannot be read answers nothing") {
         broken = {"components", "native"};
