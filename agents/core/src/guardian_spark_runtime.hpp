@@ -2654,7 +2654,6 @@ private:
     [[nodiscard]] std::shared_ptr<KeyClaim>
     take_after_release_locked(IoClass freed, bool slot_freed, bool refill_takes_slot,
                               const KeyClaim* skip) noexcept;
-    /// #10874: dispatch what take_after_release_locked() returned, off-lock. Never throws.
     [[nodiscard]] static std::array<std::uint64_t, kIoClassCount>
     load_counts(const std::array<std::atomic<std::uint64_t>, kIoClassCount>& a) noexcept {
         std::array<std::uint64_t, kIoClassCount> out{};
@@ -2668,7 +2667,9 @@ private:
         if (!adm && adm.error() == IoFailure::CapacityExhausted)
             a[io_class_index(c)].fetch_add(1, std::memory_order_relaxed);
     }
+    /// #10874: dispatch what take_after_release_locked() returned, off-lock. Never throws.
     void dispatch_taken_guarded(const std::shared_ptr<KeyClaim>& c) noexcept;
+    /// #10874: the Disarm half; a throw hands the claim back to its deque. Never throws.
     void dispatch_retained_disarm_guarded(const std::shared_ptr<KeyClaim>& c) noexcept;
     /// #5168, registry_mu_ held: release `claim`'s compensation permit and, since a
     /// permit just freed, pick a parked arm to dispatch off-lock into `class_refill`

@@ -1,0 +1,1 @@
+- **Guardian heartbeat tags and fleet gauges for retained disarms and capacity refusals (#10874).** `yuzu.guardian_disarms_retained` and six `yuzu.guardian_io_{file,registry,service}_{arm,disarm}_rejected_capacity` tags, with matching `yuzu_fleet_guardian_*` gauges. Monitor-only.

@@ -1,0 +1,1 @@
+- **Spark disarms refused for lack of capacity are retried as soon as a slot frees (#10874).** A burst of rule changes larger than the per-class quota left refused disarms waiting for the periodic sweep, and new arms queued behind them expired. Spark is not enabled in production.
