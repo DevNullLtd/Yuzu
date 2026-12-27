@@ -17749,7 +17749,11 @@ struct RedriveRig {
             REQUIRE(rt->attach_rule(id(i), k.spec(i), k.rule(id(i)), true));
         b->hold_disarms.store(true);
     }
-    ~RedriveRig() { b->open_disarms(); } // a failed REQUIRE must not strand held workers
+    ~RedriveRig() {
+        // A test that failed part-way may leave a hook armed that reads its locals.
+        rt->set_disarm_post_submit_hook_for_test(nullptr);
+        b->open_disarms(); // and must not strand held workers
+    }
 
     static std::string id(int i) { return "q" + std::to_string(i); }
     std::uint64_t rejected_capacity() const {
@@ -18142,12 +18146,13 @@ TEST_CASE("#10874: releasing only a compensation permit takes a parked arm, neve
     REQUIRE(rt->attach_rule(RT::NonWaiting{}, "parked", file_spec("/parked"),
                             file_exists_rule("parked"), true));
     REQUIRE(rt->arms_parked() == 1);
+    const auto redrives_before = rt->arm_redrives(); // parking already retried it once
     rt->detach_rule("hung");
     b->hold_disarms.store(false); // the direct fallback must not block; the held three stay
     rt->set_io_executor_fail_launch_for_test(true); // the compensating disarm is refused
     gate->release();
     CHECK(
-        yuzu::test::spin_until([&] { return rt->arm_redrives() == 1; }, std::chrono::seconds(10)));
+        yuzu::test::spin_until([&] { return rt->arm_redrives() == redrives_before + 1; }, std::chrono::seconds(10)));
     CHECK(rt->disarm_redrives_on_release() == 0);
     CHECK(rt->retained_disarm_waiter_depth_for_test() == 1);
     rt->set_io_executor_fail_launch_for_test(false);
