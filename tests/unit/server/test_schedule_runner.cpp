@@ -2764,6 +2764,42 @@ TEST_CASE("ScheduleRunner: a refusal whose retire matched no row (another runner
     CHECK(h.enqueues.empty());
     CHECK(h.approvals.get(p1)->consumed_at == 0);
     CHECK(denied_details(runner_audit).empty());
+    // The tick went on past the refusal (no hold): it raised the fresh ask.
+    CHECK(h.only_pending() != p1);
+}
+
+TEST_CASE("ScheduleRunner: a refused ticket another runner queued meanwhile writes no denied row",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    const auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+    // Stands in for the other runner: the occurrence is queued under this ticket after this
+    // tick's first ledger read, i.e. the read made after the refusal retire sees it.
+    h.on_ledger_read = [&](const std::string& approval_id) {
+        if (approval_id == p1 && h.approvals.get(p1)->consumed_at != 0)
+            h.outbox_rows[id + ":1"] = p1;
+    };
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.approvals.get(p1)->consumed_by.starts_with("schedule:person-mapping-refused:"));
+    CHECK(denied_details(runner_audit).empty());
+    h.on_ledger_read = nullptr;
+    h.runner.tick(); // the queued occurrence is settled as ran; nothing is recorded
+    CHECK(denied_details(runner_audit).empty());
+    CHECK(h.enqueues.empty());
 }
 
 TEST_CASE("ScheduleRunner: a failed retire of a refused ticket holds the occurrence and writes "

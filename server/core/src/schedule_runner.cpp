@@ -485,8 +485,9 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
                 if (!settle_tickets(s, {a.id}, "person-mapping",
                                     "person-mapping-refused:" + occurrence_key(s), &retired))
                     return false;
-                // 0: another runner settled it between this tick's read and the retire (a
-                // leader handover), possibly as the ticket that ran, so this tick records nothing.
+                // 0: the ticket was settled between this tick's read and the retire (another
+                // runner at a leader handover, possibly as the ticket that ran, or the expiry
+                // sweep), so this tick records nothing.
                 if (retired == 0)
                     continue;
                 // The same handover the other way: another runner queued this ticket after this
