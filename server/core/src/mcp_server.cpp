@@ -11566,10 +11566,12 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                     const std::string args_canon = *args_canon_opt;
                     std::string canon = args_canon;
-                    // A deploy's ticket is bound to the member state the gate read (the Baseline, its
-                    // enabled member rule ids and each member's enforcement mode), so an approval
-                    // covers exactly what the approver saw; a delete and a call the gate could not
-                    // read carry the arguments alone.
+                    // A deploy's ticket is bound to the member state and content the gate read (the
+                    // Baseline, each member's id, enabled flag, mode and definition, and for a
+                    // redeploy the dropped previous members); a delete's to the Baseline it names
+                    // (lifecycle, version token and snapshot digest). An approval covers exactly
+                    // what the approver saw; a call the gate could not read carries the arguments
+                    // alone.
                     if (baseline_gate.kind == BaselineGateVerdict::Kind::Bind &&
                         !baseline_gate.canon_prefix.empty())
                         canon = baseline_gate.canon_prefix + args_canon;

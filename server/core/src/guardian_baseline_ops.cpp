@@ -474,6 +474,12 @@ precheck_baseline_lifecycle(const BaselineOpsDeps& d, BaselineLifecycleAction ac
     out.name = b->name;
     out.was_deployed = b->lifecycle == kBaselineDeployed;
     out.updated_at = b->updated_at;
+    if (action == BaselineLifecycleAction::Delete) {
+        // What a delete would remove: a twin binds an approval to it, so a Baseline that was
+        // deployed or edited since the approval no longer matches.
+        if (auto digest = sha256_hex(b->deployed_snapshot))
+            out.deployed_snapshot_sha256 = std::move(*digest);
+    }
     if (action == BaselineLifecycleAction::Deploy) {
         auto members = d.baselines->get_members_checked(baseline_id);
         if (!members)

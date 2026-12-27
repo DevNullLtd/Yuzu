@@ -1758,6 +1758,13 @@ TEST_CASE("precheck_baseline_lifecycle: the refusals of the operations, without 
                                                  acked());
     REQUIRE(del.has_value());
     CHECK(del->was_deployed);
+    // A delete reports the digest of the snapshot it would remove; a draft's is that of "".
+    CHECK(del->deployed_snapshot_sha256 == *sha256_hex("[]"));
+    const auto draft_del =
+        precheck_baseline_lifecycle(h.deps(), BaselineLifecycleAction::Delete, armed, {});
+    REQUIRE(draft_del.has_value());
+    CHECK(draft_del->deployed_snapshot_sha256 == *sha256_hex(""));
+    CHECK(ok->deployed_snapshot_sha256.empty()); // a deploy carries none
     BaselineLifecycleInput stale;
     stale.expected_updated_at = 1;
     CHECK(precheck_baseline_lifecycle(h.deps(), BaselineLifecycleAction::Deploy, armed, stale)

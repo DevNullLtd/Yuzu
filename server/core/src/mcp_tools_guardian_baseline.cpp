@@ -1152,8 +1152,32 @@ BaselineGateVerdict evaluate_baseline_lifecycle_gate(std::string_view tool, cons
     }
 
     v.kind = Verdict::Kind::Bind;
-    if (!deploy)
-        return v; // a delete is ticketed by the generic Delete rule and carries no digest
+    if (!deploy) {
+        // A delete is ticketed by the generic Delete rule and carries no member digest, but its
+        // ticket is bound to the Baseline it was approved for: the id, name, lifecycle, version
+        // token and a digest of the deployed snapshot (that of the empty string for a draft), so
+        // an approval for a draft is void once the Baseline is deployed or edited, and the
+        // approver sees whether it is live. The caller's `if_match`, when sent, is bound by the
+        // call's arguments that follow this prefix; `updated_at` here is the version the gate
+        // read, and the two agree whenever the call passed the precheck.
+        if (pre->deployed_snapshot_sha256.empty()) {
+            refuse(kInternalError, "the Baseline's state could not be read; nothing was changed",
+                   "retry shortly", static_cast<long>(kMcpStoreFaultRetryMs), "failure",
+                   "baseline state digest unavailable");
+            v.domain_row_persisted =
+                rows.write("failure", la.baseline_id, "baseline state digest unavailable");
+            return v;
+        }
+        std::string name = pre->name;
+        for (char& c : name)
+            if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f)
+                c = '?';
+        v.canon_prefix = "baseline=" + la.baseline_id + " name=" + name +
+                         " lifecycle=" + (pre->was_deployed ? "deployed" : "draft") +
+                         " updated_at=" + std::to_string(pre->updated_at) +
+                         " snapshot_sha256=" + pre->deployed_snapshot_sha256 + "\n";
+        return v;
+    }
     const auto& probe = pre->probe;
     if (probe.member_state_sha256.empty()) {
         // No digest means an approval cannot be bound to the members and a waiver cannot be proven.

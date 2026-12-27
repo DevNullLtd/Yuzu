@@ -1575,6 +1575,9 @@ json deploy_args(const std::string& id, json extra = json::object()) {
     return extra;
 }
 
+/// SHA-256 of the empty string: the snapshot digest a draft's delete ticket carries.
+constexpr const char* kEmptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 /// The first call of a ticketed tool: its approval id, or "" when no ticket was minted.
 std::string mint_ticket(Twin& t, const char* tool, const json& args) {
     const json first = t.call(tool, args);
@@ -2229,8 +2232,10 @@ TEST_CASE("delete_guardian_baseline: a draft is removed with a ticket and no ack
     const auto ticket = t.ticket_of(approval_id);
     REQUIRE(ticket.has_value());
     CHECK(ticket->definition_id == "mcp.delete_guardian_baseline");
-    // A delete carries no member digest: the subject is the arguments alone.
-    CHECK_FALSE(ticket->scope_expression.starts_with("baseline="));
+    // A delete carries no member digest: its subject names the Baseline it was approved for.
+    CHECK(ticket->scope_expression.starts_with("baseline=" + id + " name=Drafty lifecycle=draft "
+                                               "updated_at=" + t.token_of(id) +
+                                               " snapshot_sha256=" + kEmptySha256 + "\n"));
     CHECK(t.baselines->get_baseline(id).has_value());
 
     REQUIRE((*t.appr)->approve(approval_id, "reviewer-bob", "ok"));
@@ -2254,6 +2259,77 @@ TEST_CASE("delete_guardian_baseline: a draft is removed with a ticket and no ack
     t.check_rows_stamped_as_session();
     CHECK(count_rows(t.generic_rows, "mcp.delete_guardian_baseline|success") == 1);
     CHECK(t.ticket_of(approval_id)->consumed_at != 0);
+}
+
+TEST_CASE("delete_guardian_baseline: a ticket is bound to the Baseline's lifecycle and version",
+          "[mcp][guardian_baseline_mcp][baseline_lifecycle][approval][delete_binding]") {
+    const json ack = {{"acknowledge_empty_rule_set", true}};
+
+    SECTION("a ticket approved for a draft does not delete the Baseline once it is deployed") {
+        Twin t(Opts{.approvals = true});
+        t.seed_armable_guard("g1");
+        const auto id = t.seed_baseline("Core", {"g1"});
+        const json args = deploy_args(id, ack);
+        const std::string approval_id = mint_ticket(t, "delete_guardian_baseline", args);
+        REQUIRE_FALSE(approval_id.empty());
+        CHECK(t.ticket_of(approval_id)->scope_expression.find(" lifecycle=draft ") !=
+              std::string::npos);
+        REQUIRE((*t.appr)->approve(approval_id, "reviewer-bob", "ok"));
+        t.deploy_directly(id);
+        json recall = args;
+        recall["approval_id"] = approval_id;
+        t.clear_audit();
+        const json r = t.call("delete_guardian_baseline", recall);
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["code"] == mcp::kPermissionDenied);
+        CHECK(r["error"]["message"].get<std::string>().find("does not match") != std::string::npos);
+        CHECK(t.ticket_of(approval_id)->consumed_at == 0);
+        CHECK(t.baselines->get_baseline(id).has_value());
+        CHECK(t.pushes.empty());
+        // A new request shows the Baseline as live.
+        const std::string fresh = mint_ticket(t, "delete_guardian_baseline", args);
+        REQUIRE_FALSE(fresh.empty());
+        CHECK(fresh != approval_id);
+        CHECK(t.ticket_of(fresh)->scope_expression.find(" lifecycle=deployed ") != std::string::npos);
+    }
+    SECTION("a ticket approved for a Baseline that was edited afterwards does not match") {
+        Twin t(Opts{.approvals = true});
+        t.seed_armable_guard("g1");
+        t.seed_armable_guard("g2");
+        const auto id = t.seed_baseline("Core", {"g1"});
+        const json args = deploy_args(id);
+        const std::string approval_id = mint_ticket(t, "delete_guardian_baseline", args);
+        REQUIRE_FALSE(approval_id.empty());
+        REQUIRE((*t.appr)->approve(approval_id, "reviewer-bob", "ok"));
+        // The Baseline's version token moves (a member is added).
+        auto ops = t.lifecycle_ops();
+        ops.actor_fn = []() -> std::optional<std::string> { return std::string("seed"); };
+        gops::BaselineWriteInput edit;
+        edit.member_rule_ids = std::vector<std::string>{"g1", "g2"};
+        edit.expected_updated_at = std::stoll(t.token_of(id));
+        REQUIRE(gops::update_baseline(ops, id, edit).status == gops::BaselineOpStatus::Ok);
+        json recall = args;
+        recall["approval_id"] = approval_id;
+        t.clear_audit();
+        const json r = t.call("delete_guardian_baseline", recall);
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["code"] == mcp::kPermissionDenied);
+        CHECK(t.ticket_of(approval_id)->consumed_at == 0);
+        CHECK(t.baselines->get_baseline(id).has_value());
+    }
+    SECTION("an unchanged Baseline still deletes with its ticket") {
+        Twin t(Opts{.approvals = true});
+        t.seed_armable_guard("g1");
+        const auto id = t.seed_baseline("Core", {"g1"});
+        const json args = deploy_args(id);
+        const std::string approval_id = mint_ticket(t, "delete_guardian_baseline", args);
+        REQUIRE_FALSE(approval_id.empty());
+        REQUIRE((*t.appr)->approve(approval_id, "reviewer-bob", "ok"));
+        json recall = args;
+        recall["approval_id"] = approval_id;
+        REQUIRE_FALSE(t.call("delete_guardian_baseline", recall).contains("error"));
+        CHECK_FALSE(t.baselines->get_baseline(id).has_value());
+    }
 }
 
 TEST_CASE("delete_guardian_baseline: a deployed Baseline needs the acknowledgement before any ticket, "

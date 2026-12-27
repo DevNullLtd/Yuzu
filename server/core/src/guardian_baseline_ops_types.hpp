@@ -163,6 +163,10 @@ struct BaselineLifecyclePrecheck {
     std::string name;
     bool was_deployed{false};
     std::int64_t updated_at{0};
+    /// Delete only: the lower-case SHA-256 hex of the Baseline's `deployed_snapshot` text as read
+    /// (the digest of the empty string for a draft). Empty for a deploy and when the digest
+    /// provider failed.
+    std::string deployed_snapshot_sha256;
     BaselineDeployProbe probe;
 };
 
