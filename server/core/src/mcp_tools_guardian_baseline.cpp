@@ -1170,7 +1170,10 @@ BaselineGateVerdict evaluate_baseline_lifecycle_gate(std::string_view tool, cons
     }
     v.canon_prefix = "baseline=" + la.baseline_id + " members_sha256=" + probe.member_state_sha256 +
                      " enforcing=" + std::to_string(probe.enforcing_members) +
-                     " observing=" + std::to_string(probe.observing_members) + "\n";
+                     " observing=" + std::to_string(probe.observing_members) +
+                     " dropped_enforcing=" + std::to_string(probe.dropped_unaudited) +
+                     (probe.previous_snapshot_unreadable ? " previous_snapshot=unreadable" : "") +
+                     "\n";
     return v;
 }
 

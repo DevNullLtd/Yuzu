@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <iterator>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -168,12 +169,19 @@ void fill_from_probe(BaselineOpResult& r, const BaselineDeployProbe& p) {
     r.effective_rules = p.effective_rules;
     r.enforcing_members = p.enforcing_members;
     r.observing_members = p.observing_members;
+    r.dropped_members = p.dropped_members;
+    r.dropped_unaudited = p.dropped_unaudited;
     r.member_state_sha256 = p.member_state_sha256;
 }
 
-// The ONE computation of what a deploy would enforce: resolve each member id against the Guard
-// rows, count the members an agent can arm (the push's own test) and the enabled members that are
-// observe-only, and digest the members' state. A read that fails is a refusal, never an empty set.
+// The ONE computation of what a deploy would enforce and whether it needs an approval: resolve each
+// member id against the Guard rows, count the members an agent can arm (the push's own test),
+// decide `observe_only`, and digest the state that decides it. `observe_only` holds when every
+// member of the NEW set resolves to a Guard in `audit` mode (enabled or not: a disabled Guard in
+// another mode can be enabled later) and, for a redeploy, every previous snapshot member the new
+// set drops does too (a redeploy that stops enforcing anything fleet-wide is never waived). A
+// member that names no Guard, and a previous snapshot that cannot be read, are never observe-only.
+// A read that fails is a refusal, never an empty set.
 std::expected<BaselineDeployProbe, BaselineOpResult>
 build_deploy_probe(const BaselineOpsDeps& d, const Baseline& b,
                    const std::vector<std::string>& members_in) {
@@ -184,9 +192,23 @@ build_deploy_probe(const BaselineOpsDeps& d, const Baseline& b,
     const auto members = distinct_sorted(members_in);
     p.member_count = members.size();
     p.observe_only = true;
+
+    // The members of the snapshot being replaced that the new set drops.
+    std::vector<std::string> dropped;
+    if (p.was_deployed) {
+        if (baseline_snapshot_state(b.lifecycle, b.deployed_snapshot) == kBaselineSnapshotUnreadable) {
+            p.previous_snapshot_unreadable = true;
+            p.observe_only = false;
+        } else {
+            const auto previous = baseline_parse_deployed_snapshot(b.deployed_snapshot);
+            std::ranges::set_difference(previous, members, std::back_inserter(dropped));
+        }
+    }
+    p.dropped_members = dropped.size();
+
     std::vector<GuaranteedStateRuleRow> rows;
     if (!members.empty()) {
-        // The Guard store is needed only to resolve members; a deploy with none reads nothing here.
+        // The Guard store is needed to resolve members; a deploy with none reads nothing here.
         if (!d.guards || !d.guards->is_open())
             return std::unexpected(refuse(BaselineOpStatus::StoreUnavailable,
                                           "Guard store unavailable."));
@@ -196,36 +218,61 @@ build_deploy_probe(const BaselineOpsDeps& d, const Baseline& b,
                                           std::move(listed.error())));
         rows = std::move(*listed);
         p.rules_total = rows.size();
+    } else if (!dropped.empty() && d.guards && d.guards->is_open()) {
+        // Only the dropped members need resolving. A failed read leaves them unresolved, which
+        // is never observe-only: the call is ticketed, not refused.
+        if (auto listed = d.guards->list_rules())
+            rows = std::move(*listed);
     }
     std::unordered_map<std::string_view, const GuaranteedStateRuleRow*> by_id;
     by_id.reserve(rows.size());
     for (const auto& row : rows)
         by_id.emplace(row.rule_id, &row);
     std::string lines;
-    for (const auto& id : members) {
+    const auto add_line = [&lines](const std::string& line) {
         if (!lines.empty())
             lines += '\n';
+        lines += line;
+    };
+    for (const auto& id : members) {
         const auto it = by_id.find(id);
         if (it == by_id.end()) {
             // A member that names no Guard: its state is unknown, so it is never observe-only.
-            lines += id + "\t?\t?";
+            add_line(id + "\t?\t?");
             ++p.enforcing_members;
             p.observe_only = false;
             continue;
         }
         const auto& row = *it->second;
-        lines += id + (row.enabled ? "\t1\t" : "\t0\t") + row.enforcement_mode;
-        if (row.enabled) {
-            if (row.enforcement_mode == "audit") {
-                ++p.observing_members;
-            } else {
-                ++p.enforcing_members;
-                p.observe_only = false;
-            }
+        add_line(id + (row.enabled ? "\t1\t" : "\t0\t") + row.enforcement_mode);
+        if (row.enforcement_mode == "audit") {
+            ++p.observing_members;
+        } else {
+            ++p.enforcing_members;
+            p.observe_only = false;
         }
         if (baseline_member_is_armable(row))
             ++p.effective_rules;
     }
+    // The dropped previous members and the unreadable-snapshot marker are part of the digest, so an
+    // approval is bound to the state that decided the waiver as well as to the new set.
+    for (const auto& id : dropped) {
+        const auto it = by_id.find(id);
+        if (it == by_id.end()) {
+            add_line("dropped\t" + id + "\t?\t?");
+            ++p.dropped_unaudited;
+            p.observe_only = false;
+            continue;
+        }
+        const auto& row = *it->second;
+        add_line("dropped\t" + id + (row.enabled ? "\t1\t" : "\t0\t") + row.enforcement_mode);
+        if (row.enforcement_mode != "audit") {
+            ++p.dropped_unaudited;
+            p.observe_only = false;
+        }
+    }
+    if (p.previous_snapshot_unreadable)
+        add_line("previous_snapshot_unreadable");
     if (auto digest = sha256_hex(lines))
         p.member_state_sha256 = std::move(*digest);
     return p;
@@ -261,7 +308,7 @@ std::optional<BaselineOpResult> lifecycle_refusal(BaselineLifecycleAction action
                            "the Baseline's members changed after the approval was granted");
         if (in.require_observe_only && !probe->observe_only)
             return refused(BaselineOpStatus::ApprovalNowRequired,
-                           "the Baseline's members now include a Guard that is not in audit mode");
+                           "this deploy would enforce, or stop enforcing, a Guard that is not in audit mode");
         if (probe->effective_rules == 0 && !in.acknowledge_empty_rule_set)
             return refused(BaselineOpStatus::EmptyRuleSetNotAcknowledged,
                            "no enabled member Guard an agent can arm");

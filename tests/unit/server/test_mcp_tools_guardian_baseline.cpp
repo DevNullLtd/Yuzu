@@ -1744,7 +1744,8 @@ TEST_CASE("deploy_guardian_baseline: a member that enforces needs a ticket bound
     CHECK(ticket->definition_id == "mcp.deploy_guardian_baseline");
     CHECK(ticket->submitted_by == "tester");
     CHECK(ticket->scope_expression.starts_with("baseline=" + id + " members_sha256="));
-    CHECK(ticket->scope_expression.find(" enforcing=1 observing=1\n") != std::string::npos);
+    CHECK(ticket->scope_expression.find(" enforcing=1 observing=1 dropped_enforcing=0\n") !=
+          std::string::npos);
     CHECK(ticket->scope_expression.find("baseline_id") != std::string::npos); // the arguments follow
 
     // A second call is handed the same ticket.
@@ -1837,6 +1838,81 @@ TEST_CASE("deploy_guardian_baseline: members that change between the gate and th
         CHECK(t.baselines->get_baseline(id)->lifecycle == "draft");
         CHECK(t.pushes.empty());
         CHECK(t.domain.back().detail == "approval now required");
+    }
+}
+
+TEST_CASE("deploy_guardian_baseline: the waiver needs every member, enabled or not, and every dropped "
+          "previous member in audit mode",
+          "[mcp][guardian_baseline_mcp][baseline_lifecycle][approval][waiver]") {
+    SECTION("a redeploy that drops an enforcing member needs a ticket that shows the count") {
+        Twin t(Opts{.approvals = true});
+        t.seed_armable_guard("a1", "audit");
+        t.seed_armable_guard("e1", "enforce");
+        const auto id = t.seed_baseline("Core", {"a1", "e1"});
+        t.deploy_directly(id);
+        REQUIRE(t.baselines->set_members(id, {"a1"}).has_value());
+        const std::string approval_id = mint_ticket(t, "deploy_guardian_baseline", deploy_args(id));
+        REQUIRE_FALSE(approval_id.empty());
+        const auto ticket = t.ticket_of(approval_id);
+        REQUIRE(ticket.has_value());
+        CHECK(ticket->scope_expression.find(" enforcing=0 observing=1 dropped_enforcing=1\n") !=
+              std::string::npos);
+        CHECK(t.pushes.empty());
+    }
+    SECTION("a redeploy that drops only audit members is waived") {
+        Twin t;
+        t.seed_armable_guard("a1", "audit");
+        t.seed_armable_guard("a2", "audit");
+        const auto id = t.seed_baseline("Core", {"a1", "a2"});
+        t.deploy_directly(id);
+        REQUIRE(t.baselines->set_members(id, {"a1"}).has_value());
+        const json r = t.call("deploy_guardian_baseline", deploy_args(id));
+        REQUIRE_FALSE(r.contains("error"));
+        CHECK(r["result"]["structuredContent"]["deploy"]["was_deployed"] == true);
+        CHECK(t.baselines->get_baseline(id)->deployed_snapshot == R"(["a1"])");
+    }
+    SECTION("a waived redeploy whose dropped member starts to enforce is refused by the deploy") {
+        Twin t;
+        t.seed_armable_guard("a1", "audit");
+        t.seed_armable_guard("a2", "audit");
+        const auto id = t.seed_baseline("Core", {"a1", "a2"});
+        t.deploy_directly(id);
+        REQUIRE(t.baselines->set_members(id, {"a1"}).has_value());
+        t.before_lifecycle = [&t] { t.set_mode("a2", "enforce"); };
+        const json r = t.call("deploy_guardian_baseline", deploy_args(id));
+        check_a4_refusal(r, "needs an approval");
+        CHECK(t.baselines->get_baseline(id)->deployed_snapshot == R"(["a1","a2"])");
+        CHECK(t.pushes.empty());
+        CHECK(t.domain.back().detail == "approval now required");
+    }
+    SECTION("a disabled enforcing member needs a ticket") {
+        Twin t(Opts{.approvals = true});
+        t.seed_armable_guard("a1", "audit");
+        t.seed_armable_guard("off1", "enforce", /*enabled=*/false);
+        const auto id = t.seed_baseline("Core", {"a1", "off1"});
+        const std::string approval_id = mint_ticket(t, "deploy_guardian_baseline", deploy_args(id));
+        REQUIRE_FALSE(approval_id.empty());
+        CHECK(t.ticket_of(approval_id)->scope_expression.find(" enforcing=1 observing=1 ") !=
+              std::string::npos);
+    }
+    SECTION("an unreadable previous snapshot needs a ticket that says so") {
+        Twin t(Opts{.approvals = true});
+        t.seed_armable_guard("a1", "audit");
+        const auto id = t.seed_baseline("Core", {"a1"});
+        REQUIRE(t.baselines->mark_deployed(id, "not json", "bob").has_value());
+        const std::string approval_id = mint_ticket(t, "deploy_guardian_baseline", deploy_args(id));
+        REQUIRE_FALSE(approval_id.empty());
+        CHECK(t.ticket_of(approval_id)->scope_expression.find(" previous_snapshot=unreadable\n") !=
+              std::string::npos);
+    }
+    SECTION("zero members and an all-audit first deploy are still waived") {
+        Twin t;
+        t.seed_armable_guard("a1", "audit");
+        const auto empty = t.seed_baseline("Empty");
+        const json e = t.call("deploy_guardian_baseline", deploy_args(empty, {{"acknowledge_empty_rule_set", true}}));
+        REQUIRE_FALSE(e.contains("error"));
+        const auto one = t.seed_baseline("One", {"a1"});
+        REQUIRE_FALSE(t.call("deploy_guardian_baseline", deploy_args(one)).contains("error"));
     }
 }
 

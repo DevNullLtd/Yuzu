@@ -1199,7 +1199,8 @@ TEST_CASE("probe_baseline_deploy: counts, observe-only and the member-state dige
     h.seed_armable_guard("b.audit", "audit");
     h.seed_armable_guard("c.enforce", "enforce");
     h.seed_armable_guard("d.off", "enforce", /*enabled=*/false);
-    const auto audit_only = h.seed_baseline("AuditOnly", {"a.audit", "b.audit", "d.off"});
+    const auto audit_only = h.seed_baseline("AuditOnly", {"a.audit", "b.audit"});
+    const auto audit_and_off = h.seed_baseline("AuditAndOff", {"a.audit", "d.off"});
     const auto mixed = h.seed_baseline("Mixed", {"a.audit", "c.enforce"});
     const auto dangling = h.seed_baseline("Dangling", {"a.audit", "no.such.rule"});
     const auto disabled_only = h.seed_baseline("DisabledOnly", {"d.off"});
@@ -1209,13 +1210,23 @@ TEST_CASE("probe_baseline_deploy: counts, observe-only and the member-state dige
     REQUIRE(ao.has_value());
     CHECK(ao->name == "AuditOnly");
     CHECK_FALSE(ao->was_deployed);
-    CHECK(ao->member_count == 3);
+    CHECK(ao->member_count == 2);
     CHECK(ao->rules_total == 4);
     CHECK(ao->observing_members == 2);
     CHECK(ao->enforcing_members == 0);
-    CHECK(ao->effective_rules == 2); // the disabled member is not armable
+    CHECK(ao->effective_rules == 2);
     CHECK(ao->observe_only);
+    CHECK(ao->dropped_members == 0);
     CHECK(ao->member_state_sha256.size() == 64);
+
+    // A disabled member in another mode is not observe-only: enabling it later makes agents
+    // enforce it. It counts by its mode and is not armable.
+    const auto off = probe_baseline_deploy(h.deps(), audit_and_off);
+    REQUIRE(off.has_value());
+    CHECK(off->observing_members == 1);
+    CHECK(off->enforcing_members == 1);
+    CHECK(off->effective_rules == 1);
+    CHECK_FALSE(off->observe_only);
 
     const auto mx = probe_baseline_deploy(h.deps(), mixed);
     REQUIRE(mx.has_value());
@@ -1230,13 +1241,17 @@ TEST_CASE("probe_baseline_deploy: counts, observe-only and the member-state dige
     CHECK(dg->enforcing_members == 1);
     CHECK_FALSE(dg->observe_only);
 
-    // No enabled member: vacuously observe-only (the interlock, not the approval, covers it).
-    for (const auto& id : {disabled_only, empty}) {
-        const auto p = probe_baseline_deploy(h.deps(), id);
-        REQUIRE(p.has_value());
-        CHECK(p->observe_only);
-        CHECK(p->effective_rules == 0);
-    }
+    // No member: vacuously observe-only (the interlock, not the approval, covers it).
+    const auto none = probe_baseline_deploy(h.deps(), empty);
+    REQUIRE(none.has_value());
+    CHECK(none->observe_only);
+    CHECK(none->effective_rules == 0);
+    // A disabled member that is not in audit mode is not observe-only, whatever it arms.
+    const auto dis = probe_baseline_deploy(h.deps(), disabled_only);
+    REQUIRE(dis.has_value());
+    CHECK_FALSE(dis->observe_only);
+    CHECK(dis->enforcing_members == 1);
+    CHECK(dis->effective_rules == 0);
 
     // The digest follows the members' enabled flag and mode, not only their ids.
     const auto before = mixed_digest_of(h, mixed);
@@ -1257,6 +1272,186 @@ TEST_CASE("probe_baseline_deploy: counts, observe-only and the member-state dige
           probe_baseline_deploy(h.deps(), dangling)->member_state_sha256);
 
     CHECK(probe_baseline_deploy(h.deps(), "000000000000").error().status == Status::NotFound);
+}
+
+namespace {
+
+// Rewrite a seeded Guard's mode and enabled flag through the store, as an operator's edit would.
+void edit_guard(OpsHarness& h, const std::string& id, const std::string& mode, bool enabled = true) {
+    auto read = h.guards->get_rule(id);
+    REQUIRE((read.has_value() && read->has_value()));
+    auto row = **read;
+    row.enforcement_mode = mode;
+    row.enabled = enabled;
+    REQUIRE(h.guards->update_rule(row));
+}
+
+// Deploy a Baseline whose members are `previous`, then set its live members to `next` (the
+// deployed snapshot keeps `previous`), so the next deploy is a redeploy that drops the difference.
+std::string redeploy_candidate(OpsHarness& h, const std::string& name,
+                               const std::vector<std::string>& previous,
+                               const std::vector<std::string>& next) {
+    const auto id = h.seed_baseline(name, previous);
+    REQUIRE(deploy_baseline(h.deps(), id, acked()).status == Status::Ok);
+    REQUIRE(h.baselines->set_members(id, next).has_value());
+    h.events.clear();
+    h.mutations = 0;
+    return id;
+}
+
+BaselineLifecycleInput waived_call() {
+    BaselineLifecycleInput in;
+    in.require_observe_only = true;
+    return in;
+}
+
+} // namespace
+
+TEST_CASE("probe_baseline_deploy: a redeploy that drops an enforcing member is not observe-only",
+          "[pg][guardian_baseline_ops][deploy][probe][waiver]") {
+    OpsHarness h;
+    h.seed_armable_guard("a.audit", "audit");
+    h.seed_armable_guard("b.audit", "audit");
+    h.seed_armable_guard("c.enforce", "enforce");
+    h.seed_armable_guard("d.off", "enforce", /*enabled=*/false);
+
+    SECTION("dropping only audit members is waived, whatever else the set holds") {
+        const auto id = redeploy_candidate(h, "AuditDrop", {"a.audit", "b.audit"}, {"a.audit"});
+        const auto p = probe_baseline_deploy(h.deps(), id);
+        REQUIRE(p.has_value());
+        CHECK(p->was_deployed);
+        CHECK(p->dropped_members == 1);
+        CHECK(p->dropped_unaudited == 0);
+        CHECK_FALSE(p->previous_snapshot_unreadable);
+        CHECK(p->observe_only);
+        CHECK(deploy_baseline(h.deps(), id, waived_call()).status == Status::Ok);
+    }
+    SECTION("an all-audit redeploy that keeps every previous member is waived") {
+        const auto id = redeploy_candidate(h, "AuditKeep", {"a.audit"}, {"a.audit", "b.audit"});
+        const auto p = probe_baseline_deploy(h.deps(), id);
+        REQUIRE(p.has_value());
+        CHECK(p->dropped_members == 0);
+        CHECK(p->observe_only);
+        CHECK(deploy_baseline(h.deps(), id, waived_call()).status == Status::Ok);
+    }
+    SECTION("dropping an enforcing member needs an approval") {
+        const auto id = redeploy_candidate(h, "EnforceDrop", {"a.audit", "c.enforce"}, {"a.audit"});
+        const auto p = probe_baseline_deploy(h.deps(), id);
+        REQUIRE(p.has_value());
+        CHECK(p->dropped_members == 1);
+        CHECK(p->dropped_unaudited == 1);
+        CHECK(p->enforcing_members == 0); // the new set itself is audit-only
+        CHECK_FALSE(p->observe_only);
+        const auto before = *h.baselines->get_baseline(id);
+        const auto r = deploy_baseline(h.deps(), id, waived_call());
+        CHECK(r.status == Status::ApprovalNowRequired);
+        CHECK(r.dropped_unaudited == 1);
+        CHECK(h.events.empty());
+        CHECK(h.baselines->get_baseline(id)->deployed_snapshot == before.deployed_snapshot);
+        // The same deploy under an approval for these members proceeds.
+        BaselineLifecycleInput ticketed;
+        ticketed.expected_member_digest = p->member_state_sha256;
+        CHECK(deploy_baseline(h.deps(), id, ticketed).status == Status::Ok);
+    }
+    SECTION("dropping a disabled enforcing member needs an approval") {
+        const auto id = redeploy_candidate(h, "OffDrop", {"a.audit", "d.off"}, {"a.audit"});
+        const auto p = probe_baseline_deploy(h.deps(), id);
+        REQUIRE(p.has_value());
+        CHECK(p->dropped_unaudited == 1);
+        CHECK_FALSE(p->observe_only);
+        CHECK(deploy_baseline(h.deps(), id, waived_call()).status == Status::ApprovalNowRequired);
+    }
+    SECTION("dropping a member whose Guard no longer exists needs an approval") {
+        const auto id = redeploy_candidate(h, "GoneDrop", {"a.audit", "b.audit"}, {"a.audit"});
+        REQUIRE(h.guards->delete_rule("b.audit"));
+        const auto p = probe_baseline_deploy(h.deps(), id);
+        REQUIRE(p.has_value());
+        CHECK(p->dropped_unaudited == 1);
+        CHECK_FALSE(p->observe_only);
+        CHECK(deploy_baseline(h.deps(), id, waived_call()).status == Status::ApprovalNowRequired);
+    }
+    SECTION("emptying the member set of an enforcing Baseline needs an approval; of an audit one it does not") {
+        const auto enforcing = redeploy_candidate(h, "EmptyEnforce", {"c.enforce"}, {});
+        const auto pe = probe_baseline_deploy(h.deps(), enforcing);
+        REQUIRE(pe.has_value());
+        CHECK(pe->member_count == 0);
+        CHECK(pe->dropped_unaudited == 1);
+        CHECK_FALSE(pe->observe_only);
+        const auto audit = redeploy_candidate(h, "EmptyAudit", {"a.audit"}, {});
+        const auto pa = probe_baseline_deploy(h.deps(), audit);
+        REQUIRE(pa.has_value());
+        CHECK(pa->observe_only);
+        // The waiver still leaves the empty-rule-set interlock in force.
+        auto in = waived_call();
+        CHECK(deploy_baseline(h.deps(), audit, in).status == Status::EmptyRuleSetNotAcknowledged);
+        in.acknowledge_empty_rule_set = true;
+        CHECK(deploy_baseline(h.deps(), audit, in).status == Status::Ok);
+    }
+    SECTION("an unreadable previous snapshot needs an approval") {
+        const auto id = h.seed_baseline("BadSnapshot", {"a.audit"});
+        REQUIRE(h.baselines->mark_deployed(id, "not json", "bob").has_value());
+        const auto p = probe_baseline_deploy(h.deps(), id);
+        REQUIRE(p.has_value());
+        CHECK(p->previous_snapshot_unreadable);
+        CHECK_FALSE(p->observe_only);
+        CHECK(deploy_baseline(h.deps(), id, waived_call()).status == Status::ApprovalNowRequired);
+    }
+    SECTION("a first deploy has no previous snapshot to drop") {
+        const auto id = h.seed_baseline("First", {"a.audit", "b.audit"});
+        const auto p = probe_baseline_deploy(h.deps(), id);
+        REQUIRE(p.has_value());
+        CHECK_FALSE(p->was_deployed);
+        CHECK(p->dropped_members == 0);
+        CHECK(p->observe_only);
+        const auto empty = h.seed_baseline("FirstEmpty");
+        CHECK(probe_baseline_deploy(h.deps(), empty)->observe_only);
+    }
+}
+
+TEST_CASE("deploy_baseline: a waived call that finds the previous members changed is refused",
+          "[pg][guardian_baseline_ops][deploy][probe][waiver]") {
+    OpsHarness h;
+    h.seed_armable_guard("a.audit", "audit");
+    h.seed_armable_guard("b.audit", "audit");
+    const auto id = redeploy_candidate(h, "Race", {"a.audit", "b.audit"}, {"a.audit"});
+    const auto waived = probe_baseline_deploy(h.deps(), id);
+    REQUIRE(waived.has_value());
+    REQUIRE(waived->observe_only);
+
+    // The dropped member moves to enforce after the gate read the Baseline.
+    edit_guard(h, "b.audit", "enforce");
+    const auto before = *h.baselines->get_baseline(id);
+    const auto r = deploy_baseline(h.deps(), id, waived_call());
+    CHECK(r.status == Status::ApprovalNowRequired);
+    CHECK(h.events.empty());
+    CHECK(h.baselines->get_baseline(id)->deployed_snapshot == before.deployed_snapshot);
+    CHECK(h.baselines->get_baseline(id)->updated_at == before.updated_at);
+    CHECK(h.mutations == 0);
+}
+
+TEST_CASE("probe_baseline_deploy: the digest follows the state that decides the waiver",
+          "[pg][guardian_baseline_ops][deploy][probe][waiver]") {
+    OpsHarness h;
+    h.seed_armable_guard("a.audit", "audit");
+    h.seed_armable_guard("b.audit", "audit");
+    h.seed_armable_guard("z.audit", "audit");
+    const auto id = redeploy_candidate(h, "Digest", {"a.audit", "b.audit"}, {"a.audit"});
+    const auto base = mixed_digest_of(h, id);
+    // A dropped member changing mode changes what was dropped.
+    edit_guard(h, "b.audit", "enforce");
+    const auto enforcing = mixed_digest_of(h, id);
+    CHECK(enforcing != base);
+    // A dropped member disabled in audit mode is a different state again.
+    edit_guard(h, "b.audit", "audit", /*enabled=*/false);
+    CHECK(mixed_digest_of(h, id) != base);
+    CHECK(mixed_digest_of(h, id) != enforcing);
+    // A Guard the Baseline neither holds nor dropped is not part of it.
+    edit_guard(h, "z.audit", "enforce");
+    edit_guard(h, "b.audit", "audit");
+    CHECK(mixed_digest_of(h, id) == base);
+    // The deploy of the same members with nothing dropped digests differently from one that drops.
+    const auto keep = h.seed_baseline("Keep", {"a.audit"});
+    CHECK(mixed_digest_of(h, keep) != mixed_digest_of(h, id));
 }
 
 TEST_CASE("deploy_baseline: an approval digest and the observe-only condition are checked before "

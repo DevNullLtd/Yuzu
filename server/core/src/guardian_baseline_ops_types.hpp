@@ -78,8 +78,9 @@ enum class BaselineOpStatus {
     /// A deploy carried `expected_member_digest` and the Baseline's members, as they read now, are
     /// not the ones that digest names (`BaselineLifecycleInput`). Nothing was written.
     MemberSetChanged,
-    /// A deploy carried `require_observe_only` and, as the Baseline's members read now, at least
-    /// one enabled member is not observe-only (or cannot be resolved). Nothing was written.
+    /// A deploy carried `require_observe_only` and, as the Baseline's members and its previously
+    /// deployed snapshot read now, the deploy is not observe-only (`BaselineDeployProbe`). Nothing
+    /// was written.
     ApprovalNowRequired,
 };
 
@@ -101,8 +102,8 @@ struct BaselineLifecycleInput {
     /// Deploy only: the `member_state_sha256` an approval was granted for. Present and different
     /// from the digest of the members as they read now is `MemberSetChanged`.
     std::optional<std::string> expected_member_digest;
-    /// Deploy only: refuse (`ApprovalNowRequired`) unless every enabled member resolves to a Guard
-    /// in audit enforcement mode, as the members read now.
+    /// Deploy only: refuse (`ApprovalNowRequired`) unless the deploy is observe-only as the members
+    /// and the previously deployed snapshot read now (`BaselineDeployProbe::observe_only`).
     bool require_observe_only{false};
 };
 
@@ -122,18 +123,35 @@ struct BaselineDeployProbe {
     /// push's own test, `push_row_is_deliverable` plus `push_row_has_armable_spec`). Zero is an
     /// empty rule set.
     std::size_t effective_rules{0};
-    /// Enabled members that name no Guard, or whose enforcement mode is not `audit`; and enabled
-    /// members in `audit` mode. A disabled member counts in neither.
+    /// Members, enabled or not, that name no Guard or whose enforcement mode is not `audit`; and
+    /// members in `audit` mode. A disabled member counts by its mode like any other: enabling it
+    /// later makes agents enforce it.
     std::size_t enforcing_members{0};
     std::size_t observing_members{0};
-    /// True when every enabled member resolves to a Guard in `audit` mode (vacuously true with no
-    /// enabled member). Anything else, a member that names no Guard included, is not observe-only.
+    /// Redeploy only (zero for a first deploy): the members of the previously deployed snapshot
+    /// that the new member set drops, and how many of them are not in `audit` mode or name no Guard
+    /// (a dropped member the Guard store could not be read for counts there too). Dropping such a
+    /// member un-enforces it fleet-wide.
+    std::size_t dropped_members{0};
+    std::size_t dropped_unaudited{0};
+    /// The Baseline is deployed but its snapshot cannot be read, so what the redeploy replaces is
+    /// unknown.
+    bool previous_snapshot_unreadable{false};
+    /// True when every member of the new set, enabled or not, resolves to a Guard in `audit` mode
+    /// (vacuously true with no member) and, for a redeploy, every dropped previous member is in
+    /// `audit` mode too and the previous snapshot is readable. Anything else, a member that names
+    /// no Guard included, is not observe-only, and a deploy that is not observe-only needs an
+    /// approval at a twin that asks for one.
     bool observe_only{false};
-    /// Lower-case SHA-256 hex over the members' `rule_id TAB enabled TAB enforcement_mode` lines
-    /// (`enabled` is `1` or `0`; a member that names no Guard reads `rule_id TAB ? TAB ?`), sorted
-    /// by rule id and joined by LF. It changes when a member is added or removed, enabled or
-    /// disabled, or moves between modes. Empty when the digest provider failed (then no digest
-    /// check can pass and an approval cannot be bound).
+    /// Lower-case SHA-256 hex over the `rule_id TAB enabled TAB enforcement_mode` line of each
+    /// member of the new set (`enabled` is `1` or `0`; a member that names no Guard reads
+    /// `rule_id TAB ? TAB ?`), sorted by rule id, then one `dropped TAB rule_id TAB enabled TAB
+    /// enforcement_mode` line per dropped previous member (the same `?` form when it names no
+    /// Guard) and, when the previous snapshot is unreadable, a `previous_snapshot_unreadable` line,
+    /// all joined by LF. It changes when a member is added or removed, enabled or disabled, or moves
+    /// between modes, and when the previous-snapshot state that decides `observe_only` differs.
+    /// Empty when the digest provider failed (then no digest check can pass and an approval cannot
+    /// be bound).
     std::string member_state_sha256;
 };
 
@@ -205,10 +223,13 @@ struct BaselineOpResult {
     /// test). `member_count` is the number of members. Zero when the rule rows were not read.
     std::size_t rules_total{0};
     std::size_t effective_rules{0};
-    /// Deploy: enabled members whose enforcement mode is not audit (or that name no Guard), and
-    /// enabled members in audit mode.
+    /// Deploy: members, enabled or not, whose enforcement mode is not audit (or that name no Guard),
+    /// and members in audit mode; and, for a redeploy, the dropped previous members and how many of
+    /// them are not audit (`BaselineDeployProbe`).
     std::size_t enforcing_members{0};
     std::size_t observing_members{0};
+    std::size_t dropped_members{0};
+    std::size_t dropped_unaudited{0};
 };
 
 /// What a twin answers after a create or an update: the Baseline as stored once the write
