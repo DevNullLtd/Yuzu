@@ -31,6 +31,11 @@ class ConnectedDefinition(unittest.TestCase):
         self.assertIsNotNone(status, "format_connected_status not found")
         # key, state and text, then the cells of the literal tail
         self.assertEqual(3 + status.group(1).count("|"), len(columns))
+        row = re.search(r"format_connected_row\(const WifiConnectedRow& r\) \{.*?return (\"connected.*?);\n\}",
+                        PARSERS.read_text(encoding="utf-8"), re.DOTALL)
+        self.assertIsNotNone(row, "format_connected_row not found")
+        # one `|` per cell boundary across the literals of the observation row
+        self.assertEqual(1 + "".join(re.findall(r'"([^"]*)"', row.group(1))).count("|"), len(columns))
 
 
 if __name__ == "__main__":
