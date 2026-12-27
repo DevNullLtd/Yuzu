@@ -778,7 +778,7 @@ fresh approval instead (see [An ambiguous account link](server-admin.md#an-ambig
   `link_change_history`, and it is closed only by setting both accounts by hand to one person.
 - **A mapping change during a decision is not seen by it.** Each decision (approve, reject, an MCP or file
   search redemption, the cover of a later slice of an approved read, the queueing of a schedule's run)
-  first reads the mapping and then writes in a separate step. A mapping change that commits between the
+  first reads the mapping and then writes or answers in a separate step. A mapping change that commits between the
   read and that write is not seen by that decision, so a ticket can be approved or spent on a check that
   was already out of date. Holding the mapping to the
   decision (mapping version pins that refuse the ticket when the mapping changed) is planned (step P5 of
