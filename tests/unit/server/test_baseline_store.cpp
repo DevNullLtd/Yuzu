@@ -1393,6 +1393,90 @@ TEST_CASE("an update with a token writes only when the row still carries it",
                     .has_value());
 }
 
+TEST_CASE("mark_deployed with a token writes only when the row still carries it",
+          "[pg][baseline_store][narrow_writes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    int fired = 0;
+    store.set_on_baseline_mutation([&] { ++fired; });
+    auto created = store.create_baseline(make_baseline("first"));
+    REQUIRE(created.has_value());
+    const std::string id = *created;
+    const auto token = store.get_baseline(id)->updated_at;
+
+    // A stale token is refused with the stale prefix and writes nothing, fires no hook.
+    auto stale = store.mark_deployed(id, R"(["r1"])", "bob", token + 5);
+    REQUIRE_FALSE(stale.has_value());
+    CHECK(stale.error().starts_with(kBaselineStalePrefix));
+    CHECK(store.get_baseline(id)->lifecycle == kBaselineDraft);
+    CHECK(fired == 0);
+
+    // The held token writes, and the statement reports the token it produced.
+    std::int64_t produced = 0;
+    REQUIRE(store.mark_deployed(id, R"(["r1"])", "bob", token, &produced).has_value());
+    CHECK(fired == 1);
+    CHECK(produced > token);
+    CHECK(store.get_baseline(id)->updated_at == produced);
+    CHECK(store.get_baseline(id)->lifecycle == kBaselineDeployed);
+
+    // The same token again is stale now: the deploy moved it.
+    fired = 0;
+    auto again = store.mark_deployed(id, R"(["r2"])", "bob", token);
+    REQUIRE_FALSE(again.has_value());
+    CHECK(again.error().starts_with(kBaselineStalePrefix));
+    CHECK(store.get_baseline(id)->deployed_snapshot == R"(["r1"])");
+    CHECK(fired == 0);
+
+    // A token against a row that does not exist is the row-gone refusal, not a stale one.
+    auto gone = store.mark_deployed("ffffffffffff", "[]", "bob", token);
+    REQUIRE_FALSE(gone.has_value());
+    CHECK(gone.error().starts_with(kBaselineRowGonePrefix));
+    // Without a token the write applies whatever the row holds, as it always did.
+    REQUIRE(store.mark_deployed(id, R"(["r3"])", "bob").has_value());
+    CHECK(store.get_baseline(id)->deployed_snapshot == R"(["r3"])");
+}
+
+TEST_CASE("delete_baseline with a token deletes only when the row still carries it",
+          "[pg][baseline_store][narrow_writes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, baselinestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    BaselineStore store{pool};
+    int fired = 0;
+    store.set_on_baseline_mutation([&] { ++fired; });
+    auto created = store.create_baseline(make_baseline("first"));
+    REQUIRE(created.has_value());
+    const std::string id = *created;
+    const auto token = store.get_baseline(id)->updated_at;
+
+    auto stale = store.delete_baseline(id, token + 5);
+    REQUIRE_FALSE(stale.has_value());
+    CHECK(stale.error().starts_with(kBaselineStalePrefix));
+    CHECK(store.get_baseline(id).has_value());
+    CHECK(fired == 0);
+
+    // A write that moves the token makes the old one stale.
+    REQUIRE(store.set_members(id, {"r1"}).has_value());
+    auto moved = store.delete_baseline(id, token);
+    REQUIRE_FALSE(moved.has_value());
+    CHECK(moved.error().starts_with(kBaselineStalePrefix));
+    CHECK(store.get_baseline(id).has_value());
+
+    const auto current = store.get_baseline(id)->updated_at;
+    REQUIRE(store.delete_baseline(id, current).has_value());
+    CHECK_FALSE(store.get_baseline(id).has_value());
+    CHECK(fired == 1);
+
+    // Gone: a token against an absent row is the row-gone refusal; so is no token at all.
+    auto gone = store.delete_baseline(id, current);
+    REQUIRE_FALSE(gone.has_value());
+    CHECK(gone.error().starts_with(kBaselineRowGonePrefix));
+    auto gone_untokened = store.delete_baseline(id);
+    REQUIRE_FALSE(gone_untokened.has_value());
+    CHECK(gone_untokened.error().starts_with(kBaselineRowGonePrefix));
+    CHECK(fired == 1);
+}
+
 // ── update_baseline_atomic: fields, compare and members in one transaction ───────────────────────
 
 TEST_CASE("update_baseline_atomic writes the given fields and members together",
