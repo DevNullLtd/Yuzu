@@ -4965,6 +4965,15 @@ test('middleware definition columns',
   timeout: 30,
 )
 
+# device.wifi.connected (content/definitions/wifi.yaml): row_kind first with the discriminator, then the seven cells
+# format_connected_row writes.
+test('wifi definition columns',
+  _python3_test,
+  args: [files('test_wifi_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # The files definitions (content/definitions/files.yaml and search_dir in t2_capabilities.yaml):
 # the search and package_files columns pinned to the wire rows the plugin and the shared coverage
 # header emit (ten row kinds), the parameter grammar and its bounds, the approval modes against the

@@ -112,12 +112,26 @@
     "gathered": true,
     "mutating": false
   },
-  "leg_hash": "743da65ed2a5",
+  "leg_hash": "909175624d16",
   "manifest_version": 1,
   "name": "wifi",
   "outputs": [
     {
       "columns": [
+        {
+          "description": "Field 0 of every row: the literal connected.",
+          "example": "connected",
+          "name": "row_kind",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": [
+            "connected"
+          ]
+        },
         {
           "description": "The connected network's SSID; sentinel none/unknown when disconnected or undetermined; <ssid-withheld> on macOS when Location Services blocks the read on an otherwise-live association; <hex:...> on the Linux D-Bus leg for a non-UTF-8 SSID. Values: SSID text, none, unknown, <ssid-withheld>, or <hex:...>.",
           "example": "none",
@@ -442,7 +456,7 @@
       "stamp": {
         "date": "2026-12-23",
         "host_class": "vm",
-        "leg_hash": "743da65ed2a5",
+        "leg_hash": "909175624d16",
         "os": "linux",
         "os_version": "Ubuntu 26.04.1 LTS x86_64",
         "privilege": "euid 0"
@@ -486,7 +500,7 @@
       "stamp": {
         "date": "2026-12-24",
         "host_class": "bare-metal",
-        "leg_hash": "743da65ed2a5",
+        "leg_hash": "909175624d16",
         "os": "macos",
         "os_version": "macOS 27.3.1 arm64",
         "privilege": "euid 501"
@@ -530,7 +544,7 @@
       "stamp": {
         "date": "2026-12-24",
         "host_class": "bare-metal",
-        "leg_hash": "743da65ed2a5",
+        "leg_hash": "909175624d16",
         "os": "windows",
         "os_version": "Windows 10.0.26300 x86_64",
         "privilege": "administrator, adapter present and not associated"
@@ -577,6 +591,7 @@
     ],
     "privilege_row": true,
     "tests": [
+      "tests/test_wifi_definition.py",
       "tests/unit/test_wifi_corewlan.cpp",
       "tests/unit/test_wifi_local_dispatcher.cpp",
       "tests/unit/test_wifi_parsers.cpp",

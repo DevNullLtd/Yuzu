@@ -129,6 +129,13 @@ spec:
 
   result:
     columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        values: [connected]
+        description: 'Field 0 of every row: the literal connected.'
+        example: "connected"
+        platforms: [windows, linux, darwin]
       - name: ssid
         type: string
         description: >-

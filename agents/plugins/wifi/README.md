@@ -100,10 +100,11 @@ Neither action takes parameters.
 Rows are pipe-delimited. `list_networks` emits zero or more `wifi|...` rows, or a single `wifi|info|...`, `wifi|error|...` or `wifi|scan_output|...` row when the scan could not enumerate real access points; `connected` emits one `connected|...` row (Windows emits one per connected adapter), always seven cells after the key: `connected|ssid|signal|security|bssid|<interface, adapter description or channel>|channel|noise_dbm`. Cell five is the Linux interface name, the Windows adapter description and the macOS channel number; the `channel` cell is the 802.11 channel on every OS and the `noise_dbm` cell is the CoreWLAN noise floor on macOS and `-` elsewhere, so on macOS the channel number is in both cell five and the `channel` cell. A missing channel or noise is `-`; every status row (`none`, `unknown`) carries `|-|-` so the width never changes. The dashboard's live card shows the first five cells. The fourth and fifth `list_networks` columns mean different things per OS (see the table below), and the `wifi|scan_output|<blob>` fallback, the raw `iwlist` text after ESSID, Quality and Encryption filtering, fills none of the declared columns and is one opaque field. Every free-text field (SSID, security, BSSID, raw scan text) is escaped through `safe_output_field` at the emission site, because `wifi` is not a key-value plugin on the server and an unescaped `|` or newline in an attacker-controlled SSID would shift columns or fabricate a row.
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
-**`device.wifi.connected` — `ssid|signal|security|bssid|interface_or_channel|channel|noise_dbm`**
+**`device.wifi.connected` — `row_kind|ssid|signal|security|bssid|interface_or_channel|channel|noise_dbm`**
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
+| `row_kind` | string | `connected` | Windows, Linux, macOS | `connected` | Field 0 of every row: the literal connected. |
 | `ssid` | string | - | Windows, Linux, macOS | `none` | The connected network's SSID; sentinel none/unknown when disconnected or undetermined; <ssid-withheld> on macOS when Location Services blocks the read on an otherwise-live association; <hex:...> on the Linux D-Bus leg for a non-UTF-8 SSID. Values: SSID text, none, unknown, <ssid-withheld>, or <hex:...>. |
 | `signal` | string | - | Windows, Linux, macOS | `Not connected` | Signal strength using the same per-OS units as list_networks' signal field; on a disconnected/undetermined sentinel row this carries the free-text message instead (e.g. "Not connected"). Values: integer, or a free-text sentinel message. |
 | `security` | string | - | Windows, Linux, macOS | `0` | Security type of the connected access point; "unknown" on the Linux iwconfig blob fallback; "0" on the disconnected/undetermined sentinel. Values: free text, unknown, or 0. |
@@ -155,7 +156,7 @@ Rows are pipe-delimited. `list_networks` emits zero or more `wifi|...` rows, or 
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-24 · administrator, adapter present and not associated · leg-hash 743da65ed2a5
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-24 · administrator, adapter present and not associated · leg-hash 909175624d16
 
 ```
 == action=list_networks
@@ -167,7 +168,7 @@ connected|none|Not connected|0|none|none|-|-
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-24 · euid 501 · leg-hash 743da65ed2a5
+**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-24 · euid 501 · leg-hash 909175624d16
 
 ```
 == action=list_networks
@@ -179,7 +180,7 @@ connected|none|Not connected|0|none|none|-|-
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-23 · euid 0 · leg-hash 743da65ed2a5
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-23 · euid 0 · leg-hash 909175624d16
 
 ```
 == action=list_networks
@@ -206,7 +207,7 @@ connected|unknown|Wi-Fi connection state could not be determined (NetworkManager
 - Plugin: `agents/plugins/wifi/src/wifi_corewlan.hpp` · `agents/plugins/wifi/src/wifi_corewlan.mm` · `agents/plugins/wifi/src/wifi_parsers.hpp` · `agents/plugins/wifi/src/wifi_plugin.cpp` · `agents/plugins/wifi/src/wifi_win.hpp`
 - Definitions: `content/definitions/wifi.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_c.hpp`
-- Tests: `tests/unit/test_wifi_corewlan.cpp` · `tests/unit/test_wifi_local_dispatcher.cpp` · `tests/unit/test_wifi_parsers.cpp` · `tests/unit/test_wifi_win.cpp`
+- Tests: `tests/test_wifi_definition.py` · `tests/unit/test_wifi_corewlan.cpp` · `tests/unit/test_wifi_local_dispatcher.cpp` · `tests/unit/test_wifi_parsers.cpp` · `tests/unit/test_wifi_win.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
 - Changelog: `changelog.d/2026-12-22-wifi-channel-noise.changed.md` · `changelog.d/6577-wifi-windows-failures-and-wpa3.fixed.md`
 <!-- END GENERATED -->
