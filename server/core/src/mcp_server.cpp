@@ -5793,8 +5793,8 @@ static const ToolDef kTools[] = {
      "shown in root, and the hand-set person still counts as well (list_account_persons shows both and "
      "sets shadowed when they differ). Result: changed false means the person was already set (no new "
      "version, no audit row); root is the principal's displayed person after the call. The change and "
-     "its account_person.set audit row commit in one transaction. Errors: invalid_principal and "
-     "invalid_person (-32602) are terminal, fix the parameter; a refused audit row (nothing was "
+     "its account_person.set audit row commit in one transaction. Errors: an invalid principal or "
+     "person_id (-32602) is terminal, fix the parameter; a refused audit row (nothing was "
      "changed) and a store fault are retryable (retry_after_ms 5000). A store fault says which case "
      "it is: nothing was changed (no commit was asked for; repeat the call), or the change may or "
      "may not have been applied (read list_account_persons to confirm before repeating); repeating "
@@ -5816,7 +5816,7 @@ static const ToolDef kTools[] = {
      "saml: principal id, at most 255 bytes; engine:, ad: and upper-case prefixes are refused. Result: "
      "changed false means the account had no hand-set person (no new version, no audit row); root is "
      "the principal's displayed person after the call. The change and its account_person.cleared audit "
-     "row commit in one transaction. Errors: invalid_principal (-32602) is terminal, fix the "
+     "row commit in one transaction. Errors: an invalid principal (-32602) is terminal, fix the "
      "parameter; a refused audit row (nothing was changed) and a store fault are retryable "
      "(retry_after_ms 5000). A store fault says which case it is: nothing was changed (no commit was "
      "asked for; repeat the call), or the change may or may not have been applied (read "
@@ -16003,7 +16003,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     if (decision.outcome == rs::AdminDecision::Outcome::kUnavailable) {
                         spdlog::warn("{}: {} (user={})", tool_name, decision.audit_reason,
                                      session->username);
-                        // The check before the ticket answered, so at the supervised tier the
+                        // The check before the ticket passed, so at the supervised tier the
                         // ticket was spent before this second check failed.
                         res.set_content(
                             a4_error(kInternalError, decision.message,

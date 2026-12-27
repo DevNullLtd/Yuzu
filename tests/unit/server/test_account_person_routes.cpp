@@ -436,8 +436,10 @@ TEST_CASE("account person MCP twins: a caller demoted after the approval does no
         const std::string approval_id = fx.h.mcp_mint_and_approve("set_account_person", args);
         // With RBAC on the caller's authority is its Administrator grant and its local role is
         // user, so turning enforcement off demotes it (this harness has no session store, which
-        // unassign_role needs). With RBAC off a second Administrator goes in first, so the
-        // last-Administrator guard lets the local role change.
+        // unassign_role needs). That leg therefore mints and is approved under RBAC on and is
+        // recalled under RBAC off: a grant removed while enforcement stays on is not covered here.
+        // With RBAC off a second Administrator goes in first, so the last-Administrator guard lets
+        // the local role change.
         if (rbac_on) {
             REQUIRE(fx.h.rbac->set_rbac_enabled(false).has_value());
         } else {
