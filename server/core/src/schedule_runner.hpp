@@ -131,10 +131,12 @@ public:
     using OutboxExistsFn = std::function<std::expected<bool, std::string>(const std::string&)>;
 
     /// The leader term this replica holds now: the lock name and the current epoch, or nullopt
-    /// when it is not the leader. Read for the person-mapping refusal retire only, which is
-    /// epoch-fenced like the outbox claim (ApprovalManager::retire_schedule_tickets_fenced), so a
-    /// stale ex-leader cannot retire as refused a ticket the new leader is queuing. REQUIRED for
-    /// that path: unset, nullopt or a throw holds the occurrence (fail closed) for the leader.
+    /// when it is not the leader. Read once per approval-gated fire, BEFORE the ticket and
+    /// ledger reads, for the person-mapping refusal retire only, which is fenced on that term
+    /// (ApprovalManager::retire_schedule_tickets_fenced), so a ticket another leader queued after
+    /// those reads is not retired as refused (except the outbox claim's own in-flight window,
+    /// stated there). REQUIRED for that path: unset, nullopt or a throw holds the occurrence
+    /// (fail closed) for the leader.
     using LeaderFenceFn = std::function<std::optional<ScheduleRetireFence>()>;
 
     struct Deps {
@@ -226,11 +228,17 @@ private:
     // marks tickets the outbox ledger showed were used by an earlier occurrence,
     // "person-mapping-refused:<key>" a ticket retired without a run).
     // `retired_out`, when given, receives how many tickets THIS call retired (0 when another
-    // caller got there first); it is written only on success. `fenced` epoch-fences the retire
-    // through Deps::leader_fence_fn (the person-mapping refusal); a stale epoch holds.
+    // caller got there first); it is written only on success. `fence`, when given, epoch-fences
+    // the retire (the person-mapping refusal): its value is the term read BEFORE this tick read
+    // the tickets and the ledger (leader_fence()), so any change of leader since then fences the
+    // retire out; an error in it holds without a retire.
     bool settle_tickets(const InstructionSchedule& s, const std::vector<std::string>& observed,
                         const std::string& decided_by, const std::string& key,
-                        int* retired_out = nullptr, bool fenced = false);
+                        int* retired_out = nullptr,
+                        const std::expected<ScheduleRetireFence, std::string>* fence = nullptr);
+    // The term this replica holds now, from Deps::leader_fence_fn: an error when the seam is
+    // unset, answers nullopt (not the leader) or throws.
+    std::expected<ScheduleRetireFence, std::string> leader_fence();
     std::expected<std::vector<std::string>, std::string>
     outbox_occurrences_for(const std::string& approval_id);
     std::expected<bool, std::string> outbox_has_occurrence(const std::string& key);

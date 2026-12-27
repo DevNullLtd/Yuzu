@@ -43,11 +43,13 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <future>
 #include <map>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -74,7 +76,7 @@ struct EnqueueRecord {
 // exactly one caller in the whole test tree (this file), so growing its
 // setup function was safe under the PgTestTemplate replay-fingerprint rule
 // (no other TU shares this key, so there's no divergent setup to conflict
-// with). Now covers all 4 stores.
+// with). Now covers all 4 stores, plus the leader_elector schema the fenced refusal retire reads.
 yuzu::test::PgTestTemplate schedrunner_instr_tpl{
     "schedrunnerinstr", [](const std::string& dsn) {
         yuzu::server::pg::PgPool pool{{.conninfo = dsn, .size = 1}};
@@ -173,6 +175,7 @@ struct Harness {
     // The epoch the runner's leader fence seam answers (nullopt = not the leader). The seeded
     // leader_state row holds kHarnessLeaderEpoch, so any other value is a stale ex-leader.
     std::optional<std::int64_t> leader_epoch{kHarnessLeaderEpoch};
+    bool leader_fence_throws{false}; // the fence seam throws (the runner must hold)
 
     ScheduleRunner runner;
 
@@ -237,6 +240,8 @@ struct Harness {
                   return outbox_rows.contains(occurrence_id);
               },
               .leader_fence_fn = [this]() -> std::optional<yuzu::server::ScheduleRetireFence> {
+                  if (leader_fence_throws)
+                      throw std::runtime_error("fence boom");
                   if (!leader_epoch)
                       return std::nullopt;
                   return yuzu::server::ScheduleRetireFence{
@@ -2881,6 +2886,79 @@ TEST_CASE("ScheduleRunner: a stale leader's refusal retire is fenced out, so the
     CHECK(denied_details(runner_audit).empty());
 }
 
+TEST_CASE("ScheduleRunner: a change of leader after the tick read the tickets fences the refusal "
+          "retire out, even when leadership comes back to this replica",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    const auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+    // A to B to A inside one tick: during this tick's ledger read another replica leads
+    // (it could queue the ticket after this read) and then this replica leads again under a
+    // NEW epoch, which is what the seam answers by the time the refusal retires.
+    constexpr std::int64_t kReturnedEpoch = kHarnessLeaderEpoch + 2;
+    bool moved = false;
+    h.on_ledger_read = [&](const std::string& approval_id) {
+        if (moved || approval_id != p1)
+            return;
+        moved = true;
+        h.exec_sql("UPDATE leader_elector.leader_state SET current_leader_epoch = " +
+                   std::to_string(kReturnedEpoch));
+        h.leader_epoch = kReturnedEpoch;
+    };
+
+    h.runner.tick();
+    REQUIRE(moved);
+    CHECK(h.enqueues.empty());
+    CHECK(h.approvals.get(p1)->consumed_at == 0); // fenced out under the term read first
+    CHECK(denied_details(runner_audit).empty());
+    CHECK(h.approvals.query({.status = "pending"}).empty());
+    CHECK(h.get(id).next_execution_at == 1);
+
+    // The next tick reads the current term first and refuses normally.
+    h.on_ledger_read = nullptr;
+    h.runner.tick();
+    CHECK(h.approvals.get(p1)->consumed_by.starts_with("schedule:person-mapping-refused:"));
+    CHECK(denied_details(runner_audit).size() == 1);
+}
+
+TEST_CASE("ScheduleRunner: a throwing leader fence seam holds the refused ticket",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    const auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+    h.leader_fence_throws = true;
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.approvals.get(p1)->consumed_at == 0);
+    CHECK(denied_details(runner_audit).empty());
+    CHECK(h.get(id).next_execution_at == 1);
+}
+
 TEST_CASE("ApprovalManager::retire_schedule_tickets_fenced: applies only under the current epoch",
           "[schedule][runner][approval][approval_manager][pg]") {
     Harness h;
@@ -2914,6 +2992,36 @@ TEST_CASE("ApprovalManager::retire_schedule_tickets_fenced: applies only under t
         const auto r = h.approvals.retire_schedule_tickets_fenced(
             id, "k:1", {p1}, {.lock_name = "Not-Valid", .epoch = kHarnessLeaderEpoch});
         REQUIRE_FALSE(r.has_value());
+        CHECK(h.approvals.get(p1)->consumed_at == 0);
+    }
+    SECTION("an epoch change in flight blocks the retire, which then fences out") {
+        // Another session changes the epoch and has not committed: the strict fence reads the
+        // leader row FOR SHARE, so the retire waits for that change and then sees the new epoch.
+        yuzu::server::pg::PgConn other{PQconnectdb(h.instr_db.dsn().c_str())};
+        REQUIRE(PQstatus(other.get()) == CONNECTION_OK);
+        {
+            yuzu::server::pg::PgResult b{PQexec(other.get(), "BEGIN")};
+            REQUIRE(b.status() == PGRES_COMMAND_OK);
+            const std::string bump = "UPDATE leader_elector.leader_state SET current_leader_epoch = " +
+                                     std::to_string(kHarnessLeaderEpoch + 1);
+            yuzu::server::pg::PgResult u{PQexec(other.get(), bump.c_str())};
+            REQUIRE(u.status() == PGRES_COMMAND_OK);
+        }
+        auto pending = std::async(std::launch::async, [&] {
+            return h.approvals.retire_schedule_tickets_fenced(
+                id, "k:1", {p1}, {.lock_name = lock, .epoch = kHarnessLeaderEpoch});
+        });
+        // Give the retire time to reach the row lock. If it has not by the commit, it reads the
+        // committed new epoch instead: the same outcome, so this wait cannot make the test pass
+        // wrongly, only (with an unfenced or unlocked retire) let it fail as it should.
+        CHECK(pending.wait_for(std::chrono::milliseconds(500)) == std::future_status::timeout);
+        {
+            yuzu::server::pg::PgResult c{PQexec(other.get(), "COMMIT")};
+            REQUIRE(c.status() == PGRES_COMMAND_OK);
+        }
+        const auto r = pending.get();
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with("fenced out"));
         CHECK(h.approvals.get(p1)->consumed_at == 0);
     }
     SECTION("the current epoch retires once, then matches nothing") {

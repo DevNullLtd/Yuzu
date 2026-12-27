@@ -1031,8 +1031,8 @@ public:
     /// Deliberately NOT epoch-fenced, except the person-mapping refusal site (an APPROVED
     /// ticket the current leader may be queuing), which uses retire_schedule_tickets_fenced
     /// below. Otherwise the only fenced write is the outbox INSERT (`ScheduleRunner::tick` is
-    /// FencedLeaderOnly). On the enqueue paths the retire only runs after the outbox row exists (Enqueued or AlreadyEnqueued, whoever wrote it). On the
-    /// rejected-skip path there is no outbox row; the retire is an observed-ids-only CAS from
+    /// FencedLeaderOnly). On the enqueue paths the retire only runs after the outbox row exists
+    /// (Enqueued or AlreadyEnqueued, whoever wrote it). On the rejected-skip path there is no outbox row; the retire is an observed-ids-only CAS from
     /// unsettled, so a stale leader can only settle tickets it saw (the deny direction).
     /// Fencing it would only turn a harmless late settle into an extra held tick.
     ///
@@ -1043,12 +1043,16 @@ public:
     retire_schedule_tickets(const std::string& schedule_id, const std::string& occurrence_id,
                             const std::vector<std::string>& ids);
 
-    /// The same retire, epoch-fenced: the UPDATE carries the leader-epoch predicate, so it
+    /// The same retire, epoch-fenced in the strict form (LeaderElector::epoch_fence_share_sql:
+    /// the leader row is read FOR SHARE, so a change of leader cannot commit while it runs): it
     /// settles nothing unless `fence.epoch` is the current epoch of `fence.lock_name`. Used
-    /// for the person-mapping refusal only (the one retire that runs before any outbox row
-    /// exists and records a refusal): a stale ex-leader can then no longer retire, as refused,
-    /// a ticket the new leader is queuing. A stale epoch (or no leader row) is an error, never
-    /// 0, so the caller holds the occurrence for the current leader.
+    /// for the person-mapping refusal only (the one retire of an APPROVED ticket before any
+    /// outbox row exists, and it records a refusal), with the term the runner read before its
+    /// ticket and ledger reads, so another leader cannot have queued the ticket unseen. What
+    /// remains is the outbox claim's own window: an earlier leader's queue statement still in
+    /// flight across the change of leader (that claim's fence is the non-strict form). A stale
+    /// epoch, no leader row or an invalid lock name is an error, never 0, so the caller holds
+    /// the occurrence for the current leader.
     [[nodiscard]] std::expected<int, std::string>
     retire_schedule_tickets_fenced(const std::string& schedule_id,
                                    const std::string& occurrence_id,

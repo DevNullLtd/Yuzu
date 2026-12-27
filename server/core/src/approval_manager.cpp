@@ -2362,15 +2362,16 @@ ApprovalManager::retire_schedule_core(const std::string& schedule_id,
         return PQntuples(res.get());
     }
 
-    // Fenced: ONE autocommit statement (the fence's isolation contract, leader_elector.hpp),
-    // so the epoch is read under the same snapshot as the write. The fence is evaluated once
+    // Fenced: ONE autocommit statement, strict form (leader_elector.hpp): the fence row is read
+    // FOR SHARE, so an epoch change cannot commit while this retire runs, and a retire that
+    // meets an uncommitted epoch change waits for it and fences out. The fence is evaluated once
     // (the MATERIALIZED CTE) and returned beside the count, so a stale epoch is told apart from
-    // "another caller settled it first". A NULL fence (no leader row) counts as stale.
-    // epoch_fence_sql renders a validated lock name and an integer as literals (an invalid
-    // name renders (1=0), fenced closed).
-    const std::string fence_sql = LeaderElector::epoch_fence_sql(fence->lock_name, fence->epoch);
-    const std::string fenced_sql = "WITH fence AS MATERIALIZED (SELECT COALESCE(" + fence_sql +
-                                   ", false) AS ok), upd AS (" + retire_sql +
+    // "another caller settled it first"; no leader row is false. epoch_fence_share_sql renders a
+    // validated lock name and an integer as literals (an invalid name renders (1=0)).
+    const std::string fence_sql =
+        LeaderElector::epoch_fence_share_sql(fence->lock_name, fence->epoch);
+    const std::string fenced_sql = "WITH fence AS MATERIALIZED (SELECT " + fence_sql +
+                                   " AS ok), upd AS (" + retire_sql +
                                    " AND (SELECT ok FROM fence) RETURNING 1) "
                                    "SELECT (SELECT ok FROM fence), (SELECT count(*) FROM upd)";
     pg::PgResult res = pg::exec_params(lease.get(), fenced_sql.c_str(),
@@ -2382,7 +2383,7 @@ ApprovalManager::retire_schedule_core(const std::string& schedule_id,
         return std::unexpected("approval store temporarily unavailable (retire failed)");
     }
     if (std::string_view(PQgetvalue(res.get(), 0, 0)) != "t")
-        return std::unexpected("fenced out: leadership moved (retire not applied)");
+        return std::unexpected("fenced out: not the current leader (retire not applied)");
     return std::atoi(PQgetvalue(res.get(), 0, 1));
 }
 

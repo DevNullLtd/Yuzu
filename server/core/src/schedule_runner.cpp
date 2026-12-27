@@ -355,6 +355,11 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
     // occurrence. They are settled directly (below) rather than left to linger.
     std::vector<std::string> spent_ids;
 
+    // The leader term, read BEFORE the tickets and the ledger: a person-mapping refusal below
+    // retires only under this term (settle_tickets' fence), so a change of leader at any point
+    // after this read (even one that comes back to this replica) fences the retire out.
+    const auto tick_fence = leader_fence();
+
     auto approved = d_.approval_manager->query({.status = "approved", .submitted_by = s.created_by});
     // Collected over the WHOLE snapshot before any ticket is acted on: the loop below fires
     // (and settles) the first eligible ticket it meets, which may come before an older
@@ -481,12 +486,13 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
                 // beside (or after) the fresh ask raised below. A retire failure holds the
                 // occurrence and the next tick checks and retires again (the retire is
                 // idempotent).
-                // Epoch-fenced, like the outbox claim: a stale ex-leader's retire applies nothing
-                // and holds, so it cannot mark as refused a ticket the new leader is queuing.
+                // Epoch-fenced under the term read before this tick's reads (tick_fence): if the
+                // leader changed since, the retire applies nothing and holds, so it cannot mark as
+                // refused a ticket another leader queued after this tick read the ledger.
                 int retired = 0;
                 if (!settle_tickets(s, {a.id}, "person-mapping",
                                     "person-mapping-refused:" + occurrence_key(s), &retired,
-                                    /*fenced=*/true))
+                                    &tick_fence))
                     return false;
                 // 0: the ticket was settled between this tick's read and the retire (the expiry
                 // sweep, or an earlier leader's runner, possibly as the ticket that ran), so this
@@ -494,9 +500,10 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
                 if (retired == 0)
                     continue;
                 // Defence in depth behind the fence: the ledger shows this ticket queued after
-                // this tick read it. Under the fence that needs a leader whose queue lands inside
-                // this retire's own statement (the fence's isolation window, leader_elector.hpp),
-                // so this tick writes no denied row for it. An unreadable ledger still audits.
+                // this tick read it. Under the fence that needs an earlier leader's queue statement
+                // still in flight across the change of leader (the outbox claim's own isolation
+                // window, leader_elector.hpp), so this tick writes no denied row for it. An
+                // unreadable ledger still audits.
                 const auto queued_elsewhere = outbox_occurrences_for(a.id);
                 if (queued_elsewhere && !queued_elsewhere->empty()) {
                     spdlog::warn("schedule_runner: schedule '{}' (id={}) approval {} was queued by "
@@ -632,20 +639,18 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
 bool ScheduleRunner::settle_tickets(const InstructionSchedule& s,
                                     const std::vector<std::string>& observed,
                                     const std::string& decided_by,
-                                    const std::string& key, int* retired_out, bool fenced) {
+                                    const std::string& key, int* retired_out,
+                                    const std::expected<ScheduleRetireFence, std::string>* fence) {
     std::string failure;
     try {
         std::expected<int, std::string> retired = std::unexpected(std::string("not attempted"));
-        if (!fenced) {
+        if (fence == nullptr)
             retired = d_.approval_manager->retire_schedule_tickets(s.id, key, observed);
-        } else if (!d_.leader_fence_fn) {
-            retired = std::unexpected(std::string("leader fence not wired"));
-        } else if (const auto fence = d_.leader_fence_fn(); !fence) {
-            retired = std::unexpected(std::string("not the leader"));
-        } else {
+        else if (!*fence)
+            retired = std::unexpected(fence->error());
+        else
             retired = d_.approval_manager->retire_schedule_tickets_fenced(s.id, key, observed,
-                                                                         *fence);
-        }
+                                                                         **fence);
         if (retired) {
             if (retired_out != nullptr)
                 *retired_out = *retired;
@@ -667,6 +672,20 @@ bool ScheduleRunner::settle_tickets(const InstructionSchedule& s,
                  "by {}): {}; holding the occurrence",
                  s.name, s.id, key, decided_by, failure);
     return false;
+}
+
+std::expected<ScheduleRetireFence, std::string> ScheduleRunner::leader_fence() {
+    if (!d_.leader_fence_fn)
+        return std::unexpected("leader fence not wired");
+    try {
+        if (auto fence = d_.leader_fence_fn())
+            return *std::move(fence);
+        return std::unexpected("not the leader");
+    } catch (const std::exception& e) {
+        return std::unexpected(std::string("leader fence threw: ") + e.what());
+    } catch (...) {
+        return std::unexpected("leader fence threw a non-std exception");
+    }
 }
 
 // The outbox ledger reads. An unwired seam or a throw is an ERROR (hold), never an empty

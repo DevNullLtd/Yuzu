@@ -22,6 +22,12 @@ Required statements (each is one requirement id below):
   * no-raw-compare    approval_manager.cpp defines no raw-name same_human_root;
   * schedule-recheck  the schedule runner asks schedule_redemption_check before it fires an
                       approved ticket;
+  * leader-fence-wired server.cpp gives the ScheduleRunner its leader fence seam, on the
+                      LeaderElector's epoch and kServerBackgroundLeaderLock (the lock and epoch
+                      the outbox claim is fenced on); a dropped seam holds every refused ticket;
+  * refusal-fenced    the runner reads that term (leader_fence) BEFORE it reads the approved
+                      tickets, and the person-mapping refusal retire is fenced on that captured
+                      term (&tick_fence), so a change of leader after the reads fences it out;
   * stop-reset-order  stop() resets the store AFTER approval_manager_ (the borrower of its resolver
                       pointer) and BEFORE audit_store_ and pg_pool_ (which it borrows);
   * cover-resolver    covers_continuation decides its same-human question through review_roots over
@@ -81,6 +87,13 @@ PAGE_RAW = re.compile(r"\.submitted_by(==|!=)session->username")
 PRESEED = ("for(constauto&pair:ApprovalManager::kPersonMappingRefusals)"
            "metrics_.counter(ApprovalManager::kPersonMappingRefusedMetric,"
            '{{"op",std::string(pair.op)},{"reason",std::string(pair.reason)}});')
+FENCE_SEAM = ".leader_fence_fn=[this]()->std::optional<yuzu::server::ScheduleRetireFence>{"
+FENCE_WINDOW = 400  # the seam's body follows its opener within this many squashed characters
+FENCE_EPOCH = "constautoepoch=leader_elector_->epoch();"
+FENCE_LOCK = ".lock_name=yuzu::server::kServerBackgroundLeaderLock,.epoch=*epoch"
+TICK_FENCE = "constautotick_fence=leader_fence();"
+TICKETS_READ = 'autoapproved=d_.approval_manager->query({.status="approved",.submitted_by=s.created_by});'
+REFUSAL_FENCED = "&retired,&tick_fence))"
 MANAGER_METRICS = "approval_manager_->set_metrics(&metrics_);"
 STORE_METRICS = "account_person_store_->set_metrics(&metrics_);"
 
@@ -126,6 +139,14 @@ def check(files: dict[str, str]) -> list[str]:
         failures.append("no-raw-compare")
     if SCHED not in runner:
         failures.append("schedule-recheck")
+    at_seam = server.find(FENCE_SEAM)
+    seam_window = server[at_seam:at_seam + FENCE_WINDOW] if at_seam >= 0 else ""
+    if FENCE_EPOCH not in seam_window or FENCE_LOCK not in seam_window:
+        failures.append("leader-fence-wired")
+    at_tick_fence = runner.find(TICK_FENCE)
+    at_tickets = runner.find(TICKETS_READ)
+    if not (0 <= at_tick_fence < at_tickets) or REFUSAL_FENCED not in runner:
+        failures.append("refusal-fenced")
     if PAGE_ROOTS not in page:
         failures.append("page-roots")
     if PAGE_RAW.search(page):
@@ -152,6 +173,8 @@ MUTATIONS = {
     "stop-reset-order": (SERVER, STORE_RESET, "noop();"),
     "cover-resolver": (MANAGER, COVER, "review_roots(raw,nullptr,reviewer,principal,{});"),
     "schedule-recheck": (RUNNER, SCHED, "constautoverdict=noop(a);"),
+    "leader-fence-wired": (SERVER, FENCE_LOCK, ".lock_name=\"other\",.epoch=*epoch"),
+    "refusal-fenced": (RUNNER, REFUSAL_FENCED, "&retired,nullptr))"),
     "page-roots": (PAGE, PAGE_ROOTS, "ViewerRootsviewer_roots(raw,"),
     "page-no-raw": (PAGE, "namespace{", "namespace{boolf(){returna.submitted_by==session->username;}"),
     "refusal-preseed": (SERVER, "ApprovalManager::kPersonMappingRefusals)",
