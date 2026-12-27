@@ -1500,6 +1500,15 @@ ScimStore::take_username_turn(const std::string& username,
         return out; // Unavailable
     const std::size_t size = pool_.size();
     if (size <= 2) {
+        // The cross-replica turn is off for this pool size, and nothing else says so: log it
+        // once per process (a line per create would flood).
+        static std::once_flag skipped_logged;
+        std::call_once(skipped_logged, [size] {
+            spdlog::warn("ScimStore: the Postgres pool has {} connection(s); the cross-replica "
+                         "userName turn needs at least 3, so creates serialise within this "
+                         "process only",
+                         size);
+        });
         out.outcome = UserNameTurnOutcome::Skipped;
         return out;
     }

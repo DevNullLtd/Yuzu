@@ -693,7 +693,8 @@ public:
                      ///< before it (the per-replica cap). Nothing is held.
         Skipped,     ///< The pool is too small to pin a connection for a turn and still leave
                      ///< the handler its own (size 2 or less). Nothing is held: the caller falls
-                     ///< back to its in-process serialisation only. A production pool is 16.
+                     ///< back to its in-process serialisation only (logged once per process). The
+                     ///< default pool is 16 (`--postgres-pool-size`).
     };
     struct UserNameTurnResult {
         UserNameTurnOutcome outcome{UserNameTurnOutcome::Unavailable};
