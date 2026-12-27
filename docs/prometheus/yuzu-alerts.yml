@@ -2714,7 +2714,8 @@ groups:
             guard=resource is a User or Group lookup, guard=provenance and
             guard=role are the deprovision and revive guards (the role guard
             includes the role re-check of a POST that revives a removed
-            account). Nothing was refused and the failed read changed nothing,
+            account, and the account-state read of a POST's elevated-tombstone
+            and externalId refusals). Nothing was refused and the failed read changed nothing,
             but the IdP has to retry for the work to complete, so a sustained
             rate means provisioning, and above all leavers' deactivations, are
             running late. This is not a credential failure or a provenance
@@ -2722,8 +2723,9 @@ groups:
             /readyz, the yuzu_pg_* pool and connect alerts, and the server
             ERROR log lines "ScimRoutes: bearer validation", "ScimRoutes: user
             lookup", "ScimRoutes: group lookup", "ScimRoutes: provenance check",
-            "ScimRoutes: deprovision role check" and "ScimRoutes: revive role
-            check"; then confirm in the IdP's provisioning log that the retries
+            "ScimRoutes: deprovision role check", "ScimRoutes: revive role
+            check", "ScimRoutes: elevated-tombstone refusal" and "ScimRoutes:
+            externalId refusal"; then confirm in the IdP's provisioning log that the retries
             succeed. The counter is in memory, so it moves while the database
             is down, but this rule only fires once Prometheus manages to scrape
             /metrics. Do not rely on it to page DURING a full database outage:
