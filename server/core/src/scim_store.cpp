@@ -1428,9 +1428,11 @@ bool turn_username_ok(const std::string& u) {
 /// the end of the session is then neither answered nor seen to close the connection (a bare
 /// literal inside a catch-all; a similar failure to the one the shared `PgSessionAdvisoryLockGuard`
 /// logs, at `error` rather than `critical`, and without its rollback and retried unlock, which a
-/// connection that only ever runs the try-lock statement does not need). A temporary cannot be
-/// passed as the unlock text. Declare it AFTER the lease so it runs first. `dismiss()` is for the
-/// two cases where no lock is held, or where `PgSessionAdvisoryLockGuard` has taken over.
+/// connection that only ever runs the try-lock statement does not need). An answered end is
+/// followed by one probe statement, so libpq reads the close and the pool discards the connection.
+/// A temporary cannot be passed as the unlock text. Declare it AFTER the lease so it runs first.
+/// `dismiss()` is for the two cases where no lock is held, or where `PgSessionAdvisoryLockGuard`
+/// has taken over.
 class TurnLockRelease {
 public:
     TurnLockRelease(PGconn* conn, const std::string& unlock_sql) noexcept
@@ -1453,7 +1455,14 @@ public:
         if (PQstatus(conn_) != CONNECTION_OK)
             return;
         pg::PgResult ended{PQexec(conn_, "SELECT pg_terminate_backend(pg_backend_pid())")};
-        if (ended.ok() || PQstatus(conn_) != CONNECTION_OK)
+        if (ended.ok()) {
+            // The backend is exiting, but libpq reads the close only on its next read: a probe
+            // lets it mark the connection bad, so the pool discards the connection instead of
+            // handing it to the next lessee, whose first statement would fail.
+            pg::PgResult probe{PQexec(conn_, "SELECT 1")};
+            return;
+        }
+        if (PQstatus(conn_) != CONNECTION_OK)
             return;
         try {
             spdlog::error("ScimStore: the username turn lock could not be released or its session "
