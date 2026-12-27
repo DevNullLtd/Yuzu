@@ -22053,13 +22053,20 @@ private:
                 const auto epoch = leader_elector_->epoch();
                 if (!epoch)
                     return yuzu::server::OutboxEnqueueOutcome::FencedOut; // not leader — defer
+                // Four-eyes P3: an approval-gated fire carries the term it read before its
+                // ticket reads; the claim is fenced on that term, so a change of leader since
+                // then fences it out (the claim's own SQL fence decides; this early check only
+                // saves the round trip).
+                const std::int64_t fence = req_in.fence_epoch.value_or(*epoch);
+                if (fence != *epoch)
+                    return yuzu::server::OutboxEnqueueOutcome::FencedOut;
                 yuzu::server::OutboxEnqueueRequest req = req_in;
                 if (req.command_id.empty())
                     req.command_id =
                         req.plugin + "-" +
                         auth::AuthManager::bytes_to_hex(auth::AuthManager::random_bytes(16));
                 return command_outbox_store_->claim_and_enqueue(
-                    req, yuzu::server::kServerBackgroundLeaderLock, *epoch);
+                    req, yuzu::server::kServerBackgroundLeaderLock, fence);
             },
             // D7/PLAN-003 (p14) — re-verify the arming principal's CURRENT
             // authority for this plugin.action before every fire (both the

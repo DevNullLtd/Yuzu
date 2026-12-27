@@ -68,6 +68,7 @@ struct EnqueueRecord {
     std::string principal;
     std::string approval_id; // non-empty iff this occurrence cleared an approval gate
     std::string params;      // raw OutboxEnqueueRequest::parameters (canonical JSON)
+    std::optional<std::int64_t> fence_epoch; // the term the claim is fenced on (approval fires)
 };
 
 // InstructionStore is now a migrated Postgres store (ADR-0058). ADR-0065
@@ -200,9 +201,13 @@ struct Harness {
               // dispatching inline, and returns the test-controlled outcome.
               .enqueue_fn = [this](const yuzu::server::OutboxEnqueueRequest& req)
                   -> yuzu::server::OutboxEnqueueOutcome {
+                  // Models the claim's epoch fence: a claim fenced on a term that is no longer
+                  // the current one (leader_epoch) is fenced out and writes nothing.
+                  if (req.fence_epoch && (!leader_epoch || *req.fence_epoch != *leader_epoch))
+                      return yuzu::server::OutboxEnqueueOutcome::FencedOut;
                   enqueues.push_back({req.occurrence_id, req.plugin, req.action, req.scope_expr,
                                      req.execution_id, req.principal, req.approval_id,
-                                     req.parameters});
+                                     req.parameters, req.fence_epoch});
                   if (on_enqueue_hook)
                       on_enqueue_hook();
                   if (throw_on_enqueue)
@@ -2817,7 +2822,8 @@ TEST_CASE("ScheduleRunner: a refused ticket another runner queued meanwhile writ
     REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
     m.map("admin", "p-one");
     m.map("boss", "p-one");
-    // Stands in for a queue inside the fence's isolation window (leader_elector.hpp): the
+    // Stands in for a queue inside the outbox claim's own window (an earlier leader's claim not yet
+    // committed across the change of leader, leader_elector.hpp): the
     // occurrence is queued under this ticket after this tick's first ledger read, i.e. the
     // read made after the refusal retire sees it.
     h.on_ledger_read = [&](const std::string& approval_id) {
@@ -2933,6 +2939,56 @@ TEST_CASE("ScheduleRunner: a change of leader after the tick read the tickets fe
     CHECK(denied_details(runner_audit).size() == 1);
 }
 
+TEST_CASE("ScheduleRunner: an approval-gated claim is fenced on the term read before the tick's reads",
+          "[schedule][runner][approval][pg]") {
+    Harness h;
+    h.model_outbox = true;
+    const auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+
+    SECTION("an approval-gated fire carries the term; an auto fire carries none") {
+        h.runner.tick();
+        REQUIRE(h.enqueues.size() == 1);
+        CHECK(h.enqueues[0].approval_id == p1);
+        CHECK(h.enqueues[0].fence_epoch == std::optional<std::int64_t>{kHarnessLeaderEpoch});
+    }
+
+    SECTION("a change of leader after the ledger read fences the claim out, even when "
+            "leadership comes back to this replica") {
+        // A to B to A between this tick's reads and its claim: another replica may have judged
+        // (and refused) the ticket meanwhile, so the claim must not run under the newer term.
+        bool moved = false;
+        h.on_ledger_read = [&](const std::string& approval_id) {
+            if (moved || approval_id != p1)
+                return;
+            moved = true;
+            h.leader_epoch = kHarnessLeaderEpoch + 2;
+        };
+        h.runner.tick();
+        REQUIRE(moved);
+        CHECK(h.enqueues.empty());
+        CHECK(h.approvals.get(p1)->consumed_at == 0);
+        CHECK(h.get(id).next_execution_at == 1);
+
+        // The next tick reads the current term first and queues under it.
+        h.on_ledger_read = nullptr;
+        h.runner.tick();
+        REQUIRE(h.enqueues.size() == 1);
+        CHECK(h.enqueues[0].fence_epoch == std::optional<std::int64_t>{kHarnessLeaderEpoch + 2});
+        CHECK(h.approvals.get(p1)->consumed_at != 0);
+    }
+
+    SECTION("no leader term when the tick starts holds the fire without a claim") {
+        h.leader_epoch = std::nullopt;
+        h.runner.tick();
+        CHECK(h.enqueues.empty());
+        CHECK(h.approvals.get(p1)->consumed_at == 0);
+        CHECK(h.get(id).next_execution_at == 1);
+    }
+}
+
 TEST_CASE("ScheduleRunner: a throwing leader fence seam holds the refused ticket",
           "[schedule][runner][approval][pg][account_person]") {
     YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
@@ -2979,6 +3035,7 @@ TEST_CASE("ApprovalManager::retire_schedule_tickets_fenced: applies only under t
         const auto r = h.approvals.retire_schedule_tickets_fenced(
             id, "k:1", {p1}, {.lock_name = lock, .epoch = kHarnessLeaderEpoch + 1});
         REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with("fenced out"));
         CHECK(h.approvals.get(p1)->consumed_at == 0);
     }
     SECTION("no leader row is fenced out (fail closed)") {
@@ -2986,12 +3043,14 @@ TEST_CASE("ApprovalManager::retire_schedule_tickets_fenced: applies only under t
         const auto r = h.approvals.retire_schedule_tickets_fenced(
             id, "k:1", {p1}, {.lock_name = lock, .epoch = kHarnessLeaderEpoch});
         REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with("fenced out"));
         CHECK(h.approvals.get(p1)->consumed_at == 0);
     }
     SECTION("an invalid lock name is fenced out (fail closed)") {
         const auto r = h.approvals.retire_schedule_tickets_fenced(
             id, "k:1", {p1}, {.lock_name = "Not-Valid", .epoch = kHarnessLeaderEpoch});
         REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with("fenced out"));
         CHECK(h.approvals.get(p1)->consumed_at == 0);
     }
     SECTION("an epoch change in flight blocks the retire, which then fences out") {
@@ -3011,10 +3070,23 @@ TEST_CASE("ApprovalManager::retire_schedule_tickets_fenced: applies only under t
             return h.approvals.retire_schedule_tickets_fenced(
                 id, "k:1", {p1}, {.lock_name = lock, .epoch = kHarnessLeaderEpoch});
         });
-        // Give the retire time to reach the row lock. If it has not by the commit, it reads the
-        // committed new epoch instead: the same outcome, so this wait cannot make the test pass
-        // wrongly, only (with an unfenced or unlocked retire) let it fail as it should.
-        CHECK(pending.wait_for(std::chrono::milliseconds(500)) == std::future_status::timeout);
+        // Wait until the retire is blocked on the leader row's lock, observed from a third
+        // session (pg_stat_activity), so the check does not rest on a timing guess: a retire
+        // that does not lock the row (no FOR SHARE) never waits and fails here. Bounded at 10 s.
+        yuzu::server::pg::PgConn watcher{PQconnectdb(h.instr_db.dsn().c_str())};
+        REQUIRE(PQstatus(watcher.get()) == CONNECTION_OK);
+        bool blocked = false;
+        for (int i = 0; i < 1000 && !blocked; ++i) {
+            yuzu::server::pg::PgResult w{PQexec(
+                watcher.get(), "SELECT count(*) FROM pg_stat_activity WHERE datname = "
+                               "current_database() AND wait_event_type = 'Lock'")};
+            REQUIRE(w.status() == PGRES_TUPLES_OK);
+            blocked = std::string(PQgetvalue(w.get(), 0, 0)) != "0";
+            if (!blocked)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(blocked);
+        CHECK(pending.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
         {
             yuzu::server::pg::PgResult c{PQexec(other.get(), "COMMIT")};
             REQUIRE(c.status() == PGRES_COMMAND_OK);

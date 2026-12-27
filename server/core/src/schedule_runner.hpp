@@ -132,11 +132,14 @@ public:
 
     /// The leader term this replica holds now: the lock name and the current epoch, or nullopt
     /// when it is not the leader. Read once per approval-gated fire, BEFORE the ticket and
-    /// ledger reads, for the person-mapping refusal retire only, which is fenced on that term
+    /// ledger reads. Two writes are fenced on that term: the person-mapping refusal retire
     /// (ApprovalManager::retire_schedule_tickets_fenced), so a ticket another leader queued after
-    /// those reads is not retired as refused (except the outbox claim's own in-flight window,
-    /// stated there). REQUIRED for that path: unset, nullopt or a throw holds the occurrence
-    /// (fail closed) for the leader.
+    /// those reads is not retired as refused, and the outbox claim of an approved ticket
+    /// (OutboxEnqueueRequest::fence_epoch), so a ticket another leader refused after those reads
+    /// is not queued. Both except the outbox claim's own window (an earlier leader's claim not
+    /// yet committed across the change of leader, stated at the retire). Wired, nullopt or a
+    /// throw holds the occurrence (fail closed) for the leader; unwired (unit tests that do not
+    /// model leadership) leaves both writes unfenced by the runner.
     using LeaderFenceFn = std::function<std::optional<ScheduleRetireFence>()>;
 
     struct Deps {
@@ -219,8 +222,11 @@ private:
     // degraded/fenced-out enqueue (the schedule stays due and retries — the
     // stable occurrence key keeps the retry idempotent). Does NOT dispatch to
     // agents — the delivery loop does that.
+    // `fence_epoch` (an approval-gated fire): the claim is fenced on that term, not on the epoch
+    // the seam reads when it claims (OutboxEnqueueRequest::fence_epoch); nullopt otherwise.
     bool enqueue_occurrence(const InstructionSchedule& s, const std::string& plugin,
-                            const std::string& action, const std::string& approval_id);
+                            const std::string& action, const std::string& approval_id,
+                            std::optional<std::int64_t> fence_epoch);
 
     // #6096: settle (retire) the tickets observed this tick after an occurrence is queued or
     // skipped, or one ticket the person check refused. false = hold the occurrence (store error

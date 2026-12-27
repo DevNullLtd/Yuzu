@@ -296,7 +296,7 @@ void ScheduleRunner::fire(const InstructionSchedule& s) {
     // schedule due so it retries next tick, and the stable occurrence key makes
     // the retry idempotent (matching the store-unavailable no-advance posture of
     // the get_definition path above).
-    if (enqueue_occurrence(s, def.plugin, def.action, /*approval_id=*/""))
+    if (enqueue_occurrence(s, def.plugin, def.action, /*approval_id=*/"", std::nullopt))
         d_.schedule_engine->advance_schedule(s.id);
 }
 
@@ -488,7 +488,8 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
                 // idempotent).
                 // Epoch-fenced under the term read before this tick's reads (tick_fence): if the
                 // leader changed since, the retire applies nothing and holds, so it cannot mark as
-                // refused a ticket another leader queued after this tick read the ledger.
+                // refused a ticket another leader queued after this tick read the ledger, except
+                // inside the outbox claim's own window (below).
                 int retired = 0;
                 if (!settle_tickets(s, {a.id}, "person-mapping",
                                     "person-mapping-refused:" + occurrence_key(s), &retired,
@@ -500,9 +501,9 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
                 if (retired == 0)
                     continue;
                 // Defence in depth behind the fence: the ledger shows this ticket queued after
-                // this tick read it. Under the fence that needs an earlier leader's queue statement
-                // still in flight across the change of leader (the outbox claim's own isolation
-                // window, leader_elector.hpp), so this tick writes no denied row for it. An
+                // this tick read it. Under the fence that needs an earlier leader's claim not yet
+                // committed across the change of leader (the outbox claim's own window,
+                // leader_elector.hpp), so this tick writes no denied row for it. An
                 // unreadable ledger still audits.
                 const auto queued_elsewhere = outbox_occurrences_for(a.id);
                 if (queued_elsewhere && !queued_elsewhere->empty()) {
@@ -526,7 +527,22 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
         // outcome as the settle signal; a degraded enqueue returns false so the
         // caller does NOT advance; the approved ticket stays valid and the next
         // tick re-enqueues the same (idempotent) occurrence.
-        if (!enqueue_occurrence(s, plugin, action, a.id))
+        // Four-eyes P3: the claim is fenced on the term read before this tick's ticket and ledger
+        // reads, like the refusal retire, so a ticket another leader refused after those reads
+        // (even if leadership then came back here) is not queued under a newer term. With the
+        // fence seam wired, no term (not the leader, or the seam threw) holds the occurrence.
+        std::optional<std::int64_t> claim_epoch;
+        if (d_.leader_fence_fn) {
+            if (!tick_fence) {
+                count("yuzu_schedule_fire_failures_total");
+                spdlog::warn("schedule_runner: schedule '{}' (id={}) has no leader term for the "
+                             "claim ({}); holding the occurrence",
+                             s.name, s.id, tick_fence.error());
+                return false;
+            }
+            claim_epoch = tick_fence->epoch;
+        }
+        if (!enqueue_occurrence(s, plugin, action, a.id, claim_epoch))
             return false;
         // The occurrence is durably queued (Enqueued or AlreadyEnqueued): spend the
         // tickets BEFORE the caller advances (#6096). Never earlier: a retire that
@@ -716,7 +732,8 @@ std::expected<bool, std::string> ScheduleRunner::outbox_has_occurrence(const std
 }
 
 bool ScheduleRunner::enqueue_occurrence(const InstructionSchedule& s, const std::string& plugin,
-                                        const std::string& action, const std::string& approval_id) {
+                                        const std::string& action, const std::string& approval_id,
+                                        std::optional<std::int64_t> fence_epoch) {
     if (!d_.enqueue_fn) {
         // Fail closed: without a wired enqueue seam a fire cannot be durably
         // recorded. Do NOT advance — the schedule stays due and retries once the
@@ -782,6 +799,7 @@ bool ScheduleRunner::enqueue_occurrence(const InstructionSchedule& s, const std:
     // #1398: carried so the delivery loop can stamp Ticket provenance for an
     // approved fire (empty on a direct auto-mode fire → None).
     req.approval_id = approval_id;
+    req.fence_epoch = fence_epoch;
 
     // qa-1 regression fix: the former inline dispatch_tracked wrapped its dispatch
     // in try/catch and cancelled the speculative exec row on a throw. enqueue_fn

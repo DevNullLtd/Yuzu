@@ -167,6 +167,12 @@ struct OutboxEnqueueRequest {
                                 ///< passes the #1398 ExecuteGate at send time (the approval that
                                 ///< admitted it already happened; the caller's *authority* is
                                 ///< re-checked fresh, the *approval provenance* is carried).
+    /// Four-eyes P3: when set, the claim is fenced on THIS epoch instead of the epoch the
+    /// enqueue seam reads when it claims. ScheduleRunner sets it for an approval-gated fire, to
+    /// the leader term it read before its ticket and ledger reads, so a change of leader after
+    /// those reads (even one that comes back to this replica) fences the claim out and the
+    /// ticket is judged again on the next tick. Unset (every other producer): unchanged.
+    std::optional<std::int64_t> fence_epoch;
 };
 
 /// A pending occurrence handed to the leader-gated delivery loop.

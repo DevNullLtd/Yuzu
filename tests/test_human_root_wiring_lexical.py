@@ -28,6 +28,9 @@ Required statements (each is one requirement id below):
   * refusal-fenced    the runner reads that term (leader_fence) BEFORE it reads the approved
                       tickets, and the person-mapping refusal retire is fenced on that captured
                       term (&tick_fence), so a change of leader after the reads fences it out;
+  * claim-fenced      an approval-gated fire's outbox claim carries that same term
+                      (claim_epoch, from tick_fence) and server.cpp's enqueue seam fences the
+                      claim on it (req_in.fence_epoch) rather than on the epoch it reads itself;
   * stop-reset-order  stop() resets the store AFTER approval_manager_ (the borrower of its resolver
                       pointer) and BEFORE audit_store_ and pg_pool_ (which it borrows);
   * cover-resolver    covers_continuation decides its same-human question through review_roots over
@@ -94,6 +97,10 @@ FENCE_LOCK = ".lock_name=yuzu::server::kServerBackgroundLeaderLock,.epoch=*epoch
 TICK_FENCE = "constautotick_fence=leader_fence();"
 TICKETS_READ = 'autoapproved=d_.approval_manager->query({.status="approved",.submitted_by=s.created_by});'
 REFUSAL_FENCED = "&retired,&tick_fence))"
+CLAIM_EPOCH = "claim_epoch=tick_fence->epoch;"
+CLAIM_PASSED = "enqueue_occurrence(s,plugin,action,a.id,claim_epoch)"
+SEAM_FENCE = "conststd::int64_tfence=req_in.fence_epoch.value_or(*epoch);"
+SEAM_CLAIM = "claim_and_enqueue(req,yuzu::server::kServerBackgroundLeaderLock,fence);"
 MANAGER_METRICS = "approval_manager_->set_metrics(&metrics_);"
 STORE_METRICS = "account_person_store_->set_metrics(&metrics_);"
 
@@ -147,6 +154,9 @@ def check(files: dict[str, str]) -> list[str]:
     at_tickets = runner.find(TICKETS_READ)
     if not (0 <= at_tick_fence < at_tickets) or REFUSAL_FENCED not in runner:
         failures.append("refusal-fenced")
+    if CLAIM_EPOCH not in runner or CLAIM_PASSED not in runner or SEAM_FENCE not in server \
+            or SEAM_CLAIM not in server:
+        failures.append("claim-fenced")
     if PAGE_ROOTS not in page:
         failures.append("page-roots")
     if PAGE_RAW.search(page):
@@ -175,6 +185,7 @@ MUTATIONS = {
     "schedule-recheck": (RUNNER, SCHED, "constautoverdict=noop(a);"),
     "leader-fence-wired": (SERVER, FENCE_LOCK, ".lock_name=\"other\",.epoch=*epoch"),
     "refusal-fenced": (RUNNER, REFUSAL_FENCED, "&retired,nullptr))"),
+    "claim-fenced": (RUNNER, CLAIM_PASSED, "enqueue_occurrence(s,plugin,action,a.id,std::nullopt)"),
     "page-roots": (PAGE, PAGE_ROOTS, "ViewerRootsviewer_roots(raw,"),
     "page-no-raw": (PAGE, "namespace{", "namespace{boolf(){returna.submitted_by==session->username;}"),
     "refusal-preseed": (SERVER, "ApprovalManager::kPersonMappingRefusals)",

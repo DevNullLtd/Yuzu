@@ -1,7 +1,7 @@
 #include "approval_manager.hpp"
 
 #include "approval_continuation.hpp"
-#include "leader_elector.hpp" // LeaderElector::epoch_fence_sql (the fenced schedule retire)
+#include "leader_elector.hpp" // LeaderElector::epoch_fence_share_sql (the fenced schedule retire)
 #include "pg/pg_array.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_migration_runner.hpp"
@@ -2383,7 +2383,7 @@ ApprovalManager::retire_schedule_core(const std::string& schedule_id,
         return std::unexpected("approval store temporarily unavailable (retire failed)");
     }
     if (std::string_view(PQgetvalue(res.get(), 0, 0)) != "t")
-        return std::unexpected("fenced out: not the current leader (retire not applied)");
+        return std::unexpected("fenced out: the leader term changed or this server is not the leader (retire not applied)");
     return std::atoi(PQgetvalue(res.get(), 0, 1));
 }
 
