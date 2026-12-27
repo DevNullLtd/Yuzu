@@ -14,7 +14,11 @@
   hides Approve and offers Reject when only Approve is held back. The continuation cover of a
   multi-slice read also refuses a reviewer the mapping places on the submitter's person, and an
   unreadable mapping is the retryable store error. A cover refused because the mapping can never be
-  decided is counted and its MCP audit row adds `person_mapping_undecidable=<cause>`. A client that retried every failure unchanged
+  decided is counted and its MCP audit row adds `person_mapping_undecidable=<cause>`. A schedule
+  firing an approved ticket applies the same check: a ticket that fails it does not fire, the
+  occurrence writes an `instruction.schedule_fired` `denied` row (detail
+  `approval_person_mapping_refused`) and asks for a fresh approval, and a mapping that cannot be
+  read holds the occurrence. A client that retried every failure unchanged
   must stop on the `409`. An ambiguous account link has
   no supported repair in this release (see "An ambiguous account link" in the server
   administration guide).
