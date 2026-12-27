@@ -7610,7 +7610,8 @@ TEST_CASE("ScimStore: held turns are capped at (pool size - 1) / 2 and a refused
 
     std::vector<ScimStore::UserNameTurnResult> held;
     for (std::size_t i = 0; i < cap; ++i) {
-        held.push_back(f.scim_store->take_username_turn("cap" + std::to_string(i), Clock::now() + 2s));
+        held.push_back(
+            f.scim_store->take_username_turn("cap" + std::to_string(i), Clock::now() + 2s));
         REQUIRE(held.back().outcome == Outcome::Held);
     }
     // The budget is spent: a different userName waits for a slot and is refused at the deadline,
@@ -7698,7 +7699,8 @@ TEST_CASE("ScimRoutes: a create refused for want of a turn slot answers 503 and 
     REQUIRE(cap >= 1);
     std::vector<ScimStore::UserNameTurnResult> held;
     for (std::size_t i = 0; i < cap; ++i) {
-        held.push_back(f.scim_store->take_username_turn("slot" + std::to_string(i), Clock::now() + 2s));
+        held.push_back(
+            f.scim_store->take_username_turn("slot" + std::to_string(i), Clock::now() + 2s));
         REQUIRE(held.back().outcome == ScimStore::UserNameTurnOutcome::Held);
     }
     // A DIFFERENT userName than any holder: only the slot budget refuses it.
@@ -7706,6 +7708,7 @@ TEST_CASE("ScimRoutes: a create refused for want of a turn slot answers 503 and 
     REQUIRE(res);
     CHECK(res->status == 503);
     CHECK(res->get_header_value("Retry-After") == "2");
+    CHECK(res->body.find("too many creates in progress") != std::string::npos);
     CHECK_FALSE(f.auth_mgr.get_user_role("slotx").has_value());
     const auto rows = audit_rows(f, "scim.user.provisioned", "slotx");
     REQUIRE(rows.size() == 1);
@@ -10092,6 +10095,262 @@ TEST_CASE("ScimRoutes: the credential sweep after the revive role-check undo fai
             r.detail.find("post_undo_sweep_not_persisted=true") != std::string::npos)
             ++partial;
     CHECK(partial == 1);
+}
+
+// ── The post-undo credential sweep, at every site that runs it ─────────────────────────────────
+
+namespace {
+
+/// Elevates `target` to 'admin' in the same statement that reactivates it, so a revive's pre-check
+/// reads role 'user' and the role re-check after the reactivation reads 'admin': the role-refusal
+/// arm. RAII-restored.
+class ReviveElevatesRoleFault : public yuzu::test::SqlFault {
+public:
+    explicit ReviveElevatesRoleFault(yuzu::server::pg::PgPool& pool, const std::string& target)
+        : SqlFault(pool,
+                   "DO $do$ BEGIN "
+                   "EXECUTE $f$CREATE OR REPLACE FUNCTION public.yuzu_test_elevate_on_revive() "
+                   "RETURNS trigger LANGUAGE plpgsql AS $b$ BEGIN NEW.role := 'admin'; "
+                   "RETURN NEW; END $b$$f$; "
+                   "EXECUTE $f$CREATE TRIGGER yuzu_test_elevate_on_revive BEFORE UPDATE ON "
+                   "auth.users FOR EACH ROW WHEN (NOT OLD.is_active AND NEW.is_active AND "
+                   "NEW.username = '" +
+                       target +
+                       "') EXECUTE FUNCTION public.yuzu_test_elevate_on_revive()$f$; END $do$",
+                   "DO $do$ BEGIN "
+                   "DROP TRIGGER IF EXISTS yuzu_test_elevate_on_revive ON auth.users; "
+                   "DROP FUNCTION IF EXISTS public.yuzu_test_elevate_on_revive(); END $do$") {}
+};
+
+/// Another resource takes `external_id` in the transaction that reactivates `target`, so the
+/// externalId pre-check finds no holder and the mapping write after the reactivation does: the
+/// externalId-collision undo of a revive. RAII-restored.
+class HolderAppearsOnReviveFault : public yuzu::test::SqlFault {
+public:
+    HolderAppearsOnReviveFault(yuzu::server::pg::PgPool& pool, const std::string& target,
+                               const std::string& external_id)
+        : SqlFault(pool,
+                   "DO $do$ BEGIN "
+                   "EXECUTE $f$CREATE OR REPLACE FUNCTION public.yuzu_test_holder_on_revive() "
+                   "RETURNS trigger LANGUAGE plpgsql AS $b$ BEGIN "
+                   "INSERT INTO scim_store.scim_resources (scim_id, external_id, username) "
+                   "VALUES ('yuzu-test-holder', '" +
+                       external_id +
+                       "', 'racer') ON CONFLICT DO NOTHING; RETURN NULL; END $b$$f$; "
+                       "EXECUTE $f$CREATE TRIGGER yuzu_test_holder_on_revive AFTER UPDATE ON "
+                       "auth.users FOR EACH ROW WHEN (NOT OLD.is_active AND NEW.is_active AND "
+                       "NEW.username = '" +
+                       target +
+                       "') EXECUTE FUNCTION public.yuzu_test_holder_on_revive()$f$; END $do$",
+                   "DO $do$ BEGIN "
+                   "DROP TRIGGER IF EXISTS yuzu_test_holder_on_revive ON auth.users; "
+                   "DROP FUNCTION IF EXISTS public.yuzu_test_holder_on_revive(); "
+                   "DELETE FROM scim_store.scim_resources WHERE scim_id = 'yuzu-test-holder'; "
+                   "END $do$") {}
+};
+
+/// `name` provisioned through SCIM, then deprovisioned: a tombstone at role 'user'.
+std::string make_tombstone(Fixture& f, const std::string& name) {
+    auto created = json::parse(f.post("/scim/v2/Users", {{"userName", name}})->body);
+    const auto id = created["id"].get<std::string>();
+    REQUIRE(f.del("/scim/v2/Users/" + id)->status == 204);
+    REQUIRE_FALSE(f.auth_mgr.get_user_role(name).has_value());
+    return id;
+}
+
+/// A SCIM account an operator elevated to 'admin', with a live API token, whose mapping is gone.
+/// `deactivated` leaves it as a tombstone; otherwise it stays ACTIVE.
+void make_elevated_account(Fixture& f, const std::string& name, bool deactivated) {
+    auto created = json::parse(f.post("/scim/v2/Users", {{"userName", name}})->body);
+    const auto id = created["id"].get<std::string>();
+    REQUIRE(f.auth_mgr.update_role(name, auth::Role::admin));
+    REQUIRE(f.token_store->create_token("survivor", name).has_value());
+    if (deactivated)
+        REQUIRE(f.auth_mgr.remove_user(name));
+    REQUIRE(f.scim_store->delete_by_scim_id(id).has_value());
+    REQUIRE(live_token_rows(f, name) == 1);
+}
+
+std::size_t partial_sweep_rows(Fixture& f, const std::string& name) {
+    std::size_t n = 0;
+    for (const auto& r : audit_rows(f, "scim.user.provisioned", name))
+        if (r.result == "partial" &&
+            r.detail.find("post_undo_sweep_not_persisted=true") != std::string::npos)
+            ++n;
+    return n;
+}
+
+} // namespace
+
+TEST_CASE("ScimRoutes: refusing an elevated tombstone sweeps the credentials of its inactive "
+          "account and leaves an active one alone",
+          "[pg][scim][routes][revive][sweep][precheck]") {
+    Fixture f;
+    SECTION("inactive: the token is revoked and the denial names the sweep") {
+        make_elevated_account(f, "hal", /*deactivated=*/true);
+        const double before = provenance_denied_count(f);
+        const auto res = f.post("/scim/v2/Users", {{"userName", "hal"}});
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        CHECK(live_token_rows(f, "hal") == 0);
+        CHECK(provenance_denied_count(f) == before + 1.0);
+        const auto rows = audit_rows(f, "scim.user.provenance_denied", "hal");
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].detail.find("tombstone role is not 'user'") != std::string::npos);
+        CHECK(rows[0].detail.find("post_undo_tokens_revoked=1") != std::string::npos);
+    }
+    SECTION("active: refused loudly, nothing revoked (ADR-2001 D1, #2021)") {
+        make_elevated_account(f, "hal", /*deactivated=*/false);
+        const auto res = f.post("/scim/v2/Users", {{"userName", "hal"}});
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        CHECK(live_token_rows(f, "hal") == 1);
+        CHECK(f.auth_mgr.get_user_role("hal").value() == auth::Role::admin);
+        const auto rows = audit_rows(f, "scim.user.provenance_denied", "hal");
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].detail.find("post_undo") == std::string::npos);
+    }
+}
+
+TEST_CASE("ScimRoutes: a sweep that does not persist at the elevated-tombstone pre-check still "
+          "records the denial, and the retry converges",
+          "[pg][scim][routes][revive][sweep][precheck]") {
+    Fixture f;
+    f.use_session_store();
+    make_elevated_account(f, "hal", /*deactivated=*/true);
+    const double before = provenance_denied_count(f);
+    // The pre-check runs no revoke, so the first session DELETE of the request is the sweep's.
+    auto fault = yuzu::test::SessionDeleteFault::NthStatement(f.auth_db.pool(), 1);
+    fault.arm();
+    const auto res = f.post("/scim/v2/Users", {{"userName", "hal"}});
+    fault.repair();
+    REQUIRE(res);
+    CHECK(res->status == 500);
+    CHECK(partial_sweep_rows(f, "hal") == 1);
+    // The refusal is on record although the answer is a 500.
+    CHECK(audit_rows(f, "scim.user.provenance_denied", "hal").size() == 1);
+    CHECK(provenance_denied_count(f) == before + 1.0);
+
+    const auto retry = f.post("/scim/v2/Users", {{"userName", "hal"}});
+    REQUIRE(retry);
+    CHECK(retry->status == 404);
+    CHECK(live_token_rows(f, "hal") == 0);
+    CHECK(audit_rows(f, "scim.user.provenance_denied", "hal").size() == 2);
+}
+
+TEST_CASE("ScimRoutes: a role refusal after the reactivation sweeps and records its suffix; a "
+          "sweep that does not persist keeps the denial and the retry converges",
+          "[pg][scim][routes][revive][sweep]") {
+    Fixture f;
+    f.use_session_store();
+    make_tombstone(f, "rex");
+    SECTION("the sweep persists: 404 with the revoked counts") {
+        REQUIRE(f.token_store->create_token("survivor", "rex").has_value());
+        yuzu::test::TokenUnrevokeAfterDeactivation unrevoke{f.auth_db.pool(), "rex"};
+        unrevoke.arm();
+        ReviveElevatesRoleFault elevate{f.auth_db.pool(), "rex"};
+        elevate.arm();
+        const auto res = f.post("/scim/v2/Users", {{"userName", "rex"}});
+        elevate.repair();
+        unrevoke.repair();
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        CHECK_FALSE(f.auth_mgr.get_user_role("rex").has_value());
+        CHECK(live_token_rows(f, "rex") == 0);
+        const auto rows = audit_rows(f, "scim.user.provenance_denied", "rex");
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].detail.find("post_undo_tokens_revoked=1") != std::string::npos);
+    }
+    SECTION("the sweep does not persist: 500, the denial is still recorded, the retry converges") {
+        const double before = provenance_denied_count(f);
+        std::unique_ptr<httplib::Response> res;
+        {
+            ReviveElevatesRoleFault elevate{f.auth_db.pool(), "rex"};
+            elevate.arm();
+            // Revoke, the reactivation's wipe, the undo's wipe, then the sweep.
+            auto fault = yuzu::test::SessionDeleteFault::NthStatement(f.auth_db.pool(), 4);
+            fault.arm();
+            res = f.post("/scim/v2/Users", {{"userName", "rex"}});
+            fault.repair();
+            elevate.repair();
+        }
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        CHECK_FALSE(f.auth_mgr.get_user_role("rex").has_value());
+        CHECK(partial_sweep_rows(f, "rex") == 1);
+        const auto denied = audit_rows(f, "scim.user.provenance_denied", "rex");
+        REQUIRE(denied.size() == 1);
+        CHECK(denied[0].detail.find("post-undo sweep did not persist") != std::string::npos);
+        CHECK(provenance_denied_count(f) == before + 1.0);
+
+        // The tombstone reads 'admin' after the first request: the retry meets it at the
+        // pre-check, which sweeps again.
+        const auto retry = f.post("/scim/v2/Users", {{"userName", "rex"}});
+        REQUIRE(retry);
+        CHECK(retry->status == 404);
+        CHECK(audit_rows(f, "scim.user.provenance_denied", "rex").size() == 2);
+        CHECK(provenance_denied_count(f) == before + 2.0);
+    }
+}
+
+TEST_CASE("ScimRoutes: the revive role-read fault's 503 names what the post-undo sweep revoked",
+          "[pg][scim][routes][revive][store-error][sweep]") {
+    Fixture f;
+    make_tombstone(f, "rex");
+    REQUIRE(f.token_store->create_token("survivor", "rex").has_value());
+    yuzu::test::TokenUnrevokeAfterDeactivation unrevoke{f.auth_db.pool(), "rex"};
+    unrevoke.arm();
+    std::unique_ptr<httplib::Response> res;
+    {
+        ReviveRoleReadFault role_fault{f.auth_db.pool(), "rex"};
+        role_fault.arm();
+        res = f.post("/scim/v2/Users", {{"userName", "rex"}});
+        role_fault.repair();
+    }
+    unrevoke.repair();
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(live_token_rows(f, "rex") == 0);
+    const auto rows = audit_rows(f, "scim.user.provisioned", "rex");
+    REQUIRE_FALSE(rows.empty());
+    CHECK(rows.back().detail.find("store_unavailable: revive role check") != std::string::npos);
+    CHECK(rows.back().detail.find("post_undo_tokens_revoked=1") != std::string::npos);
+}
+
+TEST_CASE("ScimRoutes: the sweep after an externalId collision found after the reactivation runs "
+          "for a revive, and its failure is a 500",
+          "[pg][scim][routes][revive][sweep][compensation]") {
+    Fixture f;
+    f.use_session_store();
+    make_tombstone(f, "rex");
+    HolderAppearsOnReviveFault holder{f.auth_db.pool(), "rex", "ext-race"};
+    holder.arm();
+    SECTION("the sweep persists: 409 with the revoked counts, the account stays down") {
+        REQUIRE(f.token_store->create_token("survivor", "rex").has_value());
+        yuzu::test::TokenUnrevokeAfterDeactivation unrevoke{f.auth_db.pool(), "rex"};
+        unrevoke.arm();
+        const auto res = f.post("/scim/v2/Users", {{"userName", "rex"}, {"externalId", "ext-race"}});
+        unrevoke.repair();
+        REQUIRE(res);
+        CHECK(res->status == 409);
+        CHECK_FALSE(f.auth_mgr.get_user_role("rex").has_value());
+        CHECK(live_token_rows(f, "rex") == 0);
+        const auto rows = audit_rows(f, "scim.user.provisioned", "rex");
+        REQUIRE_FALSE(rows.empty());
+        CHECK(rows.back().result == "denied");
+        CHECK(rows.back().detail.find("post_undo_tokens_revoked=1") != std::string::npos);
+    }
+    SECTION("the sweep does not persist: 500 and a partial row") {
+        // Revoke, the reactivation's wipe, the undo's wipe, then the sweep.
+        auto fault = yuzu::test::SessionDeleteFault::NthStatement(f.auth_db.pool(), 4);
+        fault.arm();
+        const auto res = f.post("/scim/v2/Users", {{"userName", "rex"}, {"externalId", "ext-race"}});
+        fault.repair();
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        CHECK_FALSE(f.auth_mgr.get_user_role("rex").has_value());
+        CHECK(partial_sweep_rows(f, "rex") == 1);
+    }
 }
 
 TEST_CASE("ScimStore: a taker that waits for a turn slot wakes when a slot is returned",

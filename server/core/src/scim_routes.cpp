@@ -2310,11 +2310,13 @@ bool revoke_before_reactivation(const std::optional<std::vector<std::string>>& p
 /// authenticates with no active-account check, so a token minted between the revoke and the undo
 /// would outlive the deactivation. Runs AFTER every undo of a revived account (the pre-check heal,
 /// the role refusal and fault undos, the externalId-collision undo), and also on an account found
-/// already inactive, so a retry that meets the account down still converges. It goes through the same
-/// chokepoint (`revoke_deprovision_credentials`) over the principals resolved by userName now.
+/// already inactive (the elevated-tombstone and externalId pre-checks), so a retry that meets the
+/// account down still converges. It goes through the same chokepoint
+/// (`revoke_deprovision_credentials`) over the principals resolved by userName at that point.
 /// `swept_detail_out` receives ` post_undo_tokens_revoked=N post_undo_sessions_revoked=M` when the
 /// sweep found anything. Fails closed: false means the 500 and a `partial` audit row are written;
-/// the account is already down, and a retry meets it inactive and runs this sweep again.
+/// the account is already down, and the retry meets it inactive: at the elevated-tombstone
+/// pre-check or the externalId pre-check, which run this sweep again, or by an ordinary revive.
 bool sweep_unmapped_account_credentials(ScimStore* scim_store, ApiTokenStore* token_store,
                                         auth::AuthManager* auth_mgr, AuditStore* audit_store,
                                         const httplib::Request& req, httplib::Response& res,
@@ -2444,14 +2446,15 @@ bool reactivate(ScimStore* scim_store, ApiTokenStore* token_store, auth::AuthMan
 /// TWO TIERS, taken in this order. (1) An in-process stripe: a request that loses it waits on a
 /// mutex and costs no connection. (2) `ScimStore::take_username_turn`, a session advisory lock on
 /// one pinned pool connection, which excludes a create on another replica. The turn is polled,
-/// never blocked on, and the number held at once is capped at (pool size - 1) / 2, which leaves the
-/// pool at least half its connections for the handler's own store calls and for everything else. A pool too small to spare one
-/// (size 2 or less) reports `Skipped` and the stripe alone serialises. PATCH, PUT and DELETE act
-/// on an existing mapping by scim_id and do not take it.
+/// never blocked on, and the number held at once is capped at (pool size - 1) / 2, so the handler's
+/// own store calls and every other route keep the remaining connections. A pool too small to spare
+/// one (size 2 or less) reports `Skipped` and the stripe alone serialises. PATCH, PUT and DELETE
+/// act on an existing mapping by scim_id and do not take it.
 ///
-/// BOUND: both tiers share ONE deadline, `kWait` from construction (the turn is handed the
-/// remainder, not a fresh `kWait`). A holder parked behind a slow
-/// store (or an IdP retry storm for one userName) would otherwise pin one httplib worker per
+/// BOUND: both tiers and the wait for a turn slot share ONE deadline, `kWait` from construction
+/// (the turn is handed the remainder, not a fresh `kWait`). It bounds acquisition only: a statement
+/// or connect already in flight can run past it by the pool's own timeouts. A holder parked behind a
+/// slow store (or an IdP retry storm for one userName) would otherwise pin one httplib worker per
 /// queued request with no limit, and the pool is shared with REST and SSE; a request that cannot
 /// take its turn in time is answered 503 with nothing changed (`result()` is not `Acquired`). A
 /// fixed stripe array bounds memory; two userNames that share a stripe wait for each other, so the
@@ -2732,14 +2735,34 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                   input.user_name, "tombstone role unreadable before revive");
             record_request(auth_mgr, "create", 500);
             return;
-        case ProvisionPrecheck::TombstoneRoleElevated:
-            send_scim_error(res, 404, "resource not found");
+        case ProvisionPrecheck::TombstoneRoleElevated: {
+            // The tombstone is refused and left as it is. If its account is DOWN, sweep what a
+            // session cached on another replica minted since a revive of this name last revoked
+            // (the role-refusal undo below leaves exactly that account, and its sweep may not have
+            // persisted): this is the retry that converges it. An ACTIVE elevated account is not
+            // touched (ADR-2001 D1, the #2021 carve-out: a slug elevated outside SCIM is not
+            // auto-revoked, and the refusal is loud); an unreadable state skips the sweep.
+            // The denial row and the counter are written whether or not the sweep persists, so
+            // a sweep that fails (500, plus its own `partial` row) still leaves the refusal on
+            // record.
+            const auto active = auth_mgr->account_is_active(input.user_name);
+            std::string sweep_detail;
+            const bool swept = !(active.has_value() && !*active) ||
+                               sweep_unmapped_account_credentials(scim_store, token_store, auth_mgr,
+                                                                  audit_store, req, res,
+                                                                  input.user_name, sweep_detail);
             audit(auth_mgr, audit_store, req, "scim.user.provenance_denied", "denied",
                   input.user_name,
-                  "tombstone role is not 'user' for username=" + input.user_name);
+                  "tombstone role is not 'user' for username=" + input.user_name + sweep_detail);
             bump_provenance_denied(auth_mgr);
+            if (!swept) {
+                record_request(auth_mgr, "create", res.status);
+                return;
+            }
+            send_scim_error(res, 404, "resource not found");
             record_request(auth_mgr, "create", 404);
             return;
+        }
         case ProvisionPrecheck::GrantReadUnavailable:
             send_scim_unavailable(res, "temporarily unable to provision (authorization store "
                                        "unavailable); retry");
@@ -2965,10 +2988,21 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                 }
                 // The account is down again: sweep what a session on another replica may have
                 // minted between the revoke and the undo.
+                // A sweep that does not persist answers 500 and leaves a `partial` row; the
+                // refusal below is still recorded (row and counter) so it is not lost, and the
+                // retry meets the elevated tombstone at the pre-check, which sweeps again.
                 std::string undo_sweep_detail;
-                if (!sweep_unmapped_account_credentials(scim_store, token_store, auth_mgr,
-                                                        audit_store, req, res, input.user_name,
-                                                        undo_sweep_detail)) {
+                const bool undo_swept = sweep_unmapped_account_credentials(
+                    scim_store, token_store, auth_mgr, audit_store, req, res, input.user_name,
+                    undo_sweep_detail);
+                if (!undo_swept) {
+                    if (!role_read_failed) {
+                        audit(auth_mgr, audit_store, req, "scim.user.provenance_denied",
+                              "denied", input.user_name,
+                              "role is not 'user' for username=" + input.user_name +
+                                  "; post-undo sweep did not persist");
+                        bump_provenance_denied(auth_mgr);
+                    }
                     record_request(auth_mgr, "create", res.status);
                     return;
                 }
