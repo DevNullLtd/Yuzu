@@ -45,6 +45,7 @@ using yuzu::server::pg::PgConn;
 using yuzu::server::pg::PgPool;
 using yuzu::server::pg::PgResult;
 using Err = RequestError;
+using yuzu::test::cancel_now;
 using yuzu::test::error_of;
 using S = RequestState;
 
@@ -2155,7 +2156,7 @@ TEST_CASE("request store[pg]: a keyed dead request counts toward its own submitt
     // Releasing one of her heads makes room for one more request of hers.
     const std::string head =
         f.value("SELECT id::text FROM outbound_request_store.request WHERE ordering_key = 'cap-1'");
-    REQUIRE(f.store->cancel(head).value().applied);
+    REQUIRE(cancel_now(*f.store, head).value().applied);
     CHECK(f.store->enqueue(make("mine-now")).has_value());
 }
 

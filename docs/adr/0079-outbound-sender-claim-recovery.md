@@ -33,8 +33,10 @@ may already have started to be sent again.
    as ambiguous.
 4. **Send-time checks are repeated on the claimed row**, on one snapshot of the connection. A pause
    and a store or credential-decrypt trouble hold the request; the other refusals end it `dead`. This
-   departs from the gold plan for pause only (it says `dead`); with replay deferred, a dead request
-   cannot be sent again under its key. The pre-send recheck is also stricter than the spec: the whole
+   departs from the original design for pause only (it says `dead`): a held request needs no operator, while a
+   `dead` one does. An operator can send a `dead` request again by replay, which keeps its place under its
+   key; the pause rule stands, and a replayed request on a paused connection waits like any other held
+   request, until its lifetime ends. The pre-send recheck is also stricter than the spec: the whole
    send must fit in the claim. This is checked before the send intent is written, so a request that starts late is held (`claim_too_short`, back to `retry_wait`, no attempt row), not sent. The same check runs again after the intent because the clock moves between the two; if it fails then, the attempt row already exists and the request ends `needs_resolution` through reclaim (the narrow case).
 5. **`audit_owed` is set by the settle statement, by a denial release and by a reclaim to
    `needs_resolution`, and cleared after the audit row for that outcome is stored.** An audit
@@ -43,7 +45,7 @@ may already have started to be sent again.
    sender does not claim a `retry_wait` request while its flag is set (Decision 13), so a later
    attempt's stored audit row does not clear an earlier attempt's debt for a request that settled to
    `retry_wait`. The one case the guard does not cover is a `pending` request that already has the
-   flag set (no current path leaves one), which is claimed; it is therefore **advisory** there
+   flag set (no statement of the store leaves one), which is claimed; it is therefore **advisory** there
    (owner approval given, no schema change): `attempt.result` keeps every outcome. Part 2's
    reconciler works from the stored request columns, and while the flag is set the expiry of the
    request keeps the stored reason.
@@ -125,7 +127,8 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
     send. It is at least once: a stop between the row and the flag writes the row again, marked
     `reconciled=true`. **The claim does not take a `retry_wait` request whose flag is set**
     (`claim_next` skips it): the retry waits until the row is stored, by the sender's own write, by
-    the reconciler or by an operator cancel or resolve that writes it first. When the sender's own
+    the reconciler or by an operator cancel or resolve that writes it first (a replay, which works on a
+    `dead` request only, writes the owed row of that request first). When the sender's own
     write failed, the wait is at least until the reconciler's first pass after the request has been
     unchanged for 10 seconds (passes run every 30 seconds), and lasts while the audit store cannot
     take the row. A keyed request held this way holds its key, as any earlier request of the key
@@ -134,12 +137,14 @@ Each is recorded in `docs/outbound-sender.md`, "Known limits".
     `blocked_by` on the single get, in `yuzu_server_outbound_audit_owed_oldest_seconds` and in the
     alert `YuzuOutboundAuditOwedStale`. The guard reads `audit_owed` only (never `submit_audit_owed`), and only for
     `retry_wait`: a `pending` request that already has the flag set is still claimed (a `pending`
-    request has no outcome row that could be built), and no current path leaves a pending request
-    owed. The expiry of a request that owes its row (`expired`) keeps the stored reason, so the
+    request has no outcome row that could be built), and no statement of the store leaves a pending request
+    owed (the resolve changes and the replay do not match a request that owes its row). The expiry of a request that owes its row (`expired`) keeps the stored reason, so the
     reconciler writes one row from the stored columns with that attempt's reason and number. A later
     claim that ends `dead` or `needs_resolution` writes its own reason, and the row describes that
-    outcome. Delivered, dead and needs-resolution rows are never claimed again, so their rows are
-    exact, and no send and no state change follows.
+    outcome. The sender never claims a delivered, dead or needs-resolution request again (only an
+    operator's replay of a `dead` request or `send_again` of a `needs_resolution` one queues it
+    again, as a new generation, after any owed row is written), so their rows are exact, and no
+    send and no state change follows.
 14. **The settle stores the vendor's reference** (`external_ref`, at most 256 bytes) on a delivery.
     The audit row says whether a reference is held, never its value.
 

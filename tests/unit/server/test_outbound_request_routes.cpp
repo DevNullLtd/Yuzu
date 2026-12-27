@@ -1138,12 +1138,14 @@ TEST_CASE("views: has_ordering_key always, blocked_by only when the store read o
     CHECK_FALSE(item.contains("blocked_by"));
 }
 
-TEST_CASE("views: a dead request with an ordering key accepts cancel, one without accepts nothing",
-          "[outbound_request_routes][views][outbound_ordering]") {
+TEST_CASE("views: a dead request accepts replay, and cancel as well when it has an ordering key",
+          "[outbound_request_routes][views][outbound_ordering][replay]") {
     using std::string_view;
-    CHECK(accepted_actions(RequestState::Dead, true) == std::vector<string_view>{"cancel"});
-    CHECK(accepted_actions(RequestState::Dead, false).empty());
-    CHECK(accepted_actions(RequestState::Dead).empty());
+    // A keyed dead request lists the release of its key first, then the replay.
+    CHECK(accepted_actions(RequestState::Dead, true) ==
+          std::vector<string_view>{"cancel", "replay"});
+    CHECK(accepted_actions(RequestState::Dead, false) == std::vector<string_view>{"replay"});
+    CHECK(accepted_actions(RequestState::Dead) == std::vector<string_view>{"replay"});
     // The flag changes nothing for any other state.
     for (const auto s : {RequestState::Sending, RequestState::Delivered, RequestState::Cancelled,
                          RequestState::Expired, RequestState::Abandoned})
@@ -1158,12 +1160,12 @@ TEST_CASE("views: a dead request with an ordering key accepts cancel, one withou
     r.ordering_seq = 1;
     h.get_answer = r;
     auto j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
-    CHECK(j["accepted_actions"] == json::array({"cancel"}));
+    CHECK(j["accepted_actions"] == json::array({"cancel", "replay"}));
     r.ordering_key.reset();
     r.ordering_seq.reset();
     h.get_answer = r;
     j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
-    CHECK(j["accepted_actions"].empty());
+    CHECK(j["accepted_actions"] == json::array({"replay"}));
 }
 
 TEST_CASE("views: accepted actions follow the state, and an operator's reason is marked",
@@ -1173,8 +1175,9 @@ TEST_CASE("views: accepted actions follow the state, and an operator's reason is
     CHECK(accepted_actions(RequestState::RetryWait) == std::vector<string_view>{"cancel"});
     CHECK(accepted_actions(RequestState::NeedsResolution) ==
           std::vector<string_view>{"delivered", "send_again", "abandon"});
-    for (const auto s : {RequestState::Sending, RequestState::Delivered, RequestState::Dead,
-                         RequestState::Cancelled, RequestState::Expired, RequestState::Abandoned})
+    CHECK(accepted_actions(RequestState::Dead) == std::vector<string_view>{"replay"});
+    for (const auto s : {RequestState::Sending, RequestState::Delivered, RequestState::Cancelled,
+                         RequestState::Expired, RequestState::Abandoned})
         CHECK(accepted_actions(s).empty());
 
     Harness h;
@@ -1188,7 +1191,7 @@ TEST_CASE("views: accepted actions follow the state, and an operator's reason is
     CHECK(j["resolved_by_operator"] == false);
 
     for (const auto* reason : {"operator_delivered", "operator_cancelled", "operator_abandoned",
-                               "operator_resend"}) {
+                               "operator_resend", "operator_replayed"}) {
         r.state = RequestState::Delivered;
         r.outcome_reason = reason;
         h.get_answer = r;

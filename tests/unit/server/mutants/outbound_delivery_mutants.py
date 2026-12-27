@@ -94,8 +94,8 @@ MUTANTS = [
         ("set(RequestState::Delivered, reason::kDeliveredReferenceUnknown,",
          "set(RequestState::NeedsResolution, reason::kDeliveredReferenceUnknown,")]),
     ("14-ambiguous-maps-to-retry-wait", "outbound_sender.cpp", [
-        ('set(RequestState::NeedsResolution, "ambiguous", reason::kAmbiguousSend);',
-         'set(RequestState::RetryWait, "ambiguous", reason::kAmbiguousSend);')]),
+        ('set(RequestState::NeedsResolution, attempt_result::kAmbiguous, reason::kAmbiguousSend);',
+         'set(RequestState::RetryWait, attempt_result::kAmbiguous, reason::kAmbiguousSend);')]),
     ("15-throttle-end-forgets-the-group-hold", "outbound_sender.cpp", [
         ("out.group_hold = std::min(d.seconds, kRetryAfterHorizonCap);",
          "out.group_hold = std::chrono::seconds{0};")]),

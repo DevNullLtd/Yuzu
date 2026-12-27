@@ -130,8 +130,12 @@ pg::ClockGuardedPruneSpec payload_spec() {
 ///    undone; a pass at the wrong time costs one hour, never data.
 ///  - The tombstone is written by the store's row trigger inside the guard's own delete, so the
 ///    guard's two optional statement slots stay empty.
-///  - No lock wait bound of its own: the pass writes no row that an operator edits, so the pool's
-///    bound applies.
+///  - No lock wait bound of its own: the pool's bound applies. An operator's replay writes a `dead`
+///    request that has no key, which a pass can select once it is old, so the delete can wait for
+///    that row's lock (the payload drop skips a locked row instead). A replayed request is
+///    `pending` and has no timestamp, so a later pass does not select it, and a delete that was
+///    already waiting for the row finds its new version not due and keeps it, because the helper's
+///    delete repeats the age test on the row it is about to remove.
 pg::ClockGuardedPruneSpec request_spec() {
     return pg::ClockGuardedPruneSpec{
         .store_label = kRequestStoreLabel,

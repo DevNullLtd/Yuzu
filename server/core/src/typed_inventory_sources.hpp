@@ -32,7 +32,7 @@
 
 namespace yuzu::server {
 
-inline constexpr std::array<std::string_view, 6> kTypedInventorySources = {
+inline constexpr std::array<std::string_view, 7> kTypedInventorySources = {
     "installed_software",
     "app_perf",
     "device_ci",
@@ -51,6 +51,11 @@ inline constexpr std::array<std::string_view, 6> kTypedInventorySources = {
     // gateway skip and the read filter, which close the stray-row window for every
     // server at or after this change.
     "certificate_inventory",
+    // protection (AM-12): registered in the SAME change as its seam
+    // (protection_ingestion) — omission would double-store the endpoint-protection and disk
+    // encryption report into the generic store on the gateway path, readable under
+    // Inventory:Read instead of its own typed read.
+    "protection",
 };
 
 // Each name is a plain lowercase identifier: never empty, and only [a-z0-9_]. The

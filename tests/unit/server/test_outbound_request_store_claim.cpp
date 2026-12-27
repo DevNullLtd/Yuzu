@@ -33,6 +33,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -886,7 +887,8 @@ const char* kE2ePack = R"json({
     "body_template": {"title": {"$var": "title"}},
     "extraction": [{"name": "ref", "source": "json_pointer", "pointer": "/id",
                     "is_reference": true}],
-    "rules": [{"status_lo": 201, "status_hi": 201, "pointer": "/id", "outcome": "delivered"}],
+    "rules": [{"status_lo": 201, "status_hi": 201, "pointer": "/id", "outcome": "delivered"},
+              {"status_lo": 400, "status_hi": 400, "outcome": "rejected"}],
     "guarantee": {"class": "receiver_dedup", "carrier": "header", "header": "Idempotency-Key",
                   "scope": "account", "same_key_diff": "refused", "window_seconds": 86400}},
    {"id": "ping", "effect": "read", "method": "get"}]
@@ -939,7 +941,8 @@ struct E2e {
         transport.result.core.response_body = R"({"id":"r1"})";
     }
     /// A request the way the service queues it: the pack's digest and the canonical variables.
-    std::string enqueue(const std::string& key, std::int64_t connection = 7) {
+    std::string enqueue(const std::string& key, std::int64_t connection = 7,
+                        const std::optional<std::string>& ordering = std::nullopt) {
         const auto* def = catalogue.find("example_api", "create_record");
         const auto* pack = catalogue.find_pack("example_api");
         NewRequest r;
@@ -952,8 +955,12 @@ struct E2e {
         r.namespace_key = *namespace_key("alice", connection, "create_record");
         r.caller_key = key;
         r.variables = *canonical_variable_bytes(*def, {{"title", "t-" + key}});
+        r.ordering_key = ordering;
+        std::optional<std::string_view> ordering_view;
+        if (ordering)
+            ordering_view = std::string_view{*ordering};
         r.payload_digest = *payload_digest("example_api", 1, r.pack_digest, "create_record",
-                                           connection, 4, r.variables);
+                                           connection, 4, r.variables, ordering_view);
         r.body_bytes = 10;
         const auto out = f.store->enqueue(r);
         REQUIRE(out.has_value());
@@ -1391,7 +1398,7 @@ TEST_CASE("request store[pg]: a pending request is claimed whatever its audit fl
 }
 
 TEST_CASE("request store[pg]: no statement of the store leaves a pending request owing a row",
-          "[pg][outbound_request][outbound_claim]") {
+          "[pg][outbound_request][outbound_claim][outbound_replay]") {
     Fixture f;
     const auto pending_and_owed = [&] {
         return f.value("SELECT count(*) FROM outbound_request_store.request WHERE state = "
@@ -1436,6 +1443,46 @@ TEST_CASE("request store[pg]: no statement of the store leaves a pending request
     REQUIRE(f.store->reclaim_expired(10, fence()).has_value());
     CHECK(f.column(id, "state") == "retry_wait");
     CHECK(pending_and_owed() == "0");
+
+    // A replay is the other way into pending for a settled request. Take the first request out of
+    // the queue so that the next claim can only be the one below.
+    f.sql("UPDATE outbound_request_store.request SET state = 'cancelled', audit_owed = false "
+          "WHERE id = '" +
+          id + "'");
+    const auto dead_id = f.enqueue("k2");
+    const auto dead_rec = f.claim();
+    REQUIRE(dead_rec.id == dead_id);
+    REQUIRE(f.store->record_send_intent(dead_rec.id, *dead_rec.attempt_token, fence()).value());
+    REQUIRE(
+        f.store
+            ->settle(dead_rec.id, *dead_rec.attempt_token, settle_to(S::Dead, "rejected"), fence())
+            .value());
+    CHECK(f.column(dead_id, "state") == "dead");
+    CHECK(f.column(dead_id, "audit_owed") == "true");
+    CHECK(f.column(dead_id, "submit_audit_owed") == "true");
+    // While the sender's row is owed the replay matches nothing: the request stays dead and owed.
+    const auto early = f.store->replay_dead(dead_id, 1, std::chrono::seconds{3600});
+    REQUIRE(early.has_value());
+    CHECK_FALSE(early->applied);
+    CHECK(f.column(dead_id, "state") == "dead");
+    CHECK(f.column(dead_id, "audit_owed") == "true");
+    CHECK(pending_and_owed() == "0");
+    // Once the row is stored the replay applies: pending, a new generation, the flag clear.
+    REQUIRE(f.store->mark_audit_written(dead_id, 1).value());
+    REQUIRE(f.store->replay_dead(dead_id, 1, std::chrono::seconds{3600}).value().applied);
+    CHECK(f.column(dead_id, "state") == "pending");
+    CHECK(f.column(dead_id, "generation") == "2");
+    CHECK(f.column(dead_id, "audit_owed") == "false");
+    CHECK(pending_and_owed() == "0");
+    // The claim takes it at once, with the next attempt number, while its submit flag is still set
+    // (the claim guard reads the sender's flag only).
+    CHECK(f.column(dead_id, "submit_audit_owed") == "true");
+    const auto again = f.claim();
+    CHECK(again.id == dead_id);
+    CHECK(again.attempt_no == 2);
+    CHECK(again.generation == 2);
+    CHECK(f.column(dead_id, "state") == "sending");
+    CHECK(f.column(dead_id, "submit_audit_owed") == "true");
 }
 
 TEST_CASE("request store[pg]: the oldest owed row is the age of the oldest owed request that is "
@@ -1821,4 +1868,133 @@ TEST_CASE("sender over the store[pg]: with four workers two connections run side
     CHECK(max_per_host == 1);
     CHECK(max_total >= 2); // the two connections were in flight together
     CHECK(e.f.attempts() == "10");
+}
+
+TEST_CASE(
+    "sender over the store[pg]: a replayed head on a paused connection sends nothing, expires "
+    "at the end of its lifetime and only then lets the request behind it go",
+    "[pg][outbound_request][outbound_claim][outbound_sender][outbound_replay]"
+    "[outbound_ordering]") {
+    E2e e;
+    const auto head = e.enqueue("k-head", 7, std::string{"order-paused"});
+    const auto follower = e.enqueue("k-follower", 7, std::string{"order-paused"});
+    // The vendor rejected the head: it is dead and holds its key.
+    e.f.sql("UPDATE outbound_request_store.request SET state = 'dead', outcome = 'rejected', "
+            "outcome_reason = 'rejected_by_vendor', attempt_no = 1, audit_owed = false WHERE id = "
+            "'" +
+            head + "'");
+    e.backend.conn.paused = true;
+    // Control, no replay: nothing is sent, and the follower waits behind the dead head.
+    CHECK(e.sender.tick() == 0);
+    CHECK(e.transport.sends == 0);
+
+    // The replay moves the head to pending. The sender claims it and gives it back unsent because
+    // the connection is paused: no attempt, no send, and the follower still waits.
+    const auto replayed = e.f.store->replay_dead(head, 1, std::chrono::seconds{3600});
+    REQUIRE(replayed.has_value());
+    CHECK(replayed->applied);
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.transport.sends == 0);
+    CHECK(e.f.column(head, "state") == "retry_wait");
+    CHECK(e.f.column(head, "outcome_reason") == "connection_paused");
+    CHECK(e.f.column(head, "generation") == "2");
+    CHECK(e.f.attempts() == "0");
+    CHECK(e.f.column(follower, "state") == "pending");
+    // It waits out its hold: nothing is due, and still nothing is sent.
+    CHECK(e.sender.tick() == 0);
+    CHECK(e.transport.sends == 0);
+
+    // The lifetime the replay gave it ends while the connection is still paused; then the
+    // connection resumes. The first tick ends the head as unsent, with no call to the vendor, and
+    // sends the follower, which waits until then.
+    e.f.sql("UPDATE outbound_request_store.request SET expires_at = now() - interval '1 second', "
+            "created_at = now() - interval '1 hour', next_attempt_at = now() WHERE id = '" +
+            head + "'");
+    e.backend.conn.paused = false;
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.f.column(head, "state") == "expired");
+    CHECK(e.f.column(head, "outcome_reason") == "expired_unsent");
+    CHECK(e.f.value("SELECT count(*) FROM outbound_request_store.attempt WHERE request_id = '" +
+                    head + "'") == "0");
+    CHECK(e.transport.sends == 1);
+    CHECK(e.f.column(follower, "state") == "delivered");
+    CHECK(e.f.value("SELECT count(*) FROM outbound_request_store.attempt WHERE request_id = '" +
+                    follower + "'") == "1");
+
+    // The ended head is not replayed again.
+    const auto again = e.f.store->replay_dead(head, 1, std::chrono::seconds{3600});
+    REQUIRE(again.has_value());
+    CHECK_FALSE(again->applied);
+    CHECK(e.f.column(head, "generation") == "2");
+}
+
+TEST_CASE("sender over the store[pg]: a request the vendor keeps rejecting is sent once for each "
+          "replay, counts once toward the caps, and a full queue leaves it as it was",
+          "[pg][outbound_request][outbound_claim][outbound_sender][outbound_replay]") {
+    E2e e;
+    e.transport.result = {};
+    e.transport.result.core.outcome = SendOutcome::Definite;
+    e.transport.result.core.reason = OutcomeReason::Complete;
+    e.transport.result.core.status = 400;
+    e.transport.result.core.response_body = "{}";
+    const auto id = e.enqueue("k-rejected");
+    CHECK(e.sender.tick() == 1);
+    REQUIRE(e.f.column(id, "state") == "dead");
+    REQUIRE(e.f.column(id, "audit_owed") == "false");
+    CHECK(e.transport.sends == 1);
+
+    // What the caps count of the submitter: an unkeyed dead request counts toward none, a queued
+    // request counts once.
+    const auto counted = [&] {
+        return e.f.value("SELECT count(*) FROM outbound_request_store.request WHERE submitter = "
+                         "'alice' AND (" +
+                         std::string{kCountsTowardCapSql} + ")");
+    };
+    for (int generation = 2; generation <= 4; ++generation) {
+        INFO("generation " << generation);
+        CHECK(counted() == "0");
+        const auto replayed = e.f.store->replay_dead(id, generation - 1, kDefaultTtl);
+        REQUIRE(replayed.has_value());
+        REQUIRE(replayed->applied);
+        CHECK(replayed->generation == generation);
+        CHECK(counted() == "1");
+        // One send for the generation, a definite rejection again, and one attempt row more.
+        CHECK(e.sender.tick() == 1);
+        CHECK(e.transport.sends == generation);
+        CHECK(e.f.column(id, "state") == "dead");
+        CHECK(e.f.column(id, "attempt_no") == std::to_string(generation));
+        CHECK(e.f.attempts() == std::to_string(generation));
+    }
+
+    // At the global cap the replay is refused and the request is left as it was: no new
+    // generation, no send, no attempt.
+    e.f.sql("INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
+            "pack_digest, definition_id, submitter, namespace_key, payload_digest, variables, "
+            "body_bytes, state, expires_at) SELECT 1, 'p', 1, decode(repeat('00', 32), 'hex'), "
+            "'d', 'bulk', decode(repeat('01', 32), 'hex'), decode(repeat('02', 32), 'hex'), "
+            "'\\x00', 1, 'pending', now() + interval '1 day' FROM generate_series(1, " +
+            std::to_string(kMaxQueuedRequests) + ")");
+    const auto sends = e.transport.sends.load();
+    CHECK(error_of(e.f.store->replay_dead(id, 4, kDefaultTtl)) == Err::QueueFull);
+    CHECK(e.f.column(id, "state") == "dead");
+    CHECK(e.f.column(id, "generation") == "4");
+    CHECK(e.f.column(id, "attempt_no") == "4");
+    CHECK(e.f.column(id, "outcome_reason") == "rejected_by_vendor");
+    CHECK(e.f.attempts() == "4");
+    CHECK(e.transport.sends == sends);
+    CHECK(counted() == "0");
+
+    // Room is made, and the same call applies: one request counted once, at the cap.
+    e.f.sql("DELETE FROM outbound_request_store.request WHERE id = (SELECT id FROM "
+            "outbound_request_store.request WHERE submitter = 'bulk' LIMIT 1)");
+    const auto retried = e.f.store->replay_dead(id, 4, kDefaultTtl);
+    REQUIRE(retried.has_value());
+    CHECK(retried->applied);
+    CHECK(retried->generation == 5);
+    CHECK(e.f.column(id, "state") == "pending");
+    CHECK(counted() == "1");
+    CHECK(e.f.value("SELECT count(*) FROM outbound_request_store.request WHERE state IN "
+                    "('pending','sending','retry_wait','needs_resolution')") ==
+          std::to_string(kMaxQueuedRequests));
+    CHECK(e.transport.sends == sends);
 }
