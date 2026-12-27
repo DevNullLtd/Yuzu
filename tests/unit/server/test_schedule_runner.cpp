@@ -2674,10 +2674,15 @@ TEST_CASE("ScheduleRunner: an approved ticket whose reviewer is now the submitte
     CHECK(h.get(id).next_execution_at == 1);
     const std::string p2 = h.only_pending();
     CHECK(p2 != p1);
-    // Not retired on the refusing tick: like a mismatch-skipped ticket, it stays unsettled until
-    // a later ticket decides the occurrence.
-    CHECK(h.approvals.get(p1)->consumed_at == 0);
+    // Retired on the refusing tick, so it can never fire later.
+    CHECK(h.approvals.get(p1)->consumed_at != 0);
+    CHECK(h.approvals.get(p1)->consumed_by.starts_with("schedule:person-mapping-refused:"));
     h.runner.tick(); // the pending ask holds: no second audit row, no second ask
+    CHECK(h.enqueues.empty());
+    CHECK(h.only_pending() == p2);
+    // Mapping the reviewer back to a different person does not revive the retired ticket.
+    m.map("boss", "p-two");
+    h.runner.tick();
     CHECK(h.enqueues.empty());
     CHECK(h.only_pending() == p2);
     const auto denied = denied_details(runner_audit);
@@ -2722,8 +2727,11 @@ TEST_CASE("ScheduleRunner: an approved ticket whose submitter can never be resol
 
     h.runner.tick();
     CHECK(h.enqueues.empty());
-    CHECK(h.approvals.get(p1)->consumed_at == 0);
+    CHECK(h.approvals.get(p1)->consumed_at != 0);
     CHECK(h.only_pending() != p1);
+    CHECK(redeem_refusals(metrics, "undecidable") == 1.0);
+    h.runner.tick(); // retired: not checked or counted again
+    CHECK(h.enqueues.empty());
     CHECK(redeem_refusals(metrics, "undecidable") == 1.0);
     const auto denied = denied_details(runner_audit);
     REQUIRE(denied.size() == 1);
@@ -2733,7 +2741,13 @@ TEST_CASE("ScheduleRunner: an approved ticket whose submitter can never be resol
 
 TEST_CASE("ScheduleRunner: an unreadable person mapping holds the approved occurrence",
           "[schedule][runner][approval][pg][account_person]") {
-    Harness h;
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
     Mapping m{h};
     yuzu::MetricsRegistry metrics;
     h.approvals.set_metrics(&metrics);
@@ -2753,6 +2767,7 @@ TEST_CASE("ScheduleRunner: an unreadable person mapping holds the approved occur
     CHECK(h.approvals.get(p1)->consumed_at == 0);
     CHECK(h.approvals.query({.status = "pending"}).empty()); // held, not asked again
     CHECK(redeem_refusals(metrics, "unreadable") == 1.0);
+    CHECK(denied_details(runner_audit).empty()); // a hold writes no row
 
     h.exec_sql("ALTER TABLE account_person_store.pv_gone RENAME TO principal_version");
     h.runner.tick();

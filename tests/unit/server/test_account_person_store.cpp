@@ -288,6 +288,7 @@ TEST_CASE("human_root: the raw-name resolver keeps the pre-P3 rule", "[account_p
     CHECK(excluded("carol", {"dave", "carol"}) == RootMatch::kSame);
     CHECK(excluded("oidc:dave", {"carol", "oidc:dave"}) == RootMatch::kSame);
     CHECK(excluded("carol", {"dave"}) == RootMatch::kDifferent);
+    CHECK(excluded("dave", {"oidc:dave"}) == RootMatch::kDifferent);
     CHECK(excluded("Carol", {"carol"}) == RootMatch::kDifferent);
     CHECK(excluded("carol ", {"carol"}) == RootMatch::kDifferent);
     CHECK(excluded("", {"carol"}) == RootMatch::kDifferent);

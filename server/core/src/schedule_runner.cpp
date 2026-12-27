@@ -443,9 +443,16 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
         // that decided nothing HOLDS the occurrence, like an unreadable liveness.
         const auto verdict = d_.approval_manager->schedule_redemption_check(a);
         if (!verdict) {
-            spdlog::warn("schedule_runner: schedule '{}' (id={}) approval {} integrity could not "
-                         "be checked ({}); holding the occurrence",
-                         s.name, s.id, a.id, verdict.error().message);
+            // A mapping outage holds every waiting schedule on every tick: one warn per ticket per
+            // minute, the rest at debug.
+            static RefusalLogThrottle hold_throttle;
+            if (hold_throttle.should_warn(a.id))
+                spdlog::warn("schedule_runner: schedule '{}' (id={}) approval {} integrity could "
+                             "not be checked ({}); holding the occurrence",
+                             s.name, s.id, a.id, verdict.error().message);
+            else
+                spdlog::debug("schedule_runner: schedule '{}' (id={}) approval {} still held",
+                              s.name, s.id, a.id);
             return false;
         }
         if (verdict->refusal) {
@@ -464,6 +471,12 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
             else
                 spdlog::debug("schedule_runner: schedule '{}' (id={}) approval {} still refused ({})",
                               s.name, s.id, a.id, reason);
+            // Retired now, never left approved: a later mapping change must not let it fire beside
+            // (or after) the fresh ask raised below. A retire failure holds the occurrence and the
+            // next tick checks and retires again (the retire is idempotent).
+            if (!settle_tickets(s, {a.id}, "person-mapping",
+                                "person-mapping-refused:" + occurrence_key(s)))
+                return false;
             if (refused_audit_detail.empty()) {
                 refused_audit_detail = "approval_person_mapping_refused approval_id=" + a.id +
                                        " schedule_id=" + s.id + " reason=" + reason;
