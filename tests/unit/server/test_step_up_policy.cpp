@@ -103,6 +103,22 @@ TEST_CASE("step-up policy: kFactorCredential is exactly the two factor-credentia
     CHECK(step_up_policy_for_label("POST /no/such/label") == nullptr);
 }
 
+TEST_CASE(
+    "step-up policy: the Baseline deploy and delete routes are kRequired rows under their labels",
+    "[stepup][policy]") {
+    const auto* deploy =
+        step_up_policy_for("POST", R"(/api/v1/guaranteed-state/baselines/([^/]+)/deploy)");
+    const auto* del = step_up_policy_for("DELETE", R"(/api/v1/guaranteed-state/baselines/([^/]+))");
+    REQUIRE(deploy != nullptr);
+    REQUIRE(del != nullptr);
+    CHECK(deploy->cls == StepUpClass::kRequired);
+    CHECK(del->cls == StepUpClass::kRequired);
+    CHECK(step_up_policy_for_label(
+              "POST /api/v1/guaranteed-state/baselines/{baseline_id}/deploy") == deploy);
+    CHECK(step_up_policy_for_label("DELETE /api/v1/guaranteed-state/baselines/{baseline_id}") ==
+          del);
+}
+
 TEST_CASE("step-up policy: the table's total and per-class row counts are pinned",
           "[stepup][policy]") {
     // Executable pins for the table counts (282 mutating REST routes: 54 required, 2
