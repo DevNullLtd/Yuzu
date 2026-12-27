@@ -154,7 +154,7 @@ Found in review and not fixed here; this is a lab harness run by hand, one run a
   rows, so a replay landing between the two is recorded as a hold (trial 12), and the degraded-read snapshot is
   taken when the row is back, before a later full replay. Neither raises a harness failure. A fix would re-read
   the counter after declaring a hold, and take the degraded-read delta from one window's start to the next.
-  Neither is done here, no issue is filed for them yet (filing needs the project owner's go), and no run was repeated; the corrections above come from reading the runs' own counter
+  Neither is done here (tracked in #11034), and no run was repeated; the corrections above come from reading the runs' own counter
   snapshots.
 - **Order of the end-of-run markers.** The `INVALID` marker is removed before `COMPLETE` is written, so a kill
   in between leaves neither.
@@ -167,7 +167,7 @@ Found in review and not fixed here; this is a lab harness run by hand, one run a
   50 connections against a `--postgres-pool-size` default of 16 [observed during the series; the connection counts and the two `max_connections` values are not kept in the
   citable run directories; not explained]. After the change they held 13 each. The cause is unknown, so
   nothing here supports sizing a production `max_connections`, or assuming N replicas need N times the pool
-  size. This is recorded here and not filed as an issue.
+  size. Tracked in #11035.
 - **A rate limit hid failures in earlier runs.** The server REST limiter defaults to 100 requests per second
   per source IP and answers 429. The closing probe's burst of about 400 requests was scored `rig_error` in two
   earlier cooldown runs. The probe client now staggers its sends by 15 ms. Those runs are not used.
