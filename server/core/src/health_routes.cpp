@@ -61,6 +61,7 @@
 #include "software_licensing_store.hpp"
 #include "app_usage_store.hpp"
 #include "certificate_inventory_store.hpp"
+#include "protection_store.hpp"
 #include "tag_store.hpp"
 #include "update_registry.hpp"
 #include "upload_grant_store.hpp"
@@ -833,6 +834,10 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             // state (latched, #3061).
             {"certificate_inventory_store",
              deps.certificate_inventory_store && deps.certificate_inventory_store->is_open()},
+            // AM-12 born-on-Pg store (ADR-0016 §5). Same rationale as certificate_inventory_store
+            // above: fail-closed at boot; a store that failed to open would make
+            // ReportInventory/ProxyInventory acknowledge the protection blob with nothing stored.
+            {"protection_store", deps.protection_store && deps.protection_store->is_open()},
             {"product_registry_store",
              deps.product_registry_store && deps.product_registry_store->is_open()},
             {"software_collection_settings_store",

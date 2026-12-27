@@ -1,9 +1,10 @@
 /**
  * test_outbound_resolution_routes.cpp -- PR 1.9: POST /api/v1/outbound/requests/{id}/cancel and
- * /resolve over an in-process TestRouteSink (no socket, no database): the gate order, the strict
- * body parsers, the answer of each refusal, the repeat answer, and what never reaches a body or
- * an audit row. The service is a fake behind the routes' closures; the service itself is tested
- * in test_outbound_resolution_service.cpp, and the real permission gate (service-scoped,
+ * /resolve, and PR 2.4: POST .../replay and GET .../preview, over an in-process TestRouteSink (no
+ * socket, no database): the gate order, the strict body parsers, the answer of each refusal, the
+ * repeat answer, the preview's JSON, and what never reaches a body or an audit row. The service is
+ * a fake behind the routes' closures; the service itself is tested in
+ * test_outbound_resolution_service.cpp, and the real permission gate (service-scoped,
  * operator-tier and supervised MCP tokens) in test_auth_routes.cpp.
  */
 #include "outbound_resolution_routes.hpp"
@@ -15,6 +16,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <cstdint>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -48,6 +51,30 @@ struct CancelCall {
     std::optional<std::string> note;
 };
 
+constexpr const char* kToken = "0123456789abcdef0123456789abcdef";
+constexpr const char* kPersonalMarker = "PERSONAL-MARKER-jane.doe";
+constexpr const char* kCredentialMarker = "CREDENTIAL-MARKER-s3cr3t";
+
+/// A preview as the core builds it: the credential header named with a stand-in, one personal
+/// variable masked.
+ReplayPreview make_preview() {
+    ReplayPreview p;
+    p.request_id = kId;
+    p.state = RequestState::Dead;
+    p.next_generation = 2;
+    p.guarantee = GuaranteeClass::ReceiverDedup;
+    p.method = "POST";
+    p.url = "https://vendor.example.com/api/tickets";
+    p.headers = {{"Accept", "application/json", false}, {"X-Api-Key", "[credential]", true}};
+    p.content_type = "application/json";
+    p.body = R"({"summary":"[personal]"})";
+    p.body_shown = true;
+    p.masked = {"caller"};
+    p.paused = false;
+    p.preview_token = kToken;
+    return p;
+}
+
 struct Harness {
     // The session and the gates.
     std::string username{"alice"};
@@ -66,10 +93,17 @@ struct Harness {
     // The service.
     std::vector<CancelCall> cancels;
     std::vector<std::pair<Actor, ResolveCommand>> resolves;
+    std::vector<std::pair<Actor, ReplayCommand>> replays;
+    std::vector<std::pair<Actor, std::string>> previews;
     ResolutionService::Result<ResolutionResult> cancel_answer{
         ResolutionResult{kId, RequestState::Cancelled, 1, false, true}};
     ResolutionService::Result<ResolutionResult> resolve_answer{
         ResolutionResult{kId, RequestState::Delivered, 1, false, true}};
+    ResolutionService::Result<ResolutionResult> replay_answer{
+        ResolutionResult{kId, RequestState::Pending, 2, false, true}};
+    ResolutionService::Result<ReplayPreview> preview_answer{make_preview()};
+    bool wire_replay{true};
+    bool wire_preview{true};
 
     OutboundResolutionRoutes routes;
     TestRouteSink sink; // after the route owner
@@ -126,7 +160,19 @@ struct Harness {
             resolves.emplace_back(actor, command);
             return resolve_answer;
         };
-        deps.ready_fn = [this] { return ready; };
+        if (wire_replay)
+            deps.replay_fn = [this](const Actor& actor, const ReplayCommand& command) {
+                replays.emplace_back(actor, command);
+                return replay_answer;
+            };
+        if (wire_preview)
+            deps.preview_fn = [this](const Actor& actor, std::string_view id) {
+                previews.emplace_back(actor, std::string{id});
+                return preview_answer;
+            };
+        deps.ready_fn = [this] {
+            return ready;
+        };
         routes.register_routes(sink, std::move(deps));
     }
 
@@ -151,8 +197,22 @@ struct Harness {
     std::unique_ptr<httplib::Response> resolve(const std::string& body) {
         return post(path_of("/resolve"), body);
     }
-    [[nodiscard]] std::size_t service_calls() const { return cancels.size() + resolves.size(); }
+    std::unique_ptr<httplib::Response> replay(const std::string& body) {
+        return post(path_of("/replay"), body);
+    }
+    std::unique_ptr<httplib::Response> preview(std::string_view id = kId) {
+        auto res = sink.dispatch("GET", path_of("/preview", id), {});
+        REQUIRE(res);
+        return res;
+    }
+    [[nodiscard]] std::size_t service_calls() const {
+        return cancels.size() + resolves.size() + replays.size() + previews.size();
+    }
 };
+
+json replay_body() {
+    return {{"expected_attempt_no", 2}, {"preview_token", kToken}};
+}
 
 json abandon_body() {
     return {{"action", "abandon"}, {"expected_attempt_no", 2}};
@@ -175,12 +235,13 @@ bool has(const std::string& text, std::string_view needle) {
 
 // --- the pinned limits and rows --------------------------------------------------------------
 
-TEST_CASE("the body cap of a cancel or resolve is 4 KiB and holds the longest note and reference",
-          "[outbound_resolution_routes][caps]") {
+TEST_CASE(
+    "the body cap of a cancel, resolve or replay is 4 KiB and holds the longest note and reference",
+    "[outbound_resolution_routes][caps]") {
     CHECK(kResolutionBodyMaxBytes == 4096);
     CHECK(kResolutionBodyMaxBytes >= 6 * (kMaxNoteBytes + kMaxExternalRefBytes));
     // Both routes fall under the one request row of body_cap_policy.hpp, which is wider.
-    for (const char* tail : {"/cancel", "/resolve"}) {
+    for (const char* tail : {"/cancel", "/resolve", "/replay"}) {
         const auto cap = resolve_body_cap("POST", path_of(tail));
         INFO(tail);
         CHECK(cap.path_class == "outbound_requests");
@@ -189,9 +250,9 @@ TEST_CASE("the body cap of a cancel or resolve is 4 KiB and holds the longest no
     }
 }
 
-TEST_CASE("both routes have a kRequired step-up row with the label the handler passes",
+TEST_CASE("the three POST routes have a kRequired step-up row with the label the handler passes",
           "[outbound_resolution_routes][stepup]") {
-    for (const char* tail : {"cancel", "resolve"}) {
+    for (const char* tail : {"cancel", "resolve", "replay"}) {
         const auto* row = step_up_policy_for(
             "POST", std::string{"/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/"} + tail);
         INFO(tail);
@@ -624,7 +685,13 @@ TEST_CASE("every refusal of the service has its fixed status, reason, text and h
         {ResolutionError::AttemptMismatch, 409, "attempt_mismatch", 0},
         {ResolutionError::InFlight, 409, "in_flight", 0},
         {ResolutionError::DuplicateRiskUnconfirmed, 422, "duplicate_risk_unconfirmed", 0},
+        {ResolutionError::PayloadExpired, 409, "payload_expired", 0},
+        {ResolutionError::PreviewStale, 409, "preview_stale", 0},
+        {ResolutionError::NotReplayable, 422, "not_replayable", 0},
+        {ResolutionError::QueueFull, 429, "queue_full", 30},
+        {ResolutionError::EffectUnknown, 409, "effect_unknown", 0},
         {ResolutionError::Unavailable, 503, "unavailable", 5},
+        {ResolutionError::OutcomeUnknown, 503, "outcome_unknown", 0},
     };
     // The table covers every code of the enum.
     CHECK(std::size(rows) == static_cast<std::size_t>(ResolutionError::kCount));
@@ -635,7 +702,9 @@ TEST_CASE("every refusal of the service has its fixed status, reason, text and h
         CHECK(refusal.reason == row.reason);
         CHECK(refusal.message == resolution_error_message(row.error));
         CHECK(refusal.retry_after_seconds == row.hint);
-        CHECK(refusal.caller_fault == (row.error != ResolutionError::Unavailable));
+        CHECK(refusal.caller_fault == (row.error != ResolutionError::Unavailable &&
+                                       row.error != ResolutionError::QueueFull &&
+                                       row.error != ResolutionError::OutcomeUnknown));
 
         for (const bool is_cancel : {true, false}) {
             Harness h;
@@ -681,6 +750,41 @@ TEST_CASE("a refusal that found the request in a state names that state in the r
         body_of(*h.resolve(abandon_body().dump()))["error"]["remediation"].get<std::string>();
     CHECK_FALSE(has(text, "the request is now"));
     CHECK_FALSE(text.empty());
+}
+
+TEST_CASE("the wrong_state remediation of a cancel names a dead request that has an ordering key",
+          "[outbound_resolution_routes][errors][outbound_ordering]") {
+    const auto refusal = resolution_refusal_of(ResolutionError::WrongState);
+    const std::string text{refusal.remediation};
+    CHECK(has(text, "pending or retry_wait, or dead with an ordering key, can be cancelled"));
+    // The name and the status are the ones every wrong state has.
+    CHECK(refusal.reason == "wrong_state");
+    CHECK(refusal.status == 409);
+}
+
+TEST_CASE("cancel: a cancel of a dead request that has an ordering key is the same route and "
+          "answer",
+          "[outbound_resolution_routes][cancel][outbound_ordering]") {
+    Harness h;
+    // The service decides the state rule; the route passes the id through and answers the result.
+    h.cancel_answer = ResolutionResult{kId, RequestState::Cancelled, 1, false, true};
+    h.start();
+    const auto res = h.cancel();
+    REQUIRE(res->status == 200);
+    REQUIRE(h.cancels.size() == 1);
+    CHECK(h.cancels[0].id == kId);
+    CHECK(body_of(*res)["data"]["state"] == "cancelled");
+
+    // A dead request with no key is the service's wrong_state, with the state named.
+    Harness plain;
+    plain.cancel_answer =
+        std::unexpected(ResolutionFailure{ResolutionError::WrongState, RequestState::Dead});
+    plain.start();
+    const auto refused = plain.cancel();
+    CHECK(refused->status == 409);
+    const auto j = body_of(*refused);
+    CHECK(j["error"]["reason"] == "wrong_state");
+    CHECK(has(j["error"]["remediation"].get<std::string>(), "the request is now dead"));
 }
 
 TEST_CASE("a repeat of an applied action is 200 with repeat true, and the route writes no row",
@@ -734,6 +838,46 @@ TEST_CASE("the audit store down is the service's 503 with the hint and no data",
     CHECK(res->status == 503);
     CHECK(res->get_header_value("Retry-After") == "5");
     CHECK_FALSE(body_of(*res).contains("data"));
+}
+
+TEST_CASE("an unknown outcome is a 503 with no wait and the fixed text on every action route",
+          "[outbound_resolution_routes][errors][outcome_unknown]") {
+    // Not "nothing was changed", and no Retry-After and no retry_after_ms: the caller reads the
+    // request first.
+    const auto failure =
+        std::unexpected(ResolutionFailure{ResolutionError::OutcomeUnknown, std::nullopt});
+    for (const int route : {0, 1, 2}) {
+        Harness h;
+        h.cancel_answer = failure;
+        h.resolve_answer = failure;
+        h.replay_answer = failure;
+        h.start();
+        const auto res = route == 0   ? h.cancel()
+                         : route == 1 ? h.resolve(abandon_body().dump())
+                                      : h.replay(replay_body().dump());
+        INFO(route);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Retry-After").empty());
+        const auto j = body_of(*res);
+        CHECK(j["error"]["reason"] == "outcome_unknown");
+        CHECK(j["error"]["message"] == "it is not known whether the change was made");
+        CHECK(j["error"]["remediation"] ==
+              "read the request: its state, reason and generation show whether the change was "
+              "made; the same call can then be made again (a supervised MCP token needs a new "
+              "approval for it, because the first call used its ticket), and answers a repeat when "
+              "the change was made and the request has not moved on");
+        CHECK(j["error"]["retry_after_ms"].is_null());
+        CHECK_FALSE(j.contains("data"));
+    }
+    // It is not the caller's fault (an audit result of failure, not denied) and it never promises
+    // that nothing was changed; the plain unavailable answer still does.
+    const auto unknown = resolution_refusal_of(ResolutionError::OutcomeUnknown);
+    CHECK_FALSE(unknown.caller_fault);
+    CHECK(unknown.retry_after_seconds == 0);
+    CHECK_FALSE(has(std::string{unknown.message}, "nothing was changed"));
+    CHECK_FALSE(has(std::string{unknown.remediation}, "nothing was changed"));
+    CHECK(has(std::string{resolution_refusal_of(ResolutionError::Unavailable).remediation},
+              "nothing was changed"));
 }
 
 // --- what never leaves the route -------------------------------------------------------------
@@ -810,9 +954,545 @@ TEST_CASE("resolution_refusal_of: a hint only on a 503, fixed names, and no stat
         CHECK(r.status < 600);
         CHECK(r.reason == resolution_error_name(error));
         if (r.retry_after_seconds > 0)
-            CHECK(r.status == 503);
+            CHECK((r.status == 503 || r.status == 429));
         if (r.caller_fault)
             CHECK(r.retry_after_seconds == 0);
     }
     CHECK(state_remediation(ResolutionFailure{ResolutionError::NotFound, std::nullopt}).empty());
+}
+
+// --- replay and preview (PR 2.4) --------------------------------------------------------------
+
+TEST_CASE("replay: the command reaches the service as read, with the actor and the path id",
+          "[outbound_resolution_routes][replay]") {
+    Harness h;
+    h.api_token_id = "tok-2";
+    h.start();
+    auto body = replay_body();
+    body["note"] = kNoteMarker;
+    const auto res = h.replay(body.dump());
+    REQUIRE(res->status == 200);
+    REQUIRE(h.replays.size() == 1);
+    const auto& [actor, command] = h.replays[0];
+    CHECK(actor.principal == "alice");
+    CHECK(actor.surface == SubmitSurface::Rest);
+    CHECK(actor.token_id == "tok-2");
+    CHECK(actor.attribution.principal_class == "agent");
+    CHECK(command.id == kId);
+    CHECK(command.expected_attempt_no == 2);
+    CHECK(command.preview_token == kToken);
+    CHECK(command.note == kNoteMarker);
+
+    const auto j = body_of(*res)["data"];
+    CHECK(j["request_id"] == kId);
+    CHECK(j["state"] == "pending");
+    CHECK(j["generation"] == 2);
+    CHECK(j["repeat"] == false);
+    CHECK(res->get_header_value("Cache-Control") == "no-store, private");
+    // The route wrote no audit row of its own: the service owns them.
+    CHECK(h.audit.empty());
+}
+
+TEST_CASE("replay and preview ask OutboundRequest:Write and no other operation",
+          "[outbound_resolution_routes][replay][auth]") {
+    Harness h;
+    h.start();
+    CHECK(h.replay(replay_body().dump())->status == 200);
+    CHECK(h.preview()->status == 200);
+    REQUIRE(h.perm_calls.size() == 2);
+    CHECK(h.perm_calls[0] == "OutboundRequest:Write");
+    CHECK(h.perm_calls[1] == "OutboundRequest:Write");
+}
+
+TEST_CASE("replay and preview: a caller the permission gate refuses gets its 403 before step-up "
+          "and before the service (the gate decides who is refused, here a missing Write grant)",
+          "[outbound_resolution_routes][replay][auth]") {
+    Harness h;
+    h.denied_op = "Write";
+    h.start();
+    CHECK(h.replay(replay_body().dump())->status == 403);
+    CHECK(h.preview()->status == 403);
+    CHECK(h.service_calls() == 0);
+    CHECK(h.step_up_labels.empty());
+}
+
+TEST_CASE("replay and preview: an unwired gate answers 503 and the service is not asked",
+          "[outbound_resolution_routes][replay][auth]") {
+    Harness h;
+    h.wire_auth = false;
+    h.start();
+    CHECK(h.replay(replay_body().dump())->status == 503);
+    CHECK(h.preview()->status == 503);
+    CHECK(h.service_calls() == 0);
+}
+
+TEST_CASE("replay and preview: no session answers 401 and nothing else runs",
+          "[outbound_resolution_routes][replay][auth]") {
+    Harness h;
+    h.authenticated = false;
+    h.start();
+    CHECK(h.replay(replay_body().dump())->status == 401);
+    CHECK(h.preview()->status == 401);
+    CHECK(h.service_calls() == 0);
+    CHECK(h.perm_calls.empty());
+}
+
+TEST_CASE("replay and preview: an engine principal is refused 403, one denied row each",
+          "[outbound_resolution_routes][replay][auth]") {
+    Harness h;
+    h.principal_kind = "engine";
+    h.auth_source = "engine_token";
+    h.start();
+    CHECK(h.replay(replay_body().dump())->status == 403);
+    CHECK(h.preview()->status == 403);
+    CHECK(h.service_calls() == 0);
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].action == "outbound.request.replay");
+    CHECK(h.audit[1].action == "outbound.request.preview");
+    for (const auto& row : h.audit) {
+        CHECK(row.result == "denied");
+        CHECK(row.target_id == kId);
+    }
+}
+
+TEST_CASE("replay: step-up runs with the pinned label and a stale proof stops the call; the "
+          "preview, a read, runs no step-up",
+          "[outbound_resolution_routes][replay][stepup]") {
+    Harness h;
+    h.start();
+    CHECK(h.replay(replay_body().dump())->status == 200);
+    CHECK(h.preview()->status == 200);
+    REQUIRE(h.step_up_labels.size() == 1);
+    CHECK(h.step_up_labels[0] == "POST /api/v1/outbound/requests/{id}/replay");
+
+    Harness stale;
+    stale.step_up_ok = false;
+    stale.start();
+    CHECK(stale.replay(replay_body().dump())->status == 401);
+    CHECK(stale.service_calls() == 0);
+    // A stale proof does not matter to the preview.
+    CHECK(stale.preview()->status == 200);
+}
+
+TEST_CASE("replay and preview: a store that is not open answers 503 with the 5 second hint",
+          "[outbound_resolution_routes][replay]") {
+    Harness h;
+    h.ready = false;
+    h.start();
+    const auto a = h.replay(replay_body().dump());
+    const auto b = h.preview();
+    for (const auto* res : {a.get(), b.get()}) {
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Retry-After") == "5");
+        CHECK(body_of(*res)["error"]["retry_after_ms"] == 5000);
+    }
+    CHECK(h.service_calls() == 0);
+}
+
+TEST_CASE("replay: a body over 4 KiB is 413 and the service is not asked",
+          "[outbound_resolution_routes][replay][caps]") {
+    Harness h;
+    h.start();
+    CHECK(h.replay(std::string(kResolutionBodyMaxBytes + 1, ' '))->status == 413);
+    CHECK(h.service_calls() == 0);
+}
+
+TEST_CASE("parse_replay_body: the happy paths and the longest note",
+          "[outbound_resolution_routes][replay][parser]") {
+    const auto ok = parse_replay_body(replay_body().dump());
+    REQUIRE(ok.has_value());
+    CHECK(ok->expected_attempt_no == 2);
+    CHECK(ok->preview_token == kToken);
+    CHECK_FALSE(ok->note.has_value());
+
+    auto longest = replay_body();
+    longest["note"] = std::string(kMaxNoteBytes, 'n');
+    longest["expected_attempt_no"] = 2147483647;
+    longest["preview_token"] = std::string(kPreviewTokenBytes, 'f');
+    const auto big = parse_replay_body(longest.dump());
+    REQUIRE(big.has_value());
+    CHECK(big->note->size() == kMaxNoteBytes);
+    CHECK(big->expected_attempt_no == 2147483647);
+    CHECK(big->preview_token.size() == kPreviewTokenBytes);
+}
+
+TEST_CASE("parse_replay_body: every shape fault is refused with fixed text that names no value",
+          "[outbound_resolution_routes][replay][parser]") {
+    const auto with = [](json base, const char* key, json value) {
+        base[key] = std::move(value);
+        return base.dump();
+    };
+    const auto without = [](json base, const char* key) {
+        base.erase(key);
+        return base.dump();
+    };
+    const std::vector<std::string> bad = {
+        "",
+        "[]",
+        "7",
+        R"({"expected_attempt_no":2,)",
+        // Unknown keys: the resolve body's keys are not a replay's.
+        with(replay_body(), "extra", 1),
+        with(replay_body(), "action", "send_again"),
+        with(replay_body(), "confirm_duplicate_risk", true),
+        with(replay_body(), "external_ref", "R-1"),
+        // Missing required keys: the token is required, the attempt number too.
+        without(replay_body(), "preview_token"),
+        without(replay_body(), "expected_attempt_no"),
+        // The attempt number.
+        with(replay_body(), "expected_attempt_no", 0),
+        with(replay_body(), "expected_attempt_no", -1),
+        with(replay_body(), "expected_attempt_no", 2147483648LL),
+        with(replay_body(), "expected_attempt_no", 1.5),
+        with(replay_body(), "expected_attempt_no", "2"),
+        with(replay_body(), "expected_attempt_no", nullptr),
+        // The token: wrong type, empty, not hex, upper case, and not exactly 32 digits.
+        with(replay_body(), "preview_token", 5),
+        with(replay_body(), "preview_token", nullptr),
+        with(replay_body(), "preview_token", ""),
+        with(replay_body(), "preview_token", "not-hex-token"),
+        with(replay_body(), "preview_token", "0123456789abcdeg"),
+        with(replay_body(), "preview_token", "0123456789abcdef0123456789abcdeg"),
+        with(replay_body(), "preview_token", "0123456789ABCDEF0123456789ABCDEF"),
+        with(replay_body(), "preview_token", std::string(kPreviewTokenBytes - 1, 'a')),
+        with(replay_body(), "preview_token", std::string(kPreviewTokenBytes + 1, 'a')),
+        // The note: wrong type, over the limit, control byte.
+        with(replay_body(), "note", 5),
+        with(replay_body(), "note", std::string(kMaxNoteBytes + 1, 'n')),
+        with(replay_body(), "note",
+             std::string("a\x01"
+                         "b")),
+        R"({"expected_attempt_no":2,"preview_token":"abcd","preview_token":"abce"})",
+    };
+    for (const auto& text : bad) {
+        INFO(text);
+        const auto r = parse_replay_body(text);
+        REQUIRE_FALSE(r.has_value());
+        CHECK_FALSE(r.error().message.empty());
+        CHECK_FALSE(has(std::string{r.error().message}, "not-hex-token"));
+    }
+}
+
+TEST_CASE("valid_preview_token: exactly 32 lower-case hexadecimal digits and nothing else",
+          "[outbound_resolution_routes][replay][parser]") {
+    CHECK(valid_preview_token(kToken));
+    CHECK(valid_preview_token(std::string(kPreviewTokenBytes, 'f')));
+    CHECK_FALSE(valid_preview_token(""));
+    CHECK_FALSE(valid_preview_token("A"));
+    CHECK_FALSE(valid_preview_token("abcd"));
+    CHECK_FALSE(valid_preview_token(std::string(kPreviewTokenBytes - 1, 'f')));
+    CHECK_FALSE(valid_preview_token(std::string(kPreviewTokenBytes + 1, 'f')));
+    CHECK_FALSE(valid_preview_token(std::string(kPreviewTokenBytes, 'F')));
+    CHECK_FALSE(valid_preview_token("0x23456789abcdef0123456789abcdef01"));
+    CHECK_FALSE(valid_preview_token("0123456789abcdef0123456789abcde "));
+    CHECK_FALSE(valid_preview_token("0123456789abcdef0123456789abcde\n"));
+    CHECK_FALSE(valid_preview_token(std::string("0123456789abcdef0123456789abcd\0e", 32)));
+}
+
+TEST_CASE("a bad replay body is 400 bad_body with one denied row, and the service is not asked",
+          "[outbound_resolution_routes][replay][parser]") {
+    Harness h;
+    h.start();
+    auto missing = replay_body();
+    missing.erase("preview_token");
+    const auto res = h.replay(missing.dump());
+    CHECK(res->status == 400);
+    CHECK(body_of(*res)["error"]["reason"] == "bad_body");
+    CHECK(h.service_calls() == 0);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].action == "outbound.request.replay");
+    CHECK(h.audit[0].result == "denied");
+    CHECK(has(h.audit[0].detail, "reason=bad_body"));
+    CHECK(h.audit[0].target_id == kId);
+}
+
+TEST_CASE("replay: a replay is 200 with the new generation, and a repeat says so",
+          "[outbound_resolution_routes][replay]") {
+    Harness h;
+    h.replay_answer = ResolutionResult{kId, RequestState::Pending, 3, true, true};
+    h.start();
+    const auto res = h.replay(replay_body().dump());
+    CHECK(res->status == 200);
+    CHECK(body_of(*res)["data"]["repeat"] == true);
+    CHECK(body_of(*res)["data"]["generation"] == 3);
+
+    Harness lost;
+    lost.replay_answer = ResolutionResult{kId, RequestState::Pending, 2, false, false};
+    lost.start();
+    const auto l = lost.replay(replay_body().dump());
+    CHECK(l->status == 200);
+    CHECK(body_of(*l)["data"]["audit_persisted"] == false);
+    CHECK(l->get_header_value("Sec-Audit-Failed") == "true");
+}
+
+TEST_CASE("replay and preview: every refusal of the service has the status of the map",
+          "[outbound_resolution_routes][replay][errors]") {
+    struct Row {
+        ResolutionError error;
+        int status;
+        const char* reason;
+        std::uint32_t hint;
+    };
+    const Row rows[] = {
+        {ResolutionError::NotFound, 404, "not_found", 0},
+        {ResolutionError::WrongState, 409, "wrong_state", 0},
+        {ResolutionError::AttemptMismatch, 409, "attempt_mismatch", 0},
+        {ResolutionError::PreviewStale, 409, "preview_stale", 0},
+        {ResolutionError::PayloadExpired, 409, "payload_expired", 0},
+        {ResolutionError::EffectUnknown, 409, "effect_unknown", 0},
+        {ResolutionError::NotReplayable, 422, "not_replayable", 0},
+        // The submit route's answer for a full queue: 429 and its 30 second wait.
+        {ResolutionError::QueueFull, 429, "queue_full", 30},
+        {ResolutionError::Unavailable, 503, "unavailable", 5},
+        {ResolutionError::OutcomeUnknown, 503, "outcome_unknown", 0},
+    };
+    for (const auto& row : rows) {
+        INFO(row.reason);
+        for (const bool is_replay : {true, false}) {
+            Harness h;
+            const auto failure = std::unexpected(ResolutionFailure{row.error, std::nullopt});
+            if (is_replay)
+                h.replay_answer = failure;
+            else
+                h.preview_answer = failure;
+            h.start();
+            const auto res = is_replay ? h.replay(replay_body().dump()) : h.preview();
+            CHECK(res->status == row.status);
+            const auto j = body_of(*res);
+            CHECK(j["error"]["reason"] == row.reason);
+            CHECK_FALSE(j.contains("data"));
+            if (row.hint > 0) {
+                CHECK(res->get_header_value("Retry-After") == std::to_string(row.hint));
+                CHECK(j["error"]["retry_after_ms"] == row.hint * 1000);
+            } else {
+                CHECK(res->get_header_value("Retry-After").empty());
+            }
+            CHECK_FALSE(has(res->body, kToken));
+        }
+    }
+}
+
+TEST_CASE(
+    "replay: a not_replayable refusal names the refusal token and the state in the remediation",
+    "[outbound_resolution_routes][replay][errors]") {
+    for (std::size_t i = 0; i < static_cast<std::size_t>(PreviewRefusal::kCount); ++i) {
+        const auto refusal = static_cast<PreviewRefusal>(i);
+        Harness h;
+        ResolutionFailure failure{ResolutionError::NotReplayable, RequestState::Dead};
+        failure.refusal = refusal;
+        h.replay_answer = std::unexpected(failure);
+        h.start();
+        const auto res = h.replay(replay_body().dump());
+        CHECK(res->status == 422);
+        const auto text = body_of(*res)["error"]["remediation"].get<std::string>();
+        INFO(text);
+        CHECK(has(text, preview_refusal_name(refusal)));
+        CHECK(has(text, "the request is now dead"));
+    }
+    // A refusal token is only named for a not_replayable answer.
+    ResolutionFailure other{ResolutionError::WrongState, std::nullopt};
+    other.refusal = PreviewRefusal::PackChanged;
+    CHECK(state_remediation(other).empty());
+    // Without a refusal the remediation is the fixed one.
+    CHECK(
+        state_remediation(ResolutionFailure{ResolutionError::NotReplayable, std::nullopt}).empty());
+}
+
+TEST_CASE("replay: the audit rows, the token and the note stay out of every answer",
+          "[outbound_resolution_routes][replay][negative]") {
+    std::vector<ResolutionService::Result<ResolutionResult>> answers = {
+        ResolutionResult{kId, RequestState::Pending, 2, false, true},
+        ResolutionResult{kId, RequestState::Pending, 2, true, false}};
+    for (std::size_t i = 0; i < static_cast<std::size_t>(ResolutionError::kCount); ++i)
+        answers.push_back(std::unexpected(
+            ResolutionFailure{static_cast<ResolutionError>(i), RequestState::Dead}));
+    auto request = replay_body();
+    request["note"] = kNoteMarker;
+    for (const auto& answer : answers) {
+        Harness h;
+        h.replay_answer = answer;
+        h.start();
+        const auto res = h.replay(request.dump());
+        CHECK_FALSE(has(res->body, kNoteMarker));
+        CHECK_FALSE(has(res->body, kToken));
+        for (const auto& [name, value] : res->headers) {
+            CHECK_FALSE(has(value, kNoteMarker));
+            CHECK_FALSE(has(value, kToken));
+        }
+        for (const auto& row : h.audit) {
+            CHECK_FALSE(has(row.detail, kNoteMarker));
+            CHECK_FALSE(has(row.detail, kToken));
+        }
+    }
+    // A refused body names neither.
+    Harness bad;
+    bad.start();
+    auto wrong = request;
+    wrong["expected_attempt_no"] = 0;
+    const auto refused = bad.replay(wrong.dump());
+    CHECK(refused->status == 400);
+    CHECK_FALSE(has(refused->body, kNoteMarker));
+    CHECK_FALSE(has(refused->body, kToken));
+    for (const auto& row : bad.audit) {
+        CHECK_FALSE(has(row.detail, kNoteMarker));
+        CHECK_FALSE(has(row.detail, kToken));
+    }
+}
+
+TEST_CASE("resolve: an optional preview_token goes with send_again only and reaches the service",
+          "[outbound_resolution_routes][resolve][replay]") {
+    Harness h;
+    h.start();
+    auto with_token = send_again_body();
+    with_token["preview_token"] = kToken;
+    REQUIRE(h.resolve(with_token.dump())->status == 200);
+    REQUIRE(h.resolve(send_again_body().dump())->status == 200);
+    REQUIRE(h.resolves.size() == 2);
+    CHECK(h.resolves[0].second.preview_token == kToken);
+    CHECK_FALSE(h.resolves[1].second.preview_token.has_value());
+
+    const auto parsed = parse_resolve_body(with_token.dump());
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->preview_token == kToken);
+
+    // Any other action, a wrong type and a malformed token are 400 and the service is not asked.
+    const std::size_t calls = h.resolves.size();
+    for (const auto* action : {"delivered", "abandon"}) {
+        json body = std::string{action} == "delivered" ? delivered_body() : abandon_body();
+        body["preview_token"] = kToken;
+        INFO(action);
+        CHECK_FALSE(parse_resolve_body(body.dump()).has_value());
+        CHECK(h.resolve(body.dump())->status == 400);
+    }
+    for (const json& value :
+         {json(5), json(""), json("zz"), json(nullptr), json("0123456789ABCDEF0123456789ABCDEF"),
+          json("0123456789abcdef"), json(std::string(kPreviewTokenBytes + 1, 'a'))}) {
+        auto body = send_again_body();
+        body["preview_token"] = value;
+        INFO(body.dump());
+        CHECK_FALSE(parse_resolve_body(body.dump()).has_value());
+        CHECK(h.resolve(body.dump())->status == 400);
+    }
+    CHECK(h.resolves.size() == calls);
+}
+
+TEST_CASE("preview: the service is asked for the path id as the actor, and nothing is audited",
+          "[outbound_resolution_routes][preview]") {
+    Harness h;
+    h.api_token_id = "tok-3";
+    h.start();
+    const auto res = h.preview();
+    REQUIRE(res->status == 200);
+    REQUIRE(h.previews.size() == 1);
+    CHECK(h.previews[0].first.principal == "alice");
+    CHECK(h.previews[0].first.surface == SubmitSurface::Rest);
+    CHECK(h.previews[0].first.token_id == "tok-3");
+    CHECK(h.previews[0].second == kId);
+    CHECK(h.audit.empty());
+    CHECK(res->get_header_value("Cache-Control") == "no-store, private");
+    CHECK_FALSE(res->get_header_value("X-Correlation-Id").empty());
+}
+
+TEST_CASE("preview: the answer holds exactly the pinned fields in the pinned shapes",
+          "[outbound_resolution_routes][preview]") {
+    Harness h;
+    h.start();
+    const auto res = h.preview();
+    REQUIRE(res->status == 200);
+    const auto body = body_of(*res);
+    CHECK(body["meta"]["api_version"] == "v1");
+    const auto& j = body["data"];
+    std::vector<std::string> keys;
+    for (const auto& item : j.items())
+        keys.push_back(item.key());
+    std::sort(keys.begin(), keys.end());
+    CHECK(keys == std::vector<std::string>{"body", "body_shown", "content_type", "guarantee",
+                                           "headers", "masked", "method", "next_generation",
+                                           "paused", "preview_token", "request_id", "state",
+                                           "url"});
+    CHECK(j["request_id"] == kId);
+    CHECK(j["state"] == "dead");
+    CHECK(j["next_generation"] == 2);
+    CHECK(j["guarantee"] == "receiver_dedup");
+    CHECK(j["method"] == "POST");
+    CHECK(j["url"] == "https://vendor.example.com/api/tickets");
+    CHECK(j["content_type"] == "application/json");
+    CHECK(j["body"] == R"({"summary":"[personal]"})");
+    CHECK(j["body_shown"] == true);
+    CHECK(j["masked"] == json::array({"caller"}));
+    CHECK(j["paused"] == false);
+    CHECK(j["preview_token"] == kToken);
+    REQUIRE(j["headers"].size() == 2);
+    for (const auto& header : j["headers"]) {
+        CHECK(header.size() == 3);
+        CHECK(header["name"].is_string());
+        CHECK(header["value"].is_string());
+        CHECK(header["credential"].is_boolean());
+    }
+    CHECK(j["headers"][0] ==
+          json{{"name", "Accept"}, {"value", "application/json"}, {"credential", false}});
+    CHECK(j["headers"][1] ==
+          json{{"name", "X-Api-Key"}, {"value", "[credential]"}, {"credential", true}});
+}
+
+TEST_CASE("preview_view: a credential header never shows a value, whatever the preview held",
+          "[outbound_resolution_routes][preview][negative]") {
+    auto p = make_preview();
+    p.headers = {{"Authorization", kCredentialMarker, true}, {"X-Trace", "t-1", false}};
+    p.paused = true;
+    p.body_shown = false;
+    p.body.clear();
+    const auto j = preview_view(p);
+    CHECK_FALSE(has(j.dump(), kCredentialMarker));
+    CHECK(j["headers"][0]["value"] == "[credential]");
+    CHECK(j["headers"][0]["credential"] == true);
+    CHECK(j["headers"][1]["value"] == "t-1");
+    CHECK(j["paused"] == true);
+    CHECK(j["body_shown"] == false);
+    CHECK(j["body"] == "");
+    // A guarantee class with no receiver dedup reads "none".
+    p.guarantee = GuaranteeClass::None;
+    CHECK(preview_view(p)["guarantee"] == "none");
+}
+
+TEST_CASE("preview: a refusal answers no preview fields and the route does not echo the token",
+          "[outbound_resolution_routes][preview][negative]") {
+    Harness h;
+    ResolutionFailure failure{ResolutionError::NotReplayable, RequestState::Dead};
+    failure.refusal = PreviewRefusal::ConnectionRemoved;
+    h.preview_answer = std::unexpected(failure);
+    h.start();
+    const auto res = h.preview();
+    CHECK(res->status == 422);
+    const auto j = body_of(*res);
+    CHECK_FALSE(j.contains("data"));
+    CHECK(has(j["error"]["remediation"].get<std::string>(), "connection_removed"));
+    CHECK_FALSE(has(res->body, "https://"));
+}
+
+TEST_CASE("an unwired replay or preview closure answers 503 after the gates",
+          "[outbound_resolution_routes][replay]") {
+    Harness h;
+    h.wire_replay = false;
+    h.wire_preview = false;
+    h.start();
+    CHECK(h.replay(replay_body().dump())->status == 503);
+    CHECK(h.preview()->status == 503);
+    CHECK(h.service_calls() == 0);
+}
+
+TEST_CASE("replay and preview: an id that is not 1 to 64 characters of letters, digits and "
+          "hyphens is no route",
+          "[outbound_resolution_routes][replay][parser]") {
+    Harness h;
+    h.start();
+    const auto long_post =
+        h.sink.dispatch("POST", path_of("/replay", std::string(65, 'a')), replay_body().dump());
+    CHECK((long_post == nullptr || long_post->status == 404));
+    const auto odd_post =
+        h.sink.dispatch("POST", path_of("/replay", "abc;def"), replay_body().dump());
+    CHECK((odd_post == nullptr || odd_post->status == 404));
+    const auto long_get = h.sink.dispatch("GET", path_of("/preview", std::string(65, 'a')), {});
+    CHECK((long_get == nullptr || long_get->status == 404));
+    CHECK(h.service_calls() == 0);
 }

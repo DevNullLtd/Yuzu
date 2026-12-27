@@ -5,8 +5,12 @@
 
 #include <chrono>
 #include <cstdint>
+#include <iterator>
+#include <optional>
 #include <string_view>
 #include <unordered_set>
+
+#include <spdlog/spdlog.h>
 
 namespace yuzu::server::deployment {
 
@@ -38,20 +42,65 @@ std::int64_t now_ms() {
 // `revert_step` is where a CLAIMED-but-not-individually-evaluated row goes
 // back to so a LATER tick's own candidate scan reclaims it — 'pending' for
 // the stage claim, 'staged' for the exec claim — never 'failed': the gate
-// degradation says nothing about these specific devices.
+// degradation says nothing about these specific devices. (The function this comment documents,
+// settle_claimed_batch, follows the four-eyes helper below.)
+
+// Four-eyes P2: the reason when the send-time chokepoint refused the batch for four-eyes and
+// nothing was sent. dispatch_confined returns that refusal before any targeting or
+// record_send_time (server.cpp), so `sent == 0` holds by construction; it is checked anyway.
+// Only the two four-eyes reasons: every other chokepoint denial (a lost grant, a secret
+// refusal) may be permanent and keeps the residual `failed` settlement below.
+std::optional<yuzu::server::detail::DispatchDenialReason>
+four_eyes_send_denial(const yuzu::server::ConfinedDispatchOutcome& outcome) {
+    using yuzu::server::detail::DispatchDenialReason;
+    if (!outcome.denied || outcome.sent != 0)
+        return std::nullopt;
+    const auto reason = outcome.denied->reason;
+    if (reason != DispatchDenialReason::SecondPersonRequired &&
+        reason != DispatchDenialReason::FourEyesStateUnknown)
+        return std::nullopt;
+    return reason;
+}
+
+// Writes the settlement of claimed devices that were sent nothing. A write the store could not
+// make is owed (OwedClaimReverts) and applied again by the next advance of the deployment on this
+// server, never dropped. A claim whose token could not be read (0) is not owed: without the token
+// the retry could match a row a later claim took, so it is only logged.
+void settle_unsent(const EngineDeps& deps, const std::string& deployment_id,
+                   std::string_view phase_label, std::vector<DeviceTransition> transitions,
+                   std::int64_t claim_token) {
+    if (transitions.empty() || deps.store->apply_results(deployment_id, transitions))
+        return;
+    if (deps.owed_reverts == nullptr || claim_token == 0) {
+        spdlog::error("deployment {}: could not settle {} unsent {} claim(s); not retried "
+                      "(no claim token, or no pending-retry record)",
+                      deployment_id, transitions.size(), phase_label);
+        return;
+    }
+    spdlog::error("deployment {}: could not settle {} unsent {} claim(s); retrying on the next "
+                  "advance",
+                  deployment_id, transitions.size(), phase_label);
+    deps.owed_reverts->owe(deployment_id, std::move(transitions));
+}
+
 void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_id,
                           std::string_view phase_label, const std::vector<std::string>& claimed,
                           const yuzu::server::ConfinedDispatchOutcome& outcome,
                           const std::string& claimed_step, const std::string& revert_step,
                           const std::string& failed_step,
-                          const yuzu::server::authz::VisibleSet& exec_visible) {
+                          const yuzu::server::authz::VisibleSet& exec_visible,
+                          std::int64_t claim_token) {
     if (claimed.empty())
         return;
 
     // #5294: `os_gate_unreadable` (presence unreadable while a per-OS kill
     // switch is OFF) has the identical shape -- the dispatch is refused before
     // targeting, so `sent == 0` and no per-id set names these ids.
-    if (outcome.containment_unreadable || outcome.os_gate_unreadable) {
+    // Four-eyes P2: a four-eyes refusal at send time (the state became unreadable, or four-eyes
+    // began enforcing, after advance()'s hold check) sent nothing, so the claim is undone exactly
+    // as for an unreadable gate: a second CLAIM on a later tick, never a second execution.
+    if (outcome.containment_unreadable || outcome.os_gate_unreadable ||
+        four_eyes_send_denial(outcome)) {
         // The gate itself failed closed: EVERY id was withheld by the
         // `contained()` lambda BEFORE its `send_to`, so `sent == 0` and none
         // of them appear in `sent`, `not_sent`, or the named-permanent sets --
@@ -85,8 +134,20 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
             revert.push_back({.agent_id = aid,
                               .from_step = claimed_step,
                               .to_step = revert_step,
-                              .error = ""});
-        deps.store->apply_results(deployment_id, revert);
+                              .error = "",
+                              .claim_token = claim_token});
+        // Nothing was sent (sent == 0 for all three causes), so a revert the store could not write
+        // is owed and applied again by the next advance (OwedClaimReverts); never dropped. The
+        // revert carries this claim's token: if the failed write did commit and a later claim took
+        // a row back, the owed revert no longer matches that row, so it never undoes a sent claim.
+        if (outcome.sent == 0)
+            settle_unsent(deps, deployment_id, phase_label, std::move(revert), claim_token);
+        else
+            // Not expected: these causes refuse the whole batch before any send. The rows are
+            // left claimed (never reverted after a send), so say so.
+            spdlog::error("deployment {}: {} batch refused as a whole but {} device(s) were sent; "
+                          "the claimed rows are left as they are",
+                          deployment_id, phase_label, outcome.sent);
         return;
     }
 
@@ -102,7 +163,8 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
             failed.push_back({.agent_id = aid,
                               .from_step = claimed_step,
                               .to_step = failed_step,
-                              .error = phase + " dispatch withheld: device is quarantined"});
+                              .error = phase + " dispatch withheld: device is quarantined",
+                              .claim_token = claim_token});
     }
     for (const auto& aid : outcome.unknown_plugin) {
         if (permanent_ids.insert(aid).second)
@@ -111,7 +173,8 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
                  .from_step = claimed_step,
                  .to_step = failed_step,
                  .error = phase + " dispatch withheld: content_dist plugin not found on "
-                                  "this device's reported inventory"});
+                                  "this device's reported inventory",
+                 .claim_token = claim_token});
     }
     // #5294: a per-OS kill-switch withhold is a per-device fact like
     // quarantine (and operator-reversible), so it fails the row here rather
@@ -123,7 +186,8 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
                  .from_step = claimed_step,
                  .to_step = failed_step,
                  .error = phase + " dispatch withheld: per-OS kill switch is off for this "
-                                  "device's OS"});
+                                  "device's OS",
+                 .claim_token = claim_token});
     }
 
     // PR #3939 review round, security-guardian finding: `outcome.not_sent`
@@ -146,7 +210,8 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
             reverted.push_back({.agent_id = aid,
                                 .from_step = claimed_step,
                                 .to_step = revert_step,
-                                .error = ""});
+                                .error = "",
+                                .claim_token = claim_token});
     }
 
     // Gate 4 happy-path finding, PR #3939 review round 3: an id in `claimed`
@@ -180,7 +245,8 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
             skipped.push_back({.agent_id = aid,
                                .from_step = claimed_step,
                                .to_step = step_token(Step::kSkipped),
-                               .error = "out of scope at dispatch"});
+                               .error = "out of scope at dispatch",
+                               .claim_token = claim_token});
     }
 
     // Residual: NEITHER a named-permanent id, a not_sent id, NOR an
@@ -205,17 +271,19 @@ void settle_claimed_batch(const EngineDeps& deps, const std::string& deployment_
         for (const auto& aid : claimed) {
             if (accounted_ids.count(aid))
                 continue;
-            failed.push_back(
-                {.agent_id = aid, .from_step = claimed_step, .to_step = failed_step, .error = reason});
+            failed.push_back({.agent_id = aid,
+                              .from_step = claimed_step,
+                              .to_step = failed_step,
+                              .error = reason,
+                              .claim_token = claim_token});
         }
     }
 
-    if (!failed.empty())
-        deps.store->apply_results(deployment_id, failed);
-    if (!reverted.empty())
-        deps.store->apply_results(deployment_id, reverted);
-    if (!skipped.empty())
-        deps.store->apply_results(deployment_id, skipped);
+    // None of these devices was sent anything (withheld, not delivered, out of scope, or the
+    // whole batch refused), so each write the store could not make is owed like the revert above.
+    settle_unsent(deps, deployment_id, phase_label, std::move(failed), claim_token);
+    settle_unsent(deps, deployment_id, phase_label, std::move(reverted), claim_token);
+    settle_unsent(deps, deployment_id, phase_label, std::move(skipped), claim_token);
 }
 
 int response_score(const StoredResponse& r) {
@@ -253,11 +321,57 @@ best_response_per_agent(const std::vector<StoredResponse>& rows) {
     return out;
 }
 
-void advance(const EngineDeps& deps, const std::string& deployment_id, const DeploymentConfig& cfg,
-             const std::unordered_set<std::string>& authorized,
-             const yuzu::server::DispatchCaller& caller) {
-    if (deps.store == nullptr || deployment_id.empty())
+std::optional<yuzu::server::detail::DispatchDenialReason>
+four_eyes_hold(const yuzu::server::FourEyesRefusalFn& fn) {
+    if (auto r = yuzu::server::ask_four_eyes(fn, "content_dist", "stage"))
+        return r;
+    return yuzu::server::ask_four_eyes(fn, "content_dist", "execute_staged");
+}
+
+void OwedClaimReverts::owe(const std::string& deployment_id, std::vector<DeviceTransition> revert) {
+    if (revert.empty())
         return;
+    const std::lock_guard lock(mu_);
+    auto& owed = owed_[deployment_id];
+    owed.insert(owed.end(), std::make_move_iterator(revert.begin()),
+                std::make_move_iterator(revert.end()));
+}
+
+std::vector<DeviceTransition> OwedClaimReverts::take(const std::string& deployment_id) {
+    const std::lock_guard lock(mu_);
+    auto it = owed_.find(deployment_id);
+    if (it == owed_.end())
+        return {};
+    auto owed = std::move(it->second);
+    owed_.erase(it);
+    return owed;
+}
+
+AdvanceResult advance(const EngineDeps& deps, const std::string& deployment_id,
+                      const DeploymentConfig& cfg,
+                      const std::unordered_set<std::string>& authorized,
+                      const yuzu::server::DispatchCaller& caller) {
+    AdvanceResult result;
+    if (deps.store == nullptr || deployment_id.empty())
+        return result;
+
+    // A revert of an unsent claim that an earlier tick could not write (OwedClaimReverts).
+    // Applied first, so its rows are back in pending/staged before this tick's candidate scan.
+    if (deps.owed_reverts != nullptr) {
+        auto owed = deps.owed_reverts->take(deployment_id);
+        if (!owed.empty()) {
+            if (deps.store->apply_results(deployment_id, owed)) {
+                spdlog::info("deployment {}: wrote {} owed settlement(s) of unsent claims from an earlier "
+                             "advance (a row its claim no longer holds is left as it is)",
+                             deployment_id, owed.size());
+            } else {
+                spdlog::warn("deployment {}: still could not settle {} unsent claim(s); retrying "
+                             "on the next advance",
+                             deployment_id, owed.size());
+                deps.owed_reverts->owe(deployment_id, std::move(owed));
+            }
+        }
+    }
 
     // #1398: content_dist.{stage,execute_staged} are role-gated content —
     // ExecuteGate::AdminOrApproval at the dispatch chokepoint. The `/auto`
@@ -329,14 +443,49 @@ void advance(const EngineDeps& deps, const std::string& deployment_id, const Dep
     if (!skip.empty())
         deps.store->mark_skipped(deployment_id, skip);
 
-    // ── 5. CAS-claim + dispatch STAGE to authorized 'pending' devices ────────
+    // ── 4b. Four-eyes P2 (OD-19): while four-eyes is enforcing, the stage and execute steps
+    // change a device, so neither claim is taken and nothing is sent. Steps 1-4 still run: they
+    // settle responses to commands sent before, and skip devices the operator no longer sees.
+    // The rows a refusal would have claimed stay `pending` / `staged`, so the run resumes once
+    // four-eyes stops refusing (or, in M1b, once the run is approved).
     if (deps.dispatch_fn) {
+        bool claimable = false;
+        for (const auto& d : grid) {
+            const Step s = step_from_token(d.step);
+            if ((s == Step::kPending || s == Step::kStaged) &&
+                authorized.find(d.agent_id) != authorized.end()) {
+                claimable = true;
+                break;
+            }
+        }
+        if (claimable) {
+            if (auto refused = four_eyes_hold(deps.four_eyes_refusal)) {
+                yuzu::server::count_four_eyes_automation_refusal(deps.metrics, "deployment",
+                                                                 *refused);
+                result.four_eyes = *refused;
+            }
+        }
+    }
+    bool held = result.four_eyes.has_value();
+    // A four-eyes refusal at send time holds the run for this poll, as the check above would
+    // have: reported and counted once, and the execute step is not tried after a refused stage.
+    const auto hold_on_send_refusal = [&](const yuzu::server::ConfinedDispatchOutcome& outcome) {
+        if (const auto refused = four_eyes_send_denial(outcome)) {
+            yuzu::server::count_four_eyes_automation_refusal(deps.metrics, "deployment", *refused);
+            result.four_eyes = *refused;
+            held = true;
+        }
+    };
+
+    // ── 5. CAS-claim + dispatch STAGE to authorized 'pending' devices ────────
+    if (deps.dispatch_fn && !held) {
         std::vector<std::string> cand;
         for (const auto& d : grid)
             if (step_from_token(d.step) == Step::kPending &&
                 authorized.find(d.agent_id) != authorized.end())
                 cand.push_back(d.agent_id);
-        auto claimed = deps.store->claim_for_stage(deployment_id, cand);
+        std::int64_t claim_token = 0;
+        auto claimed = deps.store->claim_for_stage(deployment_id, cand, &claim_token);
         if (!claimed.empty()) {
             const auto outcome = deps.dispatch_fn(
                 "content_dist", "stage", claimed, "",
@@ -344,20 +493,23 @@ void advance(const EngineDeps& deps, const std::string& deployment_id, const Dep
                 stage_execution_id(deployment_id), pipeline_caller);
             settle_claimed_batch(deps, deployment_id, "stage", claimed, outcome,
                                  step_token(Step::kStaging), step_token(Step::kPending),
-                                 step_token(Step::kFailed), pipeline_caller.exec_visible);
+                                 step_token(Step::kFailed), pipeline_caller.exec_visible,
+                                 claim_token);
+            hold_on_send_refusal(outcome);
         }
     }
 
     // ── 6. CAS-claim + dispatch EXECUTE to authorized 'staged' devices ───────
     // claim_for_exec is the execute-once guard: only rows still 'staged' are
     // claimed + dispatched, exactly once across concurrent advances / restart.
-    if (deps.dispatch_fn) {
+    if (deps.dispatch_fn && !held) {
         std::vector<std::string> cand;
         for (const auto& d : grid)
             if (step_from_token(d.step) == Step::kStaged &&
                 authorized.find(d.agent_id) != authorized.end())
                 cand.push_back(d.agent_id);
-        auto claimed = deps.store->claim_for_exec(deployment_id, cand);
+        std::int64_t claim_token = 0;
+        auto claimed = deps.store->claim_for_exec(deployment_id, cand, &claim_token);
         if (!claimed.empty()) {
             std::unordered_map<std::string, std::string> params{{"filename", cfg.filename},
                                                                 {"expected_hash", cfg.sha256}};
@@ -374,13 +526,16 @@ void advance(const EngineDeps& deps, const std::string& deployment_id, const Dep
             // EXECUTION of a command that was never actually dispatched.
             settle_claimed_batch(deps, deployment_id, "execute", claimed, outcome,
                                  step_token(Step::kExecuting), step_token(Step::kStaged),
-                                 step_token(Step::kFailed), pipeline_caller.exec_visible);
+                                 step_token(Step::kFailed), pipeline_caller.exec_visible,
+                                 claim_token);
+            hold_on_send_refusal(outcome);
         }
     }
 
     // ── 7. Recompute summary + complete if every device is settled ───────────
     deps.store->refresh_counts(deployment_id);
     deps.store->complete_deployment(deployment_id, now_ms());
+    return result;
 }
 
 } // namespace yuzu::server::deployment

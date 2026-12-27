@@ -150,6 +150,18 @@ struct CircuitTransition {
     bool cleared = false;
 };
 
+/// One tracked connection as `snapshot` reports it. `trips` is the number of times it has opened
+/// since it last closed. `retry_in` is the time left until an Open breaker is due for a trial,
+/// rounded up to whole seconds and never below 0; it is 0 in every other state, and for an Open
+/// breaker that is already due.
+struct CircuitSnapshotRow {
+    std::int64_t connection_id = 0;
+    CircuitState state = CircuitState::Closed;
+    std::size_t failures = 0;
+    std::size_t trips = 0;
+    std::chrono::seconds retry_in{0};
+};
+
 class OutboundCircuitBreaker;
 
 /// Move-only. Empty by default. Records the result of one admitted send, once. An unresolved
@@ -232,6 +244,17 @@ public:
     };
     /// Connections in each state now. A breaker stays Open until a claim finds it due.
     [[nodiscard]] Counts counts() const noexcept;
+
+    /// A read-only copy of the table for the leader term `epoch`, one row per tracked connection,
+    /// ordered by connection id. A Closed row is a failure run still short of the threshold. Empty
+    /// when `epoch` is 0 or below, or is not the term the table belongs to (a term that has not
+    /// made its first `admit` or `append_open` holds nothing yet, so the reader is told nothing
+    /// rather than the previous term's entries). It changes nothing: no entry, term or counter
+    /// moves, and no transition results. One lock; `now` is passed in. Unlike the other calls it is
+    /// not `noexcept`: a lock or allocation failure reaches the caller, who must treat it as "not
+    /// known", never as an empty table.
+    [[nodiscard]] std::vector<CircuitSnapshotRow> snapshot(std::int64_t epoch,
+                                                           Clock::time_point now) const;
 
     /// Empties the table (leadership lost). Permits issued before are ignored when resolved.
     CircuitTransition clear() noexcept;

@@ -7,6 +7,7 @@
 #include "deployment_routes.hpp" // deployment_row_json / deployment_device_json / detail json
 #include "deployments_render.hpp"
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -95,14 +96,14 @@ TEST_CASE("deployment_detail_json: truncated reflects the exact run total",
 
     auto full = row();
     full.total = 2;
-    auto j = deployment_detail_json(full, {a, b}, 500);
+    auto j = deployment_detail_json(full, {a, b}, 500, std::nullopt);
     CHECK(j["truncated"] == false);
     CHECK(j["device_limit"] == 500);
     REQUIRE(j["devices"].size() == 2);
     CHECK(j["devices"][1]["step"] == "skipped"); // the parser's fail-safe: never claimed to have run
 
     auto part = row(); // total 10, only two device rows returned
-    j = deployment_detail_json(part, {a, b}, 2);
+    j = deployment_detail_json(part, {a, b}, 2, std::nullopt);
     CHECK(j["truncated"] == true);
 }
 
@@ -149,7 +150,7 @@ TEST_CASE("render_deployment_detail: exact counts, no secrets, truncation note",
     dev.step = "failed";
     dev.exit_code = 1603;
     dev.error = std::string(500, 'x') + "<img src=x>";
-    const std::string h = render_deployment_detail(row("running"), {dev});
+    const std::string h = render_deployment_detail(row("running"), {dev}, "");
     CHECK(h.find("SECRET") == std::string::npos);
     CHECK(h.find("Set (not shown)") != std::string::npos);
     CHECK(h.find("&lt;b&gt;host&lt;/b&gt;") != std::string::npos);
@@ -164,9 +165,17 @@ TEST_CASE("render_deployment_detail: exact counts, no secrets, truncation note",
 
     auto full_row = row();
     full_row.total = 0;
-    const std::string done = render_deployment_detail(full_row, {});
+    const std::string done = render_deployment_detail(full_row, {}, "");
     CHECK(done.find("Deployments tab is read-only") == std::string::npos);
     CHECK(done.find("data-truncated") == std::string::npos);
+    CHECK(h.find("data-four-eyes-hold") == std::string::npos);
+
+    // Four-eyes P2 (F2): a hold message is shown, escaped, above the grid.
+    const std::string held = render_deployment_detail(row("running"), {dev}, "held <now>");
+    const auto note = held.find("data-four-eyes-hold=\"1\"");
+    REQUIRE(note != std::string::npos);
+    CHECK(held.find("held &lt;now&gt;") != std::string::npos);
+    CHECK(note < held.find("<table"));
 }
 
 TEST_CASE("render_deployments_failbox escapes its text and is never a table",
@@ -196,4 +205,45 @@ TEST_CASE("render_deployments_list: each name drills into the detail fragment wi
 
     CHECK(render_deployments_list({}, {}, false).find("data-empty=\"deployments\"") != std::string::npos);
     CHECK(render_deployments_list({plain}, {"t"}, true).find("data-truncated=\"1\"") != std::string::npos);
+}
+
+TEST_CASE("deployment_detail_json and deployment_four_eyes_hold: a running run held by four-eyes "
+          "carries the typed reason; a finished run and an unset seam carry none (four-eyes P2)",
+          "[deployment][builder][four_eyes]") {
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    const FourEyesRefusalFn refusing = [](const std::string&, const std::string&) {
+        return std::optional<Reason>{Reason::SecondPersonRequired};
+    };
+    auto running = row("running");
+    const auto hold = deployment_four_eyes_hold(refusing, running, {});
+    REQUIRE(hold.has_value());
+    auto j = deployment_detail_json(running, {}, 500, hold);
+    CHECK(j["four_eyes_hold"]["reason"] == "second_person_required");
+    CHECK(j["four_eyes_hold"]["message"].get<std::string>().find("four-eyes is enforcing") !=
+          std::string::npos);
+    CHECK(j["status"] == "running"); // the run row is unchanged
+
+    CHECK_FALSE(deployment_four_eyes_hold(refusing, row("complete"), {}).has_value());
+    CHECK_FALSE(deployment_four_eyes_hold(FourEyesRefusalFn{}, running, {}).has_value());
+
+    // F2: with the whole grid read, the hold is asked only while a device waits to be staged or
+    // run, as advance() asks; a grid cut short of the run's total asks anyway.
+    auto one = row("running");
+    one.total = 1;
+    DeploymentDeviceRow dev;
+    dev.agent_id = "a1";
+    for (const char* step : {"pending", "staged"}) {
+        dev.step = step;
+        CHECK(deployment_four_eyes_hold(refusing, one, {dev}) == Reason::SecondPersonRequired);
+    }
+    for (const char* step : {"staging", "executing", "succeeded", "failed", "skipped"}) {
+        dev.step = step;
+        CHECK_FALSE(deployment_four_eyes_hold(refusing, one, {dev}).has_value());
+    }
+    auto two = row("running");
+    two.total = 2;
+    dev.step = "executing";
+    CHECK(deployment_four_eyes_hold(refusing, two, {dev}) == Reason::SecondPersonRequired);
+    j = deployment_detail_json(running, {}, 500, std::nullopt);
+    CHECK(j["four_eyes_hold"].is_null());
 }

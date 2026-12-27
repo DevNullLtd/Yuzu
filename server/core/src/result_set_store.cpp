@@ -1429,12 +1429,20 @@ int ResultSetStore::gc_sweep() {
         // above are best-effort, the cap always applies. DELETE ... RETURNING
         // counts what the statement actually removed (the #1033-banning
         // idiom). Cascades to result_set_members via the FK.
+        //
+        // The outer statement repeats the selection condition. Under READ
+        // COMMITTED a DELETE that had to wait for a row's lock re-checks only
+        // its own WHERE clause on the new row version, not the subselect's, so
+        // a pin() or touch() that committed in the meantime could otherwise
+        // lose its set. `IS TRUE` keeps the repeat a row filter rather than an
+        // index condition.
         pg::PgResult res = pg::exec_params(
             conn,
             "DELETE FROM result_set_store.result_sets WHERE id IN ("
             "SELECT id FROM result_set_store.result_sets "
             "WHERE pinned = false AND ttl_at < $1::bigint "
-            "ORDER BY ttl_at ASC LIMIT $2) RETURNING id",
+            "ORDER BY ttl_at ASC LIMIT $2) "
+            "AND (pinned = false AND ttl_at < $1::bigint) IS TRUE RETURNING id",
             std::vector<std::string>{std::to_string(now), std::to_string(kGcSweepCapPerPass)});
         if (res.status() != PGRES_TUPLES_OK) {
             spdlog::error("ResultSetStore::gc_sweep: delete failed: {}", PQerrorMessage(conn));

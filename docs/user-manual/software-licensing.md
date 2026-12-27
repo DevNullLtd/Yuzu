@@ -190,10 +190,10 @@ enabling the SLE sources — deny-override wins).
   custom properties, quarantine records or property schemas. A partial failure lists each
   store's outcome and can be re-issued; a failed audit write refuses the erase.
 - **Decommission cascade — live via `DELETE /api/v1/sle/agents/{id}`.** This release wires
-  the agent-decommission cascade to an audited REST route that clears the ten stores in
+  the agent-decommission cascade to an audited REST route that clears the eleven stores in
   the cascade for a removed device (inventory, installed-software, device-CI, app-perf,
-  detected-licence, app-usage, presence, fleet-certificate, Guardian compliance-census and
-  management-group membership rows). The device is removed from every management group, but not
+  detected-licence, app-usage, presence, fleet-certificate, Guardian compliance-census,
+  protection-state and management-group membership rows). The device is removed from every management group, but not
   un-enrolled: the same agent id can reconnect, and its next registration attempts (best effort) to add it back to the All Devices group only.
   For the Guardian store, `deleted` means the device's census rows and its per-agent emit-order
   row were erased and its pending census evidence retired; the Guardian event log and DEX observations are not erased by the

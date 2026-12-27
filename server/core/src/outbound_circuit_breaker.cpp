@@ -293,6 +293,30 @@ OutboundCircuitBreaker::Counts OutboundCircuitBreaker::counts() const noexcept {
     return c;
 }
 
+std::vector<CircuitSnapshotRow> OutboundCircuitBreaker::snapshot(std::int64_t epoch,
+                                                                 Clock::time_point now) const {
+    std::vector<CircuitSnapshotRow> rows;
+    const std::lock_guard<std::mutex> lock{mutex_};
+    // A table holds entries only under a term above 0, so epoch 0 and below never match.
+    if (epoch != epoch_) {
+        return rows;
+    }
+    rows.reserve(entries_.size());
+    for (const auto& [id, entry] : entries_) {
+        CircuitSnapshotRow row;
+        row.connection_id = id;
+        row.state = entry.state;
+        row.failures = entry.failures;
+        row.trips = entry.trips;
+        if (entry.state == CircuitState::Open && entry.open_until > now) {
+            row.retry_in = std::chrono::ceil<std::chrono::seconds>(entry.open_until - now);
+        }
+        rows.push_back(row);
+    }
+    std::ranges::sort(rows, {}, &CircuitSnapshotRow::connection_id);
+    return rows;
+}
+
 CircuitTransition OutboundCircuitBreaker::clear() noexcept {
     CircuitTransition t;
     try {

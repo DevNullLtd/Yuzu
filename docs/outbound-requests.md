@@ -7,7 +7,7 @@ Postgres (schema `outbound_request_store`, [ADR-0078](adr/0078-outbound-request-
 queues them through one door, the enqueue service.
 
 An administrator submits a request over REST (`POST /api/v1/outbound/requests`) or MCP
-(`submit_outbound_request`), cancels or resolves one ([Cancel and resolve](#cancel-and-resolve)), and reads requests back over `GET /api/v1/outbound/requests` and the
+(`submit_outbound_request`), cancels or resolves one ([Cancel and resolve](#cancel-and-resolve)), sends a `dead` one again ([Replay and preview](#replay-and-preview)), and reads requests back over `GET /api/v1/outbound/requests` and the
 two MCP read tools. The sender takes a queued request, repeats the checks below and sends it
 ([outbound sender](outbound-sender.md)). This page describes how to submit, what a queued request
 is, and the rules the queue keeps.
@@ -18,17 +18,20 @@ is, and the rules the queue keeps.
 |---|---|
 | `pending` | queued, not yet claimed |
 | `sending` | claimed by the sender: it holds an attempt token and a claim that ends two minutes after it began |
-| `retry_wait` | not sent or not delivered; waits to be tried again (the sender moves a request here, [outbound sender](outbound-sender.md)) |
+| `retry_wait` | not sent or not delivered; waits to be tried again (the sender moves a request here, [outbound sender](outbound-sender.md)). While its outcome audit row is still owed (`audit_pending`) the sender does not claim it again; it waits until that row is stored |
 | `needs_resolution` | the outcome is unknown; the sender puts a request here, and only an operator moves it on (resolve, below). It never expires |
-| `delivered`, `dead` | finished (the sender settles a request into one of these) |
-| `cancelled`, `abandoned` | finished by an operator: `cancelled` before a send, `abandoned` from `needs_resolution` |
+| `delivered`, `dead` | finished (the sender settles a request into one of these). An operator can send a `dead` request again ([Replay and preview](#replay-and-preview)) |
+| `cancelled`, `abandoned` | finished by an operator: `cancelled` from `pending` or `retry_wait` (not being sent) or from a `dead` request that has an ordering key, `abandoned` from `needs_resolution` |
 | `expired` | finished undelivered: it ran out of life before it was delivered |
 
 A new request is `pending`, and the store's `expire_due` turns a `pending` or `retry_wait` request whose
 expiry has passed into `expired` with the reason `expired_unsent` (a request whose outcome audit row is still owed keeps the stored reason of that outcome); the sender's tick calls it. A request that is `sending` never expires: its attempt
-finishes first. An operator makes the moves in [Cancel and resolve](#cancel-and-resolve). The sender ([outbound sender](outbound-sender.md)) makes the other moves: it claims a
+finishes first. An operator makes the moves in [Cancel and resolve](#cancel-and-resolve) and [Replay and preview](#replay-and-preview). The sender ([outbound sender](outbound-sender.md)) makes the other moves: it claims a
 request (`sending`), settles it, releases an unsent claim and reclaims an expired one. The full table of allowed moves is in
-`outbound_request.hpp` and is checked by a test over every pair of states.
+`outbound_request.hpp` and is checked by a test over every pair of states. A request submitted with an
+ordering key can also wait in `pending` or `retry_wait` for an earlier request of its key (see [Ordering
+key](#ordering-key)); a `dead` request that has an ordering key is moved on by an operator, who cancels it
+(which releases the key) or sends it again (it is then sent in its place, and holds the key until it ends).
 
 ## How to submit
 
@@ -48,7 +51,8 @@ tokens are refused.
 | `pack` | yes | the pack name |
 | `definition_id` | yes | the request definition in that pack; it must be on the connection's allowed list |
 | `variables` | yes | an object of string values, as the definition declares them (at most the definition's limit; may be empty) |
-| `caller_key` | no | 1 to 128 characters of letters, digits and `. _ : -` (see below) |
+| `caller_key` | no, but required when `ordering_key` is sent | 1 to 128 characters of letters, digits and `. _ : -` (see below) |
+| `ordering_key` | no | 1 to 128 characters of letters, digits and `. _ : -`: requests that share it are sent in the order they were queued (see [Ordering key](#ordering-key)) |
 | `ttl_seconds` | no | lifetime in seconds as an integer, 1 second to 7 days (default 24 hours) |
 
 The body is parsed strictly: an unknown key, a duplicate key, a value of the wrong type or a body
@@ -56,11 +60,11 @@ over 1 MiB (`413`) is refused. The submit needs MFA step-up on a browser session
 without MFA and without an approval, as for connections: protect an API token that holds
 `OutboundRequest:Execute` like an administrator credential.
 
-**MCP.** `submit_outbound_request` takes the same fields plus a mandatory `caller_key`, and the
+**MCP.** `submit_outbound_request` takes the same fields (including the optional `ordering_key`) plus a mandatory `caller_key`, and the
 call is held for an approval ticket (supervised tier). The ticket approves the submit, not the
 send; a re-call without the approval id returns the pending ticket for the same arguments, or mints a new one. The ticket names the connection, pack,
-definition, the lifetime, that a caller key was given, and the name and length of each variable,
-never a value. The lifetime of an MCP submit defaults to, and is at most, 24 hours, counted from the creation of the
+definition, the lifetime, that a caller key was given, whether an ordering key was given (`ordering_key:
+present`, never its value), and the name and length of each variable, never a value. The lifetime of an MCP submit defaults to, and is at most, 24 hours, counted from the creation of the
 ticket; a larger value is refused, not shortened. The approver must hold
 `OutboundRequest:Execute` and, because an approver cannot be the requester, a second administrator
 with MFA is needed. A call that would be refused anyway (paused connection, queue full, audit
@@ -71,8 +75,10 @@ decides again, and a refusal it makes after the approval is consumed (the queue 
 key was taken by a concurrent request, the connection was paused, the audit store failed) does use
 the approval up; retry with the same caller key, which answers the stored request if one was made.
 A lost commit (`outcome_unknown`) writes a `failure` audit row although the request may exist; the
-same caller key answers it. Operator-tier
-tokens cannot submit; a supervised tier token that calls the REST submit is refused with
+same caller key answers it. The ordering key is part of what the approval is bound to: an approval
+requested for one ordering key cannot be used for another. A request's place in its key's order is
+taken when the submit itself is stored, after the approval is used, not when the ticket was created.
+Operator-tier tokens cannot submit; a supervised tier token that calls the REST submit is refused with
 a `403` that names the MCP tool; operator and readonly tier tokens are refused by the tier policy.
 
 **Reading.** `GET /api/v1/outbound/requests` lists newest first, 100 at most per page, with the
@@ -85,9 +91,11 @@ What a list entry shows: id, connection id and slug, pack, definition, state, ou
 outcome reason, the attempt number, the created, updated, expiry and next-attempt times in
 milliseconds since the epoch (`created_at_ms` and so on) and whether a vendor reference is held. A
 single get adds the submitter, the generation, the pack version, whether a caller key was given,
-the first 16 characters of the payload digest, the `audit_pending` flag and the vendor reference
+whether an ordering key was given (`has_ordering_key`), the id of the request that holds this one back
+(`blocked_by`, present only while an earlier request of the same ordering key keeps this one from
+being sent), the first 16 characters of the payload digest, the `audit_pending` flag and the vendor reference
 (`external_ref`, which is untrusted vendor data: show it as text only). It never shows the
-variables, the caller key, the attempt token or vendor text. The credential reasons (unavailable,
+variables, the caller key, the ordering key, the attempt token or vendor text. The credential reasons (unavailable,
 mismatch, missing) are all shown as one neutral reason.
 
 `attempt_no` counts every claim by the sender, including claims given back for pacing. A connection whose circuit breaker is open is normally not claimed, so its queued requests keep their `attempt_no` (see [outbound circuit breaker](outbound-circuit-breaker.md)).
@@ -100,11 +108,11 @@ earlier attempts may be missing. It is advisory and is not a delivery state.
 |---|---|---|
 | `202` | queued (`existing: false`) | |
 | `200` | the same caller key and payload returned the first request (`existing: true`), from the request itself or, after it was deleted, from its dedup record (see [Retention](#retention)) | |
-| `400` | a caller fault: a malformed body (`bad_body`), a bad query, unknown definition, bad variables, bad key, bad lifetime, unknown connection (a reason token says which) | fix the request |
+| `400` | a caller fault: a malformed body (`bad_body`), a bad query, unknown definition, bad variables, bad key, bad ordering key (`bad_ordering_key`), an ordering key without a caller key (`ordering_key_needs_caller_key`), bad lifetime, unknown connection (a reason token says which) | fix the request |
 | `413` | the body is over 1 MiB | |
 | `403` | the caller lacks `OutboundRequest:Execute`, is a federated principal (`federated_principal`), or is a lower-tier token | |
 | `404` | no such request (get); a request that was deleted by retention also answers `404` | |
-| `409` | the key was used with a different payload, the connection is paused, or the definition is not on the connection's list | change the key, or fix the connection |
+| `409` | the caller key was used with a different payload (an ordering key that differs counts as a different payload), the connection is paused, or the definition is not on the connection's list | change the key, or fix the connection |
 | `429` | the queue is full | `Retry-After: 30` and `retry_after_ms: 30000`, a fixed value |
 | `503` | the audit store or the request store is unavailable, or the store is busy | `Retry-After: 5`, `retry_after_ms: 5000`, a fixed value |
 | `503` `outcome_unknown` | the commit was lost: the request may or may not be queued; the audit row is `failure` although the request may exist | no hint: repeat with the same caller key only |
@@ -126,8 +134,8 @@ tools carry `retry_after_ms` on a store fault, and a caller fault is an invalid-
 The enqueue service refuses a submit, and stores nothing, when:
 
 1. the request store or the connection store is not open;
-2. the submitter is empty or over 256 bytes, the caller key is not 1 to 128 characters of letters,
-   digits and `. _ : -`, or the lifetime is not between one second and 7 days (default 24 hours);
+2. the submitter is empty or over 256 bytes, the caller key or the ordering key is not 1 to 128
+   characters of letters, digits and `. _ : -`, or the lifetime is not between one second and 7 days (default 24 hours);
 3. no loaded pack has the definition;
 4. the connection does not exist (a connection store failure is an error, never "no such
    connection"), is paused, or does not allow the definition;
@@ -142,21 +150,26 @@ sender](outbound-sender.md#what-is-checked-at-send-time)). Nothing here opens a 
 
 ## Caller key and deduplication
 
-A caller key is optional over REST and mandatory over MCP. It is scoped to the submitter, the connection and the definition, so two
+A caller key is optional over REST, unless the submit carries an ordering key (then it is required), and mandatory over MCP. It is scoped to the submitter, the connection and the definition, so two
 submitters can use the same key, and one cannot learn that another used it. A request with a key
 is bound to its payload: the pack name, version and a SHA-256 of the pack document, the definition,
-the connection, the registry version and the canonical variable bytes.
+the connection, the registry version, the canonical variable bytes and, when one was given, the ordering key.
 
 - The submit checks above run first. If they pass, the same key and the same payload returns the
-  first request, with `existing`, whatever its state, and even when the queue is full. A replay is
+  first request, with `existing`, whatever its state, and even when the queue is full. A repeat submit is
   therefore refused, like any new submit, when its connection has been paused or deleted, or when
   its definition has been removed from the connection's list or from the build, since the request
   was accepted.
-- The same key and another payload is refused as `key_conflict`.
+- The same key and another payload is refused as `key_conflict`. The ordering key is part of the payload:
+  the same caller key with a different ordering key, or with an ordering key where the first request had
+  none (or none where it had one), is a `key_conflict`, never a silent return of the first request under
+  its first ordering key. A request without an ordering key has the digest it had before the ordering key
+  existed.
 - A pack edited without a version bump is another pack (its digest differs), so a key does not
   return a request made against the old text.
-- A finished request keeps its key: to try again after `dead`, `expired`, `cancelled` or `abandoned`,
-  use a new key. The key is held for the dedup horizon of 210 days after the request ended (see
+- A finished request keeps its key: to try again after `expired`, `cancelled` or `abandoned`, use a new
+  key. A `dead` request can also be sent again as the same request ([Replay and preview](#replay-and-preview)),
+  which keeps its caller key. The key is held for the dedup horizon of 210 days after the request ended (see
   [Retention](#retention)); no sooner than 210 days after the request ended the key is free again. The
   hourly cadence, a declined pass or a backlog can make it later.
 - A caller key is **not a complete duplicate guard**: a new key for the same payload queues a second
@@ -165,20 +178,115 @@ the connection, the registry version and the canonical variable bytes.
   answers with the existing request and no ticket, and a different payload answers `key_conflict`.
 - A retry after `outcome_unknown` or a timeout must use the same key.
 
+## Ordering key
+
+An ordering key is optional on a submit (REST and MCP), 1 to 128 characters of letters, digits and
+`. _ : -`, the same rule as a caller key. A submit that carries one must carry a caller key too: over REST a
+body with an ordering key and no caller key is refused `400` `ordering_key_needs_caller_key`, and over MCP the
+caller key is always required. Without the caller key a repeat of a submit whose answer was lost could not
+find the first request, and would queue a copy behind later requests of the key. Use one when requests about the same record must reach the
+vendor in the order they were queued, for example a create followed by an update of one record. A
+request without an ordering key is not ordered against anything and behaves as it always did.
+
+**The guarantee.** Yuzu does not start sending a keyed request until every earlier request with the same
+key, on the same connection and from the same submitter, has ended. A request has ended when it is
+`delivered`, `cancelled`, `expired` or `abandoned`. A request in `pending`, `sending`, `retry_wait`,
+`needs_resolution` or `dead` has not ended for this purpose: `dead` and `needs_resolution` hold the key
+until an operator acts (see below), so a later request is not sent ahead of an earlier one that failed or
+whose outcome is unknown. An earlier request that passes its expiry unsent ends `expired` and releases the
+key, so the next request of the key is then sent: the expiry is the bound the submitter chose for how long
+a request may wait. "Earlier" means queued earlier: a request's place is taken when its submit is stored,
+under the same lock that keeps the queue cap, so the order is the order of the commits. Over MCP the
+place is taken when the approved submit is stored, not when the ticket was created. The guarantee holds
+while the places the server hands out stay above the places already stored. The server keeps that true
+at start and on every keyed submit, but an operator who restores the request table or sets the ordering
+sequence back must stop every replica first (see [the runbook](outbound-runbook.md)).
+
+**What it does not promise.**
+
+- **No arrival-order promise at the vendor while an earlier attempt may still be in flight.** When an
+  earlier attempt's outcome is unknown (a timeout or a reset after the bytes were written, or a claim
+  that expired), Yuzu cannot know whether the vendor is still working on it. The request waits in
+  `needs_resolution` and holds the key, but the vendor can still act on the earlier call late. Yuzu
+  orders when it starts sends; it cannot order what the vendor does with a call it did not see finish.
+- **Two submitters are not ordered against each other.** A key belongs to one connection and one
+  submitter (the account that submitted, not an approver). Two administrators queuing requests for one
+  record with the same key are independent, and so are the same key on two connections. This is a design
+  limit: it is what stops one account from holding up another account's requests by queuing a request
+  that ends `dead`.
+- **A request that waits can run out of life.** A blocked request keeps its own lifetime. If the request
+  ahead holds the key until the later request's expiry passes, the later request ends `expired` and is
+  never sent. A key that stays blocked for longer than the requests' lifetimes (24 hours by default, at most
+  7 days) loses its later requests. Choose the lifetime for the requests of an ordered key with that in mind.
+- It does not make different keys fair to each other. The sender still sends one request at a time per
+  connection and claims the oldest due request whose key is free.
+
+**A `dead` request holds the key.** A keyed request that ends `dead` keeps its place and blocks every
+later request of its key, because the order cannot be kept by skipping a request that did not happen.
+An operator releases the key by cancelling the `dead` request (see [Cancel and
+resolve](#cancel-and-resolve)), or sends it again (see [Replay and preview](#replay-and-preview)): a
+replayed request keeps its place in the order of its key, so it is sent before the requests queued after
+it. A replayed request holds the key until it ends, and if it ends `expired` (for example because its
+connection stayed paused for its whole lifetime) the key is released and the later requests are sent
+without it. A cancelled request keeps its outcome and its audit trail, and the later requests of the key
+are then sent.
+A `needs_resolution` request holds its key until it is resolved. `send_again` keeps its place, so it is
+sent before the requests queued after it.
+
+**What an operator sees.** The single get shows `has_ordering_key` (the key itself is never returned,
+as for the caller key) and, for a request that is waiting because of its key, `blocked_by`: the id of
+the earliest request ahead of it that has not ended. It is always a request of the same submitter. A
+request that is the head of its key, or that can be sent, has no `blocked_by`. Follow `blocked_by` to the
+request that needs an operator ([runbook](outbound-runbook.md#a-key-is-blocked)).
+
+A request in `retry_wait` that still owes its outcome audit row is not claimed until the row is stored
+(the sender's own write, the reconciler, or an operator's cancel or resolve, which writes it first).
+That request has no `blocked_by` of its own for this reason: the single get shows `audit_pending`, and
+the later requests of its key show it as their `blocked_by`, as they would any earlier request of the
+key. The wait is at least until the reconciler's first pass after the request has been unchanged for
+10 seconds (passes run every 30 seconds), and lasts as long as the audit store cannot take the row
+([runbook](outbound-runbook.md#an-owed-audit-row-is-holding-retries)).
+
+**Whose key it is.** The key belongs to the submitting account: a token acts as the account that minted it,
+so every token of one account shares that account's keys, and two integrations that use one account's tokens
+share them too. That is a design choice; use separate accounts where two integrations must not share a key.
+
+**Digest and refusal.** The ordering key is part of the payload the caller key is bound to (see
+[Caller key and deduplication](#caller-key-and-deduplication)). A bad ordering key is refused as
+`bad_ordering_key` (`400` over REST, an invalid-params error over MCP) with a fixed message that never
+repeats the value. The live `success` row of a submit says whether a key was given (`ordered=true` or
+`ordered=false`), never its value; the `attempted` and `failure` rows and a row the reconciler writes later
+do not carry it.
+
 ## Cancel and resolve
 
 Two operator actions end or move a request. Both need `OutboundRequest:Write` (Administrator only by
 default). An engine principal, a service-scoped token and an MCP operator-tier or read-only
 token are refused. A browser session also needs MFA step-up. The steps an operator
-follows are in the [operator runbook](outbound-runbook.md).
+follows are in the [operator runbook](outbound-runbook.md). Sending a `dead` request again is a third
+action, described in [Replay and preview](#replay-and-preview).
 
 Unlike a submit, cancel and resolve do not refuse a federated principal: one that holds
 `OutboundRequest:Write` may act. The audit row records the principal as given.
 
 **Cancel.** `POST /api/v1/outbound/requests/{id}/cancel` (MCP `cancel_outbound_request`) ends a
-`pending` or `retry_wait` request as `cancelled` (reason `operator_cancelled`). A request that is
-`sending` is refused with `409` `in_flight`: its attempt finishes first. Any other state is `409`
-`wrong_state`, naming the current state. Cancelling never calls the vendor.
+`pending` or `retry_wait` request as `cancelled` (reason `operator_cancelled`). It also ends a `dead`
+request that has an ordering key as `cancelled`, with the same reason: this releases the key (see
+[Ordering key](#ordering-key)), keeps the request's `outcome` and the audit trail of the failure, and lets
+the later requests of the key be sent. A `dead` request without an ordering key blocks nothing and is
+still refused. A request that is `sending` is refused with `409` `in_flight`: its attempt finishes first.
+Any other state is `409` `wrong_state`, naming the current state. Cancelling never calls the vendor.
+
+A cancel ends the request only in the state and attempt number of the read it makes the change from (the one
+it made when the call began, or a fresh one for the second change),
+and never while the sender's own outcome row for it is still owed: that row is stored first, so the
+sender's record of the attempt is not replaced by an operator cancel. A `dead` request that another
+operator replayed while one cancel call was running is `pending` again, and that call is refused
+`wrong_state` naming `pending`: it does not end the replay. This holds inside one call only. A cancel that
+is made after the replay, for example from an approval ticket that was made while the request was `dead`,
+reads a queued request and ends it, and the replay is not sent. A cancel that matched nothing is read
+again and is tried once more only when that read shows a request it can still end, under the rule given
+with the repeats below.
 
 **Resolve.** `POST /api/v1/outbound/requests/{id}/resolve` (MCP `resolve_outbound_request`) acts on a
 `needs_resolution` request. The body is strict JSON (an unknown or repeated key is refused):
@@ -189,14 +297,17 @@ Unlike a submit, cancel and resolve do not refuse a federated principal: one tha
 | `expected_attempt_no` | yes | the attempt number the operator read in the request view; a different current value is `409` `attempt_mismatch` and nothing changes |
 | `external_ref` | no | `delivered` only: the vendor's reference to the record, at most 256 bytes |
 | `confirm_duplicate_risk` | `send_again` only | must be `true` (see below), otherwise `422` `duplicate_risk_unconfirmed` and nothing changes |
+| `preview_token` | no | `send_again` only: the token of the preview just read (see [Replay and preview](#replay-and-preview)); a mismatch is `409` `preview_stale` and nothing changes |
 | `note` | no | free text, at most 256 bytes; stored in the audit row only |
 
 - `delivered`: the request ends `delivered` with reason `operator_delivered`, and `external_ref` if given.
+  An ordering key it held is released.
 - `send_again`: the request returns to `pending` with its generation raised by one, so the wire key the
   vendor sees changes. It gets a fresh lifetime of the default length (the original lifetime is not
   kept), its attempt number keeps counting, and it keeps its original submitter, whose permission is
   checked at send time as for any request. Reason `operator_resend`.
-- `abandon`: the request ends `abandoned` with reason `operator_abandoned`, which frees its queue slot.
+- `abandon`: the request ends `abandoned` with reason `operator_abandoned`, which frees its queue slot
+  and, if the request has an ordering key, releases the key.
 
 **Sending again can deliver the request twice.** If the first attempt reached the vendor, the vendor
 may already have acted on it, and a second send is a second effect. Yuzu cannot tell. The guard is
@@ -209,14 +320,41 @@ only as present or absent with a length in bytes, never their text; the ticket b
 by a SHA-256 digest, so a call that changes either does not use the approval.
 
 A repeat of an action that already took effect on the request (same end state) answers `200` and changes
-nothing; a different action on a finished request is `409` `wrong_state`. Both routes write the audit
-row `attempted` before the change (no row, no change: `503`) and the outcome row after. When the request
-still owes the sender's outcome row for its earlier attempt, that row is written between the two (from the
-state and reason before the change) and its flag is cleared first; if it cannot be stored, nothing changes
-(`503`). Neither route
-opens a credential, resolves a name or sends.
+nothing; a different action on a finished request is `409` `wrong_state`. These routes and the replay
+route write the audit row `attempted` before the change (no row, no change: `503`) and the outcome row
+after. The store refuses every one of the five changes (cancel, `delivered`, `send_again`, `abandon`,
+replay) while the request still owes the sender's outcome row for its earlier attempt. So when it owes
+that row, the row is written between the two (from the state and reason before the change) and its flag
+is cleared first; if it cannot be stored, nothing changes (`503`). If the change then applies nothing,
+the request is read again and the change is tried once more, never more than twice in all, but only
+when the request is still the one the operator read: its generation is the one first read (only an
+operator's replay or send again raises it, so a request at another generation is another operator's
+work, which a cancel must not end and a preview token does not name). Then, when the request owes its
+row after all (the sender settled it in between), that row is written and the change is tried once more,
+and when it is not owed but still meets the conditions of the action (a cancel: `pending`, `retry_wait`
+or `dead`; a replay: `dead` with the attempt number the caller saw; a resolve: `needs_resolution` with
+that attempt number), the sender having set and cleared the flag in between, the change is tried once
+more. Any other answer is given from that fresh read. When the second change is made from a read that
+shows another state or attempt number than the first, the outcome audit row carries `changed_from` and
+`changed_attempt_no`, the state and attempt number that read showed; its `from` and `attempt_no` stay
+what the first read saw. A cancel of a request that is `sending` is `409` `in_flight`, whether or not it
+owes a row. While the audit store cannot take rows, these routes answer `503` and change nothing. None
+of them opens a credential, resolves a name or sends.
 
-The get view lists the actions a request accepts (`accepted_actions`) and marks a request an operator
+The one `503` that does not promise that nothing changed is `outcome_unknown`. It answers any of the
+five changes when the database's commit of a change that matched failed, so it is not known whether the
+change was made. It carries no `Retry-After` header and its `retry_after_ms` is `null` (over MCP it is an internal error
+whose `retry_after_ms` is `null`), the server does not retry it or read the request again, and the outcome audit row
+is `failure` with `reason=outcome_unknown`. Read the
+request: its state, reason and generation show whether the change was made. The same call can then be
+made again; it answers a repeat when the change was made and the request has not moved on. A supervised MCP
+token needs a new approval for the second call, because the first one used its ticket. Read the request
+again just before you repeat a cancel: if the first one was not made and another operator replayed the
+request since, the second one ends the replayed request.
+
+The get view lists the actions a request accepts (`accepted_actions`, by the request's state alone: a
+`dead` request whose variables were removed still lists `replay`, and the replay is then refused
+`payload_expired`) and marks a request an operator
 ended or moved (`resolved_by_operator`). For a request in `needs_resolution` it also lists the attempts
 (number, when the send started, result, when it settled, and whether a result arrived late). A row the
 server cannot read answers `422` `unreadable_row` instead of a server fault. Cancel and abandon read only the row's classifying columns and work on such a
@@ -224,12 +362,171 @@ row, except when it still owes its sender audit row: the server must then read t
 row and answers `503` with a retry hint until the row is readable or the audit debt is cleared (a known limit;
 the mitigation is to contact the administrator of the platform).
 
+## Replay and preview
+
+An operator can send a `dead` request again, and can see before doing so what the next send would be.
+Both need `OutboundRequest:Write` (Administrator only by default). An engine principal, a service-scoped
+token and an MCP operator-tier or read-only token are refused. Over MCP a supervised-tier token needs an
+approval ticket for both tools, as for cancel and resolve. A browser session also needs MFA step-up for the
+replay; the preview is a read and has no step-up, but it needs `Write` and not `Read` because it shows
+rendered values that the read views never show. The steps an operator follows are in the
+[operator runbook](outbound-runbook.md#a-dead-request-is-to-be-sent-again).
+
+**Preview.** `GET /api/v1/outbound/requests/{id}/preview` (MCP `preview_outbound_request`) shows what the
+next send of a `dead` or `needs_resolution` request would be, as the sender would build it now: `method`,
+`url` (`https`, the connection's host and port, then the path and query), `headers`, `content_type`,
+`body`, the `next_generation` the send would carry, the `guarantee` class of the definition, `paused` (the
+connection is paused, so the request would wait; see the paused connection below), `masked` and a
+`preview_token`. A preview opens no
+credential, resolves no name and sends nothing, and it writes no `outbound.request.*` audit row of its own (see [Audit](#audit)).
+
+- **Personal values are masked.** A variable whose data class is personal is replaced by a stand-in of its
+  type (`[personal]` for a string, `0` for an integer, `false` for a boolean), and `masked` lists the
+  names. There is no way to show the value. When a variable's own bounds refuse its stand-in, the preview
+  sets `body_shown` to `false`, leaves `body` empty and shows the method and the host only.
+- **The credential is never shown.** The header that would carry the connection's credential is listed
+  by name with the value `[credential]` and `credential: true`. The preview never reads the credential.
+- **The preview runs the sender's connection and pack checks, not all of the sender's checks.** It runs, in
+  this order (the sender's order for the steps they share): the payload is still held, the connection
+  exists, the connection allows the definition, the definition and its pack are still shipped, the pack is
+  unchanged, the connection is still valid for the definition, the stored variables decode, and the request
+  renders and is prepared. It does not run the submitter's re-authorisation (a submitter who is no longer
+  permitted, a federated submitter, an authority that cannot be asked), the connection's spacing, the
+  circuit breaker, quota admission, opening the credential, the fence or the transport's checks, so a
+  preview that passes can still be refused or held when the sender sends. A preview that fails answers `payload_expired` (the variables were removed when retention ended) or `not_replayable`,
+  whose remediation names one fixed refusal token: `connection_removed`, `definition_not_allowed`,
+  `definition_not_shipped`, `pack_changed`, `connection_invalid`, `render_fault` or `prepare_failed`. A
+  paused connection is not a refusal. A request in another state is `409` `wrong_state`.
+- **The token.** `preview_token` is 32 hexadecimal characters. It binds a confirmation to what the next
+  send depends on: the request id, its attempt number, the next generation, the digest of its variables,
+  the pack digest stored on the request and the connection's id and revision. It changes when the
+  request's attempt number or generation or the connection's revision changes, and it is never derived
+  from a rendered value. Pausing or resuming the connection does not change it, so a pause after the
+  preview leaves the token valid. A pack that changed after the request was submitted does not change it
+  either: the preview is refused as `not_replayable` (`pack_changed`) instead.
+
+**Replay.** `POST /api/v1/outbound/requests/{id}/replay` (MCP `replay_outbound_request`) acts on a `dead`
+request. The body is strict JSON, at most 4 KiB (an unknown or repeated key is refused):
+
+| Field | Required | Meaning |
+|---|---|---|
+| `expected_attempt_no` | yes | the attempt number the operator read in the request view; a different current value is `409` `attempt_mismatch` and nothing changes |
+| `preview_token` | yes | the token of the preview the operator just read; a request or a connection's revision that changed since the preview is `409` `preview_stale` (a changed pack is `422` `not_replayable`, not `preview_stale`) |
+| `note` | no | free text, at most 256 bytes; stored in the audit row only |
+
+A replay moves the request from `dead` back to `pending`, reason `operator_replayed`:
+
+- **A new generation, so a new idempotency key.** The generation is raised by one, so the wire key the
+  vendor sees changes. The attempt number keeps counting.
+- **A full default lifetime** (24 hours) from now; the lifetime the request was submitted with is not kept.
+- **The same request.** It keeps its submitter (whose permission is checked at send time, as for any
+  request), its caller key, its payload and its ordering key. It keeps its place in the order of its key, so
+  it is sent before the requests queued after it.
+- **No duplicate-risk confirmation.** A `dead` request had no effect in its current generation: the sender
+  ends a request `dead` when a check refused it before a send, when the vendor definitely rejected it, or
+  when a throttle outlasted its life, and every send whose outcome is unknown goes to
+  `needs_resolution`, which has its own action (`send_again`, with `confirm_duplicate_risk`). The preview token is the confirmation. As a second
+  guard, a replay is refused as `effect_unknown` when the attempt of the request's latest claim (the attempt
+  row whose number is the request's own attempt number) has no settled result, arrived late, or ended
+  `ambiguous` or by an exception. A claim that a check refused before the send writes no attempt row, so an
+  earlier row, one that a send again already settled, does not count and the replay goes ahead.
+  **That check covers only the attempt of the latest claim.** When an operator sent the request again
+  earlier (its `generation` is above 1 and the audit trail shows an `outbound.request.resolve` with
+  `send_again`), an attempt of an earlier claim may have reached the vendor, and the replay does not see
+  it. Before such a replay, read the earlier attempts in the audit rows of the request
+  (`outbound.request.resolve` and `outbound.request.outcome`) and search the vendor for the record.
+- **The queue caps apply.** A replay adds a queued request as a submit does, so it is refused as
+  `queue_full` (`429`, retry after 30 seconds) when the global count, the byte total or its submitter's
+  count would pass the cap. A keyed `dead` request already counts toward its submitter's count (see [The
+  queue cap](#the-queue-cap)), so a replay does not count it a second time there.
+- **A paused connection does not refuse a replay, but the request waits only as long as its lifetime.** A replayed
+  request waits while its connection is paused, and it has its 24 hour lifetime. If the connection is
+  still paused when that ends, the request ends `expired`, cannot be replayed and releases its ordering
+  key, so the requests queued behind it are then sent without it. Resume the connection first, then
+  replay. Pausing after the preview does not change the token, so the replay is accepted and the answer
+  does not say that the request is held.
+- **An owed sender row is written first.** A `dead` request that still owes the sender's outcome row
+  gets that row stored and its flag cleared before the replay, as for the other actions (see the
+  repeats of [Cancel and resolve](#cancel-and-resolve)).
+
+The refusals of a replay, in the order they are made (the first that applies is the answer):
+
+| Answer | Status | When |
+|---|---|---|
+| `bad_request`, `bad_body` | `400` | a malformed id, body, attempt number, token or note: the request is not read and nothing changes (a malformed body writes one `denied` row) |
+| `not_found` | `404` | no such request |
+| `wrong_state` | `409` | the request is not `dead` |
+| `attempt_mismatch` | `409` | `expected_attempt_no` is not the request's current attempt number |
+| `payload_expired` | `409` | the request's variables were removed 30 days after it ended; submit a new request |
+| `effect_unknown` | `409` | the attempt of the request's latest claim may have reached the vendor (an attempt of an earlier claim is not checked) |
+| `not_replayable` | `422` | the preview would be refused (a fixed refusal token is named) |
+| `preview_stale` | `409` | the token no longer matches the request or its connection's revision |
+| `queue_full` | `429` | a queue cap would be passed; `Retry-After: 30` |
+| `unavailable` | `503` | the request store or the audit store is unavailable: nothing was changed; `Retry-After: 5` |
+| `outcome_unknown` | `503` | the commit of the replay failed: it is not known whether the request was replayed; no `Retry-After`. Read the request (its state, reason and generation show whether it was), then make the same call again |
+
+A repeat of a replay that already took effect (the request is `pending` with the reason
+`operator_replayed` and the attempt number the caller sent) answers `200` with `repeat: true` and
+changes nothing, even though its token is now stale. A reply that is lost can be followed by `wrong_state`
+or `attempt_mismatch` instead, once the sender has claimed the request: the replay was made, so read the
+request before deciding. A request that ends `dead` again after a replay can be previewed and replayed
+again. No count limit is set on the replays of one request (only the range of the generation counter ends
+them), and each one raises the generation and
+adds audit rows, so stop when the vendor's refusal is permanent. The attempt number keeps counting too,
+and the wait before a retry grows with it (see [Backoff](outbound-sender.md#backoff-and-retry-after)): from
+the ninth attempt, the longest possible wait after a send that did not go out is already 15 minutes, so a
+replayed request can wait that long for its next try, and the requests of its key wait with it.
+
+A request whose variables were removed cannot be replayed. A `dead` request that has no ordering key
+loses its variables 30 days after it ended; one that has an ordering key keeps them until an operator
+cancels it, or replays it and it then ends.
+
+What cannot be corrected by a replay needs a new submit with a new caller key: a deleted connection (a
+recreated one has another id, so the request never matches it), a pack that changed (only a build that
+ships the original pack bytes clears it), variables that were wrong, and a request whose variables were
+removed. A request that has an ordering key still holds the key, so a new request on that key queues behind
+it: cancel the `dead` request first. Before a replay, check that the work was not already submitted again
+under a new caller key and delivered: a replay of the old request would send it a second time, and the
+replay does not look for that.
+
+When the replay of a keyed `dead` request is refused `queue_full` because the requests queued behind its
+key use up the global count or the byte cap, waiting does not help: cancel one of the waiting requests, or
+let them expire.
+
+`send_again` on a `needs_resolution` request also accepts the preview token (optional, REST and MCP). When
+it is given it is checked the same way: a mismatch is `409` `preview_stale`, and a request that fails a
+check the preview runs (for example its connection was deleted or its pack changed) is `422`
+`not_replayable` with the refusal token; when it is absent nothing is checked, and `confirm_duplicate_risk`
+is still required.
+
+The MCP approval ticket of `replay_outbound_request` shows the request id, the action `replay`,
+`expected_attempt_no`, `note` as absent or present with a length in bytes, and the token only as
+present or absent, never their text; the
+ticket binds their exact bytes by a SHA-256 digest, so a call that changes either does not use the
+approval. The ticket of `preview_outbound_request` shows the request id and the action `preview`. A token
+goes stale when the connection is edited while a replay ticket waits for its approval: the replay is then
+refused `preview_stale` after the ticket is spent, and the preview and the replay each need a new
+approval.
+
 ## The queue cap
 
 One global cap, plus a bound of 2,500 queued requests per submitter (one submitter cannot take the whole queue): at most 10,000 requests in `pending`, `sending`,
-`retry_wait` or `needs_resolution`, holding at most 64 MiB of rendered body bytes. A submit over
-the cap is refused as `queue_full` (retry after 30 seconds). A request waiting for an operator
-holds capacity until an operator cancels, resolves or abandons it. The cap check and the insert run under one advisory lock,
+`retry_wait` or `needs_resolution`, holding at most 64 MiB of rendered body bytes. A `dead` request that
+has an ordering key and has not been released also counts toward its own submitter's 2,500, and toward
+neither the 10,000 nor the 64 MiB: it keeps the key blocked, so a submitter is not allowed to pile
+them up without limit, but it is not work the sender still has to do, so it does not take room from
+other submitters. A `dead` request without an ordering key counts toward none of the three. A submit
+over the cap is refused as `queue_full` (retry after 30 seconds), and so is a replay of a `dead` request
+that would pass a cap (a replay adds a queued request as a submit does; a keyed `dead` request already
+counts toward its submitter's cap and is not counted twice). A request waiting for an operator
+holds capacity until an operator cancels, resolves or abandons it. An unreleased keyed
+`dead` request holds its submitter's share until an operator cancels it, or replays it and it then ends. A request that waits behind its
+key counts like any other queued request. A design limit: one submitter's unreleased keyed `dead`
+requests fill only that submitter's own cap, so the submitter is then refused `queue_full` until an
+operator releases some; the total number of such rows is bounded per submitter, not globally. The worst
+case is up to 2,500 held rows for each submitter, each holding variable values of up to 262,144 bytes
+(`kMaxVariablesBytes`), which is up to 625 MiB of variable values for one submitter.
+The cap check and the insert run under one advisory lock,
 so the cap is never exceeded by concurrent submits; the cost is that submits take turns, which is
 acceptable for the rate of an administrator-only queue. A submit that cannot get the lock or run
 its statements within 2 and 5 seconds is refused as `busy`.
@@ -237,10 +534,14 @@ its statements within 2 and 5 seconds is refused as `busy`.
 ## Retention
 
 Ended requests lose their variable values first and are deleted later; requests that have not ended
-are never changed or deleted.
+are never changed or deleted. A `dead` request that has an ordering key counts as not ended here until an
+operator releases it (see below).
 
 - **Windows.** All three are counted from the moment the request ended (the last update of the row,
-  which for an ended request is the moment it ended):
+  which for an ended request is the moment it ended). A request that an operator replayed is not ended
+  while it is sent again, so its windows restart at its last end; no count limit is set on replays, and
+  a request that is replayed again and again keeps its personal variable values until 30 days after the
+  last time it ended:
 
   | After the request ended | What happens |
   |---|---|
@@ -248,8 +549,8 @@ are never changed or deleted.
   | 180 days | the request and its attempt records are deleted |
   | 210 days | the dedup record of a keyed request is deleted (it is written at day 180 and kept 30 days) |
 
-- **Variable values are removed at 30 days.** A request in `delivered`, `dead`, `cancelled`, `expired`
-  or `abandoned` has its variable values replaced by an empty value 30 days after it ended, and the
+- **Variable values are removed at 30 days.** A request in `delivered`, `dead` (without an ordering key),
+  `cancelled`, `expired` or `abandoned` has its variable values replaced by an empty value 30 days after it ended, and the
   time of the removal is recorded on the row. Nothing else on the row changes: its state, outcome,
   reason, vendor reference, submitter, token id, caller key, connection, definition, payload digest and
   attempt records stay until the row is deleted. The removal does not restart the 180 days. REST
@@ -257,8 +558,16 @@ are never changed or deleted.
   cannot be sent again: the store refuses to move it back to a queued state.
 - **What is deleted, and when.** The same ended states are deleted 180 days after they ended,
   together with their attempt records.
+- **A keyed `dead` request keeps its row and its values.** A `dead` request that has an ordering key
+  holds its key, so retention neither removes its variable values nor deletes it, at any age, until an
+  operator cancels it, or replays it and it then ends. Once cancelled it is `cancelled`, ended, and its 30
+  and 180 day windows run from the moment it was cancelled (after a replay, from the moment the replayed
+  request ended). The values stay because a replay of the `dead` request
+  needs them, and the row stays because deleting it would let the later requests of its key
+  overtake a request that never happened. A `dead` request without an ordering key is removed and deleted
+  like the other ended states. A request submitted without an ordering key is retained like any other.
 - **What is never changed or deleted.** A request in `pending`, `sending`, `retry_wait` or
-  `needs_resolution` keeps its variable values and its row, however old, so a request waiting for an
+  `needs_resolution`, and a `dead` request with an ordering key that no operator has cancelled, keeps its variable values and its row, however old, so a request waiting for an
   operator can still be sent. An ended request whose audit row is still owed (`audit_pending`) has its
   variable values removed at 30 days like any other, but its row is not deleted until the audit row is
   stored and the flag is cleared.
@@ -326,7 +635,7 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
 ## Known limits
 
 - **Variable values are kept for 30 days after the request ended, the rest of the request for 180.** A
-  request that has ended (delivered, dead, cancelled, expired or abandoned) has its variable values
+  request that has ended (delivered, dead without an ordering key, cancelled, expired or abandoned) has its variable values
   removed 30 days after it ended and is deleted, with its attempt records, 180 days after it ended.
   Until then the request keeps its submitter, token id, caller key, connection, definition, outcome,
   reason, vendor reference and payload digest. A request that has not ended keeps everything,
@@ -355,8 +664,8 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
 - **A caller key is stored in the clear**, on the request and then on its dedup record. A caller key
   must not carry personal data.
 - **The payload digest has no secret key.** It is a SHA-256 over the pack, its version and digest,
-  the definition, the connection, the registry version and the values, and it is kept on the request
-  and on its dedup record. A reader of the database or of a backup who already holds a candidate set
+  the definition, the connection, the registry version and the values, and the ordering key when
+  the request has one, and it is kept on the request and on its dedup record. A reader of the database or of a backup who already holds a candidate set
   of values can check whether it matches, so for a short or guessable value the digest is not a
   pseudonym. Keep database and backup access to the people who may see the values themselves.
   Keying the digest is tracked in #10961.
@@ -387,20 +696,71 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
 - **Local administrators only.** A federated principal cannot submit (see How to submit).
 - **A caller key is not a complete duplicate guard** (see above).
 - **A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key** for the 210 days of
-  the dedup horizon. To try the same payload again after one, the submitter uses a new caller key: a
-  repeat of the old key returns the first request.
-- **No replay of a `dead` request.** A `dead` or `expired` request is tried again by a new submit with a
-  new caller key.
+  the dedup horizon. To try the same payload again after an `expired`, `cancelled` or `abandoned` one, the
+  submitter uses a new caller key: a repeat of the old key returns the first request. A `dead` one can
+  also be replayed as the same request while it still holds its variables.
+- **Replay is for a `dead` request that still holds its variables.** An `expired`, `cancelled` or
+  `abandoned` request is tried again by a new submit with a new caller key. A `dead` request without an
+  ordering key loses its variables 30 days after it ended and can then no longer be replayed
+  (`payload_expired`). A replay sends with a new idempotency key and never asks for a duplicate-risk
+  confirmation, because a `dead` request had no effect in its current generation; a vendor that may have
+  acted on an earlier send is the case of `needs_resolution` and `send_again`, and a request whose latest
+  claim's attempt may have had an effect is refused as `effect_unknown`. That check does not look at the
+  attempts of earlier claims: when an operator sent the request again earlier, an earlier attempt may have
+  reached the vendor and a replay does not rule it out. A replay is one request at a time: there
+  is no bulk replay, no count limit on the replays of one request, and the variables cannot be
+  corrected before it. Replaying a request whose work was already submitted again under a new caller key
+  sends it a second time.
+- **A preview shows the request as the next send would render it now.** It does not promise that the
+  send will succeed, and a pack, a connection or a vendor that changes after the preview can end the
+  request `dead` again. The replay uses the connection as it is when the request is sent, not as it was
+  at the preview: the token is checked when the replay is made, so an edit made while the request waits
+  (for example on a paused connection) can send it to a host nobody previewed. The preview masks personal values with no way to show them, and names the
+  credential header without a value.
+- **An ordering key can be blocked for a long time.** A keyed `dead` or `needs_resolution` request holds
+  its key until an operator acts, with no limit of age, and each keyed `dead` request counts toward its
+  submitter's own queue cap. Requests queued behind it keep their own lifetime and end `expired` when it passes. No
+  metric or alert in this release reports a blocked key: a request held back for its key is still due,
+  so it counts in `yuzu_server_outbound_oldest_due_age_seconds`, and when nothing else is claimed the
+  sample alert `YuzuOutboundSenderStalled` can fire (see the [runbook](outbound-runbook.md#a-key-is-blocked)).
+- **Ordering holds within one connection and one submitter.** Two submitters, two connections or two
+  keys are not ordered against each other, and a key promises no arrival order at the vendor while an
+  earlier attempt may still be in flight (see [Ordering key](#ordering-key)).
 - **An operator's "delivered" is not verified.** Yuzu records the operator's word and marks the request
   as resolved by an operator.
 - **Sending again can deliver the request twice** (see Cancel and resolve).
 
 ## Audit
 
-Cancel and resolve write `outbound.request.cancel` and `outbound.request.resolve` rows: `attempted`
-first, then the outcome. The detail names the request id, generation, the states before and after, the
-attempt number, the surface and the note; it holds whether a reference was given and its length,
-never the reference. A failure to store the outcome row after the change is counted in
+Cancel, resolve and replay write `outbound.request.cancel`, `outbound.request.resolve` and
+`outbound.request.replay` rows. A body that does not parse writes one `denied` row and nothing else.
+Otherwise the service writes an `attempted` row first (if it cannot be stored, nothing changes and the
+call answers `503`). A request that still owes the sender's outcome row then also gets that row (a
+system row marked `reconciled=true`) before the change. The outcome row follows, one of:
+
+- `success` when the change was applied;
+- `denied` when the request is refused because of what it is or what the caller sent: `wrong_state`,
+  `attempt_mismatch`, `in_flight`, and, for a replay, `payload_expired`, `effect_unknown`,
+  `not_replayable` (with the fixed refusal token) and `preview_stale`, with the reason (a `send_again`
+  that carries a preview token can be refused `preview_stale` or `not_replayable` too);
+- `failure` when the store fails, when the sender's owed row could not be written (nothing changed), or
+  when a replay is refused as `queue_full` (the row names `reason=queue_full`). When the store's commit of a
+  change that matched failed, the row is `failure` with `reason=outcome_unknown`: the change may or may not
+  have been made, and the answer is `503` `outcome_unknown` (see [Cancel and resolve](#cancel-and-resolve)).
+  The audit store uses the same database, so this row can be lost too. That loss is not counted in
+  `yuzu_server_outbound_audit_failures_total`, only in the server-wide
+  `yuzu_server_audit_emit_failed_total`. An `attempted` row with no outcome row means that the outcome is
+  unknown. A repeat that finds the change made when it first reads the request writes no row (one that finds
+  it only after its own `attempted` row ends with a `success` row marked `repeat=true`), so read the request
+  itself to see whether the change was made.
+
+A request that does not exist when it is first read (`not_found`), a request store that is not open, and a repeat of an action
+that already took effect when the request is first read (see the repeats under Cancel and resolve) write no row.
+The detail names the request id, generation, the states before and after, the attempt number, the surface
+and the note; it holds whether a reference was given and its length, never the reference. A replay's row
+names the same fields and never the preview token. A preview served over REST writes no audit row by design:
+the preview masks personal values and never opens the credential, and any other value is shown in clear to
+a `Write` holder. A preview writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row that an engine principal's refused call writes. The system also writes the rows it writes for any call: over MCP the generic `mcp.preview_outbound_request` row, and over REST the standard `auth.permission_required` denied row when the permission gate refuses the caller (`auth.approval_required` for a supervised MCP-tier token). A failure to store the outcome row after the change is counted in
 `yuzu_server_outbound_audit_failures_total` and does not undo the change.
 
 The REST and MCP surfaces, not the service, refuse a federated principal (an id containing a
@@ -409,14 +769,15 @@ colon).
 A submit writes `outbound.request.submit` rows: `attempted` first, then `success` or `failure`.
 The detail names the connection id, pack, definition and the first 16
 characters of the payload digest, the surface (`rest` or `mcp`), the id of the API token and the approval id when there are any, and, on
-success, the state and whether the request already existed. The principal on the row is cut to 128 bytes. A submit refused before it is stored by the route (a federated principal, a malformed body) writes one `denied` row. It never holds a
+success, the state, whether the request already existed, whether a caller key was given (`keyed`) and whether an ordering key was given (`ordered=true` or `ordered=false`, never the key). Only the live `success` row carries `ordered`: the `attempted` and `failure` rows and a row the reconciler writes later do not. The principal on the row is cut to 128 bytes. A submit refused before it is stored by the route (a federated principal, a malformed body) writes one `denied` row. It never holds a
 variable value or the caller key (only whether there was one).
 
 ## Start-up and observability
 
 The server refuses to start if it cannot migrate the schema or if a table, column, column type, the
 unique anchor, the `id` default, the `audit_owed` index, the dedup record table and its primary key,
-the retention index, the payload column, its constraint and its index, the cascade from a request to
+the retention index, the payload column, its constraint and its index, the ordering key columns, their
+constraints, their sequence and their indexes, the cascade from a request to
 its attempt records or the trigger that writes the dedup record (present, enabled, before each delete
 of a row) is missing: a store opened without the
 trigger would delete requests without their dedup records. Metrics (no label names a
@@ -427,7 +788,8 @@ connection, pack or definition): `yuzu_server_outbound_requests_total{state}`,
 `yuzu_server_outbound_needs_resolution_oldest_age_seconds`, the gauge
 `yuzu_server_outbound_oldest_due_age_seconds` (seconds the oldest due, unexpired `pending` or
 `retry_wait` request has waited, 0 when none; it is how a sender that is not claiming shows) and the counter
-`yuzu_server_outbound_operator_actions_total{action,result}`. The queue depth gauges and the three gauges above
+`yuzu_server_outbound_operator_actions_total{action,result}` (`action` is `cancel`, `delivered`,
+`send_again`, `abandon`, `replay` or `preview`). The queue depth gauges and the three gauges above
 are read from the database every 30 seconds on each replica, and so are the depth gauges of the five ended
 states (see Known limits) and the gauge `yuzu_server_outbound_retention_payloads_overdue` (below). A
 read of the store that fails (`get`, `list_by_state`, `count_queue`) is counted in
