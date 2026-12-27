@@ -18014,6 +18014,46 @@ TEST_CASE("#10874: a disarm refused at launch is not redriven by a slot release"
     CHECK(rig.rt->disarm_redrives_on_release() == 0);
 }
 
+TEST_CASE("#10874: a disarm re-refused at launch loses its place in the release queue",
+          "[spark][runtime][liveness][10874]") {
+    RedriveRig rig{kRedriveFile, 6};
+    rig.fill_quota();
+    rig.rt->detach_rule(RedriveRig::id(4));
+    rig.rt->detach_rule(RedriveRig::id(5));
+    REQUIRE(rig.rt->retained_disarm_waiter_depth_for_test() == 2);
+    // One slot frees and the release takes q4; its launch fails, so the slot stays free
+    // while q5 is still queued for it.
+    rig.rt->set_io_executor_fail_launch_for_test(true);
+    REQUIRE(release_one_and_settle(rig, 4, 3));
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rig.rt->io_executor_stats_for_test().counters[0].launch_failures == 1; },
+        std::chrono::seconds(10)));
+    CHECK(rig.rt->redrive_retained_disarms() == 2); // both are refused at launch
+    rig.rt->set_io_executor_fail_launch_for_test(false);
+    CHECK(rig.rt->retained_disarm_waiter_depth_for_test() == 0);
+    REQUIRE(release_one_and_settle(rig, 4, 2));
+    CHECK(never([&] { return rig.b->disarm_entries.load() != 4; }));
+    CHECK(rig.rt->disarm_redrives_on_release() == 1);
+}
+
+TEST_CASE("source tripwire: the disarm drive copies nothing between the Dispatching flip and "
+          "its try (#10874)",
+          "[spark][runtime][liveness][source_tripwire][10874]") {
+    // The claim is already Dispatching here: a throw outside the try would leave it with no
+    // submitter. An allocation failure at this site is not injectable from this binary.
+    std::ifstream input(std::filesystem::path(YUZU_AGENT_SRC_DIR) / "guardian_spark_runtime.cpp");
+    REQUIRE(input.is_open());
+    const std::string source((std::istreambuf_iterator<char>(input)),
+                             std::istreambuf_iterator<char>());
+    const auto def = source.find("void GuardianSparkRuntime::drive_dispatching_disarm_off_lock(");
+    REQUIRE(def != std::string::npos);
+    const auto first_try = source.find("try {", def);
+    REQUIRE(first_try != std::string::npos);
+    const auto head = source.substr(def, first_try - def);
+    CHECK(head.find("const std::string& key = claim->key;") != std::string::npos);
+    CHECK(head.find("const std::string key") == std::string::npos);
+}
+
 TEST_CASE("#10874: begin_stop drops queued retained disarms", "[spark][runtime][liveness][10874]") {
     RedriveRig rig{kRedriveFile, 5};
     rig.fill_quota();
