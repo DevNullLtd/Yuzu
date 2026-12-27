@@ -759,7 +759,8 @@ fresh approval instead (see [An ambiguous account link](server-admin.md#an-ambig
   identity: the Person column of the Users and roles page, `PUT /api/v1/account-persons` or the MCP tool
   `set_account_person` (see [RBAC](rbac.md#account-to-person-mapping-four-eyes) and the
   [REST API reference](rest-api.md#account-to-person-mapping-four-eyes)). Setting a local account to the
-  person `scim:<id>` of a linked SSO identity makes the two one human.
+  person `scim:<id>` of a linked SSO identity makes the two one human until the identity provider moves that
+  identity to another SCIM user; setting the same person by hand on both accounts lasts.
 - **Every person id counts.** An account with a SCIM link and a hand-set person has both ids in the
   comparison, so a link added later does not split the account from the one it was set to match. The list
   read (`GET /api/v1/account-persons`) gives `shadowed: true` when a hand-set person exists beside a live
