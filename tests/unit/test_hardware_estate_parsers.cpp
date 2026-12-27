@@ -11,6 +11,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "hardware_estate_emit.hpp" // result_code_for (the pure outcome -> typed-result mapping)
+#include "hardware_estate_legs.hpp"
 #include "hardware_estate_parsers.hpp"
 
 #include <algorithm>
@@ -130,6 +131,79 @@ TEST_CASE("estate: an identity string is capped on a UTF-8 boundary", "[hardware
     CHECK(clef_cut.size() <= est::kMaxIdentityBytes);
     // exactly at the cap is untouched
     CHECK(est::clean_identity(std::string(est::kMaxIdentityBytes, 'B')).size() == est::kMaxIdentityBytes);
+}
+
+// -- model name ------------------------------------------------------------------------------
+
+TEST_CASE("estate: model_name_from_system uses the version for Lenovo, the product otherwise",
+          "[hardware_estate]") {
+    // unequal product and version, so a swapped field fails
+    CHECK(est::model_name_from_system("LENOVO", "21HM0001US", "ThinkPad X1 Carbon Gen 11") ==
+          "ThinkPad X1 Carbon Gen 11");
+    CHECK(est::model_name_from_system("Lenovo", "21HM0001US", "ThinkPad X1") == "ThinkPad X1");
+    // a ThinkSystem server carries a revision, not a name, in the version field
+    CHECK(est::model_name_from_system("Lenovo", "ThinkSystem SR650 -[7X06CTO1WW]-", "07") ==
+          "ThinkSystem SR650 -[7X06CTO1WW]-");
+    // a ThinkServer carries a part number, not a name, in the version field
+    CHECK(est::model_name_from_system("LENOVO", "ThinkServer TS140", "70A5000KUK") == "ThinkServer TS140");
+    // a ThinkSystem tower carries its name in the version field and a machine-type code in the product
+    CHECK(est::model_name_from_system("LENOVO", "7Y48CTO1WW", "ThinkSystem ST50") == "ThinkSystem ST50");
+    // a placeholder version falls to the product
+    CHECK(est::model_name_from_system("LENOVO", "21HM0001US", "To Be Filled By O.E.M.") == "21HM0001US");
+    CHECK(est::model_name_from_system("LENOVO", "21HM0001US", "") == "21HM0001US");
+    // other vendors use the product
+    CHECK(est::model_name_from_system("Dell Inc.", "Latitude 7440", "A01") == "Latitude 7440");
+    CHECK(est::model_name_from_system("", "Latitude 7440", "A01") == "Latitude 7440");
+    // nothing real anywhere
+    CHECK(est::model_name_from_system("LENOVO", "Default string", "Unknown") == "-");
+    CHECK(est::model_name_from_system("Dell Inc.", "", "A01") == "-");
+    // a pipe is neutralised
+    CHECK(est::model_name_from_system("Dell Inc.", "A|B", "") == "A\\|B");
+}
+
+TEST_CASE("estate: model_name_report writes the row, or unavailable with the absent token",
+          "[hardware_estate]") {
+    const est::Report ok = est::model_name_report("Latitude 7440", "smbios", "smbios:model_name_absent");
+    CHECK(ok.outcome == est::Outcome::ok);
+    REQUIRE(ok.rows.size() == 1);
+    CHECK(ok.rows[0] == "model_name|Latitude 7440|smbios");
+    CHECK(est::status_row_for("model_name", ok) == "status|model_name|supported|-");
+
+    const est::Report none = est::model_name_report("-", "smbios", "smbios:model_name_absent");
+    CHECK(none.outcome == est::Outcome::unavailable);
+    CHECK(none.token == "smbios:model_name_absent");
+    CHECK(none.rows.empty());
+}
+
+TEST_CASE("estate: model_name_report from a decoded SMBIOS table", "[hardware_estate]") {
+    smbios::SmbiosTable t;
+    t.system.status = smbios::Status::ok;
+    t.system.data.manufacturer = "LENOVO";
+    t.system.data.product = "21HM0001US";
+    t.system.data.version = "ThinkPad X1 Carbon Gen 11";
+    const est::Report r = est::model_name_report(t);
+    REQUIRE(r.rows.size() == 1);
+    CHECK(r.rows[0] == "model_name|ThinkPad X1 Carbon Gen 11|smbios");
+
+    smbios::SmbiosTable none; // clean walk, no type 1
+    CHECK(est::model_name_report(none).outcome == est::Outcome::unavailable);
+    CHECK(est::model_name_report(none).token == "smbios:model_name_absent");
+
+    smbios::SmbiosTable bad;
+    bad.system.status = smbios::Status::malformed;
+    CHECK(est::model_name_report(bad).token == "smbios:system_malformed");
+    CHECK(est::model_name_report(bad).outcome == est::Outcome::constrained);
+}
+
+TEST_CASE("estate: parse_kind and kind_name round-trip every estate action", "[hardware_estate]") {
+    for (const auto k : {est::Kind::chassis, est::Kind::baseboard, est::Kind::swap,
+                         est::Kind::machine_id, est::Kind::model_name}) {
+        const auto parsed = est::parse_kind(est::kind_name(k));
+        REQUIRE(parsed.has_value());
+        CHECK(*parsed == k);
+    }
+    CHECK(est::kind_name(est::Kind::model_name) == "model_name");
+    CHECK_FALSE(est::parse_kind("model").has_value()); // the daily-sync action is not an estate kind
 }
 
 // -- chassis / baseboard from SMBIOS ---------------------------------------------------------
@@ -445,21 +519,35 @@ TEST_CASE("estate: cpu row formatter escapes WMI text so it cannot shift columns
     CHECK(nl.find('\r') == std::string::npos);
 }
 
+TEST_CASE("estate: clock_mhz_cell is '-' for an unknown clock and the number otherwise",
+          "[hardware_estate]") {
+    CHECK(est::clock_mhz_cell(0) == "-");
+    CHECK(est::clock_mhz_cell(2600) == "2600");
+    CHECK(est::format_cpu_row(0, "X", 1, 2, 0, "-", "-") == "cpu|0|X|1|2|-|-|-");
+    CHECK(est::format_cpu_row_sampled(0, "X", 1, 2, 0) == "cpu|0|X|1|2|-|-|-");
+    CHECK(est::format_cpu_row_sampled(0, "X", 1, 2, 2600) == "cpu|0|X|1|2|2600|-|-");
+    // the no-CPU sentinel row stays the literal the server matches (live_model.cpp)
+    const auto src = std::filesystem::path(YUZU_PLUGIN_SRC_DIR) / "hardware" / "src" / "hardware_plugin.cpp";
+    std::ifstream in(src);
+    REQUIRE(in.good());
+    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    CHECK(text.find("\"cpu|0|unknown|0|0|0|-|-\"") != std::string::npos);
+}
+
 TEST_CASE("estate: the Linux/macOS cpu row builder is byte-identical for ordinary text and escapes a "
           "pipe (#7040)",
           "[hardware_estate]") {
     // what the Linux and macOS legs always wrote for a model with no pipe, backslash or newline
-    CHECK(est::format_cpu_row_sampled(0, "Intel(R) Core(TM) i7-1185G7 @ 3.00GHz", 4, 8, 2800.0) ==
+    CHECK(est::format_cpu_row_sampled(0, "Intel(R) Core(TM) i7-1185G7 @ 3.00GHz", 4, 8, 2800) ==
           "cpu|0|Intel(R) Core(TM) i7-1185G7 @ 3.00GHz|4|8|2800|-|-");
-    CHECK(est::format_cpu_row_sampled(1, "unknown", 0, 0, 0.0) == "cpu|1|unknown|0|0|0|-|-");
-    // the clock rounds to a whole number, as the inline `{:.0f}` always did
-    CHECK(est::format_cpu_row_sampled(0, "X", 1, 2, 2799.6) == "cpu|0|X|1|2|2800|-|-");
+    // an unknown clock is `-`, never 0
+    CHECK(est::format_cpu_row_sampled(1, "unknown", 0, 0, 0) == "cpu|1|unknown|0|0|-|-|-");
     // a '|' in the model is escaped, so the row keeps exactly 8 raw columns
-    CHECK(est::format_cpu_row_sampled(0, "Foo | Bar", 4, 8, 2800.0) ==
+    CHECK(est::format_cpu_row_sampled(0, "Foo | Bar", 4, 8, 2800) ==
           "cpu|0|Foo \\| Bar|4|8|2800|-|-");
     // a newline would forge a second row; a backslash folds to '/'
-    CHECK(est::format_cpu_row_sampled(0, "A\nB", 1, 1, 1.0).find('\n') == std::string::npos);
-    CHECK(est::format_cpu_row_sampled(0, "A\\B", 1, 1, 1.0) == "cpu|0|A/B|1|1|1|-|-");
+    CHECK(est::format_cpu_row_sampled(0, "A\nB", 1, 1, 1).find('\n') == std::string::npos);
+    CHECK(est::format_cpu_row_sampled(0, "A\\B", 1, 1, 1) == "cpu|0|A/B|1|1|1|-|-");
 }
 
 TEST_CASE("estate: the Linux and macOS cpu rows are written through format_cpu_row_sampled "

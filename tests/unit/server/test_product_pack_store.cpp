@@ -27,6 +27,7 @@
  */
 
 #include "instruction_referrers.hpp" // make_definition_pack_advisory_fn / pack_advisory_note (N1-6d)
+#include "product_pack_model.hpp"
 #include "product_pack_store.hpp"
 
 #include "pg/pg_exec.hpp"
@@ -1362,6 +1363,33 @@ TEST_CASE("REST: a genuine DB error never reaches the response body or the audit
     CHECK(detail.find("not open") == std::string::npos);
 }
 
+TEST_CASE("product_pack_db_error_text keeps only the undo count of a database error (Gate 8 v)",
+          "[product_pack_store]") {
+    using yuzu::server::product_pack_client_message;
+    using yuzu::server::product_pack_compensation_suffix;
+    using yuzu::server::product_pack_db_error_text;
+    const std::string db{yuzu::server::kProductPackDbErrorPrefix};
+    // The raw database text never survives; the count compensate_and_fail appends does.
+    CHECK(product_pack_db_error_text("t", db + "failed: host=10.0.0.1 port=5432") ==
+          "service unavailable");
+    CHECK(product_pack_db_error_text("t", db + "connection lost (compensated 1/2 item(s))") ==
+          "service unavailable (compensated 1/2 item(s))");
+    CHECK(product_pack_client_message("t", db + "x (compensated 0/3 item(s))") ==
+          "service unavailable (compensated 0/3 item(s))");
+    // Anything not exactly that form is dropped with the rest of the database text.
+    CHECK(product_pack_db_error_text("t", db + "x (compensated a/b item(s))") ==
+          "service unavailable");
+    CHECK(product_pack_db_error_text("t", db + "x (compensated 1/ item(s))") ==
+          "service unavailable");
+    CHECK(product_pack_db_error_text("t", db + "x (compensated 1/2 items)") ==
+          "service unavailable");
+    CHECK(product_pack_compensation_suffix("no count here").empty());
+    // The head and the tail can share their one space; no count, nothing kept.
+    CHECK(product_pack_compensation_suffix("x (compensated item(s))").empty());
+    CHECK(product_pack_compensation_suffix("a (compensated 2/2 item(s))") ==
+          " (compensated 2/2 item(s))");
+}
+
 TEST_CASE("REST: a not-found rejection is echoed verbatim in both the response and the audit "
           "trail",
           "[product_pack_store][pg]") {
@@ -1796,17 +1824,358 @@ name: frag-b
     auto r1 = store.install(kTwoFragments, both_denied);
     REQUIRE_FALSE(r1.has_value());
     CHECK(r1.error().starts_with(denied));
+    // Nothing was stored: the message says so, and names the refused document's kind.
+    CHECK(r1.error() ==
+          denied + "pack refused, nothing stored: PolicyFragment: fragment not authorized");
 
-    // One denied, one unavailable: unavailable wins (a retry may succeed).
-    auto mixed = [&](const std::string&, const std::string& yaml)
-        -> std::expected<std::string, std::string> {
-        if (ProductPackStore::extract_yaml_value(yaml, "name") == "frag-a")
-            return std::unexpected(denied + "fragment not authorized");
-        return std::unexpected(unavailable + "authorizer unavailable");
+    // #10614: the first authorization answer stops the install, so the second document is never
+    // asked and the error carries the first answer's class.
+    std::vector<std::string> asked;
+    auto mixed = [&](const std::string&,
+                     const std::string& yaml) -> std::expected<std::string, std::string> {
+        const auto name = ProductPackStore::extract_yaml_value(yaml, "name");
+        asked.push_back(name);
+        if (name == "frag-a")
+            return std::unexpected(unavailable + "authorizer unavailable");
+        return std::unexpected(denied + "fragment not authorized");
     };
     auto r2 = store.install(kTwoFragments, mixed);
     REQUIRE_FALSE(r2.has_value());
     CHECK(r2.error().starts_with(unavailable));
+    CHECK(asked == std::vector<std::string>{"frag-a"});
+}
+
+TEST_CASE(
+    "ProductPackStore::install: a database error after an item was stored removes it and stays "
+    "a database error",
+    "[product_pack_store][pg]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, product_pack_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ProductPackStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_require_signed_packs(false);
+    const std::string db_error{yuzu::server::kProductPackDbErrorPrefix};
+
+    std::vector<std::string> installed;
+    std::vector<std::string> removed;
+    auto install_fn = [&](const std::string&,
+                          const std::string& yaml) -> std::expected<std::string, std::string> {
+        const auto name = ProductPackStore::extract_yaml_value(yaml, "name");
+        installed.push_back(name);
+        if (name == "item-bad-a")
+            return std::unexpected(db_error + "connection lost");
+        return name;
+    };
+    auto compensate = [&removed](const std::string&,
+                                 const std::string& id) -> std::expected<void, std::string> {
+        removed.push_back(id);
+        return {};
+    };
+    auto r = store.install(kThreeItemPartialFailureYaml, install_fn, compensate);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().starts_with(db_error)); // still a retryable 503 at the route
+    CHECK(r.error().find("compensated 1/1") != std::string::npos);
+    CHECK(installed == std::vector<std::string>{"item-ok", "item-bad-a"}); // item-bad-b never tried
+    CHECK(removed == std::vector<std::string>{"item-ok"});
+    auto packs = store.list();
+    REQUIRE(packs.has_value());
+    CHECK(packs->empty());
+
+    // A database error on the first document: nothing stored, nothing to undo, no suffix.
+    installed.clear();
+    removed.clear();
+    auto first_fails = [&](const std::string&,
+                           const std::string&) -> std::expected<std::string, std::string> {
+        return std::unexpected(db_error + "down");
+    };
+    auto r2 = store.install(kThreeItemPartialFailureYaml, first_fails, compensate);
+    REQUIRE_FALSE(r2.has_value());
+    CHECK(r2.error().starts_with(db_error));
+    CHECK(r2.error().find("compensated") == std::string::npos);
+    CHECK(removed.empty());
+
+    // The undo itself meets a database error: the walk stops there, and the item it did not try
+    // still counts, so the answer reads 0/2 rather than claiming a clean undo.
+    installed.clear();
+    removed.clear();
+    auto last_fails = [&](const std::string&,
+                          const std::string& yaml) -> std::expected<std::string, std::string> {
+        const auto name = ProductPackStore::extract_yaml_value(yaml, "name");
+        installed.push_back(name);
+        if (name == "item-bad-b")
+            return std::unexpected(db_error + "connection lost");
+        return name;
+    };
+    auto undo_db_down = [&removed,
+                         &db_error](const std::string&,
+                                    const std::string& id) -> std::expected<void, std::string> {
+        removed.push_back(id);
+        return std::unexpected(db_error + "still down");
+    };
+    auto r3 = store.install(kThreeItemPartialFailureYaml, last_fails, undo_db_down);
+    REQUIRE_FALSE(r3.has_value());
+    CHECK(r3.error().starts_with(db_error));
+    CHECK(r3.error().find("compensated 0/2") != std::string::npos);
+    CHECK(removed == std::vector<std::string>{"item-bad-a"}); // item-ok was not tried
+}
+
+TEST_CASE("ProductPackStore::install: the undo walk goes past a failed undo that is not a "
+          "database error and stops at one that is (Gate 8 v)",
+          "[product_pack_store][pg]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, product_pack_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ProductPackStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_require_signed_packs(false);
+    const std::string db_error{yuzu::server::kProductPackDbErrorPrefix};
+
+    constexpr const char* kFiveDefinitions = R"(apiVersion: yuzu.io/v1alpha1
+kind: ProductPack
+name: test-undo-walk
+version: 1.0.0
+description: four stored, the fifth meets a database error
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+name: d1
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+name: d2
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+name: d3
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+name: d4
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+name: d5
+)";
+    auto install_fn = [&](const std::string&,
+                          const std::string& yaml) -> std::expected<std::string, std::string> {
+        const auto name = ProductPackStore::extract_yaml_value(yaml, "name");
+        if (name == "d5")
+            return std::unexpected(db_error + "connection lost");
+        return name;
+    };
+    // The walk is reverse order: d4 throws (not a database error, the walk goes on), d3 is
+    // removed, d2 meets a database error (the walk stops), d1 is not tried.
+    std::vector<std::string> asked;
+    auto compensate = [&](const std::string&,
+                          const std::string& id) -> std::expected<void, std::string> {
+        asked.push_back(id);
+        if (id == "d5")
+            throw std::runtime_error("never asked: d5 was not stored");
+        if (id == "d4")
+            throw std::runtime_error("an undo that throws does not stop the walk");
+        if (id == "d2")
+            return std::unexpected(db_error + "still down");
+        return {};
+    };
+    auto r = store.install(kFiveDefinitions, install_fn, compensate);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().starts_with(db_error));
+    CHECK(r.error().find("compensated 1/4") != std::string::npos);
+    CHECK(asked == std::vector<std::string>{"d4", "d3", "d2"});
+}
+
+TEST_CASE("ProductPackStore::install (#10614): a pre-check refusal stores nothing and never calls "
+          "install_fn",
+          "[product_pack_store][pg][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, product_pack_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ProductPackStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_require_signed_packs(false);
+    const std::string denied{yuzu::server::kProductPackAuthzDeniedPrefix};
+
+    int installs = 0;
+    auto install_fn =
+        [&installs](const std::string&,
+                    const std::string& yaml) -> std::expected<std::string, std::string> {
+        ++installs;
+        return ProductPackStore::extract_yaml_value(yaml, "name");
+    };
+    std::vector<std::string> checked;
+    yuzu::server::ItemPrecheckFn precheck =
+        [&](const std::string& kind, const std::string& yaml) -> std::expected<void, std::string> {
+        checked.push_back(kind);
+        // The last document: the ones before it were checked, and none was stored.
+        if (ProductPackStore::extract_yaml_value(yaml, "name") == "item-bad-b")
+            return std::unexpected(denied + "item not authorized");
+        return {};
+    };
+    int compensations = 0;
+    auto compensate = [&compensations](const std::string&,
+                                       const std::string&) -> std::expected<void, std::string> {
+        ++compensations;
+        return {};
+    };
+    yuzu::server::InstallPartialResult partial;
+    auto r =
+        store.install(kThreeItemPartialFailureYaml, install_fn, compensate, {}, &partial, precheck);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().starts_with(denied));
+    CHECK(r.error().find("pack refused, nothing stored: ") == denied.size());
+    CHECK(r.error().find("compensated") == std::string::npos);
+    CHECK(installs == 0);
+    CHECK(compensations == 0);
+    // item-bad-b is the last document in install order (one kind, a stable sort keeps the
+    // bundle order), so all three were checked before the refusal.
+    CHECK(checked.size() == 3);
+    CHECK(partial.installed_count == 0);
+    auto packs = store.list();
+    REQUIRE(packs.has_value());
+    CHECK(packs->empty());
+
+    // A pre-check that lets everything through changes nothing.
+    yuzu::server::ItemPrecheckFn allow =
+        [](const std::string&, const std::string&) -> std::expected<void, std::string> {
+        return {};
+    };
+    auto ok =
+        store.install(kThreeItemPartialFailureYaml, install_fn, compensate, {}, nullptr, allow);
+    CHECK(ok.has_value());
+    CHECK(installs == 3);
+
+    // A misconfigured authorizer keeps its own prefix through the pre-check shape (the prefix is
+    // what makes the route answer 503 rather than 400).
+    const std::string misconfigured{yuzu::server::kProductPackAuthzMisconfiguredPrefix};
+    yuzu::server::ItemPrecheckFn misconfigured_check =
+        [&](const std::string&, const std::string&) -> std::expected<void, std::string> {
+        return std::unexpected(misconfigured + "no authoriser wired");
+    };
+    installs = 0;
+    auto mis = store.install(kThreeItemPartialFailureYaml, install_fn, compensate, {}, nullptr,
+                             misconfigured_check);
+    REQUIRE_FALSE(mis.has_value());
+    CHECK(mis.error().starts_with(misconfigured));
+    CHECK(mis.error().find("pack refused, nothing stored: ") == misconfigured.size());
+    CHECK(installs == 0);
+
+    // A pack refused for its signature never reaches the pre-check.
+    checked.clear();
+    store.set_require_signed_packs(true);
+    auto unsigned_pack =
+        store.install(kThreeItemPartialFailureYaml, install_fn, compensate, {}, nullptr, precheck);
+    REQUIRE_FALSE(unsigned_pack.has_value());
+    CHECK(checked.empty());
+}
+
+TEST_CASE("ProductPackStore::install (#10614): an authorization refusal after an item was stored "
+          "stops the loop and removes what was stored; another error does not",
+          "[product_pack_store][pg][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, product_pack_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ProductPackStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_require_signed_packs(false);
+    const std::string denied{yuzu::server::kProductPackAuthzDeniedPrefix};
+
+    constexpr const char* kDefThenTwoFragments = R"(apiVersion: yuzu.io/v1alpha1
+kind: ProductPack
+name: test-10614
+version: 1.0.0
+description: a definition, then two fragments
+---
+apiVersion: yuzu.io/v1alpha1
+kind: PolicyFragment
+name: frag-a
+---
+apiVersion: yuzu.io/v1alpha1
+kind: PolicyFragment
+name: frag-b
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+name: def-1
+plugin: os_info
+)";
+    std::vector<std::string> installed;
+    std::vector<std::string> removed;
+    auto compensate = [&removed](const std::string&,
+                                 const std::string& id) -> std::expected<void, std::string> {
+        removed.push_back(id);
+        return {};
+    };
+
+    SECTION("an authorization refusal") {
+        auto install_fn = [&](const std::string&,
+                              const std::string& yaml) -> std::expected<std::string, std::string> {
+            const auto name = ProductPackStore::extract_yaml_value(yaml, "name");
+            installed.push_back(name);
+            if (name == "frag-a")
+                return std::unexpected(denied + "fragment not authorized");
+            return name;
+        };
+        auto r = store.install(kDefThenTwoFragments, install_fn, compensate);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with(denied)); // the class survives the compensation suffix
+        CHECK(r.error().find("pack refused: PolicyFragment: ") == denied.size());
+        CHECK(r.error().find("nothing stored") == std::string::npos);
+        CHECK(r.error().find("compensated 1/1") != std::string::npos);
+        CHECK(installed == std::vector<std::string>{"def-1", "frag-a"}); // frag-b never tried
+        CHECK(removed == std::vector<std::string>{"def-1"});
+        auto packs = store.list();
+        REQUIRE(packs.has_value());
+        CHECK(packs->empty());
+    }
+    SECTION("an unavailable answer after a stored item keeps its prefix") {
+        const std::string unavailable{yuzu::server::kProductPackAuthzUnavailablePrefix};
+        auto install_fn = [&](const std::string&,
+                              const std::string& yaml) -> std::expected<std::string, std::string> {
+            const auto name = ProductPackStore::extract_yaml_value(yaml, "name");
+            installed.push_back(name);
+            if (name == "frag-a")
+                return std::unexpected(unavailable + "authorizer unavailable");
+            return name;
+        };
+        auto r = store.install(kDefThenTwoFragments, install_fn, compensate);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with(unavailable)); // still a retryable 503 at the route
+        CHECK(r.error().find("compensated 1/1") != std::string::npos);
+        CHECK(removed == std::vector<std::string>{"def-1"});
+    }
+    SECTION("an undo that fails leaves N < M and keeps the prefix") {
+        auto install_fn = [&](const std::string&,
+                              const std::string& yaml) -> std::expected<std::string, std::string> {
+            const auto name = ProductPackStore::extract_yaml_value(yaml, "name");
+            installed.push_back(name);
+            if (name == "frag-a")
+                return std::unexpected(denied + "fragment not authorized");
+            return name;
+        };
+        auto refuse_undo = [&removed](const std::string&,
+                                      const std::string& id) -> std::expected<void, std::string> {
+            removed.push_back(id);
+            return std::unexpected("not_found: still used by a policy");
+        };
+        auto r = store.install(kDefThenTwoFragments, install_fn, refuse_undo);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with(denied));
+        CHECK(r.error().find("compensated 0/1") != std::string::npos);
+        CHECK(removed == std::vector<std::string>{"def-1"});
+    }
+    SECTION("a validation error keeps the partial install") {
+        auto install_fn = [&](const std::string&,
+                              const std::string& yaml) -> std::expected<std::string, std::string> {
+            const auto name = ProductPackStore::extract_yaml_value(yaml, "name");
+            installed.push_back(name);
+            if (name == "frag-a")
+                return std::unexpected("invalid fragment");
+            return name;
+        };
+        yuzu::server::InstallPartialResult partial;
+        auto r = store.install(kDefThenTwoFragments, install_fn, compensate, {}, &partial);
+        REQUIRE(r.has_value());
+        CHECK(installed.size() == 3);
+        CHECK(removed.empty());
+        CHECK(partial.installed_count == 2);
+    }
 }
 
 TEST_CASE("ProductPackStore::install (D5): a partial install records no idempotency key, so a "

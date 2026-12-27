@@ -1,6 +1,6 @@
 /**
  * hardware_estate_parsers.hpp -- the pure half of the hardware-estate legs (chassis, baseboard,
- * swap, machine_id) and of the appended `processors` / `memory` columns.
+ * swap, machine_id, model_name) and of the appended `processors` / `memory` columns.
  *
  * Everything here is data in, rows and a typed outcome out: no OS call, no I/O. The Windows TU
  * (hardware_estate_win.cpp) does the reads -- RSMB, the registry, bounded WMI -- and hands the
@@ -44,6 +44,7 @@
 #include <yuzu/string_utils.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -249,6 +250,57 @@ inline void note_walk_fault(const yuzu::shared::smbios::SmbiosTable& table, Repo
     return r;
 }
 
+// -- model_name -----------------------------------------------------------------------------
+
+/// The sold name of a machine from the three system-information strings (SMBIOS type 1 or the sysfs
+/// `sys_vendor` / `product_name` / `product_version` attributes). Each is cleaned first, so a
+/// placeholder or empty string is `-`. A LENOVO machine (ASCII case-insensitive) carries the sold
+/// name ("ThinkPad X1 Carbon Gen 11") in the version field and a part number in the product field,
+/// so the version wins when it reads as a name (it contains a letter and a space); a revision such as
+/// the "07" a ThinkSystem server carries there, a part number such as the "70A5000KUK" a ThinkServer
+/// carries, a filler or an empty version gives the product field, as does every other vendor.
+// ponytail: one vendor rule; add a vendor when a capture shows its product field is not the sold name.
+[[nodiscard]] inline std::string model_name_from_system(std::string_view manufacturer,
+                                                        std::string_view product,
+                                                        std::string_view version) {
+    std::string vendor = clean_identity(manufacturer);
+    std::ranges::transform(vendor, vendor.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const std::string ver = clean_identity(version);
+    const bool name_like =
+        std::ranges::any_of(ver, [](unsigned char c) { return std::isalpha(c) != 0; }) &&
+        ver.find(' ') != std::string::npos;
+    return vendor == "lenovo" && name_like ? ver : clean_identity(product);
+}
+
+/// model_name|<name>|<source>. A name that is `-` after cleaning is `unavailable` with no row, so an
+/// empty firmware string never reads as a value.
+[[nodiscard]] inline Report model_name_report(std::string_view name, std::string_view source,
+                                              std::string_view absent_token) {
+    if (name == "-")
+        return Report::failure(Outcome::unavailable, std::string{absent_token});
+    Report r;
+    r.rows.push_back("model_name|" + std::string{name} + "|" + std::string{source});
+    return r;
+}
+
+/// The SMBIOS type 1 read behind the Windows leg (and any table rung): rule plus report.
+[[nodiscard]] inline Report model_name_report(const yuzu::shared::smbios::SmbiosTable& table,
+                                              std::string_view source = kSourceSmbios) {
+    if (auto bad = detail::undecoded(table, table.system, "smbios:system_malformed")) {
+        if (bad->outcome == Outcome::ok)
+            return Report::failure(Outcome::unavailable, "smbios:model_name_absent");
+        return *bad;
+    }
+    const auto& s = table.system.data;
+    Report r = model_name_report(model_name_from_system(s.manufacturer.value_or(""),
+                                                        s.product.value_or(""),
+                                                        s.version.value_or("")),
+                                 source, "smbios:model_name_absent");
+    detail::note_walk_fault(table, r);
+    return r;
+}
+
 // -- machine_id -----------------------------------------------------------------------------
 
 /// What a registry read of the machine identifier gave: a value, or a Win32 error.
@@ -432,26 +484,38 @@ inline constexpr std::uint32_t kArchX64 = 9;
 
 // -- Windows cpu / dimm row formatters --------------------------------------------------------------
 
+/// The largest clock in MHz the Linux and macOS legs accept; a value past it is corrupt, and no CPU is near it.
+inline constexpr std::uint64_t kSaneMaxMhz = 100'000;
+
+/// The `clock_mhz` cell: the whole number of MHz, or `-` when the OS has no clock (0). Every cpu row
+/// writer goes through this one place, so an unknown clock reads the same on all three OSes and is
+/// never mistaken for a 0 MHz CPU. The no-CPU sentinel row `cpu|0|unknown|0|0|0|-|-` is a literal in
+/// the plugin and is not built here: the server matches it byte for byte.
+[[nodiscard]] inline std::string clock_mhz_cell(std::uint32_t mhz) {
+    return mhz == 0 ? std::string{"-"} : std::to_string(mhz);
+}
+
 /// The macOS `cpu|idx|model|cores|threads|mhz|-|-` row: that leg reads no socket designation or
 /// stepping, so both stay the literal `-`. `model` is sysctl text and is escaped here (a '|' in it
 /// would shift every later column, a newline would forge a row), so the device-CI parse and the
-/// live-info card read the right core and thread columns (#7040). `mhz` is rounded to a whole number
-/// (`{:.0f}`). The escape lives in this one builder and a unit test covers it on any host.
+/// live-info card read the right core and thread columns (#7040). `mhz` 0 is an unknown clock (`-`).
+/// The escape lives in this one builder and a unit test covers it on any host.
 [[nodiscard]] inline std::string format_cpu_row_sampled(int idx, std::string_view model, int cores,
-                                                        int threads, double mhz) {
-    return std::format("cpu|{}|{}|{}|{}|{:.0f}|-|-", idx, yuzu::util::safe_output_field(model),
-                       cores, threads, mhz);
+                                                        int threads, std::uint32_t mhz) {
+    return std::format("cpu|{}|{}|{}|{}|{}|-|-", idx, yuzu::util::safe_output_field(model), cores,
+                       threads, clock_mhz_cell(mhz));
 }
 
 /// `cpu|idx|name|cores|threads|clock_mhz|socket_designation|stepping`. `name` is WMI text and is
 /// escaped here (a '|' in it would shift every later column, a newline would forge a row);
-/// `socket` and `stepping` arrive already cleaned by socket_designation_field / stepping_field.
+/// `clock_mhz` 0 is an unknown clock (`-`); `socket` and `stepping` arrive already cleaned by
+/// socket_designation_field / stepping_field.
 [[nodiscard]] inline std::string format_cpu_row(int idx, std::string_view name, std::uint32_t cores,
                                                 std::uint32_t threads, std::uint32_t clock_mhz,
                                                 std::string_view socket, std::string_view stepping) {
     std::string r = "cpu|" + std::to_string(idx) + "|" + yuzu::util::safe_output_field(name) + "|" +
                     std::to_string(cores) + "|" + std::to_string(threads) + "|" +
-                    std::to_string(clock_mhz) + "|";
+                    clock_mhz_cell(clock_mhz) + "|";
     r += socket;
     r += '|';
     r += stepping;

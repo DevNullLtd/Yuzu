@@ -4446,3 +4446,797 @@ TEST_CASE("policy evaluator: interaction.survey_result gets a verdict and the to
     CHECK(h.dispatch_calls == 0);
     check_blocked(h, scan_pid, "check", "gated", "certificates", "scan");
 }
+
+// ── Four-eyes P2 (ADR-1009, owner ruling D2 A): remediation refused before any claim ─────────────
+namespace {
+yuzu::server::FourEyesRefusalFn four_eyes_seam_pe(const yuzu::server::FourEyesMode& mode) {
+    return [&mode](const std::string& plugin, const std::string& action) {
+        return yuzu::server::four_eyes_automation_refusal(full_registry(), plugin, action, mode);
+    };
+}
+
+// The claim generation of one row, read straight from the table (no store method exposes it).
+std::string claim_gen_of(const std::string& dsn, const std::string& pid, const std::string& agent) {
+    yuzu::server::pg::PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult r = yuzu::server::pg::exec_params(
+        conn.get(),
+        "SELECT remediation_claim_gen FROM policy_store.policy_status "
+        "WHERE policy_id = $1 AND agent_id = $2",
+        std::vector<std::string>{pid, agent});
+    REQUIRE(r.status() == PGRES_TUPLES_OK);
+    REQUIRE(PQntuples(r.get()) == 1);
+    return PQgetvalue(r.get(), 0, 0);
+}
+
+// One statement against the table, for the B1 cases below (no store method sets these columns).
+void exec_policy_sql(const std::string& dsn, const std::string& sql,
+                     const std::vector<std::string>& params) {
+    yuzu::server::pg::PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult r = yuzu::server::pg::exec_params(conn.get(), sql.c_str(), params);
+    REQUIRE(r.status() == PGRES_COMMAND_OK);
+}
+} // namespace
+
+TEST_CASE("policy remediate (four-eyes P2, B1): a refused fix never overwrites a row a live "
+          "remediation claim owns, nor one at the retry cap; a free row is written blocked",
+          "[pg][policy][evaluator][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    auto deps = h.deps();
+    deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, f.pid);
+    PolicyEvaluator::RemediateCaller caller;
+    caller.visible = std::nullopt;
+    caller.authorize = [](const std::string&, const std::string&,
+                          const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        return std::nullopt;
+    };
+
+    // A live claim another remediation holds: claim_remediation sets only the claim columns, so
+    // the row still reads non_compliant, and the refusal must leave it so.
+    auto claim = h.ps.claim_remediation(f.pid, {"agentA"}, 1800);
+    REQUIRE(claim);
+    REQUIRE(claim->ids.size() == 1);
+    REQUIRE(h.status_of(f.pid, "agentA") == "non_compliant");
+    auto rr = ev.remediate(f.pid, {"agentA"}, caller);
+    CHECK_FALSE(rr.ok);
+    REQUIRE(rr.denial.has_value());
+    CHECK(to_string(rr.denial->reason) == "fix_blocked_four_eyes");
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant");
+    CHECK(claim_gen_of(db.dsn(), f.pid, "agentA") == std::to_string(claim->generation));
+
+    // The claim freed but the retry cap reached: four-eyes allowing it would not run the fix
+    // again, so the row is not told it will.
+    exec_policy_sql(db.dsn(),
+                    "UPDATE policy_store.policy_status SET remediation_claim_at = 0, "
+                    "fix_attempt_count = 3 WHERE policy_id = $1 AND agent_id = 'agentA'",
+                    {f.pid});
+    rr = ev.remediate(f.pid, {"agentA"}, caller);
+    CHECK_FALSE(rr.ok);
+    REQUIRE(rr.denial.has_value());
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant");
+
+    // Below the cap and unclaimed: written blocked.
+    exec_policy_sql(db.dsn(),
+                    "UPDATE policy_store.policy_status SET fix_attempt_count = 2 "
+                    "WHERE policy_id = $1 AND agent_id = 'agentA'",
+                    {f.pid});
+    rr = ev.remediate(f.pid, {"agentA"}, caller);
+    CHECK_FALSE(rr.ok);
+    CHECK(h.status_of(f.pid, "agentA") == "blocked");
+    CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+}
+
+TEST_CASE("policy remediate (four-eyes P2, UP8-1): a refused fix that leaves a claimed row alone "
+          "keeps that agent's lost-write entry; a written row clears it",
+          "[pg][policy][evaluator][four_eyes][gauge]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    REQUIRE(h.is.delete_definition(f.check).has_value());
+    const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+    PolicyEvaluator ev(deps);
+
+    // Both agents' error verdicts (instruction_missing) are lost.
+    h.ps.set_chunk_fault_hook_for_test([](std::size_t, std::size_t) { return true; });
+    ev.evaluate_now(f.pid);
+    REQUIRE(metrics.gauge(kUnwrittenGauge).value() == 2);
+    h.ps.set_chunk_fault_hook_for_test(nullptr);
+    REQUIRE(h.ps.update_agent_status(f.pid, "agentA", "non_compliant").has_value());
+    REQUIRE(h.ps.update_agent_status(f.pid, "agentB", "non_compliant").has_value());
+
+    PolicyEvaluator::RemediateCaller caller;
+    caller.visible = std::nullopt;
+    caller.authorize = [](const std::string&, const std::string&,
+                          const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        return std::nullopt;
+    };
+
+    // agentA is claimed by another remediation: the refusal does not write its row, so its lost
+    // verdict still stands and the gauge keeps it.
+    auto claim = h.ps.claim_remediation(f.pid, {"agentA"}, 1800);
+    REQUIRE(claim);
+    REQUIRE(claim->ids.size() == 1);
+    auto rr = ev.remediate(f.pid, {"agentA"}, caller);
+    CHECK_FALSE(rr.ok);
+    REQUIRE(rr.denial.has_value());
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant");
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 2);
+
+    // agentB is free: written blocked, so its entry clears and agentA's stays.
+    rr = ev.remediate(f.pid, {"agentB"}, caller);
+    CHECK_FALSE(rr.ok);
+    CHECK(h.status_of(f.pid, "agentB") == "blocked");
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 1);
+}
+
+TEST_CASE("policy remediate (four-eyes P2, R8c-1): a refused fix whose blocked write fails in a "
+          "later chunk keeps the lost-write entry of a target an earlier chunk left alone",
+          "[pg][policy][evaluator][four_eyes][gauge]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    REQUIRE(h.is.delete_definition(f.check).has_value());
+    const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+    PolicyEvaluator ev(deps);
+
+    // Both agents' error verdicts (instruction_missing) are lost: two lost-write entries.
+    h.ps.set_chunk_fault_hook_for_test([](std::size_t, std::size_t) { return true; });
+    ev.evaluate_now(f.pid);
+    REQUIRE(metrics.gauge(kUnwrittenGauge).value() == 2);
+    h.ps.set_chunk_fault_hook_for_test(nullptr);
+    // Sorted, agentA and agentB come before every "zz-" id, so both are in chunk 0 and chunk 1
+    // holds only "zz-" ids (1002 ids: a second chunk at the store's chunk size).
+    std::vector<std::string> targets{"agentA", "agentB"};
+    for (int i = 0; i < 1000; ++i) {
+        const std::string id = "zz-" + std::to_string(1000 + i);
+        REQUIRE(h.mg.add_member(h.group_id, id).has_value()); // in the policy's scope
+        REQUIRE(h.ps.update_agent_status(f.pid, id, "non_compliant").has_value());
+        targets.push_back(id);
+    }
+    REQUIRE(h.ps.update_agent_status(f.pid, "agentA", "non_compliant").has_value());
+    REQUIRE(h.ps.update_agent_status(f.pid, "agentB", "non_compliant").has_value());
+    // agentA is claimed by another remediation, so chunk 0 leaves it alone.
+    auto claim = h.ps.claim_remediation(f.pid, {"agentA"}, 1800);
+    REQUIRE(claim);
+    REQUIRE(claim->ids.size() == 1);
+
+    PolicyEvaluator::RemediateCaller caller;
+    caller.visible = std::nullopt;
+    caller.authorize = [](const std::string&, const std::string&,
+                          const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        return std::nullopt;
+    };
+    h.ps.set_chunk_fault_hook_for_test([](std::size_t chunk, std::size_t) { return chunk == 1; });
+    auto rr = ev.remediate(f.pid, targets, caller);
+    h.ps.set_chunk_fault_hook_for_test(nullptr);
+    CHECK_FALSE(rr.ok);
+    CHECK(h.status_of(f.pid, "agentB") == "blocked");       // written in chunk 0
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant"); // left alone in chunk 0
+    // agentB's entry clears; agentA's lost verdict still stands, so its entry is kept; the 502
+    // ids of the failed chunk 1 are noted unwritten. Without the left-alone filter this reads 502.
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 503);
+}
+
+TEST_CASE("policy remediate (four-eyes P2): while enforcing, the fix takes no claim, sends nothing "
+          "and writes blocked with fix_blocked_four_eyes; not enforcing it runs",
+          "[pg][policy][evaluator][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    h.canned["agentA|tags"] = {1, "ok"};
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set"); // Mutating: in scope
+    yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    yuzu::MetricsRegistry metrics;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, f.pid);
+    const auto gen_before = claim_gen_of(db.dsn(), f.pid, "agentA");
+
+    PolicyEvaluator::RemediateCaller caller;
+    caller.visible = std::nullopt;
+    caller.authorize = [](const std::string&, const std::string&,
+                          const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        return std::nullopt;
+    };
+    auto rr = ev.remediate(f.pid, {"agentA"}, caller);
+    CHECK_FALSE(rr.ok);
+    CHECK_FALSE(rr.degraded);
+    REQUIRE(rr.four_eyes.has_value());
+    CHECK(*rr.four_eyes == yuzu::server::detail::DispatchDenialReason::SecondPersonRequired);
+    REQUIRE(rr.denial.has_value());
+    CHECK(to_string(rr.denial->reason) == "fix_blocked_four_eyes");
+    CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+    CHECK(claim_gen_of(db.dsn(), f.pid, "agentA") == gen_before); // no claim was taken
+    REQUIRE(h.status_of(f.pid, "agentA") == "blocked");
+    const auto j = row_json(h, f.pid, "agentA");
+    CHECK(j["phase"] == "fix");
+    CHECK(j["reason"] == "fix_blocked_four_eyes");
+    CHECK(j["plugin"] == "tags");
+    CHECK(j["action"] == "set");
+    CHECK(metrics
+              .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                       {{"automation", "policy_remediation"}, {"reason", "second_person_required"}})
+              .value() == 1.0);
+
+    // F4: a refused request names a device that is compliant, and one with no status row at all.
+    // Nothing was sent, so neither is rewritten: compliance does not move on a refusal.
+    {
+        PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        const std::string sql =
+            "INSERT INTO policy_store.policy_status (policy_id, agent_id, status, last_check_at, "
+            "last_fix_at, check_result, fix_attempt_count) VALUES ('" +
+            f.pid +
+            "', 'agentB', 'compliant', 1, 0, '{}', 0) ON CONFLICT (policy_id, agent_id) DO "
+            "UPDATE SET status = 'compliant', check_result = '{}'";
+        PgResult up{PQexec(conn.get(), sql.c_str())};
+        REQUIRE(up.ok());
+    }
+    rr = ev.remediate(f.pid, {"agentA", "agentB"}, caller);
+    REQUIRE(rr.denial.has_value());
+    CHECK(to_string(rr.denial->reason) == "fix_blocked_four_eyes");
+    CHECK(h.status_of(f.pid, "agentA") == "blocked");
+    CHECK(h.status_of(f.pid, "agentB") == "compliant");
+    {
+        PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        const std::string del = "DELETE FROM policy_store.policy_status WHERE policy_id = '" +
+                                f.pid + "' AND agent_id = 'agentB'";
+        PgResult gone{PQexec(conn.get(), del.c_str())};
+        REQUIRE(gone.ok());
+    }
+    rr = ev.remediate(f.pid, {"agentA", "agentB"}, caller);
+    REQUIRE(rr.denial.has_value());
+    auto unchecked = h.ps.get_agent_status(f.pid, "agentB");
+    REQUIRE(unchecked.has_value());
+    CHECK_FALSE(unchecked->has_value()); // no row was inserted for a device never checked
+    CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+
+    // Not enforcing: the same request runs (the blocked row is a status, not a
+    // claim, so nothing is in flight).
+    mode = yuzu::server::FourEyesMode::NotEnforcing;
+    make_non_compliant(h, ev, f.pid);
+    rr = ev.remediate(f.pid, {"agentA"}, caller);
+    CHECK(rr.ok);
+    CHECK(pair_was_dispatched(h, "tags.set"));
+    CHECK(h.status_of(f.pid, "agentA") == "fixing");
+}
+
+TEST_CASE("policy remediate (four-eyes P2): an operator refused for another reason keeps that "
+          "answer and causes no status write; an unreadable state writes nothing and is degraded",
+          "[pg][policy][evaluator][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    auto deps = h.deps();
+    deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, f.pid);
+    const int calls_before = h.dispatch_calls;
+
+    PolicyEvaluator::RemediateCaller forbidden;
+    forbidden.visible = std::nullopt;
+    forbidden.authorize = [](const std::string&, const std::string&,
+                             const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        PolicyEvaluator::CallerRefusal r{403, "no grant"};
+        r.denial_reason = "forbidden";
+        return r;
+    };
+    auto rr = ev.remediate(f.pid, {"agentA"}, forbidden);
+    CHECK_FALSE(rr.ok);
+    CHECK_FALSE(rr.four_eyes.has_value());
+    REQUIRE(rr.caller_refusal.has_value());
+    CHECK(rr.caller_refusal->status == 403);
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant");
+
+    // The state unreadable: the forbidden operator still gets its own 403, not the retryable 503.
+    mode = yuzu::server::FourEyesMode::StateUnknown;
+    rr = ev.remediate(f.pid, {"agentA"}, forbidden);
+    CHECK_FALSE(rr.ok);
+    CHECK_FALSE(rr.degraded);
+    CHECK_FALSE(rr.four_eyes.has_value());
+    REQUIRE(rr.caller_refusal.has_value());
+    CHECK(rr.caller_refusal->status == 403);
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant");
+
+    PolicyEvaluator::RemediateCaller allowed;
+    allowed.visible = std::nullopt;
+    allowed.authorize = [](const std::string&, const std::string&,
+                           const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        return std::nullopt;
+    };
+    rr = ev.remediate(f.pid, {"agentA"}, allowed);
+    CHECK_FALSE(rr.ok);
+    CHECK(rr.degraded);
+    REQUIRE(rr.four_eyes.has_value());
+    CHECK(*rr.four_eyes == yuzu::server::detail::DispatchDenialReason::FourEyesStateUnknown);
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant");
+    CHECK(h.dispatch_calls == calls_before);
+}
+
+TEST_CASE("policy evaluator (four-eyes P2): a check that only reads is dispatched and scored as "
+          "before while enforcing",
+          "[pg][policy][evaluator][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    auto deps = h.deps();
+    deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, f.pid); // the read-only check is dispatched and scored
+    CHECK(pair_was_dispatched(h, "echo.status"));
+}
+
+// ── Four-eyes P2 (CA-M1, owner ruling 2026-12-20): a check or post-fix check that changes a device ──
+TEST_CASE("policy evaluator (four-eyes P2, CA-M1): the actions policy evaluation dispatches that "
+          "four-eyes refuses are exactly the four the docs name",
+          "[policy][evaluator][four_eyes]") {
+    std::set<std::string> refused;
+    full_registry().for_each_row([&](const auto& cap) {
+        if (authorize_policy_dispatch(full_registry(), cap.plugin, cap.action, "auto") &&
+            yuzu::server::requires_second_person(cap))
+            refused.insert(std::string(cap.plugin) + "." + std::string(cap.action));
+    });
+    CHECK(refused == std::set<std::string>{"agent_actions.set_log_level", "chargen.chargen_stop",
+                                           "tags.delete", "tags.set"});
+}
+
+TEST_CASE("policy evaluator (four-eyes P2, CA-M1): a check that changes a device is refused while "
+          "enforcing, writes blocked with check_blocked_four_eyes and sends nothing",
+          "[pg][policy][evaluator][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "tags");
+    const auto check = define_real_pair(h, "tags", "set");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "tags", "set"}}));
+    yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    yuzu::MetricsRegistry metrics;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+    PolicyEvaluator ev(deps);
+
+    auto k = ev.evaluate_now(pid);
+    REQUIRE(k.has_value());
+    CHECK(k->execution_id.empty());
+    CHECK_FALSE(k->four_eyes_held);
+    REQUIRE(k->denial.has_value());
+    CHECK(to_string(k->denial->reason) == "check_blocked_four_eyes");
+    CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+    check_blocked(h, pid, "check", "check_blocked_four_eyes", "tags", "set");
+    CHECK(metrics
+              .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                       {{"automation", "policy_check"}, {"reason", "second_person_required"}})
+              .value() == 1.0);
+    CHECK(metrics
+              .counter("yuzu_server_policy_dispatch_denied_total",
+                       {{"reason", "check_blocked_four_eyes"}})
+              .value() == 1.0);
+
+    // Not enforcing: the same check is dispatched.
+    mode = yuzu::server::FourEyesMode::NotEnforcing;
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    CHECK(pair_was_dispatched(h, "tags.set"));
+}
+
+TEST_CASE("policy evaluator (four-eyes P2, CA-M1): an unreadable four-eyes state holds a check "
+          "that changes a device: nothing sent, nothing written, counted",
+          "[pg][policy][evaluator][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "tags");
+    const auto check = define_real_pair(h, "tags", "set");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "tags", "set"}}));
+    yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::NotEnforcing;
+    yuzu::MetricsRegistry metrics;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, pid);
+    const int calls_before = h.dispatch_calls;
+
+    mode = yuzu::server::FourEyesMode::StateUnknown;
+    h.fake_now += 20;
+    auto k = ev.evaluate_now(pid);
+    REQUIRE(k.has_value());
+    CHECK(k->four_eyes_held);
+    CHECK(k->execution_id.empty());
+    CHECK_FALSE(k->denial.has_value());
+    CHECK(h.dispatch_calls == calls_before);
+    CHECK(h.status_of(pid, "agentA") == "non_compliant"); // the last verdict stands
+    CHECK(h.status_of(pid, "agentB") == "non_compliant");
+    CHECK(metrics
+              .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                       {{"automation", "policy_check"}, {"reason", "four_eyes_state_unknown"}})
+              .value() == 1.0);
+    // A retried /evaluate asks at once: once the state reads, the check runs.
+    mode = yuzu::server::FourEyesMode::NotEnforcing;
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    CHECK(h.dispatch_calls == calls_before + 1);
+}
+
+TEST_CASE("policy evaluator (four-eyes P2, CA-M1, G8O-QE-2b): a scheduled check that changes a "
+          "device is refused or held by the leader tick as evaluate_now refuses or holds it",
+          "[pg][policy][evaluator][four_eyes]") {
+    for (const bool unknown : {false, true}) {
+        INFO((unknown ? "state unknown" : "enforcing"));
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        Harness h(pool);
+        h.capability_registry = &full_registry();
+        can_non_compliant(h, "tags");
+        const auto check = define_real_pair(h, "tags", "set");
+        const auto pid = author_snapshot(h, check, snapshot_of({{check, "tags", "set"}}));
+        yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::NotEnforcing;
+        yuzu::MetricsRegistry metrics;
+        auto deps = h.deps();
+        deps.metrics = &metrics;
+        deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+        PolicyEvaluator ev(deps);
+        make_non_compliant(h, ev, pid); // dispatches once, which seeds the interval
+        const int calls_before = h.dispatch_calls;
+
+        mode = unknown ? yuzu::server::FourEyesMode::StateUnknown
+                       : yuzu::server::FourEyesMode::Enforcing;
+        h.fake_now += 4000; // the default interval (3600 s) has elapsed: the policy is due
+        ev.tick(/*dispatch_due_allowed=*/true);
+
+        CHECK(h.dispatch_calls == calls_before); // the due check sent nothing
+        const std::string reason = unknown ? "four_eyes_state_unknown" : "second_person_required";
+        CHECK(metrics
+                  .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                           {{"automation", "policy_check"}, {"reason", reason}})
+                  .value() == 1.0);
+        if (unknown) {
+            CHECK(h.status_of(pid, "agentA") == "non_compliant"); // the last verdict stands
+            CHECK(h.status_of(pid, "agentB") == "non_compliant");
+        } else {
+            check_blocked(h, pid, "check", "check_blocked_four_eyes", "tags", "set");
+        }
+    }
+}
+
+TEST_CASE("policy evaluator (four-eyes P2, CA-M1): a repointed or snapshotless check that changes "
+          "a device is refused under the snapshot reason, never the four-eyes one",
+          "[pg][policy][evaluator][four_eyes][snapshot]") {
+    for (const bool missing : {false, true}) {
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        Harness h(pool);
+        h.capability_registry = &full_registry();
+        INFO("snapshot " << (missing ? "missing" : "mismatched"));
+        const auto check = define_real_pair(h, "tags", "set");
+        // Mismatched: the check is tags.set today; the snapshot approved tags.delete for it.
+        const auto pid = missing
+                             ? author_legacy_no_snapshot(h, db.dsn(), check)
+                             : author_snapshot(h, check, snapshot_of({{check, "tags", "delete"}}));
+        const std::string want = missing ? "snapshot_missing" : "instruction_pair_mismatch";
+        const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+        yuzu::MetricsRegistry metrics;
+        auto deps = h.deps();
+        deps.metrics = &metrics;
+        deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+        PolicyEvaluator ev(deps);
+        auto k = ev.evaluate_now(pid);
+        REQUIRE(k.has_value());
+        REQUIRE(k->denial.has_value());
+        CHECK(to_string(k->denial->reason) == want);
+        CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+        check_blocked(h, pid, "check", want, "tags", "set");
+        CHECK(metrics
+                  .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                           {{"automation", "policy_check"}, {"reason", "second_person_required"}})
+                  .value() == 0.0);
+    }
+}
+
+TEST_CASE("policy evaluator (four-eyes P2, CA-M1): a post-fix check that changes a device is "
+          "refused while enforcing (blocked, phase verify), and held while the state is unknown",
+          "[pg][policy][evaluator][four_eyes]") {
+    for (const bool unknown : {false, true}) {
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        Harness h(pool);
+        h.capability_registry = &full_registry();
+        INFO("state " << (unknown ? "unknown" : "enforcing"));
+        can_non_compliant(h, "echo");
+        h.canned["agentA|tags"] = {1, "ok"};
+        const auto check = define_real_pair(h, "echo", "status");
+        const auto fix = define_real_pair(h, "tags", "set");
+        const auto verify = define_real_pair(h, "tags", "delete");
+        const auto pid = author_snapshot(
+            h, check,
+            snapshot_of({{check, "echo", "status"}, {fix, "tags", "set"}, {verify, "tags", "delete"}}),
+            fix, verify);
+        yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::NotEnforcing;
+        yuzu::MetricsRegistry metrics;
+        auto deps = h.deps();
+        deps.metrics = &metrics;
+        deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+        PolicyEvaluator ev(deps);
+        make_non_compliant(h, ev, pid);
+        auto rr = ev.remediate(pid, {"agentA"});
+        REQUIRE(rr.ok);
+        REQUIRE(pair_was_dispatched(h, "tags.set"));
+        const int calls_before_verify = h.dispatch_calls;
+
+        mode = unknown ? yuzu::server::FourEyesMode::StateUnknown
+                       : yuzu::server::FourEyesMode::Enforcing;
+        h.fake_now += 20;
+        ev.tick(false); // the fix matures; the post-fix check is asked about
+
+        CHECK(h.dispatch_calls == calls_before_verify);
+        CHECK_FALSE(pair_was_dispatched(h, "tags.delete"));
+        if (unknown) {
+            // Nothing written: the fix ran, so the device stays fixing until the stranded-fixing
+            // sweep returns it to unknown.
+            CHECK(h.status_of(pid, "agentA") == "fixing");
+            CHECK(metrics
+                      .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                               {{"automation", "policy_check"},
+                                {"reason", "four_eyes_state_unknown"}})
+                      .value() == 1.0);
+        } else {
+            REQUIRE(h.status_of(pid, "agentA") == "blocked");
+            const auto j = row_json(h, pid, "agentA");
+            CHECK(j["phase"] == "verify");
+            CHECK(j["reason"] == "check_blocked_four_eyes");
+            CHECK(j["plugin"] == "tags");
+            CHECK(j["action"] == "delete");
+            CHECK(metrics
+                      .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                               {{"automation", "policy_check"},
+                                {"reason", "second_person_required"}})
+                      .value() == 1.0);
+        }
+    }
+}
+
+TEST_CASE("policy remediate (four-eyes P2): a fix the dispatch seam refuses keeps its own reason "
+          "while four-eyes is enforcing",
+          "[pg][policy][evaluator][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    // power_health.set_power_plan: Destructive and gated, so G01 refuses it whatever four-eyes
+    // says.
+    const auto f =
+        author_fix_flow(h, "power_health", "set_power_plan", "power_health", "set_power_plan");
+    yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    int asked = 0;
+    auto deps = h.deps();
+    deps.four_eyes_refusal = [&](const std::string& p, const std::string& a) {
+        ++asked;
+        return yuzu::server::four_eyes_automation_refusal(full_registry(), p, a, mode);
+    };
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, f.pid);
+    asked = 0; // the read-only check was asked about (and admitted); count only the fix
+    PolicyEvaluator::RemediateCaller caller;
+    caller.visible = std::nullopt;
+    caller.authorize = [](const std::string&, const std::string&,
+                          const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        return std::nullopt;
+    };
+    const auto rr = ev.remediate(f.pid, {"agentA"}, caller);
+    CHECK_FALSE(rr.ok);
+    CHECK_FALSE(rr.four_eyes.has_value());
+    CHECK(asked == 0);
+    REQUIRE(rr.denial.has_value());
+    CHECK(to_string(rr.denial->reason) == "gated");
+    CHECK_FALSE(pair_was_dispatched(h, "power_health.set_power_plan"));
+    CHECK(row_json(h, f.pid, "agentA")["reason"] == "gated");
+}
+
+// ── Four-eyes P2 adversarial review (C1/K1): the authorised-pair snapshot outranks four-eyes ───
+TEST_CASE("policy remediate (four-eyes P2, C1): a repointed or snapshotless fix is refused under "
+          "the snapshot reason while enforcing or with the state unreadable, counted, with the "
+          "approved pair audited",
+          "[pg][policy][evaluator][four_eyes][snapshot]") {
+    using Mode = yuzu::server::FourEyesMode;
+    for (const auto& [mode, missing] :
+         {std::pair{Mode::Enforcing, false}, std::pair{Mode::Enforcing, true},
+          std::pair{Mode::StateUnknown, false}, std::pair{Mode::StateUnknown, true}}) {
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        Harness h(pool);
+        h.capability_registry = &full_registry();
+        AuditStore audit{pool};
+        REQUIRE(audit.is_open());
+        yuzu::MetricsRegistry metrics;
+        can_non_compliant(h, "echo");
+        INFO("snapshot " << (missing ? "missing" : "mismatched") << ", state "
+                           << (mode == yuzu::server::FourEyesMode::Enforcing ? "enforcing"
+                                                                             : "unreadable"));
+        // The fix is tags.set today; the snapshot approved tags.delete_tag for it.
+        const auto f = author_fix_flow(h, "tags", "set", "tags", "delete_tag");
+        auto deps = h.deps();
+        deps.metrics = &metrics;
+        deps.audit_store = &audit;
+        deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+        PolicyEvaluator ev(deps);
+        make_non_compliant(h, ev, f.pid);
+        if (missing) {
+            auto pol = h.ps.get_policy(f.pid);
+            REQUIRE(pol.has_value());
+            REQUIRE(pol->has_value());
+            exec_policy_sql(db.dsn(),
+                            "UPDATE policy_store.policy_fragments SET instruction_pairs = '' "
+                            "WHERE id = $1",
+                            {(*pol)->fragment_id});
+        }
+        PolicyEvaluator::RemediateCaller caller;
+        caller.visible = std::nullopt;
+        caller.authorize = [](const std::string&, const std::string&,
+                              const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+            return std::nullopt;
+        };
+
+        auto rr = ev.remediate(f.pid, {}, caller);
+        CHECK_FALSE(rr.ok);
+        CHECK_FALSE(rr.degraded); // the 409, never the retryable four-eyes 503
+        CHECK_FALSE(rr.four_eyes.has_value()); // the route answers its 409, not the four-eyes 403
+        REQUIRE(rr.denial.has_value());
+        const std::string reason = missing ? "snapshot_missing" : "instruction_pair_mismatch";
+        CHECK(to_string(rr.denial->reason) == reason);
+        CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+        check_blocked(h, f.pid, "fix", reason, "tags", "set");
+        CHECK(phase_count(metrics, missing ? kSnapshotMissingTotal : kPairMismatchTotal, "fix") ==
+              1);
+        CHECK(phase_count(metrics, missing ? kPairMismatchTotal : kSnapshotMissingTotal, "fix") ==
+              0);
+        CHECK(metrics
+                  .counter(
+                      std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                      {{"automation", "policy_remediation"}, {"reason", "second_person_required"}})
+                  .value() == 0.0);
+        CHECK(metrics
+                  .counter(
+                      std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                      {{"automation", "policy_remediation"}, {"reason", "four_eyes_state_unknown"}})
+                  .value() == 0.0);
+        const auto rows = audit_rows(audit, "policy.dispatch");
+        bool found = false;
+        for (const auto& row : rows) {
+            if (row.detail.find("reason=" + reason) == std::string::npos)
+                continue;
+            found = true;
+            CHECK(row.detail.find("phase=fix") != std::string::npos);
+            CHECK(row.detail.find("fragment=") != std::string::npos);
+            if (!missing) {
+                CHECK(row.detail.find("approved_plugin=tags") != std::string::npos);
+                CHECK(row.detail.find("approved_action=delete_tag") != std::string::npos);
+            }
+        }
+        CHECK(found);
+    }
+}
+
+TEST_CASE("policy remediate (four-eyes P2): an operator caller with no authoriser wired fails "
+          "closed before any status is written",
+          "[pg][policy][evaluator][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    const yuzu::server::FourEyesMode mode = yuzu::server::FourEyesMode::Enforcing;
+    auto deps = h.deps();
+    deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, f.pid);
+    PolicyEvaluator::RemediateCaller caller;
+    caller.visible = std::nullopt; // authorize left empty: an operator route that forgot to wire it
+
+    const auto rr = ev.remediate(f.pid, {"agentA"}, caller);
+    CHECK_FALSE(rr.ok);
+    CHECK_FALSE(rr.four_eyes.has_value());
+    REQUIRE(rr.caller_refusal.has_value());
+    CHECK(rr.caller_refusal->status == 503);
+    CHECK_FALSE(rr.caller_refusal->retryable);
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant");
+    CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+}
+
+TEST_CASE("policy remediate (four-eyes P2, Gate 8): a repointed fix is counted even when the "
+          "operator is refused or the four-eyes state is unknown",
+          "[pg][policy][evaluator][four_eyes][snapshot]") {
+    for (const bool state_unknown : {false, true}) {
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        Harness h(pool);
+        h.capability_registry = &full_registry();
+        yuzu::MetricsRegistry metrics;
+        can_non_compliant(h, "echo");
+        INFO((state_unknown ? "state unknown" : "operator refused"));
+        const auto f = author_fix_flow(h, "tags", "set", "tags", "delete_tag");
+        const yuzu::server::FourEyesMode mode = state_unknown
+                                                    ? yuzu::server::FourEyesMode::StateUnknown
+                                                    : yuzu::server::FourEyesMode::Enforcing;
+        auto deps = h.deps();
+        deps.metrics = &metrics;
+        deps.four_eyes_refusal = four_eyes_seam_pe(mode);
+        PolicyEvaluator ev(deps);
+        make_non_compliant(h, ev, f.pid);
+        PolicyEvaluator::RemediateCaller caller;
+        caller.visible = std::nullopt;
+        caller.authorize = [](const std::string&, const std::string&,
+                              const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+            return PolicyEvaluator::CallerRefusal{403, "forbidden"};
+        };
+
+        const auto rr = ev.remediate(f.pid, {"agentA"}, caller);
+        CHECK_FALSE(rr.ok);
+        // The operator's own refusal wins over an unreadable state too (PR #10923 review).
+        CHECK_FALSE(rr.degraded);
+        REQUIRE(rr.caller_refusal.has_value());
+        CHECK(rr.caller_refusal->status == 403);
+        CHECK(phase_count(metrics, kPairMismatchTotal, "fix") == 1);
+        CHECK(phase_count(metrics, kSnapshotMissingTotal, "fix") == 0);
+        CHECK(h.status_of(f.pid, "agentA") == "non_compliant"); // nothing written on either exit
+        CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+    }
+}
+
+TEST_CASE("policy remediate (four-eyes P2, Gate 8): an operator caller with no authoriser wired "
+          "fails closed, not retryable, on the dispatch path too",
+          "[pg][policy][evaluator][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    PolicyEvaluator ev(h.deps()); // no four_eyes_refusal: the request reaches dispatch_instruction
+    make_non_compliant(h, ev, f.pid);
+    PolicyEvaluator::RemediateCaller caller;
+    caller.visible = std::nullopt; // authorize left empty
+
+    const auto rr = ev.remediate(f.pid, {"agentA"}, caller);
+    CHECK_FALSE(rr.ok);
+    REQUIRE(rr.caller_refusal.has_value());
+    CHECK(rr.caller_refusal->status == 503);
+    CHECK_FALSE(rr.caller_refusal->retryable);
+    CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+}

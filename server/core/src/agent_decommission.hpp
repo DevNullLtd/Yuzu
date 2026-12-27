@@ -85,6 +85,7 @@ class AppUsageStore;
 class CertificateInventoryStore;
 class OfflineEndpointStore;
 class GuaranteedStateStore;
+class ProtectionStore;
 class ManagementGroupStore;
 
 /// Per-store outcome of one decommission fan-out.
@@ -181,6 +182,9 @@ struct AgentDecommissionStores {
     CertificateInventoryStore* certificate_inventory{nullptr}; ///< PG certificate_inventory_store (erase only)
     /// PG guardian_agent_order row + guardian_agent_rule_status census rows + pending-evidence retire (#5675)
     GuaranteedStateStore* guaranteed_state{nullptr};
+    /// PG protection_store: the agent's endpoint protection and disk encryption record (all five
+    /// tables, one transaction). Registered before `management_group_memberships`.
+    ProtectionStore* protection{nullptr};
     /// PG management_group_members rows for the agent: every group, static and dynamic, root included
     /// (#6352). Registered LAST. `Deleted` means the membership rows are gone, nothing more: the
     /// enrolment row, the groups, their role assignments and the agent's tags are not touched.
