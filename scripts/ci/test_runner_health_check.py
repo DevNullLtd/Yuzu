@@ -537,6 +537,38 @@ class WorkflowWiringTests(unittest.TestCase):
                 # The guard and flake-retry share one list, so neither can drift.
                 self.assertEqual(2, step.count('"${suites[@]}"'))
 
+    def test_linux_suite_cover_guard_matches_the_selections(self) -> None:
+        """The Linux guard step repeats what the test step selects, by suite and by name.
+        If they differ the guard vouches for entries that never run."""
+        linux = self.strip_comments(self.job("ci.yml", "linux"))
+        steps = re.split(r"(?m)^      - ", linux)
+        guards = [i for i, s in enumerate(steps) if "scripts/ci/assert-suite-cover.py" in s]
+        self.assertEqual(1, len(guards))
+        guard, test_step = steps[guards[0]], steps[guards[0] + 1]
+        self.assertTrue(test_step.startswith("name: Test (non-pg + pg halves, concurrent)\n"))
+        runs = [line for line in test_step.splitlines() if "flake-retry.py" in line]
+        self.assertEqual(4, len(runs))
+        suites = {s for r in runs for s in re.findall(r"--suite (\S+)", r)}
+        names = {n for r in runs for n in re.findall(r'"([^"]*)"', r) if "$" not in n}
+        self.assertEqual(suites, set(re.findall(r"--suite (\S+)", guard)))
+        self.assertEqual(names, set(re.findall(r'--test "([^"]+)"', guard)))
+        self.assertGreater(len(names), 5)
+
+    def test_every_test_leg_records_history(self) -> None:
+        """Each leg starts telemetry before its tests and finishes it whatever happens, under
+        one job name, so its cases and entries reach that runner's database."""
+        for job in ("linux", "windows", "macos"):
+            with self.subTest(job=job):
+                body = self.job("ci.yml", job)
+                start, finish = (body.index(f"ci-telemetry.py {c}") for c in ("start", "finish"))
+                self.assertLess(start, body.index("scripts/ci/flake-retry.py --builddir"))
+                self.assertLess(body.index("scripts/ci/flake-retry.py --builddir"), finish)
+                step = body[body.rindex("      - name:", 0, finish):finish]
+                self.assertIn("if: always()", step)
+                labels = re.findall(r'--job-name "([^"]+)"', body)
+                self.assertEqual(2, len(labels))
+                self.assertEqual(labels[0], labels[1])
+
     @staticmethod
     def strip_comments(body: str) -> str:
         """`body` without the lines whose first non-space character is `#`

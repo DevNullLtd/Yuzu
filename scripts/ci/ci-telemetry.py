@@ -20,6 +20,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TEST_DB = HERE.parent / "test" / "test_db.py"
+CASE_HISTORY = HERE.parent / "test" / "ci_case_history.py"
 SAFE_RUNNER = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -108,6 +109,19 @@ def export_windows_temp(env: dict[str, str]) -> None:
         append_github_env(env, name, value)
 
 
+def export_case_log_dir(env: dict[str, str]) -> None:
+    """Have this job's tests log each case (tests/unit/test_case_log_listener.cpp). Below
+    RUNNER_TEMP, which the runner empties per job, so no earlier job's files are imported."""
+    runner_temp = env.get("RUNNER_TEMP")
+    if not runner_temp:
+        return
+    path = Path(runner_temp) / (
+        f"yuzu-test-cases-{env.get('GITHUB_RUN_ID', '0')}-{env.get('GITHUB_RUN_ATTEMPT', '1')}")
+    path.mkdir(parents=True, exist_ok=True)
+    env["YUZU_TEST_CASE_LOG_DIR"] = str(path)
+    append_github_env(env, "YUZU_TEST_CASE_LOG_DIR", str(path))
+
+
 def run_db(env: dict[str, str], *args: str) -> int:
     proc = subprocess.run([sys.executable, str(TEST_DB), *args], env=env, check=False)
     return proc.returncode
@@ -168,6 +182,7 @@ def start(args: argparse.Namespace, env: dict[str, str]) -> int:
     append_github_env(env, "YUZU_TEST_DB", str(db))
     append_github_env(env, "YUZU_CI_JOB_STARTED_AT", str(started))
     export_windows_temp(env)
+    export_case_log_dir(env)
     if run_db(env, "init") != 0:
         warning("database initialization failed; telemetry was skipped")
         return 0
@@ -235,6 +250,22 @@ def finish(args: argparse.Namespace, env: dict[str, str]) -> int:
             )
             if rc != 0:
                 warning("suite/flake import failed; the CI job result is unaffected")
+        case_logs = env.get("YUZU_TEST_CASE_LOG_DIR")
+        if case_logs:
+            proc = subprocess.run(
+                [
+                    sys.executable, str(CASE_HISTORY), "import",
+                    "--workflow", meta["workflow"],
+                    "--run-id", meta["run_id"],
+                    "--run-attempt", meta["run_attempt"],
+                    "--job-name", meta["job_name"],
+                    "--builddir", args.builddir,
+                    "--log-dir", case_logs,
+                ],
+                env=env, check=False,
+            )
+            if proc.returncode != 0:
+                warning("test case import failed; the CI job result is unaffected")
     print(f"ci-telemetry: finalized {meta['job_name']} as {args.conclusion}")
     return 0
 

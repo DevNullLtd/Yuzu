@@ -116,7 +116,7 @@ from gateway_eunit_shards import (  # noqa: E402
 # through it (also pinned there); a non-zero code passes through unchanged,
 # which is how the usage errors below exit 2.
 from gateway_test_summary import require_tests_executed as _require_tests_executed  # noqa: E402
-from gateway_test_artifacts import ct_failure_details, fresh_report_dir  # noqa: E402
+from gateway_test_artifacts import ct_failure_details, fresh_report_dir, write_case_log  # noqa: E402
 
 gateway_dir = sys.argv[1]
 suite = sys.argv[2]  # "eunit", "ct", "xref" or "dialyzer"
@@ -531,6 +531,10 @@ if suite == "ct" and returncode != 0:
         print("\n[test_gateway.py] ct: full log of each failed case, ct:log included:\n"
               + _details, flush=True)
 if _report_dir is not None:
+    try:
+        write_case_log(_report_dir, suite, f"gateway {label}")
+    except Exception as exc:  # noqa: BLE001 - history never replaces the verdict
+        print(f"[test_gateway.py] {label}: case results not recorded: {exc}", file=sys.stderr)
     print(f"[test_gateway.py] {label}: native reports: {_report_dir}", flush=True)
 sys.exit(_require_tests_executed(output, label, returncode, log_dir=_log_dir,
                                  harness_tests=SHARD_HARNESS_TESTS if shard else 0))

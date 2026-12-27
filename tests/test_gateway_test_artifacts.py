@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,6 +48,49 @@ class CtDetails(unittest.TestCase):
             again = gta.fresh_report_dir(d, "eunit shard 1/3")
             self.assertEqual((first, []), (again, list(again.iterdir())))
             self.assertTrue((Path(d) / "keep").exists())
+
+
+class CaseLog(unittest.TestCase):
+    """The file must be readable by the importer, so these go through its parser."""
+
+    def write(self, suite, entry, files):
+        sys.path.insert(0, str(ROOT / "scripts" / "test"))
+        import ci_case_history as cch
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_") as d:
+            report, out = Path(d, "report"), Path(d, "out")
+            out.mkdir()
+            for name, text in files.items():
+                path = report / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            with unittest.mock.patch.dict(os.environ, {"YUZU_TEST_CASE_LOG_DIR": str(out)}):
+                gta.write_case_log(report, suite, entry)
+            (made,) = out.iterdir()
+            return cch.parse_log(made.read_text(encoding="utf-8"))
+
+    def test_eunit(self):
+        got = self.write("eunit", "gateway eunit shard 1/3", {
+            "TEST-m.xml": '<testsuite><testcase time="0.250" name="m:53 -limits_test_/0-fun-18- (a\n  b)"/>'
+                          '<testcase time="0.000" name="m:0 plain_test"><failure>x</failure></testcase>'
+                          '<testcase name="m:0 s_test"><skipped/></testcase></testsuite>',
+            "TEST-cut.xml": "<testsuite><testc"})
+        self.assertEqual(got, ("gateway_eunit", (), "gateway eunit shard 1/3", [
+            ("m limits_test_ (a b)", "success", 250), ("m plain_test", "failure", 0), ("m s_test", "skipped", 0)]))
+
+    def test_common_test(self):
+        def case(name, result):
+            return f"=case          {name}\n=result        {result}\n=elapsed       0.500000s\n"
+        got = self.write("ct", "gateway ct", {"ct_run.x/t.logs/run.1/suite.log":
+            case("a_SUITE:init_per_suite", "ok") + case("a_SUITE:good", "ok") + case("a_SUITE:bad", "failed: {x}")
+            + case("a_SUITE:off", "skipped: why") + case("a_SUITE:end_per_suite", "failed: y")})
+        self.assertEqual(got[2:], ("gateway ct", [
+            ("a_SUITE:good", "success", 500), ("a_SUITE:bad", "failure", 500), ("a_SUITE:off", "skipped", 500),
+            ("a_SUITE:end_per_suite", "failure", 500)]))
+
+    def test_nothing_is_written_unless_asked(self):
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("YUZU_TEST_CASE_LOG_DIR", None)
+            gta.write_case_log("/nonexistent", "eunit", "x")
 
 
 class AnalysisVerdict(unittest.TestCase):

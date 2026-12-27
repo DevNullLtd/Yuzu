@@ -4659,13 +4659,39 @@ Wee Tam stores it at
 deliberately per-agent rather than per-host: telemetry must not introduce a
 shared SQLite writer lock between the four jobs whose contention it measures.
 
-The Linux and Windows jobs in `ci.yml` call `scripts/ci/ci-telemetry.py` near
+BigMags stores it below the tool cache both its agents share, at
+`/opt/ci/tool_cache/yuzu-test-runs/<runner name>/test-runs.db`.
+
+The Linux, Windows and macOS jobs in `ci.yml` call `scripts/ci/ci-telemetry.py` near
 job start and from an `always()` finalizer. Schema v4 retains the v3 GitHub run attempt,
 job/platform/runner, commit/branch/event, conclusion and wall time, ccache ratio,
 each Meson test entry's result/duration/timeout, and any listed flake recovered
 by `flake-retry`. A cancelled job normally finalizes as `cancelled`; a hard kill
 that prevents post-steps intentionally leaves an `in_progress` row, which is
 itself evidence of runner/job termination rather than a fabricated result.
+
+**Case history.** A Meson entry's row cannot show a case that moved to another shard, was
+renamed or stopped running, so the finalizer also imports every case
+(`scripts/test/ci_case_history.py`). `ci-telemetry.py start` exports
+`YUZU_TEST_CASE_LOG_DIR` (below `runner.temp`), and each test process writes its cases there:
+Catch2 through `tests/unit/test_case_log_listener.cpp`, which `tests/meson.build` links into
+every Catch2 binary, EUnit and Common Test through `scripts/gateway_test_artifacts.py`. A case
+whose process was killed is recorded as `incomplete`. A full Linux job runs tens of thousands
+of cases, so each (job name, entry, case) has one running row, and only a failed or incomplete
+case also gets a row per job. The tables are additive and do not raise the schema version: jobs
+from older branches share the database and refuse a newer one.
+
+**Renaming or removing a test.** Add the old name to `tests/test-renames.json`: `entries` or
+`cases` for a rename, `retired_entries` with a reason for a removal. `ci-suite-stats` then keeps
+one series, and `ci-missing` does not report it. Moving a case to another shard needs no line.
+`ci-missing` lists what ran on dev/main before and no longer does; pass `--db` once per runner
+database, because each runner sees only its own jobs.
+
+**Selection check (Linux).** The Linux test step picks some server entries by name, so a new
+entry outside its suites was never run and nothing said so. The step before it runs
+`assert-suite-cover.py` and fails unless every registered entry is selected (`--suite`,
+`--test`) or excluded (`--exclude-suite`, `--exclude-test NAME=REASON`).
+`scripts/ci/test_runner_health_check.py` keeps its lists equal to the test step's.
 
 **Multi-invocation telemetry gap (Linux closed 2026-11-10; Windows closed by
 ADR-0035 ladder step 1), since the "Suite isolation" split above:** on Linux
@@ -4697,13 +4723,14 @@ Query a runner in place by setting `YUZU_TEST_DB` and using:
 bash scripts/test/test-db-query.sh ci-stats --since 30d
 bash scripts/test/test-db-query.sh ci-suite-stats --since 30d
 bash scripts/test/test-db-query.sh ci-flakes --since 30d
+bash scripts/test/test-db-query.sh ci-missing --since 3d
+bash scripts/test/test-db-query.sh ci-case-failures --since 7d
 ```
 
 macOS now runs on the self-hosted **BigMags** pool ([`deploy/macos/`](../deploy/macos/README.md)):
 ccache persists in the runner user's HOME and the vcpkg binary cache in
-`runner.tool_cache`, like Big Tam/Wee Tam. Per-agent `test-runs.db` telemetry is
-NOT yet wired into the `macos` job (Phase 4 to-do), so the DB queries above have
-no macOS data yet. `release.yml` build-macos is now self-hosted on BigMags too (unsigned —
+`runner.tool_cache`, like Big Tam/Wee Tam. The `macos` job records
+per-agent `test-runs.db` telemetry as the other two do; its history starts with that wiring. `release.yml` build-macos is now self-hosted on BigMags too (unsigned —
 signing/notarization deferred to Phase B). Only the `pre-release.yml`
 `install-macos` smoke test stays GitHub-hosted (`macos-14`, ephemeral).
 

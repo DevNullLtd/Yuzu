@@ -119,8 +119,42 @@ def test_extra_suite_selected_but_unused_is_fine(failures):
     pass
 
 
+def test_by_name_selection(failures):
+    # The Linux leg's shape: some suites, some entries by name, some excluded by name.
+    tests = [
+        _entry("agent unit tests", ["agent"]),
+        _entry("server shard A", ["server"]),
+        _entry("canary", ["server"]),
+    ]
+    ok, msgs, stats = _mod.compute_coverage(tests, {"agent"}, set(), {"server shard A"}, {"canary"})
+    check(ok and not msgs, "by name: selected and excluded names count", failures)
+    check(stats == {"selected": 2, "excluded": 1, "total": 3}, "by name: stats correct", failures)
+    ok, msgs, _ = _mod.compute_coverage(tests, {"agent"}, set(), {"server shard A"})
+    check(not ok and any("canary" in m for m in msgs), "by name: an unlisted entry is named", failures)
+    ok, msgs, _ = _mod.compute_coverage(tests, {"agent"}, set(), {"server shard A", "gone"}, {"canary", "old"})
+    check(not ok and any("'gone', 'old'" in m for m in msgs),
+          "by name: a name that is not registered fails", failures)
+    ok, _, _ = _mod.compute_coverage(tests, {"agent"}, set(), {"server shard A", "canary"}, {"canary"})
+    check(not ok, "by name: selected and excluded at once fails", failures)
+
+
+def test_an_exclusion_needs_a_reason(failures):
+    import contextlib
+    import io
+    for item in ("canary", "canary=", "=why"):
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                _mod.main(["--builddir", "x", "--suite", "a", "--exclude-test", item])
+            code = 0
+        except SystemExit as exc:
+            code = exc.code
+        check(code == 2, f"exclude-test {item!r}: refused", failures)
+
+
 def main():
     failures = []
+    test_by_name_selection(failures)
+    test_an_exclusion_needs_a_reason(failures)
     test_clean_coverage(failures)
     test_missing_entry_neither_selected_nor_excluded(failures)
     test_project_namespace_stripped(failures)

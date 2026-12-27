@@ -20,6 +20,8 @@
 #   bash scripts/test/test-db-query.sh ci-stats --since 14d
 #   bash scripts/test/test-db-query.sh ci-suite-stats --since 14d
 #   bash scripts/test/test-db-query.sh ci-flakes --since 30d
+#   bash scripts/test/test-db-query.sh ci-missing                # entries/cases that stopped running
+#   bash scripts/test/test-db-query.sh ci-case-failures --since 7d
 #   bash scripts/test/test-db-query.sh ci-ingest                 # backfill from gh
 #   bash scripts/test/test-db-query.sh ci-ingest --branch dev --limit 100
 
@@ -32,6 +34,12 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 case "${1:-}" in
   ci-stats|ci-suite-stats|ci-flakes|ci-ingest|ci-record|ci-import-junit)
     exec python3 "$HERE/test_db.py" "$@"
+    ;;
+  ci-missing)
+    shift; exec python3 "$HERE/ci_case_history.py" missing "$@"
+    ;;
+  ci-case-failures)
+    shift; exec python3 "$HERE/ci_case_history.py" failures "$@"
     ;;
 esac
 

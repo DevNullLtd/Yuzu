@@ -1276,9 +1276,13 @@ def cmd_ci_suite_stats(args: argparse.Namespace) -> int:
             """,
             params,
         ))
+    # A renamed entry keeps one series (tests/test-renames.json). Imported here because
+    # ci_case_history imports this module.
+    import ci_case_history
+    renames = ci_case_history.load_renames()
     grouped: dict[tuple[str, str], list[sqlite3.Row]] = {}
     for row in rows:
-        grouped.setdefault((row["platform"], row["suite_name"]), []).append(row)
+        grouped.setdefault((row["platform"], renames.entry(row["suite_name"])), []).append(row)
     if not grouped:
         print(f"(no CI suite timings since {args.since})")
         return 0

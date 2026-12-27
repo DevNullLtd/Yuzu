@@ -51,6 +51,12 @@ else
   catch2_nomain_dep = dependency('Catch2', modules: ['Catch2::Catch2'], method: 'cmake', required: true, include_type: 'system')
 endif
 
+# Every Catch2 binary carries the case-result listener (off unless YUZU_TEST_CASE_LOG_DIR is
+# set), so the CI history can follow a case across shards. See the file's header.
+_case_log_listener = files('unit/test_case_log_listener.cpp')
+catch2_dep = declare_dependency(dependencies: catch2_dep, sources: _case_log_listener)
+catch2_nomain_dep = declare_dependency(dependencies: catch2_nomain_dep, sources: _case_log_listener)
+
 # ── Test fixture: plugin with a reserved name (#453) ─────────────────────────
 # Built only when tests are enabled; test_plugin_loader.cpp scans against this
 # shared library to verify the reserved-name rejection path.
@@ -7811,6 +7817,8 @@ endif
 # ── Script tests that only a workflow step, or nothing, used to run ───────────
 test('gateway test artifacts', _python3_test,
   args: [files('test_gateway_test_artifacts.py')], suite: 'docs', timeout: 30)
+test('ci case history', _python3_test,
+  args: [files('test_ci_case_history.py')], suite: 'docs', timeout: 60)
 test('run hidden catch2', _python3_test,
   args: [files('test_run_hidden_catch2.py')], suite: 'docs', timeout: 30)
 _script_tests = {

@@ -1,6 +1,6 @@
 """Native reports of a Meson gateway test run, and the text Common Test hides.
 
-Used by scripts/test_gateway.py. Two jobs:
+Used by scripts/test_gateway.py. Three jobs:
 
   * `fresh_report_dir`: one directory per Meson entry under meson-logs/, so the
     Common Test HTML tree and the EUnit surefire XML of a run are kept locally
@@ -8,12 +8,16 @@ Used by scripts/test_gateway.py. Two jobs:
   * `ct_failure_details`: `ct:log` output goes only to Common Test's per-case
     HTML page, never to the console, so Meson's testlog.txt lacked it. For each
     failed case this returns that page as plain text.
+  * `write_case_log`: every EUnit and Common Test case, in the format CI's case
+    history imports (scripts/test/ci_case_history.py).
 
 Diagnostics only: nothing here may change a run's verdict.
 """
 import html
+import os
 import re
 import shutil
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 # Per case and per run, so one chatty case cannot bury the rest of testlog.txt.
@@ -77,3 +81,51 @@ def ct_failure_details(report_dir):
     if total > shown:
         out.append(f"---- {total - shown} more failed cases: open {report_dir}/index.html")
     return "\n".join(out)
+
+
+def _eunit_cases(report_dir):
+    for path in sorted(Path(report_dir).glob("TEST-*.xml")):
+        try:
+            root = ET.parse(path).getroot()
+        except ET.ParseError:
+            continue
+        for case in root.iter("testcase"):
+            # "mod:53 -limits_test_/0-fun-18- (text)": the line and the fun's number change
+            # with unrelated edits, so neither is part of the name.
+            name = re.sub(r"^(\w+):\d+ ", r"\1 ", " ".join(case.get("name", "").split()))
+            name = re.sub(r"-(\w+)/(\d+)-fun-\d+-", r"\1", name)
+            status = ("failure" if case.find("failure") is not None or case.find("error") is not None
+                      else "skipped" if case.find("skipped") is not None else "success")
+            yield name, status, float(case.get("time") or 0)
+
+
+def _ct_cases(report_dir):
+    for path in sorted(Path(report_dir).glob("ct_run.*/*.logs/run.*/suite.log")):
+        name = result = None
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            key, _, value = line.partition(" ")
+            value = value.strip()
+            if key == "=case":
+                name, result = value, None
+            elif key == "=result":
+                result = ("success" if value.startswith("ok") else "skipped" if "skipped" in value[:12]
+                          else "failure")
+            elif key == "=elapsed" and name and result:
+                # init_per_suite and friends are not cases, unless one is what went wrong.
+                if result != "success" or not re.search(r":(init|end)_per_\w+$", name):
+                    yield name, result, float(value.rstrip("s") or 0)
+                name = None
+
+
+def write_case_log(report_dir, suite, entry):
+    """Write this run's cases into $YUZU_TEST_CASE_LOG_DIR; a no-op when it is unset."""
+    out_dir = os.environ.get("YUZU_TEST_CASE_LOG_DIR")
+    if not out_dir or suite not in ("eunit", "ct"):
+        return
+    def esc(text):
+        return text.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+    lines = [f"#yuzu-cases\t1\tgateway_{suite}\t\t{esc(entry)}"]
+    for name, status, secs in (_eunit_cases if suite == "eunit" else _ct_cases)(report_dir):
+        lines.append(f"E\t{status}\t{round(secs * 1000)}\t{esc(name)}")
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", entry)
+    (Path(out_dir) / f"{slug}-{os.getpid()}.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
