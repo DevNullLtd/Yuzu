@@ -14,7 +14,9 @@
 ///     the caller may well BE a durable administrator, so the denial must name the TRANSPORT, not
 ///     claim missing authority (CC7.2 audit-evidence accuracy; A2, PR #4985 round 2).
 ///
-/// ONE copy of each. `rest_api_v1.cpp` (the A2/A1 routes, the Guardian policy-generation raise) and
+/// ONE copy of each. `rest_api_v1.cpp` (the A2/A1 routes, the Guardian policy-generation raise, and,
+/// for `deny_mcp_token_session` alone, the Guardian Baseline deploy and delete routes, which are
+/// gated by a plain permission rather than the predicate) and
 /// `hardware_routes.cpp` (the removals epoch bump) both call these; EXTEND them, never fork a
 /// per-file copy (the A2/A1 row of `.claude/routed-concerns-access-control.md`). A route calls all
 /// three, in this order, right after `auth_fn` and BEFORE the predicate. Each returns true (having

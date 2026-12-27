@@ -2434,6 +2434,23 @@ TEST_CASE(
         CHECK(h.audit[1].actor == "alice");
         CHECK(h.audit[1].detail == "session no longer valid");
     }
+    SECTION("an MCP tier or a service scope appears, deploy and delete") {
+        h.after_attempt = [&h] { h.session_mcp_tier = "supervised"; };
+        CHECK(h.deploy(id).status == 403);
+        CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[1].result == "denied");
+        CHECK(h.audit[1].detail == "session no longer valid");
+        h.audit.clear();
+        h.session_mcp_tier.clear();
+        h.after_attempt = [&h] { h.session_scope_service = "printers"; };
+        // The service-scope refusal runs before the first read on a fresh request, so the window
+        // is only reachable by a scope that appears after the attempted row.
+        CHECK(h.del(id).status == 403);
+        CHECK(h.baselines->get_baseline(id).has_value());
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[1].detail == "session no longer valid");
+    }
     SECTION("grant withdrawn, deploy") {
         h.after_attempt = [&h] {
             h.grant_perms = false;
