@@ -766,4 +766,12 @@ TEST_CASE("wifi: an iwlist sweep keeps rows, and says which way it was short", "
             return Run{"", iface == "wlan0" ? refused : timed_out};
         });
     is(later, YUZU_RESULT_STATUS_CONSTRAINED, "subprocess_runner:deadline");
+
+    // A scan that exited 0 past the runner's byte cap is not a whole answer.
+    SubprocessResult capped = exited;
+    capped.output_truncated = true;
+    const auto short_read = run("", capped);
+    CHECK(short_read.note_row() ==
+          "wifi|info|Wi-Fi scan incomplete; a scan's output was cut short|0|0|none");
+    is(short_read, YUZU_RESULT_STATUS_CONSTRAINED, "wifi:iwlist_output_truncated");
 }

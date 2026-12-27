@@ -776,6 +776,7 @@ struct IwlistSweep {
     std::size_t answered = 0;       // interfaces whose run answered (wifi_tool_answered)
     std::optional<ResultT> failure; // the run whose cause is reported, see failure_status()
     bool budget_spent = false;      // an interface was not started at all
+    bool cut_short = false;         // an answering run hit the runner's output byte cap
 
     // The row that keeps a short or empty sweep from reading as a complete one; empty when the
     // blobs are the whole answer.
@@ -788,17 +789,24 @@ struct IwlistSweep {
                    "unreachable; nmcli and iwlist both failed)|0|0|none";
         if (failure)
             return "wifi|info|Wi-Fi scan incomplete; some interfaces did not answer|0|0|none";
+        if (cut_short)
+            return "wifi|info|Wi-Fi scan incomplete; a scan's output was cut short|0|0|none";
         if (blobs.empty())
             return "wifi|info|Wi-Fi scan completed on every discovered interface; no networks "
                    "visible|0|0|none";
         return {};
     }
 
-    // The typed status for a run that did not answer; empty when every started run answered (a
+    // The typed status for a run that did not answer or was cut short; empty otherwise (a
     // spent budget is the caller's). A scan that kept an interface's answer is never UNAVAILABLE.
     std::optional<yuzu::agent::RunnerFailureStatus> failure_status() const {
-        if (!failure)
-            return std::nullopt;
+        if (!failure) {
+            if (!cut_short)
+                return std::nullopt;
+            return yuzu::agent::RunnerFailureStatus{YUZU_RESULT_STATUS_CONSTRAINED,
+                                                    YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                                    "wifi:iwlist_output_truncated"};
+        }
         auto status = yuzu::agent::classify_runner_failure(*failure).value_or(
             yuzu::agent::RunnerFailureStatus{YUZU_RESULT_STATUS_UNAVAILABLE,
                                              YUZU_RESULT_COMPLETENESS_PARTIAL,
@@ -822,8 +830,10 @@ auto sweep_iwlist(const std::vector<std::string>& ifaces, NextDeadline&& next_de
             break;
         }
         auto run = run_scan(iface, *deadline);
-        if (wifi_tool_answered(run.res).answered)
+        if (wifi_tool_answered(run.res).answered) {
             ++sweep.answered;
+            sweep.cut_short |= run.res.output_truncated;
+        }
         // The first failure, unless it is a bare nonzero exit and a later one names a cause.
         else if (!sweep.failure ||
                  (!yuzu::agent::classify_runner_failure(*sweep.failure) &&
