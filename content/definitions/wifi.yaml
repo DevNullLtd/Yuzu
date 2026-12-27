@@ -139,7 +139,7 @@ spec:
       - name: ssid
         type: string
         description: >-
-          The connected network's SSID; sentinel none/unknown when disconnected or undetermined; <ssid-withheld> on macOS when Location Services blocks the read on an otherwise-live association; <hex:...> on Windows and the Linux D-Bus leg for an SSID that is not printable UTF-8. Values: SSID text, none, unknown, <ssid-withheld>, or <hex:...>.
+          The connected network's SSID; sentinel none/unknown when disconnected or undetermined; <ssid-withheld> on macOS when Location Services blocks the read on an otherwise-live association; <hex:...> on Windows and the Linux D-Bus leg for an SSID that is not printable UTF-8. Values: SSID text, none, unknown, <hidden> (empty SSID), <ssid-withheld>, or <hex:...>.
         example: "none"
         platforms: [windows, linux, darwin]
       - name: signal

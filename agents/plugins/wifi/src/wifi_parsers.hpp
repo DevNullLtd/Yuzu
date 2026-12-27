@@ -41,7 +41,8 @@
 #include <type_traits>
 #include <vector>
 
-#include <yuzu/string_utils.hpp> // yuzu::util::safe_output_field (plg-H1)
+#include <yuzu/agent/runner_status.hpp> // classify_runner_failure
+#include <yuzu/string_utils.hpp>        // yuzu::util::safe_output_field (plg-H1)
 
 namespace yuzu::wifi {
 
@@ -773,7 +774,7 @@ template <typename ResultT>
 struct IwlistSweep {
     std::vector<std::string> blobs; // filtered scan text, one per interface that printed some
     std::size_t answered = 0;       // interfaces whose run answered (wifi_tool_answered)
-    std::optional<ResultT> failure; // the first run that did not answer
+    std::optional<ResultT> failure; // the run whose cause is reported, see failure_status()
     bool budget_spent = false;      // an interface was not started at all
 
     // The row that keeps a short or empty sweep from reading as a complete one; empty when the
@@ -792,6 +793,20 @@ struct IwlistSweep {
                    "visible|0|0|none";
         return {};
     }
+
+    // The typed status for a run that did not answer; empty when every started run answered (a
+    // spent budget is the caller's). A scan that kept an interface's answer is never UNAVAILABLE.
+    std::optional<yuzu::agent::RunnerFailureStatus> failure_status() const {
+        if (!failure)
+            return std::nullopt;
+        auto status = yuzu::agent::classify_runner_failure(*failure).value_or(
+            yuzu::agent::RunnerFailureStatus{YUZU_RESULT_STATUS_UNAVAILABLE,
+                                             YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                             "wifi:iwlist_scan_failed"});
+        if (answered > 0 && status.status == YUZU_RESULT_STATUS_UNAVAILABLE)
+            status.status = YUZU_RESULT_STATUS_CONSTRAINED;
+        return status;
+    }
 };
 
 // `next_deadline()` is the action clock; `run_scan(iface, deadline)` answers {output, res}.
@@ -809,7 +824,10 @@ auto sweep_iwlist(const std::vector<std::string>& ifaces, NextDeadline&& next_de
         auto run = run_scan(iface, *deadline);
         if (wifi_tool_answered(run.res).answered)
             ++sweep.answered;
-        else if (!sweep.failure)
+        // The first failure, unless it is a bare nonzero exit and a later one names a cause.
+        else if (!sweep.failure ||
+                 (!yuzu::agent::classify_runner_failure(*sweep.failure) &&
+                  yuzu::agent::classify_runner_failure(run.res)))
             sweep.failure = run.res;
         if (auto text = filter_iwlist_scan_lines(run.output); !text.empty())
             sweep.blobs.push_back(std::move(text));

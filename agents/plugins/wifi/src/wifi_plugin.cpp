@@ -782,10 +782,8 @@ int do_list_networks(yuzu::CommandContext& ctx) {
         // whatever the others said.
         if (sweep.budget_spent) {
             declare_budget_spent(ctx);
-        } else if (sweep.failure && !yuzu::agent::forward_runner_failure(ctx, *sweep.failure)) {
-            ctx.set_result_status(sweep.answered == 0 ? YUZU_RESULT_STATUS_UNAVAILABLE
-                                                      : YUZU_RESULT_STATUS_CONSTRAINED,
-                                  YUZU_RESULT_COMPLETENESS_PARTIAL, "wifi:iwlist_scan_failed");
+        } else if (const auto status = sweep.failure_status()) {
+            ctx.set_result_status(status->status, status->completeness, status->provenance);
         }
         if (const auto note = sweep.note_row(); !note.empty())
             ctx.write_output(std::string{note});

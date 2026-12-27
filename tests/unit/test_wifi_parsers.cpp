@@ -681,6 +681,10 @@ TEST_CASE("wifi: an iwlist scan that times out after an empty answer is never a 
     CHECK_FALSE(sweep.budget_spent);
     REQUIRE(sweep.failure.has_value());
     CHECK(sweep.failure->termination_reason == yuzu::agent::TerminationReason::deadline);
+    const auto status = sweep.failure_status();
+    REQUIRE(status.has_value());
+    CHECK(status->status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(std::string_view{status->provenance} == "subprocess_runner:deadline");
     CHECK(sweep.note_row() ==
           "wifi|info|Wi-Fi scan incomplete; some interfaces did not answer|0|0|none");
 }
@@ -724,11 +728,42 @@ TEST_CASE("wifi: an iwlist sweep keeps rows, and says which way it was short", "
         two, unbounded,
         [&](const std::string&, std::chrono::milliseconds) { return Run{"", refused}; });
     CHECK(none.answered == 0);
-    CHECK(none.note_row().starts_with("wifi|error|Wi-Fi scan failed on every"));
+    CHECK(none.note_row() ==
+          "wifi|error|Wi-Fi scan failed on every discovered interface (NetworkManager "
+          "unreachable; nmcli and iwlist both failed)|0|0|none");
 
     const auto cut = yuzu::wifi::sweep_iwlist(
         two, [] { return std::optional<std::chrono::milliseconds>{}; },
         [&](const std::string&, std::chrono::milliseconds) { return Run{"", exited}; });
     CHECK(cut.budget_spent);
-    CHECK(cut.note_row().find("some interfaces were not scanned") != std::string_view::npos);
+    CHECK(cut.note_row() ==
+          "wifi|info|Wi-Fi scan stopped at the action time budget; some interfaces were "
+          "not scanned|0|0|none");
+    CHECK_FALSE(cut.failure_status().has_value());
+
+    // The typed status beside each of those rows.
+    CHECK_FALSE(empty.failure_status().has_value());
+    CHECK_FALSE(whole.failure_status().has_value());
+    const auto is = [](const auto& sweep, YuzuResultStatus status, std::string_view provenance) {
+        const auto s = sweep.failure_status();
+        REQUIRE(s.has_value());
+        CHECK(s->status == status);
+        CHECK(s->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+        CHECK(std::string_view{s->provenance} == provenance);
+    };
+    is(partial, YUZU_RESULT_STATUS_CONSTRAINED, "wifi:iwlist_scan_failed");
+    is(none, YUZU_RESULT_STATUS_UNAVAILABLE, "wifi:iwlist_scan_failed");
+
+    // A spawn error beside an answered interface keeps its cause and stays CONSTRAINED.
+    SubprocessResult unspawned; // spawn_error by default
+    is(run("", unspawned), YUZU_RESULT_STATUS_CONSTRAINED, "subprocess_runner:spawn_error");
+
+    // A nonzero exit does not hide a later run that names a cause.
+    SubprocessResult timed_out;
+    timed_out.termination_reason = yuzu::agent::TerminationReason::deadline;
+    const auto later = yuzu::wifi::sweep_iwlist(
+        two, unbounded, [&](const std::string& iface, std::chrono::milliseconds) {
+            return Run{"", iface == "wlan0" ? refused : timed_out};
+        });
+    is(later, YUZU_RESULT_STATUS_CONSTRAINED, "subprocess_runner:deadline");
 }
