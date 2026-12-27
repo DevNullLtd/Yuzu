@@ -618,17 +618,22 @@ TEST_CASE("matcher: search_dir 0.5.0 result rows are data rows; trailer, count a
 }
 
 TEST_CASE("matcher: partialWhenConstrained is bound from the definition only and marks only a "
-          "CONSTRAINED answer unresolved (#6478)",
+          "degraded answer unresolved (#6478)",
           "[result_set][matcher]") {
     nlohmann::json m{{"column", "path"}, {"op", "eq"}, {"value", "/tmp/absent"}};
     bind_declared_columns(m, kSearchDir050Schema, "files");
     CHECK(m["partial_when_constrained"] == true);
-    // Who matches is unchanged; only a CONSTRAINED (4) answer is unresolved. 0 is a row with no
-    // typed status (an agent older than the bounded walk, a legacy row), 1 OK, 2 and 3 the others.
+    // Who matches is unchanged; an UNAVAILABLE (2), PERMISSION_DENIED (3) or CONSTRAINED (4)
+    // answer is unresolved. 0 is a row with no typed status and 1 is OK.
     CHECK_FALSE(response_matches(m.dump(), kOk, "total_matches|0"));
+    CHECK(kPluginResultUnavailable == 2);
+    CHECK(kPluginResultPermissionDenied == 3);
     CHECK(kPluginResultConstrained == 4);
-    CHECK(constrained_answer_is_unresolved(m.dump(), 4));
-    for (int status : {0, 1, 2, 3, 5}) {
+    for (int status : {2, 3, 4}) {
+        CAPTURE(status);
+        CHECK(constrained_answer_is_unresolved(m.dump(), status));
+    }
+    for (int status : {0, 1, 5}) {
         CAPTURE(status);
         CHECK_FALSE(constrained_answer_is_unresolved(m.dump(), status));
     }
@@ -777,7 +782,7 @@ TEST_CASE("matcher: one parsed matcher answers every row as the one-shot predica
     // The table is not one-sided: each question is answered yes somewhere in it, and no elsewhere.
     CHECK(members == 49);
     CHECK(lacking == 12);
-    CHECK(unresolved == 1);
+    CHECK(unresolved == 3);
 }
 
 TEST_CASE("matcher: `in` matches a cell equal to a value_set entry byte for byte (#6478)",
@@ -1525,9 +1530,9 @@ TEST_CASE("matcher: a partial processes.detail answer with no matching process i
     CHECK(constrained_answer_is_unresolved(m.dump(), kPluginResultConstrained));
 }
 
-// device.wifi.connected opts in to partialWhenConstrained (tests/test_wifi_definition.py pins it on the
-// shipped definition), so a read that did not complete is not a clean non-member. A literal copy of
-// the column names.
+// device.wifi.connected opts in to partialWhenConstrained (tests/test_wifi_definition.py pins it
+// on the shipped definition), so a read that did not complete is not a clean non-member. A literal
+// copy of the column names.
 TEST_CASE("matcher: a partial wifi.connected answer with no matching channel is unresolved",
           "[result_set][matcher]") {
     nlohmann::json m{{"column", "channel"}, {"op", "eq"}, {"value", "36"}};
@@ -1543,9 +1548,11 @@ TEST_CASE("matcher: a partial wifi.connected answer with no matching channel is 
                            "connected|lab|80|WPA2-Personal|AA:BB:CC:DD:EE:FF|wlan0|36|-"));
 
     // A capped or abandoned read: no match, and unresolved under CONSTRAINED.
-    CHECK_FALSE(response_matches(
-        m.dump(), kOk, "connected|unknown|Wi-Fi connection state could not be determined|0|none|none|-|-"));
+    CHECK_FALSE(response_matches(m.dump(), kOk,
+                                 "connected|unknown|Wi-Fi connection state could not be "
+                                 "determined|0|none|none|-|-"));
     CHECK(constrained_answer_is_unresolved(m.dump(), kPluginResultConstrained));
+    CHECK(constrained_answer_is_unresolved(m.dump(), kPluginResultUnavailable));
 
     // A disconnected station carries no CONSTRAINED status: a clean non-match.
     CHECK_FALSE(response_matches(m.dump(), kOk, "connected|none|Not connected|0|none|none|-|-"));
