@@ -7443,6 +7443,37 @@ void make_unmapped_active_account(Fixture& f) {
     REQUIRE_FALSE(f.scim_store->get_by_username("ivo").has_value());
 }
 
+/// A ONE-SHOT fault on the `scim_store.scim_resources` read: the real table is renamed aside and a
+/// view of the old name reads it through a function that raises on exactly the `nth` read since
+/// `arm()` and answers every other read from the real rows (a SET-RETURNING function in a FROM
+/// clause runs once per query). A view is read-only, so a case using it must fail before any
+/// write to the table. RAII, like `SamlLinkNthReadFault`.
+class ScimResourcesNthReadFault : public yuzu::test::SqlFault {
+public:
+    ScimResourcesNthReadFault(yuzu::server::pg::PgPool& pool, int nth)
+        : SqlFault(pool,
+                   "DO $do$ BEGIN "
+                   "ALTER TABLE scim_store.scim_resources RENAME TO scim_resources_real; "
+                   "DROP SEQUENCE IF EXISTS public.yuzu_test_resources_read_seq; "
+                   "CREATE SEQUENCE public.yuzu_test_resources_read_seq; "
+                   "EXECUTE $f$CREATE FUNCTION public.yuzu_test_resources() "
+                   "RETURNS SETOF scim_store.scim_resources_real LANGUAGE plpgsql AS $b$ BEGIN "
+                   "IF nextval('public.yuzu_test_resources_read_seq') = " +
+                       std::to_string(nth) +
+                       " THEN RAISE EXCEPTION 'yuzu_test_resources_read'; END IF; "
+                       "RETURN QUERY SELECT * FROM scim_store.scim_resources_real; END $b$$f$; "
+                       "EXECUTE $f$CREATE VIEW scim_store.scim_resources AS "
+                       "SELECT * FROM public.yuzu_test_resources()$f$; "
+                       "END $do$",
+                   "DO $do$ BEGIN "
+                   "DROP VIEW IF EXISTS scim_store.scim_resources; "
+                   "DROP FUNCTION IF EXISTS public.yuzu_test_resources(); "
+                   "DROP SEQUENCE IF EXISTS public.yuzu_test_resources_read_seq; "
+                   "IF to_regclass('scim_store.scim_resources_real') IS NOT NULL THEN "
+                   "ALTER TABLE scim_store.scim_resources_real RENAME TO scim_resources; "
+                   "END IF; END $do$") {}
+};
+
 /// Step 2: the `auth.users.provisioning_source` column moved aside, so
 /// `AuthDB::get_provisioning_source` fails while `get_user` (role) still answers.
 class ProvisioningSourceFault : public yuzu::test::SqlFault {
@@ -7572,6 +7603,47 @@ TEST_CASE("ScimRoutes: a create answers a retryable 503 and changes nothing when
     CHECK(rows.back().detail == "store_unavailable: provenance check");
     CHECK(counter("provenance") == provenance_before + 1);
     CHECK(counter("role") == role_before);
+
+    const auto retry = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
+    REQUIRE(retry);
+    CHECK(retry->status == 409);
+    CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
+    CHECK(live_token_rows(f, "ivo") == 0);
+}
+
+TEST_CASE("ScimRoutes: a revive answers a retryable 503 and revokes nothing when the externalId "
+          "holder cannot be read",
+          "[pg][scim][routes][compensation][revive][store-error]") {
+    Fixture f;
+    make_unmapped_active_account(f);
+    const auto survivor = f.token_store->create_token("survivor", "ivo");
+    REQUIRE(survivor.has_value());
+    const auto resource_count = [&] {
+        return f.metrics.counter("yuzu_scim_guard_store_unavailable_total", {{"guard", "resource"}})
+            .value();
+    };
+    const double before = resource_count();
+    std::unique_ptr<httplib::Response> res;
+    {
+        // Read 1 is the live-mapping check, read 2 the externalId holder check.
+        ScimResourcesNthReadFault fault{f.auth_db.pool(), 2};
+        fault.arm();
+        res = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
+        fault.repair();
+    }
+    REQUIRE(res);
+    // Read as "no holder", the revive would revoke the credential and reactivate before a 409.
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "2");
+    CHECK(f.auth_mgr.get_user_role("ivo").has_value());
+    CHECK(live_token_rows(f, "ivo") == 1);
+    CHECK_FALSE(f.scim_store->get_by_username("ivo").has_value());
+    CHECK(audit_rows(f, "scim.user.compensation_failed", "ivo").empty());
+    const auto rows = audit_rows(f, "scim.user.provisioned", "ivo");
+    REQUIRE_FALSE(rows.empty());
+    CHECK(rows.back().result == "failure");
+    CHECK(rows.back().detail == "store_unavailable: lookup (externalId check (create, revive))");
+    CHECK(resource_count() == before + 1);
 
     const auto retry = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
     REQUIRE(retry);
