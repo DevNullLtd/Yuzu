@@ -1284,6 +1284,8 @@ struct McpTestServer {
     /// wire a real DeploymentRunStore, same idiom as above. Default nullptr keeps every
     /// pre-existing test on the "store unavailable" path.
     yuzu::server::DeploymentRunStore* deployment_run_store_for_test{nullptr};
+    /// Four-eyes P2: the seam get_deployment's read-time hold asks. Empty = never held.
+    yuzu::server::FourEyesRefusalFn four_eyes_refusal_for_test{};
     /// Network discovery read twin (list_discovered_devices) — optionally
     /// inject the read seam so the tool runs against fixtures, no Postgres.
     /// Empty keeps every other test on the "discovery store unavailable" path.
@@ -2042,6 +2044,8 @@ private:
         if (preflight_run_store_for_test)
             mcp.set_preflight_run_store(preflight_run_store_for_test);
         mcp.set_deployment_run_store(deployment_run_store_for_test);
+        if (four_eyes_refusal_for_test)
+            mcp.set_four_eyes_refusal_fn(four_eyes_refusal_for_test);
         if (discovered_devices_reader_for_test)
             mcp.set_discovered_devices_reader(discovered_devices_reader_for_test);
         if (software_sync_runner_for_test)
@@ -15182,7 +15186,7 @@ const McpLiveKindCase kMcpLiveKindCases[] = {
      "/rows/0/3", "93.184.216.34", "warning|nothing established", true},
     {"adapters", "network_config", "adapters", "adapter|eth0|aa:bb:cc:dd:ee:ff|1000|up|ethernet", "/rows/0/0",
      "eth0", "adapter|No adapters found|-|0|unknown|-", false},
-    {"wifi", "wifi", "connected", "connected|Home|-52|WPA2|AA:BB:CC:DD:EE:FF|Intel AX201", "/rows/0/0",
+    {"wifi", "wifi", "connected", "connected|Home|-52|WPA2|AA:BB:CC:DD:EE:FF|Intel AX201|36|-", "/rows/0/0",
      "Home", "connected|none|Not connected|0|none|none", true},
 };
 } // namespace
@@ -15437,7 +15441,7 @@ TEST_CASE("MCP get_device_live: every answer carries the plugin's typed result_s
         // C2: a Linux DNS cache that cannot be read, and a Wi-Fi state that could not be determined,
         // are 200 count 0 answers carrying `unavailable`, never a clean empty answer.
         {"dns_cache", "dns_cache|not_available|no systemd-resolved", 2, "unavailable"},
-        {"wifi", "connected|unknown|Wi-Fi connection state could not be determined (x)|0|none|none", 2,
+        {"wifi", "connected|unknown|Wi-Fi connection state could not be determined (x)|0|none|none|-|-", 2,
          "unavailable"},
         {"listening", "listen|tcp|0.0.0.0|22|1234", 1, "ok"},
     };
@@ -34037,6 +34041,62 @@ TEST_CASE("MCP execute_bundle threads the caller's principal_is_admin into Dispa
     CHECK(captured_admin);
 }
 
+TEST_CASE(
+    "MCP execute_bundle: while four-eyes is enforcing, a three-step bundle whose third step "
+    "changes a device is refused whole and sends nothing for steps one and two (four-eyes P2)",
+    "[pg][mcp][bundle][four_eyes]") {
+    using yuzu::server::FourEyesMode;
+    for (const auto mode : {FourEyesMode::Enforcing, FourEyesMode::NotEnforcing}) {
+        INFO("enforcing=" << (mode == FourEyesMode::Enforcing));
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        yuzu::server::ResponseStore store(pool);
+        REQUIRE(store.is_open());
+        int sent = 0;
+        McpTestServer ts;
+        ts.response_store_for_test = &store;
+        ts.caller_fn_for_test = [](const auth::Session& s) -> yuzu::server::DispatchCaller {
+            std::unordered_set<std::string> v{"agent-A"};
+            return yuzu::server::DispatchCaller{.principal = s.username,
+                                                .exec_visible = yuzu::server::authz::VisibleSet{v},
+                                                .principal_is_admin = true};
+        };
+        ts.authorize_dispatch_fn_for_test =
+            [mode](const yuzu::server::DispatchCaller& caller, std::string_view plugin,
+                   std::string_view action) -> std::expected<yuzu::server::CommandCapability,
+                                                             yuzu::server::detail::DispatchDenial> {
+            static const yuzu::server::CommandCapabilityRegistry registry{
+                YUZU_ALL_CAPABILITY_FRAGMENTS};
+            return yuzu::server::detail::classify_and_authorize_dispatch(
+                registry, caller, plugin, action,
+                [](std::string_view, std::string_view, yuzu::server::authz::Operation) {
+                    return true;
+                },
+                nullptr, mode);
+        };
+        ts.start_with_dispatch(
+            [&sent](const std::string&, const std::string&, const std::vector<std::string>&,
+                    const std::string&, const std::unordered_map<std::string, std::string>&,
+                    const std::string&,
+                    const yuzu::server::DispatchCaller&) -> yuzu::server::ConfinedDispatchOutcome {
+                ++sent;
+                return {.sent = 1, .command_id = "cmd-" + std::to_string(sent)};
+            });
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":61,"params":{"name":"execute_bundle","arguments":{"agent_id":"agent-A","steps":[)"
+            R"({"plugin":"os_info","action":"uptime"},{"plugin":"network_diag","action":"connections"},{"plugin":"content_dist","action":"stage"}]}}})");
+        REQUIRE(res);
+        if (mode == FourEyesMode::Enforcing) {
+            CHECK(res->body.find("second_person_required") != std::string::npos);
+            CHECK(res->body.find("bundle_id") == std::string::npos);
+            CHECK(sent == 0);
+        } else {
+            CHECK(res->body.find("bundle_id") != std::string::npos);
+            CHECK(sent == 3);
+        }
+    }
+}
+
 // ── #9162: execute_bundle holds a service-scoped token to its ITServiceOwner ceiling ────────────
 TEST_CASE("MCP execute_bundle: a service-scoped token clears the Execution:Execute ceiling and "
           "its steps carry service_scoped (#9162)",
@@ -45372,6 +45432,13 @@ TEST_CASE("MCP 2405: every served schema compiles and the gated set is fully cov
         {"resolve_outbound_request",
          nlohmann::json::parse(
              R"({"id":"0b0c4f60-1111-4222-8333-000000000001","action":"abandon","expected_attempt_no":1})")},
+        // PR 2.4: replay_outbound_request and preview_outbound_request are OutboundRequest:Write,
+        // gated the same way (the preview is read-only but is not on kApprovalExemptTools).
+        {"replay_outbound_request",
+         nlohmann::json::parse(
+             R"({"id":"0b0c4f60-1111-4222-8333-000000000001","expected_attempt_no":1,"preview_token":"0123456789abcdef0123456789abcdef"})")},
+        {"preview_outbound_request",
+         nlohmann::json::parse(R"({"id":"0b0c4f60-1111-4222-8333-000000000001"})")},
     };
 
     // Tether: the gated set derived from security rows + requires_approval()
@@ -57457,6 +57524,7 @@ namespace {
 struct SyncToolRig {
     int dispatches = 0;
     std::vector<std::string> dispatched;
+    std::string dispatched_source;
     std::int64_t wall = 1'700'000'000;
 
     std::shared_ptr<yuzu::server::software_sync::Runner> runner() {
@@ -57470,9 +57538,10 @@ struct SyncToolRig {
             return r;
         };
         e.dispatch = [this](const yuzu::server::auth::Session&, const std::vector<std::string>& ids,
-                            std::int64_t, const std::string&, const ss::RunTargets&) {
+                            std::int64_t, const std::string&, const ss::RunTargets& run) {
             ++dispatches;
             dispatched = ids;
+            dispatched_source = run.source;
             return ss::DispatchResult{ids.size(), "__sync__-mcp-test"};
         };
         e.caller_unfiltered = [](const yuzu::server::auth::Session&) { return true; };
@@ -57570,6 +57639,34 @@ TEST_CASE("MCP sync_hardware_software: a group or the fleet without confirm is i
     auto device = ts.call(std::string(kSyncCall) + R"({"scope":"host-01"}}})");
     REQUIRE(device);
     CHECK(nlohmann::json::parse(device->body).contains("result"));
+}
+
+TEST_CASE("MCP sync_hardware_software: source protection runs for one device and is refused for a fan-out",
+          "[mcp][integration][sync_fanout]") {
+    SyncToolRig rig;
+    McpTestServer ts;
+    ts.software_sync_runner_for_test = rig.runner();
+    ts.start("");
+
+    auto one = ts.call(std::string(kSyncCall) + R"({"scope":"d0","source":"protection"}}})");
+    REQUIRE(one);
+    auto body = nlohmann::json::parse(one->body);
+    REQUIRE(body.contains("result"));
+    CHECK(nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>())["source"] ==
+          "protection");
+    CHECK(rig.dispatches == 1);
+    CHECK(rig.dispatched_source == "protection");
+
+    for (const char* args : {R"({"scope":"__all__","confirm":true,"source":"protection"}}})",
+                             R"({"scope":"group:g","confirm":true,"source":"protection"}}})"}) {
+        INFO(args);
+        auto res = ts.call(std::string(kSyncCall) + args);
+        REQUIRE(res);
+        auto refused = nlohmann::json::parse(res->body);
+        REQUIRE(refused.contains("error"));
+        CHECK(refused["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(rig.dispatches == 1);
+    }
 }
 
 TEST_CASE("MCP sync_hardware_software: refuses a service-scoped token, bad arguments and an unwired runner",
@@ -60297,9 +60394,12 @@ TEST_CASE("MCP cancel_execution: the exempt list is closed, in the metric seedin
     CHECK_FALSE(tool_exempt_from_approval("record_execution_rerun"));
     CHECK_FALSE(tool_exempt_from_approval("execute_instruction"));
     // The other two names are the file search job create and cancel (owner ruling 2026-12-11);
-    // the closed list is exactly these three.
+    // the closed list is exactly these three. The outbound request preview and replay are not on
+    // it: both need an approval ticket at the supervised tier.
     CHECK(tool_exempt_from_approval("create_file_search_job"));
     CHECK(tool_exempt_from_approval("cancel_file_search_job"));
+    CHECK_FALSE(tool_exempt_from_approval("preview_outbound_request"));
+    CHECK_FALSE(tool_exempt_from_approval("replay_outbound_request"));
     CHECK(kApprovalExemptTools.size() == 3);
     // The pair itself is still approval-gated for every other tool; only the named tool is exempt.
     CHECK(requires_approval("supervised", "Execution", "Execute"));
@@ -76016,4 +76116,52 @@ TEST_CASE("MCP streams: a streamed POST recheck runs pinned to the attach creden
     const auto run = yuzu::server::test::drive_chunked_provider_once(*res);
     CHECK(run.body.find("credential_revoked") != std::string::npos);
     CHECK(pinned == std::vector<std::string>{"tok-attach"});
+}
+
+TEST_CASE("MCP get_deployment: four-eyes P2: a running deployment names its hold by reason, and "
+          "the schema declares it with the closed reason set",
+          "[pg][mcp][integration][operator_surface][four_eyes]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_deprun_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    yuzu::server::DeploymentRunStore store{pool};
+    REQUIRE(store.is_open());
+    REQUIRE(store.create_deployment(mcp_dep("00000000000000c1", "run-4e", "test-user", 2000),
+                                    {{"ag1", "host-1", "windows"}}));
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    std::optional<Reason> answer = Reason::SecondPersonRequired;
+    McpTestServer ts;
+    ts.deployment_run_store_for_test = &store;
+    ts.four_eyes_refusal_for_test = [&](const std::string&, const std::string&) { return answer; };
+    ts.start();
+
+    const std::string call =
+        R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"get_deployment",)"
+        R"("arguments":{"deployment_id":"00000000000000c1"}}})";
+    auto held = ts.call(call);
+    REQUIRE(held);
+    auto hp = operator_surface_payload(held);
+    REQUIRE(hp["data"]["four_eyes_hold"].is_object());
+    CHECK(hp["data"]["four_eyes_hold"]["reason"] == "second_person_required");
+
+    answer = Reason::FourEyesStateUnknown;
+    auto unknown = operator_surface_payload(ts.call(call));
+    CHECK(unknown["data"]["four_eyes_hold"]["reason"] == "four_eyes_state_unknown");
+
+    answer.reset();
+    auto free = operator_surface_payload(ts.call(call));
+    REQUIRE(free["data"].contains("four_eyes_hold"));
+    CHECK(free["data"]["four_eyes_hold"].is_null());
+
+    auto tl = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":9})");
+    REQUIRE(tl);
+    bool found = false;
+    for (const auto& t : nlohmann::json::parse(tl->body)["result"]["tools"]) {
+        if (t["name"] != "get_deployment")
+            continue;
+        found = true;
+        const auto& hold = t["outputSchema"]["properties"]["data"]["properties"]["four_eyes_hold"];
+        CHECK(hold["properties"]["reason"]["enum"] ==
+              nlohmann::json::array({"second_person_required", "four_eyes_state_unknown"}));
+    }
+    REQUIRE(found);
 }

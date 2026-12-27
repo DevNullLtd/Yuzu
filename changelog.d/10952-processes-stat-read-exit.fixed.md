@@ -1,0 +1,1 @@
+- **`processes` on Linux: a process that exits while its `/proc/<pid>/stat` file is read has no start time, and the listing goes on.** The failed read is contained in `list`, `list_hashed`, `list_tree`, `query` and `detail`, and does not fail the action.

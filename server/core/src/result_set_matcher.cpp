@@ -416,7 +416,9 @@ bool ParsedMatcher::answer_lacks_matcher_column(std::string_view output) const {
 }
 
 bool ParsedMatcher::constrained_answer_is_unresolved(int plugin_result_status) const {
-    return plugin_result_status == kPluginResultConstrained &&
+    return (plugin_result_status == kPluginResultConstrained ||
+            plugin_result_status == kPluginResultUnavailable ||
+            plugin_result_status == kPluginResultPermissionDenied) &&
            flag_is_true(*matcher_, kPartialWhenConstrainedKey);
 }
 

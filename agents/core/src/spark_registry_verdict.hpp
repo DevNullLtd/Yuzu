@@ -48,8 +48,8 @@ inline constexpr std::int32_t kNtHiveUnloaded = static_cast<std::int32_t>(0xC000
 
 /// What the HELD handle's name query told us.
 enum class Held : std::uint8_t {
-    RootHeld,   ///< the watch holds a predefined hive root: no duplicate, no name, nothing to compare
-    NotQueried, ///< no duplicate was taken for a non-root watch (DuplicateHandle failed)
+    RootHeld,   ///< the watch holds a predefined hive root: no name, nothing to compare
+    NotQueried, ///< no held name was asked for: the verification produced no result
     Readable,   ///< status 0: a name was read
     Deleted,    ///< STATUS_KEY_DELETED: the held key was deleted under us
     Unreadable  ///< any other failure, including a name past the cap with no commit-time name

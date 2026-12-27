@@ -18,6 +18,7 @@
 #if !defined(_WIN32)
 
 #include <network_fstype.hpp>
+#include <proc_visibility.hpp>
 #if defined(__linux__)
 #include <posix_secure_read.hpp>
 #elif defined(__APPLE__)
@@ -45,9 +46,9 @@ inline constexpr std::size_t kMaxMountTable = 256u * 1024 * 1024;
 /// Test seam: one read(2) of the mount table. Bytes read, 0 at end of table, or -1 with errno set.
 using ReadChunk = std::function<ssize_t(char* buf, std::size_t len)>;
 
-/// The most distinct mount points one mount-table read keeps (the entries `keep` accepts, the last entry of
-/// a mount point replacing an earlier one: an overmount shadows what it covers). A table with more is a
-/// failed read, never a truncated one.
+/// The most distinct mount points one mount-table read keeps: the entries `keep` accepts (the last entry of a mount
+/// point replacing an earlier one: an overmount shadows what it covers) and the covered points kept beside them
+/// (MountTable::covered_network). A table with more is a failed read, never a truncated one.
 inline constexpr std::size_t kMaxKeptMounts = 16'384;
 
 /// The most bytes of overlay options one kept table holds for the overlays other than the root's: the layers an
@@ -126,37 +127,75 @@ struct KeptMounts {
 
 /// THE keep-and-bound rule of a mount-table read, applied to one parsed batch: an entry `keep` accepts (an empty
 /// `keep` accepts all) is kept, the last entry of a mount point replacing an earlier one (an overmount shadows what it
-/// covers, and one `keep` refuses removes the entry it covers), and the malformed-line count is added up. false when the batch would make more than `max_kept` DISTINCT
-/// mount points: the read has then failed, and what `kept` holds is never to be used. Pure: no read, no OS call.
+/// covers, and one `keep` refuses removes the entry it covers), and the malformed-line count is added up. A kept
+/// network or strict-network mount (an autofs trigger excepted) or overlay leaves its mount point in
+/// table.covered_network, once, when an entry `keep` refuses covers it, whatever that entry's type, or when a kept
+/// entry covers it that is not a network type or is an autofs trigger; a covered autofs trigger leaves none. false
+/// when the entries and the covered points together would pass `max_kept`, so a batch of more than `max_kept` DISTINCT
+/// mount points does: the read has then failed, and what `kept` holds is never to be used. Pure: no read, no OS call.
 [[nodiscard]] inline bool keep_mounts(KeptMounts& kept, shared::MountTable batch, const MountKeep& keep,
                                       std::size_t max_kept) {
     kept.table.malformed += batch.malformed;
+    // A covered entry gives the option bytes it holds back to the budget.
+    const auto release = [&kept](const shared::MountEntry& gone) {
+        if (gone.fstype == "overlay" && gone.mount_point != "/")
+            kept.overlay_bytes -= gone.super_options.size();
+    };
+    // A network type other than an autofs trigger.
+    const auto network_share = [](const shared::MountEntry& m) {
+        return m.fstype != "autofs" &&
+               (shared::is_network_mount_fstype(m.fstype) || shared::is_strict_network_fstype(m.fstype));
+    };
+    // Which covered entries leave their point: the network types (but for an autofs trigger) and overlays, whose
+    // layer list is not kept once covered, so a layer below the point is treated as not local.
+    const auto leaves_point = [&network_share](const shared::MountEntry& m) {
+        return m.fstype == "overlay" || network_share(m);
+    };
+    // Records a covered point, once; false when the bound is full.
+    const auto cover = [&kept, max_kept](const std::string& point) {
+        if (kept.table.covered_network.contains(point))
+            return true;
+        if (kept.table.entries.size() + kept.table.covered_network.size() >= max_kept)
+            return false;
+        kept.table.covered_network.insert(point);
+        return true;
+    };
     for (auto& e : batch.entries) {
+        const auto it = kept.at.find(e.mount_point);
         if (keep && !keep(e)) {
             // A later mount the rule refuses still covers the earlier one at its mount point: drop what it shadows.
-            if (const auto it = kept.at.find(e.mount_point); it != kept.at.end()) {
+            if (it != kept.at.end()) {
                 const std::size_t gone = it->second;
+                const bool was_evidence = leaves_point(kept.table.entries[gone]);
+                release(kept.table.entries[gone]);
                 kept.table.entries.erase(kept.table.entries.begin() + static_cast<std::ptrdiff_t>(gone));
                 kept.at.erase(it);
                 for (auto& [point, index] : kept.at)
                     if (index > gone)
                         --index;
+                if (was_evidence && !cover(e.mount_point))
+                    return false;
             }
             continue;
         }
         // A kept table holds no options but overlays' (the rule of a container's root filesystem reads its layers and
         // those of the overlays they rest on, shared::overlay_backing): the root overlay's always, any other's while
-        // the table's total is within kMaxOverlayOptionBytes. The strict rule reads them as parsed.
+        // the table's total is within kMaxOverlayOptionBytes (a covered overlay's
+        // bytes are returned to it). The strict rule reads them as parsed.
         const bool overlay = e.fstype == "overlay";
+        if (it != kept.at.end())
+            release(kept.table.entries[it->second]);
         if (overlay && e.mount_point != "/" && kept.overlay_bytes + e.super_options.size() <= kMaxOverlayOptionBytes)
             kept.overlay_bytes += e.super_options.size();
         else if (!overlay || e.mount_point != "/")
             std::string().swap(e.super_options);
-        if (const auto it = kept.at.find(e.mount_point); it != kept.at.end()) {
+        if (it != kept.at.end()) {
+            if (leaves_point(kept.table.entries[it->second]) && !network_share(e) && !cover(e.mount_point))
+                return false;
             kept.table.entries[it->second] = std::move(e);
             continue;
         }
-        if (kept.table.entries.size() >= max_kept)
+        if (kept.table.entries.size() + kept.table.covered_network.size() >= max_kept)
             return false;
         kept.at.emplace(e.mount_point, kept.table.entries.size());
         kept.table.entries.push_back(std::move(e));
@@ -205,6 +244,25 @@ read_strict_network_mounts_stream(const ReadChunk& read_chunk, std::size_t max_t
     return rule.finish();
 }
 
+/// Whether the host's /proc shows every account's processes (proc_visibility.hpp), judged from a /proc/<pid>/mountinfo-format
+/// table streamed through `read_chunk`: the LAST entry whose mount point is `/proc` and whose type is `proc` decides,
+/// through hidepid_visibility over its super-options. unknown when the table cannot be had in full (a failed read, a
+/// table over `max_total`, a line over 1 MiB), when a row the parser cannot take is anywhere in it, when it yields no
+/// entry at all and when no entry is a /proc mount: a table read in part never answers visible or hidden.
+[[nodiscard]] inline ProcVisibility read_proc_visibility_stream(const ReadChunk& read_chunk,
+                                                                std::size_t max_total = kMaxMountTable) {
+    std::optional<ProcVisibility> verdict;
+    const bool ok = posix_detail::stream_mount_tables(read_chunk, max_total, [&verdict](const shared::MountTable& batch) {
+        if (batch.malformed != 0)
+            return false; // a row the parser cannot take abandons the read
+        for (const auto& e : batch.entries)
+            if (e.mount_point == "/proc" && e.fstype == "proc")
+                verdict = hidepid_visibility(e.super_options);
+        return true;
+    });
+    return ok ? verdict.value_or(ProcVisibility::unknown) : ProcVisibility::unknown;
+}
+
 /// The network mounts one mount-table read found, and whether that is all of them. `mounts` holds every well-formed
 /// network mount that was parsed (empty when the read failed). `complete` is false when the read failed or a line
 /// could not be parsed: a caller refuses the table on it (whole_mounts), and none keeps `mounts` as a partial guard.
@@ -244,9 +302,23 @@ struct NetworkMounts {
 
 namespace posix_detail {
 
-/// /proc/<pid>/mountinfo reached hop by hop from "/" with no link followed (/proc/self is itself a link), and
-/// `use(read_chunk)` over the open file. nullopt when it cannot be opened. `use` answers an optional, which is what this
-/// returns.
+/// This process's mountinfo reached hop by hop from an open /proc directory with no link followed (the numeric
+/// directory of getpid(), then `mountinfo`), and `use(read_chunk)` over the open file. nullopt when it cannot be opened.
+/// `use` answers an optional, which is what this returns.
+template <typename Use>
+[[nodiscard]] inline auto with_mountinfo_at(int proc_fd, Use&& use) -> decltype(use(std::declval<const ReadChunk&>())) {
+    const std::string pid = std::to_string(::getpid());
+    const shared::DirOpen mine = shared::open_dir_no_follow_at(proc_fd, pid.c_str());
+    if (!mine.opened())
+        return std::nullopt;
+    const shared::FileOpen table = shared::open_file_no_follow_at(mine.dir.fd(), "mountinfo");
+    if (!table.opened())
+        return std::nullopt;
+    return use(ReadChunk{[fd = table.file.fd()](char* buf, std::size_t len) { return ::read(fd, buf, len); }});
+}
+
+/// /proc/<pid>/mountinfo reached hop by hop from "/" with no link followed (/proc/self is itself a link):
+/// with_mountinfo_at over the opened /proc directory. nullopt when it cannot be opened.
 template <typename Use>
 [[nodiscard]] inline auto with_mountinfo(Use&& use) -> decltype(use(std::declval<const ReadChunk&>())) {
     const shared::DirOpen top = shared::open_dir_no_follow("/");
@@ -255,14 +327,7 @@ template <typename Use>
     const shared::DirOpen proc = shared::open_dir_no_follow_at(top.dir.fd(), "proc");
     if (!proc.opened())
         return std::nullopt;
-    const std::string pid = std::to_string(::getpid());
-    const shared::DirOpen mine = shared::open_dir_no_follow_at(proc.dir.fd(), pid.c_str());
-    if (!mine.opened())
-        return std::nullopt;
-    const shared::FileOpen table = shared::open_file_no_follow_at(mine.dir.fd(), "mountinfo");
-    if (!table.opened())
-        return std::nullopt;
-    return use(ReadChunk{[fd = table.file.fd()](char* buf, std::size_t len) { return ::read(fd, buf, len); }});
+    return with_mountinfo_at(proc.dir.fd(), std::forward<Use>(use));
 }
 
 } // namespace posix_detail
@@ -282,6 +347,16 @@ template <typename Use>
 read_strict_network_mounts(std::size_t max_total = kMaxMountTable) {
     return posix_detail::with_mountinfo(
         [&](const ReadChunk& chunk) { return read_strict_network_mounts_stream(chunk, max_total); });
+}
+
+/// Whether this process's /proc shows every account's processes: this process's mountinfo, reached from the open /proc
+/// directory `proc_fd`, through read_proc_visibility_stream. unknown when the table cannot be opened or read.
+[[nodiscard]] inline ProcVisibility read_proc_visibility(int proc_fd, std::size_t max_total = kMaxMountTable) {
+    return posix_detail::with_mountinfo_at(proc_fd,
+                                           [max_total](const ReadChunk& chunk) -> std::optional<ProcVisibility> {
+                                               return read_proc_visibility_stream(chunk, max_total);
+                                           })
+        .value_or(ProcVisibility::unknown);
 }
 
 /// The host's network mounts: /proc/<pid>/mountinfo through read_mount_table, keeping the listed network types.

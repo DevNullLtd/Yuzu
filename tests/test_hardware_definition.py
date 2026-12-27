@@ -23,6 +23,7 @@ MCP_TOOLS = REPO_ROOT / "server" / "core" / "src" / "mcp_tools_hardware.cpp"
 MATRIX = REPO_ROOT / "docs" / "os-capability-matrix.md"
 
 ALL_OSES = ["windows", "linux", "darwin"]
+WINDOWS_LINUX = ["windows", "linux"]
 
 # The four hardware-estate actions: row_kind first (status, then the action's own kind), then the
 # column schema every leg fills. Each is on-demand: no gather block until a sync is wired.
@@ -38,6 +39,19 @@ ESTATE = {
 # type and manufacturer on its one total row).
 PROCESSORS_COLUMNS = ["index", "model", "cores", "threads", "clock_mhz", "socket_designation", "stepping"]
 PROCESSORS_APPENDED = {"socket_designation": ALL_OSES, "stepping": ALL_OSES}
+# The platforms each estate action lists: a Mac answers chassis, baseboard and machine_id with one
+# unsupported status row, so those three list the OSes that read a value; swap is read on all three.
+ESTATE_PLATFORMS = {
+    "chassis": WINDOWS_LINUX,
+    "baseboard": WINDOWS_LINUX,
+    "swap": ALL_OSES,
+    "machine_id": WINDOWS_LINUX,
+}
+MACOS_CPU_TOKENS = (
+    "macos:sysctl_hw_physicalcpu:unread",
+    "macos:sysctl_hw_logicalcpu:unread",
+    "macos:sysctl_machdep_cpu_brand_string:unread",
+)
 MEMORY_COLUMNS = ["slot", "size_mb", "type", "speed_mhz", "manufacturer", "part_number", "serial"]
 MEMORY_APPENDED = {
     "manufacturer": ALL_OSES,
@@ -80,7 +94,7 @@ class HardwareEstateDefinitions(unittest.TestCase):
                 self.assertEqual(doc["metadata"]["id"], f"device.hardware.{action}")
                 self.assertEqual(spec["execution"]["plugin"], "hardware")
                 self.assertEqual(spec["execution"]["action"], action)
-                self.assertEqual(spec["platforms"], ALL_OSES)
+                self.assertEqual(spec["platforms"], ESTATE_PLATFORMS[action])
                 self.assertEqual(spec["type"], "question")  # read-only: the catalogue gate relies on it
                 self.assertNotIn("gather", spec)  # on-demand until a sync is wired
 
@@ -94,11 +108,11 @@ class HardwareEstateDefinitions(unittest.TestCase):
             with self.subTest(action=action):
                 self.assertEqual(_columns(action)[0]["values"], ["status", action])
 
-    def test_every_estate_column_is_declared_on_all_three_oses(self):
+    def test_every_estate_column_lists_the_platforms_of_its_action(self):
         for action in ESTATE:
             for column in _columns(action):
                 with self.subTest(action=action, column=column["name"]):
-                    self.assertEqual(column["platforms"], ALL_OSES)
+                    self.assertEqual(column["platforms"], ESTATE_PLATFORMS[action])
 
 
     def test_the_linux_leg_is_described_as_read_never_as_planned(self):
@@ -118,6 +132,12 @@ class HardwareAppendedColumns(unittest.TestCase):
         for name, platforms in PROCESSORS_APPENDED.items():
             with self.subTest(column=name):
                 self.assertEqual(by_name[name]["platforms"], platforms)
+
+    def test_processors_description_names_the_macos_cpu_tokens(self):
+        description = _definition("processors")["metadata"]["description"]
+        for token in MACOS_CPU_TOKENS:
+            with self.subTest(token=token):
+                self.assertIn(token, description)
 
     def test_memory_columns_end_manufacturer_part_number_serial(self):
         self.assertEqual([c["name"] for c in _columns("memory")], MEMORY_COLUMNS)

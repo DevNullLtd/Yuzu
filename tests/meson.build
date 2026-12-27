@@ -493,6 +493,7 @@ agent_test_exe = executable(
     'unit/test_wifi_corewlan.cpp',
     'unit/test_wifi_parsers.cpp',           # PKG-WIFI: pure nmcli/iw/iwlist/iwconfig/airport/
                                               # system_profiler text parsers + NM D-Bus AP-tuple helpers
+    'unit/test_wifi_win.cpp',               # PR14.6: pure Windows list_networks / connected decisions over an injected WLAN read
     'unit/test_wifi_local_dispatcher.cpp',  # PKG-WIFI remediation: real wifi.dylib/.so driven
                                               # end to end via LocalDispatcher (POSIX-only; a no-op
                                               # TU on Windows via the file's own #ifndef _WIN32 guard),
@@ -504,6 +505,7 @@ agent_test_exe = executable(
     'unit/test_session_bridge_route.cpp',  # user-session bridge: pure declaration, routing, targeting and aggregation decisions
     'unit/test_session_bridge.cpp',        # user-session bridge: the daemon side over a scripted backend and pipe (no process, pipe or file)
     'unit/test_session_stream_state.cpp',  # user-session bridge: surveys, the pure reducer, budgets, admission, purge and rendering
+    'unit/test_session_standing_state.cpp',  # user-session bridge: standing collectors, the slice grammar, day records, markers, caps, plan and rendering (pure)
     'unit/test_session_helper.cpp',        # user-session bridge: the helper loop over an in-memory channel with the real fixture plugins
     'unit/test_session_bridge_win_rules.cpp',  # user-session bridge, Windows: SID and SDDL rules, pipe suffix and owner, service SID, session resolution (pure, every OS)
     'unit/test_session_bridge_mac_rules.cpp',  # user-session bridge, macOS: uid key, session resolution, peer requirement, XPC message and reply classes, launchctl trigger plan, provenance (pure, every OS)
@@ -670,6 +672,7 @@ agent_test_exe = executable(
     'unit/test_hardware_linux_parsers.cpp',   # Wave 3 PR3.2: pure dmidecode memory parser + injected /sys/block disk-row builder
     'unit/test_hardware_linux_estate.cpp',    # H.11: pure Linux chassis/baseboard/swap/machine_id builders, SMBIOS table ladder, type 17/4 joins, read_dmi_snapshot refusals
     'unit/test_device_identity_macos.cpp',    # Wave 3 PR3.2: pure dsconfigad -show parser (device_identity's first tests)
+    'unit/test_device_identity_linux.cpp',    # device_identity: pure Linux domain parsers (InfoPipe object path, realm list, sssd.conf) and the domain ladder
     'unit/test_hardware_device_identity_posix_actions.cpp', # Wave 3 PR3.2 gate-1 remediation: real
                                                 # hardware.dylib/device_identity.dylib driven end to end
                                                 # via LocalDispatcher (macOS-only; a no-op TU elsewhere
@@ -713,6 +716,8 @@ agent_test_exe = executable(
     'unit/test_processes_filters.cpp',         # processes plugin: listing filters, parse and match, and the hashed row's read order (processes_filters.hpp), portable; [processes][agent]
     'unit/test_processes_detail_rows.cpp',     # processes plugin: detail row text, one schema for both row kinds (processes_detail_rows.hpp), portable; [processes][agent]
     'unit/test_processes_detail_answer.cpp',   # processes plugin: the detail answer from a listing and a name read, causes and verdict (processes_detail_answer.hpp), portable; [processes][agent]
+    'unit/test_processes_open_files_rows.cpp', # processes plugin: open_files row text, one schema for both row kinds (processes_open_files_rows.hpp), portable; [processes][agent]
+    'unit/test_processes_open_files_answer.cpp', # processes plugin: the open_files answer, hash budget, verdict and causes (processes_open_files_answer.hpp), portable; [processes][agent]
     'unit/test_open_descriptors_linux.cpp',    # open descriptors: one Linux process over an injected /proc source, the socket endpoint join, the list (agents/shared/open_descriptors_linux.hpp, open_descriptors.hpp), portable; [open_descriptors][agent]
     'unit/test_open_descriptors_macos.cpp',    # open descriptors: one macOS process over plain mirrors of the libproc answers, the two rusage samples, socket endpoints (agents/shared/open_descriptors_macos.hpp), portable; [open_descriptors][agent]
     'unit/test_open_descriptor_read.cpp',      # open descriptors: the bounded call (agents/core open_descriptor_read.hpp), a stalled reader through the test seam, and one real listing of this process, a held-unreaped child and a pid that cannot exist; [open_descriptors][bounded_os_call][agent]
@@ -725,6 +730,7 @@ agent_test_exe = executable(
     'unit/test_binary_version_read.cpp',        # agent-core bounded binary version read: the driver over an injected reader, and real files under a temp tree (POSIX; Windows drive and Volume GUID roots); [bounded_os_call][agent]
     'unit/test_walk_read.cpp',                 # agent-core bounded walk reads: a stalled worker and the stop flag; [walk_read][bounded_os_call][agent]
     'unit/test_walk_tag.cpp',                  # the pure rules of a walk's file tag: binding, lead, write kind, confirming hash; [walk_tag][agent]
+    'unit/test_mac_file_tag.cpp',              # the macOS tag attribute unit (agents/core/src/mac_file_tag.hpp): verdict, errno table, read and write flows over fake calls; [mac_file_tag][agent]
     'unit/test_win_wts_sessions.cpp',           # agent-core bounded WTS session read (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_account_sid.cpp',            # agent-core bounded account-name to SID lookup (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_session_task.cpp',           # agent-core bounded Task Scheduler calls for the session helper (injected runner on every OS; one real-API case on a task nobody registered)
@@ -740,8 +746,10 @@ agent_test_exe = executable(
     'unit/test_users_tool_budget.cpp',          # users plugin per-account tool budget
     'unit/test_win_vss_snapshots.cpp',          # agent-core bounded VSS snapshot enumeration
     'unit/test_win_join_registry.cpp',          # agent-core bounded join-information and registry reads
+    'unit/test_win_directory_read.cpp',         # agent-core bounded computer-DN and directory-site reads (injected readers, own test slots)
     'unit/test_device_identity_win.cpp',        # device_identity Windows decisions
     'unit/test_win_adapter_list.cpp',           # agent-core bounded network adapter list
+    'unit/test_win_wlan.cpp',                   # agent-core bounded WLAN network and connection reads
     'unit/test_win_etw_sessions.cpp',           # agent-core bounded ETW session read
     'unit/test_win_physical_drives.cpp',        # agent-core bounded physical-drive bus and seek-penalty read
     'unit/test_win_file_hash.cpp',              # agent-core bounded, cancellable SHA-256 of a held file handle
@@ -803,10 +811,12 @@ agent_test_exe = executable(
     'unit/test_peripherals_macos_parsers.cpp',     # Wave 9 PR9.1a: pure IOKit OSData decoders over this-Mac REAL CAPTURE fixtures
     'unit/test_peripherals_win_parsers.cpp',       # Wave 9 PR9.1a2: pure SetupAPI hardware-id parsers over the-rig REAL CAPTURE fixtures
     'unit/test_app_usage_parsers.cpp',           # Wave 7b PR7b.3: pure sqlite seam, :memory: db seeded from the REAL CAPTURE export
+    'unit/test_app_usage_foreground.cpp',        # app_usage foreground collector: pure timeline, slice bounds and row grammar
     'unit/test_app_usage_local_dispatcher.cpp',  # Wave 7b PR7b.3: real plugin via LocalDispatcher, unguarded on every OS; seeded via StandalonePluginContext
     'unit/test_agent_logging_local_dispatcher.cpp',  # agent_logging plugin: a UTF-8 agent.data_dir is read and named as UTF-8 text
     'unit/test_echo_local_dispatcher.cpp',        # #1567/#1846: real echo plugin via LocalDispatcher + KvStore-backed StandalonePluginContext, unguarded on every OS
     'unit/test_sync_source_app_usage.cpp',       # Wave 7b PR7b.3: app_usage daily-sync source
+    'unit/test_sync_source_protection.cpp',      # protection daily-sync source: row schema, parser, report, bounded collection
     'unit/test_execution_artifacts_parsers.cpp',   # Wave 7b PR7b.1: pure binary parsers over REAL CAPTURE fixtures + mutation fuzz
     'unit/test_execution_artifacts_local_dispatcher.cpp',  # Wave 7b PR7b.1: real plugin via LocalDispatcher, unguarded on every OS
     'unit/test_execution_artifacts_win_local.cpp',  # Wave 7b PR7b.1: Windows leg shape assertions, unguarded TU
@@ -1497,9 +1507,10 @@ endif
 # it. The budget is a trigger of 120 s standalone for D, which is the 50% rule
 # (docs/testing/unit-test-conventions.md) applied to D's 240 s timeout: past it D is split, never
 # given a longer timeout. A NEW REGISTRY CHAIN CASE MUST CARRY [r3chain]: a case without the tag
-# runs in D, which has almost no headroom. F holds the 67 Windows chain cases of
+# runs in D, which has almost no headroom (the #9604 held-check cases are the deliberate
+# exception: they carry [9604] and run in shard B). F holds the 67 Windows chain cases of
 # test_spark_mechanism.cpp ("Registry chain (real mechanism)", all
-# under #ifdef _WIN32) and the 52 cross-platform pure model cases of test_spark_registry_chain.cpp,
+# under #ifdef _WIN32) and the 53 cross-platform pure model cases of test_spark_registry_chain.cpp,
 # so F is non-empty on Linux and macOS (the model cases) and the checker's 'matched ZERO cases'
 # guard holds there; the chain cases keep their [7877] tag and every other tag, and D, A, B and C
 # carry ~[r3chain], so a [r3chain] case runs in F only. The wall times of D and F standalone on
@@ -1544,6 +1555,29 @@ endif
 # the process id, sockets bind a kernel-chosen port. H is non-empty on every platform. The Windows figure,
 # with its case count and the commit it was measured at, belongs in docs/ci-architecture.md (paragraph on
 # shard H) because it rots. Shard C keeps its 480 s (#7177 stays open).
+#
+# SHARD I (the certificates plugin's pieces cases): tag [pieces], a DEDICATED shard
+# (agent_shard_i_tags), carved after H and J and ahead of G, E, F, D, A and B, which all carry ~[pieces], so a
+# [pieces] case runs in I only, whatever else it is tagged (one carries [agent] and would otherwise run in
+# B), unless it also carries [pieces_heavy], which is J's. Every case in it reads a certificate or a
+# revocation list of 4 MiB or more, in pieces, or builds one to ask whether its opening is admitted (the four
+# [cert_der][head] cases), and every object in it is the smallest that crosses its bound. Shard C is the
+# AND-NOT complement and would carry all of it. I is non-empty on every platform (the cases compile on all
+# three). The Windows MSVC debug figure, with its case count and the commit it was measured at, belongs in
+# docs/ci-architecture.md (paragraph on shard I) because it rots. Budget: at most 120 s standalone on the
+# slowest leg (50% of 240 s); past that, split I, never raise its timeout.
+#
+# SHARD J (the certificates plugin's heaviest pieces cases): tag [pieces_heavy], a DEDICATED shard
+# (agent_shard_j_tags), carved after H and ahead of I, G, E, F, D, A and B, which all carry ~[pieces_heavy], so
+# a [pieces_heavy] case runs in J only, whatever else it is tagged (each also carries [pieces], which I would
+# otherwise take). It holds the six cases that each read an object of exactly 16 MiB, one per ceiling (the file
+# leg, the scan, the keyed store, the PEM list, the Windows store page and the row rule), and the cases that
+# read a file through the file leg (tests/unit/test_certificates_discover_legs.cpp and the [file] cases of
+# tests/unit/test_certificates_discover.cpp): 24 cases. A new case that reads an object of 16 MiB, or that
+# reads a file in pieces, MUST carry [pieces_heavy] beside [pieces]. J is non-empty on every platform. The
+# per-leg figures, with their case counts and the commit they were measured at, belong in
+# docs/ci-architecture.md (paragraph on shard J) because they rot. Budget: at most 120 s standalone on the
+# slowest leg (50% of 240 s); past that, split J, never raise its timeout.
 #
 # [cert_bounds]: the certificates plugin's costliest bound and hostile-input cases (large store
 # reads and joins, mutation and prefix sweeps), about 20 s on the Windows MSVC debug leg. They run
@@ -1608,57 +1642,73 @@ agent_shard_e_tags = ['f2sentinel', 'cert_bounds']
 agent_shard_f_tags = ['r3chain']
 agent_shard_g_tags = ['imprint']
 agent_shard_h_tags = ['echo']
+agent_shard_i_tags = ['pieces']
+agent_shard_j_tags = ['pieces_heavy']
 _agent_h_terms = []
 _agent_h_excl = ''
 foreach t : agent_shard_h_tags
   _agent_h_terms += ['[' + t + ']' + agent_shard_suffix]
   _agent_h_excl += '~[' + t + ']'
 endforeach
+_agent_j_terms = []
+_agent_j_excl = ''
+foreach t : agent_shard_j_tags
+  _agent_j_terms += ['[' + t + ']' + _agent_h_excl + agent_shard_suffix]
+  _agent_j_excl += '~[' + t + ']'
+endforeach
+_agent_i_terms = []
+_agent_i_excl = ''
+foreach t : agent_shard_i_tags
+  _agent_i_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + agent_shard_suffix]
+  _agent_i_excl += '~[' + t + ']'
+endforeach
 _agent_g_terms = []
 _agent_g_excl = ''
 foreach t : agent_shard_g_tags
-  _agent_g_terms += ['[' + t + ']' + _agent_h_excl + agent_shard_suffix]
+  _agent_g_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + agent_shard_suffix]
   _agent_g_excl += '~[' + t + ']'
 endforeach
 _agent_e_terms = []
 _agent_e_excl = ''
 foreach t : agent_shard_e_tags
-  _agent_e_terms += ['[' + t + ']' + _agent_h_excl + _agent_g_excl + agent_shard_suffix]
+  _agent_e_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + agent_shard_suffix]
   _agent_e_excl += '~[' + t + ']'
 endforeach
 _agent_f_terms = []
 _agent_f_excl = ''
 foreach t : agent_shard_f_tags
-  _agent_f_terms += ['[' + t + ']' + _agent_h_excl + _agent_g_excl + _agent_e_excl + agent_shard_suffix]
+  _agent_f_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + _agent_e_excl + agent_shard_suffix]
   _agent_f_excl += '~[' + t + ']'
 endforeach
 _agent_d_terms = []
 _agent_d_excl = ''
 foreach t : agent_shard_d_tags
-  _agent_d_terms += ['[' + t + ']' + _agent_h_excl + _agent_g_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
+  _agent_d_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
   _agent_d_excl += '~[' + t + ']'
 endforeach
 _agent_a_terms = []
 _agent_a_excl = ''
 foreach t : agent_shard_a_tags
-  _agent_a_terms += ['[' + t + ']' + _agent_h_excl + _agent_g_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
+  _agent_a_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
   _agent_a_excl += '~[' + t + ']'
 endforeach
 _agent_b_terms = []
 _agent_b_excl = ''
 foreach t : agent_shard_b_tags
-  _agent_b_terms += ['[' + t + ']' + _agent_h_excl + _agent_g_excl + _agent_a_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
+  _agent_b_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + _agent_a_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
   _agent_b_excl += '~[' + t + ']'
 endforeach
 agent_shard_specs = {
   'A': ','.join(_agent_a_terms),
   'B': ','.join(_agent_b_terms),
-  'C': _agent_h_excl + _agent_g_excl + _agent_a_excl + _agent_b_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix,
+  'C': _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + _agent_a_excl + _agent_b_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix,
   'D': ','.join(_agent_d_terms),
   'E': ','.join(_agent_e_terms),
   'F': ','.join(_agent_f_terms),
   'G': ','.join(_agent_g_terms),
   'H': ','.join(_agent_h_terms),
+  'I': ','.join(_agent_i_terms),
+  'J': ','.join(_agent_j_terms),
 }
 # firewall_plugin_lib (agents/plugins/firewall/meson.build): the [firewall_quarantine]
 # action-boundary cases load the real plugin by path and FAIL when it is missing under
@@ -1693,7 +1743,7 @@ agent_shard_deps = [reserved_name_fixture_plugin, invalid_name_fixture_plugin, r
 # one other measured contention figure is for SERVER `~[pg]` (c0 289s -> c4 603s, ~2.1x,
 # across jobs, on the pre-#3443 combined step; docs/ci-architecture.md "Windows test-phase
 # concurrency gate"). A real hang is also bounded by the job-level timeouts.
-agent_shard_timeouts = {'A': 240, 'B': 240, 'C': 480, 'D': 240, 'E': 240, 'F': 240, 'G': 240, 'H': 240}
+agent_shard_timeouts = {'A': 240, 'B': 240, 'C': 480, 'D': 240, 'E': 240, 'F': 240, 'G': 240, 'H': 240, 'I': 240, 'J': 240}
 foreach shard, spec : agent_shard_specs
   test(
     'agent unit tests shard ' + shard,
@@ -1719,6 +1769,36 @@ if host_machine.system() == 'windows'
     args: ['[components_host_walk]', '--durations=yes'],
     suite: 'agent',
     timeout: 300,
+    depends: agent_shard_deps,
+  )
+endif
+
+# The process-detail handle-count case (#10690), hidden from every shard by its [.] tag. It opens
+# eight descriptors and reads this process's count before, during and after, and asserts the exact
+# figures; another test thread of the same process opening or closing one between those reads would
+# move the count, so the case runs alone in its own process. Not on Windows: the case does not exist
+# there. No --allow-running-no-tests, so a renamed tag fails loudly.
+if host_machine.system() != 'windows'
+  test(
+    'process detail handle count',
+    agent_test_exe,
+    args: ['[process_detail_fd]', '--durations=yes'],
+    suite: 'agent',
+    timeout: 60,
+    depends: agent_shard_deps,
+  )
+endif
+
+# The open_files descriptor-count case, hidden by its [.] tag for the same reason: it counts this
+# process's descriptors around a second open_files call and asserts them equal, which only holds
+# while no other test thread opens or closes one. Not on Windows. No --allow-running-no-tests.
+if host_machine.system() != 'windows'
+  test(
+    'processes open_files descriptor count',
+    agent_test_exe,
+    args: ['[open_files_fd]', '--durations=yes'],
+    suite: 'agent',
+    timeout: 60,
     depends: agent_shard_deps,
   )
 endif
@@ -2097,6 +2177,7 @@ if build_server
       'unit/server/fake_vendor/test_fake_vendor.cpp', # #9380: [fake_vendor] fixture self-tests (no PG)
       'unit/server/test_outbound_transport.cpp', # #9380: outbound transport over the fake vendor, [outbound_transport] (no PG)
       'unit/server/test_outbound_transport_partb.cpp', # #9380: outbound transport Part B (N-run timing and fault runs), hidden tag [outbound_transport_partb][.] (no PG)
+      'unit/server/test_outbound_token.cpp', # outbound REST engine (PR 3.1): OAuth2 client credentials token source over the fake vendor (no PG)
       'unit/server/test_outbound_prepare.cpp', # outbound REST engine (PR 1.1c-2): 0.2 adapter and result mapping, fake vendor round trip (no PG)
       'unit/server/test_outbound_injection.cpp', # outbound REST engine (PR 1.1c-2): credential injection (pure, no PG)
       'unit/server/test_http_response_policy.cpp', # HEAD refusal + measured-quality brotli composed into HttplibRouteSink (pure, no socket, no PG)
@@ -2113,6 +2194,7 @@ if build_server
       'unit/server/test_mfa_disable_owner.cpp', # #6079 PR 2c: MfaDisableOwner one-transaction factor clear + session end + outcome audit row
       'unit/server/test_auto_approve.cpp',
       'unit/server/test_cidr_match.cpp',
+      'unit/server/test_client_key.cpp',       # #8307 part A: login client-key resolver + boot validation + real Pbkdf2Budget/RateLimiter occupancy (no PG)
       'unit/server/test_runtime_config_secret_redaction.cpp',
       'unit/server/test_runtime_config_store.cpp',
       'unit/server/test_nvd.cpp',
@@ -2320,20 +2402,29 @@ if build_server
       'unit/server/test_outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure, no PG)
       'unit/server/test_outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service over a fake backend (no PG)
       'unit/server/test_outbound_sender.cpp', # outbound REST engine (PR 1.6): the sender over fakes (no PG)
+      'unit/server/test_outbound_sender_token.cpp', # outbound REST engine (PR 3.1): the sender with an OAuth2 token source over fakes (no PG)
       'unit/server/test_outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check over fakes (no PG)
       'unit/server/test_outbound_submitter_authority_reads.cpp', # outbound REST engine (PR 1.8): the production reads behind that check over a real AuthDB + RbacStore, [pg][auth_db][outbound_authority_reads]
       'unit/server/test_outbound_backoff.cpp', # outbound REST engine (PR 1.7): retry delay (pure, no PG)
+      'unit/server/test_outbound_connection_health.cpp', # outbound REST engine (PR 2.7): per-connection health view (pure, no PG)
+      'unit/server/test_outbound_circuit_breaker.cpp', # outbound REST engine (PR 2.2): circuit breaker (pure, no PG)
       'unit/server/test_outbound_send_pacer.cpp', # outbound REST engine (PR 1.7): per-connection spacing (pure, no PG)
+      'unit/server/test_outbound_quota_groups.cpp', # outbound REST engine (PR 2.1): quota group holds, learned budgets, tickets, bounds (pure, no PG)
       'unit/server/test_outbound_audit_reconciler.cpp', # outbound REST engine (PR 1.7): audit_owed reconciler over a fake store (no PG)
       'unit/server/test_outbound_resolution_service.cpp', # outbound REST engine (PR 1.9): operator cancel and resolve service over a fake store (no PG)
+      'unit/server/test_outbound_replay_preview.cpp', # outbound REST engine (PR 2.4): the preview of a request's next send over a fixture catalogue (pure, no PG)
       'unit/server/test_outbound_request_store_resolution.cpp', # outbound REST engine (PR 1.9): cancel, resolve, attempts, gauges, [pg][outbound_resolution]
       'unit/server/test_outbound_request_store_claim.cpp', # outbound REST engine (PR 1.6): claim, intent, settle, reclaim, [pg][outbound_claim]
+      'unit/server/test_outbound_request_store_ordering.cpp', # outbound REST engine (PR 2.3): ordering key claim rule, release, caps, [pg][outbound_ordering]
+      'unit/server/test_outbound_ordering_property.cpp', # outbound REST engine (PR 2.3): ordering rule under random fault schedules, [pg][outbound_ordering_property]
       'unit/server/test_outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store, [pg][outbound_request] (some cases need no PG)
       'unit/server/test_outbound_request_retention.cpp', # outbound REST engine (PR 1.10): row and tombstone retention, [pg][outbound_retention] (some cases need no PG)
       'unit/server/test_outbound_connection_admin.cpp', # outbound REST engine (PR 1.4): body reading, views, destination check, audit detail (pure, no PG)
       'unit/server/test_outbound_connection_routes.cpp', # outbound REST engine (PR 1.4): /api/v1/outbound/connections, [pg][outbound_connection_routes]
       'unit/server/test_outbound_request_routes.cpp', # outbound REST engine (PR 1.8): /api/v1/outbound/requests over fakes (no PG)
       'unit/server/test_outbound_resolution_routes.cpp', # outbound REST engine (PR 1.9): cancel and resolve routes over a fake service (no PG)
+      'unit/server/test_outbound_panel_render.cpp', # outbound REST engine (PR 2.7): the panel renderer (pure, no PG)
+      'unit/server/test_outbound_panel_routes.cpp', # outbound REST engine (PR 2.7): the panel fragment, script route and script pins (TestRouteSink, no PG)
       'unit/server/test_mcp_tools_outbound.cpp', # outbound REST engine (PR 1.4): list/get_outbound_connection MCP tools
       'unit/server/test_outbound_submit_ticket.cpp', # outbound REST engine (PR 1.8): MCP submit arguments, ticket subject, gate checks (pure, no PG)
       'unit/server/test_oidc_egress_policy.cpp', # #5692: pure address-class policy for OIDC fetches
@@ -2393,6 +2484,7 @@ if build_server
       'unit/server/test_dispatch_chokepoint.cpp',
       'unit/server/test_four_eyes_gate.cpp', # four-eyes P1: the chokepoint matrix while enforcing (pure)
       'unit/server/test_four_eyes_state.cpp', # four-eyes P1: durable flag state (PG-executed) + boot/stale rules
+      'unit/server/test_four_eyes_automation.cpp', # four-eyes P2: the automation refusal header (pure)
       'unit/server/test_dispatch_secrets.cpp', # ADR-3011: the server seam of per-command secret delivery (pure)
       'unit/server/test_capability_catalogue.cpp',
       'unit/server/test_operator_surface_twins.cpp',
@@ -2455,6 +2547,7 @@ if build_server
       'unit/server/test_device_routes.cpp',
       'unit/server/test_device_lens_routes.cpp', # ADR-0031 WS-A4 wave 2: DEX/Guardian device lenses (no public twin — outside the seam)
       'unit/server/test_hardware_list_model.cpp', # round-3: Hardware CI list/record pure model
+      'unit/server/test_hardware_derived_facts.cpp', # pure device type / CPU lineage / marketing name derivation
       'unit/server/test_hardware_actions_model.cpp', # the action catalogue shared by the lens and its twins
       'unit/server/test_bulk_ci_page_model.cpp', # bulk device-CI keyset page: params, cursor, scope walk, JSON
       'unit/server/test_device_removals_page_model.cpp', # device removals feed page model: params, cursor, page walk, refusals, JSON
@@ -2542,6 +2635,7 @@ if build_server
       'unit/server/test_workflow_execution_list_routes.cpp', # GET /api/v1/workflow-executions via TestRouteSink (no PG)
       'unit/server/test_workflow_execute_twins.cpp', # #2146 batch B: POST /api/v1/workflows/{id}/execute + the shared sequence (no PG)
       'unit/server/test_guardian_baseline_model.cpp', # pure shared Baseline read model
+      'unit/server/test_guardian_baseline_ops.cpp', # shared Baseline write sequences: pure parse + Postgres-backed statuses and hook order
       'unit/server/test_guardian_api.cpp', # ADR-0031 WS-A4: the ninth per-family in-process API seam (Guardian read)
       'unit/server/test_spark_fleet_tags.cpp',
       'unit/server/test_guardian_journal_fleet_tags.cpp',
@@ -2601,6 +2695,8 @@ if build_server
       'unit/server/test_rest_mgmt_group_audit_first.cpp', # #7074: REST group create, add member and remove member store their `attempted` audit row first
       'unit/server/test_rest_mgmt_group_audit_real_auth.cpp', # #7074: the same routes through the production AuthRoutes + AuditStore wiring (no stub in the identity path)
       'unit/server/test_mgmt_group_agent_known.cpp', # #6967/#7074: add member flags an unknown agent id (pure classification, no PG)
+      'unit/server/test_rest_guardian_baseline_writes.cpp', # POST/PUT /api/v1/guaranteed-state/baselines over stub gates: statuses, bodies, attempted/closing audit rows, bounds, step-up, same-site
+      'unit/server/test_rest_guardian_baseline_writes_real_gate_authz.cpp', # the same two routes over the real gates: global-only Write, service-scoped refusal, tiers, engine principal
       'unit/server/test_rest_guardian_baselines_real_gate_authz.cpp', # GET /api/v1/guaranteed-state/baselines[/{id}] over the real gates: global-only Read, service-scoped refusal, fail-closed detail audit
       'unit/server/test_rest_rbac_role_reads.cpp', # PR-0b: GET /rbac/roles + /rbac/roles/{role}/permissions fail closed (503) and 404 an unknown role
       'unit/server/test_rest_management_group_detail_degrade.cpp', # #1762 governance round-1: GET /management-groups/{id} fails closed on a degraded member read
@@ -2622,6 +2718,7 @@ if build_server
       'unit/server/test_mcp_tools_containment.cpp', # Seam PR2: list_quarantined_devices registry tool (gate, scope, degrade, audit, byte identity with the REST body)
       'unit/server/test_mcp_tools_crypto.cpp',     # #6558 PR2: the seven /crypto MCP tools (gate, confinement, audit-first layout write, retry hints, unwired providers)
       'unit/server/test_mcp_tools_dex.cpp',        # #6087: get/set/reset_dex_score_policy registry tools (gates, tiers, approval, If-Match/dry_run, audit-first, audit_persisted, retry hints, unwired providers)
+      'unit/server/test_mcp_tools_guardian_baseline.cpp', # create/update_guardian_baseline registry tools (tier, service scope, RBAC, bounds, rule ids, conflict, attempted-first audit, audit_persisted, retry hints, unwired closures)
       'unit/server/test_revocation_source_degrade_wiring_lexical.cpp', # #7153: LEXICAL check (not behaviour) that server.cpp pre-seeds the CRL source degrade reasons (dns_busy included) and increments the counter under the reason it is handed, and that the service spells dns_busy for both lookup refusals, scanned from the sources at test run time
       'unit/server/test_delivery_pool_metrics_wiring_lexical.cpp', # #7153: LEXICAL pin (not behaviour) that server.cpp registers the delivery pool metrics once and publishes each store under its own label from its own accessors, and that the OIDC resolver pool publisher is registered once and published once on the same tick and `bounded_resolve` counts through `note_outcome` once, scanned from server.cpp and bounded_resolver.hpp at test run time
       'unit/server/test_hw_ci_detail_wiring_lexical.cpp', # #7163: LEXICAL pin (not behaviour) that the hw_ci_detail_fn closure in server.cpp is the one handed to the REST routes and the MCP tools, and that CiRead::WithSections selects get_device_ci_with_sections, scanned from server.cpp at test run time
@@ -2827,8 +2924,10 @@ if build_server
       'unit/server/test_software_licensing_store.cpp',
       'unit/server/test_software_licensing_ingestion.cpp',
       'unit/server/test_app_usage_store.cpp',       # Wave 7b PR7b.2
+      'unit/server/test_protection_store.cpp',      # protection daily-sync source: Postgres store
       'unit/server/test_certificate_inventory.cpp',  # slice-2 PR 2a-2a: store, ingest seam, lint
       'unit/server/test_app_usage_ingestion.cpp',   # Wave 7b PR7b.2
+      'unit/server/test_protection_ingestion.cpp',  # protection daily-sync source: parser and ingest seam
       'unit/server/test_app_usage_routes.cpp',      # Wave 7b PR7b.2
       'unit/server/test_device_inventory_store.cpp',
       'unit/server/test_device_ci_write_pause.cpp', # #7730: write pause + ingest-seam gate
@@ -4136,8 +4235,9 @@ test('macOS Endpoint Security app packaging',
   _python3_test,
   args: [files('test_macos_app_packaging.py')],
   suite: 'agent',
-  # 159 cases: 45 s measured on a Mac at load average 6, and 86 s with 157 cases at load average 22; the
-  # bound leaves room for a loaded CI runner.
+  # 45 s measured on a Mac at load average 6 with 159 cases, and 86 s with 157 cases at load average 22.
+  # #10962 added 14 cases, harness self-tests that spend about 15 s in deliberate timeouts. The bound
+  # leaves room for a loaded CI runner.
   timeout: 240,
 )
 # The user-session bridge's Objective-C++ targets must carry the project's deployment target (their
@@ -4904,6 +5004,15 @@ test('middleware definition columns',
   timeout: 30,
 )
 
+# device.wifi.connected (content/definitions/wifi.yaml): row_kind first with the discriminator, then the seven cells
+# format_connected_row writes.
+test('wifi definition columns',
+  _python3_test,
+  args: [files('test_wifi_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # The files definitions (content/definitions/files.yaml and search_dir in t2_capabilities.yaml):
 # the search and package_files columns pinned to the wire rows the plugin and the shared coverage
 # header emit (ten row kinds), the parameter grammar and its bounds, the approval modes against the
@@ -5586,8 +5695,9 @@ test('server outbound destination guard wiring lexical gate (#8277)',
 
 # #9380: the outbound transport (outbound_transport.{hpp,cpp}) keeps httplib out of its header,
 # lets only outbound_transport.cpp and the outcome unit test include outbound_send_classify.hpp,
-# lets no other file under server/core/src include the transport header except the two engine
-# headers outbound_prepare.hpp and outbound_credential_injection.hpp (unit tests include it too),
+# lets no other file under server/core/src include the transport header except the engine files
+# outbound_prepare.hpp, outbound_credential_injection.hpp, outbound_sender.{hpp,cpp} and
+# outbound_token.hpp (unit tests include it too),
 # has one hardened client site with set_path_encode(false), cuts only through the close
 # guard and never follows a redirect. Lexical; carries its own mutation self-test.
 test('outbound transport lexical gate (#9380)',
@@ -5624,6 +5734,20 @@ test('outbound REST engine seam lexical gate (PR 1.1a)',
   timeout: 60,
 )
 
+# Outbound REST engine (PR 3.1): the token module gate. outbound_token.{hpp,cpp} logs nothing,
+# has no HTTP client of its own (the one call is OutboundTransport::send), reads one JSON document
+# through the strict parser and names only access_token, token_type and expires_in, keeps its one
+# send and one credential open outside the cache lock, has no unbounded wait or thread, wipes the
+# request and the response body, builds the Authorization header only through the injector, never
+# puts the token in a URL and keeps every literal ASCII. Lexical; carries its own mutation
+# self-tests.
+test('outbound REST engine token lexical gate (PR 3.1)',
+  _python3_test,
+  args: [files('test_outbound_token_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # Outbound REST engine (PR 1.10): the retention gate. Rows of the request, attempt and dedup tombstone
 # tables leave only through the two shared clock-guarded passes, the attempt cascade and the store's
 # tombstone trigger (no hand-written DELETE); both passes keep the pinned windows, caps, Decline policy,
@@ -5640,12 +5764,69 @@ test('outbound REST engine retention lexical gate (PR 1.10)',
   timeout: 60,
 )
 
+# Outbound REST engine (PR 2.3): the ordering key gate. The blocking states have one live spelling
+# (the constant the claim and the read of `blocked_by` use; migration 5 keeps its own frozen copy,
+# equal to it today); the claim holds the ordering predicate over the same connection, submitter and
+# key with a strictly earlier position; the prune and payload-drop expressions let no keyed `dead`
+# request through while the texts migrations 3 and 4 applied are unchanged; the key's value reaches
+# no log line or audit detail; and the ordering sequence is created with CACHE 1 and probed for it
+# at open. Lexical; carries its own mutation self-tests.
+test('outbound REST engine ordering key lexical gate (PR 2.3)',
+  _python3_test,
+  args: [files('test_outbound_ordering_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# Outbound REST engine (PR 2.4): the replay gate. The preview includes no transport, credential or
+# store header and names no `open_credential`, `inject_credential` or `send(`; the replay UPDATE
+# moves only a `dead` request that still holds its payload, raises the generation and never assigns
+# the ordering position; the replay route has a fresh-MFA step-up row; the credential header of a
+# preview carries only the fixed `[credential]` text; and the replay audit action has one spelling.
+# Lexical; carries its own mutation self-tests.
+test('outbound REST engine replay lexical gate (PR 2.4)',
+  _python3_test,
+  args: [files('test_outbound_replay_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# The outbound circuit breaker (PR 2.2): the breaker files are a pure leaf (no I/O, no clock read,
+# no thread), its defaults and names are pinned, and the sender admits each send through it before
+# the send intent and leaves open connections out of the claim. Lexical; carries its own mutation
+# self-tests.
+test('outbound REST engine circuit breaker lexical gate (PR 2.2)',
+  _python3_test,
+  args: [files('test_outbound_circuit_breaker_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+# The Outbound connections panel (PR 2.7): includes, escaping, script, gate order, securables, docs.
+# Lexical; carries its own self-tests.
+test('outbound REST engine connections panel lexical gate (PR 2.7)',
+  _python3_test,
+  args: [files('test_outbound_panel_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # The shipped outbound packs' content rules (PR 1.11): strict JSON, every mutation declares class
 # none with no repeat_safe, no credential-named key or URL in a pack, plain path segments. Lexical;
 # carries its own self-tests.
 test('outbound REST engine pack content lexical gate (PR 1.11)',
   _python3_test,
   args: [files('test_outbound_pack_content_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# Outbound REST engine (PR 2.1): the quota engine stays pure of I/O, clock and threads, calls nothing
+# out under its one lock, names no vendor rate-limit header (the sender included), keeps its three
+# counters label-safe and documented, and holds the table bounds and the 72 hour cap. Lexical;
+# carries its own mutation self-tests.
+test('outbound REST engine quota lexical gate (PR 2.1)',
+  _python3_test,
+  args: [files('test_outbound_quota_lexical.py')],
   suite: 'docs',
   timeout: 60,
 )
@@ -5668,6 +5849,16 @@ test('agent tag key custody lexical gate',
 test('plugin bounded OS call lexical gate (ADR-3008)',
   _python3_test,
   args: [files('test_bounded_os_call_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# ADR-3020: the app_usage foreground collector reads no window text or class name, sends no message
+# to another window, starts no thread of its own, and builds every row in one function. Lexical;
+# carries its own mutation self-test.
+test('app_usage foreground no-window-text lexical gate (ADR-3020)',
+  _python3_test,
+  args: [files('test_app_usage_no_window_text_lexical.py')],
   suite: 'agent',
   timeout: 30,
 )
@@ -5752,9 +5943,14 @@ test('HKEY_USERS listing callers refuse a failed listing lexical gate (#7035)',
   timeout: 30,
 )
 
-# Row-12 mount-table consumers: source-text gate that remote_access_audit, virtualization, runtimes,
+# Mount-table consumers: source-text gate that remote_access_audit, virtualization, runtimes,
 # middleware and files each read the mount table through the shared reader composition and hold no
-# reader of their own (the unit tests rebuild the composition, so only this gate fails when a binding changes).
+# reader of their own, and that the three Linux certificates shells bind the strict read and hand its
+# optional on unchanged (the unit tests rebuild the composition, so only this gate fails when a binding changes).
+# It also pins the direct calls of the shared reader and matchers (agent core's own_proc_visibility,
+# disk_actions, the virtualization matchers, the ioc and procfetch checked opens built from the guard's
+# refused mounts), the macOS reader (privacy_permissions' seam, and the one getmntinfo_r_np call), and scans
+# agents/, server/, sdk/ and common/ for any other direct mount-table read against a frozen, shrink-only list.
 test('mount-table consumers read through the shared reader lexical gate (ADR-3013)',
   _python3_test,
   args: [files('test_mount_guard_sibling_pin_lexical.py')],
@@ -6235,6 +6431,19 @@ test('agent decommission cascade wiring lexical gate (#5675)',
   timeout: 60,
 )
 
+# AM-12 wiring pin for the `protection` daily-sync source: both ReportInventory handlers call the
+# ingest helper behind an open-store guard and nack a throw, the store's replace and delete take the
+# per-agent advisory lock once each (the touch never), boot refuses a store that does not open and
+# readiness reports it, and the agent looks the antivirus and bitlocker plugins up and registers
+# the source once. Every unit test builds its own seam, so none sees a production seam left
+# unconnected. Carries its own in-memory mutation self-test. No build required. Suite 'docs'.
+test('protection source wiring lexical gate (AM-12)',
+  _python3_test,
+  args: [files('test_protection_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # Echo rename upgrade window: static lexical gate pinning that agent.cpp still CALLS the tested
 # tar.db adoption helper and the KV re-key after KvStore::open( and before the first plugin
 # init (no Agent::run() seam exists to test that, #1492). Carries its own in-memory mutation
@@ -6366,6 +6575,14 @@ test('agent reserved path keys lexical gate',
 test('mfa failure budget wiring lexical gate',
   _python3_test,
   args: [files('test_mfa_budget_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+# #8307: ONE login client-key resolver, two call sites (limiter + PBKDF2 budget), never req.remote_addr
+# for the budget (source-text only, so Python; suite 'docs').
+test('login client key wiring lexical gate',
+  _python3_test,
+  args: [files('test_client_key_wiring_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )
@@ -7236,6 +7453,23 @@ test('policy dispatch wiring lexical selftest',
   timeout: 30,
 )
 
+# Four-eyes P2: server.cpp keeps handing the five automations their four-eyes refusal seam (an
+# automation built without one loses its early, typed refusal and is refused only at send, and
+# every unit test builds its own seam). The --selftest run removes each required statement in
+# memory; both also run in docs-lint.yml.
+test('four-eyes automation wiring lexical',
+  _python3_test,
+  args: [files('test_four_eyes_automation_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('four-eyes automation wiring lexical selftest',
+  _python3_test,
+  args: [files('test_four_eyes_automation_wiring_lexical.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # #9163: only the sanctioned sites read a dispatch record's owner; the gate scans the server tree and
 # runs its own in-memory mutation self-test.
 test('record owner read site lexical gate (#9163)',
@@ -7473,6 +7707,22 @@ test('stream wiring lexical selftest (#7815)',
   timeout: 120,
 )
 
+# #11004: the result-set sweep and the stale-claim release repeat their selection condition in the
+# outer statement, so a row changed while the statement waited for its lock is left alone. Best-effort
+# lexical check plus a selftest that mutates the sources in memory.
+test('sweep recheck lexical (#11004)',
+  _python3_test,
+  args: [files('test_sweep_recheck_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+test('sweep recheck lexical selftest (#11004)',
+  _python3_test,
+  args: [files('test_sweep_recheck_lexical.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 120,
+)
+
 # #7815: every server-rendered legacy `/events` htmx SSE consumer carries sse-close="stream-closed",
 # so the htmx SSE extension stops at the server's final frame instead of retrying a closed stream
 # forever (backing off to once a minute). Best-effort lexical tripwire plus a selftest.
@@ -7531,6 +7781,23 @@ test('guardian/spark log-injection tripwire (#4665)',
 test('dex score-policy single-writer tripwire (#6086)',
   _python3_test,
   args: [files('test_dex_score_policy_key_writer_tripwire.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# BaselineStore::update_baseline writes every scalar column from the caller's copy of the row:
+# it is for the store's own tests and fixtures, and no production source may call it.
+test('baseline store update_baseline test-only lexical gate',
+  _python3_test,
+  args: [files('test_baseline_store_update_baseline_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# A members-replacing Baseline update must carry the version token on the REST and MCP twins.
+test('baseline member precondition wiring lexical gate',
+  _python3_test,
+  args: [files('test_baseline_member_precondition_wiring_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )

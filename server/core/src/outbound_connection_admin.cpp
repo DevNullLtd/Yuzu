@@ -106,9 +106,108 @@ struct WipeCredential {
     return v;
 }
 
+[[nodiscard]] std::string host_port(const std::string& host, std::uint16_t port) {
+    const bool v6 = host.find(':') != std::string::npos;
+    return (v6 ? "[" + host + "]" : host) + ":" + std::to_string(port);
+}
+
 [[nodiscard]] std::string host_port_of(const ConnectionSpec& spec) {
-    const bool v6 = spec.host.find(':') != std::string::npos;
-    return (v6 ? "[" + spec.host + "]" : spec.host) + ":" + std::to_string(spec.port);
+    return host_port(spec.host, spec.port);
+}
+
+/// The `oauth` object of a body as settings (`connection_host` is the default token host), or a
+/// fault message.
+[[nodiscard]] std::expected<OAuthSettings, BodyFault>
+read_oauth(const json& object, const std::string& connection_host) {
+    constexpr std::string_view kShape =
+        "oauth must be an object with token_path, client_auth and optional token_host, "
+        "token_port, scope and extra_fields";
+    if (!object.is_object() || !only_keys(object, {"token_host", "token_port", "token_path",
+                                                   "client_auth", "scope", "extra_fields"}))
+        return std::unexpected(BodyFault{kShape});
+    OAuthSettings oauth;
+
+    if (object.contains("token_host")) {
+        const auto* host = string_at(object, "token_host");
+        if (host == nullptr)
+            return std::unexpected(BodyFault{"oauth.token_host must be a string"});
+        oauth.token_host = *host;
+    } else {
+        oauth.token_host = connection_host;
+    }
+
+    oauth.token_port = 443;
+    if (const auto it = object.find("token_port"); it != object.end()) {
+        const auto port = positive_integer(*it, 65535);
+        if (!port)
+            return std::unexpected(
+                BodyFault{"oauth.token_port must be an integer from 1 to 65535"});
+        oauth.token_port = static_cast<std::uint16_t>(*port);
+    }
+
+    const auto* path = string_at(object, "token_path");
+    if (path == nullptr)
+        return std::unexpected(BodyFault{"oauth.token_path is required and must be a string"});
+    oauth.token_path = *path;
+
+    const auto* client_auth = string_at(object, "client_auth");
+    const auto style =
+        client_auth == nullptr ? std::nullopt : oauth_client_auth_from_name(*client_auth);
+    if (!style)
+        return std::unexpected(
+            BodyFault{"oauth.client_auth is required and must be basic or form"});
+    oauth.client_auth = *style;
+
+    if (object.contains("scope")) {
+        const auto* scope = string_at(object, "scope");
+        if (scope == nullptr)
+            return std::unexpected(BodyFault{"oauth.scope must be a string"});
+        oauth.scope = *scope;
+    }
+
+    if (const auto it = object.find("extra_fields"); it != object.end()) {
+        constexpr std::string_view kExtraShape =
+            "oauth.extra_fields must be a list of {name, value} strings";
+        if (!it->is_array())
+            return std::unexpected(BodyFault{kExtraShape});
+        // Bounded here so the list is never built past the limit validate_connection applies.
+        if (it->size() > kMaxOAuthExtraFields)
+            return std::unexpected(BodyFault{"oauth.extra_fields is limited to 8 entries"});
+        for (const auto& entry : *it) {
+            if (!entry.is_object() || !only_keys(entry, {"name", "value"}))
+                return std::unexpected(BodyFault{kExtraShape});
+            const auto* field = string_at(entry, "name");
+            const auto* value = string_at(entry, "value");
+            if (field == nullptr || value == nullptr)
+                return std::unexpected(BodyFault{kExtraShape});
+            oauth.extra.push_back({*field, *value});
+        }
+    }
+    return oauth;
+}
+
+[[nodiscard]] json oauth_json(const OAuthSettings& oauth) {
+    json extra = json::array();
+    for (const auto& field : oauth.extra)
+        extra.push_back(json{{"name", field.name}, {"value", field.value}});
+    return json{
+        {"token_host", oauth.token_host}, {"token_port", oauth.token_port},
+        {"token_path", oauth.token_path}, {"client_auth", std::string{name(oauth.client_auth)}},
+        {"scope", oauth.scope},           {"extra_fields", std::move(extra)}};
+}
+
+/// The audit words for the token endpoint: scheme, host and port, a fingerprint of the whole URL
+/// and the client authentication. Never the scope or an extra field.
+[[nodiscard]] std::string oauth_audit_detail(const OAuthSettings& oauth) {
+    const std::string url =
+        "https://" + host_port(oauth.token_host, oauth.token_port) + oauth.token_path;
+    std::string out;
+    if (const auto origin = url_has_control_bytes(url) ? std::string{} : url_scheme_host(url);
+        !origin.empty())
+        out = " token_url=" + origin;
+    out += " token_url_fp=" + url_fingerprint(url);
+    out += " client_auth=" + std::string{name(oauth.client_auth)};
+    return out;
 }
 
 [[nodiscard]] json definitions_json(const std::vector<DefinitionRef>& refs) {
@@ -157,7 +256,8 @@ std::expected<ConnectionRequest, BodyFault> parse_connection_body(std::string_vi
         const std::string_view key = item.key();
         if (key != "slug" && key != "host" && key != "port" && key != "path_prefix" &&
             key != "auth_scheme" && key != "api_key_header" && key != "allowed_definitions" &&
-            key != "credential" && !(replace && key == "revision"))
+            key != "credential" && key != "quota_group" && key != "oauth" &&
+            !(replace && key == "revision"))
             return refuse("the body holds an unknown field");
     }
 
@@ -194,14 +294,34 @@ std::expected<ConnectionRequest, BodyFault> parse_connection_body(std::string_vi
     const auto* scheme = string_at(doc, "auth_scheme");
     const auto auth = scheme == nullptr ? std::nullopt : scheme_named(*scheme);
     if (!auth)
-        return refuse("auth_scheme must be none, basic, bearer_static or api_key_header");
+        return refuse("auth_scheme must be none, basic, bearer_static, api_key_header or "
+                      "oauth2_client_credentials");
     spec.auth = *auth;
+
+    const auto oauth = doc.find("oauth");
+    if (spec.auth == AuthScheme::OAuth2ClientCredentials) {
+        if (oauth == doc.end())
+            return refuse("oauth is required for auth_scheme oauth2_client_credentials");
+        auto settings = read_oauth(*oauth, spec.host);
+        if (!settings)
+            return std::unexpected(settings.error());
+        spec.oauth = std::move(*settings);
+    } else if (oauth != doc.end()) {
+        return refuse("oauth is only for auth_scheme oauth2_client_credentials");
+    }
 
     if (doc.contains("api_key_header")) {
         const auto* header = string_at(doc, "api_key_header");
         if (header == nullptr)
             return refuse("api_key_header must be a string");
         spec.api_key_header = *header;
+    }
+
+    if (doc.contains("quota_group")) {
+        const auto* group = string_at(doc, "quota_group");
+        if (group == nullptr)
+            return refuse("quota_group must be a string");
+        spec.quota_group = *group;
     }
 
     if (const auto it = doc.find("allowed_definitions"); it != doc.end()) {
@@ -273,6 +393,8 @@ Refusal refusal_of(ConnectionError error) noexcept {
         return caller(400, "path_prefix must be empty or a canonical path");
     case E::BadAuthHeader:
         return caller(400, "api_key_header is not allowed for this auth_scheme or name");
+    case E::BadOAuth:
+        return caller(400, "oauth settings are not valid for this auth_scheme");
     case E::BadCredential:
         return caller(400, "credential is not valid for this auth_scheme");
     case E::CredentialRequired:
@@ -287,6 +409,9 @@ Refusal refusal_of(ConnectionError error) noexcept {
         return caller(400, "allowed_definitions is limited to 256 entries");
     case E::AuthHeaderClash:
         return caller(400, "api_key_header is also a header of an allowed definition");
+    case E::BadQuotaGroup:
+        return caller(400, "quota_group must be empty or a lower-case identifier of at most 64 "
+                           "characters");
     case E::SlugImmutable:
         return caller(400, "slug cannot be changed");
     case E::SlugTaken:
@@ -312,10 +437,12 @@ Refusal refusal_of(ConnectionError error) noexcept {
     return store_unavailable;
 }
 
-HostVerdict judge_host(const ConnectionSpec& spec, net::LookupFn lookup,
-                       const std::shared_ptr<net::ResolverPool>& pool) {
+namespace {
+
+[[nodiscard]] HostVerdict judge_origin(const std::string& authority, net::LookupFn lookup,
+                                       const std::shared_ptr<net::ResolverPool>& pool) {
     const auto vetted =
-        vet_delivery_destination("https://" + host_port_of(spec), DestinationPolicy::public_only(),
+        vet_delivery_destination("https://" + authority, DestinationPolicy::public_only(),
                                  kHostLookupTimeout, std::move(lookup), pool);
     switch (vetted.verdict) {
     case DestinationVerdict::Allow:
@@ -330,25 +457,50 @@ HostVerdict judge_host(const ConnectionSpec& spec, net::LookupFn lookup,
     return HostVerdict::Unresolved;
 }
 
+} // namespace
+
+HostVerdict judge_host(const ConnectionSpec& spec, net::LookupFn lookup,
+                       const std::shared_ptr<net::ResolverPool>& pool) {
+    return judge_origin(host_port_of(spec), std::move(lookup), pool);
+}
+
+HostVerdict judge_token_host(const ConnectionSpec& spec, net::LookupFn lookup,
+                             const std::shared_ptr<net::ResolverPool>& pool) {
+    return judge_origin(host_port(spec.oauth.token_host, spec.oauth.token_port), std::move(lookup),
+                        pool);
+}
+
+bool oauth_credential_must_be_resent(const ConnectionSpec& stored,
+                                     const ConnectionSpec& replacement) noexcept {
+    return stored.auth == AuthScheme::OAuth2ClientCredentials &&
+           replacement.auth == AuthScheme::OAuth2ClientCredentials &&
+           stored.oauth.client_auth != OAuthClientAuth::Basic &&
+           replacement.oauth.client_auth == OAuthClientAuth::Basic;
+}
+
 nlohmann::json connection_view(const Connection& c, const DefinitionCatalogue& catalogue) {
     json allowed = json::array();
     for (const auto& ref : c.spec.allowed)
         allowed.push_back(json{{"pack", ref.pack},
                                {"definition_id", ref.id},
                                {"available", catalogue.find(ref.pack, ref.id) != nullptr}});
-    return json{{"id", c.id},
-                {"slug", c.spec.slug},
-                {"host", c.spec.host},
-                {"port", c.spec.port},
-                {"path_prefix", c.spec.path_prefix},
-                {"auth_scheme", std::string{name(c.spec.auth)}},
-                {"api_key_header", c.spec.api_key_header},
-                {"has_credential", c.spec.auth != AuthScheme::None},
-                {"paused", c.paused},
-                {"revision", c.revision},
-                {"allowed_definitions", std::move(allowed)},
-                {"created_at", c.created_at},
-                {"updated_at", c.updated_at}};
+    json view{{"id", c.id},
+              {"slug", c.spec.slug},
+              {"host", c.spec.host},
+              {"port", c.spec.port},
+              {"path_prefix", c.spec.path_prefix},
+              {"auth_scheme", std::string{name(c.spec.auth)}},
+              {"api_key_header", c.spec.api_key_header},
+              {"quota_group", c.spec.quota_group},
+              {"has_credential", c.spec.auth != AuthScheme::None},
+              {"paused", c.paused},
+              {"revision", c.revision},
+              {"allowed_definitions", std::move(allowed)},
+              {"created_at", c.created_at},
+              {"updated_at", c.updated_at}};
+    if (c.spec.auth == AuthScheme::OAuth2ClientCredentials)
+        view["oauth"] = oauth_json(c.spec.oauth);
+    return view;
 }
 
 nlohmann::json connection_projection(const Connection& c) {
@@ -357,6 +509,7 @@ nlohmann::json connection_projection(const Connection& c) {
                 {"paused", c.paused},
                 {"auth_scheme", std::string{name(c.spec.auth)}},
                 {"origin", "https://" + host_port_of(c.spec)},
+                {"quota_group", c.spec.quota_group},
                 {"allowed_definitions", definitions_json(c.spec.allowed)}};
 }
 
@@ -367,8 +520,12 @@ std::string connection_audit_detail(std::string_view cid, const ConnectionSpec& 
                                                                 : "none";
     std::string out = "cid=" + std::string{cid} + " slug=" + audit_token(spec.slug) + " " +
                       url_audit_detail("https://" + host_port_of(spec) + spec.path_prefix) +
-                      " auth=" + std::string{name(spec.auth)} + " credential=" + change +
-                      " definitions=" + std::to_string(spec.allowed.size());
+                      " auth=" + std::string{name(spec.auth)};
+    if (spec.auth == AuthScheme::OAuth2ClientCredentials)
+        out += oauth_audit_detail(spec.oauth);
+    out += std::string{" credential="} + change +
+           " definitions=" + std::to_string(spec.allowed.size()) +
+           " quota_group=" + audit_token(spec.quota_group);
     if (before != nullptr)
         out += " added=" + difference(spec.allowed, before->allowed) +
                " removed=" + difference(before->allowed, spec.allowed);

@@ -52,6 +52,7 @@
 #include <cstdint>
 #include <iterator>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -286,6 +287,12 @@ struct MountTable {
     /// The firmlinks of macOS that were read AND verified (verified_firmlinks), set only by a reader that made that
     /// bounded read; absent otherwise. Absent is never "no firmlinks": the plan reads it as "not known".
     std::optional<std::vector<Firmlink>> firmlinks;
+    /// The mount points a mount-table read treats as network for a layer, each once: where a kept network or
+    /// strict-network mount (an autofs trigger excepted) or overlay is covered by an entry the reader's keep rule
+    /// refuses, whatever that entry's type, or by a kept entry that is not a network type or is an autofs trigger; a
+    /// covered autofs trigger leaves none. `entries` holds the covering mount only when the keep rule takes it
+    /// (overlay_backing reads these beside the entries).
+    std::set<std::string> covered_network;
 };
 
 namespace detail {
@@ -519,14 +526,15 @@ enum class OverlayBacking {
 /// Whether the overlay `overlay` (an entry whose super_options the reader kept) is backed by local directories. A
 /// layer is judged by its spelling in the options, unescaped, on a component boundary against every network-type
 /// mount point (is_network_mount_fstype) and every strict-network one (is_strict_network_fstype: a bare `fuse`, an
-/// unlisted `fuse.<suffix>`) of `table`, wherever the mount is listed. A layer that is relative, holds an
-/// empty, `.` or `..` component, a control byte, or is the data-only separator of a layer list (an empty entry) cannot
-/// be placed on a mount by its text, and an overlay with no lowerdir has no layer to judge: both are `unjudged`, and an
-/// unjudged overlay is never read as local. A layer on a network mount makes the overlay `network` even when another
-/// layer is unjudged. A layer whose own mount (the longest one holding it) is another overlay takes that overlay's
-/// answer (to a depth of four), so an overlay over an overlay over a network mount is `network` and one whose backing
-/// overlay is unjudged is `unjudged`. The spelling is not resolved: a layer reached through a link is judged as the
-/// options name it.
+/// unlisted `fuse.<suffix>`) of `table`, wherever the mount is listed, and against every point of
+/// table.covered_network (a covered network mount or overlay: see MountTable::covered_network). A layer that is
+/// relative, holds an empty, `.` or `..` component, a control byte, or is the data-only separator of a layer list (an
+/// empty entry) cannot be placed on a mount by its text, and an overlay with no lowerdir has no layer to judge: both
+/// are `unjudged`, and an unjudged overlay is never read as local. A layer on a network mount makes the overlay
+/// `network` even when another layer is unjudged. A layer whose own mount (the longest one holding it) is another
+/// overlay takes that overlay's answer (to a depth of four), so an overlay over an overlay over a network mount is
+/// `network` and one whose backing overlay is unjudged is `unjudged`. The spelling is not resolved: a layer reached
+/// through a link is judged as the options name it.
 [[nodiscard]] inline OverlayBacking overlay_backing(const MountEntry& overlay, const MountTable& table, int depth = 0) {
     if (detail::option_value(overlay.super_options, "lowerdir").empty())
         return OverlayBacking::unjudged;
@@ -535,6 +543,7 @@ enum class OverlayBacking {
     for (const MountEntry& e : table.entries)
         if (is_network_mount_fstype(e.fstype) || is_strict_network_fstype(e.fstype)) // the macOS names are on the first list only
             network.push_back(e.mount_point);
+    network.insert(network.end(), table.covered_network.begin(), table.covered_network.end());
     // A layer on a network mount is network whatever the other layers read: a positive match wins over unjudged.
     bool unjudged = false;
     std::vector<std::string> plain;

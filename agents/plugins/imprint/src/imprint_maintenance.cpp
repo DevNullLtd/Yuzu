@@ -9,7 +9,7 @@
 namespace yuzu::imprint {
 
 TickOutcome run_tick(ImprintDb& db, const std::function<bool()>& stop_requested,
-                     int64_t now_epoch_seconds) {
+                     int64_t now_epoch_seconds, StuckLog& stuck_log) {
     TickOutcome outcome = TickOutcome::idle;
     for (int batch = 0; batch < kMaxBatchesPerTick && !stop_requested(); ++batch) {
         // Each batch reads the settings under the store lock it runs in: off, it does nothing, so no
@@ -19,12 +19,16 @@ TickOutcome run_tick(ImprintDb& db, const std::function<bool()>& stop_requested,
             spdlog::warn("Imprint: the budget could not be enforced: {}", step.error());
             return TickOutcome::store_error;
         }
+        const auto line = stuck_log.note(step->pending && step->stuck, now_epoch_seconds);
+        if (line == StuckLog::Line::cleared)
+            spdlog::info("Imprint: the store has left the over-budget state: it is within its budget, "
+                         "or the index is switched off");
+        else if (line != StuckLog::Line::none)
+            spdlog::warn("Imprint: the store is over its budget and has nothing left to evict");
         if (!step->pending)
             return TickOutcome::idle; // off, or within the budget
-        if (step->stuck) {
-            spdlog::warn("Imprint: the store is over its budget and has nothing left to evict");
+        if (step->stuck)
             return TickOutcome::idle;
-        }
         outcome = TickOutcome::more;
     }
     return outcome;

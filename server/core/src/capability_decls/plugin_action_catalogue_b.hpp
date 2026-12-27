@@ -53,12 +53,12 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 66> kPluginActionCatalogueB{{
+inline constexpr std::array<CommandCapability, 69> kPluginActionCatalogueB{{
     // ── hardware (agents/plugins/hardware/src/hardware_plugin.cpp) ────────
-    // 13 actions, all pure fact-collection (manufacturer/model/BIOS/CPU/
-    // memory/disks/drivers/drivers_inventory/serial+UUID, plus chassis/baseboard/swap/machine_id:
-    // Windows and Linux read all four, macOS reads swap and answers the other three unsupported
-    // (no source))
+    // 14 actions, all pure fact-collection (manufacturer/model/BIOS/CPU/
+    // memory/disks/drivers/drivers_inventory/serial+UUID, plus chassis/baseboard/swap/machine_id/
+    // model_name: Windows and Linux read all five, macOS reads swap and model_name and answers
+    // the other three unsupported (no source))
     // — no host-state write anywhere.
     {
         .plugin = "hardware",
@@ -195,6 +195,17 @@ inline constexpr std::array<CommandCapability, 66> kPluginActionCatalogueB{{
     {
         .plugin = "hardware",
         .action = "machine_id",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "hardware",
+        .action = "model_name",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Inventory",
@@ -602,7 +613,7 @@ inline constexpr std::array<CommandCapability, 66> kPluginActionCatalogueB{{
     },
 
     // ── processes (agents/plugins/processes/src/processes_plugin.cpp) ─────
-    // 5 actions, all process-enumeration reads (list/hashed/tree/query/detail) —
+    // 6 actions, all process-enumeration reads (list/hashed/tree/query/detail/open_files) —
     // never sends a signal or otherwise touches a process.
     {
         .plugin = "processes",
@@ -659,6 +670,17 @@ inline constexpr std::array<CommandCapability, 66> kPluginActionCatalogueB{{
         .system_reserved = false,
         .execute_gate = ExecuteGate::None,
     },
+    {
+        .plugin = "processes",
+        .action = "open_files",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
 
     // ── procfetch (agents/plugins/procfetch/src/procfetch_plugin.cpp) ─────
     // 1 action: process enumeration + executable SHA-1 — read-only.
@@ -689,7 +711,7 @@ inline constexpr std::array<CommandCapability, 66> kPluginActionCatalogueB{{
     },
 
     // ── device_identity (agents/plugins/device_identity/src/device_identity_plugin.cpp) ──
-    // 3 actions (device_name/domain/ou). Read in full: NONE of the three
+    // 4 actions (device_name/domain/ou/site). Read in full: NONE of the four
     // writes anything — every branch on every OS only ever calls
     // ctx.write_output(). Classified ReadOnly/None against the code as
     // found, though the originating spec expected this plugin to contain a
@@ -719,6 +741,17 @@ inline constexpr std::array<CommandCapability, 66> kPluginActionCatalogueB{{
     {
         .plugin = "device_identity",
         .action = "ou",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::None,
+    },
+    {
+        .plugin = "device_identity",
+        .action = "site",
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Inventory",

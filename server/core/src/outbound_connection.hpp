@@ -45,12 +45,70 @@ inline constexpr std::size_t kMaxCredentialUserBytes = 256;
 /// Longest secret, in bytes. The header value the secret becomes is also held to
 /// kMaxHeaderValueBytes (validate_credential), which is tighter for Basic and BearerStatic.
 inline constexpr std::size_t kMaxCredentialSecretBytes = 4096;
+/// Longest token endpoint path, in bytes (the same bound as the path prefix).
+inline constexpr std::size_t kMaxTokenPathBytes = kMaxPathPrefixBytes;
+/// Longest OAuth scope, in bytes.
+inline constexpr std::size_t kMaxOAuthScopeBytes = 256;
+/// Most extra form fields a token request may carry.
+inline constexpr std::size_t kMaxOAuthExtraFields = 8;
+/// Longest extra form field name, in bytes.
+inline constexpr std::size_t kMaxOAuthFieldNameBytes = 64;
+/// Longest extra form field value, in bytes.
+inline constexpr std::size_t kMaxOAuthFieldValueBytes = 256;
+/// Fewest bytes of a client secret that an extra field value is compared against (a shorter secret
+/// would match by chance inside an ordinary value).
+inline constexpr std::size_t kOAuthSecretEchoMinBytes = 8;
 
 /// One request definition, by the name of its pack and its id.
 struct DefinitionRef {
     std::string pack;
     std::string id;
     auto operator<=>(const DefinitionRef&) const = default;
+};
+
+/// One constant form field of a token request. Stored and returned in the clear: never a secret.
+struct OAuthField {
+    std::string name;
+    std::string value;
+    bool operator==(const OAuthField&) const = default;
+};
+
+/// How the client id and secret reach the token endpoint: `basic` is an Authorization header,
+/// `form` is two form fields of the request body.
+enum class OAuthClientAuth : std::uint8_t { Basic, Form };
+
+/// Stable name of a client authentication style: "basic" or "form"; "unknown" outside the enum.
+[[nodiscard]] constexpr std::string_view name(OAuthClientAuth v) noexcept {
+    switch (v) {
+    case OAuthClientAuth::Basic:
+        return "basic";
+    case OAuthClientAuth::Form:
+        return "form";
+    }
+    return "unknown";
+}
+
+/// The style named `text`, or nullopt.
+[[nodiscard]] constexpr std::optional<OAuthClientAuth>
+oauth_client_auth_from_name(std::string_view text) noexcept {
+    for (const auto v : {OAuthClientAuth::Basic, OAuthClientAuth::Form}) {
+        if (name(v) == text)
+            return v;
+    }
+    return std::nullopt;
+}
+
+/// The token endpoint of an `oauth2_client_credentials` connection. Every member is at its default
+/// (an empty OAuthSettings) for any other scheme. The endpoint is always `https`: there is no
+/// scheme field.
+struct OAuthSettings {
+    std::string token_host; ///< lower-case DNS name or IP literal, no brackets (as `host`)
+    std::uint16_t token_port = 443;
+    std::string token_path; ///< canonical path of the endpoint, no query
+    OAuthClientAuth client_auth = OAuthClientAuth::Basic;
+    std::string scope;             ///< "" or space-separated scope tokens
+    std::vector<OAuthField> extra; ///< constant form fields, in sending order
+    bool operator==(const OAuthSettings&) const = default;
 };
 
 /// What an administrator states. Holds no secret.
@@ -62,6 +120,10 @@ struct ConnectionSpec {
     AuthScheme auth = AuthScheme::None;
     std::string api_key_header; ///< ApiKeyHeader only, otherwise empty
     std::vector<DefinitionRef> allowed;
+    /// "" (this connection alone) or `[a-z][a-z0-9_]{0,63}`: connections with the same text share
+    /// one quota group (outbound_quota_groups.hpp). Data an administrator states, never derived.
+    std::string quota_group;
+    OAuthSettings oauth; ///< oauth2_client_credentials only, otherwise empty
     bool operator==(const ConnectionSpec&) const = default;
 };
 
@@ -96,6 +158,8 @@ enum class ConnectionError : std::uint8_t {
     BadPort,
     BadPathPrefix,
     BadAuthHeader,
+    BadOAuth, ///< oauth settings missing for oauth2_client_credentials, present for another scheme,
+              ///< or not valid
     BadCredential,
     CredentialRequired,
     CredentialNotWanted,
@@ -103,6 +167,7 @@ enum class ConnectionError : std::uint8_t {
     DuplicateDefinition,
     TooManyDefinitions,
     AuthHeaderClash, ///< the key header is also a header of an allowed definition
+    BadQuotaGroup,   ///< not empty and not `[a-z][a-z0-9_]{0,63}`
     SlugTaken,
     SlugImmutable,
     TooManyConnections,
@@ -133,6 +198,8 @@ enum class ConnectionError : std::uint8_t {
         return "bad_path_prefix";
     case E::BadAuthHeader:
         return "bad_auth_header";
+    case E::BadOAuth:
+        return "bad_oauth";
     case E::BadCredential:
         return "bad_credential";
     case E::CredentialRequired:
@@ -147,6 +214,8 @@ enum class ConnectionError : std::uint8_t {
         return "too_many_definitions";
     case E::AuthHeaderClash:
         return "auth_header_clash";
+    case E::BadQuotaGroup:
+        return "bad_quota_group";
     case E::SlugTaken:
         return "slug_taken";
     case E::SlugImmutable:
@@ -173,14 +242,42 @@ enum class ConnectionError : std::uint8_t {
     return "unknown";
 }
 
-/// The first fault of `spec`, or nullopt. Every allowed definition must be in `catalogue`. Does
-/// not look anything up in DNS.
+/// The first fault of `spec`, or nullopt. Every allowed definition must be in `catalogue`. The
+/// token host of an oauth2_client_credentials connection is judged like the host. Does not look
+/// anything up in DNS.
 [[nodiscard]] std::optional<ConnectionError>
 validate_connection(const ConnectionSpec& spec, const DefinitionCatalogue& catalogue);
 
 /// The fault of `credential` for `scheme`, or nullopt. `None` takes no credential and every other
 /// scheme needs one. A credential whose header value would be over kMaxHeaderValueBytes is refused.
+/// For oauth2_client_credentials `user` is the client id (one or more visible ASCII bytes, no
+/// ':') and `secret` is the client secret (visible ASCII, 1 to kMaxCredentialSecretBytes).
 [[nodiscard]] std::optional<ConnectionError>
 validate_credential(AuthScheme scheme, const std::optional<CredentialInput>& credential);
+
+/// validate_credential for the scheme of `spec`, plus the rules that need the whole spec, for
+/// oauth2_client_credentials: with client authentication `basic` the client id and the secret are
+/// unreserved characters only (`A-Za-z0-9-._~`, so the form-encoded and the raw reading of them
+/// are the same bytes) and the Authorization header they make is within kMaxHeaderValueBytes;
+/// `form` takes any visible ASCII. An extra field value that holds the client secret (of at least
+/// kOAuthSecretEchoMinBytes bytes) is BadOAuth, checked only when `credential` is present. Any
+/// other scheme: the same answer as above.
+[[nodiscard]] std::optional<ConnectionError>
+validate_credential(const ConnectionSpec& spec, const std::optional<CredentialInput>& credential);
+
+/// The extra form fields as one canonical fragment, `a=b&c=d`, every name and value
+/// percent-encoded (space is `%20`), in order; "" for none. This is how the store holds them.
+[[nodiscard]] std::string oauth_extra_encode(const std::vector<OAuthField>& extra);
+
+/// The fields of a fragment oauth_extra_encode made, or nullopt when it is anything else (a
+/// malformed escape, a pair with no `=`, an empty name).
+[[nodiscard]] std::optional<std::vector<OAuthField>> oauth_extra_decode(std::string_view fragment);
+
+/// A string that is equal for two snapshots of a connection exactly when these are equal: id,
+/// revision, host, port, path prefix, token host, token port, token path and scheme name (the
+/// destination fields the sealed credential is bound to, plus the row's id and revision). Each is
+/// written as its length, a colon and its bytes, so no two different sets of fields give the same
+/// string. Holds no secret.
+[[nodiscard]] std::string oauth_fingerprint(const Connection& connection);
 
 } // namespace yuzu::server::outbound

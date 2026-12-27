@@ -28,8 +28,8 @@ the first complete index of the device's local volumes, built by the device itse
 under its own load, and the reconcile pass that walks each volume again once a day and keeps the index
 accurate (section 4). It answers a lookup by digest, `imprint.find` (section 7.1), and states the index's own
 state, `imprint.status` (section 7.2); both read the store and start no walk. On Windows it also writes a
-tag on each NTFS file it hashes and uses a tag as a lead when it rebuilds (section 4, "The tag"); on every other OS
-it writes none.
+tag on each NTFS file it hashes, and on macOS on each regular file on APFS, and uses a tag as a lead when it
+rebuilds (section 4, "The tag"); on Linux it writes none.
 
 **Proposed (ADR-3019 D1 and D6, not built):** the index is kept current from the operating system's change
 notifications.
@@ -180,9 +180,10 @@ unloading the plugin does not wait out a pause.
 
 **After the switch is turned off.** Every baseline write is checked against the settings it ran under, in
 the same transaction. A step that was running when the switch went off, or when the list changed, stores
-nothing more: the write is refused and the next step reads the new settings. A file already being hashed is
-read on to its end or its deadline (at most about an hour on Linux and macOS, 30 minutes on Windows), and the
-worker does no other work, budget eviction included, until that read returns; its result is then refused.
+nothing more: the write is refused and the next step reads the new settings. The step's cancel flag, set by a
+committed `configure` and by a shutdown, ends a file being hashed at its next read, and the wait for a read
+stalled in the operating system within the agent's give-up grace; the result of a hash that a settings change
+overtook is refused.
 
 **Reconciliation.** A volume whose pass has ended is walked again once a day: when 24 hours have passed
 since the pass ended (`kReconcileIntervalSeconds`, a choice of this build, not ADR text), or at once when the
@@ -297,8 +298,10 @@ created after the pass listed its directory. A volume whose root answers with an
 stored (another filesystem mounted at the same place) has its old entries marked for removal and removed in
 batches, a `volume_replaced` gap row recorded and its walk begun again as the baseline.
 
-**The tag (Windows).** With `tags_enabled` on, Windows writes a tag on each NTFS file the baseline or a pass
-has hashed: one extended attribute, `YUZU.IMPRINT`, of at most 128 bytes, set on the handle the hash read. It
+**The tag (Windows and macOS).** With `tags_enabled` on, Windows writes a tag on each NTFS file the baseline or a
+pass has hashed: one extended attribute, `YUZU.IMPRINT`, of at most 128 bytes, set on the handle the hash read. On
+macOS the same tag is one extended attribute, `com.yuzu.imprint`, of at most 128 bytes, on each regular file on
+APFS, set on the descriptor the hash read; the rules below hold for both, and "macOS" below states what differs. It
 holds the file's digest in the clear, authenticated with a MAC under the device tag key that binds it to the
 volume's serial, the file's id, its creation time, its size and its modification time. Anyone who can read a
 file's extended attributes can read its digest, and a copy or backup that keeps extended attributes carries the
@@ -340,6 +343,38 @@ tag, which does not verify for the copy. The tag is a lead, never a proof (ADR-3
   file-integrity and signature-verification tools was not measured (the cloud sync client on that host was
   signed out, so no placeholder window was reached). The condition stays open in the
   [engineering plan](imprint-engineering-plan.md), section 8.
+
+On macOS the same rules hold, with these differences:
+
+- **What it tags.** A regular file on APFS only. A volume on another file system (macOS keeps the attributes of
+  a file system without native ones in separate `._` files), a volume that reports no UUID and a file that is not
+  regular get no tag and no attribute call, and a read-only volume takes no write. Those, a file the agent's
+  account may not write (a file with the user-immutable flag, for one) and a volume with no space
+  left (`ea_limit`) are counted on the volume (`refused=`); the file is hashed and indexed as usual.
+- **The binding.** The tag binds the volume's UUID, not the device number: the sealed system volume and the Data
+  volume of one measured Mac report the same device number, so the number names no volume
+  ([darwin-compat](darwin-compat.md)). A tag on a file moved to another volume, or copied there by a tool that
+  keeps it, does not verify.
+- **The change time.** Setting the tag moves the file's change time and nothing else of its stamp. A file whose
+  tag was set is hashed once more on the same descriptor, and the row keeps the digest and the stamp of that
+  second hash, as on Windows; a second read that finds the file changed, or that has no time left inside the
+  call's own wait, keeps no digest. A set that lands after its caller was told it timed out moves the change time
+  the same way: the next hash finds the stored bytes equal and sets nothing.
+- **The key.** The device tag key is the file `tag.key` in the agent's data directory, owned by the agent's
+  account at mode `0600` on one link and nothing more: any process running as that account, or as root, reads it.
+  `tags|key|unsupported` is Linux only.
+- **Who can change the tag.** macOS has no attribute that only a privileged process can write, so the file's
+  owner, or any process that may write the file, can remove the attribute, replace it or copy it to another file.
+  That costs the lead and never makes a false one.
+- **What is recorded of other tools (ADR-3019 Confirmation 6).** One run on one Mac (macOS 27.3.1, local APFS
+  volume, an ordinary user) set the attribute on a file and then copied, archived and moved that file: `cp`
+  (with no flag, with `-p` and with `-c`), `ditto`, `tar` and `rsync -aE` kept it, as did a move on the same
+  volume and a hard link (one file, one attribute); `rsync -a`, `zip`/`unzip` and `tar` with
+  `COPYFILE_DISABLE=1` dropped it. A copy that keeps the attribute carries a tag that does not verify for the
+  copy, and a copy that drops it is hashed as a file with no tag. An ad-hoc signed application bundle still
+  passed `codesign --verify --deep --strict` with the attribute set on its executable, a resource and its
+  `Info.plist`. Not measured: real-time scanning, backup, sync and file-integrity tools, a move to another volume,
+  root, a network volume, HFS+ and a cold cache.
 
 **Limits.**
 
@@ -464,7 +499,8 @@ before any is removed (this build's bounds); a group beyond either bound is not 
 and the volume reads `capped`. Eviction and merging never name a volume root in a coverage row, and a volume
 that cannot be coalesced further reads `capped`. For the same reason a name directly in a volume's root is
 never evicted (a decision of this build): a store over its budget that holds nothing else is left as it is, and
-the worker logs that there is nothing left to evict.
+the worker logs that there is nothing left to evict, once on entering that state, once an hour while it holds and
+once on leaving it.
 
 **An unread root.** A volume whose root cannot be read at the start of a step gains a `failed` row named
 `root_unreadable` for its mount path. A volume never read before is stored with that row alone, and its walk
@@ -487,8 +523,7 @@ Imprint is on by default and has its own switch, `enabled`, per device. It does 
 gate, and it is separate from the server's plugin kill switch (section 7).
 
 - `enabled=false` stops every index write, the walk, the hashing and all maintenance on that device from
-  the next step: nothing is stored after it, but a file already being hashed is read on to its end or its
-  deadline and holds the worker, budget eviction included, until then (section 4). The
+  the next step: nothing is stored after it, and a file being hashed ends at its next read (section 4). The
   store file and its contents stay on disk and are inert while it is off. Switching it on again resumes
   maintenance and the baseline from its last committed position.
 - **Retention.** An entry stays in the store until it is evicted under the byte budget, removed because its
@@ -498,8 +533,11 @@ gate, and it is separate from the server's plugin kill switch (section 7).
 - `tags_enabled` is the separate switch for the tag Imprint may write on a file and read back as a lead (ADR-3019
   D10, D14). With it off the device tag key is never opened, no tag is read or written, and a file is hashed as
   it would be without tags; the one tag write that can finish after the switch is turned off is a set the
-  operating system had already been handed. The switch changes nothing on a device that is not Windows, where
-  no tag is written. Turning it off removes no tag already on a file (section 4, "The tag").
+  operating system had already been handed. The switch changes nothing on Linux, where
+  no tag is written. Turning it off removes no tag already on a file (section 4, "The tag"), and Imprint has no
+  action that removes one. On macOS the system's `xattr -d com.yuzu.imprint <file>` removes the tag and moves the
+  file's change time (measured once on one Mac, macOS 27.3.1, APFS, an ordinary user: it removed that attribute
+  only, left a foreign attribute beside it, and changed neither the size nor the modification time).
 
 ## 7. Configuration
 
@@ -582,7 +620,8 @@ trailer.
 | Row | Meaning |
 |---|---|
 | `match\|<digest>\|<path>\|<size>\|<hashed_at>\|vol=\|gen=\|at=<file row>.<path row>\|<indexed or verified>\|more=<0 or 1>` | A stored name of a file hashed to the digest, with its size and hash time as stored. `indexed`: the digest is the one the index stored. `verified`: the device read the file again to that digest. `more=1` on the last shown row of a digest that has further stored names. The path is empty when it does not fit a row; `at=` finds it. |
-| `unverified\|<digest>\|<path>\|-\|-\|vol=\|gen=\|at=\|<reason>\|more=` | With `rehash`: a file the index holds under the digest that was not read again to it. It carries no size. The reason is one of `mismatch`, `unstable`, `unreadable`, `busy`, `timeout`, `volume_not_attached`, `scope_unavailable`, `excluded`, `budget`, `interrupted` or `not_running`. |
+| `unverified\|<digest>\|<path>\|-\|-\|vol=\|gen=\|at=\|<reason>\|more=` | With `rehash`: a file the index holds under the digest that was not read again to it. It carries no size. The reason is one of `mismatch`, `unstable`, `unreadable`, `busy`, `timeout`, `volume_not_attached`, `scope_unavailable`, `excluded`, `budget`, `interrupted` or `not_running`. `not_running` also answers a lookup posted to a queue that was closed (the plugin is stopping). |
+| `resume\|<digest>\|\|-\|-\|-\|-\|at=\|excluded\|more=1` | One row for a digest whose read went past its share and whose every row an exclusion hid, so none is shown: it carries the position of the last row read in `at=` and no path, size, time, volume or generation. It counts in `cut`. |
 | `volume\|<mount>\|<fstype>\|<state>\|gen=\|reconciled=\|changed=` | One volume the index knows, at most 16 shown, then `volumes_dropped\|<n>`. |
 | `gap\|<scope>\|<reason>\|entries=<n or unknown>` | One scope the answer cannot vouch for, at most 24 shown, then `gaps_dropped\|<n>`. |
 | `not_indexed\|other_streams` | One row, after `gaps_dropped`, when any volume the index stores keeps content streams other than the default data stream. The index holds each file's default data stream and no other. It is a fact about the index, not a gap, so it never makes `coverage` partial. An `ok` answer carries it; a refused or failed answer is the trailer alone. |
@@ -618,10 +657,11 @@ never the row a cap drops, and under the 2 MiB the server keeps for one stored r
 (245 rows of at most 4 KiB, a newline after each). The 256 rows are the server's default per device and
 instruction: where that cap is set lower, the tail of an answer is dropped, the trailer with it, and the answer
 reads unknown, never whole. A row longer than 4 KiB is not written and is counted as cut. A digest with more
-stored names than its share ends on a row marked `more=1`, and the answer reads partial (`truncated`).
+stored names than its share ends on a row marked `more=1`, and the answer reads partial (`truncated`). A cut digest
+always carries such a row: the last shown name, or, when an exclusion hid every row the read held, a `resume` row.
 
 **Continuing a cut digest.** Send the request again with that one digest and `after` set to the `at=` of its
-last shown row. It is a request of its own and is approved on its own, because `after` is part of what is
+last shown row (a `resume` row included). It is a request of its own and is approved on its own, because `after` is part of what is
 approved; this build declares no continuation parameter for `find`.
 
 **With the switch off.** While Imprint is switched off on the device (`enabled=false`) nothing is read from
@@ -638,8 +678,10 @@ pending files of exactly those sizes under the same bounds, exclusions and
 load rules; the lookup holds its place in a queue of four. With `rehash`, the worker reads each file held under
 a digest asked for again, a batch of at most 32 files, and the answer says what became of each one: a match row
 marked `verified`, or an `unverified` row with its reason. A file read again goes back to waiting for a hash
-until the device has hashed it, and the device's own pass finishes it if the lookup was cut short; an
-in-flight hash that the lookup abandons runs to its own deadline. A lookup is held to 60 seconds: it waits
+until the device has hashed it. When the batch is cut short (a stop, a busy device or a committed settings
+change), the file it ended on is hashed at the worker's next free step; at most 32 such files are held, none
+twice, a file beyond that waits for the device's own pass, and a restart leaves them to the pass, which a fresh
+load runs at once. An in-flight hash that the lookup abandons runs to its own deadline. A lookup is held to 60 seconds: it waits
 up to 30 seconds for the worker and then reads the store, one store call of at most 30 seconds. The 60 seconds
 is not absolute: a store call on a disk that does not answer lies outside it, because a system call blocked
 inside SQLite or the file system is ended by neither the call's deadline nor the lookup's. A worker that does
@@ -653,21 +695,24 @@ of any digests, and a scheduled `imprint.find` is refused, since its digests wou
 
 ### 7.2 Reading the index's state
 
-`imprint.status` reports the index from the store, in place. It needs `FileRetrieval:Read`, no approval, and
-its rows are read at `Forensics:Read`. It starts no walk and hashes nothing. It reads the store and asks once,
-through agent core's bounded call, for the free space of the store's volume, which the `indexing|state` row
-needs. Its rows are `indexing|state`, the store's `data_bytes`, `physical_bytes` and `entries` (`unknown` when a
-figure could not be read), `baseline|<note>` (why the baseline is not indexing; the note is one of `starting`,
-`running`, `off`, `store_dir_unnamed`, `fs_scope_unavailable`, `plan_unreadable`, `plan_partial` and
-`store_error`), one `exclusion` row for each excluded directory no walk has reached (32 at most, then
-`exclusions_dropped`), the `volume`, `gap`, `not_indexed` and
-`coverage` rows of section 7.1 with the same caps, and the trailer `status|<ok or failed>|<reason>|volumes=|gaps=|exclusions=|rows=`.
+`imprint.status` reports the index from the store, in place. It needs `FileRetrieval:Read`, no approval, and its
+rows are read at `Forensics:Read`. It starts no walk and hashes nothing. It reads the store and asks once, through
+agent core's bounded call, for the free space of the store's volume, which the `indexing|state` row needs. Its rows
+are `indexing|state`, the store's `data_bytes`, `physical_bytes` and `entries` (`unknown` when a figure could not
+be read), `baseline|<note>` (why the baseline is not indexing, as the maintenance worker's latest baseline step
+found it; the note is one of `starting`, `running`, `off`, `store_dir_unnamed`, `fs_scope_unavailable`,
+`plan_unreadable`, `plan_partial` and `store_error`, and it can trail a `configure` until the next baseline step
+runs, which is later when a tick first spends itself on budget eviction or fails), one `exclusion` row for each
+excluded directory no walk has reached (32 at most, then `exclusions_dropped`), the `volume`, `gap`, `not_indexed`
+and `coverage` rows of section 7.1 with the same caps, and the trailer
+`status|<ok or failed>|<reason>|volumes=|gaps=|exclusions=|rows=`.
 An answer has at most 100 rows. Two more row kinds state the tag work: `tags|key|<state>`, the device tag key's
 state (`off` while `tags_enabled` is false, `pending` until the worker has tried to open it, then `ready`,
-`unsupported`, `timeout`, `busy` or `unavailable:<reason>`), and one `tags|<mount>|capable=<yes|unproven>|written=|hits=|misses=|refused=`
+`unsupported` (Linux), `timeout`, `busy` or `unavailable:<reason>`), and one `tags|<mount>|capable=<yes|unproven>|written=|hits=|misses=|refused=`
 row for each volume shown: `capable=yes` once a tag write has succeeded there, then the count of tags written, of
 tags a hash confirmed (a lead it matched, or a tag already right), of leads a hash refuted and of tag writes that
-set no tag (refused by the file or volume, failed, timed out or busy; section 4, "The tag"). While the switch
+set no tag (refused by the file or volume, failed, timed out or busy; section 4, "The tag"). No line is logged
+for a tag read or write, on either system: these counts are the record. While the switch
 is off the `coverage` row reads `partial` with `off=1`.
 
 # Part B. How it is built
@@ -729,7 +774,7 @@ flowchart LR
 
 ## 9. Capability by OS
 
-All three actions are supported on every OS the plugin supports; the answers of `find` and `status` come from the store; on Windows with tags on, a `find` may first hash the pending files a tag led to. The `configure` leg per OS:
+All three actions are supported on every OS the plugin supports; the answers of `find` and `status` come from the store; on Windows and macOS with tags on, a `find` may first hash the pending files a tag led to. The `configure` leg per OS:
 
 | OS | `configure` |
 |---|---|

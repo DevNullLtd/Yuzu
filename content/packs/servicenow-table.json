@@ -1,6 +1,6 @@
 {
   "pack_format": 1,
-  "registry_version": 4,
+  "registry_version": 5,
   "name": "servicenow_table",
   "version": 3,
   "definitions": [

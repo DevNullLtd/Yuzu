@@ -1,4 +1,4 @@
-captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id · leg-hash 85509cd48634
+captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-24, interactive user (elevated), one process of a system service, so it holds no personal name or id · leg-hash f9f75e676050
 == action=list
 proc|0|[System Process]
 proc|4|System
@@ -650,4 +650,13 @@ proc|12032|svchost.exe
 == action=detail name=winlogon.exe
 process|9400|7204|winlogon.exe|S-1-5-18|NT AUTHORITY\SYSTEM|ok|unsupported|1796980802822|528464|sleeping|11875000|15265792|2703360|4|279|20480|0|2|unsupported|16384|true|x64|134414544028220911|||||||||||
 summary||||||||||||||||||||||||complete||226|1|1|0|0|0|0|0|0
+[result_status] UNDECLARED / UNKNOWN / 
+
+== action=open_files pid=9400
+descriptor|9400|88|directory|C:\Windows\System32|linked||none||||||||||||||
+descriptor|9400|552|device|\Device\CNG|unknown||none||||||||||||||
+descriptor|9400|568|device|\Device\KsecDD|unknown||none||||||||||||||
+descriptor|9400|872|device|\Device\KsecDD|unknown||none||||||||||||||
+descriptor|9400|952|file|C:\Windows\System32\en-US\user32.dll.mui|linked|d976de1dd1704b48f0ae28ba6c2ec3e0c47fa4aacdbd25f2320dae86c4eecd21|none||||||||||||||
+summary||||||||||||||complete||1|0|5|0|0|0
 [result_status] UNDECLARED / UNKNOWN / 

@@ -1,0 +1,2 @@
+30 22 0:25 / /n rw - nfs4 srv:/e rw
+31 30 8:1 / /n rw - ext4 /dev/sda1 rw

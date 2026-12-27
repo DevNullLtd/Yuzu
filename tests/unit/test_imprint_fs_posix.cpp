@@ -24,6 +24,11 @@
 #include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
 
+#if defined(__linux__)
+#include <tag_key_format.hpp>
+#include <yuzu/agent/tag_key_store.hpp>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <future>
@@ -37,6 +42,7 @@
 
 #include <sys/stat.h>
 #if defined(__APPLE__)
+#include <sys/mount.h>
 #include <sys/resource.h>
 #elif defined(__linux__)
 #include <sys/syscall.h>
@@ -74,6 +80,31 @@ fsw::DirEntry file_entry(std::string name) {
     e.type = fsw::DirEntry::Type::file;
     return e;
 }
+
+#if defined(__linux__)
+/// A device tag key over an in-memory `tag.key`: Linux keeps none, so a unit can hold one only through the test seam.
+std::shared_ptr<const yuzu::agent::TagKey> in_memory_tag_key() {
+    namespace tk = yuzu::shared::tag_key;
+    tk::Key raw{};
+    for (std::size_t i = 0; i < raw.size(); ++i)
+        raw[i] = static_cast<unsigned char>(i + 1);
+    const std::string payload(tk::encode_payload(0, raw).view());
+    yuzu::agent::TagKeyOps ops;
+    ops.check_volume = [](const stdfs::path&) { return yuzu::agent::TagKeyReason::none; };
+    ops.read_file = [&payload](const stdfs::path&) {
+        yuzu::agent::TagKeyFileRead out;
+        out.bytes.assign(payload);
+        return out;
+    };
+    ops.random = [](unsigned char*, std::size_t) { return false; };
+    ops.write_temp = [](const stdfs::path&, std::string_view) { return yuzu::agent::TagKeyTempWrite{}; };
+    ops.publish = [](const stdfs::path&, const stdfs::path&, bool) { return yuzu::agent::TagKeyPublish::failed; };
+    ops.remove_temp = [](const stdfs::path&) {};
+    auto opened = yuzu::agent::TagKey::open_or_create_for_test("fake-data-dir", ops);
+    REQUIRE(opened.key.has_value());
+    return std::make_shared<const yuzu::agent::TagKey>(std::move(*opened.key));
+}
+#endif
 
 } // namespace
 
@@ -437,7 +468,9 @@ TEST_CASE("imprint fs posix: every tag outcome of agent core maps to one stored 
     CHECK_FALSE(is_tag_refusal(tag_state_of(K::none)));
 }
 
-TEST_CASE("imprint fs posix: the boundary's tag key open answers unsupported and names no file", "[imprint][fs][tag]") {
+#if defined(__linux__)
+TEST_CASE("imprint fs posix (Linux): the boundary's tag key open answers unsupported and names no file",
+          "[imprint][fs][tag]") {
     const stdfs::path dir = stdfs::path{yuzu::test::unique_temp_path("yuzu_test_imprint_nokey_")};
     const Boundary b = make_boundary({"/store"}, dir, [](std::chrono::milliseconds) {},
                                      [] { return std::optional<int64_t>{1}; }, nullptr);
@@ -447,6 +480,7 @@ TEST_CASE("imprint fs posix: the boundary's tag key open answers unsupported and
     CHECK_FALSE(opened.key);
     CHECK_FALSE(stdfs::exists(dir)); // nothing was created, not the directory and not a key file
 }
+#endif
 
 TEST_CASE("imprint fs posix: a unit opened with no tag key stamps with no lead and hashes with no tag state",
           "[imprint][fs][tag]") {
@@ -460,5 +494,87 @@ TEST_CASE("imprint fs posix: a unit opened with no tag key stamps with no lead a
     REQUIRE(hashed.kind == HashKind::ok);
     CHECK(hashed.tag == "none");
 }
+
+#if defined(__APPLE__)
+TEST_CASE("imprint fs posix (macOS): the boundary's tag key open creates the key file and answers ready",
+          "[imprint][fs][tag]") {
+    yuzu::test::TempDir data{"yuzu_test_imprint_keydir_"};
+    stdfs::create_directories(data.path);
+    const Boundary b = make_boundary({"/store"}, data.path, [](std::chrono::milliseconds) {},
+                                     [] { return std::optional<int64_t>{1}; }, nullptr);
+    REQUIRE(b.open_tag_key);
+    const TagKeyOpened opened = b.open_tag_key();
+    CHECK(opened.state == "ready");
+    CHECK(opened.key);
+    CHECK(stdfs::is_regular_file(data.path / "tag.key"));
+}
+
+TEST_CASE("imprint fs posix (macOS): the boundary's production chain tags a real file after its hash and reads the "
+          "tag back as a lead",
+          "[imprint][fs][tag]") {
+    RealTree t;
+    struct statfs sf {};
+    REQUIRE(::statfs(t.root.c_str(), &sf) == 0);
+    if (std::string_view{sf.f_fstypename} != "apfs")
+        SKIP("a tag is an APFS extended attribute and the temp directory is on " << sf.f_fstypename);
+    yuzu::test::TempDir data{"yuzu_test_imprint_keydir_"};
+    stdfs::create_directories(data.path);
+    // The same Boundary the plugin builds: its key open and its unit open, never unit_fs_of directly.
+    const Boundary b = make_boundary({}, data.path, [](std::chrono::milliseconds) {},
+                                     [] { return std::optional<int64_t>{1}; }, nullptr);
+    const TagKeyOpened opened = b.open_tag_key();
+    REQUIRE(opened.state == "ready");
+    REQUIRE(opened.key);
+    t.write("a.txt", "hello");
+    t.write("b.txt", "world");
+    const ImprintUnit unit = t.unit();
+    const std::string dir = t.walk(t.root);
+    const std::string a_path = t.walk(t.root / "a.txt");
+
+    const UnitFs tagged = b.open_unit(unit, UnitTags{opened.key, true});
+    const HashAnswer first = tagged.hash(a_path, 10s);
+    REQUIRE(first.kind == HashKind::ok);
+    CHECK(first.tag == "written");
+    // The stamp the next walk builds is the stamp the hash answered: the file's own tag set is not a change of it.
+    const StampAnswer stamped = tagged.stamp(dir, file_entry("a.txt"));
+    REQUIRE(stamped.kind == StampAnswer::Kind::stamped);
+    CHECK(continuity_of(stamped.stamp) == continuity_of(first.after));
+    REQUIRE(stamped.lead.has_value());
+    CHECK(*stamped.lead == first.sha256);
+    // Hashed again, the attribute already holds the right bytes: nothing is set and the stamp does not move.
+    const HashAnswer second = tagged.hash(a_path, 10s);
+    REQUIRE(second.kind == HashKind::ok);
+    CHECK(second.tag == "kept");
+    CHECK(continuity_of(second.after) == continuity_of(first.after));
+
+    // The same calls with an empty UnitTags leave a file with no attribute and no lead.
+    const UnitFs plain = b.open_unit(unit, UnitTags{});
+    const HashAnswer untagged = plain.hash(t.walk(t.root / "b.txt"), 10s);
+    REQUIRE(untagged.kind == HashKind::ok);
+    CHECK(untagged.tag == "none");
+    CHECK_FALSE(tagged.stamp(dir, file_entry("b.txt")).lead.has_value()); // nothing was written, so nothing leads
+    CHECK_FALSE(plain.stamp(dir, file_entry("a.txt")).lead.has_value());  // and an empty UnitTags reads no tag
+}
+#endif
+
+#if defined(__linux__)
+TEST_CASE("imprint fs posix (Linux): a unit handed a tag key stamps with no lead and hashes with no tag call",
+          "[imprint][fs][tag]") {
+    RealTree t;
+    t.write("a.txt", "abc");
+    static std::atomic<int> tag_phases;
+    tag_phases = 0;
+    yuzu::agent::detail::set_walk_tag_hook_for_test(+[](yuzu::agent::detail::WalkTagPhase) { ++tag_phases; });
+    const yuzu::test::ScopeExit unhook{[] { yuzu::agent::detail::set_walk_tag_hook_for_test(nullptr); }};
+    const UnitFs fs = make_unit_fs(t.unit(), UnitTags{in_memory_tag_key(), true}, nullptr);
+    const StampAnswer stamped = fs.stamp(t.walk(t.root), file_entry("a.txt"));
+    REQUIRE(stamped.kind == StampAnswer::Kind::stamped);
+    CHECK_FALSE(stamped.lead.has_value());
+    const HashAnswer hashed = fs.hash(t.walk(t.root / "a.txt"), 10s);
+    REQUIRE(hashed.kind == HashKind::ok);
+    CHECK(hashed.tag == "none");
+    CHECK(tag_phases.load() == 0);
+}
+#endif
 
 #endif // !_WIN32

@@ -3,9 +3,10 @@
 
 Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals blanked:
   (a) no direct call of a Windows API that agent-core reads for plugins (BANNED, the two WTS reads
-      in their unsuffixed, A, W and Ex spellings); GetAdaptersAddresses stays allowed in the
-      firewall plugin only; and no spelling at all of the three NTFS-only control codes the NTFS
-      reads use and of the volume-extents code read_volumes uses (BANNED_CODES: a code is an
+      in their unsuffixed, A, W and Ex spellings, every WLAN service call: Wlan[A-Z]*, and GetComputerObjectName and
+      DsGetSiteName in their A and W spellings); GetAdaptersAddresses stays allowed in the firewall plugin only; and
+      no spelling at all of the three NTFS-only control codes the NTFS reads use and of the
+      volume-extents code read_volumes uses (BANNED_CODES: a code is an
       argument, so a call pattern would not see it);
   (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
@@ -39,12 +40,15 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       timeout of their own, so a plugin reaches them through the bounded agent-core function and a second caller
       is added to ALLOWED here, on purpose, in the change that adds it;
   (i) no spelling of `hash_file_handle_bounded` (agents/core/include/yuzu/agent/win_file_hash.hpp), of
-      `hash_held_file_on_worker` (agents/core/src/win_held_file.hpp) or of `hash_open_descriptor`
+      `hash_held_file_on_worker` (agents/core/src/win_held_file.hpp), of `hash_open_descriptor` or of
+      `new_descriptor_hash_action_token` (the token a caller scopes that hash's digest cache with)
       (agents/core/include/yuzu/agent/open_descriptor_hash.hpp) in a plugin: the first hashes a handle the caller
       already holds, bounded and cancellable, and no plugin names it (agent core's walk_read.cpp calls it); the
       second is the body the descriptor hash shares with it and only agent core calls it; the third hashes the
-      file behind a descriptor of another process and no plugin names it yet; so ALLOWED holds no entry for any
-      of them; a plugin that first does adds its file here, on purpose, in the change that adds the consumer;
+      file behind a descriptor of another process and the fourth gives one action its digest cache's token; the
+      first two have no entry in ALLOWED, and the last two have one, the processes plugin's `open_files` action
+      (processes/src/processes_plugin.cpp); a plugin that first names one adds its file here, on purpose, in the
+      change that adds the consumer;
   (j) over agent-core's own win_file_hash.hpp, win_file_hash.cpp and win_held_file.hpp (not plugins): the
       unit enables no privilege (no FILE_FLAG_BACKUP_SEMANTICS, AdjustTokenPrivileges, SeBackupPrivilege or its
       relatives), moves no file pointer (no SetFilePointer(Ex): reads are positioned), spells no
@@ -66,7 +70,18 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       returned (`hashed.stamp`) and the walk's stop flag (`cancel`) and the unit's deadline, every
       bounded<WalkStampRead> and bounded<WalkHashRead> call of walk_read.cpp takes its outer wait from
       walk_stamp_wait( or walk_hash_wait( (walk_tag.hpp, which test_walk_tag.cpp tests), never a bare deadline,
-      and neither file names a privilege, a token call or a backup flag;
+      every such call is spelled (volume, deadline) so the wait is the volume's own and never a bool the walk
+      computes, the outer end the confirming hash is cut at comes from walk_hash_wait(volume, deadline), and
+      neither file names a privilege, a token call or a backup flag;
+  (w) over agent-core's macOS tag attribute unit, agents/core/src/mac_file_tag.hpp (ADR-3019 D10, ADR-3008 D1, D6):
+      exactly one `fgetxattr(` and one `fsetxattr(` call, each naming kMacFileTagName and passing no option
+      (position 0, options 0), so the attribute name is fixed and the calls are made on a descriptor; no path-form
+      attribute call (getxattr, setxattr and their l-forms), no remove or list call, no XATTR_ constant (so no
+      XATTR_NOFOLLOW), no spdlog and no key type or key store name. The unit has no exported function of its own: its
+      one includer under agents/ is core/src/walk_read.cpp, so the calls run only inside read_walk_stamp and
+      hash_walk_file, the exported functions that bound them (D1); and no other file under agents/ spells fgetxattr,
+      fsetxattr, setxattr, removexattr or their l- and f-forms. The files plugin's path-form `getxattr` of a Linux ACL
+      is neither, and stays;
   (l) over agent-core's own win_file_ea.hpp and win_file_ea.cpp (not plugins): the unit enables no privilege and
       opens nothing with backup intent, spells no access right but its own four (FILE_READ_EA, FILE_WRITE_EA,
       FILE_READ_ATTRIBUTES, SYNCHRONIZE): not GENERIC_*, FILE_GENERIC_*, STANDARD_RIGHTS_*, SPECIFIC_RIGHTS_ALL,
@@ -83,8 +98,9 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       DUPLICATE_SAME_ACCESS);
   (m) no spelling of `read_volume_names` (agents/core/include/yuzu/agent/win_volumes.hpp) in a plugin except
       files/src/file_search_win.cpp (the listing of every Windows volume for the all-volumes root) and
-      certificates/src/certificates_scan_win.cpp (the volume behind each drive letter, for the walk's units), which a
-      plugin reaches only through the bounded agent-core function;
+      certificates/src/certificates_scan_win.cpp (the volume behind each drive letter, for the walk's units) and
+      processes/src/processes_plugin.cpp (the NT device name behind each drive letter, for the paths of `open_files`),
+      which a plugin reaches only through the bounded agent-core function;
   (n) no spelling of `read_macos_firmlinks` (agents/core/include/yuzu/agent/macos_firmlinks_read.hpp) in a plugin
       except files/src/file_search_posix.cpp, the one caller: the verified macOS firmlink list that lets the
       search of the root or of every volume search the Data volume once, which a plugin reaches only through the
@@ -121,7 +137,14 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (u) over agent-core's own open_descriptor_hash.hpp and open_descriptor_hash.cpp (not plugins): the production signature
       of hash_open_descriptor takes no std::function and no default argument (ADR-3008 D5), and both files exist, so the
       export cannot be moved out from under the gate. The call shapes of the descriptor hash's own TU are
-      gated in tests/test_open_descriptors_lexical.py.
+      gated in tests/test_open_descriptors_lexical.py;
+  (x) over agent-core's own win_wlan.hpp and win_wlan.cpp (not plugins): the production signatures of read_wlan_networks
+      and read_wlan_connections take no std::function and no default argument (ADR-3008 D5), and win_wlan.cpp answers
+      read_wlan_networks, read_wlan_connections and read_wlan_for_test each on its own slot (ADR-3008 D2: one slot per
+      function), and both files exist, so the exports cannot be moved out from under the gate.
+  (y) over agent-core's own win_directory_read.hpp and win_directory_read.cpp (not plugins): the production
+      signatures of read_computer_dn and read_directory_site take no std::function and no default argument
+      (ADR-3008 D5), and both files exist, so the exports cannot be moved out from under the gate.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -131,6 +154,8 @@ not the `detail::` readers beneath them (read_dpkg, read_rpm_host); (g), (h) and
 (j) and (l) see the named files' text, so a spelling behind a macro or in another file is not seen; (l) refuses
 the access-right spellings it lists, so a numeric mask or a right reached through a variable is not seen;
 (k) sees the two public names only;
+(w) reads the unit's text and the spellings it lists, so an attribute call reached through a macro, a function
+pointer or a name built at run time is not seen;
 (o) sees the one public name;
 (q) sees the three public names in the plugin's own files, not a helper that
 calls them from another plugin's header.
@@ -152,6 +177,8 @@ BANNED = (
     "WTSQuerySessionInformation(?:Ex)?[AW]?", "CreateVssBackupComponents", "GetAdaptersAddresses",
     "QueryAllTraces[AW]?",
     "OpenFileById",
+    "Wlan[A-Z]\\w*",
+    "GetComputerObjectName[AW]?", "DsGetSiteName[AW]?",
 )
 BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTFS_VOLUME_DATA",
                 "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS")
@@ -165,10 +192,15 @@ ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("certificates/src/protocols_reader.cpp", "read_file_content_chunk"),
            # the one consumer of the bounded firmware variable read (ADR-3010 D5: the Secure Boot and MOK sources of `discover` on Linux)
            ("certificates/src/certificates_discover_linux.cpp", "read_efi_variable"),
-           # the two consumers of the bounded Windows volume-names listing: the all-volumes root of file_search, and the
-           # Windows facts of the certificates walk (the volume behind each drive letter)
+           # the three consumers of the bounded Windows volume-names listing: the all-volumes root of file_search, the
+           # Windows facts of the certificates walk (the volume behind each drive letter), and the drive-letter paths
+           # of the processes plugin's `open_files` action
            ("files/src/file_search_win.cpp", "read_volume_names"),
            ("certificates/src/certificates_scan_win.cpp", "read_volume_names"),
+           ("processes/src/processes_plugin.cpp", "read_volume_names"),
+           # the one consumer of the descriptor hash and of its digest-cache token: the processes plugin's `open_files`
+           ("processes/src/processes_plugin.cpp", "hash_open_descriptor"),
+           ("processes/src/processes_plugin.cpp", "new_descriptor_hash_action_token"),
            # the one consumer of the bounded macOS firmlink read (the all-volumes and root `/` searches on macOS)
            ("files/src/file_search_posix.cpp", "read_macos_firmlinks"),
            # the digest a search takes of a matched file, one bounded chunk per call, once in each OS shell
@@ -241,6 +273,10 @@ WIRED = (
     ("device_identity/src/device_identity_plugin.cpp", r"\bread_join_info\s*\(",
      r"[^{}]*\byuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*read\.status\s*,\s*\)\s*;",
      1),
+    ("device_identity/src/device_identity_plugin.cpp", r"\bread_computer_dn\s*\(",
+     r"[^{}]*\byuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*dn\.status\s*,\s*\)\s*;", 1),
+    ("device_identity/src/device_identity_plugin.cpp", r"\bread_directory_site\s*\(",
+     r"[^{}]*\byuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*read\.status\s*,\s*\)\s*;", 1),
     ("network_config/src/network_config_plugin.cpp", r"\bread_adapters\s*\(",
      r"[^;]*;\s*yuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*list\.status\s*,\s*\)\s*;"
      r"\s*if\s*\(\s*yuzu::network_config::emit_adapter_list_failure\s*\(\s*ctx\s*,\s*list\s*\)\s*\)",
@@ -282,6 +318,17 @@ WIRED = (
     ("certificates/src/certificates_scan_linux.cpp", r"\bread_small_file\s*\(",
      r"\s*,\s*kPasswdCap\s*,\s*cd::bounded_chunk_reader\s*\(", 1),
     ("certificates/src/certificates_scan_linux.cpp", r"\b(?:read_file_no_follow|ifstream|fopen)\b", "", 0),
+    # The wifi shell reads the WLAN service in one bounded call, once per action, and hands the whole answer
+    # to its one writer, which forwards a call that did not answer.
+    ("wifi/src/wifi_plugin.cpp", r"\bread_wlan_networks\s*\(",
+     r"[^;]*;\s*return\s+write_answer\s*\(\s*ctx\s*,\s*wifi_win::list_networks_answer\s*\(\s*read\s*\)\s*,"
+     r"\s*read\.status\s*\)\s*;", 1),
+    ("wifi/src/wifi_plugin.cpp", r"\bread_wlan_connections\s*\(",
+     r"[^;]*;\s*return\s+write_answer\s*\(\s*ctx\s*,\s*wifi_win::connected_answer\s*\(\s*read\s*\)\s*,"
+     r"\s*read\.status\s*\)\s*;", 1),
+    ("wifi/src/wifi_plugin.cpp", r"\bint\s+write_answer\s*\(",
+     r"[^{}]*\{[^{}]*\byuzu::agent::forward_bounded_failure\s*\(\s*ctx\s*,\s*read_status\s*,"
+     r"\s*\)\s*;", 1),
     # The one allowed spelling of read_host_packages (see ALLOWED) is the HostReader default.
     ("installed_apps/src/installed_apps_pkgdb_read.hpp", r"\bread_host_packages\b",
      r"\s*\)\s*\{", 1),
@@ -299,7 +346,8 @@ WRITE_ACTIONS = "files/src/files_actions.cpp"
 DIRECT_WRITE = re.compile(
     r"\b(ofstream|write_file_atomic\w*|(?:fs|std::filesystem)::(?:rename|remove\w*|create_director\w*|copy\w*))")
 ONE_CALLER_READ = re.compile(r"\b(read_efi_variable|read_volume_names|read_macos_firmlinks)\b")
-HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded|hash_held_file_on_worker|hash_open_descriptor)\b")
+HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded|hash_held_file_on_worker|hash_open_descriptor|"
+                         r"new_descriptor_hash_action_token)\b")
 # (o): a shared atomic made in a plugin's own text. Only the Imprint plugin hands such a flag to an agent-core worker.
 PLUGIN_FLAG_DIRS = ("imprint/",)
 SHARED_FLAG = re.compile(r"\b(?:make_shared|allocate_shared)\s*<\s*(?:const\s+)?(?:std::)?atomic\b"
@@ -332,9 +380,20 @@ DESCRIPTOR_HASH_SIGNATURE = re.compile(r"\bhash_open_descriptor\s*\([^)]*(std::f
 # std::function: the pattern ends the name at the open parenthesis, so it matches the production function only.
 PROFILE_LIST_UNIT = ("include/yuzu/agent/win_profile_list_read.hpp", "src/win_profile_list_read.cpp")
 PROFILE_LIST_SIGNATURE = re.compile(r"\bread_profile_list\s*\([^)]*(std::function|=)")
+# (w): agent-core's WLAN reads, relative to agents/core. read_wlan_for_test is the seam: the pattern ends the name at
+# the open parenthesis after `networks` or `connections`, so it matches the production functions only. Each of the
+# three definitions hands the driver its own slot.
+WLAN_UNIT = ("include/yuzu/agent/win_wlan.hpp", "src/win_wlan.cpp")
+WLAN_SIGNATURE = re.compile(r"\bread_wlan_(?:networks|connections)\s*\([^)]*(std::function|=)")
+WLAN_SLOT = re.compile(r"\bWlanRead\s+(read_wlan_(?:networks|connections|for_test))\s*\([^{;]*\)\s*\{\s*"
+                       r"return\s+bounded_run::run_bounded_read\s*<\s*WlanRead\s*>\s*\(\s*(\w+)")
 # (r): agent-core's action slot, relative to agents/core. A production function takes no std::function and no default.
 ACTION_SLOT_UNIT = ("include/yuzu/agent/action_slot.hpp", "src/action_slot.cpp")
 ACTION_SLOT_SIGNATURE = re.compile(r"\b(?:try_hold|acquire|release)_action_slot\s*\([^)]*(std::function|=)")
+# (w): agent-core's directory reads, relative to agents/core. The _for_test seams may take a std::function: the pattern
+# ends the name at the open parenthesis, so it matches the production functions only.
+DIRECTORY_READ_UNIT = ("include/yuzu/agent/win_directory_read.hpp", "src/win_directory_read.cpp")
+DIRECTORY_READ_SIGNATURE = re.compile(r"\b(?:read_computer_dn|read_directory_site)\s*\([^)]*(std::function|=)")
 KEYCHAIN_UNIT = ("src/keychain_read.cpp",)
 # (t): the bounded driver, relative to agents/core. The late-return hook runs where the worker releases the slot.
 DRIVER_UNIT = ("include/yuzu/agent/bounded_single_flight.hpp",)
@@ -362,11 +421,38 @@ WALK_READ_NAME = re.compile(r"\bread_tag_ea_bounded\b")
 WALK_WRITE_CALL = re.compile(
     r"\bwrite_tag_ea_bounded\s*\([^;]*?,\s*hashed\.stamp\s*,\s*cancel\s*,\s*win::kFileEaDeadline\s*\)")
 # The outer waits of the walk's stamp read and hash are the two helpers' (ADR-3008 D6): the allowances they hold are
-# tested in test_walk_tag.cpp, so a call that spells its own sum would leave them untested.
+# tested in test_walk_tag.cpp, so a call that spells its own sum would leave them untested. Each call is spelled with
+# the volume and the deadline: the volume form holds the per-OS rule that test_walk_tag.cpp checks over a WalkVolume,
+# so a bool the walk computes (which no test reads) is not a wait of this build (ADR-3008 D2).
 WALK_WAITS = (("WalkStampRead", "walk_stamp_wait"), ("WalkHashRead", "walk_hash_wait"))
+WALK_OUTER_END = re.compile(r"\bouter_end\s*=[^;]*\bwalk_hash_wait\s*\(\s*volume\s*,\s*deadline\s*\)")
 WALK_PRIVILEGE = re.compile(
     r"\b(FILE_FLAG_BACKUP_SEMANTICS|AdjustTokenPrivileges|LookupPrivilegeValue\w*|OpenProcessToken|OpenThreadToken|"
     r"RtlAdjustPrivilege|Se[A-Z]\w*Privilege|SE_\w+_NAME)\b")
+# (w): the macOS tag attribute unit, relative to agents/. The one includer is the walk, so the two calls run only on
+# the worker of read_walk_stamp and hash_walk_file; the calls name the fixed attribute and pass position 0 and options 0.
+MAC_TAG_UNIT = "core/src/mac_file_tag.hpp"
+MAC_TAG_INCLUDER = "core/src/walk_read.cpp"
+MAC_TAG_INCLUDE = re.compile(r'[ \t]*[<"][^<>"\n]*\bmac_file_tag\.hpp[>"]')
+MAC_TAG_NEEDLES = ("xattr", "mac_file_tag")  # every call and the include name spell one: the raw text is a superset of the code
+
+
+def mac_tag_candidate(raw):
+    """Plain substring tests, because a regex over all of agents/ for each of the self-test's passes costs seconds."""
+    return any(needle in raw for needle in MAC_TAG_NEEDLES)
+
+
+MAC_TAG_CALLS = (
+    ("fgetxattr", re.compile(r"\bfgetxattr\s*\(")),
+    ("fsetxattr", re.compile(r"\bfsetxattr\s*\(")))
+MAC_TAG_PINNED = {
+    name: re.compile(rf"\b{name}\s*\(\s*\w+\s*,\s*kMacFileTagName\s*\.\s*data\s*\(\s*\)\s*,[^;]*?,\s*0\s*,\s*0\s*\)")
+    for name, _ in MAC_TAG_CALLS}
+MAC_TAG_FORBIDDEN = re.compile(
+    r"\b(l?getxattr|l?setxattr|l?removexattr|l?listxattr|fremovexattr|flistxattr|XATTR_\w+|spdlog|TagKey|"
+    r"tag_key_store)\b")
+MAC_TAG_ELSEWHERE = re.compile(
+    r"\b(fgetxattr|fsetxattr|l?setxattr|l?removexattr|fremovexattr)\b")
 # (l): agent-core's tag attribute unit, relative to agents/core. Its one open is ReOpenFile on the duplicate with
 # attribute rights only (FILE_READ_EA, FILE_WRITE_EA, FILE_READ_ATTRIBUTES, SYNCHRONIZE), so no other access right
 # the gate can name, no CreateFile and no privilege or backup spelling. A list of spellings: a numeric mask, or a
@@ -426,6 +512,12 @@ def blank(text):
 def blank_core(text):
     """`blank` after the compiler's line splice: an identifier split by backslash-newline is one token to it."""
     return blank(re.sub(r"\\\r?\n", "", text))
+
+
+def replace_last(text, old, new):
+    """`text` with the LAST occurrence of `old` replaced: the self-tests aim at the branch that ends the file."""
+    i = text.rindex(old)
+    return text[:i] + new + text[i + len(old):]
 
 
 def sources():
@@ -546,7 +638,8 @@ def keychain_problems(rel, code):
 def core_sources():
     core = ROOT / "agents" / "core"
     return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *FILE_EA_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT,
-                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *WALK_TAG_FILES)}
+                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *DIRECTORY_READ_UNIT, *WLAN_UNIT,
+                        *WALK_TAG_FILES)}
 
 
 def outside_sources():
@@ -581,6 +674,15 @@ def walk_tag_problems(core_srcs, outside):
         if calls == 0 or calls != from_helper:
             found.append(f"{WALK_UNIT}: {calls - from_helper} of {calls} bounded<{result}> calls do not take their wait from "
                          f"{helper}(: its allowances are tested in test_walk_tag.cpp and a spelled sum is not (ADR-3008 D6)")
+        named = len(re.findall(rf"\b{helper}\s*\(", walk))
+        spelled = len(re.findall(rf"\b{helper}\s*\(\s*volume\s*,\s*deadline\s*\)", walk))
+        if named != spelled:
+            found.append(f"{WALK_UNIT}: {named - spelled} of {named} {helper}( calls are not spelled (volume, deadline): "
+                         "the wait is the volume's own, never a bool the walk computes (ADR-3008 D2, D6)")
+    if len(WALK_OUTER_END.findall(walk)) != 1:
+        found.append(f"{WALK_UNIT}: the outer end the confirming hash is cut at does not come from "
+                     "walk_hash_wait(volume, deadline): a second pass would start past the wait that covers it "
+                     "(ADR-3008 D2)")
     for rel in WALK_TAG_FILES:
         for m in WALK_PRIVILEGE.finditer(blank_core(core_srcs[rel])):
             found.append(f"{rel}: spells {m[1]}: the tag leg enables no privilege and opens nothing with backup "
@@ -593,6 +695,46 @@ def walk_tag_problems(core_srcs, outside):
         if m:
             found.append(f"{rel}: names {m[1]}: the walk (agents/core/src/walk_read.cpp) is the one caller of the tag "
                          "attribute calls (ADR-3019 D10)")
+    return found
+
+
+def agents_sources():
+    """(w): every source under agents/, keyed relative to agents/, for the includer and spelling rules."""
+    root = ROOT / "agents"
+    return {p.relative_to(root).as_posix(): p.read_text(encoding="utf-8", errors="replace")
+            for ext in ("*.cpp", "*.hpp", "*.mm", "*.h") for p in root.rglob(ext)}
+
+
+def mac_tag_problems(agents):
+    """(w): the macOS tag attribute unit makes its two descriptor calls on the one fixed attribute and nothing
+    else, walk_read.cpp is its one includer under agents/, and no other file spells those calls."""
+    unit = agents.get(MAC_TAG_UNIT)
+    if unit is None:
+        return [f"{MAC_TAG_UNIT}: missing: the macOS tag attribute unit is gated here (ADR-3019 D10, ADR-3008)"]
+    found, code = [], blank_core(unit)
+    for name, pattern in MAC_TAG_CALLS:
+        calls, pinned = len(pattern.findall(code)), len(MAC_TAG_PINNED[name].findall(code))
+        if (calls, pinned) != (1, 1):
+            found.append(f"{MAC_TAG_UNIT}: {calls} {name}( call(s), {pinned} naming kMacFileTagName with position 0 "
+                         "and options 0: 1 and 1 expected, one call on the fixed attribute and no flag "
+                         "(ADR-3019 D10)")
+    for m in MAC_TAG_FORBIDDEN.finditer(code):
+        found.append(f"{MAC_TAG_UNIT}: spells {m[1]}: the unit makes two descriptor calls on one fixed attribute and "
+                     "no path-form, remove, list or flagged call, logs nothing and names no key (ADR-3019 D10, "
+                     "ADR-3008)")
+    includers = []
+    for rel, raw in sorted(agents.items()):
+        if rel == MAC_TAG_UNIT or not mac_tag_candidate(raw):
+            continue
+        if any(MAC_TAG_INCLUDE.match(raw, m.end()) for m in INCLUDE.finditer(blank(raw))):
+            includers.append(rel)
+        for m in MAC_TAG_ELSEWHERE.finditer(blank_core(raw)):
+            found.append(f"{rel}: spells {m[1]}: the attribute calls are made only in {MAC_TAG_UNIT}, which "
+                         f"{MAC_TAG_INCLUDER} alone includes (ADR-3019 D10, ADR-3008 D1)")
+    if includers != [MAC_TAG_INCLUDER]:
+        found.append(f"{MAC_TAG_UNIT}: included by {includers or 'no file'}, [{MAC_TAG_INCLUDER!r}] expected: the "
+                     "walk is the one includer, so the calls run only inside read_walk_stamp and hash_walk_file, "
+                     "the exported functions that bound them (ADR-3008 D1)")
     return found
 
 
@@ -638,8 +780,8 @@ def core_problems(core_srcs):
     list read's signature. (r): the action slot's signatures. (t): the driver's late-return hook. (u): the descriptor
     hash's signature."""
     found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
-             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT,
-                         *DESCRIPTOR_HASH_UNIT)
+             for rel in (*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *WLAN_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT, *DRIVER_UNIT,
+                         *DESCRIPTOR_HASH_UNIT, *DIRECTORY_READ_UNIT)
              if rel not in core_srcs]
     found += file_ea_problems(core_srcs)
     for rel in sorted(core_srcs):
@@ -691,6 +833,19 @@ def core_problems(core_srcs):
             for m in PROFILE_LIST_SIGNATURE.finditer(code):
                 found.append(f"{rel}: read_profile_list takes {m[1]!r}: an exported production function "
                              "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in WLAN_UNIT:
+            for m in WLAN_SIGNATURE.finditer(code):
+                found.append(f"{rel}: a WLAN read takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel == WLAN_UNIT[1]:
+            slots = {m[1]: m[2] for m in WLAN_SLOT.finditer(code)}
+            if len(slots) != 3 or len(set(slots.values())) != 3:
+                found.append(f"{rel}: read_wlan_networks, read_wlan_connections and read_wlan_for_test do not each "
+                             f"hand the driver a slot of their own ({slots}): one slot per function (ADR-3008 D2)")
+        if rel in DIRECTORY_READ_UNIT:
+            for m in DIRECTORY_READ_SIGNATURE.finditer(code):
+                found.append(f"{rel}: a directory read takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
         if rel in ACTION_SLOT_UNIT:
             for m in ACTION_SLOT_SIGNATURE.finditer(code):
                 found.append(f"{rel}: the action slot takes {m[1]!r}: an exported production function "
@@ -733,6 +888,7 @@ class BoundedOsCall(unittest.TestCase):
     def setUpClass(cls):
         cls.srcs, cls.seams, cls.core = sources(), seams(), core_sources()  # one read of the tree; no test edits it
         cls.outside = outside_sources()
+        cls.agents = agents_sources()
 
     def run_gate(self, edits=None, table=GRANDFATHERED):
         return problems({**self.srcs, **(edits or {})}, table, self.seams)
@@ -769,10 +925,12 @@ class BoundedOsCall(unittest.TestCase):
         self.assertEqual(self.run_gate(), [])
         self.assertEqual(core_problems(self.core), [])
         self.assertEqual(walk_tag_problems(self.core, self.outside), [])
+        self.assertEqual(mac_tag_problems(self.agents), [])
 
     def test_selftest_planted_violations_are_caught(self):
         new = "shares/src/planted.cpp"
         processes = "processes/src/processes_plugin.cpp"
+        other_processes = "processes/src/processes_open_files_answer.hpp"
         power = "power_health/src/power_health_plugin.cpp"
         wrapper = "installed_apps/src/installed_apps_pkgdb_read.hpp"
         for name, line, needle in (
@@ -797,6 +955,15 @@ class BoundedOsCall(unittest.TestCase):
             (new, "yuzu::agent::detail::set_dataless_guard_failure_for_test(true);", "seam for test binaries"),
             (new, "void f(std::thread t) { t.detach(); }", "detaches a thread"),
             (new, "void f() { QueryAllTracesW(p, 4, &n); }", "calls QueryAllTracesW"),
+            (new, "void f() { ::WlanOpenHandle(2, nullptr, &v, &h); }", "calls WlanOpenHandle"),
+            (new, "void f() { WlanQueryInterface(h, &g, o, nullptr, &n, &p, &t); }",
+             "calls WlanQueryInterface"),
+            (new, "void f() { ::GetComputerObjectNameW(NameFullyQualifiedDN, b, &n); }",
+             "calls GetComputerObjectNameW"),
+            (new, "void f() { GetComputerObjectNameA(NameFullyQualifiedDN, b, &n); }",
+             "calls GetComputerObjectNameA"),
+            (new, "void f() { ::DsGetSiteNameW(nullptr, &p); }", "calls DsGetSiteNameW"),
+            (new, "void f() { DsGetSiteNameA(nullptr, &p); }", "calls DsGetSiteNameA"),
             (new, "auto r = yuzu::agent::pkgdb::read_package_files(root, n, lim, {});",
              "names read_package_files"),
             (new, "auto r = yuzu::agent::pkgdb::read_host_packages(root, lim, {});",
@@ -820,7 +987,10 @@ class BoundedOsCall(unittest.TestCase):
             (new, "auto r = yuzu::agent::win::detail::hash_file_handle_with_cache_for_test(s, o, 1, d, c, k);",
              "seam for test binaries"),
             (new, "auto r = yuzu::agent::hash_open_descriptor(q, d);", "names hash_open_descriptor"),
-            (processes, "auto r = hash_open_descriptor(q, d);", "names hash_open_descriptor"),
+            (other_processes, "auto r = hash_open_descriptor(q, d);", "names hash_open_descriptor"),
+            (other_processes, "auto t = yuzu::agent::new_descriptor_hash_action_token();",
+             "names new_descriptor_hash_action_token"),
+            (other_processes, "auto r = yuzu::agent::win::read_volume_names(d);", "names read_volume_names"),
             ("imprint/src/imprint_plugin.cpp", "auto r = yuzu::agent::hash_open_descriptor(q, d);",
              "names hash_open_descriptor"),
             (new, "auto r = yuzu::agent::hash_open_descriptor_for_test(s, b, q, d);", "seam for test binaries"),
@@ -891,6 +1061,7 @@ class BoundedOsCall(unittest.TestCase):
         certs_discover_hpp = "certificates/src/certificates_discover.hpp"
         certs_scan = "certificates/src/certificates_scan_win.cpp"
         certs_scan_linux = "certificates/src/certificates_scan_linux.cpp"
+        wifi = "wifi/src/wifi_plugin.cpp"
         guard = r"if \(yuzu::agent::forward_bounded_failure\("
         # (file, what to break, its replacement, how often it occurs): one occurrence at a time.
         for name, pattern, replacement, expected in (
@@ -908,7 +1079,7 @@ class BoundedOsCall(unittest.TestCase):
             (users, r"(?s)declare_partial\(ctx, yuzu::users_win::incomplete_provenance\(.*?\);",
              "", 3),
             (users, r"if \(!read\.enumerated\)\s+return 1;", "", 2),
-            (identity, r"yuzu::agent::forward_bounded_failure\([^;]*;", "", 1),
+            (identity, r"yuzu::agent::forward_bounded_failure\([^;]*;", "", 3),
             (network, r"yuzu::agent::forward_bounded_failure\([^;]*;", "", 1),
             (osinfo, r"yuzu::agent::forward_bounded_failure\([^;]*;", "", 1),
             (network, r"if \(yuzu::network_config::emit_adapter_list_failure\(ctx, list\)\)", "if (false)", 1),
@@ -926,6 +1097,13 @@ class BoundedOsCall(unittest.TestCase):
             (certs_scan, r"yuzu::agent::win::read_profile_list\(", "yuzu::agent::win::read_other(", 1),
             (certs_scan_linux, r"cd::bounded_chunk_reader\(\{\}\)", "reader", 1),
             (certs_discover_hpp, r"s\.unanswered = unanswered_cause\(status\);", "", 1),
+            (wifi, r"yuzu::agent::win::read_wlan_networks\(", "yuzu::agent::win::read_other(", 1),
+            (wifi, r"yuzu::agent::win::read_wlan_connections\(", "yuzu::agent::win::read_other(", 1),
+            (wifi, r"list_networks_answer\(read\), read\.status\)",
+             "list_networks_answer(read), yuzu::agent::BoundedStatus::Completed)", 1),
+            (wifi, r"connected_answer\(read\), read\.status\)",
+             "connected_answer(read), yuzu::agent::BoundedStatus::Completed)", 1),
+            (wifi, r"yuzu::agent::forward_bounded_failure\(ctx, read_status, \"wifi:wlan\"\);", "", 1),
         ):
             src = self.srcs[name]
             matches = list(re.finditer(pattern, src))
@@ -970,20 +1148,22 @@ class BoundedOsCall(unittest.TestCase):
             with self.subTest(file=other):
                 self.assert_flagged(other, "names read_efi_variable", edits=self.append(other, line))
 
-    def test_selftest_the_volume_names_read_has_two_allowed_callers(self):
+    def test_selftest_the_volume_names_read_has_three_allowed_callers(self):
         win = "files/src/file_search_win.cpp"
         facts = "certificates/src/certificates_scan_win.cpp"
-        for allowed in (win, facts):
+        open_files = "processes/src/processes_plugin.cpp"
+        for allowed in (win, facts, open_files):
             self.assertIn(allowed, self.srcs)  # else the allowance below is vacuous
         line = "auto r = yuzu::agent::win::read_volume_names(d);"
         self.assertEqual(self.run_gate(edits=self.append(win, line)), [])
         self.assertEqual(self.run_gate(edits=self.append(facts, line)), [])
+        self.assertEqual(self.run_gate(edits=self.append(open_files, line)), [])
         # the same line anywhere else in the plugin tree is the planted extra caller
         for other in ("files/src/file_search_posix.cpp", "disk_actions/src/disk_actions_win.cpp",
                       "certificates/src/certificates_walk_win.cpp"):
             with self.subTest(file=other):
                 self.assert_flagged(other, "names read_volume_names", edits=self.append(other, line))
-        for allowed in (win, facts):
+        for allowed in (win, facts, open_files):
             with self.subTest(file=allowed):
                 self.assert_flagged(allowed, "seam for test binaries",
                                     edits=self.append(allowed, "auto r = yuzu::agent::win::read_volume_names_for_test(d, l, f);"))
@@ -1107,6 +1287,63 @@ class BoundedOsCall(unittest.TestCase):
         # the seam may take a std::function: it is not the production function
         seam = "YUZU_EXPORT ProfileListRead read_profile_list_for_test(int d, const std::function<int()>& r);"
         self.assertEqual(core_problems({**self.core, header: self.core[header] + "\n" + seam + "\n"}), [])
+        # a missing file is flagged
+        self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
+
+    def test_selftest_the_wlan_reads_take_no_default_or_function(self):
+        header, source = WLAN_UNIT
+        for rel, line, needle in (
+            (header, "YUZU_EXPORT WlanRead read_wlan_networks(std::function<WlanRead()> f);", "std::function"),
+            (header, "YUZU_EXPORT WlanRead read_wlan_connections(std::chrono::milliseconds d = 5s);", "'='"),
+            (source, "WlanRead read_wlan_networks(std::chrono::milliseconds d, int n = 1) { return {}; }", "'='"),
+        ):
+            with self.subTest(line=line):
+                got = core_problems({**self.core, rel: self.core[rel] + "\n" + line + "\n"})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
+        # the seam may take a std::function: it is not a production function
+        seam = "YUZU_EXPORT WlanRead read_wlan_for_test(int d, const std::function<WlanRead()>& r);"
+        self.assertEqual(core_problems({**self.core, header: self.core[header] + "\n" + seam + "\n"}), [])
+        # a missing file is flagged
+        self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
+
+    def test_selftest_each_wlan_read_answers_on_its_own_slot(self):
+        source = WLAN_UNIT[1]
+        text = self.core[source]
+        for name, slot in (("read_wlan_networks", "g_wlan_networks_slot"),
+                           ("read_wlan_connections", "g_wlan_connections_slot"),
+                           ("read_wlan_for_test", "g_wlan_test_slot")):
+            for other in ("g_wlan_networks_slot", "g_wlan_connections_slot", "g_wlan_test_slot"):
+                if other == slot:
+                    continue
+                # the whole definition head, so the swap lands on this function's own call only
+                head = re.search(r"WlanRead\s+" + name + r"\s*\([^{;]*\)\s*\{\s*return\s+bounded_run::"
+                                 r"run_bounded_read<WlanRead>\(\s*" + slot, text)
+                self.assertIsNotNone(head, name)
+                shared = text[:head.end() - len(slot)] + other + text[head.end():]
+                with self.subTest(function=name, shares=other):
+                    got = core_problems({**self.core, source: shared})
+                    self.assertEqual(len(got), 1, got)
+                    self.assertTrue(got[0].startswith(source + ":") and "slot of their own" in got[0], got)
+
+    def test_selftest_the_directory_reads_take_no_default_or_function(self):
+        header, source = DIRECTORY_READ_UNIT
+        for rel, line, needle in (
+            (header, "YUZU_EXPORT ComputerDnRead read_computer_dn(std::function<int()> f);", "std::function"),
+            (header, "YUZU_EXPORT ComputerDnRead read_computer_dn(std::chrono::milliseconds d = 5s);", "'='"),
+            (header, "YUZU_EXPORT DirectorySiteRead read_directory_site(std::function<int()> f);", "std::function"),
+            (header, "YUZU_EXPORT DirectorySiteRead read_directory_site(std::chrono::milliseconds d = 5s);", "'='"),
+            (source, "DirectorySiteRead read_directory_site(std::chrono::milliseconds d, int n = 1) { return {}; }",
+             "'='"),
+        ):
+            with self.subTest(line=line):
+                got = core_problems({**self.core, rel: self.core[rel] + "\n" + line + "\n"})
+                self.assertEqual(len(got), 1, got)
+                self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
+        # the seams may take a std::function: they are not the production functions
+        seams = ("YUZU_EXPORT ComputerDnRead read_computer_dn_for_test(int d, const std::function<int()>& r);\n"
+                 "YUZU_EXPORT DirectorySiteRead read_directory_site_for_test(int d, const std::function<int()>& r);")
+        self.assertEqual(core_problems({**self.core, header: self.core[header] + "\n" + seams + "\n"}), [])
         # a missing file is flagged
         self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
 
@@ -1343,16 +1580,30 @@ class BoundedOsCall(unittest.TestCase):
             ("a second read", write + "\nvoid again() { win::read_tag_ea_bounded(h, d); }\n", "2 read_tag_ea_bounded"),
             ("another stamp", write.replace(pinned, "out.after, cancel,", 1), "does not pass `hashed.stamp`"),
             ("no stop flag", write.replace(pinned, "hashed.stamp, nullptr,", 1), "does not pass `hashed.stamp`"),
-            ("another deadline", write.replace("cancel,\n            win::kFileEaDeadline", "cancel,\n            deadline", 1),
+            ("another deadline", write.replace("cancel, win::kFileEaDeadline", "cancel, deadline", 1),
              "does not pass `hashed.stamp`"),
-            ("a bare stamp wait", write.replace("walk_stamp_wait(deadline, reads_tag)", "deadline", 1),
+            ("a bare stamp wait", write.replace("walk_stamp_wait(volume, deadline)", "deadline", 1),
              "do not take their wait from walk_stamp_wait("),
-            ("a bare hash wait", write.replace("walk_hash_wait(deadline, volume.tag_key != nullptr)", "deadline", 1),
+            ("a bare hash wait", write.replace("walk_hash_wait(volume, deadline)", "deadline", 1),
              "do not take their wait from walk_hash_wait("),
-            ("a bare hash wait off Windows", write.replace("walk_hash_wait(deadline, false)", "deadline", 1),
+            ("a bare hash wait off Windows", replace_last(write, "bounded<WalkHashRead>(*slot, walk_hash_wait(volume, deadline)",
+                                                          "bounded<WalkHashRead>(*slot, deadline"),
              "do not take their wait from walk_hash_wait("),
-            ("a spelled hash wait", write.replace("walk_hash_wait(deadline, false)", "deadline + kWalkStampDeadline", 1),
+            ("a spelled hash wait", replace_last(write, "bounded<WalkHashRead>(*slot, walk_hash_wait(volume, deadline)",
+                                                 "bounded<WalkHashRead>(*slot, deadline + kWalkStampDeadline"),
              "do not take their wait from walk_hash_wait("),
+            ("a bool stamp wait", write.replace("walk_stamp_wait(volume, deadline)",
+                                                "walk_stamp_wait(deadline, volume.read_tags)", 1),
+             "walk_stamp_wait( calls are not spelled (volume, deadline)"),
+            ("a bool hash wait", write.replace("walk_hash_wait(volume, deadline)",
+                                               "walk_hash_wait(deadline, volume.tag_key != nullptr)", 1),
+             "walk_hash_wait( calls are not spelled (volume, deadline)"),
+            ("a bool hash wait off Windows", replace_last(write, "bounded<WalkHashRead>(*slot, walk_hash_wait(volume, deadline)",
+                                                          "bounded<WalkHashRead>(*slot, walk_hash_wait(deadline, false)"),
+             "walk_hash_wait( calls are not spelled (volume, deadline)"),
+            ("a bare outer end", write.replace("HashClock::now() + walk_hash_wait(volume, deadline);",
+                                               "HashClock::now() + deadline;", 1),
+             "the outer end the confirming hash is cut at"),
             ("a backup flag", write + "\nauto f = FILE_FLAG_BACKUP_SEMANTICS;\n", "spells FILE_FLAG_BACKUP_SEMANTICS"),
             ("a privilege call", write + "\nAdjustTokenPrivileges(t, 0, &n, 0, 0, 0);\n", "spells AdjustTokenPrivileges"),
             ("a token open", write + "\nOpenProcessToken(p, 8, &t);\n", "spells OpenProcessToken"),
@@ -1380,6 +1631,72 @@ class BoundedOsCall(unittest.TestCase):
                          '// write_tag_ea_bounded(h)\nauto s = "read_tag_ea_bounded(";\n'}), [])
         # a missing file is flagged
         self.assertTrue(walk_tag_problems({k: v for k, v in self.core.items() if k != header}, self.outside))
+
+    def test_selftest_the_macos_tag_unit_makes_two_descriptor_calls_and_the_walk_alone_includes_it(self):
+        unit, walk = MAC_TAG_UNIT, MAC_TAG_INCLUDER
+        text = self.agents[unit]
+        get_call = "::fgetxattr(fd, kMacFileTagName.data(), buffer, size, 0, 0)"
+        set_call = "::fsetxattr(fd, kMacFileTagName.data(), value.data(), value.size(), 0, 0)"
+        self.assertIn(get_call, text)  # else the mutations below plant nothing
+        self.assertIn(set_call, text)
+        self.assertIn("mac_file_tag.hpp", self.agents[walk])
+        clean = lambda **edits: mac_tag_problems({**self.agents, **edits})
+        self.assertEqual(clean(), [])
+        for label, edit, needle in (
+            ("a second get", text + "\nssize_t again() { return ::fgetxattr(fd, kMacFileTagName.data(), b, n, 0, 0); }\n",
+             "2 fgetxattr( call(s), 2 naming"),
+            ("a second set", text + "\nint again() { return ::fsetxattr(fd, kMacFileTagName.data(), v, 3, 0, 0); }\n",
+             "2 fsetxattr( call(s), 2 naming"),
+            ("a get of another name", text.replace(get_call, "::fgetxattr(fd, \"com.apple.quarantine\", buffer, size, 0, 0)"),
+             "1 fgetxattr( call(s), 0 naming"),
+            ("a set of a name in a variable", text.replace(set_call, "::fsetxattr(fd, name.c_str(), value.data(), value.size(), 0, 0)"),
+             "1 fsetxattr( call(s), 0 naming"),
+            ("a get with an option", text.replace(get_call, get_call.replace("0, 0)", "0, XATTR_NOFOLLOW)")),
+             "1 fgetxattr( call(s), 0 naming"),
+            ("a set with a position", text.replace(set_call, set_call.replace("0, 0)", "8, 0)")), "1 fsetxattr( call(s), 0 naming"),
+            ("a flag constant", text + "\nconstexpr int f = XATTR_NOFOLLOW;\n", "spells XATTR_NOFOLLOW"),
+            ("a create flag", text + "\nconstexpr int f = XATTR_CREATE;\n", "spells XATTR_CREATE"),
+            ("a path-form get", text + "\nvoid p(const char* path) { ::getxattr(path, n, b, s, 0, 0); }\n", "spells getxattr"),
+            ("a path-form set", text + "\nvoid p(const char* path) { ::setxattr(path, n, v, 3, 0, 0); }\n", "spells setxattr"),
+            ("a link-form set", text + "\nvoid p(const char* path) { ::lsetxattr(path, n, v, 3, 0); }\n", "spells lsetxattr"),
+            ("a remove", text + "\nvoid r(const char* path) { ::removexattr(path, n, 0); }\n", "spells removexattr"),
+            ("a descriptor remove", text + "\nvoid r(int fd) { ::fremovexattr(fd, n, 0); }\n", "spells fremovexattr"),
+            ("a list", text + "\nvoid l(const char* path) { ::listxattr(path, b, s, 0); }\n", "spells listxattr"),
+            ("a descriptor list", text + "\nvoid l(int fd) { ::flistxattr(fd, b, s, 0); }\n", "spells flistxattr"),
+            ("a log call", text + "\nvoid g() { spdlog::warn(\"tag\"); }\n", "spells spdlog"),
+            ("a key type", text + "\nvoid k(const yuzu::agent::TagKey&) {}\n", "spells TagKey"),
+            ("the key store header", text + "\n#include <yuzu/agent/tag_key_store.hpp>\n", "spells tag_key_store"),
+        ):
+            with self.subTest(label=label):
+                got = clean(**{unit: edit})
+                self.assertTrue(got, "the mutation was not caught")
+                self.assertTrue(any(needle in g and g.startswith(unit + ":") for g in got), got)
+        # a second file of agents/ that makes either call, or the remove calls, is a second site
+        for rel in ("plugins/imprint/src/planted.cpp", "core/src/planted.cpp", "shared/planted.hpp"):
+            for call, needle in (("::fsetxattr(fd, n, v, 3, 0, 0);", "fsetxattr"), ("::fgetxattr(fd, n, b, s, 0, 0);", "fgetxattr"),
+                                 ("::setxattr(p, n, v, 3, 0, 0);", "setxattr"), ("::removexattr(p, n, 0);", "removexattr"),
+                                 ("::fremovexattr(fd, n, 0);", "fremovexattr")):
+                with self.subTest(rel=rel, call=call):
+                    got = clean(**{rel: "void f() { " + call + " }\n"})
+                    self.assertEqual(len(got), 1, got)
+                    self.assertTrue(got[0].startswith(rel + ":") and needle in got[0], got)
+        # a second includer, in either spelling, and a walk that does not include it
+        for rel in ("core/src/planted.cpp", "plugins/imprint/src/planted.cpp"):
+            for include in ('#include "mac_file_tag.hpp"', "#  include <mac_file_tag.hpp>"):
+                with self.subTest(rel=rel, include=include):
+                    got = clean(**{rel: include + "\n"})
+                    self.assertEqual(len(got), 1, got)
+                    self.assertIn("the walk is the one includer", got[0])
+        got = clean(**{walk: re.sub(r'#include "mac_file_tag.hpp"[^\n]*\n', "", self.agents[walk])})
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("included by no file", got[0])
+        # the files plugin's path-form getxattr of a Linux ACL, a comment and a string name nothing
+        self.assertEqual(clean(**{"plugins/files/src/planted.cpp":
+                                  "void f() { ::getxattr(path, name, buf, n); }\n"
+                                  '// ::fsetxattr(fd, n, v, 3, 0, 0) mac_file_tag.hpp\nauto s = "removexattr fsetxattr";\n'
+                                  'auto i = "#include <mac_file_tag.hpp>";\nvoid g() { my_fsetxattr_x(); }\n'}), [])
+        # a missing unit is flagged
+        self.assertTrue(mac_tag_problems({k: v for k, v in self.agents.items() if k != unit}))
 
     def test_selftest_the_table_only_ratchets_down(self):
         name = "processes/src/processes_plugin.cpp"

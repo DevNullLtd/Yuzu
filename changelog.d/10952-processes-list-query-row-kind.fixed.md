@@ -1,0 +1,1 @@
+- **Breaking: `processes.list` and `processes.query` declare `row_kind` as their first result column.** A result-set column matcher on `row_kind`, `pid` or `name` reads each `proc` row. `query` declares `row_kind`, `pid` and `name`: its `found` row carries `true` or `false` under `pid` and no column matcher reads it.

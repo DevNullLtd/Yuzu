@@ -12,6 +12,9 @@
  *    for byte, fails the 3 MiB case.
  *  - values: an over-bound value written inline, or a span dropped from it, a property that is not inline, or
  *    an over-bound property without its real length and note, fails the representation cases.
+ *  - windows: a piece of an object over the bound whose `bytes` rows restart their offset at 0, carry the piece's
+ *    length as the total, are dropped for a skipped decode, or are written for a request fails the window cases;
+ *    a later piece that writes an occ, prop or cert row fails the later-piece case.
  *  - key table: a key in the table that no predicate can match, or a key a decode emits that is not in the
  *    table, fails the table cases.
  *  - filter: each operator on each field type, `any value matches` for a repeated key, `absent` over every
@@ -118,14 +121,15 @@ struct Written {
 };
 
 Written write(const cert::ObjectRecord& rec, const Bytes& bytes, const cert::Occurrence& occ, bool identity,
-              std::size_t first_row = 0) {
+              std::size_t first_row = 0, std::optional<cert::Window> window = std::nullopt) {
     Written w;
     const bool done = cert::for_each_row(rec, {bytes.data(), bytes.size()}, occ, identity, first_row,
                                          [&](std::size_t i, std::string_view row) {
                                              w.indexes.push_back(i);
                                              w.rows.emplace_back(row);
                                              return true;
-                                         });
+                                         },
+                                         window);
     REQUIRE(done);
     return w;
 }
@@ -395,7 +399,7 @@ TEST_CASE("cert_rows: a 3 MiB object's bytes rows reassemble byte for byte and n
         CHECK(row.size() <= cert::kMaxRowBytes);
     }
     CHECK(chunks == (big.size() + cert::kBytesChunkRaw - 1) / cert::kBytesChunkRaw);
-    CHECK(assembled == big);
+    CHECK((assembled == big));
 
     // a skipped (over the object bound) object has no bytes rows
     rec.decode = cert::DecodeStatus::skipped;
@@ -501,7 +505,7 @@ TEST_CASE("cert_rows: the coverage, cursor and trailer rows have the stated shap
     CHECK(cert::trailer_row("protocols", "ok", "", 2, "00ff00ff", std::nullopt, {true, 1, 0}).contains("|coverage=partial|"));
     CHECK(cert::trailer_row("protocols", "ok", "", 2, "00ff00ff", std::nullopt, {false, 0, 0}).contains("|coverage=partial|")); // more slices follow
     CHECK(cert::trailer_row("protocols", "ok", "", 2, "00ff00ff", std::nullopt, {true, 0, 0}).contains("|coverage=complete|"));
-    CHECK(cert::kRowKinds.size() == 12);
+    CHECK(cert::kRowKinds.size() == 13);
 }
 
 TEST_CASE("cert_rows: every key in the table is matched by at least one predicate", "[cert_rows][cert_filter]") {
@@ -1118,4 +1122,422 @@ TEST_CASE("cert_rows: the cert row of an SSH certificate has twelve columns and 
     // the comment of the key line is not in any row
     for (const auto& row : w.rows)
         CHECK(row.find("fixture@example.org") == std::string::npos);
+}
+
+// ---- an object over 4 MiB delivered in pieces ----
+
+namespace {
+
+/// `size` bytes of a pattern that no two windows share a prefix of.
+Bytes pattern(std::size_t size, unsigned seed = 0) {
+    Bytes b(size);
+    for (std::size_t i = 0; i < size; ++i)
+        b[i] = static_cast<unsigned char>((i * 131 + (i >> 9) + seed) & 0xFF);
+    return b;
+}
+
+cert::ObjectRecord pieced_record(const Bytes& whole, cert::Kind kind = cert::Kind::x509) {
+    cert::ObjectRecord rec;
+    rec.id = cert::object_id({whole.data(), whole.size()});
+    rec.kind = kind;
+    rec.decode = cert::DecodeStatus::skipped;
+    rec.notes.push_back("delivered_in_pieces");
+    return rec;
+}
+
+Bytes window_of(const Bytes& whole, std::size_t offset) {
+    const std::size_t n = (std::min)(cert::kPieceBytes, whole.size() - offset);
+    return Bytes(whole.begin() + static_cast<std::ptrdiff_t>(offset), whole.begin() + static_cast<std::ptrdiff_t>(offset + n));
+}
+
+/// The bytes the `bytes` rows of `rows` carry, each row checked against the absolute offset it names.
+Bytes bytes_of(const std::vector<std::string>& rows, const cert::ObjectRecord& rec, std::size_t first_offset, std::size_t total) {
+    Bytes out;
+    for (const auto& row : rows) {
+        const auto c = columns(row);
+        if (c[0] != "bytes")
+            continue;
+        REQUIRE(c.size() == 5);
+        CHECK(c[1] == rec.id);
+        CHECK(std::stoull(c[2]) == first_offset + out.size());
+        CHECK(std::stoull(c[3]) == total);
+        const auto chunk = yuzu::shared::base64_decode(c[4]);
+        REQUIRE(chunk.has_value());
+        CHECK(chunk->size() <= cert::kBytesChunkRaw);
+        out.insert(out.end(), chunk->begin(), chunk->end());
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("cert_rows: the first piece writes the group and its bytes rows, a later piece writes bytes rows only",
+          "[cert_rows][pieces]") {
+    const Bytes whole = pattern(2 * cert::kPieceBytes + 12345);
+    const auto rec = pieced_record(whole);
+    const cert::Occurrence occ = an_occurrence();
+
+    const Bytes first = window_of(whole, 0);
+    const auto w0 = write(rec, first, occ, true, 0, cert::Window{0, whole.size()});
+    REQUIRE(w0.rows.size() == 2 + cert::kPieceBytes / cert::kBytesChunkRaw);
+    CHECK(kind_of(w0.rows[0]) == "occ");
+    const auto cert_cols = columns(w0.rows[1]);
+    REQUIRE(cert_cols.size() == 12);
+    CHECK(cert_cols[0] == "cert");
+    CHECK(cert_cols[2] == "x509");
+    CHECK(cert_cols[3] == "skipped");
+    CHECK(cert_cols[11] == "delivered_in_pieces");
+    CHECK((bytes_of(w0.rows, rec, 0, whole.size()) == first));
+    for (std::size_t i = 0; i < w0.indexes.size(); ++i)
+        CHECK(w0.indexes[i] == i);
+
+    const Bytes second = window_of(whole, cert::kPieceBytes);
+    const auto w1 = write(rec, second, occ, true, 0, cert::Window{cert::kPieceBytes, whole.size()});
+    REQUIRE(w1.rows.size() == cert::kPieceBytes / cert::kBytesChunkRaw);
+    CHECK(std::ranges::all_of(w1.rows, [](const auto& r) { return kind_of(r) == "bytes"; }));
+    CHECK((bytes_of(w1.rows, rec, cert::kPieceBytes, whole.size()) == second));
+
+    // the last piece is short, and its last row is the object's last bytes
+    const Bytes last = window_of(whole, 2 * cert::kPieceBytes);
+    REQUIRE(last.size() == 12345);
+    const auto w2 = write(rec, last, occ, true, 0, cert::Window{2 * cert::kPieceBytes, whole.size()});
+    REQUIRE(w2.rows.size() == 1);
+    CHECK((bytes_of(w2.rows, rec, 2 * cert::kPieceBytes, whole.size()) == last));
+
+    // the three windows are the object, byte for byte
+    Bytes joined = first;
+    joined.insert(joined.end(), second.begin(), second.end());
+    joined.insert(joined.end(), last.begin(), last.end());
+    CHECK((joined == whole));
+    CHECK(cert::object_id({joined.data(), joined.size()}) == rec.id);
+
+    // an occurrence without identity rows writes no bytes row in any piece: the first piece is its occ row alone
+    const auto lean0 = write(rec, first, occ, false, 0, cert::Window{0, whole.size()});
+    REQUIRE(lean0.rows.size() == 1);
+    CHECK(kind_of(lean0.rows[0]) == "occ");
+    CHECK(write(rec, second, occ, false, 0, cert::Window{cert::kPieceBytes, whole.size()}).rows.empty());
+
+    // first_row resumes inside a piece at the same row, whether the piece is the first or a later one
+    for (const std::size_t first_row : {std::size_t{1}, std::size_t{2}, std::size_t{40}}) {
+        const auto r0 = write(rec, first, occ, true, first_row, cert::Window{0, whole.size()});
+        REQUIRE(r0.rows.size() == w0.rows.size() - first_row);
+        CHECK(r0.indexes.front() == first_row);
+        CHECK(r0.rows.front() == w0.rows[first_row]);
+        const auto r1 = write(rec, second, occ, true, first_row, cert::Window{cert::kPieceBytes, whole.size()});
+        REQUIRE(r1.rows.size() == w1.rows.size() - first_row);
+        CHECK(r1.indexes.front() == first_row);
+        CHECK(r1.rows.front() == w1.rows[first_row]);
+    }
+}
+
+TEST_CASE("cert_rows: a request has no bytes row in any window, at any offset", "[cert_rows][pieces]") {
+    const Bytes whole = pattern(cert::kPieceBytes + 100);
+    const auto rec = pieced_record(whole, cert::Kind::csr);
+    const auto head = write(rec, window_of(whole, 0), an_occurrence(), true, 0, cert::Window{0, whole.size()});
+    CHECK(std::ranges::none_of(head.rows, [](const auto& r) { return kind_of(r) == "bytes"; }));
+    CHECK(kind_of(head.rows.front()) == "occ");
+    const auto later = write(rec, window_of(whole, cert::kPieceBytes), an_occurrence(), true, 0,
+                             cert::Window{cert::kPieceBytes, whole.size()});
+    CHECK(later.rows.empty());
+    // the same bytes of another kind do write them
+    const auto other = pieced_record(whole, cert::Kind::crl);
+    CHECK(write(other, window_of(whole, cert::kPieceBytes), an_occurrence(), true, 0, cert::Window{cert::kPieceBytes, whole.size()})
+              .rows.size() == 1); // the 100 bytes after the first piece: one row
+}
+
+TEST_CASE("cert_rows: an object of exactly 4 MiB is one group, one byte more is two windows", "[cert_rows][pieces]") {
+    const Bytes exact = pattern(cert::kMaxObjectBytes, 7);
+    cert::ObjectRecord rec;
+    rec.id = cert::object_id({exact.data(), exact.size()});
+    rec.decode = cert::DecodeStatus::failed;
+    const auto one = write(rec, exact, an_occurrence(), true);
+    CHECK(bytes_of(one.rows, rec, 0, exact.size()) == exact);
+
+    const Bytes over = pattern(cert::kMaxObjectBytes + 1, 7);
+    const auto pieced = pieced_record(over);
+    const Bytes a = window_of(over, 0), b = window_of(over, cert::kPieceBytes);
+    REQUIRE(a.size() == cert::kPieceBytes);
+    REQUIRE(b.size() == cert::kMaxObjectBytes + 1 - cert::kPieceBytes);
+    const auto wa = write(pieced, a, an_occurrence(), true, 0, cert::Window{0, over.size()});
+    const auto wb = write(pieced, b, an_occurrence(), true, 0, cert::Window{cert::kPieceBytes, over.size()});
+    Bytes joined = bytes_of(wa.rows, pieced, 0, over.size());
+    const Bytes tail = bytes_of(wb.rows, pieced, cert::kPieceBytes, over.size());
+    joined.insert(joined.end(), tail.begin(), tail.end());
+    CHECK((joined == over));
+    for (const auto& r : wa.rows)
+        CHECK(r.size() <= cert::kMaxRowBytes);
+}
+
+namespace {
+
+using corpus::cat;
+using corpus::oid_of;
+using corpus::tlv;
+
+Bytes octets_of(std::size_t n) {
+    return Bytes(n, 0x5a);
+}
+
+/// An object built with `make(n)` that is exactly `target` bytes long (n is the size of the one grown element).
+template <class Make>
+Bytes grown_to(std::size_t target, Make make) {
+    std::size_t n = target - 400;
+    for (int i = 0; i < 8; ++i) {
+        Bytes b = make(n);
+        if (b.size() == target)
+            return b;
+        n = n + target - b.size();
+    }
+    FAIL("no element size gives the object size");
+    return {};
+}
+
+Bytes grown_certificate(std::size_t target) {
+    return grown_to(target, [](std::size_t n) {
+        return corpus::synthetic_cert(tlv(0x30, cat({oid_of({0x55, 0x1D, 0x63}), tlv(0x04, octets_of(n))})));
+    });
+}
+
+Bytes grown_list(std::size_t target) {
+    const Bytes alg = tlv(0x30, oid_of({0x2B, 0x65, 0x70}));
+    const Bytes name = tlv(0x30, tlv(0x31, corpus::cn_attr()));
+    const Bytes time = tlv(0x17, Bytes{'2', '6', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z'});
+    return grown_to(target, [&](std::size_t n) {
+        return tlv(0x30, cat({tlv(0x30, cat({tlv(0x02, Bytes{1}), alg, name, time, tlv(0x30, octets_of(n))})), alg,
+                              tlv(0x03, cat({Bytes{0}, Bytes(8, 0x22)}))}));
+    });
+}
+
+std::span<const unsigned char> first_piece(const Bytes& b) {
+    return std::span<const unsigned char>(b).first((std::min)(cert::kPieceBytes, b.size()));
+}
+
+} // namespace
+
+TEST_CASE("cert_rows: an object over 4 MiB is ruled pieces only when its opening reads as the kind it is offered as",
+          "[cert_rows][pieces]") {
+    const Bytes certificate = grown_certificate(5u << 20);
+    const Bytes list = grown_list(5u << 20);
+    REQUIRE(certificate.size() == 5u << 20);
+    REQUIRE(list.size() == 5u << 20);
+    CHECK(cert::oversize_ruling(cert::Kind::x509, first_piece(certificate), certificate.size()) == cert::Oversize::pieces);
+    CHECK(cert::oversize_ruling(cert::Kind::crl, first_piece(list), list.size()) == cert::Oversize::pieces);
+    // the other way round, and a length that is not the object's: the opening does not read as the kind
+    CHECK(cert::oversize_ruling(cert::Kind::crl, first_piece(certificate), certificate.size()) == cert::Oversize::refused);
+    CHECK(cert::oversize_ruling(cert::Kind::x509, first_piece(list), list.size()) == cert::Oversize::refused);
+    CHECK(cert::oversize_ruling(cert::Kind::x509, first_piece(certificate), certificate.size() - 1) == cert::Oversize::refused);
+    // a key under the name of a certificate
+    const Bytes key = tlv(0x30, cat({tlv(0x02, Bytes{0}), tlv(0x30, oid_of({0x2B, 0x65, 0x70})), tlv(0x04, octets_of(5u << 20))}));
+    CHECK(cert::oversize_ruling(cert::Kind::x509, first_piece(key), key.size()) == cert::Oversize::refused);
+    CHECK(cert::oversize_ruling(cert::Kind::crl, first_piece(key), key.size()) == cert::Oversize::refused);
+    // every other kind keeps the bound, however its opening reads: a request never has bytes written
+    for (const auto kind : {cert::Kind::csr, cert::Kind::attr_cert, cert::Kind::ocsp_response, cert::Kind::ctl,
+                            cert::Kind::timestamp_token, cert::Kind::cvc, cert::Kind::ssh_cert, cert::Kind::ssh_key,
+                            cert::Kind::openpgp, cert::Kind::jwk}) {
+        INFO(cert::kind_name(kind));
+        CHECK(cert::oversize_ruling(kind, first_piece(certificate), certificate.size()) == cert::Oversize::over_bound);
+        CHECK(cert::oversize_ruling(kind, first_piece(list), list.size()) == cert::Oversize::over_bound);
+    }
+}
+
+TEST_CASE("cert_rows: the ceiling of an object in pieces is exactly 16 MiB", "[cert_rows][pieces][pieces_heavy]") {
+    const Bytes at = grown_certificate(cert::kMaxPiecedObjectBytes);
+    REQUIRE(at.size() == cert::kMaxPiecedObjectBytes);
+    CHECK(cert::oversize_ruling(cert::Kind::x509, first_piece(at), at.size()) == cert::Oversize::pieces);
+    CHECK(cert::oversize_ruling(cert::Kind::x509, first_piece(at), at.size() + 1) == cert::Oversize::over_bound);
+    const Bytes list = grown_list(cert::kMaxPiecedObjectBytes);
+    CHECK(cert::oversize_ruling(cert::Kind::crl, first_piece(list), list.size()) == cert::Oversize::pieces);
+    CHECK(cert::oversize_ruling(cert::Kind::crl, first_piece(list), list.size() + 1) == cert::Oversize::over_bound);
+    // the bound below: an object that is not over 4 MiB is never pieced
+    const Bytes within = grown_certificate(cert::kMaxObjectBytes);
+    CHECK(cert::oversize_ruling(cert::Kind::x509, first_piece(within), within.size()) == cert::Oversize::over_bound);
+    const Bytes over = grown_certificate(cert::kMaxObjectBytes + 1);
+    CHECK(cert::oversize_ruling(cert::Kind::x509, first_piece(over), over.size()) == cert::Oversize::pieces);
+}
+
+// ---- a property over 64 KiB ----
+
+namespace {
+
+/// A bytes property of `n` octets whose value is the raw octets (the form a long property is kept in).
+cert::Prop long_prop(const std::string& key, std::size_t n, char fill = 'k') {
+    return {key, cert::FieldType::bytes, std::string(n, fill), n, true, true};
+}
+
+} // namespace
+
+TEST_CASE("cert_rows: the property rule is inline up to 64 KiB, in pieces up to the occurrence's ceiling, past it over the bound",
+          "[cert_rows][pieces][props]") {
+    using cert::PropFit;
+    CHECK(cert::prop_fit(0, 0) == PropFit::inline_value);
+    CHECK(cert::prop_fit(cert::kMaxPropBytes, 0) == PropFit::inline_value);           // 64 KiB
+    CHECK(cert::prop_fit(cert::kMaxPropBytes + 1, 0) == PropFit::pieces);              // 64 KiB + 1
+    CHECK(cert::prop_fit(cert::kMaxPiecedPropBytes, 0) == PropFit::pieces);           // the whole ceiling in one property
+    CHECK(cert::prop_fit(cert::kMaxPiecedPropBytes + 1, 0) == PropFit::over_bound);
+    // what the occurrence's long properties already hold is spent
+    CHECK(cert::prop_fit(cert::kMaxPropBytes + 1, cert::kMaxPiecedPropBytes - cert::kMaxPropBytes - 1) == PropFit::pieces);
+    CHECK(cert::prop_fit(cert::kMaxPropBytes + 1, cert::kMaxPiecedPropBytes - cert::kMaxPropBytes) == PropFit::over_bound);
+    CHECK(cert::prop_fit(cert::kMaxPropBytes + 1, cert::kMaxPiecedPropBytes) == PropFit::over_bound);
+    CHECK(cert::prop_fit(cert::kMaxPropBytes + 1, cert::kMaxPiecedPropBytes + 5) == PropFit::over_bound); // no subtraction wraps
+    CHECK(cert::prop_fit(cert::kMaxPropBytes, cert::kMaxPiecedPropBytes) == PropFit::inline_value);     // an inline value spends nothing
+    CHECK(cert::prop_fit(std::numeric_limits<std::uint64_t>::max(), 0) == PropFit::over_bound);
+    // the ceiling is the worst case the readers kept before: 64 properties of 64 KiB
+    CHECK(cert::kMaxPiecedPropBytes == 64 * cert::kMaxPropBytes);
+}
+
+TEST_CASE("cert_rows: fitted_prop keeps a value inline, in pieces or over the bound as prop_fit rules, and spends the ceiling",
+          "[cert_rows][pieces][props]") {
+    std::uint64_t kept = 0;
+    const auto inl = cert::fitted_prop("a", cert::FieldType::bytes, std::string_view("\x01\xab", 2), kept);
+    CHECK((inl.value == "01ab" && inl.len == 2 && !inl.over_bound && !inl.pieced));
+    const auto txt = cert::fitted_prop("t", cert::FieldType::text, "plain", kept);
+    CHECK((txt.value == "plain" && txt.len == 5 && !txt.over_bound && !txt.pieced));
+    CHECK(kept == 0); // an inline value spends nothing
+    const std::string edge(cert::kMaxPropBytes, 'e');
+    CHECK(!cert::fitted_prop("e", cert::FieldType::text, edge, kept).over_bound); // 64 KiB: inline
+    const std::string over(cert::kMaxPropBytes + 1, 'o');
+    const auto piece = cert::fitted_prop("o", cert::FieldType::bytes, over, kept);
+    CHECK((piece.over_bound && piece.pieced && piece.len == over.size() && piece.value == over)); // the raw octets
+    CHECK(kept == over.size());
+    const std::string rest(cert::kMaxPiecedPropBytes - kept, 'r');
+    const auto last = cert::fitted_prop("r", cert::FieldType::bytes, rest, kept);
+    CHECK((last.pieced && last.value.size() == rest.size()));
+    CHECK(kept == cert::kMaxPiecedPropBytes);
+    const auto refused = cert::fitted_prop("x", cert::FieldType::bytes, over, kept); // the ceiling is spent
+    CHECK((refused.over_bound && !refused.pieced && refused.value.empty() && refused.len == over.size()));
+    CHECK(kept == cert::kMaxPiecedPropBytes);
+}
+
+TEST_CASE("cert_filter: no value filter matches a long property, whole or past the ceiling, and an inline one still matches",
+          "[cert_rows][pieces][props][cert_filter]") {
+    cert::ObjectRecord rec;
+    rec.id = std::string(64, 'f');
+    cert::Occurrence occ = an_occurrence();
+    const std::string whole(cert::kMaxPropBytes + 1, 'a');
+    occ.props.push_back({"win.eku_prop", cert::FieldType::bytes, whole, whole.size(), true, true});                 // kept whole
+    occ.props.push_back({"win.key_identifier", cert::FieldType::bytes, "", cert::kMaxPiecedPropBytes + 1, true, false}); // past the ceiling
+    occ.props.push_back({"win.auto_enroll", cert::FieldType::bytes, "0a0b", 2, false});
+    const auto hit = [&](const std::string& where) {
+        const auto parsed = cert::parse_where(where);
+        REQUIRE(parsed.error.empty());
+        return cert::matches_all(parsed.predicates, rec, {}, occ);
+    };
+    CHECK(hit("win.auto_enroll eq 0a0b"));
+    CHECK_FALSE(hit("win.eku_prop contains 6161")); // the raw octets 'aa' as hex: the value is not matched
+    CHECK_FALSE(hit("win.key_identifier contains 6161"));
+}
+
+TEST_CASE("cert_rows: a property over 64 KiB is its prop row and propbytes rows that reassemble it byte for byte",
+          "[cert_rows][pieces][props]") {
+    cert::ObjectRecord rec;
+    rec.id = std::string(64, 'a');
+    rec.decode = cert::DecodeStatus::skipped;
+    cert::Occurrence occ = an_occurrence();
+    std::string value;
+    for (std::size_t i = 0; i < 100u * 1024; ++i)
+        value += static_cast<char>('a' + i % 23);
+    occ.props.push_back({"win.prop.7", cert::FieldType::bytes, value, value.size(), true, true});
+    const Written w = write(rec, {}, occ, false);
+    REQUIRE(w.rows.size() == 1 + 1 + 3); // occ, the prop row, 100 KiB in rows of 48 KiB
+    const auto prop = columns(w.rows[1]);
+    CHECK(prop[0] == "prop");
+    CHECK(prop[3] == "win.prop.7");
+    CHECK(prop[5] == "-");
+    CHECK(prop[6] == std::to_string(value.size()));
+    std::string got;
+    std::size_t expected_offset = 0;
+    for (std::size_t i = 2; i < w.rows.size(); ++i) {
+        const auto c = columns(w.rows[i]);
+        REQUIRE(c.size() == 7);
+        CHECK(c[0] == "propbytes");
+        CHECK(c[1] == rec.id);
+        CHECK(c[2] == cert::occ_id(rec.id, occ));
+        CHECK(c[3] == "win.prop.7");
+        CHECK(c[4] == std::to_string(expected_offset));
+        CHECK(c[5] == std::to_string(value.size()));
+        const auto raw = yuzu::shared::base64_decode(c[6]);
+        REQUIRE(raw.has_value());
+        CHECK(raw->size() <= cert::kBytesChunkRaw);
+        got += *raw;
+        expected_offset += raw->size();
+        CHECK(w.rows[i].size() <= cert::kMaxRowBytes);
+    }
+    CHECK((got == value));
+    for (const auto& r : w.rows)
+        CHECK(r.find("prop_over_bound") == std::string::npos); // read whole: no note
+}
+
+TEST_CASE("cert_rows: a property of exactly 64 KiB stays inline and one octet more is in pieces", "[cert_rows][pieces][props]") {
+    cert::ObjectRecord rec;
+    rec.id = std::string(64, 'b');
+    rec.decode = cert::DecodeStatus::skipped;
+    cert::Occurrence at = an_occurrence();
+    at.props.push_back({"win.prop.1", cert::FieldType::bytes, std::string(2 * cert::kMaxPropBytes, 'f'), cert::kMaxPropBytes, false});
+    const Written inline_rows = write(rec, {}, at, false);
+    REQUIRE(inline_rows.rows.size() == 2);
+    CHECK(kind_of(inline_rows.rows[1]) == "prop");
+    CHECK(columns(inline_rows.rows[1])[5].size() == 2 * cert::kMaxPropBytes);
+    cert::Occurrence over = an_occurrence();
+    over.props.push_back(long_prop("win.prop.1", cert::kMaxPropBytes + 1));
+    const Written pieces = write(rec, {}, over, false);
+    REQUIRE(pieces.rows.size() == 4); // occ, prop, a full propbytes row and the one that holds the rest
+    CHECK(kind_of(pieces.rows[2]) == "propbytes");
+    CHECK(columns(pieces.rows[3])[4] == std::to_string(cert::kBytesChunkRaw));
+}
+
+TEST_CASE("cert_rows: a property past the ceiling is a prop row and the note, and no propbytes row",
+          "[cert_rows][pieces][props]") {
+    cert::ObjectRecord rec;
+    rec.id = std::string(64, 'c');
+    rec.decode = cert::DecodeStatus::skipped;
+    cert::Occurrence occ = an_occurrence();
+    occ.props.push_back({"win.prop.2", cert::FieldType::bytes, "", cert::kMaxPiecedPropBytes + 1, true, false});
+    const Written w = write(rec, {}, occ, false);
+    REQUIRE(w.rows.size() == 3);
+    CHECK(kind_of(w.rows[1]) == "prop");
+    CHECK(columns(w.rows[1])[6] == std::to_string(cert::kMaxPiecedPropBytes + 1));
+    CHECK(columns(w.rows[2])[5] == "prop_over_bound:win.prop.2");
+}
+
+TEST_CASE("cert_rows: a group with a long property resumes at any row, the same rows from the same index",
+          "[cert_rows][pieces][props]") {
+    cert::ObjectRecord rec;
+    rec.id = std::string(64, 'd');
+    rec.decode = cert::DecodeStatus::skipped;
+    cert::Occurrence occ = an_occurrence();
+    occ.props.push_back({"win.friendly_name", cert::FieldType::text, "My cert", 7, false});
+    occ.props.push_back(long_prop("win.prop.5", 150u * 1024));
+    occ.props.push_back({"win.prop.6", cert::FieldType::bytes, "0a0b", 2, false});
+    const Written whole = write(rec, {}, occ, false);
+    REQUIRE(whole.rows.size() == 1 + 1 + (1 + 4) + 1);
+    for (std::size_t from = 0; from <= whole.rows.size(); ++from) {
+        INFO("first row " << from);
+        const Written tail = write(rec, {}, occ, false, from);
+        REQUIRE(tail.rows.size() == whole.rows.size() - from);
+        for (std::size_t i = 0; i < tail.rows.size(); ++i) {
+            CHECK(tail.indexes[i] == from + i);
+            CHECK((tail.rows[i] == whole.rows[from + i]));
+        }
+    }
+}
+
+TEST_CASE("cert_rows: the largest propbytes row fits a row and the long properties of one occurrence fit the ceiling",
+          "[cert_rows][pieces][props]") {
+    cert::ObjectRecord rec;
+    rec.id = std::string(64, 'e');
+    rec.decode = cert::DecodeStatus::skipped;
+    cert::Occurrence occ = an_occurrence();
+    occ.props.push_back(long_prop(std::string(300, '|'), cert::kMaxPiecedPropBytes, '|'));
+    std::size_t largest = 0, propbytes = 0, total = 0;
+    const bool done = cert::for_each_row(rec, {}, occ, false, 0, [&](std::size_t, std::string_view row) {
+        largest = (std::max)(largest, row.size());
+        if (row.starts_with("propbytes|"))
+            ++propbytes;
+        total += row.size() + 1;
+        return true;
+    });
+    REQUIRE(done);
+    CHECK(largest <= cert::kMaxRowBytes);
+    CHECK(propbytes == cert::kMaxPiecedPropBytes / cert::kBytesChunkRaw + (cert::kMaxPiecedPropBytes % cert::kBytesChunkRaw != 0));
+    CHECK(total < 2 * cert::kSliceBytes); // the ceiling is a few slices of rows, never one row
 }

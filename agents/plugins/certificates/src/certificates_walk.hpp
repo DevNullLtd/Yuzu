@@ -42,6 +42,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -101,11 +102,12 @@ inline constexpr std::size_t kMaxWalkPathBytes = 240;
 inline constexpr std::size_t kMaxWalkUnitIdBytes = 5 + kMaxWalkPathBytes;
 
 /// The sealed token of the deepest position of `depth` directories of the longest names, in a unit of the longest id: the
-/// file position `<walker token>|<skip>|<stamp>|<count>|<tries>|<passed>|<guard>|<passes>` (skip and count at most seven
+/// file position `<walker token>|<skip>|<stamp>|<count>|<tries>|<passed>|<guard>|<passes>|<piece>` (skip and count at most six
 /// digits, a stamp of seven 64-bit fields at most 20 characters each and six colons, tries one digit below kMaxReadTries,
-/// passed at most three digits, the guard fourteen hex digits, passes two digits) inside the cursor body, sealed and
-/// encoded. Mirrors the layout in file_search_cursor.hpp and the bounds of decode_file_pos (certificates_cursor.hpp); the
-/// walk tests seal the real thing.
+/// passed at most three digits, the guard fourteen hex digits, passes two digits, the piece index one digit) inside the cursor
+/// body, sealed and encoded. The sum below gives skip and count seven digits and has no piece field: the piece field's
+/// separator and digit are the two digits skip and count give up. Mirrors the layout in file_search_cursor.hpp and the
+/// bounds of decode_file_pos (certificates_cursor.hpp); the walk tests seal the real thing.
 [[nodiscard]] constexpr std::size_t sealed_bytes_of_deepest_walk_cursor(std::size_t depth) noexcept {
     const std::size_t walker_token =
         4 + 4 * ((57 + depth * (2 + fsr::kMaxNameBytes + 23) + 2 + fsr::kMaxNameBytes + 2) / 3);
@@ -236,21 +238,31 @@ using scan::without_volume;
 ///
 /// On Linux a bind mount of one FILE (a container's /etc/hosts, a CA bundle mounted into it) is no volume: it would be a
 /// unit whose root is no directory, and its mount point would be pruned from the unit that holds it, so the file is read by
-/// nobody. `is_file_mount` (the shell's answer for a mount point, by the walk's own root state) drops such a mount of a
-/// local filesystem from the table before the plan is built, and the unit that holds the file reads it like any other file.
-/// A mount of a type the plan refuses stays in the table: its note and its prune are what keep the walk off it.
+/// nobody. `is_file_mount` (the shell's answer for a mount point, by the walk's own root state) opens the mount point, so
+/// it is asked only about the mount points of the plan's units: such a mount leaves the table, the plan is built again
+/// until it holds none, and the unit that holds the file reads it like any other file. A mount the plan refuses is never
+/// asked about and stays in the table: its note and its prune are what keep the walk off it.
 [[nodiscard]] inline WalkVolumes volumes_of_table(const std::optional<yuzu::shared::MountTable>& table, fsr::Os os,
                                                   const std::function<bool(const std::string& mount_point)>& is_file_mount = {}) {
     std::optional<fsr::VolumePlan> plan;
     if (table && table->malformed == 0) {
+        plan = fsr::build_plan(*table, "/", os);
         if (os == fsr::Os::linux_os && is_file_mount) {
             yuzu::shared::MountTable kept = *table;
-            std::erase_if(kept.entries, [&](const yuzu::shared::MountEntry& e) {
-                return yuzu::shared::is_searchable_local_fstype(e.fstype) && is_file_mount(e.mount_point);
-            });
-            plan = fsr::build_plan(kept, "/", os);
-        } else {
-            plan = fsr::build_plan(*table, "/", os);
+            std::set<std::string> asked;
+            for (bool dropped = true; dropped;) {
+                dropped = false;
+                for (const fsr::Unit* tree : fsr::trees(*plan))
+                    if (asked.insert(tree->mount_point).second && is_file_mount(tree->mount_point)) {
+                        std::erase_if(kept.entries, [&](const yuzu::shared::MountEntry& e) {
+                            return e.mount_point == tree->mount_point &&
+                                   yuzu::shared::is_searchable_local_fstype(e.fstype);
+                        });
+                        dropped = true;
+                    }
+                if (dropped)
+                    plan = fsr::build_plan(kept, "/", os);
+            }
         }
     }
     return volumes_of(plan, os);

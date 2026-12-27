@@ -40,9 +40,9 @@ metadata:
     switch on the device walks its local volumes and hashes their files by itself,
     yielding to the device's load. Setting enabled to false stops all index writes,
     walking, hashing and maintenance on that device (the indexing state reads off);
-    nothing is stored after it, but a file already being hashed is read on to its
-    deadline (up to about an hour) and holds maintenance until then. The store file
-    and its contents stay on disk.
+    nothing is stored after it, and a file being hashed ends at its next read (a
+    read stalled in the operating system is left behind after the agent's give-up
+    grace). The store file and its contents stay on disk.
     Lowering budget_bytes below what the store holds makes the next maintenance
     passes evict the coldest directories until the store fits; the state reads
     budget_reduction_pending until it does, and evicted entries are not
@@ -70,9 +70,10 @@ spec:
         displayName: Imprint Enabled
         description: >
           "true" (default) keeps Imprint on; "false" stops every index write
-          and all maintenance on the device, except that a file already being hashed
-          is read on to its deadline (up to about an hour) and holds maintenance until
-          then. Valid: "true" | "false".
+          and all maintenance on the device. A committed change to it, and a shutdown,
+          set the cancel flag of the step in flight: a hash ends at its next read, and a
+          read stalled in the operating system is left behind after the agent's give-up
+          grace. Valid: "true" | "false".
         validation:
           pattern: "^(true|false)$"
       tags_enabled:
@@ -80,10 +81,11 @@ spec:
         displayName: Tags Enabled
         description: >
           Whether Imprint may write and rely on its tag on a file (ADR-3019 D14).
-          "true" is the default. On Windows, with "true" a file Imprint hashes on
-          an NTFS volume also gets a tag, and a tag read while a volume is built
-          is a lead for the hash, never a proof; with "false" the device tag key
-          is never opened and no tag is read or written. Other OSes write no tag.
+          "true" is the default. On Windows and macOS, with "true" a file Imprint
+          hashes on an NTFS (Windows) or APFS (macOS) volume also gets a tag, and
+          a tag read while a volume is built is a lead for the hash, never a
+          proof; with "false" the device tag key is never opened and no tag is
+          read or written. Linux writes no tag.
           Valid: "true" | "false".
         validation:
           pattern: "^(true|false)$"
@@ -189,7 +191,7 @@ metadata:
     Finds the files whose stored SHA-256 equals any of up to 64 digests, from the retained file
     identity index on the device, and states how much of the device that index covers. It reads the
     store and starts no walk; with no sizes and no rehash it hashes nothing and answers at once when
-    no pending file's tag leads to an asked digest. On Windows with tags_enabled on, while a volume is
+    no pending file's tag leads to an asked digest. On Windows and macOS with tags_enabled on, while a volume is
     being built, the worker first hashes the pending files whose tag names one of the digests, and
     the lookup waits for it for up to 30 seconds (the whole lookup is held to 60 seconds). An
     answer with no match means not found only when its coverage row reads complete. Complete means
@@ -269,8 +271,10 @@ spec:
           same exclusions and the same load rules as the index's own hashing, within the same 30 seconds of
           the lookup's 60. A file read again to the digest it was found under is a match row marked
           verified; any other is an unverified row naming why, with no size, and the coverage row reads
-          partial. A file that is read again returns to waiting for a hash until the device has hashed it
-          and, if the lookup is cut short, until the device's own pass does. Any other value is refused
+          partial. A file that is read again returns to waiting for a hash until the device has hashed it.
+          When the lookup is cut short, the file it ended on is hashed at the worker's next free step; at
+          most 32 such files are held, a file beyond that waits for the device's own pass, and a restart
+          leaves them to the pass. Any other value is refused
           with a find row reading invalid and bad_rehash, before the store is read.
         validation:
           pattern: '^(true|false)$'
@@ -278,6 +282,7 @@ spec:
   result:
     # match|<sha256>|<path>|<size>|<hashed_at>|vol=<id>|gen=<n>|at=<file row>.<path row>|<indexed|verified>|more=<0|1>
     # unverified|<sha256>|<path>|-|-|vol=<id>|gen=<n>|at=<file row>.<path row>|<reason>|more=<0|1>
+    # resume|<sha256>||-|-|-|-|at=<file row>.<path row>|excluded|more=1   (a cut digest whose read rows an exclusion all hid)
     # volume|<mount>|<fstype>|<state>|gen=<n>|reconciled=<time>|changed=<time>
     # gap|<scope>|<reason>|entries=<n|unknown>
     # not_indexed|other_streams   (one row, only when a stored volume's filesystem keeps other content streams)
@@ -287,53 +292,53 @@ spec:
       - name: row_kind
         type: string
         discriminator: true
-        values: [match, unverified, volume, gap, volumes_dropped, gaps_dropped, not_indexed, coverage, find]
+        values: [match, unverified, resume, volume, gap, volumes_dropped, gaps_dropped, not_indexed, coverage, find]
         description: 'Row shape discriminator (field 0). The find row is the last row of every answer and there is exactly one.'
         example: match
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'match and unverified: the SHA-256 of the file, 64 lower-case hex digits. volume: the mount point. gap: the scope not covered. volumes_dropped and gaps_dropped: how many rows were left out. not_indexed: other_streams, the content streams beside the default data stream that filesystems on the device keep and the index does not hold. coverage: complete or partial. find: ok, invalid or failed.'
+        description: 'match, unverified and resume: the SHA-256 of the file (resume: of the digest it continues), 64 lower-case hex digits. volume: the mount point. gap: the scope not covered. volumes_dropped and gaps_dropped: how many rows were left out. not_indexed: other_streams, the content streams beside the default data stream that filesystems on the device keep and the index does not hold. coverage: complete or partial. find: ok, invalid or failed.'
         example: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'match and unverified: the path of the file, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX; empty when the path does not fit a row, in which case at= finds it. volume: the filesystem type. gap: the reason. coverage: the reasons with their counts, or "-". find: the reason, a closed token, or "-".'
+        description: 'match and unverified: the path of the file, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX; empty when the path does not fit a row, in which case at= finds it. resume: empty. volume: the filesystem type. gap: the reason. coverage: the reasons with their counts, or "-". find: the reason, a closed token, or "-".'
         example: /srv/data/report-2026.pdf
         platforms: [windows, linux, darwin]
       - name: field_3
         type: string
-        description: 'match: the size in bytes as stored. unverified: -. volume: the volume state. gap: entries=<n> or entries=unknown. find: digests=<n>.'
+        description: 'match: the size in bytes as stored. unverified and resume: -. volume: the volume state. gap: entries=<n> or entries=unknown. find: digests=<n>.'
         example: '48213'
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'match: the time the file was hashed, in seconds since the epoch. unverified: -. volume: gen=<n>, the volume coverage generation. find: matches=<n>.'
+        description: 'match: the time the file was hashed, in seconds since the epoch. unverified and resume: -. volume: gen=<n>, the volume coverage generation. find: matches=<n>.'
         example: '1763251200'
         platforms: [windows, linux, darwin]
       - name: field_5
         type: string
-        description: 'match and unverified: vol=<id>, the volume the file is on. volume: reconciled=<time>. find: unverified=<n>.'
+        description: 'match and unverified: vol=<id>, the volume the file is on. resume: -. volume: reconciled=<time>. find: unverified=<n>.'
         example: vol=1
         platforms: [windows, linux, darwin]
       - name: field_6
         type: string
-        description: 'match and unverified: gen=<n>, the generation of that volume when the answer was read. volume: changed=<time>. find: cut=<n>, the digests whose last shown row carries more=1.'
+        description: 'match and unverified: gen=<n>, the generation of that volume when the answer was read. resume: -. volume: changed=<time>. find: cut=<n>, the digests whose last shown row carries more=1, a resume row counted.'
         example: gen=3
         platforms: [windows, linux, darwin]
       - name: field_7
         type: string
-        description: 'match and unverified: at=<file row>.<path row>, the position of this name in the index, passed back as after= with that digest alone to read the names that follow it. find: unnamed=<n>, the match rows whose path is empty.'
+        description: 'match, unverified and resume: at=<file row>.<path row>, the position of this name (resume: the last row read) in the index, passed back as after= with that digest alone to read the names that follow it. find: unnamed=<n>, the match rows whose path is empty.'
         example: at=412.1
         platforms: [windows, linux, darwin]
       - name: field_8
         type: string
-        description: 'match: indexed, the digest is the one the index stored, or verified, the device read the file again to that digest. unverified: why it could not (mismatch, unstable, unreadable, busy, timeout, volume_not_attached, scope_unavailable, excluded, budget, interrupted or not_running). find: volumes=<n>, the volume rows.'
+        description: 'match: indexed, the digest is the one the index stored, or verified, the device read the file again to that digest. unverified: why it could not (mismatch, unstable, unreadable, busy, timeout, volume_not_attached, scope_unavailable, excluded, budget, interrupted or not_running; not_running also answers a lookup posted to a closed queue). resume: excluded, an exclusion hid every row read. find: volumes=<n>, the volume rows.'
         example: indexed
         platforms: [windows, linux, darwin]
       - name: field_9
         type: string
-        description: 'match and unverified: more=1 on the last shown row of a digest that has further stored names, else more=0. find: gaps=<n>, the gap rows.'
+        description: 'match and unverified: more=1 on the last shown row of a digest that has further stored names, else more=0. resume: more=1. find: gaps=<n>, the gap rows.'
         example: more=0
         platforms: [windows, linux, darwin]
       - name: field_10

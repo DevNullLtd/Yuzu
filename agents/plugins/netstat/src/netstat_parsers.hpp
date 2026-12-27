@@ -7,8 +7,12 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
+
+#include <win_tcp_state.hpp>
 
 namespace yuzu::netstat {
 
@@ -34,6 +38,23 @@ inline std::string escape_pipes(std::string_view sv) {
             out += c;
     }
     return out;
+}
+
+enum class Family : std::uint8_t { v4, v6 };
+
+struct WinPeer {
+    std::string addr;
+    std::uint16_t port{0};
+};
+
+/// The remote address and port a Windows TCP row reports. A listener has no peer, whatever the
+/// OS left in the row's remote fields: the zero address of its family and port 0 (the same rule the
+/// open-descriptor leg applies). Any other state passes the row's own fields through.
+inline WinPeer windows_peer(std::uint32_t state, Family family, std::string remote_addr,
+                            std::uint16_t remote_port) {
+    if (yuzu::shared::win_tcp_listening(state))
+        return {family == Family::v4 ? "0.0.0.0" : "::", 0};
+    return {std::move(remote_addr), remote_port};
 }
 
 } // namespace yuzu::netstat

@@ -4,7 +4,11 @@
  * global cap under concurrency, bounded waits), expire_due, reads, metrics and a scan for leaked
  * request values in the log. PR 1.10 adds migration 3 (the dedup tombstone, the trigger that
  * writes it inside a delete, the cascade of attempts, the prune index), the key answer from a
- * tombstone and the schema probe's refusals for each of those.
+ * tombstone and the schema probe's refusals for each of those. It also covers migration 4 (the
+ * payload-drop marker, its CHECK and its partial index), the pinned text of migration 3 and the
+ * split of the gauge refresh: a write re-reads only the queued states. PR 2.3 adds migration 5 (the
+ * ordering key); its cases are in test_outbound_request_store_ordering.cpp, and this file holds the
+ * queue-cap cases for a keyed `dead` request and the upgrade of a store from before it.
  *
  * The [pg] cases skip when YUZU_TEST_POSTGRES_DSN is unset and fail when it is set but broken
  * (docs/postgres-store-playbook.md section 7). The case without that tag needs no database.
@@ -41,6 +45,7 @@ using yuzu::server::pg::PgConn;
 using yuzu::server::pg::PgPool;
 using yuzu::server::pg::PgResult;
 using Err = RequestError;
+using yuzu::test::cancel_now;
 using yuzu::test::error_of;
 using S = RequestState;
 
@@ -519,6 +524,109 @@ TEST_CASE("request store[pg]: a read that fails on a database error is counted",
     CHECK(degrades("query_error") == 2);
     CHECK(error_of(f.store->count_queue()) == Err::DbError);
     CHECK(degrades("query_error") == 3);
+    CHECK(error_of(f.store->oldest_audit_owed_age_seconds()) == Err::DbError);
+    CHECK(degrades("query_error") == 4);
+    CHECK(degrades("store_not_open") == 0);
+    CHECK(degrades("pool_acquire_timeout") == 0);
+}
+
+TEST_CASE("request store: a closed store answers the per-connection count as unavailable",
+          "[outbound_request]") {
+    PgPool pool{{.conninfo = "this is not a conninfo string"}};
+    OutboundRequestStore store{pool};
+    REQUIRE_FALSE(store.is_open());
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    CHECK(error_of(store.count_by_connection()) == Err::Unavailable);
+    CHECK(metrics.counter(kDegrade, {{"reason", "store_not_open"}}).value() == 1);
+    CHECK(error_of(store.count_by_connection()) == Err::Unavailable);
+    CHECK(metrics.counter(kDegrade, {{"reason", "store_not_open"}}).value() == 2);
+}
+
+TEST_CASE("request store: a closed store answers the oldest-owed read as unavailable and counts it",
+          "[outbound_request]") {
+    PgPool pool{{.conninfo = "this is not a conninfo string"}};
+    OutboundRequestStore store{pool};
+    REQUIRE_FALSE(store.is_open());
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    CHECK(error_of(store.oldest_audit_owed_age_seconds()) == Err::Unavailable);
+    CHECK(metrics.counter(kDegrade, {{"reason", "store_not_open"}}).value() == 1);
+}
+
+TEST_CASE("request store[pg]: the per-connection count of an empty table is empty",
+          "[pg][outbound_request]") {
+    Fixture f;
+    const auto counts = f.store->count_by_connection();
+    REQUIRE(counts.has_value());
+    CHECK(counts->empty());
+    // Ended requests alone leave it empty too.
+    f.sql(bulk_insert(3, "delivered", 1, "ended-only"));
+    const auto still = f.store->count_by_connection();
+    REQUIRE(still.has_value());
+    CHECK(still->empty());
+}
+
+TEST_CASE("request store[pg]: the per-connection count has each queued state and no ended one",
+          "[pg][outbound_request]") {
+    Fixture f;
+    // Connection 12 is seeded before connection 11, so the order of the answer is the store's.
+    f.sql(bulk_insert(1, "pending", 1, "c12-pending"));
+    f.sql(bulk_insert(6, "dead", 1, "c12-dead"));
+    f.sql("UPDATE outbound_request_store.request SET connection_id = 12 "
+          "WHERE submitter LIKE 'c12-%'");
+    struct Seed {
+        const char* state;
+        int n;
+    };
+    for (const Seed& seed : {Seed{"pending", 3}, Seed{"sending", 2}, Seed{"retry_wait", 4},
+                             Seed{"needs_resolution", 5}, Seed{"delivered", 7}, Seed{"dead", 1},
+                             Seed{"cancelled", 2}, Seed{"expired", 3}, Seed{"abandoned", 4}})
+        f.sql(bulk_insert(seed.n, seed.state, 1, std::string{"c11-"} + seed.state));
+    f.sql("UPDATE outbound_request_store.request SET connection_id = 11 "
+          "WHERE submitter LIKE 'c11-%'");
+    // A connection with ended requests only has no row.
+    f.sql(bulk_insert(4, "delivered", 1, "c13-delivered"));
+    f.sql("UPDATE outbound_request_store.request SET connection_id = 13 "
+          "WHERE submitter LIKE 'c13-%'");
+    // Two requests through the real enqueue path, on connection 7.
+    REQUIRE(f.store->enqueue(make("pc1")).has_value());
+    REQUIRE(f.store->enqueue(make("pc2")).has_value());
+
+    const auto counts = f.store->count_by_connection();
+    REQUIRE(counts.has_value());
+    REQUIRE(counts->size() == 3);
+    CHECK(counts->at(0).connection_id == 7);
+    CHECK(counts->at(0).depth.pending == 2);
+    CHECK(counts->at(0).depth.total() == 2);
+    CHECK(counts->at(1).connection_id == 11);
+    CHECK(counts->at(1).depth.pending == 3);
+    CHECK(counts->at(1).depth.sending == 2);
+    CHECK(counts->at(1).depth.retry_wait == 4);
+    CHECK(counts->at(1).depth.needs_resolution == 5);
+    CHECK(counts->at(1).depth.total() == 14);
+    CHECK(counts->at(2).connection_id == 12);
+    CHECK(counts->at(2).depth.pending == 1);
+    CHECK(counts->at(2).depth.sending == 0);
+    CHECK(counts->at(2).depth.retry_wait == 0);
+    CHECK(counts->at(2).depth.needs_resolution == 0);
+    // The read changed nothing and agrees with the global count.
+    CHECK(f.store->count_queue().value().queued_requests() == 2 + 14 + 1);
+}
+
+TEST_CASE("request store[pg]: a failed per-connection count is a counted database error",
+          "[pg][outbound_request]") {
+    Fixture f;
+    REQUIRE(f.store->enqueue(make("pf1")).has_value());
+    const auto degrades = [&](const char* reason) {
+        return f.metrics.counter(kDegrade, {{"reason", reason}}).value();
+    };
+    CHECK(f.store->count_by_connection().has_value());
+    CHECK(degrades("query_error") == 0);
+    f.sql("DROP TABLE outbound_request_store.attempt;"
+          "DROP TABLE outbound_request_store.request");
+    CHECK(error_of(f.store->count_by_connection()) == Err::DbError);
+    CHECK(degrades("query_error") == 1);
     CHECK(degrades("store_not_open") == 0);
     CHECK(degrades("pool_acquire_timeout") == 0);
 }
@@ -538,9 +646,13 @@ TEST_CASE("request store[pg]: metrics follow the queue", "[pg][outbound_request]
     CHECK(
         f.metrics.counter("yuzu_server_outbound_requests_total", {{"state", "expired"}}).value() ==
         1);
+    // The write re-reads the queued states only: the queued gauges follow it at once and the
+    // gauge of the ended state follows the periodic refresh.
     CHECK(f.metrics.gauge("yuzu_server_outbound_queue_depth", {{"state", "pending"}}).value() == 0);
-    CHECK(f.metrics.gauge("yuzu_server_outbound_queue_depth", {{"state", "expired"}}).value() == 1);
+    CHECK(f.metrics.gauge("yuzu_server_outbound_queue_depth", {{"state", "expired"}}).value() == 0);
     CHECK(f.metrics.gauge("yuzu_server_outbound_queue_bytes").value() == 0);
+    f.store->refresh_depth_gauges();
+    CHECK(f.metrics.gauge("yuzu_server_outbound_queue_depth", {{"state", "expired"}}).value() == 1);
     const std::string text = f.metrics.serialize();
     CHECK(text.find("connection") == std::string::npos);
     CHECK(text.find("definition") == std::string::npos);
@@ -661,6 +773,22 @@ TEST_CASE("request store[pg]: a damaged schema leaves the store closed", "[pg][o
          "ALTER TABLE outbound_request_store.dedup_tombstone DROP CONSTRAINT "
          "dedup_tombstone_pkey"},
         {"a dropped prune index", "DROP INDEX outbound_request_store.request_prune_idx"},
+        {"a dropped payload drop column",
+         "ALTER TABLE outbound_request_store.request DROP COLUMN payload_dropped_at"},
+        {"a payload drop column of another type",
+         "ALTER TABLE outbound_request_store.request DROP COLUMN payload_dropped_at CASCADE;"
+         "ALTER TABLE outbound_request_store.request ADD COLUMN payload_dropped_at BIGINT"},
+        {"a dropped payload drop index",
+         "DROP INDEX outbound_request_store.request_payload_drop_idx"},
+        {"a dropped payload drop check",
+         "ALTER TABLE outbound_request_store.request DROP CONSTRAINT "
+         "request_payload_drop_needs_end"},
+        {"a payload drop check that was never validated",
+         "ALTER TABLE outbound_request_store.request DROP CONSTRAINT "
+         "request_payload_drop_needs_end;"
+         "ALTER TABLE outbound_request_store.request ADD CONSTRAINT "
+         "request_payload_drop_needs_end CHECK (payload_dropped_at IS NULL OR state IN "
+         "('delivered','dead','cancelled','expired','abandoned')) NOT VALID"},
         {"an attempt foreign key that does not cascade",
          "ALTER TABLE outbound_request_store.attempt DROP CONSTRAINT attempt_request_id_fkey;"
          "ALTER TABLE outbound_request_store.attempt ADD CONSTRAINT attempt_request_id_fkey "
@@ -1120,8 +1248,9 @@ TEST_CASE("request store[pg]: migration v3 adds the tombstone, the trigger, the 
           "prune index",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
+    // The store is at its latest version (migrations 4 and 5 follow migration 3).
     CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
-                  "'outbound_request_store'") == "3");
+                  "'outbound_request_store'") == "5");
     CHECK(f.value("SELECT count(*) FROM pg_indexes WHERE schemaname = 'outbound_request_store' "
                   "AND indexname IN ('request_prune_idx','dedup_tombstone_pruned_idx')") == "2");
     // The prune index is partial: a request that has not ended has no entry in it.
@@ -1148,7 +1277,8 @@ TEST_CASE("request store[pg]: migration v3 adds the tombstone, the trigger, the 
     const auto tombstone = [](const std::string& cols, const std::string& vals) {
         return "INSERT INTO outbound_request_store.dedup_tombstone (namespace_key, caller_key, "
                "payload_digest, request_id, state" +
-               cols + ") VALUES (decode(repeat('01', 32), 'hex'), 'k', decode(repeat('02', 32), "
+               cols +
+               ") VALUES (decode(repeat('01', 32), 'hex'), 'k', decode(repeat('02', 32), "
                "'hex'), gen_random_uuid(), 'delivered'" +
                vals + ")";
     };
@@ -1189,13 +1319,14 @@ TEST_CASE("request store[pg]: the prune expression selects exactly the ended req
     REQUIRE(f.count() == "11");
     // The five ended states, and nothing in a queued state and no row with an audit row owed.
     CHECK(f.count("(" + expr + ") IS NOT NULL") == "5");
-    for (const char* state : {"pending", "sending", "retry_wait", "needs_resolution", "owed-sender",
-                              "owed-submit"})
+    for (const char* state :
+         {"pending", "sending", "retry_wait", "needs_resolution", "owed-sender", "owed-submit"})
         CHECK(f.count("(" + expr + ") IS NOT NULL AND submitter = '" + state + "'") == "0");
     // The value is the last change in whole milliseconds since the epoch, on the database's clock.
     f.sql("UPDATE outbound_request_store.request SET updated_at = '2026-12-01 10:00:05.250+00' "
           "WHERE submitter = 'delivered'");
-    CHECK(f.value("SELECT " + expr + " FROM outbound_request_store.request WHERE submitter = "
+    CHECK(f.value("SELECT " + expr +
+                  " FROM outbound_request_store.request WHERE submitter = "
                   "'delivered'") == "1796119205250");
     // Clearing the flags makes the two held rows eligible, and nothing else changes.
     f.sql("UPDATE outbound_request_store.request SET audit_owed = false, "
@@ -1207,9 +1338,9 @@ TEST_CASE("request store[pg]: the prune index serves a range on the prune expres
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
     const std::string expr = kPrunableAtSql;
-    const std::string plan = plan_without_seqscan(
-        f.dsn(), "SELECT id FROM outbound_request_store.request WHERE (" + expr +
-                     ") IS NOT NULL AND (" + expr + ") < 1000");
+    const std::string plan =
+        plan_without_seqscan(f.dsn(), "SELECT id FROM outbound_request_store.request WHERE (" +
+                                          expr + ") IS NOT NULL AND (" + expr + ") < 1000");
     INFO(plan);
     CHECK(plan.find("request_prune_idx") != std::string::npos);
     const std::string tombstone_plan = plan_without_seqscan(
@@ -1318,22 +1449,22 @@ TEST_CASE("request store[pg]: a tombstone insert that fails fails the delete and
           "CHECK (false) NOT VALID");
     PgConn conn{PQconnectdb(f.dsn().c_str())};
     REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
-    PgResult refused{PQexec(conn.get(), ("DELETE FROM outbound_request_store.request WHERE id = '" +
-                                         out->id + "'")
-                                            .c_str())};
+    PgResult refused{PQexec(
+        conn.get(),
+        ("DELETE FROM outbound_request_store.request WHERE id = '" + out->id + "'").c_str())};
     REQUIRE_FALSE(refused.ok());
     // The error is the trigger's own fixed one: it quotes no value of the row (the database's
     // error for a failed insert would name the failing row), in any field a log line may carry.
     std::string text = PQresultErrorMessage(refused.get());
-    for (const int field : {PG_DIAG_MESSAGE_PRIMARY, PG_DIAG_MESSAGE_DETAIL, PG_DIAG_MESSAGE_HINT,
-                            PG_DIAG_CONTEXT}) {
+    for (const int field :
+         {PG_DIAG_MESSAGE_PRIMARY, PG_DIAG_MESSAGE_DETAIL, PG_DIAG_MESSAGE_HINT, PG_DIAG_CONTEXT}) {
         if (const char* part = PQresultErrorField(refused.get(), field))
             text += std::string{"\n"} + part;
     }
     INFO(text);
     CHECK(text.find("outbound request tombstone write failed") != std::string::npos);
-    CHECK(text.find("kept") == std::string::npos);        // the caller key
-    CHECK(text.find(out->id) == std::string::npos);       // the request id
+    CHECK(text.find("kept") == std::string::npos);  // the caller key
+    CHECK(text.find(out->id) == std::string::npos); // the request id
     CHECK(text.find(to_hex(make("kept").payload_digest)) == std::string::npos);
     CHECK(text.find("Failing row") == std::string::npos);
     // Nothing is half done: the request and its attempt are still there, and no tombstone exists.
@@ -1645,4 +1776,446 @@ TEST_CASE("request store[pg]: an unreadable store keeps the oldest due age and c
     f.store->refresh_liveness_gauges();
     CHECK(degrades() - mid == depth_only + 1);
     CHECK(f.metrics.gauge(kOldestDue).value() == before);
+}
+
+// --- migration 4, the payload drop marker and the split gauge refresh ----------------------------
+
+namespace {
+
+/// SHA-256 of the whole text of migration 3, pinned here as a literal. The migration runner
+/// refuses to start on a database whose recorded hash for a version differs from the text it
+/// holds, so the text of migration 3 must never change.
+constexpr const char* kMigration3Sha256 =
+    "af373a4d1d1d81f687762112f2a33fbe59bcc60eebaf1bcb52bbbebd7d54b520";
+
+std::string recorded_hash(const Fixture& f, int version) {
+    return f.value("SELECT sha256 FROM public.yuzu_schema_migrations WHERE store = "
+                   "'outbound_request_store' AND version = " +
+                   std::to_string(version));
+}
+
+/// The text of the prune and payload-drop expressions as migrations 3 and 4 applied them (the
+/// states list had `dead` in it, with no ordering key): what a store from before migration 5 holds
+/// in its indexes.
+constexpr const char* kPrunableAtSqlBeforeV5 =
+    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "AND NOT audit_owed AND NOT submit_audit_owed "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+constexpr const char* kPayloadDroppableAtSqlBeforeV5 =
+    "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
+    "AND payload_dropped_at IS NULL "
+    "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
+
+/// Rewinds the database to what a build with migration 4 left: no ordering key, sequence number,
+/// sequence or ordering index, the three indexes migration 5 recreates as they were before it, the
+/// recorded version 4 and no recorded hash for version 5. Dropping the two columns takes with it
+/// every index that names them.
+void rewind_to_version_4(const Fixture& f) {
+    const std::string prunable = kPrunableAtSqlBeforeV5;
+    const std::string droppable = kPayloadDroppableAtSqlBeforeV5;
+    f.sql("ALTER TABLE outbound_request_store.request DROP COLUMN ordering_key;"
+          "ALTER TABLE outbound_request_store.request DROP COLUMN ordering_seq;"
+          "DROP SEQUENCE IF EXISTS outbound_request_store.request_ordering_seq;"
+          "CREATE INDEX request_prune_idx ON outbound_request_store.request ((" +
+          prunable + ")) WHERE (" + prunable +
+          ") IS NOT NULL;"
+          "CREATE INDEX request_payload_drop_idx ON outbound_request_store.request ((" +
+          droppable + ")) WHERE (" + droppable +
+          ") IS NOT NULL;"
+          "CREATE INDEX request_submitter_queue_idx ON outbound_request_store.request "
+          "(submitter) WHERE state IN ('pending','sending','retry_wait','needs_resolution');"
+          "UPDATE public.schema_meta SET version = 4 WHERE store = 'outbound_request_store';"
+          "DELETE FROM public.yuzu_schema_migrations WHERE store = 'outbound_request_store' AND "
+          "version = 5");
+}
+
+/// The text of one `request` insert that sets `payload_dropped_at`, in `state`.
+std::string insert_with_drop_marker(const std::string& state) {
+    return "INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
+           "pack_digest, definition_id, submitter, namespace_key, payload_digest, variables, "
+           "body_bytes, state, outcome_reason, expires_at, payload_dropped_at) VALUES (1, 'p', 1, "
+           "decode(repeat('00', 32), 'hex'), 'd', 'marker', decode(repeat('01', 32), 'hex'), "
+           "decode(repeat('02', 32), 'hex'), ''::bytea, 0, '" +
+           state + "', 'seeded', now() + interval '1 day', now())";
+}
+
+/// Drops the payload of request `id` the way the retention pass does: empties `variables` and
+/// sets `payload_dropped_at`, and leaves every other column, `updated_at` included.
+void drop_payload(const Fixture& f, const std::string& id) {
+    f.sql("UPDATE outbound_request_store.request SET variables = ''::bytea, payload_dropped_at = "
+          "now() WHERE id = '" +
+          id + "'");
+}
+
+} // namespace
+
+TEST_CASE("request store[pg]: migration 3 is applied with the text its hash was recorded for",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    CHECK(recorded_hash(f, 3) == kMigration3Sha256);
+    // Migrations 4 and 5 have their own recorded hashes, and they are other ones.
+    CHECK(recorded_hash(f, 4).size() == 64);
+    CHECK(recorded_hash(f, 4) != kMigration3Sha256);
+    CHECK(recorded_hash(f, 5).size() == 64);
+    CHECK(recorded_hash(f, 5) != recorded_hash(f, 4));
+}
+
+TEST_CASE("request store[pg]: migration v4 adds the payload drop marker, its check and its index",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    CHECK(f.value("SELECT format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull::text "
+                  "FROM pg_attribute a WHERE a.attrelid = "
+                  "'outbound_request_store.request'::regclass AND a.attname = "
+                  "'payload_dropped_at' AND NOT a.attisdropped") ==
+          "timestamp with time zone:false");
+    CHECK(f.value("SELECT count(*) FROM pg_constraint WHERE conrelid = "
+                  "'outbound_request_store.request'::regclass AND conname = "
+                  "'request_payload_drop_needs_end' AND contype = 'c' AND convalidated") == "1");
+    // The index is partial: a request that has not ended, and one already dropped, has no entry.
+    CHECK(f.value("SELECT indexdef LIKE '% WHERE %' FROM pg_indexes WHERE schemaname = "
+                  "'outbound_request_store' AND indexname = 'request_payload_drop_idx'") == "t");
+    // A request enqueued now has its payload.
+    const auto first = f.store->enqueue(make("v4-new"));
+    REQUIRE(first.has_value());
+    CHECK(f.value("SELECT payload_dropped_at IS NULL FROM outbound_request_store.request WHERE id "
+                  "= '" +
+                  first->id + "'") == "t");
+}
+
+TEST_CASE("request store[pg]: the payload drop expression selects exactly the ended requests "
+          "whose payload is held",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const std::string expr = kPayloadDroppableAtSql;
+    for (const char* state : {"pending", "sending", "retry_wait", "needs_resolution"})
+        f.sql(bulk_insert(1, state, 1, state));
+    for (const char* state : kEndedStates)
+        f.sql(bulk_insert(1, state, 1, state));
+    // An owed audit row does not hold a payload back, whichever flag it is.
+    f.sql(bulk_insert(1, "delivered", 1, "owed-sender"));
+    f.sql(bulk_insert(1, "dead", 1, "owed-submit"));
+    f.sql("UPDATE outbound_request_store.request SET audit_owed = true WHERE submitter = "
+          "'owed-sender'");
+    f.sql("UPDATE outbound_request_store.request SET submit_audit_owed = true WHERE submitter = "
+          "'owed-submit'");
+    // Long past, so only the state, the marker and nothing else decide.
+    f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '400 days'");
+    REQUIRE(f.count() == "11");
+    CHECK(f.count("(" + expr + ") IS NOT NULL") == "7");
+    for (const char* state : {"pending", "sending", "retry_wait", "needs_resolution"})
+        CHECK(f.count("(" + expr + ") IS NOT NULL AND submitter = '" + state + "'") == "0");
+    for (const char* state :
+         {"delivered", "dead", "cancelled", "expired", "abandoned", "owed-sender", "owed-submit"})
+        CHECK(f.count("(" + expr + ") IS NOT NULL AND submitter = '" + state + "'") == "1");
+    // The value is the last change in whole milliseconds since the epoch, on the database's clock
+    // (the same form as the prune expression).
+    f.sql("UPDATE outbound_request_store.request SET updated_at = '2026-12-01 10:00:05.250+00' "
+          "WHERE submitter = 'delivered'");
+    CHECK(f.value("SELECT " + expr +
+                  " FROM outbound_request_store.request WHERE submitter = "
+                  "'delivered'") == "1796119205250");
+    // A request whose payload was dropped is not selected, so the drop pass ends.
+    f.sql("UPDATE outbound_request_store.request SET variables = ''::bytea, payload_dropped_at = "
+          "now() WHERE submitter IN ('delivered', 'dead')");
+    CHECK(f.count("(" + expr + ") IS NOT NULL") == "5");
+    CHECK(f.count("(" + expr + ") IS NOT NULL AND payload_dropped_at IS NOT NULL") == "0");
+}
+
+TEST_CASE("request store[pg]: the payload drop index serves a range on the payload drop "
+          "expression",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const std::string expr = kPayloadDroppableAtSql;
+    const std::string plan =
+        plan_without_seqscan(f.dsn(), "SELECT id FROM outbound_request_store.request WHERE (" +
+                                          expr + ") IS NOT NULL AND (" + expr + ") < 1000");
+    INFO(plan);
+    CHECK(plan.find("request_payload_drop_idx") != std::string::npos);
+    CHECK(plan.find("request_prune_idx") == std::string::npos);
+}
+
+TEST_CASE("request store[pg]: a dropped payload is held to an ended state by the database",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    // By insert: the marker is accepted in each ended state and refused in each queued one.
+    for (const char* state : kEndedStates)
+        CHECK_FALSE(sql_refused(f.dsn(), insert_with_drop_marker(state)));
+    for (const char* state : {"pending", "retry_wait", "needs_resolution"})
+        CHECK(sql_refused(f.dsn(), insert_with_drop_marker(state)));
+    CHECK(f.count("payload_dropped_at IS NOT NULL") == "5");
+    // By update: a request that has not ended cannot take the marker.
+    const auto queued = f.store->enqueue(make("check-queued"));
+    REQUIRE(queued.has_value());
+    CHECK(sql_refused(f.dsn(), "UPDATE outbound_request_store.request SET payload_dropped_at = "
+                               "now() WHERE id = '" +
+                                   queued->id + "'"));
+    // A dead request whose payload is held can be put back in the queue (the transition table
+    // allows it); one whose payload was dropped cannot, and stays dead.
+    const auto held = f.store->enqueue(make("check-held"));
+    const auto gone = f.store->enqueue(make("check-gone"));
+    REQUIRE((held && gone));
+    end_request(f, held->id, "dead");
+    end_request(f, gone->id, "dead");
+    drop_payload(f, gone->id);
+    CHECK(sql_refused(f.dsn(), "UPDATE outbound_request_store.request SET state = 'pending' "
+                               "WHERE id = '" +
+                                   gone->id + "'"));
+    CHECK(f.value("SELECT state FROM outbound_request_store.request WHERE id = '" + gone->id +
+                  "'") == "dead");
+    CHECK_FALSE(sql_refused(f.dsn(), "UPDATE outbound_request_store.request SET state = "
+                                     "'pending' WHERE id = '" +
+                                         held->id + "'"));
+    // Every other queued state is refused the same way.
+    for (const char* state : {"retry_wait", "needs_resolution"})
+        CHECK(sql_refused(f.dsn(), "UPDATE outbound_request_store.request SET state = '" +
+                                       std::string{state} + "' WHERE id = '" + gone->id + "'"));
+}
+
+TEST_CASE("request store[pg]: a request whose payload was dropped answers by id and by key with "
+          "its identity fields, outcome and digest",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    const auto req = make("dropped-1");
+    const auto first = f.store->enqueue(req);
+    REQUIRE(first.has_value());
+    end_request(f, first->id, "delivered");
+    const auto before = f.store->get(first->id, true);
+    REQUIRE(before.has_value());
+    REQUIRE(before->variables.has_value());
+    CHECK_FALSE(before->variables->empty());
+    f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '40 days' "
+          "WHERE id = '" +
+          first->id + "'");
+    const auto aged = f.store->get(first->id, false);
+    REQUIRE(aged.has_value());
+    drop_payload(f, first->id);
+
+    const auto after = f.store->get(first->id, true);
+    REQUIRE(after.has_value());
+    // The variables are empty and nothing else changed, the last change time included.
+    REQUIRE(after->variables.has_value());
+    CHECK(after->variables->empty());
+    CHECK(after->id == before->id);
+    CHECK(after->state == S::Delivered);
+    CHECK(after->payload_digest_hex == before->payload_digest_hex);
+    CHECK(after->caller_key == before->caller_key);
+    CHECK(after->outcome == before->outcome);
+    CHECK(after->outcome_reason == before->outcome_reason);
+    CHECK(after->external_ref == before->external_ref);
+    CHECK(after->body_bytes == before->body_bytes);
+    CHECK(after->updated_at_ms == aged->updated_at_ms);
+    // The key still answers from the live row: the same id, state and digest, and no new request.
+    const auto hit = f.store->find_by_key(req.namespace_key, "dropped-1");
+    REQUIRE(hit.has_value());
+    REQUIRE(hit->has_value());
+    CHECK((*hit)->id == first->id);
+    CHECK((*hit)->state == S::Delivered);
+    CHECK((*hit)->payload_digest_hex == to_hex(req.payload_digest));
+    const auto again = f.store->enqueue(req);
+    REQUIRE(again.has_value());
+    CHECK(again->existing);
+    CHECK(again->id == first->id);
+    CHECK(error_of(f.store->enqueue(make("dropped-1", "alice", "another payload"))) ==
+          Err::KeyConflict);
+    CHECK(f.count() == "1");
+    // The drop leaves no tombstone: only a delete does.
+    CHECK(tombstone_count(f) == "0");
+    // The request is listed and counted like any ended request.
+    const auto ended = f.store->list_by_state(S::Delivered, 10);
+    REQUIRE(ended.has_value());
+    CHECK(ended->size() == 1);
+}
+
+TEST_CASE("request store[pg]: migrations 4 and 5 applied to a store that holds rows keep them",
+          "[pg][outbound_request][outbound_retention]") {
+    Fixture f;
+    // Remove what migrations 4 and 5 add (their columns, checks, sequence and indexes) and their
+    // recorded versions and hashes, so the next open applies both to a store that holds rows.
+    rewind_to_version_4(f);
+    f.sql("DROP INDEX outbound_request_store.request_payload_drop_idx;"
+          "ALTER TABLE outbound_request_store.request DROP CONSTRAINT "
+          "request_payload_drop_needs_end;"
+          "ALTER TABLE outbound_request_store.request DROP COLUMN payload_dropped_at;"
+          "UPDATE public.schema_meta SET version = 3 WHERE store = 'outbound_request_store';"
+          "DELETE FROM public.yuzu_schema_migrations WHERE store = 'outbound_request_store' AND "
+          "version = 4");
+    // Ended requests of 40 days and a queued one, held at schema version 3.
+    f.sql(bulk_insert(2, "delivered", 4, "old-ended"));
+    f.sql(bulk_insert(1, "dead", 4, "old-dead"));
+    f.sql(bulk_insert(1, "pending", 4, "queued"));
+    f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '40 days' "
+          "WHERE state IN ('delivered', 'dead')");
+    {
+        // Opening the store applies migrations 4 and 5, and the probe then finds their objects.
+        OutboundRequestStore upgraded{*f.pool};
+        REQUIRE(upgraded.is_open());
+    }
+    CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
+                  "'outbound_request_store'") == "5");
+    CHECK(recorded_hash(f, 3) == kMigration3Sha256);
+    CHECK(recorded_hash(f, 4).size() == 64);
+    CHECK(recorded_hash(f, 5).size() == 64);
+    // Every existing row has its payload, and the aged ended ones are the drop pass's candidates.
+    CHECK(f.count("payload_dropped_at IS NULL") == "4");
+    CHECK(f.count("(" + std::string{kPayloadDroppableAtSql} + ") IS NOT NULL") == "3");
+    CHECK(f.count("(" + std::string{kPrunableAtSql} + ") IS NOT NULL") == "3");
+    CHECK(f.count("octet_length(variables) = 1") == "4");
+}
+
+TEST_CASE("request store[pg]: a write refreshes the queued gauges and leaves the ended ones to "
+          "the periodic refresh",
+          "[pg][outbound_request]") {
+    Fixture f;
+    const auto depth = [&](const char* state) {
+        return f.metrics.gauge("yuzu_server_outbound_queue_depth", {{"state", state}}).value();
+    };
+    // Values a write must not touch: the five ended-state gauges, set to a figure the table does
+    // not hold.
+    for (const char* state : kEndedStates)
+        f.metrics.gauge("yuzu_server_outbound_queue_depth", {{"state", state}}).set(42);
+    f.sql(bulk_insert(1, "retry_wait", 5, "rw"));
+    f.sql(bulk_insert(1, "needs_resolution", 5, "nr"));
+    f.sql(bulk_insert(1, "sending", 5, "sn"));
+    f.sql(bulk_insert(3, "delivered", 100, "ended"));
+    REQUIRE(f.store->enqueue(make("gauge-1", "alice", "p", 25)).has_value());
+    // The four queued gauges and the byte gauge come from the table; the ended ones are as set.
+    CHECK(depth("pending") == 1);
+    CHECK(depth("retry_wait") == 1);
+    CHECK(depth("needs_resolution") == 1);
+    CHECK(depth("sending") == 1);
+    CHECK(f.metrics.gauge("yuzu_server_outbound_queue_bytes").value() == 40);
+    for (const char* state : kEndedStates)
+        CHECK(depth(state) == 42);
+    // The resolution gauges are refreshed by the same write.
+    CHECK(f.metrics.gauge("yuzu_server_outbound_needs_resolution").value() == 1);
+    // The full refresh sets all nine states from the table, and the ended bytes stay out of the
+    // byte gauge.
+    f.store->refresh_depth_gauges();
+    CHECK(depth("delivered") == 3);
+    CHECK(depth("dead") == 0);
+    CHECK(depth("abandoned") == 0);
+    CHECK(depth("pending") == 1);
+    CHECK(f.metrics.gauge("yuzu_server_outbound_queue_bytes").value() == 40);
+}
+
+// --- PR 2.3: a keyed dead request counts toward its own submitter's queue cap only
+// ------------------------------------
+
+namespace {
+
+/// `n` keyed `dead` requests of `submitter`, each with its own ordering key and the next sequence
+/// number, `body_bytes` each: what an unreleased head that was rejected leaves in the table.
+std::string bulk_insert_keyed_dead(std::int64_t n, std::int64_t body_bytes,
+                                   const std::string& submitter) {
+    return "INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
+           "pack_digest, definition_id, submitter, namespace_key, payload_digest, variables, "
+           "body_bytes, state, outcome_reason, expires_at, ordering_key, ordering_seq) "
+           "SELECT 1, 'p', 1, decode(repeat('00', 32), 'hex'), 'd', '" +
+           submitter +
+           "', decode(repeat('01', 32), 'hex'), decode(repeat('02', 32), 'hex'), '\\x00', " +
+           std::to_string(body_bytes) +
+           ", 'dead', 'seeded', now() + interval '1 day', 'cap-' || g, "
+           "nextval('outbound_request_store.request_ordering_seq') FROM generate_series(1, " +
+           std::to_string(n) + ") g";
+}
+
+} // namespace
+
+TEST_CASE("request store[pg]: a keyed dead request does not count toward the global request cap",
+          "[pg][outbound_request][outbound_ordering]") {
+    // Four submitters, each at its own cap with unreleased keyed dead requests: as many rows as the
+    // global request cap, none of them queued work.
+    const std::vector<std::string> submitters{"alice", "carol", "frank", "erin"};
+    static_assert(4 * kMaxQueuedPerSubmitter >= kMaxQueuedRequests);
+    Fixture f;
+    for (const auto& who : submitters)
+        f.sql(bulk_insert_keyed_dead(kMaxQueuedPerSubmitter, 1, who));
+    // Each of them is refused for its own cap, and another submitter still fits.
+    for (const auto& who : submitters)
+        CHECK(error_of(f.store->has_room(who, 1)) == Err::QueueFull);
+    CHECK(f.store->has_room("bob", 1).value());
+    CHECK(f.store->enqueue(make("fits", "bob")).has_value());
+    // The control: the same number of queued requests does fill the global cap.
+    Fixture g;
+    for (const auto& who : submitters)
+        g.sql(bulk_insert(kMaxQueuedPerSubmitter, "pending", 1, who));
+    CHECK(error_of(g.store->has_room("bob", 1)) == Err::QueueFull);
+    CHECK(error_of(g.store->enqueue(make("full", "bob"))) == Err::QueueFull);
+}
+
+TEST_CASE("request store[pg]: a keyed dead request counts toward its own submitter's cap, and only "
+          "that submitter's, until released",
+          "[pg][outbound_request][outbound_ordering]") {
+    Fixture f;
+    f.sql(bulk_insert_keyed_dead(kMaxQueuedPerSubmitter, 1, "alice"));
+    CHECK(error_of(f.store->enqueue(make("mine"))) == Err::QueueFull);
+    CHECK(error_of(f.store->has_room("alice", 1)) == Err::QueueFull);
+    // Another submitter is not affected and still fits.
+    CHECK(f.store->has_room("bob", 1).value());
+    CHECK(f.store->enqueue(make("bobs", "bob")).has_value());
+    // Releasing one of her heads makes room for one more request of hers.
+    const std::string head =
+        f.value("SELECT id::text FROM outbound_request_store.request WHERE ordering_key = 'cap-1'");
+    REQUIRE(cancel_now(*f.store, head).value().applied);
+    CHECK(f.store->enqueue(make("mine-now")).has_value());
+}
+
+TEST_CASE("request store[pg]: the per-submitter figure counts that submitter's own held rows "
+          "only, and the global figure counts queued rows only",
+          "[pg][outbound_request][outbound_ordering]") {
+    Fixture f;
+    // Bob holds one row fewer than his cap; Alice holds a full cap of unreleased keyed dead
+    // requests; Dave's queued requests stand one below the global cap.
+    f.sql(bulk_insert_keyed_dead(kMaxQueuedPerSubmitter - 1, 1, "bob"));
+    f.sql(bulk_insert_keyed_dead(kMaxQueuedPerSubmitter, 1, "alice"));
+    f.sql(bulk_insert(kMaxQueuedRequests - 1, "pending", 1, "dave"));
+    // Neither Alice's held rows nor Dave's queue move Bob's own figure, and the held rows add
+    // nothing to the global one.
+    CHECK(f.store->has_room("bob", 1).value());
+    CHECK(error_of(f.store->has_room("alice", 1)) == Err::QueueFull);
+    // One more held row of Bob's fills his own cap, and nothing else changes.
+    f.sql(bulk_insert_keyed_dead(1, 1, "bob"));
+    CHECK(error_of(f.store->has_room("bob", 1)) == Err::QueueFull);
+    CHECK(f.store->has_room("carol", 1).value());
+    // One more queued request fills the global cap for everyone.
+    f.sql(bulk_insert(1, "pending", 1, "dave"));
+    CHECK(error_of(f.store->has_room("carol", 1)) == Err::QueueFull);
+}
+
+TEST_CASE("request store[pg]: a keyed dead request's bytes do not count toward the byte cap",
+          "[pg][outbound_request][outbound_ordering]") {
+    // Bytes of a keyed dead request that would fill the byte cap if they counted.
+    Fixture f;
+    f.sql(bulk_insert_keyed_dead(1, kMaxQueuedBytes - 100, "other"));
+    CHECK(f.store->has_room("alice", 101).value());
+    CHECK(f.store->has_room("alice", static_cast<std::int32_t>(kMaxQueuedBytes / 2)).value());
+    // The control: the same bytes in a queued request are counted.
+    Fixture g;
+    g.sql(bulk_insert(1, "pending", kMaxQueuedBytes - 100, "other"));
+    CHECK(g.store->has_room("alice", 100).value());
+    CHECK(error_of(g.store->has_room("alice", 101)) == Err::QueueFull);
+    // The same bytes in an unkeyed dead request are not counted either.
+    Fixture h;
+    h.sql(bulk_insert(1, "dead", kMaxQueuedBytes - 100, "other"));
+    CHECK(h.store->has_room("alice", 101).value());
+}
+
+TEST_CASE("request store[pg]: an ended request that never blocked a key does not count toward "
+          "the caps",
+          "[pg][outbound_request][outbound_ordering]") {
+    Fixture f;
+    // The unkeyed dead request, and the keyed ones that ended in any other ended state.
+    f.sql(bulk_insert(kMaxQueuedRequests, "dead", 1, "alice"));
+    for (const char* state : {"delivered", "cancelled", "expired", "abandoned"})
+        f.sql("INSERT INTO outbound_request_store.request (connection_id, pack, pack_version, "
+              "pack_digest, definition_id, submitter, namespace_key, payload_digest, variables, "
+              "body_bytes, state, outcome_reason, expires_at, ordering_key, ordering_seq) SELECT "
+              "1, 'p', 1, decode(repeat('00', 32), 'hex'), 'd', 'alice', decode(repeat('01', 32), "
+              "'hex'), decode(repeat('02', 32), 'hex'), '\\x00', 1, '" +
+              std::string{state} +
+              "', 'seeded', now() + interval '1 day', 'ended-' || g, "
+              "nextval('outbound_request_store.request_ordering_seq') FROM generate_series(1, 500) "
+              "g");
+    CHECK(f.store->has_room("alice", 1).value());
+    CHECK(f.store->enqueue(make("fits")).has_value());
 }

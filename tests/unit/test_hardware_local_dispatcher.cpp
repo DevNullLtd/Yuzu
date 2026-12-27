@@ -37,7 +37,8 @@ constexpr const char* kPluginExt = ".dylib";
 constexpr const char* kPluginExt = ".so";
 #endif
 
-constexpr const char* kEstateActions[] = {"chassis", "baseboard", "swap", "machine_id"};
+constexpr const char* kEstateActions[] = {"chassis", "baseboard", "swap", "machine_id",
+                                          "model_name"};
 
 std::vector<std::string> captured_rows(const std::string& captured) {
     std::vector<std::string> out;
@@ -115,20 +116,20 @@ TEST_CASE("hardware plugin: the estate action descriptors on each OS", "[hardwar
     auto plugin = load_plugin();
     if (!plugin) return require_plugin_or_skip();
 
-    CHECK(plugin->descriptor->action_descriptor_count == 13);
+    CHECK(plugin->descriptor->action_descriptor_count == 14);
     for (const char* name : kEstateActions) {
         INFO("action: " << name);
         const auto* d = find_descriptor(plugin->descriptor, name);
         REQUIRE(d != nullptr);
         // Linux (H.11) reads them in-process (rung 1). The two DMI serials are root-only, so chassis and
-        // baseboard declare a fallback; swap and machine_id read world-readable files and declare none.
+        // baseboard declare a fallback; swap, machine_id and model_name read world-readable files and declare none.
         const bool dmi = std::string_view{name} == "chassis" || std::string_view{name} == "baseboard";
         CHECK(d->linux_leg.support == (dmi ? YUZU_SUPPORT_CONSTRAINED : YUZU_SUPPORT_SUPPORTED));
         CHECK(d->linux_leg.rung == 1);
         CHECK(d->linux_leg.mechanism != nullptr);
         CHECK((d->linux_leg.fallback != nullptr) == dmi);
-        // macOS reads swap; the other three name the absent source.
-        const bool read_on_macos = std::string_view{name} == "swap";
+        // macOS reads swap and model_name; the other three name the absent source.
+        const bool read_on_macos = std::string_view{name} == "swap" || std::string_view{name} == "model_name";
         CHECK(d->macos_leg.support ==
               (read_on_macos ? YUZU_SUPPORT_SUPPORTED : YUZU_SUPPORT_UNSUPPORTED));
         CHECK(d->macos_leg.rung == (read_on_macos ? 1 : 0));
@@ -151,7 +152,7 @@ TEST_CASE("hardware plugin: the estate action descriptors on each OS", "[hardwar
     CHECK(mem->macos_leg.rung == 2);
 }
 
-TEST_CASE("hardware plugin: the actions list names exactly the thirteen actions",
+TEST_CASE("hardware plugin: the actions list names exactly the fourteen actions",
           "[hardware][descriptors]") {
     auto plugin = load_plugin();
     if (!plugin) return require_plugin_or_skip();
@@ -161,7 +162,7 @@ TEST_CASE("hardware plugin: the actions list names exactly the thirteen actions"
     const std::set<std::string> want{"manufacturer", "model",   "bios",      "processors",
                                      "memory",       "disks",   "drivers",   "drivers_inventory",
                                      "system",       "chassis", "baseboard", "swap",
-                                     "machine_id"};
+                                     "machine_id",   "model_name"};
     CHECK(got == want);
 }
 

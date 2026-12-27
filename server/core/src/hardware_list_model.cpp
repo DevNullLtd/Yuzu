@@ -5,6 +5,7 @@
 
 #include "device_ci_section_digest.hpp" // the one digest function the store also writes with
 #include "device_ci_kinds.hpp" // the section registry: kind order and declared columns (constexpr only)
+#include "hardware_derived_facts.hpp" // read-time derived cells (pure; no store, no sections)
 #include "tag_store.hpp" // TagStore::validate_key - the .cpp only; the header stays store-free (#6558)
 
 #include <algorithm>
@@ -217,6 +218,30 @@ nlohmann::json ci_json_int(const std::string& s) {
     if (res.ec != std::errc{} || res.ptr != s.data() + s.size())
         return nullptr;
     return v;
+}
+
+/// A served string scalar, or nullopt for a null (blank, `unknown`, `-`) or non-string value.
+std::optional<std::string_view> served_string(const nlohmann::json& j, const char* key) {
+    const auto it = j.find(key);
+    if (it == j.end() || !it->is_string())
+        return std::nullopt;
+    return std::string_view{it->get_ref<const std::string&>()};
+}
+
+/// Adds the eight derived keys to the served scalars. The inputs are the already-normalised
+/// served values, so the sentinel rules of `ci_json`/`ci_json_ph` apply to derivation by
+/// construction. A `*_source` is the derived constant exactly when its value is non-null.
+void add_derived_facts(nlohmann::json& j) {
+    const auto facts = derive_device_facts(served_string(j, "chassis_type"),
+                                           served_string(j, "model"), served_string(j, "cpu_model"));
+    const auto put = [&j](const char* key, const char* source_key, const auto& value) {
+        j[key] = value ? nlohmann::json(*value) : nlohmann::json(nullptr);
+        j[source_key] = value ? nlohmann::json(std::string(kDerivedSource)) : nlohmann::json(nullptr);
+    };
+    put("device_type", "device_type_source", facts.device_type);
+    put("cpu_family", "cpu_family_source", facts.cpu_family);
+    put("cpu_generation", "cpu_generation_source", facts.cpu_generation);
+    put("marketing_name", "marketing_name_source", facts.marketing_name);
 }
 
 } // namespace
@@ -732,7 +757,7 @@ bool agent_supports_sync_now(std::string_view agent_version) noexcept {
 }
 
 nlohmann::json hardware_ci_scalars_json(const DeviceCiRecord& ci) {
-    return nlohmann::json{
+    nlohmann::json j{
         {"manufacturer", ci_json(ci.manufacturer)}, {"model", ci_json(ci.model)},
         {"serial", ci_json(ci.serial)},             {"system_uuid", ci_json(ci.system_uuid)},
         {"domain", ci_json(ci.domain)},             {"ou", ci_json(ci.ou)},
@@ -758,6 +783,8 @@ nlohmann::json hardware_ci_scalars_json(const DeviceCiRecord& ci) {
         {"machine_id_algorithm", ci_json_ph(ci.machine_id_algorithm)},
         {"machine_id_source", ci_json_ph(ci.machine_id_source)},
     };
+    add_derived_facts(j);
+    return j;
 }
 
 std::vector<std::string_view> ci_columns(const DeviceCiSectionDef& def) {
