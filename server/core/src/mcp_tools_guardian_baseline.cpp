@@ -1181,14 +1181,13 @@ BaselineGateVerdict evaluate_baseline_lifecycle_gate(std::string_view tool, cons
                 rows.write("failure", la.baseline_id, "baseline state digest unavailable");
             return v;
         }
-        std::string name = pre->name;
-        for (char& c : name)
-            if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f)
-                c = '?';
-        v.canon_prefix = "baseline=" + la.baseline_id + " name=" + name +
+        // The name is stored text, so it comes last and passes through `log_token`: a space,
+        // `=`, `,` or control byte in it becomes `_`, so no name can spell a field of this line.
+        v.canon_prefix = "baseline=" + la.baseline_id +
                          " lifecycle=" + (pre->was_deployed ? "deployed" : "draft") +
                          " updated_at=" + std::to_string(pre->updated_at) +
-                         " snapshot_sha256=" + pre->deployed_snapshot_sha256 + "\n";
+                         " snapshot_sha256=" + pre->deployed_snapshot_sha256 +
+                         " name=" + ::yuzu::log_token(pre->name) + "\n";
         return v;
     }
     const auto& probe = pre->probe;

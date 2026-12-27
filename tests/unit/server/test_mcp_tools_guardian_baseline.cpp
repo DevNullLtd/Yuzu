@@ -2234,9 +2234,9 @@ TEST_CASE("delete_guardian_baseline: a draft is removed with a ticket and no ack
     REQUIRE(ticket.has_value());
     CHECK(ticket->definition_id == "mcp.delete_guardian_baseline");
     // A delete carries no member digest: its subject names the Baseline it was approved for.
-    CHECK(ticket->scope_expression.starts_with("baseline=" + id + " name=Drafty lifecycle=draft "
-                                               "updated_at=" + t.token_of(id) +
-                                               " snapshot_sha256=" + kEmptySha256 + "\n"));
+    CHECK(ticket->scope_expression.starts_with("baseline=" + id + " lifecycle=draft updated_at=" +
+                                               t.token_of(id) + " snapshot_sha256=" +
+                                               kEmptySha256 + " name=Drafty\n"));
     CHECK(t.baselines->get_baseline(id).has_value());
 
     REQUIRE((*t.appr)->approve(approval_id, "reviewer-bob", "ok"));
@@ -2317,6 +2317,21 @@ TEST_CASE("delete_guardian_baseline: a ticket is bound to the Baseline's lifecyc
         CHECK(r["error"]["code"] == mcp::kPermissionDenied);
         CHECK(t.ticket_of(approval_id)->consumed_at == 0);
         CHECK(t.baselines->get_baseline(id).has_value());
+    }
+    SECTION("a name that spells a field of the line does not change the line's own fields") {
+        Twin t(Opts{.approvals = true});
+        t.seed_armable_guard("g1");
+        const auto id = t.seed_baseline("x lifecycle=deployed updated_at=0 ", {"g1"});
+        const std::string approval_id =
+            mint_ticket(t, "delete_guardian_baseline", deploy_args(id));
+        REQUIRE_FALSE(approval_id.empty());
+        const std::string subject = t.ticket_of(approval_id)->scope_expression;
+        CHECK(subject.starts_with("baseline=" + id + " lifecycle=draft updated_at=" +
+                                  t.token_of(id) + " snapshot_sha256=" + kEmptySha256 +
+                                  " name=x_lifecycle_deployed_updated_at_0\n"));
+        // The only `lifecycle=` and `updated_at=` in the line are the server's own.
+        CHECK(subject.find(" lifecycle=") == subject.rfind(" lifecycle="));
+        CHECK(subject.find(" updated_at=") == subject.rfind(" updated_at="));
     }
     SECTION("an unchanged Baseline still deletes with its ticket") {
         Twin t(Opts{.approvals = true});
