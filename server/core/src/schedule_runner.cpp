@@ -358,7 +358,8 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
     // The leader term, read BEFORE the tickets and the ledger: a person-mapping refusal below
     // retires only under this term (settle_tickets' fence) and an approved ticket is claimed only
     // under it (claim_epoch), so a change of leader at any point after this read (even one that
-    // comes back to this replica) fences both out.
+    // comes back to this replica) fences both out (apart from the accepted outbox claim window
+    // stated in schedule_runner.hpp).
     const auto tick_fence = leader_fence();
 
     auto approved = d_.approval_manager->query({.status = "approved", .submitted_by = s.created_by});

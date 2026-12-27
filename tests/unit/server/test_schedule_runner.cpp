@@ -2939,7 +2939,7 @@ TEST_CASE("ScheduleRunner: a change of leader after the tick read the tickets fe
     CHECK(denied_details(runner_audit).size() == 1);
 }
 
-TEST_CASE("ScheduleRunner: an approval-gated claim is fenced on the term read first",
+TEST_CASE("ScheduleRunner: an approval-gated claim is fenced on the term read before the tickets",
           "[schedule][runner][approval][pg]") {
     Harness h;
     h.model_outbox = true;
