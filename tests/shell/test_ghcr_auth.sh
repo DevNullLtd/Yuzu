@@ -257,7 +257,13 @@ sig_case() {
     local name="$1" how="$2" d="$TMP/sig_$1" down_sleep="${3:-1}" compose_sleep="${4:-0}"
     mkdir -p "$d"; : > "$d/argv.log"
     set -m
-    env -i PATH="$STUBBIN:/usr/bin:/bin" HOME="$FAKEHOME" TMPDIR="$TMP" STUB_LOG="$d" \
+    # A shell cannot trap a signal that was ignored when it started (nohup, or a background
+    # launch, ignores HUP or INT), so the harness starts with both at their defaults.
+    python3 -c 'import os, signal, sys
+for s in (signal.SIGHUP, signal.SIGINT):
+    signal.signal(s, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])' \
+        env -i PATH="$STUBBIN:/usr/bin:/bin" HOME="$FAKEHOME" TMPDIR="$TMP" STUB_LOG="$d" \
         GHCR_TOKEN="$TOKEN" STUB_DOWN_SLEEP="$down_sleep" STUB_COMPOSE_SLEEP="$compose_sleep" \
         bash -c '
             . "$1"
@@ -303,18 +309,12 @@ sig_case term group-TERM
 # 30 s): the credential is already on disk, so the scrub must still run.
 sig_case probe group-HUP 0 30
 check "HUP mid-probe: teardown saw the scrubbed throwaway config" '[[ "$(cat "$TMP/sig_probe/cfg_at_down" 2>/dev/null)" == "{\"auths\":{\"ghcr.io\":{}}}" ]]'
-if [[ "$(trap -p INT)" == "trap -- '' SIGINT" ]]; then
-    # Launched in the background by a non-interactive shell: SIGINT was
-    # ignored on entry and no child shell can trap it, so the case cannot run.
-    printf '  [skip] double-INT: SIGINT is ignored in this test process (background launch)\n'
-else
-    sig_case dint double-INT
-    check "double-INT: the second Ctrl-C did not cut teardown short" '[[ -e "$TMP/sig_dint/down_done" ]]'
-    # A hung `compose down` (stub sleeps 60 s): the second group Ctrl-C must
-    # stop it, and the dir must still be removed (checked inside sig_case).
-    sig_case gdint group-double-INT 60
-    check "group-double-INT: a hung teardown was interruptible" '[[ -e "$TMP/sig_gdint/down_started" && ! -e "$TMP/sig_gdint/down_done" ]]'
-fi
+sig_case dint double-INT
+check "double-INT: the second Ctrl-C did not cut teardown short" '[[ -e "$TMP/sig_dint/down_done" ]]'
+# A hung `compose down` (stub sleeps 60 s): the second group Ctrl-C must
+# stop it, and the dir must still be removed (checked inside sig_case).
+sig_case gdint group-double-INT 60
+check "group-double-INT: a hung teardown was interruptible" '[[ -e "$TMP/sig_gdint/down_started" && ! -e "$TMP/sig_gdint/down_done" ]]'
 
 echo "case: Phase 2 wiring (best-effort source-text checks)"
 first_begin=$(grep -n '^if ! ghcr_auth_begin' "$PHASE2" | head -1 | cut -d: -f1)

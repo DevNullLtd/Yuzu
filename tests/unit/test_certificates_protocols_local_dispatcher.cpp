@@ -29,6 +29,7 @@
 
 #include "local_dispatcher.hpp"
 
+#include "cert_reasons_column.hpp"
 #include "protocols_model.hpp"
 #include "test_getenv.hpp"
 
@@ -241,7 +242,8 @@ TEST_CASE("certificates plugin: protocols answers rows of five kinds in closed v
                 const auto c = columns(row); // coverage|id|kind|state|reason|rows=n
                 REQUIRE(c.size() == 6);
                 CHECK(std::ranges::find(states, c[3]) != states.end());
-                CHECK((c[4] == "-" || yuzu::shared::cert::is_reason(c[4])));
+                INFO("reasons: " << c[4]);
+                CHECK(yuzu::test::is_reasons_column(c[4]));
             }
             if (kind == "binding") {
                 const auto c = columns(row);
