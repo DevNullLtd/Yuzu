@@ -37,6 +37,11 @@ class ConnectedDefinition(unittest.TestCase):
         # one `|` per cell boundary across the literals of the observation row
         self.assertEqual(1 + "".join(re.findall(r'"([^"]*)"', row.group(1))).count("|"), len(columns))
 
+    def test_both_actions_report_a_partial_answer_as_unresolved(self):
+        docs = [d for d in yaml.safe_load_all(DEFINITION.read_text(encoding="utf-8")) if d]
+        self.assertEqual({d["metadata"]["id"]: d["spec"]["result"].get("partialWhenConstrained") for d in docs},
+                         {"device.wifi.list_networks": True, "device.wifi.connected": True})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1524,3 +1524,30 @@ TEST_CASE("matcher: a partial processes.detail answer with no matching process i
     CHECK_FALSE(response_matches(m.dump(), kOk, kProcessSummaryRow));
     CHECK(constrained_answer_is_unresolved(m.dump(), kPluginResultConstrained));
 }
+
+// device.wifi.connected opts in to partialWhenConstrained (tests/test_wifi_definition.py pins it on the
+// shipped definition), so a read that did not complete is not a clean non-member. A literal copy of
+// the column names.
+TEST_CASE("matcher: a partial wifi.connected answer with no matching channel is unresolved",
+          "[result_set][matcher]") {
+    nlohmann::json m{{"column", "channel"}, {"op", "eq"}, {"value", "36"}};
+    bind_declared_columns(
+        m,
+        R"({"partialWhenConstrained":true,)"
+        R"("columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+        R"({"name":"ssid"},{"name":"signal"},{"name":"security"},{"name":"bssid"},)"
+        R"({"name":"interface_or_channel"},{"name":"channel"},{"name":"noise_dbm"}]})",
+        "wifi");
+
+    CHECK(response_matches(m.dump(), kOk,
+                           "connected|lab|80|WPA2-Personal|AA:BB:CC:DD:EE:FF|wlan0|36|-"));
+
+    // A capped or abandoned read: no match, and unresolved under CONSTRAINED.
+    CHECK_FALSE(response_matches(
+        m.dump(), kOk, "connected|unknown|Wi-Fi connection state could not be determined|0|none|none|-|-"));
+    CHECK(constrained_answer_is_unresolved(m.dump(), kPluginResultConstrained));
+
+    // A disconnected station carries no CONSTRAINED status: a clean non-match.
+    CHECK_FALSE(response_matches(m.dump(), kOk, "connected|none|Not connected|0|none|none|-|-"));
+    CHECK_FALSE(constrained_answer_is_unresolved(m.dump(), 0));
+}

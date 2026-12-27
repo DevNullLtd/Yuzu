@@ -14,7 +14,7 @@ kind: InstructionDefinition
 metadata:
   id: device.wifi.list_networks
   displayName: List WiFi Networks
-  version: 1.1.0
+  version: 1.2.0
   description: >
     Scans for visible WiFi networks and reports each network's SSID,
     signal (0-100 quality/percent on Windows and Linux; RSSI in dBm on
@@ -41,6 +41,10 @@ spec:
     properties: {}
 
   result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial and
+    # satisfies no result-set column matcher on a declared column is counted in the set's
+    # agents_failed. A read that did not complete is not a clean non-match.
+    partialWhenConstrained: true
     columns:
       - name: ssid
         type: string
@@ -128,6 +132,10 @@ spec:
     properties: {}
 
   result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial and
+    # satisfies no result-set column matcher on a declared column is counted in the set's
+    # agents_failed. A read that did not complete is not a clean non-match.
+    partialWhenConstrained: true
     columns:
       - name: row_kind
         type: string
