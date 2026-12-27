@@ -13934,6 +13934,8 @@ public:
         // auth_db_ borrows auth_secret_codec_, which borrows
         // auth_key_provider_, so tear down inner-to-outer: stores → codec →
         // key provider → pool.
+        // Nothing reads `scim_store_if_enabled()` after this: the request paths are drained
+        // above, and a null there would read an SSO minter as active.
         scim_store_.reset();
         auth_db_.reset();
         // Clear the ADR-0010 audit hook before the codec dies. The hook
@@ -15628,6 +15630,12 @@ private:
     /// no deprovisioning feed every SSO identity reads active. The ONE place that decision is
     /// made: the token issuance gate, the AuthRoutes gates and the visible-set reads all take it
     /// from here, so a null cannot be introduced at one of them alone.
+    ///
+    /// The one other null: `stop()` resets `scim_store_` AFTER the web listener and the other
+    /// request paths are drained, so this reads null only once no handler can call it. A null
+    /// reads an SSO minter as active (SCIM "not in use"), so a call after that reset is a defect,
+    /// never a state to serve. `AuthRoutes` keeps its own raw pointer and is not nulled at
+    /// teardown (see `auth_routes.hpp`).
     [[nodiscard]] ScimStore* scim_store_if_enabled() const {
         return cfg_.scim_enable ? scim_store_.get() : nullptr;
     }
