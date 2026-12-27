@@ -417,7 +417,8 @@ bool bound_request_is_readable(std::string_view text) {
 namespace {
 
 // THE four-eyes root comparison (#6062, four-eyes P3): the submitter check and the
-// excluded-root check in set_review_status, and the redemption re-check, all decide through
+// excluded-root check in set_review_status, and the redemption re-check (consume_ticket and
+// schedule_redemption_check), all decide through
 // `review_roots` below, so "is this reviewer the same human as that principal" has one
 // definition: match_review_roots (human_root.hpp) over roots resolved by the manager's
 // HumanRootResolver in ONE read. Two accounts the account-to-person mapping places on one
@@ -456,11 +457,18 @@ struct IntegrityFault {
     bool undecidable{false};
     /// The person mapping could not be read (transient): counted as a person-mapping refusal.
     bool mapping_unreadable{false};
+    /// The reviewer is the submitter's human or an excluded root's.
+    bool same_person{false};
     /// With `undecidable` only: the closed cause token (`unresolved_cause_name`).
     std::string mapping_cause{};
     /// With `undecidable` only: which side cannot be decided.
     UndecidableSide mapping_side{UndecidableSide::kNone};
 };
+IntegrityFault same_person_fault(std::string cause) {
+    IntegrityFault fault{std::move(cause)};
+    fault.same_person = true;
+    return fault;
+}
 // The request half of the integrity check, shared by redemption (digest only) and
 // approve() (digest AND readability, so a reviewer is never asked to approve a request
 // they could not have read). An empty request with an empty digest is an unbound
@@ -486,7 +494,8 @@ std::optional<IntegrityFault> request_binding_fault(const std::string& request_j
 
 // `held`: the caller's connection on the held redemption path (the mapping rows are read
 // on it, locked FOR SHARE after the approval row, so no second lease is taken), or null on the
-// pooled path, which holds no lease at this point.
+// pooled paths (consume_ticket without a caller connection, and schedule_redemption_check),
+// which hold no lease at this point.
 std::optional<IntegrityFault> approval_integrity_fault(const Approval& a,
                                                        const HumanRootResolver& resolver,
                                                        pg_conn* held) {
@@ -499,9 +508,9 @@ std::optional<IntegrityFault> approval_integrity_fault(const Approval& a,
     const auto match = review_roots(resolver, held, a.reviewed_by, a.submitted_by,
                                     a.excluded_roots);
     if (match.submitter == RootMatch::kSame)
-        return IntegrityFault{"reviewer is the submitter"};
+        return same_person_fault("reviewer is the submitter");
     if (match.excluded == RootMatch::kSame)
-        return IntegrityFault{"reviewer is an excluded root"};
+        return same_person_fault("reviewer is an excluded root");
     // A comparison no retry can decide (an ambiguous link, too many '#' splits, an invalid name)
     // is refused for good, ahead of a transient answer: it is never reported as retryable.
     if (match.submitter == RootMatch::kUndecidable || match.excluded == RootMatch::kUndecidable) {
@@ -709,14 +718,6 @@ const std::vector<pg::PgMigration>& migrations() {
 }
 
 } // namespace
-
-RootMatch reviewer_is_excluded(const HumanRootResolver& resolver, const std::string& reviewer,
-                               const std::vector<std::string>& excluded_roots) {
-    if (excluded_roots.empty())
-        return RootMatch::kDifferent;
-    // The submitter slot is the reviewer itself, so only the excluded answer is read.
-    return review_roots(resolver, /*held=*/nullptr, reviewer, reviewer, excluded_roots).excluded;
-}
 
 bool approval_state_is_approvable(const Approval& a) {
     return !a.excluded_roots_unreadable &&
@@ -1890,6 +1891,37 @@ std::expected<bool, std::string> ApprovalManager::ticket_is_live(const std::stri
         return std::unexpected("approval store temporarily unavailable (read failed)");
     }
     return PQntuples(res.get()) > 0;
+}
+
+std::expected<RedemptionVerdict, StoreReadError>
+ApprovalManager::schedule_redemption_check(const Approval& a) const {
+    if (!open_)
+        return std::unexpected(StoreReadError{"database not open"});
+    const auto fault = approval_integrity_fault(a, *human_root_resolver_, /*held=*/nullptr);
+    if (!fault)
+        return RedemptionVerdict{};
+    // The runner asks again on every tick, so the line is throttled per ticket like
+    // consume_ticket's integrity refusal line.
+    static RefusalLogThrottle schedule_throttle;
+    if (schedule_throttle.should_warn(redact_id(a.id)))
+        spdlog::error("ApprovalManager: ticket {} failed its redemption integrity check ({}); "
+                      "refusing",
+                      redact_id(a.id), fault->cause);
+    else
+        spdlog::debug("ApprovalManager: ticket {} still fails its redemption integrity check",
+                      redact_id(a.id));
+    if (fault->undecidable) {
+        count_person_mapping_refusal("redeem", "undecidable");
+        return RedemptionVerdict{RedemptionRefusal::kUndecidable, fault->mapping_cause,
+                                 fault->mapping_side};
+    }
+    if (fault->mapping_unreadable)
+        count_person_mapping_refusal("redeem", "unreadable");
+    if (fault->unevaluated)
+        return std::unexpected(StoreReadError{fault->cause, {}});
+    return RedemptionVerdict{fault->same_person ? RedemptionRefusal::kSamePerson
+                                                : RedemptionRefusal::kIntegrity,
+                             fault->cause};
 }
 
 void ApprovalManager::count_person_mapping_refusal(std::string_view op,

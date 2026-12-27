@@ -1040,23 +1040,6 @@ TEST_CASE("approve: a reviewer in excluded_roots is refused; others are not",
     CHECK(mgr.approve(*id, "Carol", "").has_value());
 }
 
-TEST_CASE("reviewer_is_excluded: byte-for-byte membership for unmapped accounts, the one "
-          "predicate approve() and the dashboard share",
-          "[approval_manager][bound]") {
-    // The raw-name resolver: every account is only itself (what an unmapped account gets from
-    // the production resolver too; test_account_person_store.cpp covers mapped ones).
-    const RawNameHumanRootResolver raw;
-    const std::vector<std::string> roots{"carol", "oidc:dave"};
-    CHECK(reviewer_is_excluded(raw, "carol", roots) == RootMatch::kSame);
-    CHECK(reviewer_is_excluded(raw, "oidc:dave", roots) == RootMatch::kSame);
-    // case-sensitive: a different account
-    CHECK(reviewer_is_excluded(raw, "Carol", roots) == RootMatch::kDifferent);
-    CHECK(reviewer_is_excluded(raw, "dave", roots) == RootMatch::kDifferent);
-    CHECK(reviewer_is_excluded(raw, "carol ", roots) == RootMatch::kDifferent);
-    CHECK(reviewer_is_excluded(raw, "carol", {}) == RootMatch::kDifferent);
-    CHECK(reviewer_is_excluded(raw, "", roots) == RootMatch::kDifferent);
-}
-
 TEST_CASE("reject: an excluded root may still reject", "[pg][approval_manager][bound]") {
     yuzu::test::ApprovalManagerPg bundle;
     ApprovalManager& mgr = *bundle;

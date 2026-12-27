@@ -15,6 +15,7 @@
  * needed.
  */
 
+#include "account_person_store.hpp"
 #include "approval_manager.hpp"
 #include "audit_store.hpp"
 #include "execution_tracker.hpp"
@@ -23,6 +24,7 @@
 #include "schedule_params_parsers.hpp"
 #include "schedule_arming_check.hpp"
 #include "schedule_runner.hpp"
+#include "yuzu/server/scim_store.hpp"
 
 #include "../test_helpers.hpp"
 #include "pg/pg_exec.hpp"
@@ -257,7 +259,8 @@ struct Harness {
     // A schedule that is due NOW (next_execution_at forced into the past).
     std::string make_due(const std::string& def_id, const std::string& freq,
                          bool requires_approval = false,
-                         const std::string& parameters_json = "") {
+                         const std::string& parameters_json = "",
+                         const std::string& creator = "admin") {
         InstructionSchedule s;
         s.name = "sched-" + def_id + "-" + freq;
         s.definition_id = def_id;
@@ -266,7 +269,7 @@ struct Harness {
         s.scope_expression = "";
         s.requires_approval = requires_approval;
         s.enabled = true;
-        s.created_by = "admin";
+        s.created_by = creator;
         s.next_execution_at = 1; // long past — due immediately
         s.parameter_values = parameters_json;
         auto id = engine.create_schedule(s);
@@ -2598,4 +2601,161 @@ TEST_CASE("ScheduleRunner: four-eyes P2: a backward clock step cannot stretch a 
     clock += 30;
     h.runner.tick();
     CHECK(asks == 2);
+}
+
+// Four-eyes P3: the schedule path settles its ticket itself and never calls consume_ticket, so it
+// asks ApprovalManager::schedule_redemption_check before firing. The person mapping is changed
+// AFTER the approval in each case: approve() would refuse it otherwise.
+namespace {
+
+struct Mapping {
+    ScimStore scim;
+    AuditStore audit;
+    AccountPersonStore people;
+    explicit Mapping(Harness& h)
+        : scim(h.instr_pool), audit(h.instr_pool), people(h.instr_pool, &audit) {
+        REQUIRE(scim.is_open());
+        REQUIRE(audit.is_open());
+        INFO(people.open_error());
+        REQUIRE(people.is_open());
+        h.approvals.set_human_root_resolver(&people);
+    }
+    void map(const std::string& principal, const std::string& person) {
+        AuditEvent ev;
+        ev.principal = "admin";
+        REQUIRE(people.set_person(principal, person, ev).has_value());
+    }
+};
+
+std::vector<std::string> denied_details(AuditStore& audit) {
+    AuditQuery q;
+    q.action = "instruction.schedule_fired";
+    std::vector<std::string> out;
+    const auto events = audit.query(q);
+    REQUIRE(events.has_value());
+    for (const auto& ev : *events)
+        if (ev.result == "denied")
+            out.push_back(ev.detail);
+    return out;
+}
+
+double redeem_refusals(yuzu::MetricsRegistry& m, const char* reason) {
+    return m
+        .counter(ApprovalManager::kPersonMappingRefusedMetric,
+                 {{"op", "redeem"}, {"reason", reason}})
+        .value();
+}
+
+} // namespace
+
+TEST_CASE("ScheduleRunner: an approved ticket whose reviewer is now the submitter's person does "
+          "not fire and a fresh ask is raised",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.get(id).execution_count == 0);
+    CHECK(h.get(id).next_execution_at == 1);
+    const std::string p2 = h.only_pending();
+    CHECK(p2 != p1);
+    // Not retired on the refusing tick: like a mismatch-skipped ticket, it stays unsettled until
+    // a later ticket decides the occurrence.
+    CHECK(h.approvals.get(p1)->consumed_at == 0);
+    h.runner.tick(); // the pending ask holds: no second audit row, no second ask
+    CHECK(h.enqueues.empty());
+    CHECK(h.only_pending() == p2);
+    const auto denied = denied_details(runner_audit);
+    REQUIRE(denied.size() == 1);
+    CHECK(denied[0] == "approval_person_mapping_refused approval_id=" + p1 +
+                           " schedule_id=" + id + " reason=same_person");
+
+    REQUIRE(h.approvals.approve(p2, "carol", "ok").has_value());
+    h.runner.tick();
+    REQUIRE(h.enqueues.size() == 1);
+    CHECK(h.enqueues[0].approval_id == p2);
+    CHECK(h.approvals.get(p1)->consumed_at != 0);
+    CHECK(h.approvals.get(p2)->consumed_at != 0);
+}
+
+TEST_CASE("ScheduleRunner: an approved ticket whose submitter can never be resolved to a person "
+          "does not fire",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    yuzu::MetricsRegistry metrics;
+    h.approvals.set_metrics(&metrics);
+    // Two links spelling one principal, oidc:a#b#c, for two different SCIM users.
+    const std::string submitter = "oidc:a#b#c";
+    const auto id =
+        h.make_due("test.def", "interval", /*requires_approval=*/true, "", submitter);
+
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    const auto one = m.scim.create_resource("amb-one");
+    const auto two = m.scim.create_resource("amb-two");
+    REQUIRE((one.has_value() && two.has_value()));
+    REQUIRE(m.scim.upsert_link("a", "b#c", one->scim_id));
+    REQUIRE(m.scim.upsert_link("a#b", "c", two->scim_id));
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.approvals.get(p1)->consumed_at == 0);
+    CHECK(h.only_pending() != p1);
+    CHECK(redeem_refusals(metrics, "undecidable") == 1.0);
+    const auto denied = denied_details(runner_audit);
+    REQUIRE(denied.size() == 1);
+    CHECK(denied[0] == "approval_person_mapping_refused approval_id=" + p1 +
+                           " schedule_id=" + id + " reason=undecidable cause=ambiguous_link");
+}
+
+TEST_CASE("ScheduleRunner: an unreadable person mapping holds the approved occurrence",
+          "[schedule][runner][approval][pg][account_person]") {
+    Harness h;
+    Mapping m{h};
+    yuzu::MetricsRegistry metrics;
+    h.approvals.set_metrics(&metrics);
+    h.model_outbox = true;
+    auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    h.exec_sql("ALTER TABLE account_person_store.principal_version RENAME TO pv_gone");
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.get(id).execution_count == 0);
+    CHECK(h.get(id).next_execution_at == 1);
+    CHECK(h.approvals.get(p1)->status == "approved");
+    CHECK(h.approvals.get(p1)->consumed_at == 0);
+    CHECK(h.approvals.query({.status = "pending"}).empty()); // held, not asked again
+    CHECK(redeem_refusals(metrics, "unreadable") == 1.0);
+
+    h.exec_sql("ALTER TABLE account_person_store.pv_gone RENAME TO principal_version");
+    h.runner.tick();
+    REQUIRE(h.enqueues.size() == 1);
+    CHECK(h.enqueues[0].approval_id == p1);
 }

@@ -288,21 +288,9 @@ inline constexpr std::size_t kMaxExcludedRootBytes = 256;
 /// store would refuse the stored state") drives the page and the real `approve()` from the same
 /// rows, and test_approval_manager_bound.cpp pins the predicate on its own states. The dashboard uses this to offer Approve only when the store would not refuse it
 /// for these reasons. A reviewer who is themselves excluded or the submitter is a separate,
-/// per-viewer question (`reviewer_is_excluded`).
+/// per-viewer question, which the page decides through
+/// `match_review_roots` (human_root.hpp), the rule `approve()` applies.
 [[nodiscard]] bool approval_state_is_approvable(const Approval& a);
-
-/// THE excluded-reviewer predicate (#6062, four-eyes P3): is `reviewer` one of the human
-/// roots barred from approving? Decided through `resolver` (human_root.hpp): two accounts an
-/// administrator or a SCIM link maps to one person are one human, an unmapped account is only
-/// itself, and a mapping that could not be read is kUnknown, which every caller refuses on.
-/// `approve()`, the redemption integrity re-check and the dashboard (which hides Approve, never
-/// Reject, from an excluded viewer) all decide through `match_review_roots`, the rule this
-/// wraps, so the page cannot offer a button the store refuses or hide one it allows. A caller
-/// that holds an `Approval` must ALSO refuse on `excluded_roots_unreadable`: an unreadable list
-/// is not an empty one.
-[[nodiscard]] RootMatch reviewer_is_excluded(const HumanRootResolver& resolver,
-                                             const std::string& reviewer,
-                                             const std::vector<std::string>& excluded_roots);
 
 /// Whether a stored bound request can be shown to a reviewer and verified (#6062): at
 /// most `kMaxRequestJsonBytes`, nested no deeper than `kMaxRequestJsonDepth`, and a JSON
@@ -575,6 +563,24 @@ struct StoreReadError {
     std::string sqlstate;
 };
 
+/// Why `ApprovalManager::schedule_redemption_check` refused an approved ticket.
+enum class RedemptionRefusal : std::uint8_t {
+    kUndecidable, ///< a reviewer comparison can never be decided (the person mapping)
+    kSamePerson,  ///< the reviewer is the submitter's human, or an excluded root's
+    kIntegrity,   ///< any other fault of the stored row
+};
+
+/// The answer of `schedule_redemption_check` for a row that could be judged.
+struct RedemptionVerdict {
+    /// Empty: the stored row is sound. Set: the ticket must not be acted on.
+    std::optional<RedemptionRefusal> refusal;
+    /// kUndecidable: the closed cause token (`unresolved_cause_name`). Other refusals: a short
+    /// cause for the server log. Empty when sound.
+    std::string cause;
+    /// With kUndecidable only: which side cannot be decided.
+    UndecidableSide mapping_side{UndecidableSide::kNone};
+};
+
 struct ConsumeError {
     ConsumeFailure kind{ConsumeFailure::kStoreError};
     std::string message;
@@ -677,7 +683,8 @@ public:
         {"cover", "undecidable"}};
 
     /// Four-eyes P3: the resolver every "is this reviewer the same human" decision goes through
-    /// (approve, reject, the redemption re-check, and the dashboard through
+    /// (approve, reject, the redemption re-check of consume_ticket and
+    /// schedule_redemption_check, and the dashboard through
     /// `human_root_resolver`). Set ONCE during single-threaded startup; null restores the
     /// default, `RawNameHumanRootResolver` (each principal is only itself), which tests use.
     /// Production wires the `AccountPersonStore` (server.cpp). The resolver must outlive this
@@ -942,6 +949,17 @@ public:
     /// (the scheduler) holds the occurrence rather than treating an unreadable ticket as
     /// a dead one. Read-only; consumes nothing.
     [[nodiscard]] std::expected<bool, std::string> ticket_is_live(const std::string& id) const;
+
+    /// The redemption integrity check of `consume_ticket` for a redeemer that does not consume:
+    /// ScheduleRunner::fire_with_approval, which settles a schedule ticket itself. Applies the
+    /// same `approval_integrity_fault` rule to `a`, an approved row the caller has read, on the
+    /// resolver's pooled read; the caller must hold no pool lease (see `covers_continuation`).
+    /// An error means nothing was decided (the store is not open, the person mapping could not be
+    /// read, or the request digest could not be computed): the caller holds and asks again. A
+    /// person-mapping refusal is counted under op="redeem". Read-only; it does not judge
+    /// liveness, status, consumption, origin or target, which stay with the caller.
+    [[nodiscard]] std::expected<RedemptionVerdict, StoreReadError>
+    schedule_redemption_check(const Approval& a) const;
 
     /// Does the already-SPENT ticket `id` still cover a continuation call (`approval_continuation.hpp`)
     /// by `principal` on the `expected_origin` surface, for exactly `definition_id` and

@@ -9,6 +9,7 @@
 #include "execution_tracker.hpp"
 #include "instruction_store.hpp"
 #include "on_behalf_guard.hpp" // onbehalf::sanitize_for_log
+#include "refusal_log_throttle.hpp"
 #include "schedule_arming_params.hpp" // decode_arming_parameters
 #include "schedule_engine.hpp"
 #include "schedule_params_parsers.hpp"
@@ -344,6 +345,8 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
     // is not new information (step 2 below already suppresses the
     // resubmission that would otherwise duplicate-ask).
     std::string mismatch_audit_detail;
+    // Same one-shot shape for a ticket the redemption integrity check refused.
+    std::string refused_audit_detail;
 
     // The approved tickets of THIS schedule this tick OBSERVED unsettled, whatever happens to
     // them below (matched, mismatch-skipped, expired-unswept, outbox-spent). The retire is
@@ -396,7 +399,8 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
         // LIFETIME (#6061, governance SG-2): an approved ticket is a live one-time
         // capability and dies at the same moment consume_ticket() would refuse it. This
         // path never calls consume_ticket (it settles the ticket itself, below), so
-        // without this check an approved ticket older than the TTL still
+        // consume_ticket's checks it needs are made here (its integrity check after the
+        // target match). Without this check an approved ticket older than the TTL still
         // fired unattended as the schedule's creator, fleet-wide. Same predicate, same
         // (database) clock: ApprovalManager::ticket_is_live. An expired ticket falls
         // through to step 4 and a fresh ask is raised. A store failure INSIDE this call
@@ -431,6 +435,40 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
                     onbehalf::sanitize_for_log(a.target_action, 128) +
                     " current_target=" + onbehalf::sanitize_for_log(plugin, 128) + "." +
                     onbehalf::sanitize_for_log(action, 128);
+            }
+            continue;
+        }
+        // The integrity check consume_ticket makes (four-eyes P3): the person mapping can have
+        // changed since the approval, so the reviewer may no longer be a second person. A check
+        // that decided nothing HOLDS the occurrence, like an unreadable liveness.
+        const auto verdict = d_.approval_manager->schedule_redemption_check(a);
+        if (!verdict) {
+            spdlog::warn("schedule_runner: schedule '{}' (id={}) approval {} integrity could not "
+                         "be checked ({}); holding the occurrence",
+                         s.name, s.id, a.id, verdict.error().message);
+            return false;
+        }
+        if (verdict->refusal) {
+            const bool undecidable = *verdict->refusal == RedemptionRefusal::kUndecidable;
+            const std::string reason =
+                undecidable ? "undecidable"
+                : *verdict->refusal == RedemptionRefusal::kSamePerson ? "same_person"
+                                                                      : "integrity";
+            // The refused ticket stays approved until the occurrence is decided, so every tick
+            // meets it again while the fresh ask waits: one warn per ticket per minute.
+            static RefusalLogThrottle refused_throttle;
+            if (refused_throttle.should_warn(a.id))
+                spdlog::warn("schedule_runner: schedule '{}' (id={}) approval {} refused ({}: {}); "
+                             "not firing it",
+                             s.name, s.id, a.id, reason, verdict->cause);
+            else
+                spdlog::debug("schedule_runner: schedule '{}' (id={}) approval {} still refused ({})",
+                              s.name, s.id, a.id, reason);
+            if (refused_audit_detail.empty()) {
+                refused_audit_detail = "approval_person_mapping_refused approval_id=" + a.id +
+                                       " schedule_id=" + s.id + " reason=" + reason;
+                if (undecidable)
+                    refused_audit_detail += " cause=" + verdict->cause;
             }
             continue;
         }
@@ -522,6 +560,8 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
     //    is genuinely the one requesting fresh review for the mismatch.
     if (!mismatch_audit_detail.empty())
         audit(s, "instruction.schedule_fired", "denied", mismatch_audit_detail);
+    if (!refused_audit_detail.empty())
+        audit(s, "instruction.schedule_fired", "denied", refused_audit_detail);
     auto submitted = d_.approval_manager->submit(s.definition_id, s.created_by, s.scope_expression,
                                                  s.id, ApprovalOrigin::kSchedule, plugin, action);
     if (!submitted) {

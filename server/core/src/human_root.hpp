@@ -391,46 +391,6 @@ public:
     }
 };
 
-/// "Is `reviewer` the same human as `other`?" through `resolver`.
-[[nodiscard]] inline RootMatch same_human_root(const HumanRootResolver& resolver,
-                                               const std::string& reviewer,
-                                               const std::string& other) {
-    if (reviewer == other)
-        return RootMatch::kSame;
-    const std::string names[2] = {reviewer, other};
-    const auto roots = resolver.resolve(names);
-    if (roots.size() != 2)
-        return RootMatch::kUnknown;
-    return compare_human_roots(roots[0], roots[1]);
-}
-
-/// "Is `reviewer` one of `roots`?" through `resolver`, one read for all names: kSame when any
-/// root is the same human, else kUndecidable when any comparison can never be decided, else
-/// kUnknown when any comparison could not be read, else kDifferent (`fold_root_match`).
-[[nodiscard]] inline RootMatch match_any_human_root(const HumanRootResolver& resolver,
-                                                    const std::string& reviewer,
-                                                    const std::vector<std::string>& roots) {
-    if (roots.empty())
-        return RootMatch::kDifferent;
-    for (const auto& r : roots)
-        if (r == reviewer)
-            return RootMatch::kSame;
-    std::vector<std::string> names;
-    names.reserve(roots.size() + 1);
-    names.push_back(reviewer);
-    names.insert(names.end(), roots.begin(), roots.end());
-    const auto resolved = resolver.resolve(names);
-    if (resolved.size() != names.size())
-        return RootMatch::kUnknown;
-    RootMatch acc = RootMatch::kDifferent;
-    for (std::size_t i = 1; i < resolved.size(); ++i) {
-        acc = fold_root_match(acc, compare_human_roots(resolved[0], resolved[i]));
-        if (acc == RootMatch::kSame)
-            return acc;
-    }
-    return acc;
-}
-
 /// The names one review decision reads, in the order `match_review_roots` expects: the
 /// reviewer, the submitter, then every excluded root.
 [[nodiscard]] inline std::vector<std::string>

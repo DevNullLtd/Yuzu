@@ -54,6 +54,14 @@ HumanRoot person(std::string principal, std::string person_id) {
     return r;
 }
 
+// "Is `reviewer` the same human as `other`?", asked the way a review decision asks it: the
+// submitter half of match_review_roots over one read of the two names.
+RootMatch reviewer_vs(const HumanRootResolver& resolver, const std::string& reviewer,
+                      const std::string& other) {
+    const auto names = review_names(reviewer, other, {});
+    return match_review_roots(resolver.resolve(names), names.size()).submitter;
+}
+
 HumanRoot of_kind(std::string principal, HumanRootKind k) {
     HumanRoot r;
     r.principal = std::move(principal);
@@ -265,18 +273,25 @@ TEST_CASE("human_root: match_review_roots carries the undecidable answer and its
     m = match_review_roots({reviewer, other, excluded_bad, person("kim2", "pk")}, 4);
     CHECK(m.excluded == RootMatch::kSame);
     CHECK(m.side_cause == UnresolvedCause::kNone);
-
-    // match_any_human_root folds the same way.
-    CHECK(match_any_human_root(RawNameHumanRootResolver{}, "a", {"b"}) == RootMatch::kDifferent);
 }
 
 TEST_CASE("human_root: the raw-name resolver keeps the pre-P3 rule", "[account_person]") {
     RawNameHumanRootResolver raw;
-    CHECK(same_human_root(raw, "carol", "carol") == RootMatch::kSame);
-    CHECK(same_human_root(raw, "carol", "Carol") == RootMatch::kDifferent);
-    CHECK(match_any_human_root(raw, "carol", {"dave", "carol"}) == RootMatch::kSame);
-    CHECK(match_any_human_root(raw, "carol", {"dave"}) == RootMatch::kDifferent);
-    CHECK(match_any_human_root(raw, "carol", {}) == RootMatch::kDifferent);
+    CHECK(reviewer_vs(raw, "carol", "carol") == RootMatch::kSame);
+    CHECK(reviewer_vs(raw, "carol", "Carol") == RootMatch::kDifferent);
+    // The excluded-root half of the same decision: byte-for-byte membership.
+    const auto excluded = [&](const std::string& reviewer,
+                              const std::vector<std::string>& roots) {
+        const auto names = review_names(reviewer, "submitter", roots);
+        return match_review_roots(raw.resolve(names), names.size()).excluded;
+    };
+    CHECK(excluded("carol", {"dave", "carol"}) == RootMatch::kSame);
+    CHECK(excluded("oidc:dave", {"carol", "oidc:dave"}) == RootMatch::kSame);
+    CHECK(excluded("carol", {"dave"}) == RootMatch::kDifferent);
+    CHECK(excluded("Carol", {"carol"}) == RootMatch::kDifferent);
+    CHECK(excluded("carol ", {"carol"}) == RootMatch::kDifferent);
+    CHECK(excluded("", {"carol"}) == RootMatch::kDifferent);
+    CHECK(excluded("carol", {}) == RootMatch::kDifferent);
     const std::string names[] = {"engine:x", "alice"};
     const auto roots = raw.resolve(names);
     REQUIRE(roots.size() == 2);
@@ -544,9 +559,9 @@ TEST_CASE("account_person: a degraded read is unresolved, never unmapped",
     CHECK(roots[0].kind == HumanRootKind::kUnresolved);
     CHECK(roots[1].kind == HumanRootKind::kUnresolved);
     CHECK(roots[2].kind == HumanRootKind::kNoPerson);
-    CHECK(same_human_root(*fx.store, "alice", "bob") == RootMatch::kUnknown);
+    CHECK(reviewer_vs(*fx.store, "alice", "bob") == RootMatch::kUnknown);
     // The same name is still itself.
-    CHECK(same_human_root(*fx.store, "alice", "alice") == RootMatch::kSame);
+    CHECK(reviewer_vs(*fx.store, "alice", "alice") == RootMatch::kSame);
     CHECK_FALSE(fx.store->list(10).has_value());
     auto w = fx.store->set_person("bob", "p2", admin_template());
     REQUIRE_FALSE(w.has_value());
@@ -681,7 +696,7 @@ TEST_CASE("account_person: the list shows hand-set rows and links", "[account_pe
     CHECK(l->entries[1].root.principal == "oidc:https://idp#alice");
     CHECK(l->entries[2].root.principal == "oidc:https://idp#bob");
     CHECK(l->entries[2].root.source == PersonSource::kOidcLink);
-    CHECK(same_human_root(*fx.store, "alice", "oidc:https://idp#alice") == RootMatch::kSame);
+    CHECK(reviewer_vs(*fx.store, "alice", "oidc:https://idp#alice") == RootMatch::kSame);
     auto one = fx.store->list(1);
     REQUIRE(one.has_value());
     CHECK(one->truncated);
@@ -805,10 +820,10 @@ TEST_CASE("account_person: relink X to Y, which same-human pairs survive and whi
     SECTION("variant A: L hand-set to scim:X, O never hand-set: the split is RECORDED, not closed") {
         REQUIRE(fx.store->set_person("local-a", scim_person_id(x), admin_template()).has_value());
         REQUIRE(fx.scim.upsert_link("https://idp.example", "ch", x));
-        CHECK(same_human_root(*fx.store, "local-a", o) == RootMatch::kSame);
+        CHECK(reviewer_vs(*fx.store, "local-a", o) == RootMatch::kSame);
         REQUIRE(fx.scim.upsert_link("https://idp.example", "ch", y));
         // O's only person is now scim:Y and L's is scim:X: no shared id.
-        CHECK(same_human_root(*fx.store, "local-a", o) == RootMatch::kDifferent);
+        CHECK(reviewer_vs(*fx.store, "local-a", o) == RootMatch::kDifferent);
         // The change is in the history with both ids, so an operator can find the pair.
         CHECK(history_of(fx.pool, o) ==
               "insert:-" + std::string(">") + x + ";update:" + x + ">" + y);
@@ -817,27 +832,27 @@ TEST_CASE("account_person: relink X to Y, which same-human pairs survive and whi
         REQUIRE(fx.store->set_person("local-b", scim_person_id(x), admin_template()).has_value());
         REQUIRE(fx.store->set_person(o, scim_person_id(x), admin_template()).has_value());
         REQUIRE(fx.scim.upsert_link("https://idp.example", "ch", x));
-        CHECK(same_human_root(*fx.store, "local-b", o) == RootMatch::kSame);
+        CHECK(reviewer_vs(*fx.store, "local-b", o) == RootMatch::kSame);
         REQUIRE(fx.scim.upsert_link("https://idp.example", "ch", y));
         const auto root = fx.root(o);
         CHECK(root.person_id == scim_person_id(y));
         CHECK(root.hand_set_person_id == scim_person_id(x));
-        CHECK(same_human_root(*fx.store, "local-b", o) == RootMatch::kSame);
+        CHECK(reviewer_vs(*fx.store, "local-b", o) == RootMatch::kSame);
     }
     SECTION("variant C: both hand-set to one name, O then linked and relinked: CLOSED") {
         REQUIRE(fx.store->set_person("local-c", "alice", admin_template()).has_value());
         REQUIRE(fx.store->set_person(o, "alice", admin_template()).has_value());
         REQUIRE(fx.scim.upsert_link("https://idp.example", "ch", x));
-        CHECK(same_human_root(*fx.store, "local-c", o) == RootMatch::kSame);
+        CHECK(reviewer_vs(*fx.store, "local-c", o) == RootMatch::kSame);
         REQUIRE(fx.scim.upsert_link("https://idp.example", "ch", y));
-        CHECK(same_human_root(*fx.store, "local-c", o) == RootMatch::kSame);
+        CHECK(reviewer_vs(*fx.store, "local-c", o) == RootMatch::kSame);
     }
     SECTION("variant D: L hand-set to scim:Y, O hand-set to scim:X: relinking O to Y joins them") {
         REQUIRE(fx.store->set_person("local-d", scim_person_id(y), admin_template()).has_value());
         REQUIRE(fx.scim.upsert_link("https://idp.example", "ch", x));
-        CHECK(same_human_root(*fx.store, "local-d", o) == RootMatch::kDifferent);
+        CHECK(reviewer_vs(*fx.store, "local-d", o) == RootMatch::kDifferent);
         REQUIRE(fx.scim.upsert_link("https://idp.example", "ch", y));
-        CHECK(same_human_root(*fx.store, "local-d", o) == RootMatch::kSame);
+        CHECK(reviewer_vs(*fx.store, "local-d", o) == RootMatch::kSame);
     }
 }
 
@@ -973,9 +988,9 @@ TEST_CASE("account_person: an ambiguous name or an invalid name is permanent, a 
     const auto amb = fx.root("oidc:a#b#c");
     CHECK(amb.kind == HumanRootKind::kUnresolved);
     CHECK(amb.cause == UnresolvedCause::kAmbiguousLink);
-    CHECK(same_human_root(*fx.store, "kim", "oidc:a#b#c") == RootMatch::kUndecidable);
-    CHECK(same_human_root(*fx.store, "oidc:a#b#c", "kim") == RootMatch::kUndecidable);
-    CHECK(same_human_root(*fx.store, "oidc:a#b#c", "oidc:a#b#c") == RootMatch::kSame);
+    CHECK(reviewer_vs(*fx.store, "kim", "oidc:a#b#c") == RootMatch::kUndecidable);
+    CHECK(reviewer_vs(*fx.store, "oidc:a#b#c", "kim") == RootMatch::kUndecidable);
+    CHECK(reviewer_vs(*fx.store, "oidc:a#b#c", "oidc:a#b#c") == RootMatch::kSame);
 
     // A hand-set person on the ambiguous principal does not rescue it.
     REQUIRE(fx.store->set_person("oidc:a#b#c", "p", admin_template()).has_value());
@@ -1005,8 +1020,8 @@ TEST_CASE("account_person: an ambiguous name or an invalid name is permanent, a 
     CHECK(roots[1].cause == UnresolvedCause::kReadFailed);
     CHECK(roots[2].cause == UnresolvedCause::kNameInvalid);
     CHECK(roots[3].cause == UnresolvedCause::kTooManySplits);
-    CHECK(same_human_root(*fx.store, "kim", "oidc:a#b#c") == RootMatch::kUnknown);
-    CHECK(same_human_root(*fx.store, "kim", huge) == RootMatch::kUndecidable);
+    CHECK(reviewer_vs(*fx.store, "kim", "oidc:a#b#c") == RootMatch::kUnknown);
+    CHECK(reviewer_vs(*fx.store, "kim", huge) == RootMatch::kUndecidable);
 }
 
 // ── Four-eyes P3 fix round 2 ────────────────────────────────────────────────

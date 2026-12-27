@@ -745,3 +745,49 @@ TEST_CASE("human root routes: the continuation cover runs on a size-1 pool",
     REQUIRE(r.has_value());
     CHECK(*r);
 }
+
+TEST_CASE("human root: schedule_redemption_check answers sound, same person, undecidable and "
+          "unreadable",
+          "[server][approval_manager][pg][account_person]") {
+    Fx fx;
+    yuzu::MetricsRegistry metrics;
+    fx.mgr->set_metrics(&metrics);
+    const auto approved = [&](const std::string& submitter) {
+        const auto id = fx.submit(submitter);
+        REQUIRE(fx.decide("approve", id, session_of("mia", "local"))->status == 200);
+        const auto row = fx.mgr->get(id);
+        REQUIRE(row.has_value());
+        return *row;
+    };
+    const auto plain = approved("leo");
+    const auto ambiguous = approved(kAmbiguousPrincipal);
+
+    auto sound = fx.mgr->schedule_redemption_check(plain);
+    REQUIRE(sound.has_value());
+    CHECK_FALSE(sound->refusal.has_value());
+
+    make_ambiguous(fx);
+    auto undecidable = fx.mgr->schedule_redemption_check(ambiguous);
+    REQUIRE(undecidable.has_value());
+    REQUIRE(undecidable->refusal == RedemptionRefusal::kUndecidable);
+    CHECK(undecidable->cause == "ambiguous_link");
+    CHECK(undecidable->mapping_side == UndecidableSide::kSubmitter);
+    CHECK(refused(metrics, "redeem", "undecidable") == 1.0);
+
+    fx.map("leo", "p-one");
+    fx.map("mia", "p-one");
+    auto same = fx.mgr->schedule_redemption_check(plain);
+    REQUIRE(same.has_value());
+    CHECK(same->refusal == RedemptionRefusal::kSamePerson);
+
+    Approval unreviewed = plain;
+    unreviewed.reviewed_by.clear();
+    auto integrity = fx.mgr->schedule_redemption_check(unreviewed);
+    REQUIRE(integrity.has_value());
+    CHECK(integrity->refusal == RedemptionRefusal::kIntegrity);
+
+    exec(fx.mgr.pool(), "ALTER TABLE account_person_store.principal_version RENAME TO pv_gone");
+    CHECK_FALSE(fx.mgr->schedule_redemption_check(plain).has_value());
+    CHECK(refused(metrics, "redeem", "unreadable") == 1.0);
+    exec(fx.mgr.pool(), "ALTER TABLE account_person_store.pv_gone RENAME TO principal_version");
+}

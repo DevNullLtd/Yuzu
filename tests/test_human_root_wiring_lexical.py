@@ -20,6 +20,8 @@ Required statements (each is one requirement id below):
   * redemption        the redemption re-check calls approval_integrity_fault with the resolver
                       and the held connection;
   * no-raw-compare    approval_manager.cpp defines no raw-name same_human_root;
+  * schedule-recheck  the schedule runner asks schedule_redemption_check before it fires an
+                      approved ticket;
   * stop-reset-order  stop() resets the store AFTER approval_manager_ (the borrower of its resolver
                       pointer) and BEFORE audit_store_ and pg_pool_ (which it borrows);
   * cover-resolver    covers_continuation decides its same-human question through review_roots over
@@ -55,6 +57,7 @@ SRC = os.path.join("server", "core", "src")
 SERVER = os.path.join(SRC, "server.cpp")
 MANAGER = os.path.join(SRC, "approval_manager.cpp")
 PAGE = os.path.join(SRC, "approvals_fragment_routes.cpp")
+RUNNER = os.path.join(SRC, "schedule_runner.cpp")
 TAG = "test_human_root_wiring_lexical"
 
 BUILD = "account_person_store_=std::make_unique<AccountPersonStore>(*pg_pool_,audit_store_.get());"
@@ -72,6 +75,7 @@ AUDIT_RESET = "audit_store_.reset();"
 POOL_RESET = "pg_pool_.reset();"
 COVER = "review_roots(*human_root_resolver_,nullptr,reviewer,principal,std::vector<std::string>{});"
 RAW_DEF = re.compile(r"boolsame_human_root\(")
+SCHED = "constautoverdict=d_.approval_manager->schedule_redemption_check(a);"
 PAGE_ROOTS = "ViewerRoots viewer_roots(deps.approval_manager->human_root_resolver(),".replace(" ", "")
 PAGE_RAW = re.compile(r"\.submitted_by(==|!=)session->username")
 PRESEED = ("for(constauto&pair:ApprovalManager::kPersonMappingRefusals)"
@@ -87,6 +91,7 @@ def squash(text: str) -> str:
 
 def check(files: dict[str, str]) -> list[str]:
     server, manager, page = files[SERVER], files[MANAGER], files[PAGE]
+    runner = files[RUNNER]
     failures: list[str] = []
     at_build = server.find(BUILD)
     if at_build < 0:
@@ -119,6 +124,8 @@ def check(files: dict[str, str]) -> list[str]:
         failures.append("cover-resolver")
     if RAW_DEF.search(manager):
         failures.append("no-raw-compare")
+    if SCHED not in runner:
+        failures.append("schedule-recheck")
     if PAGE_ROOTS not in page:
         failures.append("page-roots")
     if PAGE_RAW.search(page):
@@ -144,6 +151,7 @@ MUTATIONS = {
     "no-raw-compare": (MANAGER, "namespace{", "namespace{boolsame_human_root(int);"),
     "stop-reset-order": (SERVER, STORE_RESET, "noop();"),
     "cover-resolver": (MANAGER, COVER, "review_roots(raw,nullptr,reviewer,principal,{});"),
+    "schedule-recheck": (RUNNER, SCHED, "constautoverdict=noop(a);"),
     "page-roots": (PAGE, PAGE_ROOTS, "ViewerRootsviewer_roots(raw,"),
     "page-no-raw": (PAGE, "namespace{", "namespace{boolf(){returna.submitted_by==session->username;}"),
     "refusal-preseed": (SERVER, "ApprovalManager::kPersonMappingRefusals)",
@@ -163,7 +171,7 @@ def mutate(files: dict[str, str], rid: str) -> dict[str, str]:
 
 def main() -> int:
     files = {}
-    for path in (SERVER, MANAGER, PAGE):
+    for path in (SERVER, MANAGER, PAGE, RUNNER):
         with open(os.path.join(REPO_ROOT, path), encoding="utf-8") as f:
             files[path] = squash(f.read())
     failures = check(files)

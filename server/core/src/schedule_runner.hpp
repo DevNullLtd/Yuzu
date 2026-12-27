@@ -44,6 +44,9 @@
 ///     (Deps::outbox_occurrences_fn): a ticket with a row for a DIFFERENT
 ///     occurrence was spent, whatever consumed_at says. No clock comparison
 ///     is involved (#6096),
+///   * does not fire an approved ticket that fails the redemption integrity check
+///     (ApprovalManager::schedule_redemption_check, e.g. the reviewer is now mapped to the
+///     submitter's person): it asks again; a check that cannot be made holds the occurrence,
 ///   * skips the occurrence and advances when the ticket is REJECTED —
 ///     the next occurrence submits a fresh ticket.
 ///
