@@ -884,6 +884,21 @@ int do_list_networks(yuzu::CommandContext& ctx) {
 
 // ── connected action ──────────────────────────────────────────────────────
 
+/// A connected row with no channel cannot answer a question about the channel, so the answer is
+/// partial. A runner failure forwarded after this call replaces the status with its own cause.
+void declare_channel_unavailable(yuzu::CommandContext& ctx) {
+    ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                          "wifi:channel_unavailable");
+}
+
+#if defined(__linux__)
+void write_connected_row(yuzu::CommandContext& ctx, const yuzu::wifi::WifiConnectedRow& row) {
+    if (row.channel == "-")
+        declare_channel_unavailable(ctx);
+    ctx.write_output(yuzu::wifi::format_connected_row(row));
+}
+#endif
+
 int do_connected(yuzu::CommandContext& ctx) {
 #if defined(__linux__)
     const WifiActionClock clock; // aggregate ladder bound; see kWifiActionBudget
@@ -909,7 +924,7 @@ int do_connected(yuzu::CommandContext& ctx) {
     // host's association, so fall through rather than assert "Not connected".
     if (auto nm = query_nm_connected(); nm.reachable && nm.saw_wifi_device) {
         if (nm.row) {
-            ctx.write_output(yuzu::wifi::format_connected_row(*nm.row));
+            write_connected_row(ctx, *nm.row);
         } else {
             ctx.write_output(yuzu::wifi::format_connected_status("none", "Not connected"));
         }
@@ -942,8 +957,8 @@ int do_connected(yuzu::CommandContext& ctx) {
                       ? yuzu::wifi::parse_nmcli_wifi_list_active(nmcli_res.output)
                       : std::nullopt;
     if (parsed) {
+        write_connected_row(ctx, *parsed);
         yuzu::agent::forward_runner_failure(ctx, nmcli_res.res); // carries line_limit PARTIAL
-        ctx.write_output(yuzu::wifi::format_connected_row(*parsed));
         return 0;
     }
 
@@ -959,13 +974,13 @@ int do_connected(yuzu::CommandContext& ctx) {
                         : std::string{};
     auto essid = yuzu::wifi::parse_iwconfig_essid_blob(filtered);
     if (essid) {
-        yuzu::agent::forward_runner_failure(ctx, iwconfig_res.res);
         // iwconfig reports neither a signal figure nor a channel number in the parsed blob.
         yuzu::wifi::WifiConnectedRow row;
         row.ssid = *essid;
         row.signal = "0";
         row.security = "unknown";
-        ctx.write_output(yuzu::wifi::format_connected_row(row));
+        write_connected_row(ctx, row);
+        yuzu::agent::forward_runner_failure(ctx, iwconfig_res.res);
         return 0;
     }
 
@@ -1007,6 +1022,8 @@ int do_connected(yuzu::CommandContext& ctx) {
     // interface, so format_connected_record is the single output path.
     yuzu::wifi::WifiConnection conn;
     yuzu::wifi::corewlan_current_connection(conn);
+    if (conn.associated && conn.channel == 0)
+        declare_channel_unavailable(ctx);
     ctx.write_output(yuzu::wifi::format_connected_record(conn));
 #endif
     return 0;

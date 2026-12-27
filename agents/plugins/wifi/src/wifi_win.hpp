@@ -177,10 +177,12 @@ inline Answer list_networks_answer(const yuzu::agent::win::WlanRead& read) {
 
 /// `connected` rows from one bounded read: one seven-cell record per connected interface, or one
 /// status row (`none` or `unknown`) at the same width. The channel is `-` when its own query
-/// failed or the driver reported 0; the noise is always `-` (the WLAN service reports none).
+/// failed or the driver reported 0, and such a row makes the answer partial; the noise is always `-`
+/// (the WLAN service reports none).
 ///
 /// A failed read is never a disconnected station. One status per answer, by fixed precedence:
-/// open failure, enumeration failure, a connected interface whose query failed, the interface cap.
+/// open failure, enumeration failure, a connected interface whose query failed, the interface cap,
+/// a row with no channel.
 /// A cut interface list with no connected interface found is `unknown`, never `Not connected`.
 /// Return code 0 throughout: the status carries the failure.
 inline Answer connected_answer(const yuzu::agent::win::WlanRead& read) {
@@ -206,6 +208,7 @@ inline Answer connected_answer(const yuzu::agent::win::WlanRead& read) {
         return out;
     }
     bool query_failed = false;
+    bool channel_unread = false;
     for (const auto& wi : read.interfaces) {
         if (wi.state != kStateConnected)
             continue;
@@ -222,6 +225,7 @@ inline Answer connected_answer(const yuzu::agent::win::WlanRead& read) {
                                 c.bssid[2], c.bssid[3], c.bssid[4], c.bssid[5]);
         row.connection = wi.description;
         row.channel = c.channel_error == 0 ? channel_cell(std::to_string(c.channel)) : "-";
+        channel_unread = channel_unread || row.channel == "-";
         out.rows.push_back(format_connected_row(row));
     }
     const bool found = !out.rows.empty();
@@ -234,6 +238,8 @@ inline Answer connected_answer(const yuzu::agent::win::WlanRead& read) {
         if (!found)
             out.rows.push_back(unknown("more wireless interfaces than the read keeps"));
         out.status = detail::constrained("wifi:wlan_interface_cap");
+    } else if (channel_unread) {
+        out.status = detail::constrained("wifi:channel_unavailable");
     } else if (!found) {
         out.rows.push_back(read.interfaces.empty()
                                ? format_connected_status("none", "No wireless interface")

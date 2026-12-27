@@ -237,7 +237,7 @@ TEST_CASE("an SSID holding a NUL or a non-UTF-8 byte is written whole, as hex, i
 
 // ── connected_answer ────────────────────────────────────────────────────
 
-TEST_CASE("connected_answer: channel 36 with signal 80 fills cell 6; channel_error gives `-`",
+TEST_CASE("connected_answer: channel 36 with signal 80 fills cell 6; an unread channel is `-` and partial",
           "[wifi][win]") {
     auto r = completed();
     r.interfaces.push_back(connected_iface("Intel AX200", "home", 80, 36));
@@ -252,13 +252,17 @@ TEST_CASE("connected_answer: channel 36 with signal 80 fills cell 6; channel_err
     failed.interfaces.push_back(connected_iface("Intel AX200", "home", 80, 36, 50));
     const auto f = connected_answer(failed);
     CHECK(f.rows == Rows{"connected|home|80|WPA2-PSK|AA:BB:CC:0D:0E:0F|Intel AX200|-|-"});
-    CHECK_FALSE(f.status.has_value());
+    REQUIRE(f.status.has_value());
+    CHECK(f.status->status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(f.status->provenance == "wifi:channel_unavailable");
 
     // A zero channel is no observation.
     auto zero = completed();
     zero.interfaces.push_back(connected_iface("Intel AX200", "home", 80, 0));
-    CHECK(connected_answer(zero).rows ==
-          Rows{"connected|home|80|WPA2-PSK|AA:BB:CC:0D:0E:0F|Intel AX200|-|-"});
+    const auto z = connected_answer(zero);
+    CHECK(z.rows == Rows{"connected|home|80|WPA2-PSK|AA:BB:CC:0D:0E:0F|Intel AX200|-|-"});
+    REQUIRE(z.status.has_value());
+    CHECK(z.status->provenance == "wifi:channel_unavailable");
 }
 
 TEST_CASE("connected_answer: zero interfaces gives the No wireless interface row; a disconnected "
