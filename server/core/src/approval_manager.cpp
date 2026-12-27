@@ -1,6 +1,7 @@
 #include "approval_manager.hpp"
 
 #include "approval_continuation.hpp"
+#include "leader_elector.hpp" // LeaderElector::epoch_fence_sql (the fenced schedule retire)
 #include "pg/pg_array.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_migration_runner.hpp"
@@ -2305,6 +2306,22 @@ std::expected<int, std::string>
 ApprovalManager::retire_schedule_tickets(const std::string& schedule_id,
                                          const std::string& occurrence_id,
                                          const std::vector<std::string>& ids) {
+    return retire_schedule_core(schedule_id, occurrence_id, ids, nullptr);
+}
+
+std::expected<int, std::string>
+ApprovalManager::retire_schedule_tickets_fenced(const std::string& schedule_id,
+                                                const std::string& occurrence_id,
+                                                const std::vector<std::string>& ids,
+                                                const ScheduleRetireFence& fence) {
+    return retire_schedule_core(schedule_id, occurrence_id, ids, &fence);
+}
+
+std::expected<int, std::string>
+ApprovalManager::retire_schedule_core(const std::string& schedule_id,
+                                      const std::string& occurrence_id,
+                                      const std::vector<std::string>& ids,
+                                      const ScheduleRetireFence* fence) {
     if (!open_)
         return std::unexpected("database not open");
     // consumed_by is the evidence chain (submitted_by -> reviewed_by -> consumed_by), so it
@@ -2330,15 +2347,43 @@ ApprovalManager::retire_schedule_tickets(const std::string& schedule_id,
     const std::string retire_sql =
         std::string("UPDATE approval_manager.approvals SET consumed_at = ") + kDbNowEpochSql +
         ", consumed_by = 'schedule:' || $2::text WHERE schedule_id = $1 AND consumed_at = 0 "
-        "AND status IN ('approved','rejected') AND id = ANY($3::text[]) RETURNING 1";
-    pg::PgResult res = pg::exec_params(lease.get(), retire_sql.c_str(),
+        "AND status IN ('approved','rejected') AND id = ANY($3::text[])";
+    if (fence == nullptr) {
+        const std::string unfenced_sql = retire_sql + " RETURNING 1";
+        pg::PgResult res = pg::exec_params(
+            lease.get(), unfenced_sql.c_str(),
+            std::vector<std::string>{schedule_id, occurrence_id, array});
+        if (res.status() != PGRES_TUPLES_OK) {
+            spdlog::error(
+                "ApprovalManager::retire_schedule_tickets: update failed for schedule={}: {}",
+                schedule_id, PQresultErrorMessage(res.get()));
+            return std::unexpected("approval store temporarily unavailable (retire failed)");
+        }
+        return PQntuples(res.get());
+    }
+
+    // Fenced: ONE autocommit statement (the fence's isolation contract, leader_elector.hpp),
+    // so the epoch is read under the same snapshot as the write. The fence is evaluated once
+    // (the MATERIALIZED CTE) and returned beside the count, so a stale epoch is told apart from
+    // "another caller settled it first". A NULL fence (no leader row) counts as stale.
+    // epoch_fence_sql renders a validated lock name and an integer as literals (an invalid
+    // name renders (1=0), fenced closed).
+    const std::string fence_sql = LeaderElector::epoch_fence_sql(fence->lock_name, fence->epoch);
+    const std::string fenced_sql = "WITH fence AS MATERIALIZED (SELECT COALESCE(" + fence_sql +
+                                   ", false) AS ok), upd AS (" + retire_sql +
+                                   " AND (SELECT ok FROM fence) RETURNING 1) "
+                                   "SELECT (SELECT ok FROM fence), (SELECT count(*) FROM upd)";
+    pg::PgResult res = pg::exec_params(lease.get(), fenced_sql.c_str(),
                                        std::vector<std::string>{schedule_id, occurrence_id, array});
-    if (res.status() != PGRES_TUPLES_OK) {
-        spdlog::error("ApprovalManager::retire_schedule_tickets: update failed for schedule={}: {}",
-                      schedule_id, PQresultErrorMessage(res.get()));
+    if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1) {
+        spdlog::error(
+            "ApprovalManager::retire_schedule_tickets_fenced: update failed for schedule={}: {}",
+            schedule_id, PQresultErrorMessage(res.get()));
         return std::unexpected("approval store temporarily unavailable (retire failed)");
     }
-    return PQntuples(res.get());
+    if (std::string_view(PQgetvalue(res.get(), 0, 0)) != "t")
+        return std::unexpected("fenced out: leadership moved (retire not applied)");
+    return std::atoi(PQgetvalue(res.get(), 0, 1));
 }
 
 } // namespace yuzu::server

@@ -2,6 +2,7 @@
 
 #include "command_outbox_store.hpp" // WS-3 3.3: OutboxEnqueueRequest / OutboxEnqueueOutcome
 #include "four_eyes_automation.hpp" // four-eyes P2: FourEyesRefusalFn
+#include "schedule_retire_fence.hpp" // leader_fence_fn: the fenced person-mapping refusal retire
 
 /// @file schedule_runner.hpp
 /// Drives the recurring-instruction schedules that were previously dead.
@@ -129,6 +130,13 @@ public:
     /// but whose schedule did not advance)? Same error and fail-closed contract.
     using OutboxExistsFn = std::function<std::expected<bool, std::string>(const std::string&)>;
 
+    /// The leader term this replica holds now: the lock name and the current epoch, or nullopt
+    /// when it is not the leader. Read for the person-mapping refusal retire only, which is
+    /// epoch-fenced like the outbox claim (ApprovalManager::retire_schedule_tickets_fenced), so a
+    /// stale ex-leader cannot retire as refused a ticket the new leader is queuing. REQUIRED for
+    /// that path: unset, nullopt or a throw holds the occurrence (fail closed) for the leader.
+    using LeaderFenceFn = std::function<std::optional<ScheduleRetireFence>()>;
+
     struct Deps {
         ScheduleEngine* schedule_engine{nullptr};       // required
         InstructionStore* instruction_store{nullptr};   // required
@@ -140,6 +148,7 @@ public:
         ArmingCheckFn arming_check;                      // fail-closed when unset — see above
         OutboxOccurrencesFn outbox_occurrences_fn;       // #6096 ledger; fail-closed when unset
         OutboxExistsFn outbox_exists_fn;                 // #6096 ledger; fail-closed when unset
+        LeaderFenceFn leader_fence_fn;                   // refusal retire fence; fail-closed when unset
         // Four-eyes P2: the refusal a fire of plugin.action meets while four-eyes is enforcing
         // (four_eyes_automation.hpp). Unset = never asked; the chokepoint still refuses at send.
         yuzu::server::FourEyesRefusalFn four_eyes_refusal;
@@ -217,10 +226,11 @@ private:
     // marks tickets the outbox ledger showed were used by an earlier occurrence,
     // "person-mapping-refused:<key>" a ticket retired without a run).
     // `retired_out`, when given, receives how many tickets THIS call retired (0 when another
-    // caller got there first); it is written only on success.
+    // caller got there first); it is written only on success. `fenced` epoch-fences the retire
+    // through Deps::leader_fence_fn (the person-mapping refusal); a stale epoch holds.
     bool settle_tickets(const InstructionSchedule& s, const std::vector<std::string>& observed,
                         const std::string& decided_by, const std::string& key,
-                        int* retired_out = nullptr);
+                        int* retired_out = nullptr, bool fenced = false);
     std::expected<std::vector<std::string>, std::string>
     outbox_occurrences_for(const std::string& approval_id);
     std::expected<bool, std::string> outbox_has_occurrence(const std::string& key);

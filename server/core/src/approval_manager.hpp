@@ -29,6 +29,7 @@
 
 #include "approval_request_limits.hpp" // kMaxRequestJsonBytes
 #include "human_root.hpp"              // four-eyes P3: HumanRootResolver
+#include "schedule_retire_fence.hpp"   // retire_schedule_tickets_fenced
 
 #include <cstddef>
 #include <cstdint>
@@ -1027,19 +1028,32 @@ public:
     /// person-mapping refusal site (one approved ticket the person check refused, before any
     /// enqueue) have no outbox row, and both only retire (the deny direction).
     ///
-    /// Deliberately NOT epoch-fenced. The only fenced write is the outbox INSERT
-    /// (`ScheduleRunner::tick` is FencedLeaderOnly). On the enqueue paths the retire only runs
-    /// after the outbox row exists (Enqueued or AlreadyEnqueued, whoever wrote it). On the
+    /// Deliberately NOT epoch-fenced, except the person-mapping refusal site (an APPROVED
+    /// ticket the current leader may be queuing), which uses retire_schedule_tickets_fenced
+    /// below. Otherwise the only fenced write is the outbox INSERT (`ScheduleRunner::tick` is
+    /// FencedLeaderOnly). On the enqueue paths the retire only runs after the outbox row exists (Enqueued or AlreadyEnqueued, whoever wrote it). On the
     /// rejected-skip path there is no outbox row; the retire is an observed-ids-only CAS from
     /// unsettled, so a stale leader can only settle tickets it saw (the deny direction).
     /// Fencing it would only turn a harmless late settle into an extra held tick.
     ///
     /// A store failure is an error, not 0: the runner then holds the occurrence and retries,
     /// which is safe because the enqueue is idempotent. `consume_ticket` still refuses
-    /// kSchedule origins; this is the only path that settles a scheduled ticket.
+    /// kSchedule origins; these two methods are the only paths that settle a scheduled ticket.
     [[nodiscard]] std::expected<int, std::string>
     retire_schedule_tickets(const std::string& schedule_id, const std::string& occurrence_id,
                             const std::vector<std::string>& ids);
+
+    /// The same retire, epoch-fenced: the UPDATE carries the leader-epoch predicate, so it
+    /// settles nothing unless `fence.epoch` is the current epoch of `fence.lock_name`. Used
+    /// for the person-mapping refusal only (the one retire that runs before any outbox row
+    /// exists and records a refusal): a stale ex-leader can then no longer retire, as refused,
+    /// a ticket the new leader is queuing. A stale epoch (or no leader row) is an error, never
+    /// 0, so the caller holds the occurrence for the current leader.
+    [[nodiscard]] std::expected<int, std::string>
+    retire_schedule_tickets_fenced(const std::string& schedule_id,
+                                   const std::string& occurrence_id,
+                                   const std::vector<std::string>& ids,
+                                   const ScheduleRetireFence& fence);
 
     /// ORIGIN-DECLARED consume with a pre-consume recheck (#2443, #6062). A ticket can sit
     /// approved-but-unconsumed for up to the 7-day TTL, so the state its effect
@@ -1123,6 +1137,12 @@ public:
                                                      const ConsumePrecondition& precondition);
 
 private:
+    /// The ONE retire body behind both public retire methods; `fence` null = unfenced.
+    std::expected<int, std::string> retire_schedule_core(const std::string& schedule_id,
+                                                         const std::string& occurrence_id,
+                                                         const std::vector<std::string>& ids,
+                                                         const ScheduleRetireFence* fence);
+
     /// The ONE consume body behind both public overloads. `held` is the caller's
     /// transaction connection, or nullptr for the pooled path (own bounded leases,
     /// exactly the pre-#6062 behaviour).

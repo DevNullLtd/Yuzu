@@ -22106,6 +22106,17 @@ private:
                     return std::unexpected("command outbox not available");
                 return command_outbox_store_->occurrence_exists(occurrence_id);
             },
+            // The person-mapping refusal retire is epoch-fenced on the same lock and epoch as
+            // the enqueue_fn claim above; nullopt (no elector, or not the leader) holds it.
+            .leader_fence_fn = [this]() -> std::optional<yuzu::server::ScheduleRetireFence> {
+                if (!leader_elector_)
+                    return std::nullopt;
+                const auto epoch = leader_elector_->epoch();
+                if (!epoch)
+                    return std::nullopt;
+                return yuzu::server::ScheduleRetireFence{
+                    .lock_name = yuzu::server::kServerBackgroundLeaderLock, .epoch = *epoch};
+            },
             .four_eyes_refusal = four_eyes_refusal_fn(),
             // #3495: lets a shutdown request stop tick() from firing further
             // due schedules once stop_requested_ flips — same field and

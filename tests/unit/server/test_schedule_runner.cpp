@@ -20,6 +20,7 @@
 #include "audit_store.hpp"
 #include "execution_tracker.hpp"
 #include "instruction_store.hpp"
+#include "leader_elector.hpp"
 #include "schedule_engine.hpp"
 #include "schedule_params_parsers.hpp"
 #include "schedule_arming_check.hpp"
@@ -39,9 +40,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <expected>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -87,7 +90,17 @@ yuzu::test::PgTestTemplate schedrunner_instr_tpl{
         ExecutionTracker tracker{pool};
         if (!tracker.is_open())
             throw std::runtime_error("schedrunner execution tracker template: store failed to migrate");
+        // The person-mapping refusal retire is epoch-fenced, and the fence reads
+        // leader_elector.leader_state: migrate that schema too (no leadership is taken here;
+        // each Harness seeds its own leader row).
+        yuzu::server::LeaderElector le{
+            yuzu::server::LeaderElector::Config{.dsn = dsn, .holder_id = "template"}};
+        if (!le.is_open())
+            throw std::runtime_error("schedrunner leader elector template: failed to migrate");
     }};
+
+// The leader epoch every Harness seeds into leader_state and hands the runner's fence seam.
+constexpr std::int64_t kHarnessLeaderEpoch = 7;
 
 // A trivial first-declared Harness member whose sole purpose is running the
 // YUZU_REQUIRE_PG_DB_TPL skip-check BEFORE the non-movable PostgresTestDb/
@@ -157,6 +170,9 @@ struct Harness {
     std::function<void()> on_enqueue_hook;
     // Four-eyes P2: the refusal the runner's seam answers; unset = not refused.
     yuzu::server::FourEyesRefusalFn four_eyes_hook;
+    // The epoch the runner's leader fence seam answers (nullopt = not the leader). The seeded
+    // leader_state row holds kHarnessLeaderEpoch, so any other value is a stale ex-leader.
+    std::optional<std::int64_t> leader_epoch{kHarnessLeaderEpoch};
 
     ScheduleRunner runner;
 
@@ -220,6 +236,13 @@ struct Harness {
                       return std::unexpected("ledger unavailable");
                   return outbox_rows.contains(occurrence_id);
               },
+              .leader_fence_fn = [this]() -> std::optional<yuzu::server::ScheduleRetireFence> {
+                  if (!leader_epoch)
+                      return std::nullopt;
+                  return yuzu::server::ScheduleRetireFence{
+                      .lock_name = yuzu::server::kServerBackgroundLeaderLock,
+                      .epoch = *leader_epoch};
+              },
               .four_eyes_refusal = [this](const std::string& plugin, const std::string& action)
                   -> std::optional<yuzu::server::detail::DispatchDenialReason> {
                   return four_eyes_hook ? four_eyes_hook(plugin, action) : std::nullopt;
@@ -238,6 +261,10 @@ struct Harness {
         REQUIRE(instr_db.available());
         tracker.create_tables();
         approvals.create_tables();
+        exec_sql(std::string("INSERT INTO leader_elector.leader_state (lock_key, "
+                             "current_leader_epoch, holder_id) VALUES ('") +
+                 yuzu::server::kServerBackgroundLeaderLock + "', " +
+                 std::to_string(kHarnessLeaderEpoch) + ", 'harness')");
 
         InstructionDefinition d;
         d.id = "test.def";
@@ -2785,8 +2812,9 @@ TEST_CASE("ScheduleRunner: a refused ticket another runner queued meanwhile writ
     REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
     m.map("admin", "p-one");
     m.map("boss", "p-one");
-    // Stands in for the other runner: the occurrence is queued under this ticket after this
-    // tick's first ledger read, i.e. the read made after the refusal retire sees it.
+    // Stands in for a queue inside the fence's isolation window (leader_elector.hpp): the
+    // occurrence is queued under this ticket after this tick's first ledger read, i.e. the
+    // read made after the refusal retire sees it.
     h.on_ledger_read = [&](const std::string& approval_id) {
         if (approval_id == p1 && h.approvals.get(p1)->consumed_at != 0)
             h.outbox_rows[id + ":1"] = p1;
@@ -2800,6 +2828,109 @@ TEST_CASE("ScheduleRunner: a refused ticket another runner queued meanwhile writ
     h.runner.tick(); // the queued occurrence is settled as ran; nothing is recorded
     CHECK(denied_details(runner_audit).empty());
     CHECK(h.enqueues.empty());
+}
+
+TEST_CASE("ScheduleRunner: a stale leader's refusal retire is fenced out, so the ticket the new "
+          "leader queues is not recorded as refused",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    const auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    // The stale runner's view: the mapping refuses the ticket, but its cached epoch is old.
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+    h.leader_epoch = kHarnessLeaderEpoch - 1;
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    const auto held = h.approvals.get(p1);
+    REQUIRE(held.has_value());
+    CHECK(held->status == "approved");
+    CHECK(held->consumed_at == 0); // the fenced retire applied nothing
+    CHECK(denied_details(runner_audit).empty());
+    CHECK(h.approvals.query({.status = "pending"}).empty()); // no fresh ask either: it held
+    CHECK(h.get(id).next_execution_at == 1);
+
+    // Not the leader at all: the same hold.
+    h.leader_epoch = std::nullopt;
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.approvals.get(p1)->consumed_at == 0);
+    CHECK(denied_details(runner_audit).empty());
+
+    // The current leader, whose check passes (the mapping changed again), queues and runs it.
+    h.leader_epoch = kHarnessLeaderEpoch;
+    m.map("boss", "p-two");
+    h.runner.tick();
+    REQUIRE(h.enqueues.size() == 1);
+    CHECK(h.enqueues[0].approval_id == p1);
+    const auto ran = h.approvals.get(p1);
+    REQUIRE(ran.has_value());
+    CHECK(ran->consumed_at != 0);
+    CHECK_FALSE(ran->consumed_by.starts_with("schedule:person-mapping-refused:"));
+    CHECK(denied_details(runner_audit).empty());
+}
+
+TEST_CASE("ApprovalManager::retire_schedule_tickets_fenced: applies only under the current epoch",
+          "[schedule][runner][approval][approval_manager][pg]") {
+    Harness h;
+    const auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    const std::string lock = yuzu::server::kServerBackgroundLeaderLock;
+
+    SECTION("a stale epoch is an error and settles nothing") {
+        const auto r = h.approvals.retire_schedule_tickets_fenced(
+            id, "k:1", {p1}, {.lock_name = lock, .epoch = kHarnessLeaderEpoch - 1});
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with("fenced out"));
+        CHECK(h.approvals.get(p1)->consumed_at == 0);
+    }
+    SECTION("a later epoch than the leader row is fenced out too") {
+        const auto r = h.approvals.retire_schedule_tickets_fenced(
+            id, "k:1", {p1}, {.lock_name = lock, .epoch = kHarnessLeaderEpoch + 1});
+        REQUIRE_FALSE(r.has_value());
+        CHECK(h.approvals.get(p1)->consumed_at == 0);
+    }
+    SECTION("no leader row is fenced out (fail closed)") {
+        h.exec_sql("DELETE FROM leader_elector.leader_state");
+        const auto r = h.approvals.retire_schedule_tickets_fenced(
+            id, "k:1", {p1}, {.lock_name = lock, .epoch = kHarnessLeaderEpoch});
+        REQUIRE_FALSE(r.has_value());
+        CHECK(h.approvals.get(p1)->consumed_at == 0);
+    }
+    SECTION("an invalid lock name is fenced out (fail closed)") {
+        const auto r = h.approvals.retire_schedule_tickets_fenced(
+            id, "k:1", {p1}, {.lock_name = "Not-Valid", .epoch = kHarnessLeaderEpoch});
+        REQUIRE_FALSE(r.has_value());
+        CHECK(h.approvals.get(p1)->consumed_at == 0);
+    }
+    SECTION("the current epoch retires once, then matches nothing") {
+        const auto r = h.approvals.retire_schedule_tickets_fenced(
+            id, "k:1", {p1}, {.lock_name = lock, .epoch = kHarnessLeaderEpoch});
+        REQUIRE(r.has_value());
+        CHECK(*r == 1);
+        const auto settled = h.approvals.get(p1);
+        REQUIRE(settled.has_value());
+        CHECK(settled->consumed_at != 0);
+        CHECK(settled->consumed_by == "schedule:k:1");
+        const auto again = h.approvals.retire_schedule_tickets_fenced(
+            id, "k:2", {p1}, {.lock_name = lock, .epoch = kHarnessLeaderEpoch});
+        REQUIRE(again.has_value());
+        CHECK(*again == 0);
+        CHECK(h.approvals.get(p1)->consumed_by == "schedule:k:1");
+    }
 }
 
 TEST_CASE("ScheduleRunner: a failed retire of a refused ticket holds the occurrence and writes "
