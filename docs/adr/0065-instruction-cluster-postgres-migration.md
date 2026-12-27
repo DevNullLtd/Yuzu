@@ -263,7 +263,7 @@ retire_schedule_tickets(schedule_id, occurrence_key, ids)` is one UPDATE keyed o
 and scoped to the ticket ids the runner observed in its own snapshot (database-time `consumed_at`,
 `consumed_by = 'schedule:<occurrence key>'`, or `schedule:ledger-spent:<occurrence key>` for tickets
 the outbox ledger shows an earlier occurrence used, or `schedule:person-mapping-refused:<occurrence key>` for
-a ticket the four-eyes person check refused at fire time, retired before any enqueue); the runner calls it after the occurrence is durably
+a ticket the four-eyes person check refused at fire time, a site that runs before any enqueue); the runner calls it after the occurrence is durably
 enqueued and before the schedule advances, and a ticket is eligible only while `consumed_at = 0`. A
 retire failure or exception holds the occurrence; the idempotent occurrence key makes the retry safe.
 The command outbox is the spent-ticket ledger: before firing, the runner reads which occurrences
@@ -277,7 +277,11 @@ rejected-skip path it is an observed-ids-only CAS from unsettled, so a stale lea
 tickets it saw (the deny direction). Every retire site settles only observed ids by a CAS from
 unsettled: the enqueue and already-ran sites run after the outbox row exists, the ledger-spent site settles
 tickets whose row belongs to an earlier occurrence, and the rejected-skip and person-mapping refusal sites have
-no outbox row (both only retire, the deny direction). Retire-ok
+no outbox row (both only retire, the deny direction). At a leader handover the person-mapping refusal site can
+retire a ticket another runner has just queued: that occurrence still runs once, the ticket's `consumed_by` then
+reads `person-mapping-refused`, and the refusing runner writes no denied audit row when its retire matched nothing
+or its second ledger read shows the queue (a queue after that read still leaves one; accepted residual,
+four-eyes P3). Retire-ok
 with a failed advance burns one approval, accepted. `consume_ticket` still refuses `kSchedule` origins.
 `ScheduleEngine`'s own stamps stay process clock (due-ness bookkeeping, informational for approvals).
 The approvals ladder gains **v2**, a clock-free data migration that retires every pre-upgrade
