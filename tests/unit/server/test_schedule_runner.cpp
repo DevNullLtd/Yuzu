@@ -2734,6 +2734,38 @@ TEST_CASE("ScheduleRunner: a ticket already queued for this occurrence is settle
     CHECK(h.approvals.query({.status = "pending"}).empty());
 }
 
+TEST_CASE("ScheduleRunner: a refusal whose retire matched no row (another runner settled the "
+          "ticket) writes no denied row",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+    // Stands in for the other runner: the refusal retire's UPDATE matches no row.
+    h.exec_sql("CREATE FUNCTION approval_manager.test_skip_refusal_retire() RETURNS trigger AS $$ "
+               "BEGIN IF NEW.consumed_by LIKE 'schedule:person-mapping-refused:%' THEN "
+               "RETURN NULL; END IF; RETURN NEW; END $$ LANGUAGE plpgsql; "
+               "CREATE TRIGGER test_skip_refusal_retire BEFORE UPDATE OF consumed_at ON "
+               "approval_manager.approvals FOR EACH ROW EXECUTE FUNCTION "
+               "approval_manager.test_skip_refusal_retire();");
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.approvals.get(p1)->consumed_at == 0);
+    CHECK(denied_details(runner_audit).empty());
+}
+
 TEST_CASE("ScheduleRunner: a failed retire of a refused ticket holds the occurrence and writes "
           "nothing until it succeeds",
           "[schedule][runner][approval][pg][account_person]") {
@@ -2803,6 +2835,7 @@ TEST_CASE("ScheduleRunner: a refused ticket is audited even when a pending ask a
     REQUIRE(denied.size() == 1);
     CHECK(denied[0] == "approval_person_mapping_refused approval_id=" + p1 +
                            " schedule_id=" + id + " reason=same_person");
+    CHECK(h.only_pending() == *p2); // the earlier pending ask still holds the occurrence
     h.runner.tick(); // retired: never audited again
     CHECK(denied_details(runner_audit).size() == 1);
 }

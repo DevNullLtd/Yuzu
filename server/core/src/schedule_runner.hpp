@@ -216,8 +216,11 @@ private:
     // or exception). `key` is the occurrence key stored as `consumed_by` ("ledger-spent:<key>"
     // marks tickets the outbox ledger showed were used by an earlier occurrence,
     // "person-mapping-refused:<key>" a ticket retired without a run).
+    // `retired_out`, when given, receives how many tickets THIS call retired (0 when another
+    // caller got there first); it is written only on success.
     bool settle_tickets(const InstructionSchedule& s, const std::vector<std::string>& observed,
-                        const std::string& decided_by, const std::string& key);
+                        const std::string& decided_by, const std::string& key,
+                        int* retired_out = nullptr);
     std::expected<std::vector<std::string>, std::string>
     outbox_occurrences_for(const std::string& approval_id);
     std::expected<bool, std::string> outbox_has_occurrence(const std::string& key);

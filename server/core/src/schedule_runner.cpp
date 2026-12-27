@@ -437,8 +437,10 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
             continue;
         }
         // A ticket the ledger shows THIS occurrence already queued (an earlier tick enqueued it and
-        // then its retire failed, or the process stopped) was used: it goes on to the idempotent
-        // enqueue and the normal settle below, never re-judged, so it is never recorded as refused.
+        // then its retire failed, or the process stopped) was used: it is never re-judged, so it is
+        // never recorded as refused. It goes on to the idempotent enqueue and the normal settle
+        // below (or, expired or retargeted since, was skipped above and the already-ran branch
+        // settles it).
         const bool queued_for_this_occurrence = !spent->empty();
         if (!queued_for_this_occurrence) {
             // The integrity check consume_ticket makes (four-eyes P3): the person mapping can have
@@ -479,9 +481,26 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
                 // beside (or after) the fresh ask raised below. A retire failure holds the
                 // occurrence and the next tick checks and retires again (the retire is
                 // idempotent).
+                int retired = 0;
                 if (!settle_tickets(s, {a.id}, "person-mapping",
-                                    "person-mapping-refused:" + occurrence_key(s)))
+                                    "person-mapping-refused:" + occurrence_key(s), &retired))
                     return false;
+                // 0: another runner settled it between this tick's read and the retire (a
+                // leader handover), possibly as the ticket that ran, so this tick records nothing.
+                if (retired == 0)
+                    continue;
+                // The same handover the other way: another runner queued this ticket after this
+                // tick read the ledger. The retire cannot be undone (consumed_by then names the
+                // refusal for a ticket that ran: an accepted leader-handover residual, ADR-0065),
+                // but this tick writes no denied row for it (a queue after this read still leaves
+                // one). An unreadable ledger still audits.
+                const auto queued_elsewhere = outbox_occurrences_for(a.id);
+                if (queued_elsewhere && !queued_elsewhere->empty()) {
+                    spdlog::warn("schedule_runner: schedule '{}' (id={}) approval {} was queued by "
+                                 "another runner while this one refused it; no refusal recorded",
+                                 s.name, s.id, a.id);
+                    continue;
+                }
                 // Audited here, once per retired ticket (a retired ticket is never examined again),
                 // so every later exit of this tick (another ticket fires, a pending ask holds, a
                 // ledger read fails) still leaves the row.
@@ -610,11 +629,13 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
 bool ScheduleRunner::settle_tickets(const InstructionSchedule& s,
                                     const std::vector<std::string>& observed,
                                     const std::string& decided_by,
-                                    const std::string& key) {
+                                    const std::string& key, int* retired_out) {
     std::string failure;
     try {
         const auto retired = d_.approval_manager->retire_schedule_tickets(s.id, key, observed);
         if (retired) {
+            if (retired_out != nullptr)
+                *retired_out = *retired;
             // Skipped, mismatched and ledger-spent tickets legitimately settle together with
             // the one that decided the occurrence, so a count above 1 is not an anomaly.
             spdlog::info("schedule_runner: schedule '{}' (id={}) settled {} ticket(s) as {} "
