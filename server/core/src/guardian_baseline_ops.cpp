@@ -3,6 +3,7 @@
 #include "baseline_store.hpp"
 #include "guaranteed_state_store.hpp"
 #include "guardian_baseline_model.hpp"
+#include "guardian_push_builder.hpp" // push_row_is_deliverable / push_row_has_armable_spec
 #include "sha256_hex.hpp"
 #include "store_errors.hpp"
 #include "utf8_sanitize.hpp" // sanitize_utf8_strict: the one strict-UTF-8 definition
@@ -14,6 +15,8 @@
 
 #include <algorithm>
 #include <charconv>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace yuzu::server::guardian {
@@ -155,7 +158,126 @@ int converge_fleet(const BaselineOpsDeps& d) {
     return d.push_fn ? d.push_fn(/*scope=*/"", /*full_sync=*/true) : -1;
 }
 
+// Copy the figures of a probe into a result (a refusal or a success), so every outcome of a deploy
+// reports the same counts.
+void fill_from_probe(BaselineOpResult& r, const BaselineDeployProbe& p) {
+    r.name = p.name;
+    r.was_deployed = p.was_deployed;
+    r.member_count = p.member_count;
+    r.rules_total = p.rules_total;
+    r.effective_rules = p.effective_rules;
+    r.enforcing_members = p.enforcing_members;
+    r.observing_members = p.observing_members;
+    r.member_state_sha256 = p.member_state_sha256;
+}
+
+// The ONE computation of what a deploy would enforce: resolve each member id against the Guard
+// rows, count the members an agent can arm (the push's own test) and the enabled members that are
+// observe-only, and digest the members' state. A read that fails is a refusal, never an empty set.
+std::expected<BaselineDeployProbe, BaselineOpResult>
+build_deploy_probe(const BaselineOpsDeps& d, const Baseline& b,
+                   const std::vector<std::string>& members_in) {
+    BaselineDeployProbe p;
+    p.name = b.name;
+    p.was_deployed = b.lifecycle == kBaselineDeployed;
+    p.updated_at = b.updated_at;
+    const auto members = distinct_sorted(members_in);
+    p.member_count = members.size();
+    p.observe_only = true;
+    std::vector<GuaranteedStateRuleRow> rows;
+    if (!members.empty()) {
+        // The Guard store is needed only to resolve members; a deploy with none reads nothing here.
+        if (!d.guards || !d.guards->is_open())
+            return std::unexpected(refuse(BaselineOpStatus::StoreUnavailable,
+                                          "Guard store unavailable."));
+        auto listed = d.guards->list_rules();
+        if (!listed)
+            return std::unexpected(refuse(BaselineOpStatus::ReadDegraded,
+                                          std::move(listed.error())));
+        rows = std::move(*listed);
+        p.rules_total = rows.size();
+    }
+    std::unordered_map<std::string_view, const GuaranteedStateRuleRow*> by_id;
+    by_id.reserve(rows.size());
+    for (const auto& row : rows)
+        by_id.emplace(row.rule_id, &row);
+    std::string lines;
+    for (const auto& id : members) {
+        if (!lines.empty())
+            lines += '\n';
+        const auto it = by_id.find(id);
+        if (it == by_id.end()) {
+            // A member that names no Guard: its state is unknown, so it is never observe-only.
+            lines += id + "\t?\t?";
+            ++p.enforcing_members;
+            p.observe_only = false;
+            continue;
+        }
+        const auto& row = *it->second;
+        lines += id + (row.enabled ? "\t1\t" : "\t0\t") + row.enforcement_mode;
+        if (row.enabled) {
+            if (row.enforcement_mode == "audit") {
+                ++p.observing_members;
+            } else {
+                ++p.enforcing_members;
+                p.observe_only = false;
+            }
+        }
+        if (baseline_member_is_armable(row))
+            ++p.effective_rules;
+    }
+    if (auto digest = sha256_hex(lines))
+        p.member_state_sha256 = std::move(*digest);
+    return p;
+}
+
+// The refusals of a deploy or a delete that come after the reads and before the hooks, in their
+// fixed order. Shared by the two operations and `precheck_baseline_lifecycle`, so a gate and an
+// operation cannot disagree. `probe` is non-null for a deploy.
+std::optional<BaselineOpResult> lifecycle_refusal(BaselineLifecycleAction action, const Baseline& b,
+                                                  const BaselineDeployProbe* probe,
+                                                  const std::string& baseline_id,
+                                                  const BaselineLifecycleInput& in) {
+    const auto refused = [&](BaselineOpStatus status, std::string error) {
+        auto r = refuse(status, std::move(error));
+        r.baseline_id = baseline_id;
+        r.name = b.name;
+        r.was_deployed = b.lifecycle == kBaselineDeployed;
+        if (probe)
+            fill_from_probe(r, *probe);
+        return r;
+    };
+    // A token that is already stale is refused before any audit row is spent on it; the same
+    // compare runs again, atomically, inside the write.
+    if (in.expected_updated_at && *in.expected_updated_at != b.updated_at)
+        return refused(BaselineOpStatus::PreconditionFailed,
+                       std::string(kBaselineStalePrefix) + " baseline_id '" + baseline_id +
+                           "' changed since it was read");
+    if (action == BaselineLifecycleAction::Deploy && probe) {
+        if (in.expected_member_digest &&
+            (probe->member_state_sha256.empty() ||
+             *in.expected_member_digest != probe->member_state_sha256))
+            return refused(BaselineOpStatus::MemberSetChanged,
+                           "the Baseline's members changed after the approval was granted");
+        if (in.require_observe_only && !probe->observe_only)
+            return refused(BaselineOpStatus::ApprovalNowRequired,
+                           "the Baseline's members now include a Guard that is not in audit mode");
+        if (probe->effective_rules == 0 && !in.acknowledge_empty_rule_set)
+            return refused(BaselineOpStatus::EmptyRuleSetNotAcknowledged,
+                           "no enabled member Guard an agent can arm");
+    }
+    if (action == BaselineLifecycleAction::Delete && b.lifecycle == kBaselineDeployed &&
+        !in.acknowledge_empty_rule_set)
+        return refused(BaselineOpStatus::EmptyRuleSetNotAcknowledged,
+                       "the Baseline is deployed");
+    return std::nullopt;
+}
+
 } // namespace
+
+bool baseline_member_is_armable(const GuaranteedStateRuleRow& row) {
+    return push_row_is_deliverable(row) && push_row_has_armable_spec(row);
+}
 
 BaselineOpResult create_baseline(const BaselineOpsDeps& d, const BaselineWriteInput& in) {
     if (!baseline_store_ready(d))
@@ -253,7 +375,54 @@ BaselineOpResult update_baseline(const BaselineOpsDeps& d, const std::string& ba
     return r;
 }
 
-BaselineOpResult deploy_baseline(const BaselineOpsDeps& d, const std::string& baseline_id) {
+std::expected<BaselineDeployProbe, BaselineOpResult>
+probe_baseline_deploy(const BaselineOpsDeps& d, const std::string& baseline_id) {
+    if (!baseline_store_ready(d))
+        return std::unexpected(store_unavailable());
+    auto b = read_baseline(d, baseline_id);
+    if (!b)
+        return std::unexpected(std::move(b.error()));
+    // The degrade-distinguishable member read: a failed read must abort rather than read as an
+    // empty set (ADR-0055, baseline_store.hpp get_members_checked).
+    auto members = d.baselines->get_members_checked(baseline_id);
+    if (!members)
+        return std::unexpected(refuse(BaselineOpStatus::MemberReadDegraded,
+                                      std::move(members.error())));
+    return build_deploy_probe(d, *b, *members);
+}
+
+std::expected<BaselineLifecyclePrecheck, BaselineOpResult>
+precheck_baseline_lifecycle(const BaselineOpsDeps& d, BaselineLifecycleAction action,
+                            const std::string& baseline_id, const BaselineLifecycleInput& in) {
+    if (!baseline_store_ready(d))
+        return std::unexpected(store_unavailable());
+    auto b = read_baseline(d, baseline_id);
+    if (!b)
+        return std::unexpected(std::move(b.error()));
+    BaselineLifecyclePrecheck out;
+    out.name = b->name;
+    out.was_deployed = b->lifecycle == kBaselineDeployed;
+    out.updated_at = b->updated_at;
+    if (action == BaselineLifecycleAction::Deploy) {
+        auto members = d.baselines->get_members_checked(baseline_id);
+        if (!members)
+            return std::unexpected(refuse(BaselineOpStatus::MemberReadDegraded,
+                                          std::move(members.error())));
+        auto probe = build_deploy_probe(d, *b, *members);
+        if (!probe)
+            return std::unexpected(std::move(probe.error()));
+        out.probe = std::move(*probe);
+    }
+    if (auto bad = lifecycle_refusal(action, *b,
+                                     action == BaselineLifecycleAction::Deploy ? &out.probe
+                                                                                : nullptr,
+                                     baseline_id, in))
+        return std::unexpected(std::move(*bad));
+    return out;
+}
+
+BaselineOpResult deploy_baseline(const BaselineOpsDeps& d, const std::string& baseline_id,
+                                 const BaselineLifecycleInput& in) {
     if (!baseline_store_ready(d))
         return store_unavailable();
     auto b = read_baseline(d, baseline_id);
@@ -267,6 +436,14 @@ BaselineOpResult deploy_baseline(const BaselineOpsDeps& d, const std::string& ba
     if (!members)
         return refuse(BaselineOpStatus::MemberReadDegraded, std::move(members.error()));
 
+    // What the members resolve to, then every refusal that precedes the hooks (the version token,
+    // the approval conditions and the empty-rule-set interlock).
+    auto probe = build_deploy_probe(d, *b, *members);
+    if (!probe)
+        return std::move(probe.error());
+    if (auto bad = lifecycle_refusal(BaselineLifecycleAction::Deploy, *b, &*probe, baseline_id, in))
+        return std::move(*bad);
+
     auto actor = before_first_write(d, /*needs_actor=*/true);
     if (!actor)
         return std::move(actor.error());
@@ -275,13 +452,28 @@ BaselineOpResult deploy_baseline(const BaselineOpsDeps& d, const std::string& ba
     // (the push/reconcile gate) reads it, not the live member set. Format: a JSON array of
     // rule_id strings, parsed back in baseline_store.cpp.
     const std::string snapshot = nlohmann::json(*members).dump();
-    if (auto m = d.baselines->mark_deployed(baseline_id, snapshot, *actor); !m)
-        return refuse(BaselineOpStatus::StoreFailure, std::move(m.error()));
+    std::int64_t written_at = 0;
+    if (auto m = d.baselines->mark_deployed(baseline_id, snapshot, *actor, in.expected_updated_at,
+                                            &written_at);
+        !m)
+        return write_refused(std::move(m.error()));
 
     BaselineOpResult r;
     r.baseline_id = baseline_id;
-    r.name = b->name;
-    r.was_deployed = b->lifecycle == kBaselineDeployed;
+    fill_from_probe(r, *probe);
+    r.updated_at = written_at;
+    // The member ids the snapshot stored, digested as a create's and an update's are.
+    {
+        auto distinct = distinct_sorted(*members);
+        std::string joined;
+        for (const auto& id : distinct) {
+            if (!joined.empty())
+                joined += '\n';
+            joined += id;
+        }
+        if (auto digest = sha256_hex(joined))
+            r.members_sha256 = std::move(*digest);
+    }
     // A deploy changes the desired guard set without mutating a rule, so the policy generation
     // is bumped here; otherwise the heartbeat reconcile would never see the change.
     r.push_result = converge_fleet(d);
@@ -289,19 +481,22 @@ BaselineOpResult deploy_baseline(const BaselineOpsDeps& d, const std::string& ba
     return r;
 }
 
-BaselineOpResult delete_baseline(const BaselineOpsDeps& d, const std::string& baseline_id) {
+BaselineOpResult delete_baseline(const BaselineOpsDeps& d, const std::string& baseline_id,
+                                 const BaselineLifecycleInput& in) {
     if (!baseline_store_ready(d))
         return store_unavailable();
     auto b = read_baseline(d, baseline_id);
     if (!b)
         return std::move(b.error());
+    if (auto bad = lifecycle_refusal(BaselineLifecycleAction::Delete, *b, nullptr, baseline_id, in))
+        return std::move(*bad);
 
     auto actor = before_first_write(d, /*needs_actor=*/false);
     if (!actor)
         return std::move(actor.error());
 
-    if (auto m = d.baselines->delete_baseline(baseline_id); !m)
-        return refuse(BaselineOpStatus::StoreFailure, std::move(m.error()));
+    if (auto m = d.baselines->delete_baseline(baseline_id, in.expected_updated_at); !m)
+        return write_refused(std::move(m.error()));
 
     BaselineOpResult r;
     r.baseline_id = baseline_id;
@@ -623,6 +818,213 @@ std::optional<BaselineFailure> baseline_failure(BaselineSurface surface, Baselin
         return f;
     case BaselineOpStatus::StoreFailure:
         if (!create && result.error.starts_with(kBaselineRowGonePrefix)) {
+            // The Baseline was deleted between the read and the write: nothing was changed.
+            f.kind = BaselineFailureKind::NotFound;
+            f.message = "baseline not found";
+            f.audit_result = "denied";
+            f.audit_detail = "baseline removed during the request";
+            return f;
+        }
+        [[fallthrough]];
+    case BaselineOpStatus::StoreUnavailable:
+    case BaselineOpStatus::ReadDegraded:
+    case BaselineOpStatus::MemberReadDegraded:
+        f.kind = BaselineFailureKind::StoreFault;
+        f.message = "Guardian Baseline store unavailable; nothing was changed";
+        f.remediation = "retry shortly";
+        f.retryable = true;
+        f.audit_result = "failure";
+        f.audit_detail = "store unavailable";
+        return f;
+    case BaselineOpStatus::EmptyRuleSetNotAcknowledged:
+    case BaselineOpStatus::MemberSetChanged:
+    case BaselineOpStatus::ApprovalNowRequired:
+        // Statuses of a deploy and a delete: neither a create nor an update returns them, and
+        // `baseline_lifecycle_failure` describes them. Named so a new status is a compile error.
+        f.kind = BaselineFailureKind::InvalidInput;
+        f.message = result.error;
+        f.remediation = "correct the request and resend";
+        f.audit_result = "denied";
+        f.audit_detail = "invalid request";
+        return f;
+    case BaselineOpStatus::ActorUnavailable:
+        f.kind = BaselineFailureKind::ActorUnavailable;
+        f.message = "acting principal unavailable; nothing was changed";
+        f.audit_result = "failure";
+        f.audit_detail = "acting principal unavailable";
+        return f;
+    }
+    return std::nullopt;
+}
+
+
+std::string baseline_lifecycle_request_summary(const BaselineLifecycleInput& in) {
+    std::string out;
+    if (in.expected_updated_at)
+        out += "if_match=" + std::to_string(*in.expected_updated_at);
+    if (in.acknowledge_empty_rule_set) {
+        if (!out.empty())
+            out += ' ';
+        out += "ack_empty_rule_set=true";
+    }
+    return out;
+}
+
+BaselineLifecycleAudit baseline_deploy_audit(const BaselineOpResult& r, bool with_member_digest) {
+    // -2 is "a store read degraded": the Baseline IS persisted and the generation bumped, so the
+    // reconcile converges once the store heals, but the row must not claim a completed fan-out.
+    const int pushed = r.push_result;
+    const bool degraded = pushed == -2;
+    const std::string deploy = pushed >= 0 ? ("agents=" + std::to_string(pushed))
+                               : degraded  ? "a store read degraded - fan-out deferred to reconcile"
+                                           : "push not wired/failed";
+    BaselineLifecycleAudit a;
+    a.result = degraded ? "degraded" : "success";
+    a.detail = r.name + " deployed fleet-wide (" + deploy +
+               ", members=" + std::to_string(r.member_count) + ")";
+    if (with_member_digest && !r.members_sha256.empty())
+        a.detail += " members_sha256=" + r.members_sha256;
+    return a;
+}
+
+BaselineLifecycleAudit baseline_delete_audit(const BaselineOpResult& r) {
+    const int pushed = r.push_result;
+    const bool degraded = r.was_deployed && pushed == -2;
+    const bool not_pushed = r.was_deployed && pushed == -1;
+    BaselineLifecycleAudit a;
+    a.result = degraded ? "degraded" : "success";
+    a.detail = r.name + (!r.was_deployed ? " (draft)"
+                         : degraded      ? " (was deployed; a store read degraded - fan-out deferred to reconcile)"
+                         : not_pushed    ? " (was deployed; push not wired or failed; fleet not re-converged)"
+                                         : " (was deployed; reconciled agents=" +
+                                               std::to_string(pushed) + ")");
+    return a;
+}
+
+BaselineFanOut baseline_fan_out(BaselineLifecycleAction action, const BaselineOpResult& r) {
+    if (action == BaselineLifecycleAction::Delete && !r.was_deployed)
+        return {"not_applicable", std::nullopt};
+    if (r.push_result >= 0)
+        return {"dispatched", r.push_result};
+    if (r.push_result == -2)
+        return {"deferred", std::nullopt};
+    return {"not_dispatched", std::nullopt};
+}
+
+std::optional<BaselineFailure> baseline_lifecycle_failure(BaselineSurface surface,
+                                                          BaselineLifecycleAction action,
+                                                          const std::string& request_target,
+                                                          const BaselineOpResult& result) {
+    const bool rest = surface == BaselineSurface::Rest;
+    const bool deploy = action == BaselineLifecycleAction::Deploy;
+    const std::string what = deploy ? "deploy" : "delete";
+    // How the caller re-reads the Baseline before repeating, in the surface's own words.
+    const std::string read_it =
+        rest ? "read the Baseline with GET /api/v1/guaranteed-state/baselines/{baseline_id}"
+             : "read the Baseline with get_guardian_baseline";
+    const std::string repeat =
+        rest ? std::string("repeat the ") + (deploy ? "POST" : "DELETE")
+             : std::string("repeat the call");
+    BaselineFailure f;
+    f.audit_target = request_target;
+    switch (result.status) {
+    case BaselineOpStatus::Ok:
+    case BaselineOpStatus::AuditRefused:
+        return std::nullopt;
+    case BaselineOpStatus::Invalid:
+        f.kind = BaselineFailureKind::InvalidInput;
+        f.message = result.error;
+        f.remediation = "correct the request and resend";
+        f.audit_result = "denied";
+        f.audit_detail = "invalid request";
+        return f;
+    case BaselineOpStatus::NotFound:
+        f.kind = BaselineFailureKind::NotFound;
+        f.message = "baseline not found";
+        f.audit_result = "denied";
+        f.audit_detail = "no such baseline";
+        return f;
+    case BaselineOpStatus::PreconditionFailed:
+        f.kind = BaselineFailureKind::PreconditionFailed;
+        f.message = "the Baseline changed since it was read; nothing was changed";
+        f.remediation = read_it + " and check its members, then " + repeat +
+                        (rest ? " with the updated_at it returns as If-Match"
+                              : " with the updated_at it returns as if_match");
+        f.audit_result = "denied";
+        f.audit_detail = "precondition failed";
+        return f;
+    case BaselineOpStatus::PreconditionRequired:
+        f.kind = BaselineFailureKind::PreconditionRequired;
+        f.message = rest ? "If-Match is required" : "if_match is required";
+        f.remediation = read_it + ", then " + repeat +
+                        (rest ? " with the updated_at it returns as If-Match"
+                              : " with the updated_at it returns as if_match");
+        f.audit_result = "denied";
+        f.audit_detail = "precondition required";
+        return f;
+    case BaselineOpStatus::Conflict:
+        f.kind = BaselineFailureKind::Conflict;
+        f.message = std::string(strip_conflict_prefix(result.error));
+        f.remediation = read_it + ", then " + repeat + " only if the change is not there";
+        f.audit_result = "failure";
+        f.audit_detail = "conflict";
+        return f;
+    case BaselineOpStatus::OutcomeUnconfirmed:
+        f.kind = BaselineFailureKind::OutcomeUnconfirmed;
+        f.message = "the outcome is not confirmed; read the Baseline before repeating";
+        f.remediation = read_it + ", then " + repeat + " only if the " + what +
+                        " is not there";
+        f.audit_result = "failure";
+        f.audit_detail = "outcome unconfirmed";
+        return f;
+    case BaselineOpStatus::EmptyRuleSetNotAcknowledged:
+        f.kind = BaselineFailureKind::InvalidInput;
+        f.audit_result = "denied";
+        if (deploy) {
+            f.message = "the Baseline has no enabled Guard an agent can arm (rules=" +
+                        std::to_string(result.rules_total) +
+                        ", members=" + std::to_string(result.member_count) +
+                        ", effective=" + std::to_string(result.effective_rules) +
+                        "), so deploying it converges the agents it reaches to no Guards from it; "
+                        "nothing was changed";
+            f.remediation = rest ? "add or enable member Guards, or resend the POST with "
+                                   "acknowledge_empty_rule_set: true if that is intended"
+                                 : "add or enable member Guards, or call again with "
+                                   "acknowledge_empty_rule_set true if that is intended";
+            f.audit_detail = "empty rule set not acknowledged rules=" +
+                             std::to_string(result.rules_total) +
+                             " members=" + std::to_string(result.member_count) +
+                             " effective=" + std::to_string(result.effective_rules);
+        } else {
+            f.message = "the Baseline is deployed, so deleting it stops enforcing every Guard "
+                        "that only this Baseline delivers once the fleet re-converges; nothing was "
+                        "changed";
+            f.remediation = rest ? "resend the DELETE with the query parameter "
+                                   "acknowledge_empty_rule_set=true if that is intended"
+                                 : "call again with acknowledge_empty_rule_set true if that is "
+                                   "intended";
+            f.audit_detail = "deployed baseline delete not acknowledged";
+        }
+        return f;
+    case BaselineOpStatus::MemberSetChanged:
+        f.kind = BaselineFailureKind::InvalidInput;
+        f.message = "the Baseline's members changed after the approval was granted; nothing was "
+                    "changed";
+        f.remediation = "call again without approval_id to request an approval for the current "
+                        "members";
+        f.audit_result = "denied";
+        f.audit_detail = "member set changed since approval";
+        return f;
+    case BaselineOpStatus::ApprovalNowRequired:
+        f.kind = BaselineFailureKind::InvalidInput;
+        f.message = "the Baseline's members now include a Guard that is not in audit mode, so "
+                    "this deploy needs an approval; nothing was changed";
+        f.remediation = "call again to request an approval for the current members";
+        f.audit_result = "denied";
+        f.audit_detail = "approval now required";
+        return f;
+    case BaselineOpStatus::StoreFailure:
+        if (result.error.starts_with(kBaselineRowGonePrefix)) {
             // The Baseline was deleted between the read and the write: nothing was changed.
             f.kind = BaselineFailureKind::NotFound;
             f.message = "baseline not found";

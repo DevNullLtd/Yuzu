@@ -69,6 +69,41 @@ enum class BaselineOpStatus {
     /// asked for one to be required (`BaselineOpsDeps::members_need_precondition`). Nothing was
     /// written.
     PreconditionRequired,
+    /// A deploy of a Baseline whose members include no enabled Guard an agent can arm (no member,
+    /// every member disabled, or every enabled member one the push drops or one with no armable
+    /// spec), or the delete of a DEPLOYED Baseline, carried no `acknowledge_empty_rule_set`. The
+    /// counts of the refusal are in `BaselineOpResult` (`rules_total`, `member_count`,
+    /// `effective_rules`). Nothing was written.
+    EmptyRuleSetNotAcknowledged,
+    /// A deploy carried `expected_member_digest` and the Baseline's members, as they read now, are
+    /// not the ones that digest names (`BaselineLifecycleInput`). Nothing was written.
+    MemberSetChanged,
+    /// A deploy carried `require_observe_only` and, as the Baseline's members read now, at least
+    /// one enabled member is not observe-only (or cannot be resolved). Nothing was written.
+    ApprovalNowRequired,
+};
+
+/// Which of the two lifecycle actions a request is.
+enum class BaselineLifecycleAction { Deploy, Delete };
+
+/// What the caller asks a deploy or a delete to honour, besides the Baseline's id.
+struct BaselineLifecycleInput {
+    /// Deploy: required when the Baseline's enabled members include no Guard an agent can arm.
+    /// Delete: required when the Baseline is deployed. The wire name is `acknowledge_empty_rule_set`
+    /// for both.
+    bool acknowledge_empty_rule_set{false};
+    /// The `updated_at` token the caller read (the If-Match value). Present means the action is
+    /// applied only if the Baseline still carries it (compared against the row read for the
+    /// operation, and again inside the write's own statement); absent means it applies whatever the
+    /// Baseline holds now. The token covers the Baseline row only: editing, disabling or deleting a
+    /// Guard does not move it.
+    std::optional<std::int64_t> expected_updated_at;
+    /// Deploy only: the `member_state_sha256` an approval was granted for. Present and different
+    /// from the digest of the members as they read now is `MemberSetChanged`.
+    std::optional<std::string> expected_member_digest;
+    /// Deploy only: refuse (`ApprovalNowRequired`) unless every enabled member resolves to a Guard
+    /// in audit enforcement mode, as the members read now.
+    bool require_observe_only{false};
 };
 
 /// What the caller asks a create or an update to write. `member_rule_ids` present means "replace
@@ -114,11 +149,26 @@ struct BaselineOpResult {
     int push_result{-1};
     /// Member ids that name no Guard (status Invalid from the existence check only).
     std::vector<std::string> unknown_rule_ids;
-    /// Create and update: the `updated_at` the write itself produced, answered by its own
-    /// transaction. A twin answers with this token, not one read back afterwards, because a second
-    /// write may have moved the row by then and the caller would hold a token for changes it never
-    /// saw. Absent for deploy and delete.
+    /// Create, update and deploy: the `updated_at` the write itself produced, answered by its own
+    /// statement or transaction. A twin answers with this token, not one read back afterwards,
+    /// because a second write may have moved the row by then and the caller would hold a token for
+    /// changes it never saw. Absent for delete.
     std::optional<std::int64_t> updated_at;
+    /// Deploy (also a refusal of a deploy that read the members): the lower-case SHA-256 hex of the
+    /// sorted `rule_id TAB enabled TAB enforcement_mode` lines of the Baseline's members as the
+    /// rule rows read at the moment of the operation (`BaselineDeployProbe::member_state_sha256`).
+    /// Empty when the digest failed or no member read happened.
+    std::string member_state_sha256;
+    /// Deploy refusals and successes: the number of Guard rows the store holds, and how many of the
+    /// Baseline's members an agent can arm (enabled, a valid rule id, a depth within the cap, and a
+    /// structured spec with a recognised spark and assertion that fit together; the push's own
+    /// test). `member_count` is the number of members. Zero when the rule rows were not read.
+    std::size_t rules_total{0};
+    std::size_t effective_rules{0};
+    /// Deploy: enabled members whose enforcement mode is not audit (or that name no Guard), and
+    /// enabled members in audit mode.
+    std::size_t enforcing_members{0};
+    std::size_t observing_members{0};
 };
 
 /// What a twin answers after a create or an update: the Baseline as stored once the write
@@ -170,6 +220,12 @@ constexpr std::string_view baseline_op_status_name(BaselineOpStatus s) noexcept 
         return "outcome_unconfirmed";
     case BaselineOpStatus::PreconditionRequired:
         return "precondition_required";
+    case BaselineOpStatus::EmptyRuleSetNotAcknowledged:
+        return "empty_rule_set_not_acknowledged";
+    case BaselineOpStatus::MemberSetChanged:
+        return "member_set_changed";
+    case BaselineOpStatus::ApprovalNowRequired:
+        return "approval_now_required";
     }
     return "unknown";
 }
