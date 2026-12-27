@@ -46,6 +46,15 @@ static_assert(FileSearchJobStore::kRetentionWindowMs == 7'776'000'000LL,
 // created before the cutoff, that has no device row left, 5,000 at most. `$1` is the guard's bound
 // value: the delete's own cutoff in the first slot, the pass's clock reading in the second (so the
 // second spells the window itself). Compile-time text only.
+//
+// The outer DELETE does not repeat the subselect's condition, on purpose: nothing can make a
+// selected row stop qualifying while the delete waits for a lock on it. `status` only ever moves
+// from 'canary' to 'running' and from either to a terminal value, and a terminal job's status is
+// never written again (`finish_job` refuses a terminal `expected_from`). `created_at_ms` is
+// written once, by the insert. The job's `job_device` rows are inserted only in the transaction
+// that inserts the job, so a committed job never gains one; deleting device rows can only help the
+// NOT EXISTS. A new writer of any of those columns, or of device rows for an existing job, must
+// revisit this.
 #define YUZU_FS_JOB_PRUNE_SQL(CUTOFF)                                                             \
     "DELETE FROM file_search_job_store.jobs WHERE ctid IN ("                                      \
     "SELECT j.ctid FROM file_search_job_store.jobs j "                                            \
