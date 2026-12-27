@@ -3687,7 +3687,9 @@ public:
                                 // a zero count is equally truthful whether spark is
                                 // dormant or has simply never hit the ceiling.
                                 emit_guardian_io_ceiling_heartbeat_tags(
-                                    tags, guardian_->io_ceiling_rejections());
+                                    tags, guardian_->io_ceiling_rejections(),
+                                    guardian_->io_arm_capacity_refusals(),
+                                    guardian_->io_disarm_capacity_refusals());
                                 // M1: a rule stuck Unknown re-evals every ~5s; guard.unhealthy is
                                 // edge-emitted, each suppressed repeat is counted (unhealthy_
                                 // suppressed), and each errored_refresh_ms-cadence re-emission is

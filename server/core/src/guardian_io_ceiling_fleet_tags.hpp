@@ -52,8 +52,8 @@ struct GuardianIoCeilingMetric {
     const char* help;
 };
 
-/// One row today; #3415/"PR-3a" is expected to add more GuardianIoExecutor
-/// counter families here later (see this file's header comment) - kept as a
+/// The ceiling row plus the six per-class capacity rows (#10874); #3415/"PR-3a" is
+/// expected to add more GuardianIoExecutor counter families here later (see this file's header comment) - kept as a
 /// table, not a single named constant, so that extension is additive.
 inline constexpr GuardianIoCeilingMetric kGuardianIoCeilingMetrics[] = {
     {"yuzu.guardian_io_arm_disarm_rejected_ceiling",
@@ -70,6 +70,36 @@ inline constexpr GuardianIoCeilingMetric kGuardianIoCeilingMetrics[] = {
      "an agent-controlled value) - the state reader's own executor instance "
      "runs only the bounded run() form and structurally cannot reach this "
      "ceiling (docs/spark-legacy-delta-registry.md row D10)"},
+    {"yuzu.guardian_io_file_arm_rejected_capacity",
+     "yuzu_fleet_guardian_io_file_arm_rejected_capacity",
+     "Fleet SUM of File-class arm admissions the arm/disarm executor refused because the "
+     "class quota was full (#10874). Counts REFUSALS (attempts), not distinct disarms or "
+     "claims. A cumulative per-agent counter, MONITOR-ONLY, no alert on its rate"},
+    {"yuzu.guardian_io_file_disarm_rejected_capacity",
+     "yuzu_fleet_guardian_io_file_disarm_rejected_capacity",
+     "Fleet SUM of File-class disarm admissions the arm/disarm executor refused because the "
+     "class quota was full (#10874). Counts REFUSALS (attempts), not distinct disarms or "
+     "claims. A cumulative per-agent counter, MONITOR-ONLY, no alert on its rate"},
+    {"yuzu.guardian_io_registry_arm_rejected_capacity",
+     "yuzu_fleet_guardian_io_registry_arm_rejected_capacity",
+     "Fleet SUM of Registry-class arm admissions the arm/disarm executor refused because the "
+     "class quota was full (#10874). Counts REFUSALS (attempts), not distinct disarms or "
+     "claims. A cumulative per-agent counter, MONITOR-ONLY, no alert on its rate"},
+    {"yuzu.guardian_io_registry_disarm_rejected_capacity",
+     "yuzu_fleet_guardian_io_registry_disarm_rejected_capacity",
+     "Fleet SUM of Registry-class disarm admissions the arm/disarm executor refused because the "
+     "class quota was full (#10874). Counts REFUSALS (attempts), not distinct disarms or "
+     "claims. A cumulative per-agent counter, MONITOR-ONLY, no alert on its rate"},
+    {"yuzu.guardian_io_service_arm_rejected_capacity",
+     "yuzu_fleet_guardian_io_service_arm_rejected_capacity",
+     "Fleet SUM of Service-class arm admissions the arm/disarm executor refused because the "
+     "class quota was full (#10874). Counts REFUSALS (attempts), not distinct disarms or "
+     "claims. A cumulative per-agent counter, MONITOR-ONLY, no alert on its rate"},
+    {"yuzu.guardian_io_service_disarm_rejected_capacity",
+     "yuzu_fleet_guardian_io_service_disarm_rejected_capacity",
+     "Fleet SUM of Service-class disarm admissions the arm/disarm executor refused because the "
+     "class quota was full (#10874). Counts REFUSALS (attempts), not distinct disarms or "
+     "claims. A cumulative per-agent counter, MONITOR-ONLY, no alert on its rate"},
 };
 
 inline constexpr std::size_t kNGuardianIoCeilingMetrics = std::size(kGuardianIoCeilingMetrics);
@@ -81,9 +111,9 @@ inline constexpr const char* kGuardianIoCeilingReportingGauge =
 inline constexpr const char* kGuardianIoCeilingReportingHelp =
     "Agents whose latest heartbeat carried at least one parseable "
     "yuzu.guardian_io_* tag from this family - the coverage denominator for "
-    "rejected_ceiling. Published every sweep INCLUDING 0. The writer is sparse "
-    "(0 ceiling hits ships no tag), so 0 here means no CURRENTLY-RETAINED agent "
-    "has hit the ceiling since its own process last started (or none is running "
+    "its counters. Published every sweep INCLUDING 0. The writer is sparse "
+    "(0 refusals ships no tag), so 0 here means no CURRENTLY-RETAINED agent "
+    "has had a refusal since its own process last started (or none is running "
     "spark) - counters reset on agent restart and this reads only the latest "
     "retained heartbeats, so a restarted or stale-evicted agent's prior hits are "
     "not durable history here; not that the telemetry path is dark";

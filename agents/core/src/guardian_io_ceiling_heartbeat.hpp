@@ -24,6 +24,8 @@
 /// "current application always exists, even when dormant" trap here to gate
 /// around.
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -36,10 +38,32 @@ namespace yuzu::agent {
 /// bare `> 0` is a sound alert over an unlabelled fleet sum of per-agent cumulative
 /// counters - this tag NAMES the fault class (R5.1's own ask), it does not by
 /// itself answer "is this endpoint currently wedged" (that detector is PR-6's job).
+///
+/// #10874: also the capacity refusals by I/O class (File, Registry, Service) and
+/// direction, from GuardianSparkRuntime::arm_capacity_refusals() and its disarm twin.
+/// They count REFUSALS (attempts), not distinct disarms or claims. Sparse, cumulative,
+/// MONITOR-ONLY like the ceiling count.
 template <typename TagMap>
-void emit_guardian_io_ceiling_heartbeat_tags(TagMap& tags, std::uint64_t rejected_ceiling) {
+void emit_guardian_io_ceiling_heartbeat_tags(
+    TagMap& tags, std::uint64_t rejected_ceiling,
+    const std::array<std::uint64_t, 3>& arm_capacity = {},
+    const std::array<std::uint64_t, 3>& disarm_capacity = {}) {
     if (rejected_ceiling != 0)
         tags["yuzu.guardian_io_arm_disarm_rejected_ceiling"] = std::to_string(rejected_ceiling);
+    static constexpr std::array<const char*, 3> kArm{
+        "yuzu.guardian_io_file_arm_rejected_capacity",
+        "yuzu.guardian_io_registry_arm_rejected_capacity",
+        "yuzu.guardian_io_service_arm_rejected_capacity"};
+    static constexpr std::array<const char*, 3> kDisarm{
+        "yuzu.guardian_io_file_disarm_rejected_capacity",
+        "yuzu.guardian_io_registry_disarm_rejected_capacity",
+        "yuzu.guardian_io_service_disarm_rejected_capacity"};
+    for (std::size_t i = 0; i < 3; ++i) {
+        if (arm_capacity[i] != 0)
+            tags[kArm[i]] = std::to_string(arm_capacity[i]);
+        if (disarm_capacity[i] != 0)
+            tags[kDisarm[i]] = std::to_string(disarm_capacity[i]);
+    }
 }
 
 } // namespace yuzu::agent

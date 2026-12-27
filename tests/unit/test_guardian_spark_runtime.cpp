@@ -17716,6 +17716,14 @@ TEST_CASE("drift after a fix write is reported when the signal build fails (obse
 // its class frees, not only by the periodic sweep.
 namespace {
 
+/// Detached workers log; none may still be running when a test (or the process) ends.
+void await_redrive_workers(const GuardianSparkRuntime& rt) {
+    if (!yuzu::test::spin_until(
+            [&] { return rt.io_executor_stats_for_test().active_total == 0; },
+            std::chrono::seconds(10)))
+        WARN("io workers still running at test teardown");
+}
+
 struct RedriveClass {
     const char* name;
     IoClass cls;
@@ -17753,6 +17761,7 @@ struct RedriveRig {
         // A test that failed part-way may leave a hook armed that reads its locals.
         rt->set_disarm_post_submit_hook_for_test(nullptr);
         b->open_disarms(); // and must not strand held workers
+        await_redrive_workers(*rt);
     }
 
     static std::string id(int i) { return "q" + std::to_string(i); }
@@ -17980,6 +17989,7 @@ TEST_CASE("#10874: a disarm whose worker threw is left to the sweep",
     CHECK(rt->redrive_retained_disarms() == 1);
     CHECK(yuzu::test::spin_until([&] { return rt->disarm_retained() == 0; },
                                  std::chrono::seconds(10)));
+    await_redrive_workers(*rt);
 }
 
 TEST_CASE("#10874: a disarm refused at launch is not redriven by a slot release",
@@ -18125,11 +18135,13 @@ TEST_CASE("#10874: releasing only a compensation permit takes a parked arm, neve
     auto rt = make_rt(r, b);
     struct Release {
         FakeBackend& b;
+        const GuardianSparkRuntime& rt;
         ~Release() {
             b.release_all_key_gates();
             b.open_disarms();
+            await_redrive_workers(rt);
         }
-    } release{*b};
+    } release{*b, *rt};
     for (int i = 0; i < 4; ++i)
         REQUIRE(rt->attach_rule(RedriveRig::id(i), kRedriveFile.spec(i),
                                 kRedriveFile.rule(RedriveRig::id(i)), true));
@@ -18187,11 +18199,13 @@ TEST_CASE("#10874: the per-class refusal counters add up to the executor's capac
     auto rt = make_rt(r, b);
     struct Release {
         FakeBackend& b;
+        const GuardianSparkRuntime& rt;
         ~Release() {
             b.release_all_key_gates();
             b.open_disarms();
+            await_redrive_workers(rt);
         }
-    } release{*b};
+    } release{*b, *rt};
     for (int i = 0; i < 4; ++i)
         REQUIRE(rt->attach_rule(RedriveRig::id(i), kRedriveFile.spec(i),
                                 kRedriveFile.rule(RedriveRig::id(i)), true));

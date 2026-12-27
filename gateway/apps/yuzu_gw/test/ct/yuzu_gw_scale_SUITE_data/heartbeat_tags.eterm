@@ -13,6 +13,8 @@
 %% Six File verification keys were added for #7658 (yuzu.spark_file_*), in sorted position.
 %% Eight Registry verification keys were added for #7658 (yuzu.spark_registry_verify_* and
 %% yuzu.spark_registry_commit_name_missing), in sorted position.
+%% Seven Guardian keys were added for #10874 (yuzu.guardian_disarms_retained and the six
+%% yuzu.guardian_io_*_rejected_capacity counters), in sorted position.
 {tags, [
     {<<"yuzu.agent_version">>, <<"0.14.0">>},
     {<<"yuzu.arch">>, <<"x86_64">>},
@@ -42,6 +44,7 @@
     {<<"yuzu.guardian_detach_sweep_left_residue">>, <<"0">>},
     {<<"yuzu.guardian_disarm_deadline_elapsed">>, <<"0">>},
     {<<"yuzu.guardian_disarm_pending_age_seconds">>, <<"0">>},
+    {<<"yuzu.guardian_disarms_retained">>, <<"0">>},
     {<<"yuzu.guardian_drain_exceptions">>, <<"0">>},
     {<<"yuzu.guardian_fix_disabled">>, <<"0">>},
     {<<"yuzu.guardian_fix_reports_dropped">>, <<"0">>},
@@ -49,6 +52,12 @@
     {<<"yuzu.guardian_generation">>, <<"3">>},
     {<<"yuzu.guardian_health_probe_failures">>, <<"0">>},
     {<<"yuzu.guardian_io_arm_disarm_rejected_ceiling">>, <<"0">>},
+    {<<"yuzu.guardian_io_file_arm_rejected_capacity">>, <<"0">>},
+    {<<"yuzu.guardian_io_file_disarm_rejected_capacity">>, <<"0">>},
+    {<<"yuzu.guardian_io_registry_arm_rejected_capacity">>, <<"0">>},
+    {<<"yuzu.guardian_io_registry_disarm_rejected_capacity">>, <<"0">>},
+    {<<"yuzu.guardian_io_service_arm_rejected_capacity">>, <<"0">>},
+    {<<"yuzu.guardian_io_service_disarm_rejected_capacity">>, <<"0">>},
     {<<"yuzu.guardian_journal_backpressure_drops">>, <<"0">>},
     {<<"yuzu.guardian_journal_batch_count">>, <<"0">>},
     {<<"yuzu.guardian_journal_batches_written">>, <<"0">>},

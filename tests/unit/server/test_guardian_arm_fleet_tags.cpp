@@ -15,6 +15,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
+#include <array>
+#include <cstddef>
 #include <map>
 #include <optional>
 #include <set>
@@ -107,13 +109,14 @@ TEST_CASE("guardian arm: parse_guardian_arm_count rejects garbage, negative, "
 
 TEST_CASE("guardian io ceiling: agent emit key binds exactly to the server table",
           "[guardian][io][ceiling][fleet]") {
-    REQUIRE(detail::kNGuardianIoCeilingMetrics == 1);
-
     std::map<std::string, std::string> tags;
-    emit_guardian_io_ceiling_heartbeat_tags(tags, 5);
-    REQUIRE(tags.size() == 1);
-    CHECK(tags.count(detail::kGuardianIoCeilingMetrics[0].tag) == 1);
-    CHECK(tags.at(detail::kGuardianIoCeilingMetrics[0].tag) == "5");
+    emit_guardian_io_ceiling_heartbeat_tags(tags, 5, {1, 2, 3}, {4, 6, 7});
+    REQUIRE(tags.size() == detail::kNGuardianIoCeilingMetrics);
+    // Table order: ceiling, then file/registry/service each as arm, disarm.
+    const std::array<const char*, 7> values{"5", "1", "4", "2", "6", "3", "7"};
+    REQUIRE(detail::kNGuardianIoCeilingMetrics == values.size());
+    for (std::size_t i = 0; i < values.size(); ++i)
+        CHECK(tags.at(detail::kGuardianIoCeilingMetrics[i].tag) == values[i]);
 }
 
 TEST_CASE("guardian io ceiling: a zero count binds to nothing (sparse writer)",
