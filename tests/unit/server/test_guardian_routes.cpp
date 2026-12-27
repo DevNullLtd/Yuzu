@@ -127,6 +127,15 @@ GuaranteedStateRuleRow make_rule_with_spark(std::string rule_id, std::string nam
     return r;
 }
 
+// A Guard an agent can arm: a recognised spark and assertion that fit together.
+GuaranteedStateRuleRow armable_rule(std::string rule_id, std::string name) {
+    auto r = make_rule(std::move(rule_id), std::move(name));
+    r.spec_json = R"({"spark":{"type":"registry-change","params":{"hive":"HKLM"}},)"
+                  R"("assertion":{"type":"registry-value-equals","params":{"value_name":"Start",)"
+                  R"("expected":"4"}},"remediation":{"type":"alert-only"}})";
+    return r;
+}
+
 struct AuditRecord {
     std::string action;
     std::string result;
@@ -456,7 +465,7 @@ TEST_CASE("deploy_baseline marks deployed, writes the snapshot, and pushes fleet
     h.seed_guard("g1", "GuardOne");
     h.seed_baseline("bl1", "BL1", {"g1"});
 
-    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                                "application/x-www-form-urlencoded");
     REQUIRE(res != nullptr);
     CHECK(res->status == 200);
@@ -482,7 +491,7 @@ TEST_CASE("baseline deploy and delete refusals mark a lost audit row with Sec-Au
 
     // An absent baseline is refused (a `denied` row); a lost row sets the header and leaves the
     // refusal body as it was.
-    auto d = h.sink.dispatch("POST", "/fragments/guardian/baseline/nope/deploy", "",
+    auto d = h.sink.dispatch("POST", "/fragments/guardian/baseline/nope/deploy?acknowledge_empty_rule_set=true", "",
                              "application/x-www-form-urlencoded");
     REQUIRE(d != nullptr);
     CHECK(d->get_header_value("Sec-Audit-Failed") == "true");
@@ -497,7 +506,7 @@ TEST_CASE("baseline deploy and delete refusals mark a lost audit row with Sec-Au
 
     // Control: with the sink working, the same refusals carry no header.
     h.audit_ok = true;
-    auto ok = h.sink.dispatch("POST", "/fragments/guardian/baseline/nope/deploy", "",
+    auto ok = h.sink.dispatch("POST", "/fragments/guardian/baseline/nope/deploy?acknowledge_empty_rule_set=true", "",
                               "application/x-www-form-urlencoded");
     REQUIRE(ok != nullptr);
     CHECK(ok->get_header_value("Sec-Audit-Failed").empty());
@@ -511,7 +520,7 @@ TEST_CASE("deploy_baseline is gated on GuaranteedState:Push (no push when denied
     h.seed_baseline("bl1", "BL1", {"g1"});
     h.denied = {"GuaranteedState:Push"};
 
-    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                                "application/x-www-form-urlencoded");
     REQUIRE(res != nullptr);
     CHECK(res->status == 403);
@@ -544,7 +553,7 @@ TEST_CASE("deploy_baseline on a store degraded AFTER open reports degraded, neve
     // (PgDeferredDropper), and the deploy below must find the database gone.
     h.bl_db_pg->drop_now(); // DROP DATABASE ... WITH (FORCE) — kills bl_pool's connections
 
-    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                                "application/x-www-form-urlencoded");
     REQUIRE(res != nullptr);
     CHECK(res->status == 200); // errors render inline in the modal, not as an HTTP error
@@ -627,7 +636,7 @@ TEST_CASE("editing a deployed Baseline does not change what the fleet enforces u
     h.seed_baseline("bl1", "BL1", {"g1"});
 
     // Deploy with just g1 → that is the enforced set.
-    REQUIRE(h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+    REQUIRE(h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                             "application/x-www-form-urlencoded") != nullptr);
     {
         auto enforced = h.baselines->deployed_member_rule_ids();
@@ -659,7 +668,7 @@ TEST_CASE("editing a deployed Baseline does not change what the fleet enforces u
     CHECK(h.pushes.size() == pushes_after_deploy); // update did not converge the fleet
 
     // A Push-gated re-deploy is what promotes the edit to the enforced set.
-    REQUIRE(h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+    REQUIRE(h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                             "application/x-www-form-urlencoded") != nullptr);
     auto enforced = h.baselines->deployed_member_rule_ids();
     REQUIRE(enforced.has_value());
@@ -672,11 +681,11 @@ TEST_CASE("delete_baseline_action removes a deployed Baseline and converges the 
     Harness h;
     h.seed_guard("g1", "GuardOne");
     h.seed_baseline("bl1", "BL1", {"g1"});
-    REQUIRE(h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+    REQUIRE(h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                             "application/x-www-form-urlencoded") != nullptr);
     const std::size_t pushes_before_delete = h.pushes.size();
 
-    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/delete", "",
+    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/delete?acknowledge_empty_rule_set=true", "",
                                "application/x-www-form-urlencoded");
     REQUIRE(res != nullptr);
     CHECK(res->status == 200);
@@ -727,7 +736,7 @@ TEST_CASE("deploy_baseline: a push that reports a degraded store read audits deg
     h.seed_baseline("bl1", "BL1", {"g1"});
     h.push_result = -2;
 
-    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                                "application/x-www-form-urlencoded");
     REQUIRE(res != nullptr);
     CHECK(res->status == 200);
@@ -748,7 +757,7 @@ TEST_CASE("deploy_baseline: with no push function wired it is NOT audited as a s
     h.seed_guard("g1", "GuardOne");
     h.seed_baseline("bl1", "BL1", {"g1"});
 
-    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+    auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                                "application/x-www-form-urlencoded");
     REQUIRE(res != nullptr);
     CHECK(h.audit_count("guaranteed_state.baseline.deploy", "degraded") == 0);
@@ -769,10 +778,10 @@ TEST_CASE("delete_baseline_action: every outcome of the convergence push is told
         Harness h;
         h.seed_guard("g1", "GuardOne");
         h.seed_baseline("bl1", "BL1", {"g1"});
-        REQUIRE(h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+        REQUIRE(h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                                 "application/x-www-form-urlencoded") != nullptr);
         h.push_result = -2;
-        auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/delete", "",
+        auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/delete?acknowledge_empty_rule_set=true", "",
                                    "application/x-www-form-urlencoded");
         REQUIRE(res != nullptr);
         CHECK_FALSE(h.baselines->get_baseline("bl1").has_value());
@@ -789,10 +798,10 @@ TEST_CASE("delete_baseline_action: every outcome of the convergence push is told
         Harness h;
         h.seed_guard("g1", "GuardOne");
         h.seed_baseline("bl1", "BL1", {"g1"});
-        REQUIRE(h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+        REQUIRE(h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                                 "application/x-www-form-urlencoded") != nullptr);
         h.push_result = 4;
-        auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/delete", "",
+        auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/delete?acknowledge_empty_rule_set=true", "",
                                    "application/x-www-form-urlencoded");
         REQUIRE(res != nullptr);
         const auto* row = last_audit(h, action);
@@ -805,10 +814,10 @@ TEST_CASE("delete_baseline_action: every outcome of the convergence push is told
         Harness h;
         h.seed_guard("g1", "GuardOne");
         h.seed_baseline("bl1", "BL1", {"g1"});
-        REQUIRE(h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+        REQUIRE(h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                                 "application/x-www-form-urlencoded") != nullptr);
         h.push_result = 0;
-        REQUIRE(h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/delete", "",
+        REQUIRE(h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/delete?acknowledge_empty_rule_set=true", "",
                                 "application/x-www-form-urlencoded") != nullptr);
         const auto* row = last_audit(h, action);
         REQUIRE(row != nullptr);
@@ -819,7 +828,7 @@ TEST_CASE("delete_baseline_action: every outcome of the convergence push is told
         Harness h;
         h.seed_baseline("bl1", "BL1", {});
         h.push_result = -2;  // would read as a degrade if the push were (wrongly) consulted
-        auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/delete", "",
+        auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/delete?acknowledge_empty_rule_set=true", "",
                                    "application/x-www-form-urlencoded");
         REQUIRE(res != nullptr);
         CHECK(h.pushes.empty());
@@ -833,9 +842,9 @@ TEST_CASE("delete_baseline_action: every outcome of the convergence push is told
         Harness h{/*with_metrics=*/true, /*with_push=*/false};
         h.seed_guard("g1", "GuardOne");
         h.seed_baseline("bl1", "BL1", {"g1"});
-        REQUIRE(h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+        REQUIRE(h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                                 "application/x-www-form-urlencoded") != nullptr);
-        auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/delete", "",
+        auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/delete?acknowledge_empty_rule_set=true", "",
                                    "application/x-www-form-urlencoded");
         REQUIRE(res != nullptr);
         CHECK_FALSE(h.baselines->get_baseline("bl1").has_value());
@@ -1114,7 +1123,7 @@ TEST_CASE("Guardian MUTATING fragments deny a service-scoped token, regardless o
     REQUIRE(create_baseline != nullptr);
     CHECK(create_baseline->status == 403);
 
-    auto deploy = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+    auto deploy = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                                   "application/x-www-form-urlencoded");
     REQUIRE(deploy != nullptr);
     CHECK(deploy->status == 403);
@@ -1172,7 +1181,7 @@ TEST_CASE("Guardian mutating fragments are still gated on GuaranteedState:Write/
     REQUIRE(create_guard != nullptr);
     CHECK(create_guard->status == 403);
 
-    auto deploy = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+    auto deploy = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                                   "application/x-www-form-urlencoded");
     REQUIRE(deploy != nullptr);
     CHECK(deploy->status == 403);
@@ -1388,7 +1397,7 @@ TEST_CASE("guard /page still renders assertion values normally for an "
 namespace {
 void deploy_via_baseline(Harness& h, const std::string& guard_id, const std::string& bid = "bl1") {
     h.seed_baseline(bid, bid, {guard_id});
-    auto dep = h.sink.dispatch("POST", "/fragments/guardian/baseline/" + bid + "/deploy", "",
+    auto dep = h.sink.dispatch("POST", "/fragments/guardian/baseline/" + bid + "/deploy?acknowledge_empty_rule_set=true", "",
                                "application/x-www-form-urlencoded");
     REQUIRE(dep != nullptr);
     REQUIRE(dep->status == 200);
@@ -1630,7 +1639,7 @@ TEST_CASE("#4252: a real status row for a DIFFERENT rule (same agent) does not "
     auto ruleB = make_rule_with_spark("svcB", "SvcB", "service-status-change");
     h.seed_rule(ruleB);
     h.seed_baseline("bl1", "bl1", {"regA", "svcB"});
-    auto dep = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+    auto dep = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                                "application/x-www-form-urlencoded");
     REQUIRE(dep != nullptr);
     REQUIRE(dep->status == 200);
@@ -1709,7 +1718,7 @@ TEST_CASE("#4252: an agent with MULTIPLE unenforced pairs is counted ONCE in the
     h.seed_rule(rule1);
     h.seed_rule(rule2);
     h.seed_baseline("bl1", "bl1", {"reg1", "reg2"});
-    auto dep = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+    auto dep = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                                "application/x-www-form-urlencoded");
     REQUIRE(dep != nullptr);
     REQUIRE(dep->status == 200);
@@ -2068,7 +2077,7 @@ TEST_CASE("events fragment: a live empty log is honest, and the polled route pro
 TEST_CASE("guard toggle and baseline Deploy/Re-deploy ask for confirmation before posting",
           "[pg][guardian_routes][confirm]") {
     Harness h;
-    h.seed_guard("g1", "GuardOne");
+    h.seed_rule(armable_rule("g1", "GuardOne"));
     h.seed_baseline("bl1", "BL1", {"g1"});
 
     auto guards = h.sink.Get("/fragments/guardian/guards");
@@ -2091,7 +2100,7 @@ TEST_CASE("guard toggle and baseline Deploy/Re-deploy ask for confirmation befor
     CHECK(dep_tag.find("every in-scope agent enforces") != std::string::npos);
 
     // Deployed: "Re-deploy" on the list and on the Baseline page.
-    auto deployed = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+    auto deployed = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                                     "application/x-www-form-urlencoded");
     REQUIRE(deployed != nullptr);
     auto list2 = h.sink.Get(kBaselinesPath);
@@ -2450,7 +2459,7 @@ TEST_CASE("every cookie-authorized Guardian mutation refuses a cross-origin post
         "/fragments/guardian/guards?name=NewGuard",
         "/fragments/guardian/guard/g1/enabled?value=0",
         "/fragments/guardian/baselines?name=NewBL",
-        "/fragments/guardian/baseline/bl1/deploy",
+        "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true",
         "/fragments/guardian/baseline/bl1/delete",
         "/fragments/guardian/baseline/bl1?name=Renamed",
     };
@@ -2662,7 +2671,7 @@ TEST_CASE("a decommissioned device leaves the Guardian overview, the guard views
     h.seed_rule(make_rule_with_spark("r2", "GuardTwo", "service-status-change"));
     h.seed_baseline("bl1", "bl1", {"r1", "r2"});
     {
-        auto dep = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
+        auto dep = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true", "",
                                    "application/x-www-form-urlencoded");
         REQUIRE(dep != nullptr);
         REQUIRE(dep->status == 200);
@@ -2966,7 +2975,7 @@ TEST_CASE("Guardian form writes do nothing when the caller no longer resolves",
          std::to_string(h.baselines->get_baseline("bl1")->updated_at));
     CHECK(h.baseline_named("BL1").has_value());
 
-    post("/fragments/guardian/baseline/bl1/deploy");
+    post("/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true");
     auto bl = h.baselines->get_baseline("bl1");
     REQUIRE(bl.has_value());
     CHECK(bl->lifecycle != kBaselineDeployed);
@@ -3578,7 +3587,7 @@ TEST_CASE("baseline update (fragment): a deployed Baseline keeps its deploy stat
     h.seed_guard("g2", "GuardTwo");
     seed_described(h, "bl1", "BL1", "desc", {"g1"});
     h.session_user = "deployer";
-    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy") != nullptr);
+    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true") != nullptr);
     auto before = h.baselines->get_baseline("bl1");
     REQUIRE(before.has_value());
     REQUIRE(before->lifecycle == kBaselineDeployed);
@@ -4010,7 +4019,7 @@ TEST_CASE("baseline deploy (fragment): success pins body, toast, audit row, fiel
     h.push_result = 3;
     const auto gen_before = generation(h);
 
-    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true");
     REQUIRE(res != nullptr);
     CHECK(res->status == 200);
     CHECK(res->get_header_value("HX-Trigger") == kDeployedToast);
@@ -4046,7 +4055,7 @@ TEST_CASE("baseline deploy (fragment): an empty Baseline deploys an empty snapsh
     // As it stands: a Baseline with no members deploys, snapshots "[]" and pushes.
     Harness h;
     h.seed_baseline("bl1", "BL1", {});
-    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true");
     REQUIRE(res != nullptr);
     CHECK(res->get_header_value("HX-Trigger") == kDeployedToast);
     auto bl = h.baselines->get_baseline("bl1");
@@ -4065,12 +4074,12 @@ TEST_CASE("baseline deploy (fragment): a re-deploy refreshes the snapshot and th
     h.seed_guard("g2", "GuardTwo");
     h.seed_baseline("bl1", "BL1", {"g1"});
     h.session_user = "first";
-    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy") != nullptr);
+    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true") != nullptr);
     REQUIRE(h.baselines->set_members("bl1", {"g1", "g2"}));
     h.session_user = "second";
     h.audit_log.clear();
 
-    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true");
     REQUIRE(res != nullptr);
     auto bl = h.baselines->get_baseline("bl1");
     REQUIRE(bl.has_value());
@@ -4090,7 +4099,7 @@ TEST_CASE("baseline deploy (fragment): every push outcome has its own toast and 
 
     SECTION("-1: the push did not run") {
         h.push_result = -1;
-        auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true");
         REQUIRE(res != nullptr);
         CHECK(res->get_header_value("HX-Trigger") == kDeployNotPushedToast);
         REQUIRE(h.audit_log.size() == 1);
@@ -4100,7 +4109,7 @@ TEST_CASE("baseline deploy (fragment): every push outcome has its own toast and 
     }
     SECTION("-2: a store read degraded") {
         h.push_result = -2;
-        auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true");
         REQUIRE(res != nullptr);
         CHECK(res->get_header_value("HX-Trigger") == kDeployDegradedToast);
         REQUIRE(h.audit_log.size() == 1);
@@ -4112,7 +4121,7 @@ TEST_CASE("baseline deploy (fragment): every push outcome has its own toast and 
     }
     SECTION("zero agents reached is still a success") {
         h.push_result = 0;
-        auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true");
         REQUIRE(res != nullptr);
         CHECK(res->get_header_value("HX-Trigger") == kDeployedToast);
         REQUIRE(h.audit_log.size() == 1);
@@ -4132,7 +4141,7 @@ TEST_CASE("baseline deploy (fragment): no push function wired audits success wit
     h.seed_guard("g1", "GuardOne");
     h.seed_baseline("bl1", "BL1", {"g1"});
     const auto gen_before = generation(h);
-    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true");
     REQUIRE(res != nullptr);
     CHECK(res->get_header_value("HX-Trigger") == kDeployNotPushedToast);
     REQUIRE(h.audit_log.size() == 1);
@@ -4145,7 +4154,7 @@ TEST_CASE("baseline deploy (fragment): no push function wired audits success wit
 TEST_CASE("baseline deploy (fragment): an unknown id is a modal panel and a denied audit row",
           "[pg][guardian_routes][baseline][deploy][characterization]") {
     Harness h;
-    auto res = post_form(h, "/fragments/guardian/baseline/nope/deploy");
+    auto res = post_form(h, "/fragments/guardian/baseline/nope/deploy?acknowledge_empty_rule_set=true");
     REQUIRE(res != nullptr);
     CHECK(res->status == 200);
     CHECK(res->body == modal_panel("Baseline not found."));
@@ -4162,7 +4171,7 @@ TEST_CASE("baseline deploy (fragment): with no Baseline store wired it is a pane
           "[pg][guardian_routes][baseline][deploy][characterization]") {
     Harness h{/*with_metrics=*/true, /*with_push=*/true, /*with_baseline_store=*/false};
     h.seed_baseline("bl1", "BL1", {});
-    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true");
     REQUIRE(res != nullptr);
     CHECK(res->body == modal_panel("Baseline store unavailable."));
     REQUIRE(h.audit_log.size() == 1);
@@ -4177,7 +4186,7 @@ TEST_CASE("baseline deploy (fragment): a baseline read that degrades is its own 
     Harness h;
     h.seed_baseline("bl1", "BL1", {});
     h.bl_db_pg->drop_now();
-    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true");
     REQUIRE(res != nullptr);
     CHECK(res->status == 200);
     CHECK(res->body ==
@@ -4197,7 +4206,7 @@ TEST_CASE("baseline deploy (fragment): a member read that degrades aborts before
     drop_member_table(h);
     const auto gen_before = generation(h);
 
-    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true");
     REQUIRE(res != nullptr);
     CHECK(res->status == 200);
     CHECK(res->body == modal_panel("Deploy failed: baseline store degraded, could not read the "
@@ -4221,7 +4230,7 @@ TEST_CASE("baseline deploy (fragment): a refused row write is a failure row, no 
     refuse_writes_on_baselines(h, "UPDATE");
     const auto gen_before = generation(h);
 
-    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true");
     REQUIRE(res != nullptr);
     CHECK(res->status == 200);
     CHECK(has(res->body, "<div class=\"gs-modal-card\"><div class=\"gs-modal-body\">"
@@ -4244,7 +4253,7 @@ TEST_CASE("baseline deploy (fragment): a caller that stops resolving after the r
     h.seed_baseline("bl1", "BL1", {"g1"});
     h.auth_live_calls = 1;
     const auto gen_before = generation(h);
-    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true");
     REQUIRE(res != nullptr);
     CHECK(h.auth_calls == 2);
     CHECK(res->status == 200);
@@ -4263,7 +4272,7 @@ TEST_CASE("baseline deploy (fragment): a lost audit row sets Sec-Audit-Failed an
     h.seed_guard("g1", "GuardOne");
     h.seed_baseline("bl1", "BL1", {"g1"});
     h.audit_ok = false;
-    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true");
     REQUIRE(res != nullptr);
     CHECK(res->status == 200);
     CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
@@ -4281,7 +4290,7 @@ TEST_CASE("baseline fragment routes: /deploy and /delete never reach the update 
     seed_described(h, "bl1", "BL1", "desc", {"g1"});
 
     SECTION("a deploy post carrying update fields renames and re-members nothing") {
-        auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?name=Hijacked&guards=");
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?name=Hijacked&guards=&acknowledge_empty_rule_set=true");
         REQUIRE(res != nullptr);
         auto bl = h.baselines->get_baseline("bl1");
         REQUIRE(bl.has_value());
@@ -4293,7 +4302,7 @@ TEST_CASE("baseline fragment routes: /deploy and /delete never reach the update 
     }
     SECTION("deploy is gated on Push alone: Write denied does not stop it") {
         h.denied = {"GuaranteedState:Write"};
-        auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true");
         REQUIRE(res != nullptr);
         CHECK(res->status == 200);
         CHECK(h.baselines->get_baseline("bl1")->lifecycle == kBaselineDeployed);
@@ -4362,14 +4371,14 @@ TEST_CASE("baseline delete (fragment): a deployed Baseline bumps the generation 
     Harness h;
     h.seed_guard("g1", "GuardOne");
     h.seed_baseline("bl1", "BL1", {"g1"});
-    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy") != nullptr);
+    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true") != nullptr);
     h.audit_log.clear();
     h.pushes.clear();
     h.baseline_mutations = 0;
     h.push_result = 2;
     const auto gen_before = generation(h);
 
-    auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete");
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete?acknowledge_empty_rule_set=true");
     REQUIRE(res != nullptr);
     CHECK(res->get_header_value("HX-Trigger") == kDeletedToast);
     REQUIRE(h.pushes.size() == 1);
@@ -4388,12 +4397,12 @@ TEST_CASE("baseline delete (fragment): the deployed push outcomes carry their fu
     Harness h;
     h.seed_guard("g1", "GuardOne");
     h.seed_baseline("bl1", "BL1", {"g1"});
-    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy") != nullptr);
+    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true") != nullptr);
     h.audit_log.clear();
 
     SECTION("-1: the push did not run") {
         h.push_result = -1;
-        auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete");
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete?acknowledge_empty_rule_set=true");
         REQUIRE(res != nullptr);
         CHECK(res->get_header_value("HX-Trigger") == kDeleteNotPushedToast);
         REQUIRE(h.audit_log.size() == 1);
@@ -4403,7 +4412,7 @@ TEST_CASE("baseline delete (fragment): the deployed push outcomes carry their fu
     }
     SECTION("-2: a store read degraded") {
         h.push_result = -2;
-        auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete");
+        auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete?acknowledge_empty_rule_set=true");
         REQUIRE(res != nullptr);
         CHECK(res->get_header_value("HX-Trigger") == kDeleteDegradedToast);
         REQUIRE(h.audit_log.size() == 1);
@@ -4465,13 +4474,13 @@ TEST_CASE("baseline delete (fragment): a refused row delete is a failure row and
     Harness h;
     h.seed_guard("g1", "GuardOne");
     h.seed_baseline("bl1", "BL1", {"g1"});
-    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy") != nullptr);
+    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy?acknowledge_empty_rule_set=true") != nullptr);
     h.audit_log.clear();
     h.pushes.clear();
     refuse_writes_on_baselines(h, "DELETE");
     const auto gen_before = generation(h);
 
-    auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete");
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/delete?acknowledge_empty_rule_set=true");
     REQUIRE(res != nullptr);
     CHECK(res->status == 200);
     CHECK(has(res->body, "<div class=\"gs-modal-card\"><div class=\"gs-modal-body\">"
