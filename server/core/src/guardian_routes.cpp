@@ -1623,13 +1623,22 @@ FormVersionToken parse_form_version_token(const httplib::Request& req) {
 
 // The dashboard form posts member Guards by NAME; the store keys membership on rule_id, so a name
 // is resolved to its rule_id through the Guard store. An unknown name (free-typed, not from the
-// datalist) is reported rather than silently dropped. With no open Guard store nothing is
-// resolved and the posted names are ignored.
+// datalist) is reported rather than silently dropped. With no open Guard store no name can be
+// resolved, so a create that posted any name is refused, and so is every update (`replaces`): an
+// update stores the resolved list as the Baseline's members, and the edit form shows no member
+// chips without the store, so an empty list there would erase every member.
 std::expected<std::vector<std::string>, std::string>
-resolve_posted_guard_names(const httplib::Request& req, GuaranteedStateStore* store) {
+resolve_posted_guard_names(const httplib::Request& req, GuaranteedStateStore* store, bool replaces) {
     std::vector<std::string> member_ids;
-    if (!store || !store->is_open())
+    if (!store || !store->is_open()) {
+        const size_t posted = req.get_param_value_count("guards");
+        bool any_name = false;
+        for (size_t i = 0; i < posted && !any_name; ++i)
+            any_name = !req.get_param_value("guards", i).empty();
+        if (replaces || any_name)
+            return std::unexpected(std::string("Guard store unavailable. Try again later."));
         return member_ids;
+    }
     std::unordered_map<std::string, std::string> name_to_id;
     for (const auto& r : store->list_rules().value_or(std::vector<GuaranteedStateRuleRow>{}))
         name_to_id.emplace(r.name, r.rule_id);
@@ -1685,7 +1694,7 @@ void GuardianRoutes::create_baseline_from_form(const httplib::Request& req,
     // The order of the checks is the shared operation's: store, name, member names, then the
     // acting session, then the writes.
     auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_);
-    deps.resolve_members = [&] { return resolve_posted_guard_names(req, store_); };
+    deps.resolve_members = [&] { return resolve_posted_guard_names(req, store_, false); };
     // The session is resolved lazily, once the reads and checks are done; a gone credential means
     // nothing is created (the gate has written its 401).
     deps.actor_fn = [&]() -> std::optional<std::string> {
@@ -1895,7 +1904,7 @@ void GuardianRoutes::update_baseline_from_form(const httplib::Request& req, http
     // description is left alone because the form has no description field) and replaces the
     // members (a form with no `guards` field clears them).
     auto deps = dashboard_baseline_ops(baseline_store_, store_, push_fn_);
-    deps.resolve_members = [&] { return resolve_posted_guard_names(req, store_); };
+    deps.resolve_members = [&] { return resolve_posted_guard_names(req, store_, true); };
     deps.actor_fn = [&]() -> std::optional<std::string> {
         const auto session = auth_fn_(req, res);
         if (!session)

@@ -224,8 +224,10 @@ struct Harness {
     // review.
     // `with_baseline_store=false` registers the routes with no BaselineStore wired (a null
     // pointer), while `baselines` still exists for the test's own assertions.
+    // `with_guard_store=false` registers the routes with no Guard store wired, while `store`
+    // still exists for the test's own seeding and assertions.
     explicit Harness(bool with_metrics = true, bool with_push = true,
-                     bool with_baseline_store = true) {
+                     bool with_baseline_store = true, bool with_guard_store = true) {
         if (yuzu::test::pg_admin_dsn_env() == nullptr) {
             SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
         }
@@ -306,7 +308,8 @@ struct Harness {
         };
 
         routes.set_list_read_fn(list_read_fn);
-        routes.register_routes(sink, auth_fn, perm_fn, audit_fn, emit_fn, store.get(),
+        routes.register_routes(sink, auth_fn, perm_fn, audit_fn, emit_fn,
+                               with_guard_store ? store.get() : nullptr,
                                with_baseline_store ? baselines.get() : nullptr, agents_json_fn,
                                with_push ? GuardianRoutes::PushFn{push_fn} : GuardianRoutes::PushFn{},
                                with_metrics ? &metrics : nullptr,
@@ -886,6 +889,36 @@ TEST_CASE("update_baseline_from_form without Read refuses before the form can be
     REQUIRE(bl.has_value());
     CHECK(bl->name == "BL1");
     CHECK(h.baselines->get_members("bl1").size() == 1);
+}
+
+TEST_CASE("update_baseline_from_form with no Guard store refuses and keeps the members",
+          "[pg][guardian_routes][baseline][update]") {
+    // With no open Guard store no posted name can be resolved, and the edit form shows no member
+    // chips, so an empty resolved list would replace every stored member with nothing.
+    Harness h{/*with_metrics=*/true, /*with_push=*/true, /*with_baseline_store=*/true,
+              /*with_guard_store=*/false};
+    h.seed_guard("g1", "GuardOne");
+    h.seed_baseline("bl1", "BL1", {"g1"});
+
+    const auto before = h.baselines->get_baseline("bl1");
+    REQUIRE(before.has_value());
+    auto res = h.sink.dispatch("POST",
+                               "/fragments/guardian/baseline/bl1?name=Renamed&expected_updated_at=" +
+                                   std::to_string(before->updated_at),
+                               "", "application/x-www-form-urlencoded");
+    REQUIRE(res != nullptr);
+    CHECK(res->body.find("Guard store unavailable") != std::string::npos);
+    auto bl = h.baselines->get_baseline("bl1");
+    REQUIRE(bl.has_value());
+    CHECK(bl->name == "BL1");
+    CHECK(h.baselines->get_members("bl1").size() == 1);
+
+    // A create that names a Guard is refused the same way and stores nothing.
+    auto created = h.sink.dispatch("POST", std::string(kBaselinesPath) + "?name=BL2&guards=GuardOne",
+                                   "", "application/x-www-form-urlencoded");
+    REQUIRE(created != nullptr);
+    CHECK(created->body.find("Guard store unavailable") != std::string::npos);
+    CHECK(h.baselines->list_baselines().size() == 1);
 }
 
 TEST_CASE("create_baseline_from_form rejects an unknown member Guard name",
