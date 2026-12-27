@@ -1058,9 +1058,25 @@ int do_connected(yuzu::CommandContext& ctx) {
 #if defined(__linux__) && !defined(YUZU_HAVE_LIBSYSTEMD)
 constexpr std::uint8_t kWifiLinuxRung = 2;
 constexpr const char* kWifiLinuxMechanism = "nmcli via the argv runner (built without libsystemd)";
+constexpr const char* kWifiLinuxListFallback =
+    "runs nmcli, which rescans, via the argv runner, then an iw/iwlist text dump. "
+    "Not yet exercised against a real Wi-Fi radio";
+constexpr const char* kWifiLinuxConnectedFallback =
+    "runs nmcli via the argv runner, then an iwconfig ESSID/Signal blob. "
+    "Not yet exercised against a real Wi-Fi radio";
 #else
 constexpr std::uint8_t kWifiLinuxRung = 1;
 constexpr const char* kWifiLinuxMechanism = "NetworkManager D-Bus (sd-bus)";
+constexpr const char* kWifiLinuxListFallback =
+    "reads NetworkManager's cached AccessPoints and does not itself initiate a scan "
+    "(falls through to nmcli, which rescans, when NM reports no finished scan); then "
+    "falls back to nmcli via the argv runner (rung 2), then an iw/iwlist text dump. "
+    "Not yet exercised against a real Wi-Fi radio";
+constexpr const char* kWifiLinuxConnectedFallback =
+    "reports the device interface (e.g. wlan0) in the connection column rather than "
+    "the NetworkManager profile name; falls back to nmcli via the argv runner "
+    "(rung 2), then an iwconfig ESSID/Signal blob. Not yet exercised against a real "
+    "Wi-Fi radio";
 #endif
 
 // Both Linux legs are CONSTRAINED, not SUPPORTED, and that is a deliberate
@@ -1089,10 +1105,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .action      = */ "list_networks",
         /* .linux_leg   = */
         {kWifiLinuxSupport, kWifiLinuxRung, kWifiLinuxMechanism,
-         "reads NetworkManager's cached AccessPoints and does not itself initiate a scan "
-         "(falls through to nmcli, which rescans, when NM reports no finished scan); then "
-         "falls back to nmcli via the argv runner (rung 2), then an iw/iwlist text dump. "
-         "Not yet exercised against a real Wi-Fi radio"},
+         kWifiLinuxListFallback},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 2, "airport -s / system_profiler via argv runner",
          "airport was removed in macOS 14 (Sonoma); the system_profiler "
@@ -1106,10 +1119,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         /* .action      = */ "connected",
         /* .linux_leg   = */
         {kWifiLinuxSupport, kWifiLinuxRung, kWifiLinuxMechanism,
-         "reports the device interface (e.g. wlan0) in the connection column rather than "
-         "the NetworkManager profile name; falls back to nmcli via the argv runner "
-         "(rung 2), then an iwconfig ESSID/Signal blob. Not yet exercised against a real "
-         "Wi-Fi radio"},
+         kWifiLinuxConnectedFallback},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1, "CoreWLAN",
          "Location Services (macOS 14+) may withhold SSID/BSSID from a background daemon"},

@@ -240,6 +240,13 @@ TEST_CASE("wifi plugin: capability descriptors state the rung this binary can ac
     CHECK(std::string_view{list_networks->linux_leg.fallback}.find("nmcli") !=
           std::string_view::npos);
     CHECK(std::string_view{connected->linux_leg.fallback}.find("nmcli") != std::string_view::npos);
+#if defined(__linux__) && !defined(YUZU_HAVE_LIBSYSTEMD)
+    // No D-Bus rung is compiled in, so the prose names none of what only that rung does.
+    CHECK(std::string_view{list_networks->linux_leg.fallback}.find("AccessPoints") ==
+          std::string_view::npos);
+    CHECK(std::string_view{connected->linux_leg.fallback}.find("profile name") ==
+          std::string_view::npos);
+#endif
 }
 
 #endif // !_WIN32
