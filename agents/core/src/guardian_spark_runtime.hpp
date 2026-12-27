@@ -2537,6 +2537,9 @@ private:
     /// (another caller, or a prior retry, is already driving it, or it already
     /// completed). Never called with either runtime lock held.
     void submit_disarm_off_lock(const std::shared_ptr<KeyClaim>& claim);
+    /// Submit a Disarm head the caller has already flipped to Dispatching under
+    /// registry_mu_, and settle the admission result. Same lock rules as above.
+    void drive_dispatching_disarm_off_lock(const std::shared_ptr<KeyClaim>& claim);
     /// The submit() completion callback for a DISARM claim, on the detached worker
     /// (rung 9c PR-2 Unit 3): pop it and dispatch the next head ("refill" - an arm
     /// queued behind it) on a real completion; on a worker throw, retain it exactly

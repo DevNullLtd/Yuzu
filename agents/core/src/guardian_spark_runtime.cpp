@@ -451,6 +451,12 @@ void GuardianSparkRuntime::submit_disarm_off_lock(const std::shared_ptr<KeyClaim
                     // driving it, or it already completed
         claim->dispatch = ClaimDispatch::Dispatching;
     }
+    drive_dispatching_disarm_off_lock(claim);
+}
+
+void GuardianSparkRuntime::drive_dispatching_disarm_off_lock(
+    const std::shared_ptr<KeyClaim>& claim) {
+    const std::string key = claim->key;
     // rung 9c PR-2 Unit 3 (Astra opine review Blocker 4): genuinely non-blocking now -
     // submit(), not run(). detach_rule()/detach_all() (this function's only callers
     // besides attach_core()'s own off-lock prior-disarm/retained-head drives) return
