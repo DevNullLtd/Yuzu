@@ -15,6 +15,7 @@
 #include "mcp_input_schema.hpp" // input-schema subset compiler (#2405 C8 pre-approval gate)
 #include "mcp_instruction_execute.hpp" // execute_instruction_definition: bounds + rendering over instruction_execute (#2146)
 #include "mcp_instruction_authoring.hpp" // the nine instruction-definition / instruction-set authoring twins (#2146 batch C)
+#include "mcp_gate_refusal.hpp" // GateRefusalAnswer: every gate refusal on /mcp/v1/ is a JSON-RPC error
 #include "mcp_jsonrpc.hpp"
 #include "discovered_devices_model.hpp" // list_discovered_devices shared builders
 #include "mcp_orientation.hpp" // shared initialize.instructions / yuzu://about source (2g PR 1)
@@ -50,6 +51,7 @@
 #include "openapi_spec_access.hpp"      // openapi_spec_json() (discover_routes tool)
 #include "outbound_url_policy.hpp"       // url_audit_detail: audit rows never carry a destination URL in full
 #include "outbound_submit_ticket.hpp" // submit_outbound_request: the approval gate's own checks and ticket subject
+#include "guardian_baseline_ops.hpp" // baseline_id_is_wellformed: the one 12-hex check
 #include "guardian_order_json.hpp"       // UP-14: the shared JSON of a device's ordering block (REST twin)
 #include "guardian_rule_body_shape.hpp" // SG-5: the one rule type table and value sets
 #include "guardian_rule_spec.hpp"        // #2146 Batch B1: derive_rule_spec / dangerous_enforce_in_spec (create/update)
@@ -1011,7 +1013,8 @@ static const ToolDef kTools[] = {
      "For the typed installed-software inventory (name/version/publisher per device, "
      "fleet-queryable), use query_installed_software instead. The typed daily-sync sources "
      "(installed_software, app_perf, device_ci, software_licensing, app_usage, "
-     "certificate_inventory) are never returned here; use their typed tools. Paging is by cursor: "
+     "certificate_inventory, protection) are never returned here; use their typed tools where "
+     "they exist. Paging is by cursor: "
      "`limit` is 1..1000 (default 100), above 1000 is clamped to 1000, below 1 or not an integer "
      "is an error; pass the previous page's `next_cursor` back unchanged as `cursor` until it is "
      "null (a cursor is valid only with the same `agent_id`, `plugin`, `since` and `until`, "
@@ -1467,11 +1470,15 @@ static const ToolDef kTools[] = {
      "error. Input is strict: an unknown argument, a token outside the vocabulary or a limit "
      "outside 1-1000 is an error, never ignored. Each served page is audited and is refused if "
      "the audit row cannot be saved; the denied row for a confined caller's not-found is best "
-     "effort. A read that cannot be served is an error with retry_after_ms, never an "
-     "empty page; a confined caller's read of a very large set of visible devices that fails "
-     "the same way on each try repeats the same retry_after_ms, so stop after a few attempts "
-     "and narrow the filters or the limit. A call for a server built without the fleet-read "
-     "gate carries no retry_after_ms. Twin of GET /api/v1/executions/{id}/targets.",
+     "effort. A read that cannot be served is an error, never an empty page. retry_after_ms "
+     "is set only for a store fault or an audit row that could not be saved; it is null when "
+     "the server has no fleet-read gate or no execution tracker, when a confined caller's "
+     "identity cannot be resolved, and when the target list read exceeded the server's "
+     "statement time limit (do not repeat that call: narrow the filters or the limit). A "
+     "fault of the run lookup or of the confined status read before it answers the "
+     "store-fault hint whatever its cause. A degraded read tries "
+     "to write one generic failure audit row, best effort, so a retry loop adds one row per "
+     "try: stop after 3 attempts. Twin of GET /api/v1/executions/{id}/targets.",
      R"j({"type":"object","properties":{"execution_id":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,128}$","maxLength":128,"description":"Execution ID"},"disposition":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","enum":["contacted","offline","not_sent","quarantined","plugin_absent","os_kill_switched","concurrency_skipped","withheld"]},"description":"Keep only rows with one of these dispositions"},"outcome":{"type":"array","minItems":1,"maxItems":9,"items":{"type":"string","enum":["success","failure","timeout","rejected","timed_out","unknown","not_delivered","undetermined","none"]},"description":"Keep only rows with one of these outcomes; none selects rows with no outcome decided"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100,"description":"Rows per page"},"cursor":{"type":"string","maxLength":512,"description":"next_cursor of the previous page; omit for the first page. The limit is 512 BYTES, not characters (a multi-byte character counts for each of its bytes), and the value must be well-formed UTF-8 with no NUL; any other value is refused with invalid cursor. A device id that holds another control byte is a valid cursor as it is returned"}},"required":["execution_id"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"execution_id":{"type":"string"},"population":{"type":["string","null"],"enum":["listed","connected_only",null],"description":"listed, or connected_only when a scope or broadcast chose the targets; null for a confined caller and for a run with no saved list"},"targets_state":{"type":"string","enum":["","expected","recorded"],"description":"Empty when the list was not recorded, expected while it is being saved, recorded once saved"},"targets_incomplete":{"type":"boolean","description":"True when the list may be partial or a send's list is not saved yet"},"targets":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"disposition":{"type":"string","enum":["contacted","offline","not_sent","quarantined","plugin_absent","os_kill_switched","concurrency_skipped","withheld"]},"outcome":{"type":"string","enum":["","success","failure","timeout","rejected","timed_out","unknown","not_delivered","undetermined"],"description":"Empty while undecided"},"resolved_at":{"type":"integer","description":"Epoch seconds the outcome was decided; 0 while undecided"},"last_signal_at":{"type":"integer","description":"Epoch seconds the server last recorded an answer or gateway outcome for the device in this run; 0 if none was recorded (a reconciled outcome can leave it 0)"}},"required":["agent_id","disposition","outcome","resolved_at","last_signal_at"]}},"page_size":{"type":"integer","description":"The limit used"},"has_more":{"type":"boolean"},"next_cursor":{"type":"string"}},"required":["execution_id","population","targets_state","targets_incomplete","targets","page_size","has_more","next_cursor"]})j"},
 
@@ -2229,7 +2236,7 @@ static const ToolDef kTools[] = {
      "service-scoped API token are refused. A degraded store is an internal error with "
      "retry_after_ms, never not-found or a partial detail; the same retryable error is also "
      "answered when the Baseline is edited or re-deployed while the detail is being read (the "
-     "check compares updated_at and deployed_at at one-second resolution); an unknown baseline_id is an "
+     "check compares updated_at, which moves forward on every write, and deployed_at); an unknown baseline_id is an "
      "invalid-params error (not found). Mirrors GET "
      "/api/v1/guaranteed-state/baselines/{baseline_id}.",
      R"({"type":"object","properties":{"baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$","minLength":12,"maxLength":12}},"required":["baseline_id"],"additionalProperties":false})",
@@ -4638,7 +4645,7 @@ static const ToolDef kTools[] = {
     // lockout lifecycle; this is the first. New "Account lockout" family in
     // mcp_orientation.cpp.
     {"unlock_account",
-     "Clear a local account's failed-login lockout counter AND its second-factor (MFA) failure lock (SOC 2 CC6.3 operability path — the "
+     "Clear a local account's failed-login lockouts (the account's and every source address's) AND its second-factor (MFA) failure lock (SOC 2 CC6.3 operability path — the "
      "lockout also auto-expires on its own after the lockout window). Self-target is permitted: "
      "clearing your own lockout is recoverable. Requires the Postgres auth store (AuthDB) — "
      "answers 'lockout subsystem unavailable' if it is not wired, same as the REST route. "
@@ -5206,10 +5213,12 @@ static const ToolDef kTools[] = {
      "that is not yours reads as not found). Mirrors GET /api/v1/deployments/{id}. "
      "Read-only: it never advances the engine and writes no per-poll audit row. Counts are "
      "exact from the run row; devices are ordered by hostname then agent id and capped by limit "
-     "(default 500, max 5000) with truncated set when more exist. Requires "
-     "SoftwareDeployment:Read.",
+     "(default 500, max 5000) with truncated set when more exist. four_eyes_hold is non-null "
+     "while four-eyes holds a running deployment that still has a device waiting to be staged or "
+     "run: nothing more is staged or run until it lifts. "
+     "Requires SoftwareDeployment:Read.",
      R"j({"type":"object","properties":{"deployment_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9a-f]+$","description":"The deployment id (from list_deployments); 16 hex characters"},"limit":{"type":"integer","minimum":1,"maximum":5000,"description":"Max device rows; defaults to 500"}},"required":["deployment_id"]})j",
-     R"j({"type":"object","properties":{"data":{"type":"object","properties":{"deployment_id":{"type":"string"},"source_run_id":{"type":"string"},"name":{"type":"string"},"artifact_filename":{"type":"string"},"artifact_sha256":{"type":"string"},"has_args":{"type":"boolean","description":"Installer arguments are set (the arguments themselves are never returned)"},"status":{"type":"string","description":"running | complete"},"state":{"type":"object","properties":{"code":{"type":"string"},"label":{"type":"string"},"tone":{"type":"string"}}},"created_at_ms":{"type":"integer"},"completed_at_ms":{"type":"integer"},"total":{"type":"integer"},"succeeded":{"type":"integer"},"failed":{"type":"integer"},"skipped":{"type":"integer"},"active":{"type":"integer"},"devices":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"hostname":{"type":"string"},"os":{"type":"string"},"step":{"type":"string"},"exit_code":{"type":"integer"},"error":{"type":"string"},"updated_at_ms":{"type":"integer"}},"required":["agent_id","hostname","os","step","exit_code","error","updated_at_ms"]}},"device_limit":{"type":"integer","description":"The device-row cap that applied to this read"},"truncated":{"type":"boolean","description":"True when more devices exist than device_limit returned; the counts above stay exact"}},"required":["deployment_id","source_run_id","name","artifact_filename","artifact_sha256","has_args","status","state","created_at_ms","completed_at_ms","total","succeeded","failed","skipped","active","devices","device_limit","truncated"]}},"required":["data"]})j"},
+     R"j({"type":"object","properties":{"data":{"type":"object","properties":{"deployment_id":{"type":"string"},"source_run_id":{"type":"string"},"name":{"type":"string"},"artifact_filename":{"type":"string"},"artifact_sha256":{"type":"string"},"has_args":{"type":"boolean","description":"Installer arguments are set (the arguments themselves are never returned)"},"status":{"type":"string","description":"running | complete"},"state":{"type":"object","properties":{"code":{"type":"string"},"label":{"type":"string"},"tone":{"type":"string"}}},"created_at_ms":{"type":"integer"},"completed_at_ms":{"type":"integer"},"total":{"type":"integer"},"succeeded":{"type":"integer"},"failed":{"type":"integer"},"skipped":{"type":"integer"},"active":{"type":"integer"},"devices":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"hostname":{"type":"string"},"os":{"type":"string"},"step":{"type":"string"},"exit_code":{"type":"integer"},"error":{"type":"string"},"updated_at_ms":{"type":"integer"}},"required":["agent_id","hostname","os","step","exit_code","error","updated_at_ms"]}},"device_limit":{"type":"integer","description":"The device-row cap that applied to this read"},"truncated":{"type":"boolean","description":"True when more devices exist than device_limit returned; the counts above stay exact"},"four_eyes_hold":{"type":["object","null"],"description":"Four-eyes P2: null, or the reason a RUNNING deployment stages and runs nothing now (four-eyes is enforcing, or its state cannot be read). Worked out at read time, never stored","properties":{"reason":{"type":"string","enum":["second_person_required","four_eyes_state_unknown"]},"message":{"type":"string"}},"required":["reason","message"]}},"required":["deployment_id","source_run_id","name","artifact_filename","artifact_sha256","has_args","status","state","created_at_ms","completed_at_ms","total","succeeded","failed","skipped","active","devices","device_limit","truncated","four_eyes_hold"]}},"required":["data"]})j"},
 
     // ── #2146 Batch B3 (api-parity programme): fleet visualization + execution/
     // fleet statistics REST+MCP twins. All 6 are confirmed pure reads with no
@@ -5614,7 +5623,8 @@ static const ToolDef kTools[] = {
      "last_synced_before keeps only devices whose "
      "last accepted report is older than that epoch second (skipped_fresh counts the rest); a "
      "failed freshness read refuses the run, it never treats everything as stale. Devices you may "
-     "not see are dropped, never reported. Service-scoped API tokens are denied. execution_id is "
+     "not see are dropped, never reported. source is installed_software (the default) or, for one "
+     "agent id only and without last_synced_before, protection. Service-scoped API tokens are denied. execution_id is "
      "the run's tracker row for get_software_sync_status (null when the run could not be "
      "tracked). Every accepted request is audited before anything is sent (inventory.sync.request; "
      "a whole-fleet run under software_estate.sync.fleet_wide). Mirrors POST /api/v1/hardware/sync. "
@@ -5624,7 +5634,7 @@ static const ToolDef kTools[] = {
      R"j("scope_expression":{"type":"string","minLength":1,"maxLength":1024,"description":"A scope DSL expression (alternative to scope)"},)j"
      R"j("confirm":{"type":"boolean","description":"Required true for a whole group or the whole fleet"},)j"
      R"j("last_synced_before":{"type":"integer","minimum":0,"description":"Only devices whose last accepted report is older than this epoch second"},)j"
-     R"j("source":{"type":"string","enum":["installed_software"],"default":"installed_software"})j"
+     R"j("source":{"type":"string","enum":["installed_software","protection"],"default":"installed_software","description":"protection is for one agent id only, with no last_synced_before"})j"
      R"j(}})j",
      R"j({"type":"object","properties":{)j"
      R"j("requested":{"type":"integer"},"agents_reached":{"type":"integer"},"skipped_offline":{"type":"integer"},"skipped_version":{"type":"integer"},"skipped_fresh":{"type":"integer"},)j"
@@ -8258,7 +8268,8 @@ std::span<const ToolRecord> registered_tool_records() {
         std::vector<ToolRecord> all;
         for (const auto span : {discovery_tool_records(), hardware_tool_records(),
                                 containment_tool_records(), crypto_tool_records(),
-                                dex_tool_records(), outbound_tool_records()})
+                                dex_tool_records(), outbound_tool_records(),
+                                guardian_baseline_tool_records()})
             all.insert(all.end(), span.begin(), span.end());
         return all;
     }();
@@ -9279,6 +9290,7 @@ McpServer::HandlerFn McpServer::build_handler(
 
     // ── POST /mcp/v1/ — Main JSON-RPC 2.0 endpoint ───────────────────────
     return [=](const httplib::Request& req, httplib::Response& res) {
+        const GateRefusalAnswer gate_refusal_answer(req, res);
         res.set_header("Content-Type", "application/json");
 
         // Session-lifecycle audit routed through the shared behavioural-audit
@@ -10339,6 +10351,22 @@ McpServer::HandlerFn McpServer::build_handler(
                 return error_response(id, code, message, data);
             };
 
+            // A fleet-read gate, or a port a tool's guard tests with it, the server never wired: the
+            // call fails closed, and with no retry hint, because server.cpp sets them once before any
+            // request is served, so a retry finds them as unset as this call did. A set
+            // `audit_detail` (empty is fine) also writes the generic failure row, and a row that
+            // could not be saved is reported in the answer.
+            auto answer_gate_unwired = [&](std::string_view message = "service unavailable",
+                                           const std::optional<std::string>& audit_detail =
+                                               std::nullopt) {
+                spdlog::error("{}: fleet-read gate or a port guarded with it unwired - misconfigured "
+                              "call site; failing closed",
+                              tool_name);
+                const bool audit_ok = !audit_detail || mcp_audit("failure", *audit_detail);
+                res.set_content(a4_error(kInternalError, message, {}, -1, {}, audit_ok),
+                                "application/json");
+            };
+
             // Strict string argument of the management-group tools: absent -> `def`; present and
             // not a JSON string -> the invalid-params answer is written and nullopt returned (the
             // caller returns). `param_str` would silently read a wrong type as absent (a numeric
@@ -10377,10 +10405,10 @@ McpServer::HandlerFn McpServer::build_handler(
             // rows. They go through the session-bound writer (`ToolDeps::audit_as_session_fn`,
             // the one REST binds its session-bound rows to) with the session this call resolved
             // at the top of the handler and the role taken from it ONCE, here, so every row of
-            // one call carries the same principal and role. server.cpp binds the writer only
-            // where the runtime-config store is open (the DEX score policy tools' deps, whose
-            // tripwire pins that wiring); with none wired (that deployment, tests) they use
-            // mg_audit, whose row re-resolves the session. Any exception from the writer is
+            // one call carries the same principal and role. server.cpp binds the writer
+            // unconditionally (the DEX score policy tools and the Guardian Baseline write tools
+            // share it; the score policy tripwire pins that wiring); with none wired (tests) they
+            // use mg_audit, whose row re-resolves the session. Any exception from the writer is
             // caught like mg_audit's.
             auto mg_audit_bound = [&, role = auth::role_to_string(auth::effective_role(*session))](
                                       const char* action, const char* result_status,
@@ -11617,12 +11645,15 @@ McpServer::HandlerFn McpServer::build_handler(
                     // only, never a value or the key), which binds the payload digest, the caller
                     // key and the lifetime; the mint and the recall both reach this line, so both
                     // compute the same string.
-                    // cancel_outbound_request and resolve_outbound_request (PR 1.9): RBAC before
-                    // any ticket is minted, the same order, so a token without
+                    // cancel_outbound_request, resolve_outbound_request,
+                    // replay_outbound_request and preview_outbound_request (PR 1.9, PR 2.4): RBAC
+                    // before any ticket is minted, the same order, so a token without
                     // OutboundRequest:Write creates no approval row for an approver to see. The
                     // handler repeats the check after the ticket is consumed.
                     if (tool_name == "cancel_outbound_request" ||
-                        tool_name == "resolve_outbound_request") {
+                        tool_name == "resolve_outbound_request" ||
+                        tool_name == "replay_outbound_request" ||
+                        tool_name == "preview_outbound_request") {
                         if (!perm_fn(req, res, "OutboundRequest", "Write"))
                             return;
                         // The ticket's subject is the dedicated text of
@@ -12466,19 +12497,23 @@ McpServer::HandlerFn McpServer::build_handler(
 
                     // What a minted ticket tells the caller. submit_outbound_request names its
                     // approvers (a second administrator with MFA, holding OutboundRequest:Execute).
-                    // cancel_outbound_request and resolve_outbound_request (PR 1.9) name theirs too:
-                    // the approval covers this one action on this request, with these arguments.
+                    // cancel_outbound_request, resolve_outbound_request,
+                    // replay_outbound_request and preview_outbound_request name theirs too: the
+                    // approval covers this one action on this request, with these arguments.
                     const std::string mint_remediation =
                         tool_name == "submit_outbound_request"
                             ? std::string{yuzu::server::outbound::kApproverRemediation}
                         : (tool_name == "cancel_outbound_request" ||
-                           tool_name == "resolve_outbound_request")
+                           tool_name == "resolve_outbound_request" ||
+                           tool_name == "replay_outbound_request" ||
+                           tool_name == "preview_outbound_request")
                             ? std::string{
                                   "a second administrator must approve this approval_id (see "
                                   "status_url), with MFA; the person who made the call cannot "
                                   "approve it. Then call again with the SAME arguments plus "
                                   "approval_id. The approval covers this one action on this "
-                                  "request; a call without approval_id mints a new approval"}
+                                  "request; a call without approval_id returns the pending ticket "
+                                  "for the same arguments, or mints a new one"}
                             : std::string{
                                   "an admin must approve this approval_id (see status_url), then "
                                   "re-call this tool with the approval_id argument to execute"};
@@ -13448,11 +13483,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // for every principal class. Mirrors the Echo device pickers below.
                 // Unwired fails closed.
                 if (!fleet_read_fn_) {
-                    spdlog::error("list_agents: fleet_read_fn_ unwired — misconfigured "
-                                  "call site; failing closed");
-                    mcp_audit("failure");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired("service unavailable", "");
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Infrastructure", "Read");
@@ -13544,11 +13575,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // branch just above already guards against). ──
             if (tool_name == "list_echo_process_tree_devices") {
                 if (!fleet_read_fn_ || !all_devices_fn_) {
-                    spdlog::error("list_echo_process_tree_devices: fleet_read_fn_/"
-                                  "all_devices_fn_ unwired — misconfigured call site; "
-                                  "failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Infrastructure", "Read");
@@ -13576,11 +13603,7 @@ McpServer::HandlerFn McpServer::build_handler(
 
             if (tool_name == "list_echo_capture_sources_devices") {
                 if (!fleet_read_fn_ || !all_devices_fn_) {
-                    spdlog::error("list_echo_capture_sources_devices: fleet_read_fn_/"
-                                  "all_devices_fn_ unwired — misconfigured call site; "
-                                  "failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Infrastructure", "Read");
@@ -13608,10 +13631,7 @@ McpServer::HandlerFn McpServer::build_handler(
 
             if (tool_name == "list_echo_retention_paused") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("list_echo_retention_paused: fleet_read_fn_ unwired — "
-                                  "misconfigured call site; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Infrastructure", "Read");
@@ -13646,10 +13666,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // doc comment warns against).
             if (tool_name == "get_agent_details") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("get_agent_details: fleet_read_fn_ unwired — "
-                                  "misconfigured call site; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Infrastructure", "Read");
@@ -14359,9 +14376,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // ── query_responses ───────────────────────────────────────────
             if (tool_name == "query_responses") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("query_responses: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Response", "Read");
@@ -14641,10 +14656,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // doc comment warns against).
             if (tool_name == "query_installed_software") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("query_installed_software: fleet_read_fn_ unwired — "
-                                  "misconfigured call site; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
@@ -14766,10 +14778,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     {AT::kString, "status", 0, 16},       {AT::kInt, "limit", 1, 1000},
                     {AT::kString, "cursor", 0, 2048}};
                 if (!fleet_read_fn_) {
-                    spdlog::error("query_software_components: fleet_read_fn_ unwired — "
-                                  "misconfigured call site; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
@@ -14835,11 +14844,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 namespace swc = software_catalogue;
                 const bool is_catalogue = tool_name == "query_software_catalogue";
                 if (!fleet_read_fn_) {
-                    spdlog::error("{}: fleet_read_fn_ unwired — misconfigured call site; failing "
-                                  "closed",
-                                  tool_name);
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
@@ -15048,12 +15053,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     authz::VisibleSet scope;
                     if (!is_effective) {
                         if (!fleet_read_fn_) {
-                            spdlog::error("{}: fleet_read_fn_ unwired - misconfigured call site; "
-                                          "failing closed",
-                                          tool_name);
-                            res.set_content(
-                                a4_error(kInternalError, "service unavailable"),
-                                "application/json");
+                            answer_gate_unwired();
                             return;
                         }
                         auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
@@ -15943,9 +15943,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // ── aggregate_responses ───────────────────────────────────────
             if (tool_name == "aggregate_responses") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("aggregate_responses: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Response", "Read");
@@ -16136,11 +16134,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // group-scoped caller this gate admits). A service-scoped token never reaches this
                 // point (the tool class is `denied`). Unwired fails closed.
                 if (!fleet_read_fn_) {
-                    spdlog::error("query_inventory: fleet_read_fn_ unwired - misconfigured call site; "
-                                  "failing closed");
-                    mcp_audit("failure");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired("service unavailable", "");
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
@@ -16197,11 +16191,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // group-scoped caller this gate admits). A service-scoped token never reaches this
                 // point (the tool class is `denied`). Unwired fails closed.
                 if (!fleet_read_fn_) {
-                    spdlog::error("list_inventory_tables: fleet_read_fn_ unwired - misconfigured call site; "
-                                  "failing closed");
-                    mcp_audit("failure");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired("service unavailable", "");
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
@@ -16242,11 +16232,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // group-scoped caller this gate admits). A service-scoped token never reaches this
                 // point (the tool class is `denied`). Unwired fails closed.
                 if (!fleet_read_fn_) {
-                    spdlog::error("get_agent_inventory: fleet_read_fn_ unwired - misconfigured call site; "
-                                  "failing closed");
-                    mcp_audit("failure");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired("service unavailable", "");
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
@@ -16578,11 +16564,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // service-scoped token never reaches this point (the tool class is `denied`).
                 // Unwired fails closed. Same shape as list_agents and query_inventory.
                 if (!fleet_read_fn_) {
-                    spdlog::error("search_agents_by_tag: fleet_read_fn_ unwired - misconfigured "
-                                  "call site; failing closed");
-                    mcp_audit("failure");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired("service unavailable", "");
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Tag", "Read");
@@ -16879,10 +16861,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // query_installed_software documents above).
             if (tool_name == "get_policy_agent_statuses") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("get_policy_agent_statuses: fleet_read_fn_ unwired — "
-                                  "misconfigured call site; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Policy", "Read");
@@ -18190,9 +18169,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // non-owner.
             if (tool_name == "get_execution_status") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("get_execution_status: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Execution", "Read");
@@ -18445,9 +18422,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // Rule 1) -- not re-derived here.
             if (tool_name == "get_execution_children") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("get_execution_children: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Execution", "Read");
@@ -18602,20 +18577,21 @@ McpServer::HandlerFn McpServer::build_handler(
             // verb and body builder (docs/api-twin-recipe.md Rule 1).
             if (tool_name == "get_execution_targets") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("get_execution_targets: fleet_read_fn_ unwired; failing closed");
-                    // No retry hint: server.cpp sets the gate once, before any request is served, so a retry
-                    // finds it as unset as this call did.
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Execution", "Read");
                 if (!gate.admitted)
                     return; // gate already wrote the response.
+                // One key on every answer and every row this call writes: the body's
+                // correlation_id is the `cid=` of the rows, so a caller reading an answer finds
+                // the rows it left.
+                const std::string cid = yuzu::server::detail::make_correlation_id();
                 if (!execution_tracker) {
+                    // No retry hint: the tracker is wired once, before any request is served, so a
+                    // retry finds it as unset as this call did.
                     res.set_content(
-                        a4_error(kInternalError, "Execution tracker unavailable", {},
-                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        a4_error(kInternalError, "Execution tracker unavailable", {}, -1, cid), // retry-hint-exempt: the tracker is not wired
                         "application/json");
                     return;
                 }
@@ -18625,10 +18601,12 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (gate.scope && session->username.empty()) {
                     spdlog::error("get_execution_targets: confined session has empty username; "
                                   "failing closed");
+                    // No retry hint: the same credential resolves to the same empty username on
+                    // every try, and the store-fault hint tells a caller the read will recover.
                     res.set_content(
                         a4_error(kInternalError,
-                                 "unable to resolve caller identity for a confined read", {},
-                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                 "unable to resolve caller identity for a confined read", {}, -1,
+                                 cid), // retry-hint-exempt: the credential resolves the same way on every try
                         "application/json");
                     return;
                 }
@@ -18638,21 +18616,26 @@ McpServer::HandlerFn McpServer::build_handler(
                 // validation answer.
                 const auto parsed = mcp::parse_execution_targets_args(args);
                 if (!parsed) {
-                    res.set_content(a4_error(kInvalidParams, parsed.error()), // retry-hint-exempt: caller-input rejection
+                    res.set_content(a4_error(kInvalidParams, parsed.error(), {}, -1, cid), // retry-hint-exempt: caller-input rejection
                                     "application/json");
                     return;
                 }
                 const std::string& exec_id = parsed->execution_id;
-                // One key, `cid=`, on every row this call writes, so the domain row and the
-                // generic row of one call read as a pair.
-                const std::string cid = yuzu::server::detail::make_correlation_id();
-                const auto degraded = [&] {
+                // The default fault is the store-fault hint. get_execution_checked and
+                // get_agent_statuses_checked report no fault kind, so a statement time limit in
+                // either answers that hint too (both are primary-key lookups, so such a timeout
+                // is load, not the shape of the caller's query); only the target list read below
+                // names its fault.
+                const auto degraded = [&](ExecutionTargetReadFault fault =
+                                              ExecutionTargetReadFault::kUnavailable) {
                     // The generic row records a read that could not be served, best effort: the
                     // answer is the same whether or not the row lands, and it is the same for a
-                    // run that exists, one the caller cannot see and one that does not exist.
-                    (void)mcp_audit("failure", "cid=" + cid);
-                    res.set_content(a4_error(kInternalError, "execution tracker degraded", {},
-                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, cid),
+                    // run that exists, one the caller cannot see and one that does not exist. It
+                    // names the run the caller asked about, so a retry loop is attributable.
+                    (void)mcp_audit("failure", mcp::execution_targets_failure_detail(exec_id, cid));
+                    const auto failure = mcp::execution_targets_read_failure(fault);
+                    res.set_content(a4_error(kInternalError, failure.message, failure.remediation,
+                                             failure.retry_after_ms, cid),
                                     "application/json");
                 };
 
@@ -18679,7 +18662,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 auto page =
                     execution_tracker->get_targets_checked(exec_id, parsed->query, scope_arg);
                 if (!page) {
-                    degraded();
+                    degraded(page.error());
                     return;
                 }
 
@@ -18717,7 +18700,7 @@ McpServer::HandlerFn McpServer::build_handler(
                                  "audit subsystem unavailable; refusing to serve target data "
                                  "without durable evidence",
                                  "retry the request",
-                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, cid),
                         "application/json");
                     return;
                 }
@@ -18751,9 +18734,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // (the REST list twin's admission), never the owner-only filter.
             if (tool_name == "list_executions") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("list_executions: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Execution", "Read");
@@ -19172,10 +19153,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // list_workflows above.
             if (tool_name == "get_workflow_execution") {
                 if (!fleet_read_fn_) {
-                    spdlog::error(
-                        "get_workflow_execution: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Workflow", "Read");
@@ -19251,10 +19229,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // dependencies are set once in server.cpp before any request is served, so a retry
                 // finds them as unset as this call did.
                 if (!fleet_read_fn_) {
-                    spdlog::error(
-                        "list_workflow_executions: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Workflow", "Read");
@@ -19341,10 +19316,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // performs the RBAC check internally) rather than being
                 // paired with it — same pattern as list_echo_process_tree_devices.
                 if (!fleet_read_fn_) {
-                    spdlog::error("preview_scope_targets: fleet_read_fn_ unwired — "
-                                  "misconfigured call site; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Infrastructure", "Read");
@@ -20263,20 +20235,17 @@ McpServer::HandlerFn McpServer::build_handler(
                 // directly.
                 if (!members.empty()) {
                     if (!fleet_read_fn_) {
-                        spdlog::error("create_result_set: fleet_read_fn_ unwired — "
-                                      "misconfigured call site; failing closed");
                         // Gate 4 SHOULD (#4983 fix round): the fragment's twin
                         // of this misconfiguration branch already audits;
                         // this one didn't. "reason=" matches this handler's
                         // own established convention (see the
-                        // parent_id/unknown_device_id guards above).
+                        // parent_id/unknown_device_id guards above). This
+                        // domain row is written first and is the row this
+                        // tool keeps; the helper only logs and answers.
                         (void)audit_fn(req, "result_set.create", "denied", "ResultSet", "",
                                        "reason=fleet_read_fn_unwired");
-                        res.set_content(
-                            a4_error(kInternalError,
-                                     "RESULT_SET_STORE_UNAVAILABLE: device visibility check "
-                                     "unavailable"),
-                            "application/json");
+                        answer_gate_unwired("RESULT_SET_STORE_UNAVAILABLE: device visibility "
+                                            "check unavailable");
                         return;
                     }
                     auto gate = fleet_read_fn_(req, res, "Infrastructure", "Read");
@@ -20414,10 +20383,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // preview_scope_targets above; REST's twin needs the identical
                 // fix (tracked together, not two separate defects).
                 if (!fleet_read_fn_) {
-                    spdlog::error("create_result_set_from_inventory_query: fleet_read_fn_ "
-                                  "unwired — misconfigured call site; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Inventory", "Read");
@@ -21449,15 +21415,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 // (ADR-0017 INV-3). Same gate on the REST twin and the dashboard
                 // fragment.
                 if (!fleet_read_fn_) {
-                    spdlog::error("get_result_set_members: fleet_read_fn_ unwired — "
-                                  "misconfigured call site; failing closed");
-                    const bool audit_ok = mcp_audit("failure", rs_id);
-                    res.set_content(
-                        a4_error(kInternalError,
-                                 "RESULT_SET_STORE_UNAVAILABLE: device visibility check "
-                                 "unavailable",
-                                 {}, /*retry_after_ms=*/-1, {}, audit_ok),
-                        "application/json");
+                    answer_gate_unwired(
+                        "RESULT_SET_STORE_UNAVAILABLE: device visibility check unavailable",
+                        rs_id);
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Infrastructure", "Read");
@@ -22245,11 +22205,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 const std::string baseline_id = param_str(args, "baseline_id");
                 // A Baseline id is 12 lowercase hex characters (server-generated). Checked before
-                // anything is audited, so an attacker-shaped id never reaches an audit row.
-                const bool id_ok = baseline_id.size() == 12 &&
-                                   std::all_of(baseline_id.begin(), baseline_id.end(), [](char c) {
-                                       return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-                                   });
+                // anything is audited, so a caller-supplied id never reaches an audit row.
+                const bool id_ok = guardian::baseline_id_is_wellformed(baseline_id);
                 // Defence in depth, same posture as REST GET
                 // /guaranteed-state/baselines/{baseline_id}. Unreachable while this tool's
                 // service-scope class stays `denied`: the generic default-deny gate refuses a
@@ -25197,7 +25154,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // top of the handler (the role taken from it once), so a credential revoked
                 // mid-call still leaves rows that name the principal who made the request; the
                 // re-resolving `audit_fn` would stamp a blank one. With no session writer wired
-                // (a deployment without the runtime-config store, tests) the rows fall back to it.
+                // (tests) the rows fall back to it.
                 const auto domain_row = [&, role = auth::role_to_string(auth::effective_role(*session))](
                                             const char* result, const std::string& why) -> bool {
                     const std::string row_detail = why + " cid=" + cid;
@@ -26096,9 +26053,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 // The domain row of the call's own verb, target the device, written AS the session
                 // this call resolved at the top of the handler (so a credential revoked mid-call still
                 // leaves rows that name the principal who made the request). `why` is a closed token
-                // (or a closed token plus one), never caller text. With no session writer wired (a
-                // deployment without the runtime-config store, tests) the rows fall back to
-                // `audit_fn`.
+                // (or a closed token plus one), never caller text. With no session writer wired
+                // (tests) the rows fall back to `audit_fn`.
                 const std::string verb(spec.audit_verb);
                 const auto domain_row = [&, role = auth::role_to_string(auth::effective_role(*session))](
                                             const char* result, const std::string& why) -> bool {
@@ -27645,10 +27601,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // precedent dex.app_perf.compare.drill.
             if (tool_name == "list_dex_app_perf_devices") {
                 if (!fleet_read_fn_) {
-                    spdlog::error("list_dex_app_perf_devices: fleet_read_fn_ unwired — "
-                                  "misconfigured call site; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 const auto app = param_str(args, "app");
@@ -31385,10 +31338,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     // axis, and `confined` needs a real downstream mechanism
                     // for EVERY kind (routed row, service-scope clause 3).
                     if (!fleet_read_fn_) {
-                        spdlog::error("summarize_working_set(execution): fleet_read_fn_ "
-                                      "unwired; failing closed");
-                        res.set_content(a4_error(kInternalError, "service unavailable"),
-                                        "application/json");
+                        answer_gate_unwired();
                         return;
                     }
                     auto gate = fleet_read_fn_(req, res, "Execution", "Read");
@@ -33200,8 +33150,12 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 nlohmann::json payload = {
-                    {"data", deployment_detail_json(read.deployment, read.devices,
-                                                    read.device_limit)}};
+                    {"data",
+                     deployment_detail_json(
+                         read.deployment, read.devices, read.device_limit,
+                         // Four-eyes P2: the same read-time hold the REST twin shows.
+                         deployment_four_eyes_hold(four_eyes_refusal_fn_, read.deployment,
+                                                   read.devices))}};
                 mcp_audit("success");
                 res.set_content(
                     success_response(id, tool_result(payload.dump(), kObjectOutputSchema)),
@@ -33337,10 +33291,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // visible agents. A service-scoped token is still refused earlier by the
                 // generic C8 gate (`denied` ServiceScopeClass), so this does not widen it.
                 if (!fleet_read_fn_) {
-                    spdlog::error("get_execution_statistics_by_agent: fleet_read_fn_ unwired; "
-                                  "failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto stats_gate = fleet_read_fn_(req, res, "Execution", "Read");
@@ -34826,9 +34777,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!perm_fn(req, res, "Execution", "Execute"))
                     return;
                 if (!fleet_read_fn_) {
-                    spdlog::error("cancel_execution: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Execution", "Read");
@@ -34840,8 +34789,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         : make_tracker_mutation_ports(execution_tracker);
                 if (!ports.wired()) {
                     res.set_content(
-                        a4_error(kInternalError, "Execution tracker unavailable", {},
-                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        a4_error(kInternalError, "Execution tracker unavailable", {}, -1), // retry-hint-exempt: the mutation ports are not wired
                         "application/json");
                     return;
                 }
@@ -34919,9 +34867,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!perm_fn(req, res, "Execution", "Execute"))
                     return;
                 if (!fleet_read_fn_) {
-                    spdlog::error("record_execution_rerun: fleet_read_fn_ unwired; failing closed");
-                    res.set_content(a4_error(kInternalError, "service unavailable"),
-                                    "application/json");
+                    answer_gate_unwired();
                     return;
                 }
                 auto gate = fleet_read_fn_(req, res, "Execution", "Read");
@@ -34933,8 +34879,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         : make_tracker_mutation_ports(execution_tracker);
                 if (!ports.wired()) {
                     res.set_content(
-                        a4_error(kInternalError, "Execution tracker unavailable", {},
-                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        a4_error(kInternalError, "Execution tracker unavailable", {}, -1), // retry-hint-exempt: the mutation ports are not wired
                         "application/json");
                     return;
                 }
@@ -39230,6 +39175,7 @@ McpServer::HandlerFn McpServer::build_get_handler(AuthFn auth_fn, AuditFn audit_
                                                   StreamPrincipalAuditFn principal_audit_fn) {
     const std::vector<std::string> origins = std::move(allowed_origins);
     return [=](const httplib::Request& req, httplib::Response& res) {
+        const GateRefusalAnswer gate_refusal_answer(req, res);
         // NOTE: no up-front Content-Type here. httplib's set_header EMPLACES into a
         // multimap without erasing, while set_chunked_content_provider only
         // set_header's its own type — so an application/json set here would ride
@@ -39331,6 +39277,7 @@ McpServer::HandlerFn McpServer::build_delete_handler(AuthFn auth_fn, AuditFn aud
                                                      std::vector<std::string> allowed_origins) {
     const std::vector<std::string> origins = std::move(allowed_origins);
     return [=](const httplib::Request& req, httplib::Response& res) {
+        const GateRefusalAnswer gate_refusal_answer(req, res);
         res.set_header("Content-Type", "application/json");
         auto session_audit = [&](const char* action, const char* result,
                                  const std::string& target_id, const std::string& detail) {

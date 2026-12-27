@@ -17,6 +17,9 @@ namespace yuzu::imprint {
 
 /// A volume's state (ADR-3019 D6). `partial` is an answer verdict and is never a volume state.
 enum class VolumeState { building, current, reconciling, capped, unsupported, detached };
+inline constexpr std::size_t kVolumeStateCount = 6;
+static_assert(static_cast<std::size_t>(VolumeState::detached) + 1 == kVolumeStateCount,
+              "every VolumeState has a slot");
 
 [[nodiscard]] constexpr const char* to_string(VolumeState s) noexcept {
     switch (s) {
@@ -230,7 +233,7 @@ inline constexpr std::string_view kReasonVolumeReplaced = "volume_replaced";
 /// What a device holds, volume by volume and reason by reason. A volume the index does not walk (unsupported,
 /// detached) adds itself by its state only: its coverage rows are the reason it reads so, not further counts.
 struct DeviceFacts {
-    std::array<int64_t, 6> volumes{};          ///< volumes per VolumeState
+    std::array<int64_t, kVolumeStateCount> volumes{}; ///< volumes per VolumeState
     std::array<int64_t, kReasonCount> counted{}; ///< what rows and files hold, per Reason
 
     constexpr void add_volume(VolumeState s) noexcept { ++volumes[static_cast<std::size_t>(s)]; }
@@ -250,6 +253,8 @@ struct CoverageVerdict {
     CoverageVerdict v;
     v.counts = f.counted;
     const auto raise = [&](Reason r, int64_t n) { v.counts[static_cast<std::size_t>(r)] += n; };
+    // The reconciling count sums the volumes in a pass and the scopes of gap rows on purpose: any non-zero
+    // count makes the answer partial.
     raise(Reason::reconciling, vol(VolumeState::building) + vol(VolumeState::reconciling));
     raise(Reason::capped, vol(VolumeState::capped));
     raise(Reason::unsupported, vol(VolumeState::unsupported));

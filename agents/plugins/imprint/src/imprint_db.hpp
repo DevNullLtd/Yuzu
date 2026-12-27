@@ -45,7 +45,7 @@ namespace yuzu::imprint {
 
 /// The store's schema version, in the config table. The store is derived state with one build per
 /// deployment: a file carrying another version is refused, not migrated.
-inline constexpr int kSchemaVersion = 2;
+inline constexpr int kSchemaVersion = 3;
 /// How long a statement waits for another connection to release the file.
 inline constexpr int kBusyTimeoutMs = 2000;
 /// Quarantined copies kept beside the store: the newest three.
@@ -153,6 +153,14 @@ struct VolumeRecord {
     std::string mount_path;
     std::string fs_type;
     bool tag_capable{false};
+    /// What the tag work did on this volume (ADR-3019 D10), counted as digests are recorded: `tag_writes` the tags
+    /// written (a tag already right is not counted), `tag_hits` the tags a hash confirmed (a lead it matched, or a
+    /// tag already right), `tag_misses` the leads a hash refuted, and `tag_refusals` the tag writes that set no tag
+    /// (refused by the file or volume, failed, timed out or busy).
+    int64_t tag_writes{0};
+    int64_t tag_hits{0};
+    int64_t tag_misses{0};
+    int64_t tag_refusals{0};
     VolumeState state{VolumeState::building};
     /// The volume's identity was established; 0 is a valid identity value, so this flag, not the
     /// value, says "unset".
@@ -250,6 +258,22 @@ struct DigestPosition {
     int64_t after_row{0};
 };
 
+/// What the tag call after a file's hash ended in, recorded with its digest (ADR-3019 D10). `state` is the file's
+/// `tag_state` token: none, written, kept, timeout, busy, access_denied, read_only, ea_limit, unsupported or failed
+/// (`changed` and `interrupted` store no digest, so they are never recorded). `capable`: a tag write succeeded
+/// (written or kept), which marks the volume.
+struct TagRecord {
+    std::string state{"none"};
+    bool capable{false};
+};
+
+/// Whether a tag state is a tag write that set no tag: refused by the file or volume, failed, timed out or busy.
+/// The volume's `tag_refusals` counts it (ADR-3019 D10: a failure to write a tag is reported).
+[[nodiscard]] inline bool is_tag_refusal(std::string_view state) noexcept {
+    return state == "access_denied" || state == "read_only" || state == "ea_limit" || state == "unsupported" ||
+           state == "failed" || state == "timeout" || state == "busy";
+}
+
 /// What record_digest did. `not_matching`: the row does not read pending with the size and time
 /// that were hashed (a refresh re-armed it), so the digest describes other bytes and is not kept.
 enum class DigestRecord { recorded, not_matching, stale };
@@ -281,6 +305,9 @@ struct FileInfo {
     int64_t changed_at{0};
     /// The size and times the stamp carried (`continuity_of`); empty when the sighting has no stamp.
     std::vector<std::uint8_t> continuity;
+    /// The digest a verified tag on the file names (ADR-3019 D10): a lead that orders the hashing, never a digest.
+    /// Stored on a new or re-armed pending row and cleared by the hash.
+    std::optional<std::array<std::uint8_t, 32>> lead;
 };
 
 /// A name a directory listing holds, for `ImprintDb::absent_in_range`: whether the entry is a file and whether
@@ -360,6 +387,9 @@ struct AnswerSnapshot {
     std::vector<VolumeRemainder> remainders; ///< one per volume, in the same order
     DeviceFacts facts;
     std::vector<std::vector<DigestMatch>> matches; ///< one list per digest asked for, in the same order
+    /// A pending file holds one of the digests asked for as its tag lead. Read only while the switch for tags is on
+    /// (`settings.tags_enabled`), else false whatever the store holds.
+    bool leads_pending{false};
     /// Each distinct scope a walk recorded as `operator_excluded`, in order: read only when `AnswerRead::seen_exclusions`.
     /// A walk records one per excluded directory it met on a volume (a whole-volume exclusion is the mount), so the
     /// count is bounded by the exclusion list's 256 directories for each volume.
@@ -420,6 +450,7 @@ struct VolumeSync {
     bool retract_plan_partial{false};
     bool retract_root_unreadable{false}; ///< the root was read: its failed row goes
     bool recount{false};                 ///< the walk starts again from the root: per-directory counts go
+    bool reset_tags{false};              ///< another volume answers to this key: what the tag work proved here goes
     std::vector<int64_t> doomed;         ///< directory rows marked as the top of a subtree to remove
 };
 
@@ -475,6 +506,15 @@ inline constexpr const char* kPendingBatchSql =
 inline constexpr const char* kPendingOfSizeSql =
     "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, continuity FROM files "
     "WHERE hash_state = 'pending' AND size = ?1 AND file_row > ?2 ORDER BY file_row LIMIT ?3";
+/// The pending files whose stored lead is one digest, past a file row, in file row order: the same columns. ?1 the
+/// digest, ?2 the file row to read after, ?3 the limit. The partial lead index holds each digest's pending files in
+/// file row order, so no temporary b-tree is built.
+inline constexpr const char* kPendingOfLeadSql =
+    "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, continuity FROM files "
+    "WHERE hash_state = 'pending' AND lead_sha256 = ?1 AND file_row > ?2 ORDER BY file_row LIMIT ?3";
+/// Whether any file reads pending with the lead asked for (an index probe): ?1 the digest.
+inline constexpr const char* kLeadPendingSql =
+    "SELECT EXISTS (SELECT 1 FROM files WHERE hash_state = 'pending' AND lead_sha256 = ?1)";
 /// One file by row, when it reads pending: the same columns. ?1 the file row.
 inline constexpr const char* kPendingOfRowSql =
     "SELECT file_row, volume_id, file_id, incarnation, incarnation_known, size, mtime_ns, continuity FROM files "
@@ -653,6 +693,10 @@ public:
     /// lookup's files are found without reading any other. A pending row with no name is passed over.
     [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
     pending_of_sizes(std::span<const int64_t> sizes, int64_t after_size, int64_t after_row, int64_t limit);
+    /// Up to `limit` pending files whose lead is one of `digests`, in file row order, after `after_lead_row`: its
+    /// own position, which no other read moves. A pending row with no name is passed over.
+    [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
+    pending_of_leads(std::span<const Sha256Digest> digests, int64_t after_lead_row, int64_t limit);
     /// The files named by row that read pending, in the order asked, each with its name; a row that is not pending,
     /// is gone or has no name is left out.
     [[nodiscard]] std::expected<std::vector<PendingFile>, std::string>
@@ -660,10 +704,13 @@ public:
     /// Keeps the digest of the file as it was hashed, and moves the digest position, in one
     /// transaction. Only a row that still reads pending with this `size` and `mtime_ns` takes it
     /// (`not_matching` otherwise, and the position moves all the same so the pass goes on); a stale
-    /// fence stores nothing and leaves the position.
+    /// fence stores nothing and leaves the position. A row that takes it also takes the tag outcome: its
+    /// `tag_state`, no lead any more, and its volume's counts (`tag_writes` a written tag; `tag_hits` a lead
+    /// the hash confirmed, or a tag kept with no lead; `tag_misses` a lead the hash refuted; `tag_refusals` a
+    /// tag call a file refused) and, for a written or kept tag, `tag_capable`.
     [[nodiscard]] std::expected<DigestRecord, std::string>
     record_digest(const WriteFence& fence, int64_t file_row, int64_t size, int64_t mtime_ns,
-                  const Sha256Digest& sha256, std::span<const std::uint8_t> continuity,
+                  const Sha256Digest& sha256, std::span<const std::uint8_t> continuity, const TagRecord& tag,
                   const DigestPosition& next, int64_t now);
     /// Records why a pending file stored no digest and moves the digest position, in one
     /// transaction. `reason` is a token, never empty text for a skipped or unreadable file; sha256

@@ -17,6 +17,7 @@ import os
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -180,10 +181,11 @@ def require_es_sdk() -> None:
 
 
 def find_first(paths: Iterable[Path]) -> Path:
-    for path in paths:
+    candidates = list(paths)
+    for path in candidates:
         if path.is_file():
             return path
-    raise BundleError("required agent executable or core library was not found in --bin-dir")
+    raise BundleError(f"required {candidates[0].name} was not found in --bin-dir")
 
 
 def find_plugins(bin_dir: Path) -> list[Path]:
@@ -209,6 +211,8 @@ _DYLIB_DEPENDENCY_COMMANDS = frozenset({
     "LC_LOAD_UPWARD_DYLIB",
     "LC_LAZY_LOAD_DYLIB",
 })
+_SESSION_HELPER_NAME = "yuzu-session-helper"
+_SESSION_HELPER_ID = "com.yuzu.session-helper"  # the identifier session_bridge_mac_rules.hpp's peer requirement names
 _MACOS_DEPLOYMENT_TARGET = "13.3"
 
 
@@ -366,8 +370,10 @@ def relocate(path: Path, copied: dict[Path, Path], *, executable: bool, source: 
     replace_rpaths(path, ["@executable_path/../Frameworks"] if executable else ["@loader_path"])
 
 
-def sign(path: Path, identity: str, *, entitlements: Path | None = None) -> None:
+def sign(path: Path, identity: str, *, entitlements: Path | None = None, identifier: str | None = None) -> None:
     command = ["codesign", "--force", "--sign", identity, "--options", "runtime", "--timestamp=none"]
+    if identifier is not None:
+        command += ["--identifier", identifier]
     if entitlements is not None:
         command += ["--entitlements", str(entitlements)]
     run(command + [str(path)])
@@ -391,6 +397,20 @@ def verify_final_plugin_sidecar(verifier: Path, plugin: Path, trust_bundle: Path
          "--plugin-trust-bundle", str(trust_bundle)])
 
 
+def normalize_modes(root: Path) -> None:
+    """Give every directory 755 and every file 755 (an executable) or 644 (anything else).
+
+    The build's umask decides the modes of what it copies and creates; under 077 a signed-in user could not
+    traverse the installed bundle to run the session helper. Modes are not part of a code signature."""
+    for path in [root, *root.rglob("*")]:
+        if path.is_symlink():
+            continue
+        if path.is_dir():
+            path.chmod(0o755)
+        else:
+            path.chmod(0o755 if path.stat().st_mode & stat.S_IXUSR else 0o644)
+
+
 def build(args: argparse.Namespace) -> Path:
     bin_dir, profile_path, output = Path(args.bin_dir), Path(args.profile), Path(args.output_dir)
     if output.exists() and any(output.iterdir()):
@@ -403,9 +423,10 @@ def build(args: argparse.Namespace) -> Path:
     require_es_sdk()
     agent = find_first([bin_dir / "yuzu-agent", bin_dir / "agents/core/yuzu-agent"])
     core = find_first([bin_dir / "libyuzu_agent_core.dylib", bin_dir / "agents/core/libyuzu_agent_core.dylib"])
+    helper = find_first([bin_dir / "yuzu-session-helper", bin_dir / "agents/core/yuzu-session-helper"])
     plugins = find_plugins(bin_dir)
-    require_matching_architectures(agent, [core, *plugins])
-    require_macos_deployment_target([agent, core, *plugins])
+    require_matching_architectures(agent, [core, helper, *plugins])
+    require_macos_deployment_target([agent, core, helper, *plugins])
     signed_sources = [plugin for plugin in plugins if Path(str(plugin) + ".sig").is_file()]
     trust_bundle = Path(args.plugin_trust_bundle) if args.plugin_trust_bundle else None
     if signed_sources and len(signed_sources) != len(plugins):
@@ -439,6 +460,11 @@ def build(args: argparse.Namespace) -> Path:
         for source, destination in copied.items():
             relocate(destination, copied, executable=False, source=source)
         relocate(macos / "yuzu-agent", copied, executable=True, source=agent)
+        # The per-user session helper ships in the bundle beside the daemon. Nested code in Contents/MacOS
+        # is signed before the app, under its own identifier: the daemon's peer requirement names it.
+        shutil.copy2(helper, macos / _SESSION_HELPER_NAME)
+        relocate(macos / _SESSION_HELPER_NAME, copied, executable=True, source=helper)
+        sign(macos / _SESSION_HELPER_NAME, identity, identifier=_SESSION_HELPER_ID)
 
         plugin_dir = staging / "plugins"
         plugin_dir.mkdir()
@@ -454,8 +480,8 @@ def build(args: argparse.Namespace) -> Path:
                     raise BundleError(f"{sidecar.name} covers pre-signing bytes; provide a final-byte sidecar")
                 shutil.copy2(final_sidecar, plugin_dir / sidecar.name)
         staged_machos = [*frameworks.iterdir(), *plugin_dir.glob("*.dylib")]
-        require_matching_architectures(macos / "yuzu-agent", staged_machos)
-        require_macos_deployment_target([macos / "yuzu-agent", *staged_machos])
+        require_matching_architectures(macos / "yuzu-agent", [macos / _SESSION_HELPER_NAME, *staged_machos])
+        require_macos_deployment_target([macos / "yuzu-agent", macos / _SESSION_HELPER_NAME, *staged_machos])
         for library in frameworks.iterdir():
             sign(library, identity)
         sign(app, identity, entitlements=entitlements)
@@ -470,12 +496,13 @@ def build(args: argparse.Namespace) -> Path:
             }, sort_keys=True) + "\n")
         for plugin in plugin_dir.glob("*.dylib"):
             verify_code(plugin)
-        ensure_no_build_paths([macos / "yuzu-agent", *frameworks.iterdir(), *plugin_dir.glob("*.dylib")])
+        ensure_no_build_paths([macos / "yuzu-agent", macos / _SESSION_HELPER_NAME, *frameworks.iterdir(), *plugin_dir.glob("*.dylib")])
         if output.exists():
             output.rmdir()
         output.mkdir()
         shutil.move(str(app), output / "YuzuAgent.app")
         shutil.move(str(plugin_dir), output / "plugins")
+        normalize_modes(output)
         return output
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
@@ -485,7 +512,38 @@ def build(args: argparse.Namespace) -> Path:
             shutil.rmtree(staging, ignore_errors=True)
 
 
+def check_deployment_target(names: list[str]) -> int:
+    """`--check-deployment-target FILE...`: every named Mach-O carries the project's deployment target.
+
+    An Objective-C++ target is linked by the Objective-C++ linker, which the native file's link flags do
+    not reach: without `apple_objcpp_link_args` its minos becomes the SDK's version and the binary stops
+    loading on the project's macOS floor (docs/native-objcpp-conventions.md). No file named is an error,
+    never a pass.
+    """
+    if not names:
+        print("error: no binary named: name every Mach-O to check", file=sys.stderr)
+        return 2
+    failed = False
+    for name in names:
+        path = Path(name)
+        if not path.is_file():
+            print(f"FAIL: {name} is not a file", file=sys.stderr)
+            failed = True
+            continue
+        try:
+            require_macos_deployment_target([path])
+        except BundleError as error:
+            print(f"FAIL: {error}", file=sys.stderr)
+            failed = True
+            continue
+        print(f"ok: {path.name} targets macOS {', '.join(macho_deployment_targets(path))}")
+    return 1 if failed else 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    args_in = sys.argv[1:] if argv is None else argv
+    if args_in and args_in[0] == "--check-deployment-target":
+        return check_deployment_target(args_in[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", required=True)
     parser.add_argument("--version", required=True)

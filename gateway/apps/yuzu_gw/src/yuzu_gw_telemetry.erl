@@ -53,7 +53,26 @@
 
     %% Guardian side-channel forwarding (agent drift events -> control plane)
     [yuzu, gw, guardian, forward_accepted],
+    [yuzu, gw, guardian, forward_delivered],
+    [yuzu, gw, guardian, forward_retried],
+    [yuzu, gw, guardian, forward_returned],
+    [yuzu, gw, guardian, forward_lost],
+    [yuzu, gw, guardian, forward_recovered],
+    [yuzu, gw, guardian, forward_held],
+    [yuzu, gw, guardian, owed],
     [yuzu, gw, guardian, forward_dropped],
+    %% The hold and replay signals the gateway sends its agents (yuzu_gw_guardian_signal)
+    [yuzu, gw, guardian, signal_sent],
+    [yuzu, gw, guardian, signal_not_sent],
+    [yuzu, gw, guardian, signal_reply_dropped],
+    [yuzu, gw, guardian, signal_unanswered],
+    [yuzu, gw, guardian, owed_dropped],
+    [yuzu, gw, guardian, hold_acked],
+    [yuzu, gw, guardian, replay_answered],
+    [yuzu, gw, guardian, no_custody],
+    [yuzu, gw, guardian, replay_reserved],
+    [yuzu, gw, guardian, replay_gate],
+    [yuzu, gw, guardian, peerless],
 
     %% Heartbeat admission (connection-bound sessions)
     [yuzu, gw, heartbeat, rejected],
@@ -349,13 +368,139 @@ handle_event([yuzu, gw, upstream, notify_queue],
 handle_event([yuzu, gw, upstream, notify_coalesced], #{count := N}, _Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_upstream_notify_coalesced_total, [], N);
 
-%% Guardian side-channel forwarding. `forward_accepted` is the denominator for a
-%% drop-rate SLO; `forward_dropped` is split by reason (circuit_open | at_capacity).
-%% yuzu_gw_upstream:forward_guardian_message/2 emits both — without these clauses
-%% the drop counters fire into an unregistered telemetry event and never reach
-%% Prometheus, leaving guardian drift loss invisible.
+%% Guardian side-channel forwarding (the hold, yuzu_gw_upstream). `forward_accepted`
+%% counts a forward admitted to the hold table; every admitted forward ends as
+%% `forward_delivered`, `forward_returned` (reason ttl, attempts, poison, crashed: handed back to the agent,
+%% which can send it again only if it keeps its own copy, the agent half of this work) or `forward_lost` (reason rejected, no_custody: gone) or is still
+%% held, so accepted = delivered + returned + lost (those reasons) + held. A refusal at
+%% admission is counted too, but was never accepted: queue_full, bytes_full,
+%% agent_full and peer_full as `forward_returned`; too_large, unavailable and no_custody_refused
+%% as `forward_lost`. Which
+%% reason is on which counter is the give-up table in yuzu_gw_guardian, the one source
+%% of both label sets below. `forward_retried` counts sends that failed and were held
+%% again. `forward_recovered` counts held forwards indexed again after a restart of
+%% the upstream process, and those the queue lacked after a repair of the hold's counters
+%% (a session killed between its admit and its wake-up). `forward_held` carries the hold's four gauges. The label
+%% values are closed sets: anything else folds to "unknown".
 handle_event([yuzu, gw, guardian, forward_accepted], #{count := N}, _Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_forward_accepted_total, [], N);
+
+handle_event([yuzu, gw, guardian, forward_delivered], #{count := N}, _Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_forward_delivered_total, [], N);
+
+handle_event([yuzu, gw, guardian, forward_retried], #{count := N}, Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_forward_retried_total,
+                           [closed(maps:get(reason, Meta, unknown), guardian_retry_reasons())], N);
+
+handle_event([yuzu, gw, guardian, forward_returned], #{count := N}, Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_forward_returned_total,
+                           [closed(maps:get(reason, Meta, unknown), guardian_returned_reasons())], N);
+
+handle_event([yuzu, gw, guardian, forward_lost], #{count := N}, Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_forward_lost_total,
+                           [closed(maps:get(reason, Meta, unknown), guardian_lost_reasons())], N);
+
+handle_event([yuzu, gw, guardian, forward_recovered], #{count := N}, _Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_forward_recovered_total, [], N);
+
+handle_event([yuzu, gw, guardian, forward_held],
+             #{held := Held, bytes := Bytes, oldest_age_seconds := Oldest, window := Window},
+             _Meta, _Config) ->
+    prometheus_gauge:set(yuzu_gw_guardian_forward_held, [], Held),
+    prometheus_gauge:set(yuzu_gw_guardian_forward_held_bytes, [], Bytes),
+    prometheus_gauge:set(yuzu_gw_guardian_forward_oldest_age_seconds, [], Oldest),
+    prometheus_gauge:set(yuzu_gw_guardian_forward_window, [], Window);
+
+%% Why the replay gate is as it is (#10803): the upstream process's tick reports the
+%% reason of the very reading that decided the gate. One series per closed reason is 1 for the
+%% current one and 0 for the rest; a reason outside the set sets all six to 0 (it cannot happen:
+%% the one emitter is pinned to the set).
+handle_event([yuzu, gw, guardian, replay_gate], _Measurements, #{reason := Reason}, _Config) ->
+    [prometheus_gauge:set(yuzu_gw_guardian_replay_gate, [atom_to_binary(R, utf8)],
+                          case R =:= Reason of true -> 1; false -> 0 end)
+     || R <- yuzu_gw_guardian_signal:gate_reasons()],
+    ok;
+
+%% The sessions that sent a Guardian report and have no peer key, so no per-address share applies
+%% to them (yuzu_gw_guardian_store:peerless_count/0, read every 30 s).
+handle_event([yuzu, gw, guardian, peerless], Measurements, _Meta, _Config) ->
+    [prometheus_gauge:set(yuzu_gw_guardian_sessions_without_peer_key, [atom_to_binary(C, utf8)],
+                          maps:get(C, Measurements, 0))
+     || C <- yuzu_gw_guardian_store:peerless_causes()],
+    ok;
+
+%% The agents the gateway owes a replay (yuzu_gw_guardian_store), once a second.
+handle_event([yuzu, gw, guardian, owed],
+             #{agents := Agents, oldest_age_seconds := Oldest} = Measurements, _Meta, _Config) ->
+    prometheus_gauge:set(yuzu_gw_guardian_owed_agents, [], Agents),
+    prometheus_gauge:set(yuzu_gw_guardian_owed_unanswered_agents, [],
+                         maps:get(unanswered, Measurements, 0)),
+    prometheus_gauge:set(yuzu_gw_guardian_no_custody_agents, [],
+                         maps:get(no_custody, Measurements, 0)),
+    prometheus_gauge:set(yuzu_gw_guardian_owed_oldest_age_seconds, [], Oldest);
+
+%% The signals. `signal_sent' counts a command written to an agent's
+%% stream, by signal (hold, replay), and counts it again in signal_resent when the
+%% gateway had sent that signal before; `signal_not_sent' a signal that was not written
+%% (no live session for the agent, the session was not streaming, or `stale': the session no
+%% longer wanted exactly that signal), by reason;
+%% `signal_reply_dropped' an agent's answer to a signal that changed nothing (an answer to a
+%% signal the row has replaced, a success with another word, a failure that does not say
+%% the agent keeps no copy); such an answer is never forwarded. The label values are
+%% closed sets: anything else folds to "unknown".
+handle_event([yuzu, gw, guardian, signal_sent], #{count := N}, Meta, _Config) ->
+    Signal = closed(maps:get(signal, Meta, unknown), guardian_signals()),
+    prometheus_counter:inc(yuzu_gw_guardian_signal_sent_total, [Signal], N),
+    case maps:get(resent, Meta, false) of
+        true -> prometheus_counter:inc(yuzu_gw_guardian_signal_resent_total, [Signal], N);
+        _    -> ok
+    end;
+
+handle_event([yuzu, gw, guardian, signal_not_sent], #{count := N}, Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_signal_not_sent_total,
+                           [closed(maps:get(reason, Meta, unknown), guardian_signal_not_sent_reasons())],
+                           N);
+
+handle_event([yuzu, gw, guardian, signal_reply_dropped], #{count := N}, _Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_signal_replies_dropped_total, [], N);
+
+%% A replay that got no answer within the timeout (one count per replay, never a count of
+%% agents): the row goes back to `owed' with Unanswered + 1, a backoff and a hold, and is never
+%% deleted for it (yuzu_gw_guardian_signal:timeout_one/4).
+handle_event([yuzu, gw, guardian, signal_unanswered], #{count := N}, _Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_signal_unanswered_total, [], N);
+
+%% An owed row the gateway deleted because it no longer belongs to a session: the agent had
+%% no session for 120 s (`absent'), or a signal or a session entering `streaming' found the
+%% row naming an older session (`stale_session'), or the session that owned an `owed' or `asked'
+%% row ended (`session_ended'). An agent build that keeps its own copy resends it on a new
+%% session (the agent half of this work), so nothing is owed any more.
+handle_event([yuzu, gw, guardian, owed_dropped], #{count := N}, Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_owed_dropped_total,
+                           [closed(maps:get(reason, Meta, unknown), guardian_owed_dropped_reasons())],
+                           N);
+
+%% An agent answered its hold (`held', for the row's current hold): the gateway stops
+%% renewing it until the row next returns to `owed'.
+handle_event([yuzu, gw, guardian, hold_acked], #{count := N}, _Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_holds_acked_total, [], N);
+
+%% An agent answered a replay: `done' (the round covered everything),
+%% `unclean' (`done', but a report was given up again meanwhile) or `busy'.
+handle_event([yuzu, gw, guardian, replay_answered], #{count := N}, #{answer := Answer}, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_replay_answered_total,
+                           [closed(Answer, guardian_replay_answers())], N);
+
+%% An agent answered the current signal of its row with a failure that says it keeps no copy (one
+%% of the two texts, from its own session): the row stops all asking and holding.
+handle_event([yuzu, gw, guardian, no_custody], #{count := N}, _Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_no_custody_total, [], N);
+
+handle_event([yuzu, gw, guardian, replay_reserved], #{agents := Agents}, _Meta, _Config) ->
+    prometheus_gauge:set(yuzu_gw_guardian_replay_reserved, [], Agents);
+
+%% Superseded by forward_returned and forward_lost: nothing emits it any more, the handler stays so a
+%% test or an older producer's event is still counted.
 
 handle_event([yuzu, gw, guardian, forward_dropped], #{count := N}, Meta, _Config) ->
     Reason = maps:get(reason, Meta, <<"unknown">>),
@@ -743,6 +888,18 @@ replay_outcomes()     -> [adopted, superseded, rejected, failed, skipped, aborte
 notify_events()       -> [connected, disconnected].
 notify_lost_reasons() -> [at_capacity, evicted, rejected, crashed, shutdown, unacknowledged].
 
+%% The closed label sets of the Guardian hold's counters. A retry's reason says why
+%% the send failed; a give-up's reason says why the forward was given up. The two
+%% give-up sets are the give-up table of yuzu_gw_guardian, which says which counter a
+%% reason is on (and which are refusals at admission, never accepted).
+guardian_retry_reasons() -> [transport, timeout, status, unacknowledged, stream_limit, crashed].
+guardian_returned_reasons() -> yuzu_gw_guardian:returned_reasons().
+guardian_lost_reasons() -> yuzu_gw_guardian:lost_reasons().
+guardian_signals() -> yuzu_gw_guardian_signal:signals().
+guardian_signal_not_sent_reasons() -> [no_session, not_streaming, stale].
+guardian_owed_dropped_reasons() -> [absent, stale_session, session_ended].
+guardian_replay_answers() -> [done, unclean, busy].
+
 %% NOTIFY-ACK workstream (#5695): how a notice awaiting a resend ended.
 notify_unacked_outcomes() -> [acknowledged, superseded, session_gone, lost].
 
@@ -973,14 +1130,218 @@ metric_specs() ->
         {counter, [
             {name, yuzu_gw_guardian_forward_accepted_total},
             {labels, []},
-            {help, "Guardian drift-event forwards accepted for upstream delivery "
-                   "(denominator for the forward drop-rate)"}]},
+            {help, "Guardian drift-event forwards admitted to the gateway's hold. "
+                   "Each ends as delivered, returned (ttl, attempts, poison, crashed), lost "
+                   "(rejected, no_custody) or is still held: accepted = delivered + held + "
+                   "returned + lost over those reasons, while no session or upstream "
+                   "process was killed mid-admit: a report recovered after a counter "
+                   "repair or a restart may never have been counted accepted, so the "
+                   "sum can read above accepted. A refusal at admission is "
+                   "counted too, but was never accepted"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_forward_delivered_total},
+            {labels, []},
+            {help, "Held Guardian forwards the server answered as delivered, removed "
+                   "from the hold"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_forward_retried_total},
+            {labels, [reason]},
+            {help, "Guardian forward sends that failed and were held again, by reason "
+                   "(transport, timeout, status, unacknowledged, stream_limit, crashed)"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_forward_returned_total},
+            {labels, [reason]},
+            {help, "Guardian forwards the gateway gave up on and handed back to the agent, "
+                   "by reason: ttl (held too long), attempts (8 counted failures: "
+                   "an answered error other than INVALID_ARGUMENT, UNAVAILABLE and RESOURCE_EXHAUSTED, a timeout or an unacknowledged answer, counted "
+                   "while some upstream call was succeeding and either another agent's "
+                   "forward was delivered after the entry's first failed try or no other "
+                   "agent has a failing head), poison (the same eight counted failures "
+                   "while other agents' forwards were delivered after the entry's first "
+                   "failed try: the gateway's inference that the report itself is the "
+                   "problem; the agent is owed, so it is not a loss by itself, but for an agent "
+                   "that keeps no copy it is as gone as any returned report) and crashed (the send's worker died, or "
+                   "this process restarted with the send in flight, twice over), which "
+                   "ended an accepted forward; and queue_full, bytes_full, agent_full and peer_full "
+                   "(one agent's entries or its share of the bytes; one source address's share "
+                   "of the hold), refusals at "
+                   "admission that were never accepted. A returned report is sent again "
+                   "only by an agent build that keeps its own copy of its recent reports; "
+                   "no released build does yet, so until one does a returned report is "
+                   "gone from the agent"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_forward_lost_total},
+            {labels, [reason]},
+            {help, "Guardian forwards the gateway gave up on for good, by reason: "
+                   "rejected (the server says the request is wrong), and unavailable and "
+                   "too_large (a report over 128 KiB: its payload, or the whole frame past "
+                   "128 KiB plus 4 KiB), refusals at admission that were never accepted; and "
+                   "no_custody (an accepted forward) and no_custody_refused (a refusal at "
+                   "admission), given up for an agent that answered a gateway signal with a "
+                   "failure, which shows it keeps no copy to send again (every agent before "
+                   "the agent resend build). Any increase means a Guardian event did not reach the "
+                   "server"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_forward_recovered_total},
+            {labels, []},
+            {help, "Guardian forwards indexed again by the upstream process: after it "
+                   "restarted, whether or not their send was in flight (the hold table "
+                   "survives it), or after a repair of the hold's counters found held "
+                   "reports the queue lacked (a session killed between adding a report "
+                   "and waking the upstream process). A recovered report may never have "
+                   "been counted accepted, and one whose wake-up was still on its way is "
+                   "counted although nothing was lost"}]},
         {counter, [
             {name, yuzu_gw_guardian_forward_dropped_total},
             {labels, [reason]},
-            {help, "Guardian drift-event forwards dropped before delivery "
-                   "(reason: circuit_open | at_capacity). Best-effort; durable "
-                   "buffering is Guardian A3."}]},
+            {help, "Superseded by yuzu_gw_guardian_forward_returned_total and "
+                   "yuzu_gw_guardian_forward_lost_total: kept so an "
+                   "existing dashboard does not break, created at 0 and no longer "
+                   "incremented (reason: circuit_open | at_capacity)"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_signal_sent_total},
+            {labels, [signal]},
+            {help, "Commands the gateway wrote to an agent's stream about the Guardian "
+                   "reports it gave up on, by signal: hold (keep your own copy; sent by the "
+                   "give-up that makes the agent owed, then every 60 seconds while it has "
+                   "not answered held) and replay (send your copy again; sent when the server is "
+                   "reachable and the hold has room). A sent signal is not an answered "
+                   "one: the down channel has no acknowledgement"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_signal_resent_total},
+            {labels, [signal]},
+            {help, "The signals counted in yuzu_gw_guardian_signal_sent_total that the "
+                   "gateway had already sent to that agent in the same owed period: a "
+                   "second or later hold, a replay sent again after the agent was silent"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_signal_not_sent_total},
+            {labels, [reason]},
+            {help, "Signals that were not written to an agent's stream, by reason: "
+                   "not_streaming (the session was not yet or no longer streaming, or its owner "
+                   "process is restarting), which the gateway sends again, no_session (this "
+                   "node holds no live session for the agent), which it does not: the row is kept "
+                   "and deleted only after 120 seconds without a session, and stale (the signal "
+                   "reached a streaming session and its row no longer wanted exactly that signal: "
+                   "the row had moved on and no longer names that hold or ask, that hold had "
+                   "already been written by this session, or the row is in a state that wants no "
+                   "signal), which is dropped and not sent again by this count"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_signal_replies_dropped_total},
+            {labels, []},
+            {help, "Agents' answers to a hold or replay that changed nothing, never "
+                   "forwarded upstream: an answer to a signal the row has since replaced, a "
+                   "success with another word, and a failure that does not say the agent keeps "
+                   "no copy (a failure for the row's current signal that does, an unknown action "
+                   "or no guardian engine, is counted in no_custody_total instead)"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_holds_acked_total},
+            {labels, []},
+            {help, "Holds an agent answered with held (for the hold its row names): the "
+                   "gateway stops sending that agent a hold until its row next returns to "
+                   "owed. An agent build that does not answer signals never counts here"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_owed_dropped_total},
+            {labels, [reason]},
+            {help, "Owed rows the gateway deleted because they no longer belong to a session, "
+                   "by reason: absent (no live session for the agent for 120 seconds, "
+                   "unbroken; an owed row, acknowledged or not, or a no_custody row) and "
+                   "stale_session (a signal, or a session entering streaming, found the row "
+                   "naming an older session of the agent) and session_ended (the session that "
+                   "owned an owed or asked row ended; a row with no session is left to the "
+                   "absent reaper). An agent build that keeps its own copy resends it on a "
+                   "new session"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_signal_unanswered_total},
+            {labels, []},
+            {help, "Replays that got no answer within the timeout (60 seconds with no "
+                   "reply and no report of the agent admitted, 180 seconds at most). The "
+                   "owed row is never deleted for it: it goes back to owed, is held, and "
+                   "the agent is asked again after a backoff of up to five minutes"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_replay_answered_total},
+            {labels, [answer]},
+            {help, "Agent answers to a replay, by answer: done (the round covered "
+                   "everything), unclean (done, but a report of the agent was given up "
+                   "again while the round was out, so it is owed again) and busy (the "
+                   "agent resent less than 30 seconds ago and sent nothing)"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_no_custody_total},
+            {labels, []},
+            {help, "Agents that answered the current hold or replay of their row with a "
+                   "failure that says they keep no copy (an unknown __guard__ action, or no "
+                   "guardian engine), as every agent does today: it keeps no copy of its reports "
+                   "for the gateway to ask for. The gateway stops sending that agent signals "
+                   "for the session"}]},
+        {gauge, [
+            {name, yuzu_gw_guardian_replay_reserved},
+            {labels, []},
+            {help, "Agents whose replay is out, each counted as a full copy of their "
+                   "reports (384 entries, 768 KiB) until the agent answers or the replay "
+                   "times out. No further replay goes unless the hold plus these copies "
+                   "stays under half its limits; admission does not set the room aside. "
+                   "Counted from the owed rows once a second"}]},
+        {gauge, [
+            {name, yuzu_gw_guardian_replay_gate},
+            {labels, [reason]},
+            {help, "Why the gateway sends replays or not, one series per reason, 1 for the "
+                   "current one: open (replays go), stopping (the upstream process is "
+                   "stopping), breaker (the circuit breaker is open, or half open with no "
+                   "recent Guardian delivery), no_recent_success (no upstream call succeeded in "
+                   "the last 30 s), shared_failure (several agents fail with no delivery "
+                   "after them: one probe replay every 30 s), no_table (no hold table). "
+                   "Sampled once a second"}]},
+        {gauge, [
+            {name, yuzu_gw_guardian_sessions_without_peer_key},
+            {labels, [cause]},
+            {help, "Agent sessions that sent a Guardian report and have no per-address key, "
+                   "so the per-address share of the hold does not apply to them: placeholder (the "
+                   "address is the placeholder a trusted proxy leaves when it gave no usable "
+                   "claim) and unparsed (the text is not an address). Counted every 30 s over "
+                   "sessions that are still alive; 0 when the share is off"}]},
+        {gauge, [
+            {name, yuzu_gw_guardian_owed_unanswered_agents},
+            {labels, []},
+            {help, "Owed agents that have gone three replays or more without an answer "
+                   "(each is asked again after a backoff of up to five minutes). Sampled "
+                   "once a second"}]},
+        {gauge, [
+            {name, yuzu_gw_guardian_no_custody_agents},
+            {labels, []},
+            {help, "Agents that answered a signal with a failure and are no longer asked "
+                   "or held this session: they keep no copy of their reports. Sampled once "
+                   "a second"}]},
+        {gauge, [
+            {name, yuzu_gw_guardian_forward_held},
+            {labels, []},
+            {help, "Guardian forwards held now (queued, in backoff or in flight)"}]},
+        {gauge, [
+            {name, yuzu_gw_guardian_forward_held_bytes},
+            {labels, []},
+            {help, "Bytes held now: the full size of each held frame"}]},
+        {gauge, [
+            {name, yuzu_gw_guardian_forward_oldest_age_seconds},
+            {labels, []},
+            {duration_unit, false},
+            {help, "Age of the oldest held Guardian forward, 0 when none is held"}]},
+        {gauge, [
+            {name, yuzu_gw_guardian_owed_agents},
+            {labels, []},
+            {help, "Agents the gateway owes a replay of their Guardian reports: it gave "
+                   "up on a report of theirs (a returned give-up) and either has not yet "
+                   "asked them to send again or is waiting for the answer. Sampled once a "
+                   "second"}]},
+        {gauge, [
+            {name, yuzu_gw_guardian_owed_oldest_age_seconds},
+            {labels, []},
+            {duration_unit, false},
+            {help, "Age of the longest-owed agent, 0 when none is owed"}]},
+        {gauge, [
+            {name, yuzu_gw_guardian_forward_window},
+            {labels, []},
+            {help, "The live number of Guardian forwards allowed in flight (the drain "
+                   "window): it starts at guardian_forward_max_inflight (50), halves on "
+                   "an unacknowledged answer or a timeout and grows by one per "
+                   "delivered forward"}]},
         {counter, [
             {name, yuzu_gw_mgmt_auth_rejected_total},
             {labels, [reason]},
@@ -1111,13 +1472,16 @@ metric_specs() ->
             {help, "Seconds during which the path to the server was backed up: at "
                    "least one lane saturated (a live Register or inventory report "
                    "waiting for a permit, all 10 stream-status notification slots "
-                   "held, or all 50 Guardian forward slots held). rate() of "
+                   "held, or all 50 Guardian forward slots held: the full limit, "
+                   "not the live drain window). rate() of "
                    "this is the backpressure duty cycle, 0 to 1. Sampled every "
                    "100 ms"}]},
         {counter, [
             {name, yuzu_gw_upstream_lane_saturated_seconds_total},
             {labels, [lane]},
             {help, "Seconds each lane (permits, notify, guardian) was saturated. The "
+                   "guardian lane is saturated at its full limit of 50 in flight, not "
+                   "at the live drain window. The "
                    "lanes overlap: do not add them, use "
                    "yuzu_gw_upstream_backpressure_seconds_total for the whole"}]},
         {counter, [
@@ -1754,6 +2118,40 @@ seed_metrics() ->
      || T <- [total, processes, ets, binary]],
     [prometheus_counter:inc(yuzu_gw_guardian_forward_dropped_total, [R], 0)
      || R <- [<<"circuit_open">>, <<"at_capacity">>]],
+    %% The Guardian hold (yuzu_gw_upstream), every series from the first scrape.
+    [prometheus_counter:inc(C, [], 0)
+     || C <- [yuzu_gw_guardian_forward_accepted_total, yuzu_gw_guardian_forward_delivered_total,
+              yuzu_gw_guardian_forward_recovered_total]],
+    [prometheus_counter:inc(yuzu_gw_guardian_forward_retried_total, [atom_to_binary(R, utf8)], 0)
+     || R <- guardian_retry_reasons()],
+    [prometheus_counter:inc(yuzu_gw_guardian_forward_returned_total, [atom_to_binary(R, utf8)], 0)
+     || R <- guardian_returned_reasons()],
+    [prometheus_counter:inc(yuzu_gw_guardian_forward_lost_total, [atom_to_binary(R, utf8)], 0)
+     || R <- guardian_lost_reasons()],
+    [prometheus_counter:inc(C, [atom_to_binary(S, utf8)], 0)
+     || C <- [yuzu_gw_guardian_signal_sent_total, yuzu_gw_guardian_signal_resent_total],
+        S <- guardian_signals()],
+    [prometheus_counter:inc(yuzu_gw_guardian_signal_not_sent_total, [atom_to_binary(R, utf8)], 0)
+     || R <- guardian_signal_not_sent_reasons()],
+    [prometheus_counter:inc(yuzu_gw_guardian_owed_dropped_total, [atom_to_binary(R, utf8)], 0)
+     || R <- guardian_owed_dropped_reasons()],
+    prometheus_counter:inc(yuzu_gw_guardian_holds_acked_total, [], 0),
+    prometheus_counter:inc(yuzu_gw_guardian_no_custody_total, [], 0),
+    [prometheus_counter:inc(yuzu_gw_guardian_replay_answered_total, [atom_to_binary(A, utf8)], 0)
+     || A <- guardian_replay_answers()],
+    prometheus_counter:inc(yuzu_gw_guardian_signal_replies_dropped_total, [], 0),
+    prometheus_counter:inc(yuzu_gw_guardian_signal_unanswered_total, [], 0),
+    [prometheus_gauge:set(yuzu_gw_guardian_replay_gate, [atom_to_binary(R, utf8)], 0)
+     || R <- yuzu_gw_guardian_signal:gate_reasons()],
+    [prometheus_gauge:set(yuzu_gw_guardian_sessions_without_peer_key, [atom_to_binary(C, utf8)], 0)
+     || C <- yuzu_gw_guardian_store:peerless_causes()],
+    [prometheus_gauge:set(G, [], 0)
+     || G <- [yuzu_gw_guardian_replay_reserved, yuzu_gw_guardian_forward_held,
+              yuzu_gw_guardian_forward_held_bytes,
+              yuzu_gw_guardian_forward_oldest_age_seconds, yuzu_gw_guardian_owed_agents,
+              yuzu_gw_guardian_owed_unanswered_agents, yuzu_gw_guardian_no_custody_agents,
+              yuzu_gw_guardian_owed_oldest_age_seconds]],
+    prometheus_gauge:set(yuzu_gw_guardian_forward_window, [], yuzu_gw_upstream:guardian_limit()),
 
     %% METRICS workstream (#5695).
     [begin

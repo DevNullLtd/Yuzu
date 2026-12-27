@@ -1,8 +1,8 @@
 {
   "pack_format": 1,
-  "registry_version": 4,
+  "registry_version": 5,
   "name": "servicenow_table",
-  "version": 1,
+  "version": 3,
   "definitions": [
     {
       "id": "create_incident",
@@ -21,14 +21,50 @@
         "short_description": {"$var": "short_description"},
         "description": {"$var": "description"},
         "urgency": {"$var": "urgency"},
-        "impact": {"$var": "impact"}
+        "impact": {"$var": "impact"},
+        "correlation_id": {"$request_id": true},
+        "correlation_display": "Yuzu"
       },
       "rules": [
         {"status_lo": 201, "status_hi": 201, "pointer": "/result/number", "outcome": "delivered"},
         {"status_lo": 401, "status_hi": 401, "outcome": "auth_failed"},
         {"status_lo": 429, "status_hi": 429, "outcome": "throttled"},
         {"status_lo": 400, "status_hi": 400, "outcome": "rejected"},
-        {"status_lo": 403, "status_hi": 404, "outcome": "rejected"}
+        {"status_lo": 403, "status_hi": 404, "outcome": "ambiguous"}
+      ],
+      "extraction": [
+        {"name": "number", "source": "json_pointer", "pointer": "/result/number", "is_reference": true}
+      ],
+      "guarantee": {"class": "none"}
+    },
+    {
+      "id": "create_normal_change",
+      "effect": "mutation",
+      "method": "post",
+      "path_segments": ["api", "now", "table", "change_request"],
+      "query": [{"name": "sysparm_fields", "value": "number,sys_id"}],
+      "headers": [{"name": "Accept", "value": ["application/json"]}],
+      "variables": [
+        {"name": "short_description", "type": "string", "data_class": "personal", "max_len": 160},
+        {"name": "description", "type": "string", "data_class": "personal", "max_len": 4000},
+        {"name": "risk", "type": "integer", "data_class": "operational", "min": 2, "max": 4},
+        {"name": "assignment_group", "type": "string", "data_class": "operational", "max_len": 32}
+      ],
+      "body_template": {
+        "type": "normal",
+        "short_description": {"$var": "short_description"},
+        "description": {"$var": "description"},
+        "risk": {"$var": "risk"},
+        "assignment_group": {"$var": "assignment_group"},
+        "correlation_id": {"$request_id": true},
+        "correlation_display": "Yuzu"
+      },
+      "rules": [
+        {"status_lo": 201, "status_hi": 201, "pointer": "/result/number", "outcome": "delivered"},
+        {"status_lo": 401, "status_hi": 401, "outcome": "auth_failed"},
+        {"status_lo": 429, "status_hi": 429, "outcome": "throttled"},
+        {"status_lo": 400, "status_hi": 400, "outcome": "rejected"},
+        {"status_lo": 403, "status_hi": 404, "outcome": "ambiguous"}
       ],
       "extraction": [
         {"name": "number", "source": "json_pointer", "pointer": "/result/number", "is_reference": true}

@@ -40,6 +40,7 @@
 #include <malloc.h> // _aligned_malloc: a page-aligned buffer for the unbuffered write of the measurement
 #endif
 
+#include <expected>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -116,7 +117,7 @@ HandleHashFacts regular_file(std::uint64_t size) {
 /// reads as empty. The seam takes the ops by owning pointer: a moved-from one holds nothing.
 std::unique_ptr<HandleHashOps> counted_ops(const std::shared_ptr<Calls>& calls, const HandleHashFacts& facts) {
     auto ops = std::make_unique<HandleHashOps>();
-    ops->held_facts = [calls, facts](std::uint32_t&) -> std::optional<HandleHashFacts> {
+    ops->held_facts = [calls, facts]() -> std::expected<HandleHashFacts, std::uint32_t> {
         ++calls->held;
         return facts;
     };
@@ -124,11 +125,11 @@ std::unique_ptr<HandleHashOps> counted_ops(const std::shared_ptr<Calls>& calls, 
         ++calls->reopen;
         return 0;
     };
-    ops->data_facts = [calls, facts](std::uint32_t&) -> std::optional<HandleHashFacts> {
+    ops->data_facts = [calls, facts]() -> std::expected<HandleHashFacts, std::uint32_t> {
         ++calls->data;
         return facts;
     };
-    ops->read = [calls](std::uint64_t, char*, std::size_t, std::uint32_t&) -> std::optional<std::size_t> {
+    ops->read = [calls](std::uint64_t, char*, std::size_t) -> std::expected<std::size_t, std::uint32_t> {
         ++calls->read;
         return std::size_t{0};
     };
@@ -152,7 +153,7 @@ std::unique_ptr<HandleHashOps> serving_ops(const std::shared_ptr<Calls>& calls,
                                            std::shared_ptr<ReadLog> log) {
     auto ops = counted_ops(calls, regular_file(stamped_size));
     ops->read = [calls, content = std::move(content), log = std::move(log)](
-                   std::uint64_t at, char* buf, std::size_t len, std::uint32_t&) -> std::optional<std::size_t> {
+                   std::uint64_t at, char* buf, std::size_t len) -> std::expected<std::size_t, std::uint32_t> {
         ++calls->read;
         if (log)
             log->emplace_back(at, len);
@@ -193,7 +194,7 @@ std::unique_ptr<HandleHashOps> stalled_ops(const std::shared_ptr<Calls>& calls, 
                                            std::shared_ptr<std::promise<void>> entered) {
     auto ops = counted_ops(calls, regular_file(1));
     ops->held_facts = [opened = std::move(opened), entered = std::move(entered),
-                      calls](std::uint32_t&) -> std::optional<HandleHashFacts> {
+                      calls]() -> std::expected<HandleHashFacts, std::uint32_t> {
         if (++calls->held == 1)
             entered->set_value();
         opened.wait();
@@ -375,10 +376,9 @@ TEST_CASE("a failed query keeps its own cause and its OS code, never ok",
         INFO(f.os_error);
         auto calls = std::make_shared<Calls>();
         auto ops = counted_ops(calls, regular_file(1));
-        ops->held_facts = [calls, f](std::uint32_t& os_error) -> std::optional<HandleHashFacts> {
+        ops->held_facts = [calls, f]() -> std::expected<HandleHashFacts, std::uint32_t> {
             ++calls->held;
-            os_error = f.os_error;
-            return std::nullopt;
+            return std::unexpected(f.os_error);
         };
         const auto r = hash_file_handle_for_test(fresh_slot(), std::move(ops), 100, kNeverHit, nullptr, kUnpaced);
         check_ended(r, f.why);
@@ -402,7 +402,7 @@ TEST_CASE("a cancel that comes while the held handle is queried ends the call be
     auto calls = std::make_shared<Calls>();
     const auto cancel = std::make_shared<std::atomic<bool>>(false);
     auto ops = counted_ops(calls, regular_file(10));
-    ops->held_facts = [calls, cancel](std::uint32_t&) -> std::optional<HandleHashFacts> {
+    ops->held_facts = [calls, cancel]() -> std::expected<HandleHashFacts, std::uint32_t> {
         ++calls->held;
         *cancel = true; // asked for during the query
         return regular_file(10);
@@ -521,8 +521,7 @@ TEST_CASE("a worker blocked in a read whose caller gave up makes no further read
     auto entered = std::make_shared<std::promise<void>>();
     auto entered_f = entered->get_future();
     auto ops = counted_ops(calls, regular_file(300000));
-    ops->read = [calls, opened, entered](std::uint64_t, char* buf, std::size_t len,
-                                         std::uint32_t&) -> std::optional<std::size_t> {
+    ops->read = [calls, opened, entered](std::uint64_t, char* buf, std::size_t len) -> std::expected<std::size_t, std::uint32_t> {
         if (++calls->read == 1) {
             entered->set_value();
             opened.wait();
@@ -757,7 +756,7 @@ TEST_CASE("the ops, and so the handles, are destroyed on the worker thread befor
         auto facts = regular_file(3);
         facts.disk_file = !refused;
         auto ops = serving_ops(calls, std::make_shared<const std::string>("abc"), 3, nullptr);
-        ops->held_facts = [facts](std::uint32_t&) -> std::optional<HandleHashFacts> { return facts; };
+        ops->held_facts = [facts]() -> std::expected<HandleHashFacts, std::uint32_t> { return facts; };
         const auto where = own_a_sentinel(*ops, slot);
         const auto r = hash_file_handle_for_test(slot, std::move(ops), 3, kNeverHit, nullptr, kUnpaced);
         CHECK(r.outcome == (refused ? HandleHashOutcome::not_regular : HandleHashOutcome::ok));
@@ -844,7 +843,7 @@ TEST_CASE("the data handle is judged again before the first read",
         HandleHashFacts later = regular_file(10);
         later.attributes = c.attributes;
         auto ops = counted_ops(calls, regular_file(10));
-        ops->data_facts = [calls, later](std::uint32_t&) -> std::optional<HandleHashFacts> {
+        ops->data_facts = [calls, later]() -> std::expected<HandleHashFacts, std::uint32_t> {
             ++calls->data;
             return later;
         };
@@ -873,7 +872,7 @@ TEST_CASE("a data handle on another file, or one that grew past the cap, is refu
         later.stamp.dev = m.dev;
         later.stamp.id = m.id;
         auto ops = counted_ops(calls, regular_file(10));
-        ops->data_facts = [calls, later](std::uint32_t&) -> std::optional<HandleHashFacts> {
+        ops->data_facts = [calls, later]() -> std::expected<HandleHashFacts, std::uint32_t> {
             ++calls->data;
             return later;
         };
@@ -887,10 +886,9 @@ TEST_CASE("a failed query of the data handle keeps its own cause and its OS code
           "[win_file_hash][bounded_os_call][agent]") {
     auto calls = std::make_shared<Calls>();
     auto ops = counted_ops(calls, regular_file(10));
-    ops->data_facts = [calls](std::uint32_t& os_error) -> std::optional<HandleHashFacts> {
+    ops->data_facts = [calls]() -> std::expected<HandleHashFacts, std::uint32_t> {
         ++calls->data;
-        os_error = 1117;
-        return std::nullopt;
+        return std::unexpected(std::uint32_t{1117});
     };
     const auto r = hash_file_handle_for_test(fresh_slot(), std::move(ops), 100, kNeverHit, nullptr, kUnpaced);
     check_ended(r, HandleHashOutcome::unknown);
@@ -974,7 +972,7 @@ TEST_CASE("the cache is not asked when the file is refused before the first read
          [](HandleHashOps& ops, const std::shared_ptr<Calls>& calls) {
              HandleHashFacts later = regular_file(10);
              later.attributes = fsw::kAttrRecallOnOpen;
-             ops.data_facts = [calls, later](std::uint32_t&) -> std::optional<HandleHashFacts> {
+             ops.data_facts = [calls, later]() -> std::expected<HandleHashFacts, std::uint32_t> {
                  ++calls->data;
                  return later;
              };
@@ -984,7 +982,7 @@ TEST_CASE("the cache is not asked when the file is refused before the first read
          [](HandleHashOps& ops, const std::shared_ptr<Calls>& calls) {
              HandleHashFacts later = regular_file(10);
              later.stamp.id = 43;
-             ops.data_facts = [calls, later](std::uint32_t&) -> std::optional<HandleHashFacts> {
+             ops.data_facts = [calls, later]() -> std::expected<HandleHashFacts, std::uint32_t> {
                  ++calls->data;
                  return later;
              };
@@ -992,7 +990,7 @@ TEST_CASE("the cache is not asked when the file is refused before the first read
          10},
         {"data handle past the cap", HandleHashOutcome::oversize,
          [](HandleHashOps& ops, const std::shared_ptr<Calls>& calls) {
-             ops.data_facts = [calls](std::uint32_t&) -> std::optional<HandleHashFacts> {
+             ops.data_facts = [calls]() -> std::expected<HandleHashFacts, std::uint32_t> {
                  ++calls->data;
                  return regular_file(101);
              };
@@ -1035,9 +1033,8 @@ TEST_CASE("a cache miss hashes the file and stores its digest once; nothing else
         auto calls = std::make_shared<Calls>();
         auto log = std::make_shared<CacheLog>();
         auto ops = serving_ops(calls, std::make_shared<const std::string>("abc"), 3, nullptr);
-        ops->read = [](std::uint64_t, char*, std::size_t, std::uint32_t& os_error) -> std::optional<std::size_t> {
-            os_error = 1117;
-            return std::nullopt;
+        ops->read = [](std::uint64_t, char*, std::size_t) -> std::expected<std::size_t, std::uint32_t> {
+            return std::unexpected(std::uint32_t{1117});
         };
         const auto r = hash_file_handle_with_cache_for_test(fresh_slot(), std::move(ops),
                                                             logged_cache(log, std::nullopt), 3, kNeverHit, nullptr,
@@ -1050,7 +1047,7 @@ TEST_CASE("a cache miss hashes the file and stores its digest once; nothing else
         auto calls = std::make_shared<Calls>();
         auto log = std::make_shared<CacheLog>();
         auto ops = serving_ops(calls, std::make_shared<const std::string>("abc"), 3, nullptr);
-        ops->data_facts = [calls](std::uint32_t&) -> std::optional<HandleHashFacts> {
+        ops->data_facts = [calls]() -> std::expected<HandleHashFacts, std::uint32_t> {
             HandleHashFacts f = regular_file(3);
             f.stamp.mtime_s += ++calls->data; // another stamp at every query
             return f;
@@ -1104,7 +1101,7 @@ TEST_CASE("short reads are followed to the end of the file",
     const auto content = file_content(10000);
     auto calls = std::make_shared<Calls>();
     auto ops = serving_ops(calls, content, 10000, nullptr);
-    ops->read = [content](std::uint64_t at, char* buf, std::size_t len, std::uint32_t&) -> std::optional<std::size_t> {
+    ops->read = [content](std::uint64_t at, char* buf, std::size_t len) -> std::expected<std::size_t, std::uint32_t> {
         if (at >= content->size())
             return std::size_t{0};
         const std::size_t n = (std::min)({len, std::size_t{1000}, content->size() - static_cast<std::size_t>(at)});
@@ -1123,7 +1120,7 @@ TEST_CASE("a count past the request is clamped to it, and the total never passes
     auto calls = std::make_shared<Calls>();
     auto ops = serving_ops(calls, content, 150000, nullptr);
     // Over-reports every full chunk by 5000 bytes it never wrote.
-    ops->read = [content](std::uint64_t at, char* buf, std::size_t len, std::uint32_t&) -> std::optional<std::size_t> {
+    ops->read = [content](std::uint64_t at, char* buf, std::size_t len) -> std::expected<std::size_t, std::uint32_t> {
         if (at >= content->size())
             return std::size_t{0};
         const std::size_t n = (std::min)(len, content->size() - static_cast<std::size_t>(at));
@@ -1175,7 +1172,7 @@ TEST_CASE("a stamp that differs after the last read is changed with no digest, w
         const auto content = file_content(100);
         auto ops = serving_ops(calls, content, 100, nullptr);
         // The first query (the judgment on the data handle) is true; the one after the read is not.
-        ops->data_facts = [calls, apply = move.apply](std::uint32_t&) -> std::optional<HandleHashFacts> {
+        ops->data_facts = [calls, apply = move.apply]() -> std::expected<HandleHashFacts, std::uint32_t> {
             HandleHashFacts facts = regular_file(100);
             if (++calls->data > 1)
                 apply(facts.stamp);
@@ -1202,12 +1199,9 @@ TEST_CASE("a failed read keeps its own cause and OS code and offers no digest",
         const auto content = file_content(200000);
         auto calls = std::make_shared<Calls>();
         auto ops = serving_ops(calls, content, 200000, nullptr);
-        ops->read = [calls, f](std::uint64_t, char* buf, std::size_t len,
-                              std::uint32_t& os_error) -> std::optional<std::size_t> {
-            if (++calls->read == 2) { // the second chunk fails
-                os_error = f.os_error;
-                return std::nullopt;
-            }
+        ops->read = [calls, f](std::uint64_t, char* buf, std::size_t len) -> std::expected<std::size_t, std::uint32_t> {
+            if (++calls->read == 2) // the second chunk fails
+                return std::unexpected(f.os_error);
             std::memset(buf, 'x', len);
             return len;
         };
@@ -1226,8 +1220,7 @@ TEST_CASE("a cancel set while reading stops at the next chunk with no digest",
     auto calls = std::make_shared<Calls>();
     const auto cancel = std::make_shared<std::atomic<bool>>(false);
     auto ops = serving_ops(calls, content, 300000, nullptr);
-    ops->read = [calls, cancel](std::uint64_t, char* buf, std::size_t len,
-                               std::uint32_t&) -> std::optional<std::size_t> {
+    ops->read = [calls, cancel](std::uint64_t, char* buf, std::size_t len) -> std::expected<std::size_t, std::uint32_t> {
         if (++calls->read == 2)
             *cancel = true; // asked for between the second and the third chunk
         std::memset(buf, 'x', len);
@@ -1247,7 +1240,7 @@ TEST_CASE("the deadline is checked between chunks: a reader that never ends stop
     auto calls = std::make_shared<Calls>();
     // A file of a terabyte that serves zeros for ever: only the deadline ends the call.
     auto ops = counted_ops(calls, regular_file(1ull << 40));
-    ops->read = [calls](std::uint64_t, char* buf, std::size_t len, std::uint32_t&) -> std::optional<std::size_t> {
+    ops->read = [calls](std::uint64_t, char* buf, std::size_t len) -> std::expected<std::size_t, std::uint32_t> {
         ++calls->read;
         std::memset(buf, 0, len);
         return len;
@@ -1354,6 +1347,20 @@ TEST_CASE("a held file handle is hashed to the known vector and the caller's pos
     std::ifstream again(path, std::ios::binary);
     const std::string bytes((std::istreambuf_iterator<char>(again)), std::istreambuf_iterator<char>());
     CHECK(bytes == "abc");
+}
+
+TEST_CASE("the stamp's volume is the 64-bit volume serial the file id query answers",
+          "[win_file_hash][bounded_os_call][agent]") {
+    const yuzu::test::TempDir dir{"yuzu_test_file_hash_"};
+    const auto path = make_file(dir, "abc.bin", "abc");
+    const TestHandle file{CreateFileW(path.c_str(), GENERIC_READ, kAllShares, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr)};
+    REQUIRE(file.ok());
+    FILE_ID_INFO id{};
+    REQUIRE(GetFileInformationByHandleEx(file.h, FileIdInfo, &id, sizeof(id)));
+    const auto r = hash_of(file.h);
+    REQUIRE(r.outcome == HandleHashOutcome::ok);
+    CHECK(r.stamp.dev == id.VolumeSerialNumber);
 }
 
 TEST_CASE("an attribute-only handle is enough: the data right is the call's own open",
@@ -1492,6 +1499,21 @@ TEST_CASE("a null or invalid handle is unknown with ERROR_INVALID_HANDLE, never 
     }
 }
 
+TEST_CASE("a handle that is not a disk file (a pipe) is not_regular and reads nothing",
+          "[win_file_hash][bounded_os_call][agent]") {
+    HANDLE read_end = INVALID_HANDLE_VALUE;
+    HANDLE write_end = INVALID_HANDLE_VALUE;
+    REQUIRE(CreatePipe(&read_end, &write_end, nullptr, 0));
+    const TestHandle reader{read_end};
+    const TestHandle writer{write_end};
+    const auto r = hash_of(reader.h);
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(r.outcome == HandleHashOutcome::not_regular);
+    CHECK(r.os_error == 0);
+    CHECK(r.hex.empty());
+    CHECK(r.bytes_hashed == 0);
+}
+
 TEST_CASE("a handle value that is not open in the process fails the duplicate: unknown with its code, slot free",
           "[win_file_hash][bounded_os_call][agent]") {
     const yuzu::test::TempDir dir{"yuzu_test_file_hash_"};
@@ -1532,7 +1554,7 @@ TEST_CASE("hash rate of a held handle by size and I/O mode", "[.][win_file_hash_
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }};
-    std::printf("file_hash_rate dir=%s\n", dir.string().c_str());
+    WARN("file_hash_rate dir=" << dir.string());
     for (const std::uint64_t mib : {1ull, 64ull, 1024ull, 4096ull}) {
         for (const HashIoMode mode : {HashIoMode::normal, HashIoMode::background}) {
             const char* const mode_name = mode == HashIoMode::normal ? "normal" : "background";
@@ -1545,9 +1567,10 @@ TEST_CASE("hash rate of a held handle by size and I/O mode", "[.][win_file_hash_
                 const auto start = std::chrono::steady_clock::now();
                 const auto r = hash_file_handle_bounded(fresh_slot(), file.h, 8192 * kMiB, kHandleHashDeadlineCeiling, nullptr, mode, kUnpaced);
                 const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-                std::printf("file_hash_rate size_mib=%llu mode=%s pass=%s cache=%s status=%d outcome=%d seconds=%.3f mib_per_s=%.1f\n",
-                            static_cast<unsigned long long>(mib), mode_name, pass, cache, static_cast<int>(r.status),
-                            static_cast<int>(r.outcome), seconds, static_cast<double>(mib) / (seconds > 0 ? seconds : 1e-9));
+                WARN("file_hash_rate size_mib=" << mib << " mode=" << mode_name << " pass=" << pass << " cache=" << cache
+                                                << " status=" << static_cast<int>(r.status)
+                                                << " outcome=" << static_cast<int>(r.outcome) << " seconds=" << seconds
+                                                << " mib_per_s=" << static_cast<double>(mib) / (seconds > 0 ? seconds : 1e-9));
                 CHECK(r.outcome == HandleHashOutcome::ok);
             }
         }

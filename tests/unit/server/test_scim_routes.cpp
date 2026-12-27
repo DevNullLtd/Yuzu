@@ -9375,7 +9375,8 @@ TEST_CASE("ScimRoutes: classify_role_read maps every AuthDB role-read outcome (#
     // the classifier is exactly is_store_unavailable plus the role comparison.
     static_assert(static_cast<unsigned>(AuthDBError::EntropyUnavailable) == 11,
                   "AuthDBError::EntropyUnavailable moved: dev (#6995) pins it at 11");
-    static_assert(static_cast<unsigned>(AuthDBError::FactorChanged) == 12,
+    static_assert(static_cast<unsigned>(AuthDBError::FactorChanged) == 12 &&
+                      static_cast<unsigned>(AuthDBError::RowLockTimeout) == 13,
                   "AuthDBError grew: extend the classify_role_read coverage loop and revisit "
                   "is_store_unavailable");
     // #6995: the loop reaches EntropyUnavailable (11), which is_store_unavailable() accepts, so
@@ -9383,7 +9384,7 @@ TEST_CASE("ScimRoutes: classify_role_read maps every AuthDB role-read outcome (#
     // business outcome that is_store_unavailable() rejects, so it is Refused. No role read can
     // actually return either (only the MFA mint and factor-mutation paths do); this pins the
     // classifier for a future caller.
-    for (std::uint8_t v = 0; v <= static_cast<std::uint8_t>(AuthDBError::FactorChanged); ++v) {
+    for (std::uint8_t v = 0; v <= static_cast<std::uint8_t>(AuthDBError::RowLockTimeout); ++v) {
         const auto e = static_cast<AuthDBError>(v);
         const auto verdict = classify_role_read(Read{std::unexpected(e)});
         CHECK(verdict == (yuzu::server::is_store_unavailable(e) ? GuardVerdict::Unavailable

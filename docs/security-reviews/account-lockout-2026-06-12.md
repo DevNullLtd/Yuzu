@@ -8,6 +8,7 @@
 | Driver | `/auth-and-authz` gap matrix P0 #2 |
 | Reviewer | governance pipeline (Gate 2 security-guardian + authdb; Gate 3 cpp-safety/cpp-expert/architect/quality-engineer; Gate 4 happy/unhappy/consistency; Gate 6 compliance/sre/enterprise-readiness); Codex + Claude two-phase adversarial; Hermes cyber-security (Anthropic-Cybersecurity skills) — **all PASS, no CRITICAL/HIGH**, hardening folded in. |
 | Status | Implemented; governance + adversarial + Hermes cyber-security all PASS |
+| Superseded in part | #8215 PR A replaced the check-then-act pre-check, the per-process stripe and `record_failed_login` / `clear_failed_logins` on the login path with a database reservation (`reserve_password_attempt` / `refund_password_attempt`). Sections below that describe the pre-check, the stripe, the accessors and finding F4 record the 2026-06-12 design; the current mechanism is `docs/auth-architecture.md` "Account lockout". |
 
 ## Purpose
 
@@ -23,7 +24,7 @@ own rate-limit.
 | Element | Location |
 |---|---|
 | State (3 columns on `users`, migration v3) | `server/core/src/auth_db.cpp` (`kMigrations` `{3,...}`) |
-| Accessors (`lockout_status`/`record_failed_login`/`clear_failed_logins`) | `auth_db.{cpp,hpp}` |
+| Accessors (`reserve_password_attempt`/`refund_password_attempt` on the login path; `lockout_status`/`record_failed_login`/`clear_failed_logins` are test-only seams) | `auth_db.{cpp,hpp}` |
 | Login gate (pre-check / record / clear) | `server/core/src/auth_routes.cpp` `POST /login` |
 | Admin unlock `POST /api/v1/users/<name>/unlock` | `server/core/src/rest_api_v1.cpp` (`UserManagement:Write` + step-up) |
 | Config + boot posture log | `server/core/include/yuzu/server/server.hpp`, `main.cpp` |
@@ -40,7 +41,7 @@ own rate-limit.
   never a permanent flag, so an attacker cannot weaponise lockout to
   permanently DoS a legitimate principal. An expired window starts a fresh
   attempt budget.
-- **No row for a non-existent user** — `record_failed_login` is scoped
+- **No row for a non-existent user** — the reservation (originally `record_failed_login`) is scoped
   `WHERE username = ? AND is_active = 1`, so spraying random usernames neither
   locks nor creates an account and cannot grow storage.
 - **Audit without flood-amplification** — `auth.lockout.applied` fires once on
@@ -102,20 +103,22 @@ high-value items were folded into the commit (hardening round):
 A two-reviewer adversarial pass split on one finding; the orchestrator
 adjudicated and folded the proportionate fixes into the commit:
 
-- **C1 — concurrent check-then-act race (Codex HIGH/BLOCK, Claude MEDIUM).**
+- **C1 — concurrent check-then-act race (Codex HIGH/BLOCK, Claude MEDIUM). Historical record of 2026-06-12; superseded by #8215 (the stripe named here no longer exists).**
   Initially adjudicated MEDIUM/non-blocking, then **CLOSED in code** at the
   operator's direction before merge. A synchronized burst could verify more than
   `threshold` passwords before the lock armed (the per-IP rate-limit does not
   bound a 1-request-per-IP botnet). Fix: the whole `lockout_status` →
-  `verify_password` → `record/clear` sequence is held under a **striped
+  `verify_password` → `record/clear` sequence was held under a **striped
   per-username login lock** (`AuthRoutes::login_lock_for` / `login_locks_`), so
   concurrent attempts for one account serialize and at most `threshold` reach
-  verification — Codex's own falsifier ("a route-level synchronization … that
+  verification. **Superseded by #8215 (PR A):** the lock is removed; the attempt
+  is reserved in the database before it is verified
+  (`AuthDB::reserve_password_attempt`, one row-locked statement), which closes
+  the same race across replicas — Codex's own falsifier ("a route-level synchronization … that
   prevents more than threshold concurrent requests … from reaching successful
   password verification"). Covered by a 16-thread barrier-style concurrent route
-  test (`failed_count` ends exactly at `threshold`). Single-process scope
-  (adequate for single-node SQLite `auth.db`); the HA/multi-replica form is a
-  DB-atomic reservation at the Postgres migration (follow-up).
+  test (`failed_count` ends exactly at `threshold`). The reservation form holds
+  across replicas (the second-pool concurrent test in `test_auth_routes_mfa.cpp`).
 - **C2 — unlock route absent from OpenAPI discovery (A2).** Fixed: added
   `POST /api/v1/users/{username}/unlock` to `openapi_spec()` + a discovery test.
 - **C4 — lockout inert in config-file-only mode but boot log claimed "active".**
@@ -146,7 +149,7 @@ anti-enumeration design. Findings:
   `_applied_total` is the brute-force-against-a-locked-account shape). Recorded
   as an explicit accepted trade-off, not an oversight; SIEM rules must not key
   solely on `auth.login_failed`.
-- **F4 (LOW) — FIXED.** A failed pre-check `lockout_status` read left
+- **F4 (LOW) — FIXED, then superseded by #8215 (a failed reservation is a fail-closed 503, no fail-open read remains).** A failed pre-check `lockout_status` read left
   `prior_failed_count = 0`, so a later successful login skipped the counter
   clear. The pre-check now records `lockout_read_failed` (and logs the fail-open
   degradation, no longer silent), and the success path clears defensively when
@@ -157,9 +160,9 @@ anti-enumeration design. Findings:
 
 ## Deferred follow-ups (filed, non-blocking)
 
-- **DB-atomic attempt-reservation** to replace the single-process striped login
-  lock with an HA/multi-replica-correct primitive, landing with the auth store's
-  Postgres migration (C1 is closed for single-node; this is the multi-node form).
+- **DB-atomic attempt-reservation** (DONE, #8215 PR A): replaced the
+  single-process striped login lock. Still open under #8215: the `(user, source)`
+  tier that would bound lockout denial from any address.
 - **systemd unit ships no `--data-dir`** (`deploy/systemd/yuzu-server.service`),
   so AuthDB — and therefore lockout, MFA persistence, and cross-restart
   sessions — is unwired in a bare systemd deployment. Pre-existing, broader than

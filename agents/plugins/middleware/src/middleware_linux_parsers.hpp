@@ -32,10 +32,9 @@
  * exhaustion into `walk:row_cap` and ends the walk. /proc/self/mountinfo is read once per dispatch,
  * through the shared bounded reader (yuzu::shared::fs_walk::read_network_mounts,
  * agents/shared/mount_table_read.hpp); a path on, under or containing a network mount of that
- * snapshot is skipped before any syscall touches it. A mount made later is not seen. A line of the table
- * that cannot be parsed leaves the mounts parsed from the other lines as the guard; a read that fails or
- * passes a bound of the shared reader leaves no mounts, so the walk has no mount guard. Either way the
- * answer carries `mountinfo:unreadable`.
+ * snapshot is skipped before any syscall touches it. A mount made later is not seen. A table that is not
+ * read whole (a failed read, a bound of the shared reader, a line that cannot be parsed) is refused: nothing under
+ * the root is opened, no data row is answered, and the status row carries `mountinfo:unreadable`.
  *
  * PRIVATE COPIES. These are copied from agents/plugins/runtimes/src/runtimes_linux_parsers.hpp
  * (adapted to this Fs): finish_dir_open and open_child. Follow-up OWED, no tracking issue yet: once
@@ -93,9 +92,8 @@ struct WalkLimits {
 };
 
 /// The walk's bounds plus the absolute mount points of the network filesystems to keep away from
-/// (empty: no guard, the unit-suite default). `mountinfo_unreadable`: the mount table was not read whole.
-/// A line that could not be parsed leaves the mounts parsed from the other lines as the guard; a read that
-/// failed or passed a bound leaves no mounts, so the walk has no mount guard.
+/// (empty: no guard, the unit-suite default). `mountinfo_unreadable`: the mount table was not read whole, and the
+/// leg then opens nothing (run_linux_at).
 struct WalkConfig {
     WalkLimits limits{};
     std::vector<std::string> network_mounts{};
@@ -369,16 +367,17 @@ static_assert(MiddlewareFs<LinuxFs>, "LinuxFs must satisfy the runner's Fs conce
 
 // -- mount table ------------------------------------------------------------------------------
 
-/// Production's WalkConfig: the default bounds plus the network mount points the shared reader found
-/// (`mountinfo:unreadable` when the table was not read whole: a line that could not be parsed leaves the mounts
-/// parsed from the other lines as the guard, a read that failed or passed a bound leaves none). The reader is a
-/// parameter (the live read by default) so a test can feed a failed, a partial or a clean one.
+/// Production's WalkConfig: the default bounds plus the network mount points of a table read whole
+/// (yuzu::shared::fs_walk::whole_mounts); `mountinfo_unreadable` with no mounts when it was not (a failed read, a
+/// bound, a line that could not be parsed). The reader is a parameter (the live read by default) so a test can feed a
+/// failed, a partial or a clean one.
 [[nodiscard]] inline WalkConfig production_config(
     yuzu::shared::fs_walk::NetworkMounts (*read_mounts)() = &yuzu::shared::fs_walk::read_network_mounts) {
-    auto read = read_mounts();
+    auto whole = yuzu::shared::fs_walk::whole_mounts(read_mounts());
     WalkConfig cfg;
-    cfg.network_mounts = std::move(read.mounts);
-    cfg.mountinfo_unreadable = !read.complete;
+    cfg.mountinfo_unreadable = !whole;
+    if (whole)
+        cfg.network_mounts = std::move(*whole);
     return cfg;
 }
 
@@ -396,7 +395,11 @@ static_assert(MiddlewareFs<LinuxFs>, "LinuxFs must satisfy the runner's Fs conce
 inline int run_linux_at(yuzu::CommandContext& ctx, const Product& p,
                         const std::filesystem::path& root, const WalkConfig& cfg) {
     ConstraintAccumulator acc;
-    if (cfg.mountinfo_unreadable) acc.add_failure(make_token("linux", "mountinfo", Cause::unreadable));
+    if (cfg.mountinfo_unreadable) { // the guard cannot be made whole: the root is never opened and no row is answered
+        acc.add_failure(make_token("linux", "mountinfo", Cause::unreadable));
+        emit_read(ctx, p, {}, acc);
+        return 0;
+    }
     auto budget = make_row_budget(cfg.limits.rows, cfg.limits.row_bytes);
     LinuxFs fs{root.string(), cfg};
     const auto rows = run_leg(

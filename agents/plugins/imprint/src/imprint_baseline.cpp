@@ -11,6 +11,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -76,16 +77,23 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
     }
 
     std::vector<CoverageNote> notes;
-    std::map<std::pair<std::string, int>, std::size_t> noted; // (scope, kind) -> index in notes
+    std::map<std::tuple<std::string, int, std::string>, std::size_t> noted; // (scope, kind, reason) -> index
     const auto note = [&](std::string scope, CoverageKind kind, std::string reason, int64_t entries) {
-        const auto [it, added] = noted.try_emplace({scope, static_cast<int>(kind)}, notes.size());
+        const auto [it, added] = noted.try_emplace({scope, static_cast<int>(kind), reason}, notes.size());
         if (added)
             notes.push_back({std::move(scope), kind, std::move(reason), entries});
     };
     if (position_lost)
         note(unit.mount_path, CoverageKind::gap, std::string{kReasonPositionLost}, 0);
 
-    const UnitFs fs = ctx.boundary.open_unit(unit);
+    // A volume still being built also reads each file's tag with its stamp: a lead for imprint.find, never a proof.
+    const auto record = ctx.db.volume(volume_id);
+    if (!record) {
+        spdlog::warn("Imprint: the volume could not be read: {}", record.error());
+        return SliceOutcome::store_error;
+    }
+    const bool building = record->state == VolumeState::building;
+    const UnitFs fs = ctx.boundary.open_unit(unit, UnitTags{ctx.tag_key, building && ctx.tag_key != nullptr});
     bool time_listings = previous.position.dirs.empty() && previous.position.after.empty();
     const fsw::FsOps ops = paced(
         excluding(fs.ops, policy,
@@ -118,6 +126,7 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
         EnumeratedFile file{rel, e.name, {}, {}};
         if (answer.kind == StampAnswer::Kind::stamped && answer.stamp.id != 0) {
             file.file = file_info_of(volume_id, answer.stamp);
+            file.file.lead = answer.lead; // a verified tag's digest: a lead for the hash, never a digest
         } else if (answer.kind == StampAnswer::Kind::placeholder && e.file_id != 0) {
             file.file.volume_id = volume_id;
             file.file.file_id = file_id_of(e.file_id);
@@ -392,7 +401,7 @@ std::optional<BatchOutcome> digest_one(const StepCtx& ctx, const std::vector<Syn
         if (unit != synced.end()) {
             found.unit = unit->unit;
             found.dev = unit->dev;
-            found.fs = ctx.boundary.open_unit(*unit->unit);
+            found.fs = ctx.boundary.open_unit(*unit->unit, UnitTags{ctx.tag_key, false});
         }
         at = volumes.emplace(file.volume_id, std::move(found)).first;
     }
@@ -441,8 +450,10 @@ std::optional<BatchOutcome> digest_one(const StepCtx& ctx, const std::vector<Syn
         };
         switch (verdict.kind) {
         case Verdict::Kind::hashed: {
+            // The tag call after the hash: its closed state token, and whether it proved the volume takes tags.
+            const TagRecord tag{std::string{answer.tag}, answer.tag == "written" || answer.tag == "kept"};
             const auto r = ctx.db.record_digest(ctx.fence, file.file_row, file.size, file.mtime_ns, answer.sha256,
-                                            continuity_of(answer.before), next, ctx.now);
+                                            continuity_of(answer.before), tag, next, ctx.now);
             if (!r)
                 return std::unexpected(r.error());
             return *r == DigestRecord::stale;
@@ -491,15 +502,31 @@ std::optional<BatchOutcome> digest_files(const StepCtx& ctx, const std::vector<S
     return std::nullopt;
 }
 
+/// The tick's outcome for a batch that ended before its files did.
+TickOutcome tick_of(BatchOutcome ended) {
+    switch (ended) {
+    case BatchOutcome::more:
+    case BatchOutcome::stale:
+        return TickOutcome::more;
+    case BatchOutcome::yielded:
+    case BatchOutcome::pass_done:
+        return TickOutcome::idle;
+    case BatchOutcome::store_error:
+        return TickOutcome::store_error;
+    }
+    return TickOutcome::store_error;
+}
+
 /// One batch of a lookup's rows, read again, each through the same body as the pass. A file is re-armed (behind the
 /// settings fence) just before its own hash, never ahead of it, so a batch cut short by a stop, a deadline or a busy
 /// device leaves every file it did not reach holding the digest it was found under; only the file in flight can be
 /// left waiting for a hash. What came of each is reported to the ticket. A row that does not hold the digest it was
 /// found under, and is not waiting for a hash, is answered `mismatch` without a read. The digest position stays where
-/// it was.
+/// it was. The file the batch ended on stays waiting for a hash, so it is listed in `left` for the step's next free turn.
 TickOutcome serve_rehash(const StepCtx& ctx, const std::vector<SyncedUnit>& synced, const ExclusionPolicy& policy,
                          const fsr::GovernorLimits& limits, fsr::LoadTracker* load, const LookupWork& work,
-                         const std::vector<RehashRow>& todo, const DigestPosition& held) {
+                         const std::vector<RehashRow>& todo, const DigestPosition& held,
+                         std::vector<int64_t>& left) {
     std::vector<TicketRowResult> results;
     TickOutcome outcome = TickOutcome::more;
     DigestRun run{ctx, limits, load};
@@ -527,6 +554,8 @@ TickOutcome serve_rehash(const StepCtx& ctx, const std::vector<SyncedUnit>& sync
             continue;
         }
         if (const auto ended = digest_one(ctx, synced, policy, run, pending->front(), held, &last)) {
+            if (left.size() < kRehashLeftMax && std::ranges::find(left, row.file_row) == left.end())
+                left.push_back(row.file_row);
             // the turn the batch ended on is answered for too, unless it was cut before it was judged
             if (last.judged && last.kind == Verdict::Kind::busy)
                 results.push_back({row.file_row, "busy"});
@@ -543,12 +572,13 @@ TickOutcome serve_rehash(const StepCtx& ctx, const std::vector<SyncedUnit>& sync
 }
 
 /// The head lookup ticket, when there is one: hashes a batch of the pending files of the sizes it names, past the
-/// position it has reached, and finishes it when none are left. The digest position stays where it was, so a
-/// lookup never moves the pass. Answers the tick's outcome when this step is spent on the ticket, and nothing when
+/// position it has reached, and finishes it when none are left. With tags on, the pending files whose tag leads to
+/// a digest it asks for are hashed first, on a position of their own (a lead is a place to look, never a digest).
+/// The digest position stays where it was, so a lookup never moves the pass. Answers the tick's outcome when this step is spent on the ticket, and nothing when
 /// the step is free to go on with the baseline.
 std::optional<TickOutcome> serve_lookup(const StepCtx& ctx, const std::vector<SyncedUnit>& synced,
                                         const ExclusionPolicy& policy, const fsr::GovernorLimits& limits,
-                                        fsr::LoadTracker* load) {
+                                        fsr::LoadTracker* load, bool tags_enabled, std::vector<int64_t>& left) {
     if (ctx.lookups == nullptr)
         return std::nullopt;
     const auto work = ctx.lookups->next();
@@ -569,8 +599,22 @@ std::optional<TickOutcome> serve_lookup(const StepCtx& ctx, const std::vector<Sy
             todo.push_back(row);
     }
     if (!todo.empty())
-        return serve_rehash(ctx, synced, policy, limits, load, *work, todo, held);
-    const auto pending = ctx.db.pending_of_sizes(work->sizes, work->after_size, work->after_row, kDigestBatchFiles);
+        return serve_rehash(ctx, synced, policy, limits, load, *work, todo, held, left);
+    // Then the files a tag names as leading to an asked digest, to the end of that phase; the size phase after it
+    // reads from its own position, which this phase never wrote.
+    std::vector<PendingFile> leading;
+    if (tags_enabled && !work->digests.empty()) {
+        auto led = ctx.db.pending_of_leads(work->digests, work->after_lead_row, kDigestBatchFiles);
+        if (!led) {
+            spdlog::warn("Imprint: the pending files a lookup's tags lead to could not be read: {}", led.error());
+            return TickOutcome::store_error;
+        }
+        leading = std::move(*led);
+    }
+    const bool lead_phase = !leading.empty();
+    const auto pending = lead_phase
+                             ? std::expected<std::vector<PendingFile>, std::string>{std::move(leading)}
+                             : ctx.db.pending_of_sizes(work->sizes, work->after_size, work->after_row, kDigestBatchFiles);
     if (!pending) {
         spdlog::warn("Imprint: the pending files of a lookup could not be read: {}", pending.error());
         return TickOutcome::store_error;
@@ -582,20 +626,51 @@ std::optional<TickOutcome> serve_lookup(const StepCtx& ctx, const std::vector<Sy
     const auto ended = digest_files(
         ctx, synced, policy, limits, load, *pending,
         [&](const PendingFile&) { return held; },
-        [&](const PendingFile& file) { ctx.lookups->report(work->ticket, file.size, file.file_row, {}); });
+        [&](const PendingFile& file) {
+            if (lead_phase)
+                ctx.lookups->report_lead(work->ticket, file.file_row);
+            else
+                ctx.lookups->report(work->ticket, file.size, file.file_row, {});
+        });
     if (!ended)
         return TickOutcome::more; // a batch of the ticket's files was taken; the next step reads on
-    switch (*ended) {
-    case BatchOutcome::more:
-    case BatchOutcome::stale:
-        return TickOutcome::more;
-    case BatchOutcome::yielded:
-    case BatchOutcome::pass_done:
-        return TickOutcome::idle;
-    case BatchOutcome::store_error:
+    return tick_of(*ended);
+}
+
+/// The files a cut rehash batch left waiting, hashed at the step's next free turn: one read of which are still
+/// pending (a row that is not is dropped), then the pass's own body for the rest under the held digest position. A
+/// row leaves the list only once its result is stored, so one that was cut, found busy or refused as stale stays.
+/// Answers the tick's outcome when this step is spent on the list, and nothing when it is free to go on. A drain that
+/// yielded (the governor asked for room, the filesystem scope was refused or another read held the volume's hash
+/// slot) is not the step's end: it holds back no other volume's walk, so the listed rows stay and the step goes on
+/// to the walk and the pass.
+std::optional<TickOutcome> drain_rehash_left(const StepCtx& ctx, const std::vector<SyncedUnit>& synced,
+                                             const ExclusionPolicy& policy, const fsr::GovernorLimits& limits,
+                                             fsr::LoadTracker* load, std::vector<int64_t>& left) {
+    if (left.empty())
+        return std::nullopt;
+    const auto pending = ctx.db.pending_of_rows(left);
+    if (!pending) {
+        spdlog::warn("Imprint: the files a lookup left waiting could not be read: {}", pending.error());
         return TickOutcome::store_error;
     }
-    return TickOutcome::store_error;
+    std::erase_if(left, [&](int64_t row) {
+        return std::ranges::find(*pending, row, &PendingFile::file_row) == pending->end();
+    });
+    if (pending->empty())
+        return std::nullopt;
+    const auto cursor = ctx.db.digest_cursor();
+    if (!cursor) {
+        spdlog::warn("Imprint: the digest position could not be read: {}", cursor.error());
+        return TickOutcome::store_error;
+    }
+    const DigestPosition held{cursor->after_size, cursor->after_row};
+    const auto ended = digest_files(
+        ctx, synced, policy, limits, load, *pending, [&](const PendingFile&) { return held; },
+        [&](const PendingFile& file) { std::erase(left, file.file_row); });
+    if (ended == BatchOutcome::yielded)
+        return std::nullopt;
+    return ended ? tick_of(*ended) : TickOutcome::more;
 }
 
 } // namespace
@@ -730,7 +805,7 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
         if (!whole) {
             fsw::ListResult root;
             {
-                const UnitFs fs = ctx.boundary.open_unit(unit);
+                const UnitFs fs = ctx.boundary.open_unit(unit, UnitTags{ctx.tag_key, false}); // a listing only: no tag read
                 const ScopeGuard hold = ctx.boundary.fs_scope();
                 if (hold)
                     root = fs.ops.list(unit.walk_root, 1);
@@ -791,6 +866,7 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
                     sync.doomed.push_back(**root_row);
             }
             sync.notes.push_back({unit.mount_path, CoverageKind::gap, std::string{kReasonVolumeReplaced}, 0, true});
+            sync.reset_tags = true;
             restart = true;
         }
         if (restart) {
@@ -1113,7 +1189,7 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
                             ctx.boundary.now() - *state.pass_ended_at >= kDigestRetryInterval;
     // A lookup waiting for the worker is a reason to go on whatever the pass is due for.
     const bool lookup_waiting = ctx.lookups != nullptr && ctx.lookups->next().has_value();
-    if (walking.empty() && !digest_due && !lookup_waiting)
+    if (walking.empty() && !digest_due && !lookup_waiting && state.rehash_left.empty())
         return TickOutcome::idle;
     const int64_t asking = walking.empty() ? synced.units.front().volume_id : walking.front()->volume_id;
 
@@ -1138,8 +1214,11 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
 
     // A lookup waiting for hashes is served before the walk and the pass: it is an operator holding a request open.
     const fsr::GovernorLimits limits = pace_limits();
-    if (const auto served = serve_lookup(ctx, synced.units, policy, limits, &load))
+    if (const auto served =
+            serve_lookup(ctx, synced.units, policy, limits, &load, settings.tags_enabled, state.rehash_left))
         return *served;
+    if (const auto drained = drain_rehash_left(ctx, synced.units, policy, limits, &load, state.rehash_left))
+        return *drained;
 
     // Walk first: a walking volume that answers takes the whole step, and the digests wait for it. A volume whose
     // read does not answer is passed over for this step, so it holds back no other volume; with no answering
@@ -1193,6 +1272,42 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
 
 } // namespace
 
+namespace {
+
+/// The tag key for this step, or empty: never opened while the switch is off; opened once on the worker when it is
+/// on, held for the plugin's life; an open that gave no key is not repeated until a configure commits (a new
+/// settings generation).
+std::shared_ptr<const yuzu::agent::TagKey> hold_tag_key(const Boundary& boundary, StepState& state,
+                                                        const Settings& settings, const WriteFence& fence) {
+    if (!settings.tags_enabled)
+        return nullptr;
+    TagKeyHold& hold = state.tag_key;
+    if (hold.key)
+        return hold.key;
+    if (hold.tried_generation && *hold.tried_generation == fence.generation)
+        return nullptr;
+    TagKeyOpened opened;
+    if (boundary.open_tag_key)
+        opened = boundary.open_tag_key();
+    else
+        opened.state = "unsupported";
+    if (opened.state == "ready" && opened.key) {
+        hold.key = std::move(opened.key);
+        hold.tried_generation.reset();
+    } else {
+        hold.tried_generation = fence.generation;
+        if (opened.state == "ready") // a key that is not there is a refusal, not a ready key
+            opened.state = "unavailable:io_error";
+        if (opened.state != "unsupported") // a build with no key is no fault
+            spdlog::warn("Imprint: the device tag key is not available: {}", opened.state);
+    }
+    if (state.tag_key_cell)
+        state.tag_key_cell->set(opened.state);
+    return hold.key;
+}
+
+} // namespace
+
 TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, StepState& state,
                           const std::function<bool()>& stop, int64_t now) {
     if (stop())
@@ -1213,8 +1328,12 @@ TickOutcome baseline_step(ImprintDb& db, const Boundary& boundary, StepState& st
     const fsr::GovernorLimits limits = pace_limits();
     fsr::LoadTracker load(limits.load, boundary.load, state.latched);
     TickOutcome outcome = TickOutcome::idle;
-    if (!load.precheck(boundary.nap))
-        outcome = step_with_load(StepCtx{db, boundary, read->fence, now, stop, &state.note, state.lookups}, state, load, *settings);
+    if (!load.precheck(boundary.nap)) {
+        auto tag_key = hold_tag_key(boundary, state, *settings, read->fence);
+        outcome = step_with_load(
+            StepCtx{db, boundary, read->fence, now, stop, &state.note, state.lookups, std::move(tag_key)}, state, load,
+            *settings);
+    }
     if (outcome == TickOutcome::store_error && state.note == BaselineNote::running)
         state.note = BaselineNote::store_error; // a scope or plan note says more than the store's failure does
     state.latched = load.report().latched;

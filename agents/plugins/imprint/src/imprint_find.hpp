@@ -214,6 +214,14 @@ using FindAnswer = Answer;
     return unnamed ? build("") : row;
 }
 
+/// `resume|<sha256>||-|-|-|-|at=<file row>.<path row>|excluded|more=1`: the position of the last row a window read,
+/// for a window whose rows an exclusion all hid, so a truncated digest always carries a row that continues it. It
+/// names no path, size, time, volume or generation.
+[[nodiscard]] inline std::string resume_row(const DigestMatch& last) {
+    return std::format("resume|{}||-|-|-|-|at={}.{}|excluded|more=1", hex_of(last.digest), last.file_row,
+                       last.path_row);
+}
+
 /// What a rehash found for each file asked about: empty is a file the worker read again to the same digest, anything
 /// else is the closed reason it was not confirmed.
 using RehashStatus = std::map<int64_t, std::string>;
@@ -269,7 +277,9 @@ using RehashStatus = std::map<int64_t, std::string>;
             }
             const bool more = window.size() > quota; // the read stops one past the share
             reasons.truncated += more ? 1 : 0;
-            cut += more && !shown.empty() ? 1 : 0; // the rows that carry `more=1`, which the trailer counts
+            cut += more ? 1 : 0; // the rows that carry `more=1`, which the trailer counts
+            if (more && shown.empty())
+                (void)out.add(RowKind::match, resume_row(window.back()));
             for (std::size_t i = 0; i < shown.size(); ++i) {
                 bool no_name = false;
                 const DigestMatch& m = *shown[i];
@@ -334,12 +344,15 @@ struct RehashRow {
     Sha256Digest digest{};
 };
 
-/// The work of the head ticket: the sizes whose pending files are to be hashed past the position, and the rows to
-/// be re-hashed. A copy: the ticket may end, or its waiter leave, while the worker holds it.
+/// The work of the head ticket: the sizes whose pending files are to be hashed past the position, the rows to
+/// be re-hashed, and the digests asked for, whose tag leads are hashed first (ADR-3019 D10). A copy: the ticket may
+/// end, or its waiter leave, while the worker holds it.
 struct LookupWork {
     std::uint64_t ticket{0};
     std::vector<int64_t> sizes;
     std::vector<RehashRow> rows;
+    std::vector<Sha256Digest> digests; ///< empty: no lead phase
+    int64_t after_lead_row{0};         ///< the lead phase's own position: moved by `report_lead` only
     std::vector<TicketRowResult> results; ///< what the worker has reported for the rows so far
     int64_t after_size{-1};
     int64_t after_row{0};
@@ -357,20 +370,25 @@ struct LookupAnswer {
  * sleeps on a condition variable until its ticket ends or its deadline passes: there is no poll and no sleep, and
  * no thread is made here. A waiter that leaves takes its ticket with it, so the worker never serves one nobody reads.
  */
+/// Why a lookup could not be posted: the queue holds kMaxLookupTickets already, or it is closed.
+enum class PostRefusal : std::uint8_t { full, closed };
+
 class LookupQueue {
 public:
-    /// An open queue, or one that was closed before anything held it (`closed`).
-    explicit LookupQueue(bool closed = false) : closed_{closed} {}
-
-    /// The ticket's sequence, or nothing when kMaxLookupTickets are waiting or the queue is closed.
-    [[nodiscard]] std::optional<std::uint64_t> post(std::vector<int64_t> sizes, std::vector<RehashRow> rows) {
+    /// The ticket's sequence, or why there is none: kMaxLookupTickets are waiting, or the queue is closed.
+    /// `digests`: the asked digests whose tag leads the worker reads first (none: no lead phase).
+    [[nodiscard]] std::expected<std::uint64_t, PostRefusal> post(std::vector<int64_t> sizes, std::vector<RehashRow> rows,
+                                                    std::vector<Sha256Digest> digests = {}) {
         const std::scoped_lock lock{mu_};
-        if (closed_ || slots_.size() >= kMaxLookupTickets)
-            return std::nullopt;
+        if (closed_)
+            return std::unexpected(PostRefusal::closed);
+        if (slots_.size() >= kMaxLookupTickets)
+            return std::unexpected(PostRefusal::full);
         Slot slot;
         slot.work.ticket = ++last_;
         slot.work.sizes = std::move(sizes);
         slot.work.rows = std::move(rows);
+        slot.work.digests = std::move(digests);
         slots_.push_back(std::move(slot));
         return last_;
     }
@@ -400,6 +418,14 @@ public:
             for (auto& r : results)
                 slot->work.results.push_back(std::move(r));
         }
+    }
+
+    /// Notes that the lead phase has taken the file at `file_row`: the lead position moves, and the size phase's
+    /// position, which the lead phase never writes, stays where it is.
+    void report_lead(std::uint64_t ticket, int64_t file_row) {
+        const std::scoped_lock lock{mu_};
+        if (Slot* slot = find(ticket); slot != nullptr && slot->end == TicketEnd::open)
+            slot->work.after_lead_row = std::max(slot->work.after_lead_row, file_row);
     }
 
     void finish(std::uint64_t ticket) { end(ticket, TicketEnd::finished); }
@@ -470,7 +496,7 @@ private:
     std::condition_variable ended_;
     std::deque<Slot> slots_;
     std::uint64_t last_{0};
-    bool closed_;
+    bool closed_{false};
 };
 
 /**
@@ -482,11 +508,7 @@ class LookupQueueOwner {
 public:
     /// A queue that takes tickets until its owner goes.
     [[nodiscard]] static std::unique_ptr<LookupQueueOwner> open() {
-        return std::unique_ptr<LookupQueueOwner>{new LookupQueueOwner{false}};
-    }
-    /// A queue that takes none: what a plugin that was shut down or released holds.
-    [[nodiscard]] static std::unique_ptr<LookupQueueOwner> ended() {
-        return std::unique_ptr<LookupQueueOwner>{new LookupQueueOwner{true}};
+        return std::unique_ptr<LookupQueueOwner>{new LookupQueueOwner};
     }
     ~LookupQueueOwner() { queue_->close(); }
     LookupQueueOwner(const LookupQueueOwner&) = delete;
@@ -495,7 +517,7 @@ public:
     [[nodiscard]] const std::shared_ptr<LookupQueue>& queue() const noexcept { return queue_; }
 
 private:
-    explicit LookupQueueOwner(bool closed) : queue_{std::make_shared<LookupQueue>(closed)} {}
+    LookupQueueOwner() : queue_{std::make_shared<LookupQueue>()} {}
     std::shared_ptr<LookupQueue> queue_;
 };
 
@@ -535,7 +557,9 @@ static_assert(kFindBudget >= 2 * kStoreCallDeadline, "a read after the wait must
 /// What a lookup calls, injected so the time it takes is a number the tests set.
 struct LookupOps {
     std::function<std::expected<AnswerSnapshot, std::string>(const AnswerRead&)> read;
-    std::function<std::optional<std::uint64_t>(std::vector<int64_t>, std::vector<RehashRow>)> post;
+    std::function<std::expected<std::uint64_t, PostRefusal>(std::vector<int64_t>, std::vector<RehashRow>,
+                                                             std::vector<Sha256Digest>)>
+        post;
     std::function<LookupAnswer(std::uint64_t, std::chrono::steady_clock::time_point)> wait;
     std::function<std::chrono::steady_clock::time_point()> now;
 };
@@ -544,7 +568,7 @@ struct LookupOps {
 struct LookupOutcome {
     std::expected<AnswerSnapshot, std::string> snapshot{std::unexpected(std::string{"not_read"})};
     RehashStatus rehash;           ///< with a rehash: what became of each file asked about
-    bool refused{false};           ///< the worker's queue was full: nothing was asked of it
+    std::optional<PostRefusal> refused; ///< the worker's queue was full or closed: nothing was asked of it
     LookupAnswer worker;           ///< how the worker's ticket ended, when one was posted
 };
 
@@ -599,7 +623,7 @@ struct LookupOutcome {
 /// What became of each file asked about: the worker's answer for it, else why the ticket ended without one. A file
 /// the worker read to the digest it was found under is confirmed only while the answer's own snapshot still holds it
 /// under that digest.
-[[nodiscard]] inline RehashStatus rehash_status_of(const std::vector<RehashRow>& rows, bool refused,
+[[nodiscard]] inline RehashStatus rehash_status_of(const std::vector<RehashRow>& rows, std::optional<PostRefusal> refused,
                                                    const LookupAnswer& worker, const AnswerSnapshot& answered,
                                                    const FindRequest& request) {
     RehashStatus status;
@@ -607,7 +631,7 @@ struct LookupOutcome {
         std::string reason;
         const auto done = std::ranges::find(worker.results, row.file_row, &TicketRowResult::file_row);
         if (refused) {
-            reason = "busy";
+            reason = *refused == PostRefusal::closed ? "not_running" : "busy";
         } else if (done != worker.results.end()) {
             reason = done->outcome;
         } else {
@@ -670,32 +694,42 @@ struct LookupOutcome {
     return answered;
 }
 
-/// Asks the worker, within the budget, to hash the pending files of the request's sizes and, with a rehash, to read
-/// again each file the index holds under a digest asked for; then reads the answer's snapshot. A rehash reads the
-/// candidates first, so the wait for the worker begins after that read and still ends one store call short of the
-/// budget. With nothing to ask the worker is not asked and the lookup is one read.
+/// Asks the worker, within the budget, to hash the pending files of the request's sizes, the pending files a tag
+/// names as leading to an asked digest and, with a rehash, to read again each file the index holds under a digest
+/// asked for; then reads the answer's snapshot. A ticket carries the asked digests whatever it was posted for; with no
+/// sizes and no rehash, the one read that precedes the answer says whether a lead waits (the switch for tags is on
+/// and a pending file's tag names an asked digest), and only then is a ticket posted. A rehash reads the candidates
+/// first, so the wait for the worker begins after that read and still ends one store call short of the budget. With
+/// nothing to ask the worker is not asked.
 [[nodiscard]] inline LookupOutcome run_lookup(const FindRequest& request, const LookupOps& ops) {
     const auto last_wait = ops.now() + kFindBudget - kStoreCallDeadline;
     LookupOutcome out;
     std::optional<AnswerSnapshot> candidates;
     std::vector<RehashRow> rows;
-    if (request.rehash) {
+    bool leads = false;
+    const bool lead_probe = !request.rehash && request.sizes.empty() && !request.digests.empty();
+    if (request.rehash || lead_probe) {
         auto read = ops.read(answer_read_of(request));
         if (!read) {
             out.snapshot = std::unexpected(std::move(read.error()));
             return out;
         }
-        if (read->settings.enabled)
+        if (read->settings.enabled && request.rehash)
             rows = rehash_rows_of(*read, request);
+        leads = read->settings.enabled && read->leads_pending;
         candidates = std::move(*read);
     }
-    if (!request.sizes.empty() || !rows.empty()) {
-        if (const auto ticket = ops.post(request.sizes, rows))
+    if (!request.sizes.empty() || !rows.empty() || leads) {
+        if (const auto ticket = ops.post(request.sizes, rows, request.digests))
             out.worker = ops.wait(*ticket, last_wait);
         else
-            out.refused = true;
+            out.refused = ticket.error();
+        out.snapshot = ops.read(answer_read_of(request));
+    } else if (lead_probe && candidates) {
+        out.snapshot = std::move(*candidates); // nothing was asked of the worker: the one read is the answer
+    } else {
+        out.snapshot = ops.read(answer_read_of(request));
     }
-    out.snapshot = ops.read(answer_read_of(request));
     if (out.snapshot && !rows.empty()) {
         out.rehash = rehash_status_of(rows, out.refused, out.worker, *out.snapshot, request);
         out.snapshot = merge_rehash(*candidates, std::move(*out.snapshot), out.rehash, answer_read_of(request).quota);

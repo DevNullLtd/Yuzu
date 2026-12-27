@@ -193,6 +193,13 @@ TEST_CASE("submit: every refusal stores nothing and writes no audit row, in orde
          Err::BadSubmitter},
         {"bad caller key", [](Rig&, SubmitRequest& r) { r.caller_key = "no spaces"; },
          Err::BadCallerKey},
+        {"bad ordering key", [](Rig&, SubmitRequest& r) { r.ordering_key = "no spaces"; },
+         Err::BadOrderingKey},
+        {"empty ordering key", [](Rig&, SubmitRequest& r) { r.ordering_key = ""; },
+         Err::BadOrderingKey},
+        {"long ordering key",
+         [](Rig&, SubmitRequest& r) { r.ordering_key = std::string(129, 'k'); },
+         Err::BadOrderingKey},
         {"zero ttl", [](Rig&, SubmitRequest& r) { r.ttl = std::chrono::seconds{0}; }, Err::BadTtl},
         {"ttl over the maximum",
          [](Rig&, SubmitRequest& r) { r.ttl = kMaxTtl + std::chrono::seconds{1}; }, Err::BadTtl},
@@ -275,7 +282,7 @@ TEST_CASE("submit: a request the renderer would refuse is refused now", "[outbou
         body += std::string{i ? "," : ""} + "\"" + name + R"(":{"$var":")" + name + "\"}";
     }
     const std::string json =
-        R"({"pack_format":1,"registry_version":4,"name":"example_api","version":1,"definitions":[)"
+        R"({"pack_format":1,"registry_version":5,"name":"example_api","version":1,"definitions":[)"
         R"({"id":"big","effect":"mutation","method":"post","repeat_safe":true,"path_segments":["api"],)"
         R"("variables":[)" +
         vars + R"(],"body_template":{)" + body + "}}]}";
@@ -297,6 +304,52 @@ TEST_CASE("submit: a request the renderer would refuse is refused now", "[outbou
     for (auto& [name, value] : r.variables)
         value = "x";
     CHECK(rig.service.submit(r).has_value());
+}
+
+namespace {
+
+/// A pack whose one definition writes the request id into its body.
+const char* const kTracedPack =
+    R"({"pack_format":1,"registry_version":5,"name":"example_api","version":1,"definitions":[)"
+    R"({"id":"traced","effect":"mutation","method":"post","repeat_safe":true,)"
+    R"("path_segments":["api"],)"
+    R"("variables":[{"name":"title","type":"string","data_class":"operational","max_len":64}],)"
+    R"("body_template":{"title":{"$var":"title"},"trace":{"$request_id":true}}}]})";
+
+} // namespace
+
+TEST_CASE("submit: a definition that writes the request id is accepted, and the queue counts its "
+          "exact size",
+          "[outbound_enqueue]") {
+    Rig rig;
+    rig.catalogue = yuzu::test::request_catalogue(kTracedPack);
+    rig.backend.conn->spec.allowed = {{"example_api", "traced"}};
+    auto r = rig.request();
+    r.definition_id = "traced";
+    r.caller_key.reset();
+    r.variables = {{"title", "hello"}};
+    const auto out = rig.service.submit(r);
+    // The request id does not exist before the store chooses it: the dry render uses a stand-in
+    // of the same length, so the size is the one the sent body will have.
+    REQUIRE(out.has_value());
+    REQUIRE(rig.backend.stored.size() == 1);
+    const auto& row = rig.backend.stored[0];
+    CHECK(
+        static_cast<std::size_t>(row.body_bytes) ==
+        std::string{R"({"title":"hello","trace":"11111111-2222-3333-4444-555555555555"})"}.size());
+    // The stand-in is not in the stored variables and not in an audit row.
+    const std::string stand_in = "00000000-0000-0000-0000-000000000000";
+    CHECK(row.variables.find(stand_in) == std::string::npos);
+    for (const auto& audit : rig.rows) {
+        const std::string all = audit.principal + audit.correlation_id + audit.action +
+                                audit.result + audit.target_id + audit.detail;
+        CHECK(all.find(stand_in) == std::string::npos);
+    }
+    // A dry run counts the same size and stores nothing.
+    const auto dry = rig.service.dry_run(r);
+    REQUIRE(dry.has_value());
+    CHECK(dry->body_bytes == row.body_bytes);
+    CHECK(rig.backend.stored.size() == 1);
 }
 
 TEST_CASE("submit: an attempted-audit failure queues nothing", "[outbound_enqueue]") {
@@ -339,6 +392,46 @@ TEST_CASE("submit: an existing key is returned as existing", "[outbound_enqueue]
     CHECK(out->request_id == "99999999-2222-3333-4444-555555555555");
 }
 
+TEST_CASE("submit and dry run: an answer from a dedup record of a deleted request is the same as "
+          "one from a live row",
+          "[outbound_enqueue][outbound_retention]") {
+    // After retention deletes a keyed request, the store answers its key from the dedup record: the
+    // original id and final state, existing true. The service passes it on unchanged, whatever the
+    // ended state, and a record under another payload is the same key conflict as a live row.
+    const std::string old_id = "99999999-2222-3333-4444-555555555555";
+    for (const auto state : {RequestState::Delivered, RequestState::Dead, RequestState::Cancelled,
+                             RequestState::Expired, RequestState::Abandoned}) {
+        INFO(state_name(state));
+        Rig rig;
+        rig.backend.result = EnqueueOutcome{old_id, state, true};
+        const auto out = rig.service.submit(rig.request());
+        REQUIRE(out.has_value());
+        CHECK(out->existing);
+        CHECK(out->state == state);
+        CHECK(out->request_id == old_id);
+        REQUIRE(rig.rows.size() == 2);
+        CHECK(rig.rows[1].result == "success");
+        CHECK(rig.rows[1].target_id == old_id);
+        // An existing answer set no repair flag, so none is cleared.
+        CHECK(rig.backend.cleared_ids.empty());
+
+        Rig dry;
+        const auto first = dry.service.dry_run(dry.request());
+        REQUIRE(first.has_value());
+        dry.backend.key_hit =
+            std::optional<KeyHit>{KeyHit{old_id, state, to_hex(first->payload_digest)}};
+        dry.backend.room = std::unexpected(Err::QueueFull);
+        const auto again = dry.service.dry_run(dry.request());
+        REQUIRE(again.has_value());
+        REQUIRE(again->existing.has_value());
+        CHECK(again->existing->request_id == old_id);
+        CHECK(again->existing->state == state);
+    }
+    Rig conflict;
+    conflict.backend.result = std::unexpected(Err::KeyConflict);
+    CHECK(error_of(conflict.service.submit(conflict.request())) == Err::KeyConflict);
+}
+
 TEST_CASE("submit: a store refusal is passed on and its outcome row says failure",
           "[outbound_enqueue]") {
     for (const auto e : {Err::KeyConflict, Err::QueueFull, Err::Busy, Err::DbError}) {
@@ -362,6 +455,72 @@ TEST_CASE("submit: a request with no caller key is bound to no key", "[outbound_
     REQUIRE(rig.service.submit(r).has_value());
     CHECK_FALSE(rig.backend.stored.at(0).caller_key.has_value());
     CHECK(rig.rows.at(1).detail.find("keyed=false") != std::string::npos);
+}
+
+TEST_CASE("submit: an ordering key is stored, bound into the payload digest and never shown",
+          "[outbound_enqueue][outbound_ordering]") {
+    Rig rig;
+    auto keyed = rig.request();
+    keyed.ordering_key = "record:42";
+    REQUIRE(rig.service.submit(keyed).has_value());
+    REQUIRE(rig.service.submit(rig.request()).has_value());
+    const auto& with_key = rig.backend.stored.at(0);
+    const auto& without = rig.backend.stored.at(1);
+    CHECK(with_key.ordering_key == "record:42");
+    CHECK_FALSE(without.ordering_key.has_value());
+    CHECK(with_key.payload_digest == *payload_digest("example_api", 1, with_key.pack_digest,
+                                                     "create_record", 7, kOutboundRegistryVersion,
+                                                     with_key.variables, "record:42"));
+    // The unkeyed row's digest is the one computed with no ordering key at all.
+    CHECK(without.payload_digest == *payload_digest("example_api", 1, without.pack_digest,
+                                                    "create_record", 7, kOutboundRegistryVersion,
+                                                    without.variables));
+    CHECK(with_key.payload_digest != without.payload_digest);
+    // The audit rows say only whether there was a key, never its value.
+    CHECK(rig.rows.at(1).detail.find("ordered=true") != std::string::npos);
+    CHECK(rig.rows.at(3).detail.find("ordered=false") != std::string::npos);
+    for (const auto& row : rig.rows) {
+        const std::string all = row.principal + row.correlation_id + row.action + row.result +
+                                row.target_id + row.detail;
+        CHECK(all.find("record:42") == std::string::npos);
+    }
+    // Another ordering key is another payload.
+    auto other = rig.request();
+    other.ordering_key = "record:43";
+    REQUIRE(rig.service.submit(other).has_value());
+    CHECK(rig.backend.stored.at(2).payload_digest != with_key.payload_digest);
+}
+
+TEST_CASE("submit: an ordering key is judged before the definition and the connection",
+          "[outbound_enqueue][outbound_ordering]") {
+    Rig rig;
+    auto r = rig.request();
+    r.ordering_key = "bad key";
+    r.pack = "nope";
+    CHECK(error_of(rig.service.submit(r)) == Err::BadOrderingKey);
+    CHECK(rig.backend.connection_reads == 0);
+    CHECK(rig.rows.empty());
+}
+
+TEST_CASE("dry run: the same caller key with another ordering key is a conflict",
+          "[outbound_enqueue][outbound_ordering]") {
+    Rig rig;
+    auto first = rig.request();
+    first.ordering_key = "record:42";
+    const auto done = rig.service.dry_run(first);
+    REQUIRE(done.has_value());
+    rig.backend.key_hit =
+        std::optional<KeyHit>{KeyHit{"99999999-2222-3333-4444-555555555555", RequestState::Pending,
+                                     to_hex(done->payload_digest)}};
+    // The same key and the same ordering key is the stored request.
+    const auto same = rig.service.dry_run(first);
+    REQUIRE(same.has_value());
+    CHECK(same->existing.has_value());
+    // Another ordering key, or none, is another payload under the same caller key.
+    auto changed = rig.request();
+    changed.ordering_key = "record:43";
+    CHECK(error_of(rig.service.dry_run(changed)) == Err::KeyConflict);
+    CHECK(error_of(rig.service.dry_run(rig.request())) == Err::KeyConflict);
 }
 
 TEST_CASE("submit: the same payload under two submitters has two namespaces",
@@ -398,6 +557,8 @@ TEST_CASE("submit: refusals are counted by reason and the set is closed", "[outb
     CHECK(text.find("yuzu_server_outbound_submit_refused_total{reason=\"unknown_definition\"} 2") !=
           std::string::npos);
     CHECK(text.find("yuzu_server_outbound_submit_refused_total{reason=\"queue_full\"} 0") !=
+          std::string::npos);
+    CHECK(text.find("yuzu_server_outbound_submit_refused_total{reason=\"bad_ordering_key\"} 0") !=
           std::string::npos);
     CHECK(text.find("pack=") == std::string::npos);
     CHECK(text.find("connection=") == std::string::npos);
@@ -556,10 +717,10 @@ TEST_CASE("retry hints: queue full 30 s, store and audit faults 5 s, the rest no
         CHECK(retry_after_seconds(e) == 5);
     // No hint where waiting does not help, and none for a lost commit: the caller must first
     // find out whether the request exists.
-    for (const auto e : {Err::BadSubmitter, Err::BadCallerKey, Err::BadTtl, Err::BadId,
-                         Err::UnknownDefinition, Err::UnknownConnection, Err::ConnectionPaused,
-                         Err::DefinitionNotAllowed, Err::BadVariables, Err::BodyTooLarge,
-                         Err::KeyConflict, Err::NotFound, Err::OutcomeUnknown})
+    for (const auto e : {Err::BadSubmitter, Err::BadCallerKey, Err::BadOrderingKey, Err::BadTtl,
+                         Err::BadId, Err::UnknownDefinition, Err::UnknownConnection,
+                         Err::ConnectionPaused, Err::DefinitionNotAllowed, Err::BadVariables,
+                         Err::BodyTooLarge, Err::KeyConflict, Err::NotFound, Err::OutcomeUnknown})
         CHECK(retry_after_seconds(e) == 0);
 }
 

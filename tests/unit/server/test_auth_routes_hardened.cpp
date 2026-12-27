@@ -35,6 +35,7 @@
 #include "session_store.hpp"
 #include "test_route_sink.hpp"
 #include "password_policy.hpp" // kMaxPasswordBytes
+#include "client_key_http.hpp" // admit_rate_limit (#10879)
 #include "test_pbkdf2_budget_fill.hpp"
 #include "test_joining_thread.hpp"
 #include "../../../server/core/src/totp.hpp"
@@ -333,6 +334,31 @@ TEST_CASE("sso-only: a non-break-glass user is rejected even while another is ar
     CHECK(h.count_audits("auth.local_disabled") == 0);
 }
 
+TEST_CASE("sso-only: a completed break-glass sign-in writes no source row",
+          "[pg][auth][hardened][routes][lockout]") {
+    HardenedHarness h("sso-only", "admin");
+    h.cfg.auth_lockout_threshold = 3;
+    const auto secret = h.enroll_mfa("admin");
+    h.arm("admin");
+    h.sink.peer_addr = "198.51.100.6";
+    auto res = h.sink.Post("/login", form({{"username", "admin"}, {"password", "adminpassword1"}}),
+                           kFormCt);
+    REQUIRE(res);
+    REQUIRE(res->status == 202);
+    const auto pending = nlohmann::json::parse(res->body).at("mfa_pending_token").get<std::string>();
+    auto step2 = h.sink.Post("/login/mfa",
+                             form({{"mfa_pending_token", pending},
+                                   {"code", HardenedHarness::totp_next(secret)}}),
+                             kFormCt);
+    REQUIRE(step2);
+    REQUIRE(step2->status == 200);
+    yuzu::server::pg::PgConn c{PQconnectdb(h.auth_db.dsn().c_str())};
+    yuzu::server::pg::PgResult r{
+        PQexec(c.get(), "SELECT count(*) FROM auth.login_source_attempts")};
+    REQUIRE(r.ok());
+    CHECK(std::string(PQgetvalue(r.get(), 0, 0)) == "0");
+}
+
 TEST_CASE("sso-only: armed break-glass user WITHOUT MFA is HARD-DENIED, not offered enrollment",
           "[pg][auth][hardened][routes]") {
     // Governance UP-1 (BLOCKING fix). The boot guard normally refuses to start
@@ -433,7 +459,7 @@ std::vector<Pbkdf2Budget::Slot> hold_break_glass_lane(Pbkdf2Budget& b, int n, co
 } // namespace
 
 TEST_CASE("sso-only: break-glass guesses are bounded by the lane (exact numbers), without a lockout",
-          "[pg][auth][hardened][routes][concurrency][stripe]") {
+          "[pg][auth][hardened][routes][concurrency]") {
     HardenedHarness h("sso-only", "admin");
     h.enroll_mfa("admin");
     h.arm("admin");
@@ -465,7 +491,7 @@ TEST_CASE("sso-only: break-glass guesses are bounded by the lane (exact numbers)
 
 TEST_CASE("sso-only: a full break-glass lane answers the break-glass name exactly like a decoy "
           "(status, body, headers), armed or not",
-          "[pg][auth][hardened][routes][concurrency][stripe]") {
+          "[pg][auth][hardened][routes][concurrency]") {
     auto answer = [](HardenedHarness& h, const char* user) {
         auto res = h.sink.Post("/login", form({{"username", user}, {"password", "whatever-123456"}}),
                                kFormCt);
@@ -499,7 +525,7 @@ TEST_CASE("sso-only: a full break-glass lane answers the break-glass name exactl
 }
 
 TEST_CASE("break-glass: one slot per source address, taken without waiting",
-          "[pg][auth][hardened][routes][concurrency][stripe]") {
+          "[pg][auth][hardened][routes][concurrency]") {
     HardenedHarness h("sso-only", "admin");
     h.enroll_mfa("admin");
     h.arm("admin");
@@ -519,8 +545,59 @@ TEST_CASE("break-glass: one slot per source address, taken without waiting",
     CHECK(attempt("198.51.100.9") == PasswordCheckOutcome::kBadCredential); // another source: served
 }
 
+TEST_CASE("break-glass: behind a trusted proxy each client holds its own slot (#8307)",
+          "[pg][auth][hardened][routes][concurrency][stripe][client_key]") {
+    HardenedHarness h("sso-only", "admin");
+    h.enroll_mfa("admin");
+    h.arm("admin");
+    auto& budget = h.auth_routes->pbkdf2_budget();
+    budget.set_cap(66);
+    auto attempt = [&](const char* peer, const char* xff) {
+        httplib::Request req;
+        req.remote_addr = peer;
+        if (*xff)
+            req.headers.emplace("X-Forwarded-For", xff);
+        PasswordCheckOptions opts;
+        opts.lockout_exempt = true;
+        opts.metric_route = "login";
+        return h.auth_routes->verify_password_with_lockout("admin", "WRONGpassword1", req, opts).outcome;
+    };
+    auto cfg = yuzu::server::client_key::TrustedProxyConfig::make({"10.0.0.0/24"}, 1);
+    REQUIRE(cfg.has_value());
+    SECTION("no trusted proxy configured: every client behind the proxy shares ONE slot") {
+        auto held = budget.try_acquire(Pbkdf2Class::kBreakGlass, "10.0.0.1");
+        REQUIRE(held.ok());
+        CHECK(attempt("10.0.0.1", "198.51.100.1") == PasswordCheckOutcome::kBusy);
+        CHECK(attempt("10.0.0.1", "198.51.100.2") == PasswordCheckOutcome::kBusy);
+    }
+    SECTION("trusted proxy configured: the second client is served, the first is not") {
+        h.auth_routes->set_client_key_config(*cfg);
+        auto held = budget.try_acquire(Pbkdf2Class::kBreakGlass, "198.51.100.1");
+        REQUIRE(held.ok());
+        CHECK(attempt("10.0.0.1", "198.51.100.1") == PasswordCheckOutcome::kBusy);
+        CHECK(attempt("10.0.0.1", "198.51.100.2") == PasswordCheckOutcome::kBadCredential);
+        // A spoofed header from a peer outside the range does not move the key.
+        CHECK(attempt("203.0.113.5", "198.51.100.1") == PasswordCheckOutcome::kBadCredential);
+    }
+    SECTION("a trusted proxy's unusable claims share ONE break-glass slot (bg:unattributed)") {
+        h.auth_routes->set_client_key_config(*cfg);
+        auto held = budget.try_acquire(Pbkdf2Class::kBreakGlass,
+                                       std::string(yuzu::server::client_key::kUnattributed));
+        REQUIRE(held.ok());
+        CHECK(attempt("10.0.0.1", "") == PasswordCheckOutcome::kBusy);          // no header
+        CHECK(attempt("10.0.0.2", "garbage") == PasswordCheckOutcome::kBusy);   // not an address
+        CHECK(attempt("10.0.0.1", "198.51.100.9") == PasswordCheckOutcome::kBadCredential);
+    }
+    SECTION("an IPv6 /64 is ONE source, the next /64 another") {
+        auto held = budget.try_acquire(Pbkdf2Class::kBreakGlass, "2001:db8:1:2::/64");
+        REQUIRE(held.ok());
+        CHECK(attempt("2001:db8:1:2:aaaa::7", "") == PasswordCheckOutcome::kBusy);
+        CHECK(attempt("2001:db8:1:3::7", "") == PasswordCheckOutcome::kBadCredential);
+    }
+}
+
 TEST_CASE("break-glass: an over-length password takes the lane too (no flood bypass)",
-          "[pg][auth][hardened][routes][concurrency][stripe]") {
+          "[pg][auth][hardened][routes][concurrency]") {
     HardenedHarness h("sso-only", "admin");
     h.enroll_mfa("admin");
     h.arm("admin");
@@ -541,7 +618,7 @@ TEST_CASE("break-glass: an over-length password takes the lane too (no flood byp
 
 TEST_CASE("break-glass arm-state gate: one request reads the database, the rest are served from the "
           "cache (a flood naming the break-glass user cannot park workers)",
-          "[pg][auth][hardened][routes][concurrency][stripe]") {
+          "[pg][auth][hardened][routes][concurrency]") {
     HardenedHarness h("sso-only", "admin");
     h.enroll_mfa("admin");
     h.arm("admin");
@@ -587,7 +664,7 @@ struct UsersTableLock {
 } // namespace
 
 TEST_CASE("break-glass gate: a stale armed value is never served past the TTL while a refresh is stuck",
-          "[pg][auth][hardened][routes][concurrency][stripe][fail-closed]") {
+          "[pg][auth][hardened][routes][concurrency][fail-closed]") {
     HardenedHarness h("sso-only", "admin");
     h.enroll_mfa("admin");
     h.arm("admin", 4); // a 4 s arm window
@@ -618,7 +695,7 @@ TEST_CASE("break-glass gate: a stale armed value is never served past the TTL wh
 }
 
 TEST_CASE("break-glass gate: a stuck refresh fails closed within the bound, never parks",
-          "[pg][auth][hardened][routes][concurrency][stripe][fail-closed]") {
+          "[pg][auth][hardened][routes][concurrency][fail-closed]") {
     HardenedHarness h("sso-only", "admin");
     h.enroll_mfa("admin");
     h.arm("admin");
@@ -639,7 +716,7 @@ TEST_CASE("break-glass gate: a stuck refresh fails closed within the bound, neve
 }
 
 TEST_CASE("break-glass gate: the arm window ends locally, with no refresh, from the database clock",
-          "[pg][auth][hardened][routes][stripe][fail-closed]") {
+          "[pg][auth][hardened][routes][fail-closed]") {
     HardenedHarness h("sso-only", "admin");
     h.arm("admin", 4);
     std::this_thread::sleep_for(std::chrono::milliseconds(3300)); // ~0.7 s of the window left
@@ -651,7 +728,7 @@ TEST_CASE("break-glass gate: the arm window ends locally, with no refresh, from 
 }
 
 TEST_CASE("break-glass gate: a disarm propagates within the cache TTL",
-          "[pg][auth][hardened][routes][stripe]") {
+          "[pg][auth][hardened][routes]") {
     HardenedHarness h("sso-only", "admin");
     h.arm("admin");
     CHECK(h.auth_routes->sso_only_local_password_gate("admin").state == SsoOnlyLocalGate::kBreakGlassArmed);
@@ -1118,6 +1195,71 @@ TEST_CASE("break-glass gate: an armed read is never honoured more than 4.5 s aft
         CHECK(g.cause == SsoOnlyTransientCause::kStaleRead);
         CHECK_FALSE(g.last_not_armed_at.has_value());
     }
+}
+
+TEST_CASE("break-glass: an unseen reserved source signs in with the limiters at their cap and "
+          "every lane full (#10879)",
+          "[pg][auth][hardened][routes][client_key][rate_limiter][pbkdf2][10879]") {
+    namespace ck = yuzu::server::client_key;
+    const bool recovery = GENERATE(false, true);
+    INFO((recovery ? "recovery code" : "TOTP"));
+    HardenedHarness h("sso-only", "admin");
+    const auto mfa = enroll_with_codes(h, "admin");
+    h.arm("admin");
+
+    auto cfg = ck::TrustedProxyConfig::make({}, 0);
+    REQUIRE(cfg.has_value());
+    auto reserved = ck::ReservedSources::make({"10.9.0.0/24"});
+    REQUIRE(reserved.has_value());
+    cfg->set_reserved_sources(std::move(*reserved));
+    h.auth_routes->set_client_key_config(*cfg);
+
+    // Fill the limiter's key map (cap 3) and spend its overflow bucket. The clock is frozen.
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto frozen = [t0] { return t0; };
+    RateLimiter login(2, 3, frozen), api(2, 3, frozen),
+        login_res(2, ck::kReservedMaxBuckets, frozen), api_res(2, ck::kReservedMaxBuckets, frozen);
+    const ck::LimiterSet limiters{login, api, login_res, api_res};
+    const auto admit = [&](const std::string& peer) {
+        httplib::Request req;
+        req.remote_addr = peer;
+        return ck::admit_rate_limit(limiters, req, /*is_login=*/true, *cfg).admitted;
+    };
+    for (int i = 0; i < 5; ++i)
+        REQUIRE(admit("198.51.100." + std::to_string(i)));
+    REQUIRE(login.bucket_count() == 3);
+    REQUIRE_FALSE(admit("203.0.113.1")); // an unseen ordinary address: 429
+
+    // Every ordinary PBKDF2 slot is held too.
+    auto held = yuzu::test::fill_pbkdf2_budget(h.auth_routes->pbkdf2_budget());
+    // An ordinary source gets the generic 401: the lanes really are full.
+    h.sink.peer_addr = "203.0.113.1";
+    auto refused_res = h.sink.Post(
+        "/login", form({{"username", "admin"}, {"password", "adminpassword1"}}), kFormCt);
+    REQUIRE(refused_res);
+    CHECK(refused_res->status == 401);
+
+    // The unseen reserved address passes the limiter and both factors.
+    h.sink.peer_addr = "10.9.0.77";
+    REQUIRE(admit(h.sink.peer_addr));
+    const auto pending = login_step1(h);
+    REQUIRE(admit(h.sink.peer_addr));
+    const auto step2 = login_step2(
+        h, pending, recovery ? mfa.codes[0] : HardenedHarness::totp_next(mfa.secret));
+    CHECK(step2->status == 200);
+    CHECK(step2->get_header_value("Set-Cookie").find("yuzu_session=") != std::string::npos);
+
+    // The extra lane was released. With it taken and the ordinary lanes free, the reserved
+    // source falls back to them.
+    held.clear();
+    auto one = h.auth_routes->pbkdf2_budget().try_acquire(Pbkdf2Class::kReserved);
+    auto two = h.auth_routes->pbkdf2_budget().try_acquire(Pbkdf2Class::kReserved);
+    REQUIRE(one.ok());
+    REQUIRE(two.ok());
+    auto fallback = h.sink.Post(
+        "/login", form({{"username", "admin"}, {"password", "adminpassword1"}}), kFormCt);
+    REQUIRE(fallback);
+    CHECK(fallback->status == 202);
 }
 
 // T1 (and T7: both code shapes)

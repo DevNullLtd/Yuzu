@@ -12,9 +12,9 @@
 /// submit surface, a later release); this service only records who it was told.
 ///
 /// No request is stored on a refusal, and a refusal before the attempted audit row writes no row.
-/// A request's variables and its caller key never reach an audit row or a log line (a row says only
-/// whether there was a key); the principal and correlation id reach a row through `audit_token`,
-/// and the principal is cut to kMaxAuditPrincipalBytes.
+/// A request's variables, its caller key and its ordering key never reach an audit row or a log
+/// line (a row says only whether there was a key); the principal and correlation id reach a row
+/// through `audit_token`, and the principal is cut to kMaxAuditPrincipalBytes.
 ///
 /// An audit sink that throws is a sink that could not store: before the request is stored that
 /// refuses the submit (AuditUnavailable); after it, the request stays queued and `audit_persisted`
@@ -78,6 +78,11 @@ struct SubmitRequest {
     std::string definition_id;
     VariableValues variables;
     std::optional<std::string> caller_key;
+    /// Requests of one connection, submitter and ordering key are not started until every earlier
+    /// one of them has ended. The key is bound into the payload digest, so the same caller key with
+    /// another ordering key is a conflict. Never shown in an audit row (a row says only whether
+    /// there was one).
+    std::optional<std::string> ordering_key;
     std::optional<std::chrono::seconds> ttl; ///< default kDefaultTtl, at most kMaxTtl
     SubmitSurface surface = SubmitSurface::Rest;
     /// The id of the API token the submit came in with; stored on the request row and shown (as an

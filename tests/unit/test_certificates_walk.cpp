@@ -574,6 +574,18 @@ TEST_CASE("walk plan: the overlay root of a container is walked, one over a netw
     CHECK(why->status.reason.view() == "fstype_not_allowed");
 }
 
+TEST_CASE("walk plan: a mount below a network-backed overlay that is not the root is a note, not a walked volume",
+          "[certificates_walk][plan][overlay]") {
+    auto merged = mount("/o", "overlay", 9);
+    merged.super_options = "rw,lowerdir=/mnt/nfs/l,upperdir=/u,workdir=/w";
+    const auto v = volumes_over({mount("/", "ext4", 1), mount("/mnt/nfs", "nfs4", 5), merged, mount("/o/disk", "ext4", 2)},
+                                fsr::Os::linux_os);
+    CHECK(unit_paths(v) == std::vector<std::string>{"/"});
+    const auto* why = note_named(v, "walk:/o/disk");
+    REQUIRE(why != nullptr);
+    CHECK(why->status.reason.view() == "behind_network_mount");
+}
+
 TEST_CASE("walk plan: a Linux /home is its own unit and is not pruned from itself; its mount point is pruned from /",
           "[certificates_walk][plan]") {
     const auto v = volumes_over({mount("/", "ext4", 1), mount("/home", "ext4", 2)}, fsr::Os::linux_os);
@@ -616,6 +628,40 @@ TEST_CASE("walk plan: a Linux bind mount of one file is no unit and is not prune
     asked.clear();
     CHECK(note_named(cw::volumes_of_table(std::nullopt, fsr::Os::linux_os, is_file), "walk:mounts") != nullptr);
     CHECK(asked.empty());
+}
+
+TEST_CASE("walk plan: the file-mount question is asked only of a mount the plan walks", "[certificates_walk][plan]") {
+    std::vector<std::string> asked;
+    const auto answers = [&asked](bool file_below_root) {
+        return [&asked, file_below_root](const std::string& point) {
+            asked.push_back(point);
+            return file_below_root && point != "/";
+        };
+    };
+    // a local mount below an nfs mount, and one below an overlay whose layer is on it: refused, and never asked about
+    yuzu::shared::MountTable behind;
+    auto overlay = mount("/o", "overlay", 5);
+    overlay.super_options = "rw,lowerdir=/mnt/nfs/lower,upperdir=/u,workdir=/w";
+    behind.entries = {mount("/", "ext4", 1), mount("/mnt/nfs", "nfs4", 2), mount("/mnt/nfs/disk", "ext4", 3), overlay,
+                      mount("/o/disk", "ext4", 4)};
+    const auto v = cw::volumes_of_table(behind, fsr::Os::linux_os, answers(false));
+    CHECK(asked == std::vector<std::string>{"/"});
+    for (const char* id : {"walk:/mnt/nfs/disk", "walk:/o/disk"}) {
+        CAPTURE(id);
+        const auto* why = note_named(v, id);
+        REQUIRE(why != nullptr);
+        CHECK(why->status.reason.view() == "behind_network_mount");
+    }
+    // one file bound at two mount points is a unit at neither: the second is asked once it is the one that would be walked
+    yuzu::shared::MountTable twice;
+    twice.entries = {mount("/", "ext4", 1), mount("/etc/a", "ext4", 2, "/srv/ca.crt"),
+                     mount("/etc/b", "ext4", 2, "/srv/ca.crt")};
+    asked.clear();
+    const auto w = cw::volumes_of_table(twice, fsr::Os::linux_os, answers(true));
+    CHECK(unit_paths(w) == std::vector<std::string>{"/"});
+    CHECK(note_named(w, "walk:/etc/a") == nullptr);
+    CHECK(note_named(w, "walk:/etc/b") == nullptr);
+    CHECK(asked == std::vector<std::string>{"/", "/etc/a", "/etc/b"});
 }
 
 TEST_CASE("walk plan: on macOS the data volume is pruned from /, user directories are left and Shared is read",
@@ -1962,7 +2008,8 @@ TEST_CASE("walk governor: a device that stays busy ends the slice with a cursor 
     CHECK(rows_of_kind({yielded.answer}, "cert") < 40); // it stopped inside the unit
     // the control: a calm device is not stopped by the governor, so the slice runs on to its own deadline
     FakeDevice calm;
-    const Governed to_deadline = governed_slice(rig, calm, std::chrono::seconds(12), "");
+    // a slice that costs 250 ms a file read and lists the directory once is out of time after 24 of the 40 files
+    const Governed to_deadline = governed_slice(rig, calm, std::chrono::seconds(6), "");
     REQUIRE_FALSE(to_deadline.answer.cursor().empty());
     CHECK(to_deadline.ended >= to_deadline.deadline);
     CHECK(to_deadline.paced > yielded.paced);
@@ -2334,7 +2381,11 @@ TEST_CASE("walk cursor: the deepest position seals under the walk's label within
         stamp.dev = stamp.id = stamp.size = UINT64_MAX;
         stamp.mtime_s = stamp.mtime_ns = stamp.ctime_s = stamp.ctime_ns = INT64_MAX;
         cd::CursorState c;
-        c.position = cd::detail::encode_file_pos({p, SIZE_MAX, stamp, SIZE_MAX, 2});
+        // every field at the bound its decode holds: the longest text a position can have
+        c.position = cd::detail::encode_file_pos({p, cd::kMaxFilePosCount, stamp, cd::kMaxFilePosCount, cd::kMaxReadTries - 1,
+                                                  cd::kBatchCandidates, std::string(cd::kPosGuardHex, 'f'),
+                                                  cd::kMaxPassSlices - 1});
+        REQUIRE(cd::detail::decode_file_pos(c.position).has_value());
         c.sequence = UINT64_MAX;
         c.generation = UINT32_MAX;
         c.prior_gaps = UINT32_MAX;
@@ -2394,8 +2445,7 @@ TEST_CASE("walk cursor: a directory replaced between two slices with the same fi
     rig.add("/r/d/z.pem", pem_of(synthetic("last")));
     std::uint64_t birth = 1'000'000; // the creation stamp the fake leg reports for /r/d
     bool park = false;
-    bool cut = false;
-    const auto slice = [&](const std::string& cursor) {
+    const auto slice = [&](const std::string& cursor, std::size_t chunk_items = 256) {
         std::map<std::string, std::string> p;
         if (!cursor.empty())
             p["cursor"] = cursor;
@@ -2418,22 +2468,22 @@ TEST_CASE("walk cursor: a directory replaced between two slices with the same fi
                                                   r.birth = birth;
                                               return r;
                                           };
-                                          const auto read = l.read_chunk;
-                                          l.read_chunk = [&, read](const std::string& path, std::uint64_t o, std::size_t n) {
-                                              if (path == "/r/d/z.pem" && !cut) {
-                                                  cut = true;
-                                                  park = true; // the first slice ends as the second file is read
-                                              }
-                                              return read(path, o, n);
-                                          };
                                           l.stop = stop;
                                           return l;
                                       });
-        const Answer a = run(walk_env(req, std::move(stages), [&] { return park; }), req);
+        cd::SliceEnv env = walk_env(req, std::move(stages), [&] { return park; });
+        env.chunk_items = chunk_items;
+        env.request = &req;
+        Answer a;
+        a.result = cd::run_slice(env, [&](std::string_view row) {
+            a.rows.emplace_back(row);
+            if (chunk_items == 1 && row.starts_with("cert|"))
+                park = true; // the first slice ends after its first file: a read of one file ends at the walker's own position
+        });
         park = false;
         return a;
     };
-    const Answer one = slice({});
+    const Answer one = slice({}, 1);
     REQUIRE_FALSE(one.cursor().empty());
     CHECK(rows_of_kind({one}, "cert") == 1); // m.pem; the slice ended before z.pem was delivered
 

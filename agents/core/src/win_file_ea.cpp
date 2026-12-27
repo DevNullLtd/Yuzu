@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
@@ -35,40 +36,11 @@ namespace fr = yuzu::shared::fs_read;
 using Outcome = FileEaOutcome;
 using Clock = std::chrono::steady_clock;
 
-// The OS errors every open and query can answer that keep a value of their own.
-constexpr std::uint32_t kErrorAccessDenied = 5;      // ERROR_ACCESS_DENIED
-constexpr std::uint32_t kErrorSharingViolation = 32; // ERROR_SHARING_VIOLATION
-constexpr std::uint32_t kErrorLockViolation = 33;    // ERROR_LOCK_VIOLATION
-
-/// The outcome of a failed OS call: a refusal for rights or for another handle's hold keeps its own value at
-/// every stage; any other code is the stage's `otherwise`, and the result keeps the code.
-[[nodiscard]] constexpr Outcome outcome_of(std::uint32_t os_error, Outcome otherwise) noexcept {
-    switch (os_error) {
-    case kErrorAccessDenied:
-        return Outcome::access_denied;
-    case kErrorSharingViolation:
-    case kErrorLockViolation:
-        return Outcome::sharing_violation;
-    default:
-        return otherwise;
-    }
-}
-
-/// The refusal a handle's facts call for, from its attributes alone; nullopt when it may be used.
-[[nodiscard]] std::optional<Outcome> refusal_of(const HandleHashFacts& facts) noexcept {
-    if (!facts.disk_file)
-        return Outcome::not_regular;
-    switch (yuzu::shared::fs_walk::content_read_refusal(facts.attributes)) {
-    case fr::ReadStatus::not_regular:
-        return Outcome::not_regular;
-    case fr::ReadStatus::placeholder:
-        return Outcome::placeholder;
-    case fr::ReadStatus::link:
-        return Outcome::link;
-    default:
-        return std::nullopt;
-    }
-}
+using detail::kErrorAccessDenied;
+using detail::kErrorLockViolation;
+using detail::kErrorSharingViolation;
+using detail::outcome_of;
+using detail::refusal_of;
 
 [[nodiscard]] FileEaResult answer(Outcome why, std::uint32_t os_error = 0, std::uint32_t nt_status = 0) {
     FileEaResult out;
@@ -86,7 +58,7 @@ Judged judge_held(const FileEaOps& ops) {
     const auto held = ops.held_facts();
     if (!held)
         return std::unexpected(answer(outcome_of(held.error(), Outcome::unknown), held.error()));
-    if (const auto why = refusal_of(*held))
+    if (const auto why = refusal_of<Outcome>(*held))
         return std::unexpected(answer(*why));
     return *held;
 }
@@ -102,7 +74,7 @@ Judged open_judged(const FileEaOps& ops, const HandleHashFacts& held, Clock::tim
     auto ea = ops.ea_facts();
     if (!ea)
         return std::unexpected(answer(outcome_of(ea.error(), Outcome::unknown), ea.error()));
-    if (const auto why = refusal_of(*ea))
+    if (const auto why = refusal_of<Outcome>(*ea))
         return std::unexpected(answer(*why));
     if (ea->stamp.dev != held.stamp.dev || ea->stamp.id != held.stamp.id)
         return std::unexpected(answer(Outcome::changed));
@@ -173,16 +145,20 @@ FileEaResult read_flow(const FileEaOps& ops, Clock::time_point stop_at) {
 struct WriteRequest {
     std::string value;
     fr::FileStamp expected;
+    std::shared_ptr<const std::atomic<bool>> cancel; ///< the caller's stop flag: a copy the worker owns; null never cancels
 };
 
 /// The one set of one record, then the stamp again. The call's own stop point is checked first: a worker that
 /// the driver has already given up on sets nothing. The set moves the change time, so the stamp after it holds
 /// when the file is still the one that was hashed (volume, id, size and last-write time as `expected` had them).
 FileEaResult set_flow(const FileEaOps& ops, std::string_view record, const fr::FileStamp& expected,
-                      Clock::time_point stop_at) {
+                      Clock::time_point stop_at, const std::atomic<bool>* cancel) {
     namespace ea = yuzu::shared::ntfs_ea;
     if (Clock::now() >= stop_at)
         return answer(Outcome::timeout);
+    // The caller's stop flag, read immediately before the one set. A set already issued to the OS completes.
+    if (cancel != nullptr && cancel->load())
+        return answer(Outcome::cancelled);
     const auto status = ops.set(record);
     switch (ea::classify_ea_status(status)) {
     case ea::EaStatus::success:
@@ -243,7 +219,7 @@ FileEaResult write_flow(const FileEaOps& ops, const WriteRequest& request, Clock
     const auto record = yuzu::shared::ntfs_ea::encode_full_ea(kFileTagEaName, request.value);
     if (!record)
         return answer(Outcome::invalid_value);
-    return set_flow(ops, *record, request.expected, stop_at);
+    return set_flow(ops, *record, request.expected, stop_at, request.cancel.get());
 }
 
 /// One call, built on the calling thread. The worker owns it: it can outlive the call.
@@ -270,6 +246,7 @@ FileEaResult run_flow(const Call& call, Clock::time_point stop_at) {
 struct WriteView {
     std::string_view value;
     const fr::FileStamp& expected;
+    std::shared_ptr<const std::atomic<bool>> cancel;
 };
 
 /// The one flow behind the exported functions and the test seams. The driver is instantiated here so every
@@ -277,7 +254,8 @@ struct WriteView {
 /// write request (if any) is copied there too: a setup that throws (std::bad_alloc) or builds no ops answers
 /// Rejected with no worker started (ADR-3008 D2).
 template <typename Make>
-FileEaResult run(SingleFlightSlot& slot, Make&& make, const WriteView* write, std::chrono::milliseconds deadline) {
+FileEaResult run(SingleFlightSlot& slot, Make&& make, const WriteView* write, std::chrono::milliseconds deadline,
+                 detail::ExposeView expose) {
     // Both ends: a huge budget would overflow the clock below, and so would the most negative one.
     deadline = (std::clamp)(deadline, std::chrono::milliseconds::zero(), kFileEaDeadline);
     // Taken before the driver's own, so the worker's checks end no later than the driver gives up.
@@ -285,19 +263,28 @@ FileEaResult run(SingleFlightSlot& slot, Make&& make, const WriteView* write, st
     auto call = bounded_run::contained_setup([&make, write] {
         Call built{make(), std::nullopt};
         if (write)
-            built.write = WriteRequest{std::string(write->value), write->expected};
+            built.write = WriteRequest{std::string(write->value), write->expected, write->cancel};
         return built;
     });
     if (!call || !call->ops)
         return FileEaResult{};
+    // The setup above is part of the call: the driver gets what is left of the caller's deadline (zero when the
+    // setup spent it, which the driver answers TimedOut with no worker), never a fresh whole one.
+    const auto left = (std::max)(std::chrono::ceil<std::chrono::milliseconds>(stop_at - Clock::now()),
+                                 std::chrono::milliseconds::zero());
     // One call in flight; a second waits inside its own deadline. The worker owns everything it touches.
     auto flight = ::yuzu::agent::detail::bounded_single_flight(
-        slot, deadline, SlotWait::within_deadline, [call = std::move(*call), stop_at]() mutable {
+        slot, left, SlotWait::within_deadline, [call = std::move(*call), stop_at, expose = std::move(expose)]() mutable {
             // Moved into a local: the ops (and with them both handles) end with this body, before the driver
             // frees the slot, however late the OS returns. A moved-from unique_ptr is empty, so no other copy
             // of the closures is left to close them later or elsewhere.
             const Call mine = std::move(call);
             try {
+                // The cloud-files view of this thread, held for the whole call: a file's recall attributes are
+                // judged under it, as the handle hash judges them. A worker that cannot have it judges nothing.
+                const std::shared_ptr<void> view = expose ? expose() : nullptr;
+                if (expose && !view)
+                    return answer(Outcome::unsupported);
                 return run_flow(mine, stop_at);
             } catch (...) {
                 return answer(Outcome::unknown); // a throw in the worker is never read as a timeout
@@ -379,14 +366,6 @@ struct OsFile {
     yuzu::win::NoReparseHandle ea;   ///< the ReOpenFile handle: a file object of its own, with its own rights
 };
 
-/// What `handle` says about its file, or the OS error of the query that failed.
-std::expected<HandleHashFacts, std::uint32_t> facts_or_error(const yuzu::win::NoReparseHandle& handle) {
-    std::uint32_t os_error = 0;
-    if (auto facts = detail::facts_of(handle.get(), os_error))
-        return *facts;
-    return std::unexpected(os_error);
-}
-
 /// The OS calls of one attribute call, over the duplicate `held_in` of the caller's handle. The handle is
 /// move-only and is emptied into the one owner at once: a by-value parameter can outlive the call on some
 /// ABIs, and a second owner would close it on the calling thread after the worker is done. A throw here
@@ -401,7 +380,7 @@ std::unique_ptr<FileEaOps> os_ops(yuzu::win::NoReparseHandle held_in, EaAccess a
     os->get_list_bytes = static_cast<ULONG>(list.size());
 
     auto ops = std::make_unique<FileEaOps>();
-    ops->held_facts = [os] { return facts_or_error(os->held); };
+    ops->held_facts = [os] { return detail::facts_of(os->held.get()); };
     ops->reopen = [os, access]() -> std::uint32_t {
         // The one attribute-right open. ReOpenFile makes a new file object on the same file, so the caller's
         // handle and position are never used; attribute rights only (no data right), no backup semantics, no
@@ -417,7 +396,7 @@ std::unique_ptr<FileEaOps> os_ops(yuzu::win::NoReparseHandle held_in, EaAccess a
         os->ea = std::move(opened);
         return 0;
     };
-    ops->ea_facts = [os] { return facts_or_error(os->ea); };
+    ops->ea_facts = [os] { return detail::facts_of(os->ea.get()); };
     ops->query = [os]() -> EaQueryReply {
         const NtEaApi& nt = nt_ea_api();
         if (nt.NtQueryEaFile == nullptr)
@@ -457,7 +436,8 @@ FileEaResult run_on_handle(void* file_handle, EaAccess access, const WriteView* 
     }
     yuzu::win::NoReparseHandle held = std::move(*duplicate);
     return run(
-        g_file_ea_slot, [&held, access] { return os_ops(std::move(held), access); }, write, deadline);
+        g_file_ea_slot, [&held, access] { return os_ops(std::move(held), access); }, write, deadline,
+        detail::expose_placeholder_view);
 }
 
 #else
@@ -484,11 +464,12 @@ FileEaResult read_tag_ea_bounded([[maybe_unused]] void* file_handle,
 
 FileEaResult write_tag_ea_bounded([[maybe_unused]] void* file_handle, std::string_view value,
                                   [[maybe_unused]] const fr::FileStamp& expected,
+                                  [[maybe_unused]] std::shared_ptr<const std::atomic<bool>> cancel,
                                   [[maybe_unused]] std::chrono::milliseconds deadline) {
     if (auto refused = refuse_value(value))
         return *refused;
 #ifdef _WIN32
-    const WriteView write{value, expected};
+    const WriteView write{value, expected, std::move(cancel)};
     return run_on_handle(file_handle, EaAccess::write, &write, deadline);
 #else
     return no_handle_here();
@@ -497,15 +478,21 @@ FileEaResult write_tag_ea_bounded([[maybe_unused]] void* file_handle, std::strin
 
 FileEaResult read_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
                                   std::chrono::milliseconds deadline) {
-    return run(slot, setup, nullptr, deadline);
+    return run(slot, setup, nullptr, deadline, nullptr);
+}
+
+FileEaResult read_tag_ea_unexposed_for_test(SingleFlightSlot& slot, const FileEaSetup& setup,
+                                            std::chrono::milliseconds deadline) {
+    return run(slot, setup, nullptr, deadline, [] { return std::shared_ptr<void>{}; });
 }
 
 FileEaResult write_tag_ea_for_test(SingleFlightSlot& slot, const FileEaSetup& setup, std::string_view value,
-                                   const fr::FileStamp& expected, std::chrono::milliseconds deadline) {
+                                   const fr::FileStamp& expected, std::shared_ptr<const std::atomic<bool>> cancel,
+                                   std::chrono::milliseconds deadline) {
     if (auto refused = refuse_value(value))
         return *refused;
-    const WriteView write{value, expected};
-    return run(slot, setup, &write, deadline);
+    const WriteView write{value, expected, std::move(cancel)};
+    return run(slot, setup, &write, deadline, nullptr);
 }
 
 } // namespace yuzu::agent::win

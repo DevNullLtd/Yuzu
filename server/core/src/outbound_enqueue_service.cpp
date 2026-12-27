@@ -20,6 +20,10 @@ constexpr const char* kSubmitAction = "outbound.request.submit";
 /// A fixed 32-character stand-in, in the dry render, for the key a receiver-dedup definition sends:
 /// the real key is not known at enqueue.
 constexpr std::string_view kPlaceholderWireKey = "00000000000000000000000000000000";
+/// A fixed 36-character stand-in, in the dry render, for the request id a definition with the
+/// request id placeholder sends: the id is chosen by the store after this render. Same length as
+/// the real id, so the rendered body size is exact.
+constexpr std::string_view kPlaceholderRequestId = "00000000-0000-0000-0000-000000000000";
 /// Hex characters of the payload digest an audit row shows.
 constexpr std::size_t kDigestPrefixChars = 16;
 
@@ -102,6 +106,8 @@ OutboundEnqueueService::prepare(const SubmitRequest& request) const {
     // 3. Syntax.
     if (request.caller_key && !valid_caller_key(*request.caller_key))
         return std::unexpected(E::BadCallerKey);
+    if (request.ordering_key && !valid_ordering_key(*request.ordering_key))
+        return std::unexpected(E::BadOrderingKey);
     const std::chrono::seconds ttl = request.ttl.value_or(kDefaultTtl);
     if (ttl < std::chrono::seconds{1} || ttl > kMaxTtl)
         return std::unexpected(E::BadTtl);
@@ -137,7 +143,7 @@ OutboundEnqueueService::prepare(const SubmitRequest& request) const {
         const RenderInput input{
             connection->spec.path_prefix,
             AuthInjection{connection->spec.auth, connection->spec.api_key_header},
-            request.variables, kPlaceholderWireKey};
+            request.variables, kPlaceholderWireKey, kPlaceholderRequestId};
         const auto rendered = render(*out.definition, input);
         if (!rendered)
             return std::unexpected(rendered.error() == RenderFault::BodyTooLarge ? E::BodyTooLarge
@@ -147,9 +153,11 @@ OutboundEnqueueService::prepare(const SubmitRequest& request) const {
 
     // 7. Digests.
     const auto ns = namespace_key(request.submitter, request.connection_id, request.definition_id);
-    const auto payload = payload_digest(out.pack->name(), out.pack->version(), out.pack->digest(),
-                                        request.definition_id, request.connection_id,
-                                        kOutboundRegistryVersion, *variables);
+    const auto payload = payload_digest(
+        out.pack->name(), out.pack->version(), out.pack->digest(), request.definition_id,
+        request.connection_id, kOutboundRegistryVersion, *variables,
+        request.ordering_key ? std::optional<std::string_view>{*request.ordering_key}
+                             : std::nullopt);
     if (!ns || !payload)
         return std::unexpected(E::Unavailable);
     out.ns = *ns;
@@ -238,6 +246,7 @@ std::expected<Accepted, RequestError> OutboundEnqueueService::submit(const Submi
     row.submitter = request.submitter;
     row.namespace_key = prepared->ns;
     row.caller_key = request.caller_key;
+    row.ordering_key = request.ordering_key;
     row.payload_digest = prepared->payload;
     row.variables = std::move(prepared->variables);
     row.body_bytes = prepared->body_bytes;
@@ -258,7 +267,8 @@ std::expected<Accepted, RequestError> OutboundEnqueueService::submit(const Submi
     accepted.audit_persisted = write("success", outcome->id,
                                      " state=" + std::string{state_name(outcome->state)} +
                                          " existing=" + (outcome->existing ? "true" : "false") +
-                                         " keyed=" + (request.caller_key ? "true" : "false"));
+                                         " keyed=" + (request.caller_key ? "true" : "false") +
+                                         " ordered=" + (request.ordering_key ? "true" : "false"));
     if (!accepted.audit_persisted) {
         // The request keeps the `submit_audit_owed` flag its insert set, so the reconciler writes
         // the row later; nothing more to do here, and never an error of the submit.

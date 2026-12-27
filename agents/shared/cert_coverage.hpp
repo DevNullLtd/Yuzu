@@ -68,11 +68,13 @@ inline constexpr std::string_view kMoreReasons = "more_reasons";
 
 /// EVERY reason token a coverage row (or an `ok` trailer) can carry; the definition, the README and the tests are
 /// pinned to this table. A reason added to a source is added here in the same change.
-inline constexpr std::array<std::string_view, 74> kReasons = {
+/// `over_object_bound` names an object past its ceiling (4 MiB, and 16 MiB for a certificate or a revocation list, which are
+/// delivered in pieces between them); `prop_over_bound` a property past the ceiling its place's long properties share (4 MiB).
+inline constexpr std::array<std::string_view, 75> kReasons = {
     "absent", "permission_denied", "root_is_link", "network_mount", "profile_hive_not_loaded", "hku_list_incomplete",
     "user_stores_absent", "needs_user_session", "store_changed_during_read", "duplicate_run_over_page", "over_object_bound", "prop_over_bound",
     "deadline_exceeded", "resource_exhausted", "call_in_progress", "abandoned_call_pending", "open_failed", "not_readable",
-    "read_failed", "unreadable_directory", "unreadable_file", "walk_budget", "name_too_long", "not_supported_here",
+    "read_failed", "unreadable_directory", "unreadable_file", "file_busy", "walk_budget", "name_too_long", "not_supported_here",
     "no_progress", "keystore_locked", "format_unsupported", "kdf_over_bound",
     "user_dir_unmeasured", "legacy_cipher_unavailable", "owner_or_link_refused", "reparse_point_not_read",
     "private_namespace", "fstype_not_allowed", "duplicate_mount", "behind_network_mount", "firmlinks_only", "snapshot",

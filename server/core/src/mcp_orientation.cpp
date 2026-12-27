@@ -240,7 +240,8 @@ constexpr std::string_view kDiscovery[] = {"discover_permissions", "discover_ins
 // counter) joins this family: it acts on the same live rule-set state the push
 // tool distributes, and get_guardian_policy_generation is its read-only twin.
 // list_guardian_baselines / get_guardian_baseline read the Baseline catalogue and one Baseline's
-// raw census; the census can differ from the dashboard percentage.
+// raw census; the census can differ from the dashboard percentage. create_guardian_baseline /
+// update_guardian_baseline edit the stored Baseline only; they never change what agents enforce.
 constexpr std::string_view kGuardian[] = {
     "get_guardian_status",         "list_guardian_rules",
     "get_guardian_rule_status",    "list_guardian_events",
@@ -249,7 +250,8 @@ constexpr std::string_view kGuardian[] = {
     "delete_guardian_rule",        "push_guardian_rules",
     "get_guardian_agent_status",   "get_guardian_device_compliance",
     "raise_guardian_policy_generation", "get_guardian_policy_generation",
-    "list_guardian_baselines",      "get_guardian_baseline"};
+    "list_guardian_baselines",      "get_guardian_baseline",
+    "create_guardian_baseline",     "update_guardian_baseline"};
 // #4036 (api-parity Batch A) — the /auto pre-flight ASSESS + deploy ACT
 // stages' read twins. Own family, distinct from Fleet & agents / Live
 // execution: these are owner-scoped readiness/preview reads over the
@@ -379,16 +381,17 @@ constexpr std::string_view kRevocationSources[] = {
     "update_revocation_source", "remove_revocation_source", "reset_revocation_source_high_water"};
 
 // Outbound connections: the reads only. MCP has no tool that changes one.
-constexpr std::string_view kOutboundConnections[] = {"list_outbound_connections",
-                                                     "get_outbound_connection"};
+constexpr std::string_view kOutboundConnections[] = {
+    "list_outbound_connections", "get_outbound_connection", "list_outbound_connection_health"};
 
 // Outbound requests: submit one, list them, read one (PR 1.8); cancel one, or settle one whose send
-// outcome is unknown (PR 1.9). Submit, cancel and resolve are approval-gated at the supervised tier.
-constexpr std::string_view kOutboundRequests[] = {"submit_outbound_request",
-                                                  "list_outbound_requests",
-                                                  "get_outbound_request",
-                                                  "cancel_outbound_request",
-                                                  "resolve_outbound_request"};
+// outcome is unknown (PR 1.9); preview the next send of one and send a dead one again. Submit,
+// cancel, resolve, replay and the preview are approval-gated at the supervised tier (the preview
+// is a read of what the next send would be, but it holds OutboundRequest:Write).
+constexpr std::string_view kOutboundRequests[] = {
+    "submit_outbound_request", "list_outbound_requests",   "get_outbound_request",
+    "cancel_outbound_request", "resolve_outbound_request", "preview_outbound_request",
+    "replay_outbound_request"};
 
 constexpr std::array<ToolFamily, 45> kFamilies{{
     {"Fleet & agents", "connected agents, their OS/arch/version, and details", kFleet},
@@ -540,13 +543,17 @@ constexpr std::array<ToolFamily, 45> kFamilies{{
      kRevocationSources},
     {"Outbound connections",
      "read the configured outbound HTTPS destinations and what each "
-     "may be used for (creating and changing them is REST only)",
+     "may be used for, and each one's queue depth and health "
+     "(creating and changing them is REST only)",
      kOutboundConnections},
-    {"Outbound requests", "queue a call to an external service through a connection, read the "
-                          "queue, cancel a request that has not been sent, and settle one whose "
-                          "send outcome is unknown (a supervised token needs a second "
-                          "administrator's approval for each of the three writes; success means "
-                          "queued, not delivered)",
+    {"Outbound requests",
+     "queue a call to an external service through a connection, read the "
+     "queue, cancel a request that is not being sent or release a dead "
+     "one that holds an ordering key, settle one whose "
+     "send outcome is unknown, send a dead one again, and preview the next "
+     "send (a supervised token needs a second "
+     "administrator's approval for submit, cancel, resolve, replay and "
+     "preview; success means queued, not delivered)",
      kOutboundRequests},
 }};
 

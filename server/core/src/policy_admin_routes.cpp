@@ -103,6 +103,13 @@ std::string refusal_remediation(PolicyDispatchDenialReason reason, bool authorin
                      "for, so policy evaluation cannot confirm that anyone approved the action it "
                      "would dispatch. Re-approve the fragment (" +
                reapprove_path + ") under an account that is authorised for its instructions.";
+    // Four-eyes P2 (CA-M1): dispatch only; authoring never yields it (the /evaluate route answers it
+    // with its own 403, this text is its remediation).
+    if (reason == PolicyDispatchDenialReason::CheckBlockedFourEyes)
+        return out + "Four-eyes is enforcing on this server and the policy's check names an action "
+                     "that changes a device, so the check is refused until a later release can "
+                     "record a second person's approval for it. Nothing was sent; the devices "
+                     "show blocked with this reason. A check that only reads still runs.";
     if (reason == PolicyDispatchDenialReason::ApprovalRequired) {
         if (authoring)
             return out + "The instruction has an approval mode that needs approval, and policy "
@@ -915,9 +922,44 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                 answer_instruction_missing(res, "check");
                 return;
             }
+            if (exec_res->four_eyes_held) {
+                // Four-eyes P2 (CA-M1): the check changes a device and the four-eyes state could
+                // not be read. Nothing was sent and no device status was written (evaluate_now has
+                // already stamped the dispatch time): a failed read, 503 with a retry hint.
+                const std::string reason(
+                    detail::to_string(detail::DispatchDenialReason::FourEyesStateUnknown));
+                audit_fn_(req, "policy.evaluate", "error", "policy", id, "reason=" + reason);
+                res.status = 503;
+                detail::A4ErrorOpts opts;
+                opts.reason = reason;
+                opts.retry_after_ms = kAuthorizationRetryAfterMs;
+                opts.remediation = "retry shortly; if it persists, an administrator should check "
+                                   "the server's database connection (see the "
+                                   "YuzuFourEyesStateUnknown alert)";
+                res.set_content(detail::a4_error(res,
+                                                 "the four-eyes state could not be read, so the "
+                                                 "check was not sent",
+                                                 opts),
+                                "application/json");
+                return;
+            }
             if (exec_res->denial) {
                 audit_fn_(req, "policy.evaluate", "denied", "policy", id,
                           "reason=" + std::string(to_string(exec_res->denial->reason)));
+                if (exec_res->denial->reason == PolicyDispatchDenialReason::CheckBlockedFourEyes) {
+                    // Four-eyes P2 (CA-M1): a permanent refusal while enforcing, 403 with the typed
+                    // token, as /remediate answers fix_blocked_four_eyes.
+                    res.status = 403;
+                    detail::A4ErrorOpts opts;
+                    opts.reason = to_string(exec_res->denial->reason);
+                    const std::string remediation =
+                        refusal_remediation(exec_res->denial->reason, /*authoring=*/false);
+                    opts.remediation = remediation;
+                    res.set_content(
+                        detail::a4_error(res, "check refused: four-eyes is enforcing", opts),
+                        "application/json");
+                    return;
+                }
                 answer_dispatch_refused(res, exec_res->denial->reason, fragment_of(id));
                 return;
             }
@@ -1059,8 +1101,26 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                     return PolicyEvaluator::CallerRefusal{
                         503, "instruction authorization is not available", /*retryable=*/false};
                 const auto a = authorize_instruction_fn_(req, instruction_id);
-                if (!a.ok)
-                    return PolicyEvaluator::CallerRefusal{a.status == 0 ? 403 : a.status, a.message};
+                // A four-eyes refusal (second_person_required, or four_eyes_state_unknown) is
+                // taken as authority over the fix pair (four-eyes P2), so it must be about that
+                // pair: one for another pair (the fix was repointed between the two reads, or
+                // the refusal names none) is the changed-instruction answer below.
+                if (!a.ok &&
+                    (a.denial_reason ==
+                         detail::to_string(detail::DispatchDenialReason::SecondPersonRequired) ||
+                     a.denial_reason ==
+                         detail::to_string(detail::DispatchDenialReason::FourEyesStateUnknown)) &&
+                    (a.plugin != plugin || a.action != action))
+                    return PolicyEvaluator::CallerRefusal{
+                        409, "the fix instruction changed while the request was being authorized; "
+                             "try again"};
+                if (!a.ok) {
+                    PolicyEvaluator::CallerRefusal refusal{a.status == 0 ? 403 : a.status,
+                                                           a.message};
+                    refusal.denial_reason =
+                        a.denial_reason; // four-eyes P2 tells its own refusal apart
+                    return refusal;
+                }
                 if (a.plugin != plugin || a.action != action)
                     return PolicyEvaluator::CallerRefusal{
                         409, "the fix instruction changed while the request was being authorized; "
@@ -1080,6 +1140,46 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                                                       "device status before trying again",
                                                  detail::A4ErrorOpts{}),
                                 "application/json");
+                return;
+            }
+            if (!result.ok && result.four_eyes) {
+                // Four-eyes P2 (ADR-1009, owner ruling D2 A): refused before any claim was taken,
+                // or after it by the operator check or the send (the claims released), and
+                // nothing was sent. Enforcing: 403 with the typed token, and the eligible
+                // unclaimed devices (after the claim, every claimed device) show `blocked` with
+                // the same reason. State unknown: a failed read, 503
+                // with a retry hint, nothing written.
+                const bool unknown =
+                    *result.four_eyes == detail::DispatchDenialReason::FourEyesStateUnknown;
+                const std::string reason =
+                    unknown
+                        ? std::string(detail::to_string(*result.four_eyes))
+                        : std::string(to_string(PolicyDispatchDenialReason::FixBlockedFourEyes));
+                audit_fn_(req, "policy.remediate", unknown ? "error" : "denied", "policy", id,
+                          "reason=" + reason);
+                res.status = unknown ? 503 : 403;
+                detail::A4ErrorOpts opts;
+                opts.reason = reason;
+                if (unknown) {
+                    opts.retry_after_ms = kAuthorizationRetryAfterMs;
+                    opts.remediation = "retry shortly; if it persists, an administrator should "
+                                       "check the server's database connection (see the "
+                                       "YuzuFourEyesStateUnknown alert)";
+                } else {
+                    opts.remediation =
+                        "four-eyes is enforcing on this server and the policy's fix instruction "
+                        "changes a device, so policy remediation is refused until a later release "
+                        "can record a second person's approval for it. Nothing was sent; the "
+                        "devices no other remediation owns, and below the retry cap, show "
+                        "blocked with reason fix_blocked_four_eyes.";
+                }
+                res.set_content(
+                    detail::a4_error(res,
+                                     unknown ? "the four-eyes state could not be read, "
+                                               "so the fix was not sent"
+                                             : "remediation refused: four-eyes is enforcing",
+                                     opts),
+                    "application/json");
                 return;
             }
             if (!result.ok && result.caller_refusal) {

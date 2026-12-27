@@ -12,6 +12,7 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include "mount_table_fixtures.hpp"
 #include "test_helpers.hpp"
 #include "test_getenv.hpp"
 
@@ -29,6 +30,7 @@
 #include <image_hash_cache.hpp>
 #endif
 #include <http_client_download.hpp>
+#include <fs_walk_posix.hpp>
 #include <local_path_policy.hpp>
 #include <outbound_address_policy.hpp>
 #include <sha256.hpp>
@@ -219,7 +221,7 @@ TEST_CASE("network_fstype: every listed network FUSE suffix and every known-loca
     for (const auto& e : table.entries)
         rule.add(e);
     CHECK(rule.finish().empty());
-    CHECK(yuzu::shared::network_mount_points(text).empty());
+    CHECK(yuzu::test::listed_network_mounts(text).points.empty());
     CHECK_FALSE(yuzu::shared::is_known_local_fuse_suffix("sshfs"));
     // a GVFS export and an EncFS layer can sit on a network backing: the strict reading reports them
     for (const char* t : {"fuse.gvfsd-fuse", "fuse.encfs"}) {
@@ -240,11 +242,10 @@ TEST_CASE("network_fstype: the default reading lists the network types and leave
         "35 22 0:30 / /var/lib/ctr rw - overlay overlay rw,lowerdir=/mnt/nfs/lower:/ro,upperdir=/var/up,workdir=/var/w\n"
         "36 22 0:31 / /var/lib/ok rw - overlay overlay rw,lowerdir=/usr/share/lower,upperdir=/var/up2,workdir=/var/w2\n"
         "37 22 0:32 / /srv/uponfs rw - overlay overlay rw,lowerdir=/ro,upperdir=/mnt/nfs/up,workdir=/mnt/nfs/w\n";
-    const auto lax = yuzu::shared::network_mount_points(text);
-    CHECK(std::find(lax.begin(), lax.end(), "/mnt/nfs") != lax.end());
-    CHECK(std::find(lax.begin(), lax.end(), "/mnt/gcs") != lax.end());       // listed suffix
-    CHECK(std::find(lax.begin(), lax.end(), "/mnt/unknown") == lax.end());   // unchanged for others
-    CHECK(std::find(lax.begin(), lax.end(), "/var/lib/ctr") == lax.end());
+    const auto listed = yuzu::test::listed_network_mounts(text);
+    CHECK(listed.malformed == 0);
+    // nfs4 and the listed suffix gcsfuse; not fuse.chaosfs, plain fuse, fuse.portal or any overlay
+    CHECK(listed.points == std::vector<std::string>{"/mnt/nfs", "/mnt/gcs"});
 }
 
 TEST_CASE("local_path: a leading control character or space is refused rather than guessed at",
@@ -298,7 +299,7 @@ TEST_CASE("local_path: a path on or under a network mount is refused; siblings a
         "30 22 0:25 / /mnt/nfs rw,relatime - nfs4 srv:/export rw\n"
         "31 22 0:26 / /mnt/space\\040dir rw - cifs //srv/share rw\n"
         "32 22 0:27 / /mnt/auto rw - autofs systemd-1 rw\n";
-    const auto mounts = yuzu::shared::network_mount_points(mountinfo);
+    const auto mounts = yuzu::test::listed_network_mounts(mountinfo).points;
     REQUIRE(mounts.size() == 3);
 
     CHECK(lp::posix_refusal("/mnt/nfs", mounts) == lp::Refusal::network_or_device);
@@ -1933,7 +1934,7 @@ TEST_CASE("ioc: a failed open is absent for ENOENT only, and every other failure
         {ReadStatus::link, R::none, 0, false, "unresolvable"},
         {ReadStatus::invalid, R::none, 0, false, "unresolvable"},
         {ReadStatus::not_regular, R::none, 0, false, "not_regular"},
-        {ReadStatus::mount_refused, R::none, 0, false, "unreadable"},
+        {ReadStatus::mount_refused, R::none, 0, false, "network_or_device"},
         {ReadStatus::permission_denied, R::none, EACCES, false, "unreadable"},
         {ReadStatus::busy, R::none, EBUSY, false, "unreadable"},
         {ReadStatus::io, R::none, EIO, false, "unreadable"},
@@ -2003,6 +2004,56 @@ TEST_CASE("local_path: a guard's table that cannot be had in full, or holds a ro
     // an unterminated last line is a table cut short, and refuses the same way
     const lp::LocalPathGuard cut{std::string{"22 1 8:1 / / rw - ext4 /dev/sda1 rw\n30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw"}};
     CHECK(cut.refusal("/tmp/f") == lp::Refusal::mount_table_unreadable);
+}
+
+TEST_CASE("local_path: a checked open handed the guard's refused mounts refuses before it opens anything",
+          "[shared][local_path][fs_walk]") {
+    namespace fsw = yuzu::shared::fs_walk;
+    using yuzu::shared::fs_read::ReadStatus;
+    yuzu::test::TempDir tmp{"yuzu_test_lpp_refused_"};
+    REQUIRE(fs::create_directories(tmp.path / "share" / "deep"));
+    REQUIRE(fs::create_directories(tmp.path / "sharex"));
+    for (const char* f : {"share/deep/f.txt", "sharex/f.txt"})
+        std::ofstream{tmp.path / f} << "x";
+    const std::string root = fs::canonical(tmp.path).string();
+    const std::string share = root + "/share";
+    const auto table = [](const std::string& mount) {
+        return "30 1 0:27 / / rw - ext4 /dev/sda1 rw\n41 30 0:38 / " + mount + " rw - nfs4 srv:/export rw\n";
+    };
+
+    std::vector<std::string> accessed;
+    const auto open = [&](const lp::LocalPathGuard& guard, const std::string& path) {
+        accessed.clear();
+        const fsw::PosixFs fs{guard.refused_mounts(), [&accessed](const std::string& p) { accessed.push_back(p); }};
+        const auto opened = fs.open_checked(path);
+        return opened ? ReadStatus::ok : opened.error();
+    };
+
+    const lp::LocalPathGuard guard{table(share)};
+    CHECK(guard.refused_mounts() == std::vector<std::string>{share}); // the network mounts the guard read
+    CHECK(open(guard, share + "/deep/f.txt") == ReadStatus::mount_refused);
+    CHECK(accessed.empty()); // judged before any directory was opened
+    CHECK(open(guard, root + "/sharex/f.txt") == ReadStatus::ok); // a shared prefix is not the mount
+    CHECK_FALSE(accessed.empty());
+
+    // The mount spelled in capitals: refused where the filesystem folds case, a different name where it does not.
+    std::string upper = share;
+    for (char& c : upper)
+        if (c >= 'a' && c <= 'z')
+            c = static_cast<char>(c - 'a' + 'A');
+    REQUIRE(upper != share);
+    const lp::LocalPathGuard upper_guard{table(upper)};
+#if defined(__APPLE__)
+    CHECK(open(upper_guard, share + "/deep/f.txt") == ReadStatus::mount_refused);
+    CHECK(accessed.empty());
+#else
+    CHECK(open(upper_guard, share + "/deep/f.txt") == ReadStatus::ok);
+#endif
+
+    // A table that cannot be had in full refuses every path in the judge and hands out no mounts.
+    const lp::LocalPathGuard unreadable{std::string{"no separator here\n"}};
+    CHECK(unreadable.refusal(share + "/deep/f.txt") == lp::Refusal::mount_table_unreadable);
+    CHECK(unreadable.refused_mounts().empty());
 }
 #endif
 

@@ -2,19 +2,26 @@
 
 /// @file outbound_connection_store.hpp
 /// The Postgres store of outbound connections (PR 1.3): schema `outbound_connection_store`, tables
-/// `connection` and `connection_definition`. It follows the server store contract (ADR-0012) and
-/// the secrets rules of ADR-0010; its own decisions are in
+/// `connection`, `connection_definition` and `connection_oauth`. It follows the server store
+/// contract (ADR-0012) and the secrets rules of ADR-0010; its own decisions are in
 /// docs/adr/0077-outbound-connection-store.md.
+///
+/// Token endpoint: table `connection_oauth` has one row for a connection of scheme
+/// oauth2_client_credentials and none for any other. The store writes it in the transaction that
+/// writes the connection and reads it in the same statement as the connection, so a read is one
+/// snapshot; a connection whose scheme and row disagree is a database error, never a connection
+/// without an endpoint.
 ///
 /// Posture: authoritative. The constructor fails closed (is_open() false) and every read reports a
 /// database error as an error, never as "not found" or an empty list (ADR-0036).
 ///
 /// Credential: column `connection.credential` holds a SecretCodec envelope, or NULL exactly when
 /// auth_scheme is `none` (a CHECK). The sealed plaintext carries the destination it was stored for
-/// (host, port, path prefix, scheme name, key header name), so a sender can refuse a row that no
-/// longer matches it. open_credential (the sender's call, PR 1.6) opens it for one send and
-/// refuses on a mismatch; the pause flag and the allowed list are stored data that the sender
-/// checks itself, on the one snapshot it passes in.
+/// (host, port, path prefix, scheme name, key header name; for oauth2_client_credentials also the
+/// token host, token port and token path), so a sender can refuse a row that no longer matches it.
+/// open_credential (the sender's call, PR 1.6) opens it for one send and refuses on a mismatch; the
+/// pause flag and the allowed list are stored data that the sender checks itself, on the one
+/// snapshot it passes in.
 ///
 /// Logs name ids, slugs and fault names; never a host, a header, a user name or a secret.
 
@@ -115,7 +122,10 @@ public:
     /// Replace everything but the slug and the pause flag. `revision` is the one the caller read:
     /// `Changed` when another update has committed since. With a scheme other than none, an
     /// omitted credential keeps the stored one, which is allowed only when host, port, path prefix,
-    /// scheme and key header are unchanged (CredentialRequired otherwise). Scheme none drops it.
+    /// scheme, key header and (for oauth2_client_credentials) token host, token port and token
+    /// path are unchanged (CredentialRequired otherwise), and, for that scheme, when the client
+    /// authentication does not move from `form` to `basic` (`form` takes any visible ASCII, and
+    /// `basic` takes unreserved characters only). Scheme none drops it.
     [[nodiscard]] Result<void> update(std::int64_t id, std::int64_t revision,
                                       const ConnectionSpec& spec,
                                       const std::optional<CredentialInput>& credential);

@@ -369,6 +369,16 @@ TEST_CASE("process_introspect proc_visibility: hidepid 2 and above, and unknown 
         CHECK(proc_visibility(proc_line_with(v)) == ProcVisibility::hidden);
 }
 
+TEST_CASE("process_introspect hidepid_visibility: the super-options value table", "[process_introspect]") {
+    CHECK(yuzu::shared::hidepid_visibility("") == ProcVisibility::visible);
+    CHECK(yuzu::shared::hidepid_visibility("rw,relatime") == ProcVisibility::visible);
+    for (const char* v : {"hidepid=0", "hidepid=off", "hidepid=1", "hidepid=noaccess", "rw,gid=1,hidepid=1"})
+        CHECK(yuzu::shared::hidepid_visibility(v) == ProcVisibility::visible);
+    for (const char* v : {"hidepid=2", "hidepid=invisible", "hidepid=4", "hidepid=ptraceable", "hidepid=something_new",
+                          "rw,gid=1,hidepid=2", "hidepid=2,rw", "hidepid="})
+        CHECK(yuzu::shared::hidepid_visibility(v) == ProcVisibility::hidden);
+}
+
 TEST_CASE("process_introspect proc_visibility: only a proc filesystem at /proc counts",
           "[process_introspect]") {
     // A /proc mount point whose filesystem type is not proc is ignored.

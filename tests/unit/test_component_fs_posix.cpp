@@ -29,6 +29,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "mount_table_fixtures.hpp"
 #include "test_helpers.hpp"
 
 #include "component_fixture_tree.hpp"
@@ -243,6 +244,26 @@ TEST_CASE("component_legs: scan_targets over a table that fails part-way yields 
     CHECK_FALSE(ok.mount_table_unreadable);
     CHECK(ok.roots == cands);
     CHECK_FALSE(log.empty());
+}
+
+TEST_CASE("component_legs: scan_targets over 16,385 network mounts yields no roots and touches nothing, 16,384 plans",
+          "[runtime][components][legs]") {
+    Tree tree;
+    REQUIRE(fs::create_directories(tree.root / "app"));
+    const std::vector<std::string> cands{(tree.root / "app").string()};
+    std::vector<std::string> log;
+    const auto on_access = [&log](const std::string& p) { log.push_back(p); };
+    constexpr auto kCap = yuzu::shared::fs_walk::kMaxKeptMounts;
+
+    const auto over = scan_targets(cands, table_of(serve(yuzu::test::network_mount_lines(kCap + 1), 64 * 1024)), on_access);
+    CHECK(over.mount_table_unreadable);
+    CHECK(over.roots.empty());
+    CHECK(over.network_mounts.empty());
+    CHECK(log.empty()); // no candidate root was opened
+
+    const auto at = scan_targets(cands, table_of(serve(yuzu::test::network_mount_lines(kCap), 64 * 1024)), on_access);
+    CHECK_FALSE(at.mount_table_unreadable);
+    CHECK(at.roots == cands);
 }
 
 TEST_CASE("component_legs: scan_targets drops a candidate root on a mount named by the stream, unopened",

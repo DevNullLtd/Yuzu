@@ -112,7 +112,8 @@ struct BackgroundJobDecl {
 /// addition of `device_inventory_store.run_retention_prune_removals`, and the addition of
 /// `file_search_job.tick`, and the file search job rows' retention prune
 /// `file_search_job_store.run_retention_prune`, and the four-eyes state refresh
-/// `four_eyes_state.refresh`, and the outbound resolution gauge refresh
+/// `four_eyes_state.refresh`, the outbound request store's retention prune
+/// `outbound_request_store.run_retention_prune`, and the outbound resolution gauge refresh
 /// `outbound_request.refresh_resolution_gauges`); keep the count
 /// tripwire in `test_background_jobs.cpp` in step with any add/remove here.
 inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
@@ -228,6 +229,11 @@ inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
      "clock-guarded + pg_try_advisory_xact_lock, PG now() in-SQL (file search job rows, 90 days); "
      "the stamped column is the runner's wall clock, a recorded split of clock domains like the "
      "software change ledger prune; piggybacks the preflight thread"},
+    {"outbound_request_store.run_retention_prune", "preflight_runner_thread_",
+     BackgroundJobClass::ReplicaSafe,
+     "clock-guarded + pg_try_advisory_xact_lock, PG now() in-SQL (ended outbound requests: "
+     "variables dropped at 30 days, rows deleted at 180 days, then their dedup tombstones at 30 "
+     "more); piggybacks the preflight thread"},
 
     // ---- policy_eval_thread_ (10s tick) — tick() SPLITS into two passes (PR #4134) ----
     {"policy_evaluator.collect_ready", "policy_eval_thread_", BackgroundJobClass::ReplicaSafe,
@@ -273,8 +279,10 @@ inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
      "a flag; a crash between the row and the clear writes the row once more, marked reconciled"},
     {"outbound_request.refresh_resolution_gauges", "result_set_maint_thread_",
      BackgroundJobClass::ReplicaSafe,
-     "read-only gauges of the requests waiting for an operator (PR 1.9): one count and oldest-age "
-     "query, per-replica, no write and no claim; a failed read leaves the gauges as they were"},
+     "read-only gauges of the outbound queue on every replica: the depth by state and the queued "
+     "bytes, the needs_resolution count and its oldest age, the count of ended requests whose "
+     "variables are overdue for removal, and the age of the oldest due request; no write and no "
+     "claim; a failed read leaves the gauges as they were"},
     {"file_search_job.tick", "schedule_tick_thread_", BackgroundJobClass::FencedLeaderOnly,
      "side-effecting file search job dispatch: a slice is sent only after its device claim, one "
      "UPDATE fenced on the leader epoch (FileSearchJobStore::claim_for_dispatch embeds "

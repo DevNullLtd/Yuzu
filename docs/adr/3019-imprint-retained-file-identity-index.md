@@ -245,10 +245,16 @@ only when a second consumer needs the same reader.
   rehashing. No guarantee is made that the tag's key stays out of an image: a copied key proves nothing, so a
   tag is relied on only with a continuity record, and a device that cannot show its continuity records are
   its own, or finds its key missing, treats every tag as a lead.
-  This build holds no continuity record and tells a copy by the volume's root identity: a volume whose root
-  answers with another identity is rebuilt by rehashing, and a restore that keeps the root identity is judged
-  file by file, so a file whose size or times differ is hashed again and a file that matches keeps its row and
-  its digest.
+  This build's continuity record is the file's row in the device index: the volume, the file id, the
+  incarnation, the size, the modification time and the change time that a hash of the file held stable, kept
+  beside the digest. Setting a tag moves the change time, so a file whose tag was set is hashed once more
+  through the same handle and the row records what that hash proved; a tag that already holds the right
+  bytes is not set again. A digest is stored only from a hash of that file, so a tag never confirms a
+  digest: a tag whose MAC verifies is a lead that orders the hashing. The index tells a copy by the volume's
+  root identity: a volume whose root answers with another identity is rebuilt by rehashing, and a restore
+  that keeps the root identity is judged file by file, so a file whose size or times differ is hashed again
+  and a file that matches keeps its row and its digest. A writer that sets a file's change time back is not
+  seen by this check.
 - Where the platform has an attribute namespace that only privileged processes can read or write, the
   tag lives there, so a standard user can neither strip it nor copy it.
 - A failure to write a tag never stops a file being indexed; it is reported.
@@ -468,9 +474,14 @@ Imprint is not called ready on any operating system until, on a real device of t
    "not present": the answer is partial and names the scope.
 3. The first build and the steady state are measured for disk read, CPU, battery and elapsed time on
    representative devices, against stated budgets, and the index size against the default budget.
-4. A forged tag, a copied tag and a tag on a file changed with its timestamps restored are each refused.
-5. After a restore from backup, a cloned image and a snapshot revert, every tag is a lead and the affected
-   volume is rebuilt by rehashing; none is trusted.
+4. A forged tag and a copied tag are each refused: neither is a lead. A tag on a file changed with its
+   size and modification time restored is never taken as proof of the file's content: it is at most a
+   lead, the file's change time no longer matches its continuity record, and the file is hashed again <!-- cutover-ok: a file's change time against its record, not an earlier build -->
+   before a digest is stored or answered for it.
+5. After a restore from backup, a cloned image and a snapshot revert, every tag is a lead and none is
+   trusted. A volume whose root answers with another identity is rebuilt by rehashing. A restore that keeps the
+   root identity is judged file by file: a file whose size or times differ is hashed again, and a file that
+   matches keeps its row and its digest.
 6. The effect of tag writes on backup, sync, file-integrity and signature-verification tools is recorded.
 
 ## Review record

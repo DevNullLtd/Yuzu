@@ -43,11 +43,38 @@ enum class TickOutcome {
     store_error, ///< the settings or the store could not be read or written
 };
 
+/// How often a store that stays over its budget with nothing to evict logs that again.
+inline constexpr int64_t kStuckLogIntervalSeconds = 3600;
+
+/// What a tick says about a store that is over its budget with nothing left to evict: a line on entering the state,
+/// one each kStuckLogIntervalSeconds while it holds and one on leaving it, never one per tick. The wall clock sets
+/// the interval only; a clock that reads behind the last line logs again.
+class StuckLog {
+public:
+    enum class Line { none, warn, cleared };
+    [[nodiscard]] Line note(bool stuck, int64_t now_epoch_seconds) noexcept {
+        if (!stuck) {
+            const bool was = stuck_;
+            stuck_ = false;
+            return was ? Line::cleared : Line::none;
+        }
+        if (stuck_ && now_epoch_seconds >= last_ && now_epoch_seconds - last_ < kStuckLogIntervalSeconds)
+            return Line::none;
+        stuck_ = true;
+        last_ = now_epoch_seconds;
+        return Line::warn;
+    }
+
+private:
+    bool stuck_{false};
+    int64_t last_{0};
+};
+
 /// One tick: up to kMaxBatchesPerTick batches, each reading the stored settings under the store lock
 /// that runs it. Off means no index work and no store write: the settings are read and nothing else.
-/// `stop_requested` is checked between batches.
+/// `stop_requested` is checked between batches. `stuck_log` decides which ticks write the stuck-store line.
 [[nodiscard]] TickOutcome run_tick(ImprintDb& db, const std::function<bool()>& stop_requested,
-                                   int64_t now_epoch_seconds);
+                                   int64_t now_epoch_seconds, StuckLog& stuck_log);
 
 /// The plugin's ABI containment, for every entry the agent calls: init and execute. Runs `leg` so that
 /// no exception leaves it. A throw runs `on_throw` (itself contained: if it throws too, nothing

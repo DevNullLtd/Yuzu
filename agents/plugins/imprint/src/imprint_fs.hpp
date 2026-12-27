@@ -19,10 +19,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -30,6 +32,31 @@
 namespace yuzu::imprint {
 
 // ---- one unit, through agent core ----
+
+/// The `tag_state` token of a tag call's outcome, from a closed set (a literal, never text from the OS). The
+/// states with no stored digest (`changed`, `interrupted`) and the read-side kinds are `none`: the row's state
+/// then reads "no tag written".
+[[nodiscard]] constexpr std::string_view tag_state_of(yuzu::agent::WalkTagKind kind) noexcept {
+    using K = yuzu::agent::WalkTagKind;
+    switch (kind) {
+    case K::written: return "written";
+    case K::kept: return "kept";
+    case K::timeout: return "timeout";
+    case K::busy: return "busy";
+    case K::access_denied: return "access_denied";
+    case K::read_only: return "read_only";
+    case K::ea_limit: return "ea_limit";
+    case K::unsupported: return "unsupported";
+    case K::failed: return "failed";
+    case K::none:
+    case K::changed:
+    case K::interrupted:
+    case K::lead:
+    case K::absent:
+    case K::mismatch: return "none";
+    }
+    return "none";
+}
 
 /// The filesystem of one volume through agent core's bounded reads. A listing or a stamp that did not complete
 /// sets `unanswered`, and the listing reads as an error, never as an empty directory. A hash that did not
@@ -68,6 +95,8 @@ namespace yuzu::imprint {
         }
         answer.kind = r.kind;
         answer.stamp = r.stamp;
+        if (r.tag == ya::WalkTagKind::lead) // a lead is the 64 hex characters a verified tag named, or nothing
+            answer.lead = digest_of_hex(r.lead);
         return answer;
     };
     fs.hash = [vol, cancel](const std::string& path, std::chrono::milliseconds deadline) {
@@ -86,6 +115,7 @@ namespace yuzu::imprint {
             answer.sha256 = *digest;
         answer.before = r.before;
         answer.after = r.after;
+        answer.tag = tag_state_of(r.tag);
         return answer;
     };
     fs.unanswered = [missed] { return *missed; };
@@ -98,25 +128,35 @@ namespace yuzu::imprint {
 /// `cancel` ends the wait for the mount table (Linux and macOS; the Windows volume list has its own deadline).
 [[nodiscard]] ImprintPlan plan_of_host(std::shared_ptr<std::atomic<bool>> cancel = nullptr);
 
-/// The filesystem of one unit, for the length of one slice or batch. `cancel` is the plugin's flag that a
-/// shutdown sets (null: none).
-[[nodiscard]] UnitFs make_unit_fs(const ImprintUnit& unit, std::shared_ptr<std::atomic<bool>> cancel);
+/// The filesystem of one unit, for the length of one slice or batch. `tags` are the tag legs it carries (empty:
+/// none; the walk shell hands them to agent core's hash and stamp reads). `cancel` is the step's flag, set by a
+/// committed configure or by shutdown (null: none).
+[[nodiscard]] UnitFs make_unit_fs(const ImprintUnit& unit, const UnitTags& tags, std::shared_ptr<std::atomic<bool>> cancel);
 
 /// The guard held around a walk or a hash: agent core's thread scope; null when work cannot be made safe.
 [[nodiscard]] ScopeGuard make_fs_scope();
 
 /// The Boundary of this device. `store_dirs` are the directory holding imprint.db in the walk's spelling,
-/// once per spelling the store is reached by.
+/// once per spelling the store is reached by. `data_dir` is the agent's data directory, where the device tag key is
+/// kept (opened only when tags are on).
 /// `nap` waits (the worker passes a wait that a stop request ends), `free_disk` probes the volume holding the
-/// store, and `cancel` is the plugin's flag that a shutdown sets: a hash in flight stops at its next read and
-/// a read stalled in the OS is left behind.
+/// store, and `cancel` is the step's flag, set by a committed configure or by shutdown: a hash in flight stops at
+/// its next read and a read stalled in the OS is left behind.
 /// Nothing here is held between ticks: each tick copies the load reader and takes a fresh device-load baseline.
-[[nodiscard]] inline Boundary make_boundary(std::vector<std::string> store_dirs, std::function<void(std::chrono::milliseconds)> nap,
+[[nodiscard]] inline Boundary make_boundary(std::vector<std::string> store_dirs, std::filesystem::path data_dir,
+                                            std::function<void(std::chrono::milliseconds)> nap,
                                             std::function<std::optional<int64_t>()> free_disk,
                                             std::shared_ptr<std::atomic<bool>> cancel) {
     Boundary b;
     b.plan = [cancel] { return plan_of_host(cancel); };
-    b.open_unit = [cancel = std::move(cancel)](const ImprintUnit& unit) { return make_unit_fs(unit, cancel); };
+    b.open_tag_key = [data_dir = std::move(data_dir), cancel] {
+        const yuzu::agent::WalkTagKeyRead r =
+            yuzu::agent::open_walk_tag_key(data_dir, cancel, yuzu::agent::kWalkTagKeyDeadline);
+        return TagKeyOpened{r.key, yuzu::agent::walk_tag_key_state_of(r)};
+    };
+    b.open_unit = [cancel = std::move(cancel)](const ImprintUnit& unit, const UnitTags& tags) {
+        return make_unit_fs(unit, tags, cancel);
+    };
     b.load = [baseline = yuzu::agent::DeviceLoadBaseline{}]() mutable {
         return yuzu::agent::keep_load_read(
             baseline, yuzu::agent::read_device_load(baseline, yuzu::agent::kDeviceLoadDeadline));

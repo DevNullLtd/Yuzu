@@ -2,9 +2,9 @@
 
 The mechanism-level plan behind [ADR-3019](adr/3019-imprint-retained-file-identity-index.md): the evidence
 that a file is unchanged on each operating system, how the SQLite store keeps inside the byte budget, which
-mounts the index sees, every number the code holds, what is and is not stated about fleet latency, and how
-`imprint_db.cpp` is to be split. The guide for people who run Imprint is [imprint.md](imprint.md); the
-decision record is the ADR, which leaves these questions to this page.
+mounts the index sees, every number the code holds, what is and is not stated about fleet latency, how
+`imprint_db.cpp` is to be split, and which readiness conditions are still open. The guide for people who run
+Imprint is [imprint.md](imprint.md); the decision record is the ADR, which leaves these questions to this page.
 
 Every figure below is quoted from the code at this build, with the file that holds it. A figure marked
 **unmeasured** is a limit or a default that no run on a real host has shown to hold; it is stated so it is
@@ -25,6 +25,7 @@ This build keeps no change notification, so nothing else can say a file is uncha
 | Size and modification time | `fstat` on the held descriptor | the same | the file information of the held handle |
 | Change time | `st_ctime` | `st_ctime` | the `ChangeTime` of the basic information, whatever the volume reports |
 | Strength of `same` | `incarnation` where a creation time is stored, else `times_only` | `incarnation` | `incarnation`; `times_only` for a file with a zero creation time |
+| Volume in a tag's binding | none: Linux writes no tag | the volume's UUID folded to 64 bits (the device number is not a volume identity: [darwin-compat](darwin-compat.md)); the stamp keeps the device number | the volume serial number |
 
 - **What `times_only` rests on.** The id, the size and the three times. A file replaced by another that took
   the same id, size and times is not told apart, and neither are two files that took the same id inside the
@@ -163,10 +164,21 @@ catalogue or the user guide ([imprint.md](imprint.md)) relies on any of them.
 
 | Marker | What is not built | Where it is to be built |
 |---|---|---|
-| Proposed (ADR-3019 D10, not built) | Tag write and trust: writing the NTFS extended-attribute tag after a hash, reading and verifying it on a rebuild, and treating a valid tag without a continuity record as a lead only. This build never reads or writes a tag. | The Windows tag pull request (PR10); the macOS tag pull request (PR11) |
-| Proposed (ADR-3019 D14, not built) | The tag switch, on by default, and the rule that existing tags are inert while it is off. | The Windows tag pull request (PR10) |
+| Proposed (ADR-3019 D10, not built) | Skipping the confirming hash of a file whose tag was set by reading the volume's change-journal record. This build hashes such a file a second time on the same handle. | The change-journal pull request (PR12) |
+| Proposed (ADR-3019 D14, not built) | The tag-removal action: removing the tags Imprint wrote, with its own permission, targeting, confirmation and audit. This build's switch only stops reading and writing tags and removes none. | The controls pull request (PR14) |
 | Proposed (ADR-3019 D14, not built) | The purge action: its own permission, targeting, confirmation and audit. This build has no operator action that deletes retained entries; they leave the store only through the settings, exclusions and the byte budget. | The controls pull request (PR14) |
 | Proposed (ADR-3019 D3, not built) | The label "historical" on the retained entries of a detached volume. A volume the plan does not name, while the plan lists every volume of the device, reads `detached` and keeps its entries (an answer that covers it stays partial), but no entry carries a label of its own. | The controls pull request (PR14) |
 | Proposed (ADR-3019 D3, not built) | Fixed Windows drives the baseline leaves out: non-NTFS fixed volumes (ReFS) and volumes mounted only on a folder. A non-NTFS volume has its own `unsupported` row and a folder mount is one `excluded` coverage row on the volume that holds it, so neither is indexed and both are reported. | The fixed-drives pull request (PR14b) |
 | Proposed (ADR-3019 D6, not built) | Per-volume state reported to the server on a schedule. `imprint.status` answers each device's per-volume state in place when asked; nothing carries it to the server unasked, and no server store holds it. | No pull request is assigned: the state is read from the device when asked |
 | Proposed (ADR-3019 D13, not built) | Named (alternate data) streams. Only the default data stream of a file is read, under every name of a hard link; the store has a stream-name column and no code in this build fills it. A find or status answer from a device whose filesystems keep other content streams names them as not indexed in one `not_indexed` row, and the verdict reads `complete` when the default data streams are covered. | No pull request is assigned: the first release's scope is the default stream and every hard-link name (owner ruling) |
+
+## 8. Readiness conditions still open
+
+ADR-3019's Confirmation lists what must hold on a real device before Imprint is called ready on an operating
+system. This table names a condition that is recorded here and not closed.
+
+| Condition | Measured (NTFS, a local Windows host, real-time scanning on) | Open |
+|---|---|---|
+| Confirmation 6: the effect of tag writes on backup, sync, file-integrity and signature-verification tools is recorded | A tag set moves the file's extended attributes and change time, and not its data, size or modification time. The change time's tick is coarse, so a set inside the tick of the stored change time leaves it as it was. Real-time scanning of a path outside its exclusions took the same time, within noise, as an excluded path. | Backup, sync, file-integrity and signature-verification tools were not run. The cloud sync client was signed out, so no placeholder window was reached. Each is a run on a host that has the tool. |
+
+**Confirmation 6 on macOS** (one Mac, macOS 27.3.1, arm64, a local APFS volume, an ordinary user; run once on 2026-12-23). A tag set moves the file's change time and not its data, size or modification time (`xattr -w` and `fsetxattr` both). Copy and archive tools on a file that carried the attribute: `cp` (no flag, `-p`, `-c`), `ditto`, `tar` and `rsync -aE` kept it, a move on the same volume kept it and a hard link is the same file; `rsync -a`, `zip` with `unzip` and `tar` with `COPYFILE_DISABLE=1` dropped it. An ad-hoc signed application bundle passed `codesign --verify --deep --strict` with the attribute set on its executable, a resource and its `Info.plist`. Tag cases on a second APFS volume (a disk image, its own UUID) ran and passed; on a FAT volume they skip naming the file system. Not measured: backup, sync, file-integrity and real-time scanning tools, a move to another volume, root, a network volume, HFS+ and a cold cache; each is a run on a host that has the tool or the setup.

@@ -18,6 +18,10 @@ init_creates_cluster_discovery_seen_addrs_table_test() ->
     {ok, {_SupFlags, _ChildSpecs}} = yuzu_gw_sup:init([]),
     ?assertNotEqual(undefined, ets:info(yuzu_gw_cluster_discovery_seen_addrs)).
 
+init_creates_the_guardian_hold_table_test() ->
+    {ok, {_SupFlags, _ChildSpecs}} = yuzu_gw_sup:init([]),
+    ?assertNotEqual(undefined, ets:info(yuzu_gw_guardian_hold)).
+
 init_includes_cluster_discovery_child_spec_test() ->
     {ok, {_SupFlags, ChildSpecs}} = yuzu_gw_sup:init([]),
     Ids = [maps:get(id, Spec) || Spec <- ChildSpecs],
