@@ -2349,7 +2349,7 @@ bool sweep_unmapped_account_credentials(ScimStore* scim_store, ApiTokenStore* to
     spdlog::error("ScimRoutes: the post-undo credential sweep did not persist for '{}'; the account "
                   "is already down, answering 500 (ADR-2001 §3 fail-closed)",
                   ::yuzu::log_key_token(username));
-    send_scim_error(res, 500, "account is deactivated; failed " + phrase + " the unmapped account");
+    send_scim_error(res, 500, "account is deactivated; failed " + phrase + " the account");
     // `audit` appends the revive's revoke evidence to a row that is not a success.
     audit(auth_mgr, audit_store, req, "scim.user.provisioned", "partial", username, detail);
     return false;
@@ -2446,8 +2446,9 @@ bool reactivate(ScimStore* scim_store, ApiTokenStore* token_store, auth::AuthMan
 /// TWO TIERS, taken in this order. (1) An in-process stripe: a request that loses it waits on a
 /// mutex and costs no connection. (2) `ScimStore::take_username_turn`, a session advisory lock on
 /// one pinned pool connection, which excludes a create on another replica. The turn is polled,
-/// never blocked on, and the number held at once is capped at (pool size - 1) / 2, so the handler's
-/// own store calls and every other route keep the remaining connections. A pool too small to spare
+/// never blocked on, and the number held at once is capped at (pool size - 1) / 2, which leaves the
+/// remaining connections to the handler's own store calls; every other route's bounded acquire
+/// answers a 503 on a busy pool rather than waiting. A pool too small to spare
 /// one (size 2 or less) reports `Skipped` and the stripe alone serialises. PATCH, PUT and DELETE
 /// act on an existing mapping by scim_id and do not take it.
 ///
@@ -2719,9 +2720,11 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
         //     `deprovision_role_ok`: SCIM owns only read-only 'user' accounts). One RbacStore read;
         //     an unanswerable read fails closed.
         //
-        // The 404 is NOT an existence-free answer: it is a side-effect-free one-bit signal, to a
-        // holder of the SCIM bearer, that this username holds an Administrator grant or an
-        // elevated tombstone (a name the IdP could otherwise have created). That is accepted: the
+        // The 404 is NOT an existence-free answer: it is a one-bit signal, to a holder of the SCIM
+        // bearer, that this username holds an Administrator grant or an elevated tombstone (a
+        // name the IdP could otherwise have created). It creates and revives nothing; for an
+        // elevated tombstone whose account is already inactive it also revokes that account's
+        // credentials. That is accepted: the
         // bearer already authenticates a provisioning surface that can create and list users, and
         // the alternative is to adopt, revive or silently re-privilege a counted administrator.
         // Distinguishing it from "no such resource" would need the false-existence 409 the
@@ -2741,19 +2744,30 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             // (the role-refusal undo below leaves exactly that account, and its sweep may not have
             // persisted): this is the retry that converges it. An ACTIVE elevated account is not
             // touched (ADR-2001 D1, the #2021 carve-out: a slug elevated outside SCIM is not
-            // auto-revoked, and the refusal is loud); an unreadable state skips the sweep.
-            // The denial row and the counter are written whether or not the sweep persists, so
-            // a sweep that fails (500, plus its own `partial` row) still leaves the refusal on
-            // record.
+            // auto-revoked, and the refusal is loud). An account state that cannot be read
+            // answers a retryable 503 and sweeps nothing: a final-looking 404 would end the IdP's
+            // retries while a credential minted in the undo window is still live. The denial row
+            // and the counter are written whether or not the sweep persists, so a sweep that
+            // fails (500, plus its own `partial` row) still leaves the refusal on record.
             const auto active = auth_mgr->account_is_active(input.user_name);
+            if (!active.has_value()) {
+                bump_guard_store_unavailable(auth_mgr, kScimGuardRole);
+                send_scim_unavailable(res, "temporarily unable to provision (account state "
+                                           "unavailable); retry");
+                audit(auth_mgr, audit_store, req, "scim.user.provisioned", "failure",
+                      input.user_name, "store_unavailable: account state check");
+                record_request(auth_mgr, "create", 503);
+                return;
+            }
             std::string sweep_detail;
-            const bool swept = !(active.has_value() && !*active) ||
+            const bool swept = *active ||
                                sweep_unmapped_account_credentials(scim_store, token_store, auth_mgr,
                                                                   audit_store, req, res,
                                                                   input.user_name, sweep_detail);
             audit(auth_mgr, audit_store, req, "scim.user.provenance_denied", "denied",
                   input.user_name,
-                  "tombstone role is not 'user' for username=" + input.user_name + sweep_detail);
+                  "tombstone role is not 'user' for username=" + input.user_name +
+                      (swept ? sweep_detail : "; credential sweep did not persist"));
             bump_provenance_denied(auth_mgr);
             if (!swept) {
                 record_request(auth_mgr, "create", res.status);
