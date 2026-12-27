@@ -43,6 +43,8 @@
 #include "software_licensing_store.hpp"
 #include "app_usage_ingestion.hpp"
 #include "app_usage_store.hpp"
+#include "protection_ingestion.hpp"
+#include "protection_store.hpp"
 #include "certificate_inventory_ingestion.hpp"
 #include "certificate_inventory_store.hpp"
 #include "management_group_store.hpp"
@@ -1289,6 +1291,22 @@ grpc::Status AgentServiceImpl::ReportInventory(grpc::ServerContext* context,
             cert_ingest_metric::handle_exception(*request, *response, &metrics_);
             spdlog::warn("ReportInventory: certificate_inventory ingest threw unknown exception "
                          "for agent {} — nacked",
+                         agent_id);
+        }
+    }
+    // Typed endpoint protection and disk encryption state (AM-12) via its shared seam. A throw
+    // nacks, so the agent resends in full rather than going hash-only over nothing persisted.
+    if (protection_store_ && protection_store_->is_open()) {
+        try {
+            ingest_protection_report(*protection_store_, agent_id, *request, *response, &metrics_);
+        } catch (const std::exception& ex) {
+            response->add_need_full("protection");
+            spdlog::warn("ReportInventory: protection ingest threw for agent {} — nacked: {}",
+                         agent_id, ex.what());
+        } catch (...) {
+            response->add_need_full("protection");
+            spdlog::warn("ReportInventory: protection ingest threw unknown exception for agent {} "
+                         "— nacked",
                          agent_id);
         }
     }

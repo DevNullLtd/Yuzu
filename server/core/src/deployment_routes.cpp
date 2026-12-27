@@ -170,10 +170,51 @@ nlohmann::json deployment_device_json(const DeploymentDeviceRow& d) {
     };
 }
 
-nlohmann::json deployment_detail_json(const DeploymentRow& d,
-                                      const std::vector<DeploymentDeviceRow>& devices,
-                                      int device_limit) {
+std::string deployment_four_eyes_message(detail::DispatchDenialReason reason) {
+    if (reason == detail::DispatchDenialReason::FourEyesStateUnknown)
+        return "Deployment held: the server could not read its four-eyes state, so nothing was "
+               "staged or run on this tick. It retries on the next poll.";
+    return "Deployment held: four-eyes is enforcing on this server and staging or running an "
+           "installer changes a device, so nothing is staged or run until a later release can "
+           "record a second person's approval for the run. Devices waiting to be staged or run "
+           "stay as they are.";
+}
+
+std::optional<detail::DispatchDenialReason>
+deployment_four_eyes_hold(const FourEyesRefusalFn& fn, const DeploymentRow& d,
+                          const std::vector<DeploymentDeviceRow>& devices) {
+    if (d.status != "running")
+        return std::nullopt; // a finished run has nothing left to stage or run
+    const bool whole_grid = static_cast<int>(devices.size()) >= d.total;
+    if (whole_grid) {
+        bool waiting = false;
+        for (const auto& dev : devices) {
+            const auto s = deployment::step_from_token(dev.step);
+            if (s == deployment::Step::kPending || s == deployment::Step::kStaged) {
+                waiting = true;
+                break;
+            }
+        }
+        if (!waiting)
+            return std::nullopt; // nothing left that a stage or execute claim could take
+    }
+    return deployment::four_eyes_hold(fn);
+}
+
+static nlohmann::json
+deployment_four_eyes_json(const std::optional<detail::DispatchDenialReason>& hold) {
+    if (!hold)
+        return nullptr;
+    return nlohmann::json{{"reason", std::string(detail::to_string(*hold))},
+                          {"message", deployment_four_eyes_message(*hold)}};
+}
+
+nlohmann::json
+deployment_detail_json(const DeploymentRow& d, const std::vector<DeploymentDeviceRow>& devices,
+                       int device_limit,
+                       const std::optional<detail::DispatchDenialReason>& four_eyes) {
     nlohmann::json j = deployment_row_json(d);
+    j["four_eyes_hold"] = deployment_four_eyes_json(four_eyes);
     nlohmann::json arr = nlohmann::json::array();
     for (const auto& dev : devices)
         arr.push_back(deployment_device_json(dev));
@@ -222,9 +263,22 @@ DeploymentRoutes::caller_from_session(const auth::Session& session) const {
         .principal_is_admin = auth::effective_role(session) == auth::Role::admin};
 }
 
-std::string DeploymentRoutes::advance_and_render(const std::string& deployment_id,
-                                                 const yuzu::server::DispatchCaller& caller,
-                                                 int attempt) {
+std::string DeploymentRoutes::advance_first_tick(const httplib::Request& req,
+                                                 const std::string& deployment_id,
+                                                 const yuzu::server::DispatchCaller& caller) {
+    std::optional<detail::DispatchDenialReason> held;
+    std::string html = advance_and_render(deployment_id, caller, /*attempt=*/0, &held);
+    // Only a held tick adds a row: the route has already written its `deployment.create` row.
+    if (held && audit_fn_)
+        audit_fn_(req, "deployment.advance", "held", "SoftwareDeployment", deployment_id,
+                  "reason=" + std::string(detail::to_string(*held)));
+    return html;
+}
+
+std::string
+DeploymentRoutes::advance_and_render(const std::string& deployment_id,
+                                     const yuzu::server::DispatchCaller& caller, int attempt,
+                                     std::optional<detail::DispatchDenialReason>* four_eyes_held) {
     const std::string& viewer = caller.principal;
     if (!deploy_store_)
         return render_deploy_note("Deployment store is unavailable on this server.");
@@ -246,7 +300,9 @@ std::string DeploymentRoutes::advance_and_render(const std::string& deployment_i
             authorized.insert(d.agent_id);
 
     const auto cfg = config_from_row(*dep);
-    deployment::advance(engine_, deployment_id, cfg, authorized, caller);
+    const auto advanced = deployment::advance(engine_, deployment_id, cfg, authorized, caller);
+    if (four_eyes_held)
+        *four_eyes_held = advanced.four_eyes;
 
     // Re-read fresh state for the render.
     dep = deploy_store_->get_deployment(deployment_id, viewer);
@@ -258,6 +314,11 @@ std::string DeploymentRoutes::advance_and_render(const std::string& deployment_i
     if (dep->status == "running" && attempt < kPollCap)
         repoll = "/fragments/auto/deploy/result?dep=" + url_encode(deployment_id) + "&n=" +
                  std::to_string(attempt + 1);
+    // Four-eyes P2 (OD-19): the run is held, not failed; say why above the grid. The poll keeps
+    // running, so the page resumes on its own once four-eyes stops refusing.
+    if (advanced.four_eyes)
+        return render_deploy_note(deployment_four_eyes_message(*advanced.four_eyes)) +
+               render_deploy_results(*dep, devices, repoll);
     return render_deploy_results(*dep, devices, repoll);
 }
 
@@ -315,6 +376,7 @@ void DeploymentRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, Perm
     engine_.store = deploy_store;
     engine_.poll_fn = std::move(poll_fn);
     engine_.dispatch_fn = std::move(dispatch_fn);
+    engine_.owed_reverts = &owed_reverts_;
 
     // ── Deploy config fragment for a pre-flight run ──────────────────────────
     sink.Get("/fragments/auto/deploy", [this](const httplib::Request& req, httplib::Response& res) {
@@ -416,8 +478,7 @@ void DeploymentRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, Perm
             if (audit_fn_)
                 audit_fn_(req, "deployment.create", "resumed", "SoftwareDeployment", *existing,
                           "run=" + run_id);
-            res.set_content(advance_and_render(*existing, caller_from_session(*session),
-                                                /*attempt=*/0),
+            res.set_content(advance_first_tick(req, *existing, caller_from_session(*session)),
                             "text/html; charset=utf-8");
             return;
         }
@@ -470,8 +531,7 @@ void DeploymentRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, Perm
             // A concurrent create won the partial unique index race — resume the
             // winner rather than error (#governance security HIGH-1 backstop).
             if (auto existing = deploy_store_->find_running_for_run(run_id, session->username)) {
-                res.set_content(advance_and_render(*existing, caller_from_session(*session),
-                                                    /*attempt=*/0),
+                res.set_content(advance_first_tick(req, *existing, caller_from_session(*session)),
                                 "text/html; charset=utf-8");
                 return;
             }
@@ -488,9 +548,8 @@ void DeploymentRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, Perm
 
         // First advance (stage dispatch) + render — advance_and_render re-resolves
         // the live authorized set and ticks the engine once.
-        res.set_content(
-            advance_and_render(dep.deployment_id, caller_from_session(*session), /*attempt=*/0),
-            "text/html; charset=utf-8");
+        res.set_content(advance_first_tick(req, dep.deployment_id, caller_from_session(*session)),
+                        "text/html; charset=utf-8");
     });
 
     // ── Result poll: advance one tick, render (owner-scoped) ─────────────────
@@ -528,10 +587,26 @@ void DeploymentRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, Perm
             } catch (...) {
             }
         }
-        if (audit_fn_)
-            audit_fn_(req, "deployment.advance", "success", "SoftwareDeployment", dep_id, "");
-        res.set_content(advance_and_render(dep_id, caller_from_session(*session), attempt),
-                        "text/html; charset=utf-8");
+        // Four-eyes P2 (F3): the row is written after the tick, so a tick four-eyes held reads
+        // `held` with its reason rather than `success`. A tick that threw still leaves a row.
+        std::optional<detail::DispatchDenialReason> held;
+        std::string html;
+        try {
+            html = advance_and_render(dep_id, caller_from_session(*session), attempt, &held);
+        } catch (...) {
+            if (audit_fn_)
+                audit_fn_(req, "deployment.advance", "error", "SoftwareDeployment", dep_id,
+                          "reason=advance_failed");
+            throw;
+        }
+        if (audit_fn_) {
+            if (held)
+                audit_fn_(req, "deployment.advance", "held", "SoftwareDeployment", dep_id,
+                          "reason=" + std::string(detail::to_string(*held)));
+            else
+                audit_fn_(req, "deployment.advance", "success", "SoftwareDeployment", dep_id, "");
+        }
+        res.set_content(html, "text/html; charset=utf-8");
     });
 
     // ── Delete a deployment (owner-scoped, confirm-guarded on the client) ────
@@ -749,7 +824,10 @@ void DeploymentRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, Perm
             return;
         }
         nlohmann::json out = {
-            {"data", deployment_detail_json(read.deployment, read.devices, read.device_limit)},
+            {"data",
+             deployment_detail_json(read.deployment, read.devices, read.device_limit,
+                                    deployment_four_eyes_hold(engine_.four_eyes_refusal,
+                                                              read.deployment, read.devices))},
             {"meta", {{"api_version", "v1"}}},
         };
         res.set_content(out.dump(), "application/json");
@@ -844,8 +922,13 @@ void DeploymentRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, Perm
                             "text/html; charset=utf-8");
             return;
         }
-        res.set_content(render_deployment_detail(read.deployment, read.devices),
-                        "text/html; charset=utf-8");
+        // Four-eyes P2: the same read-time hold the REST and MCP twins report.
+        const auto hold =
+            deployment_four_eyes_hold(engine_.four_eyes_refusal, read.deployment, read.devices);
+        res.set_content(
+            render_deployment_detail(read.deployment, read.devices,
+                                     hold ? deployment_four_eyes_message(*hold) : std::string{}),
+            "text/html; charset=utf-8");
     });
 }
 

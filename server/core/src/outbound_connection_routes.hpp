@@ -2,14 +2,19 @@
 
 /// @file outbound_connection_routes.hpp
 /// `/api/v1/outbound/connections` (PR 1.4): list, get, create, replace, delete, pause and resume
-/// of outbound connections. MCP has the two reads only (mcp_tools_outbound.cpp). Parsing, views,
-/// the destination check and the error and audit text are outbound_connection_admin.hpp.
+/// of outbound connections, and the health read (`GET .../connections/health`: per-connection
+/// queue depth, circuit state, paused flag and a derived health word). MCP has the reads only
+/// (mcp_tools_outbound.cpp). Parsing, views, the destination check and the error and audit text
+/// are outbound_connection_admin.hpp; the health view is outbound_connection_health.hpp.
 ///
 /// GATE, in order, on a mutating route: `auth_fn`; an MCP-tier token is refused (MCP never writes
 /// a connection); `perm_fn` for `OutboundConnection:Write` (delete: `:Delete`); the same-site
 /// check for a cookie session; MFA step-up (`step_up_fn`; kRequired rows in
 /// step_up_policy.hpp); then the store (503 when it is not open). A read is `auth_fn` then
 /// `perm_fn` for `OutboundConnection:Read`. An unwired `auth_fn` or `perm_fn` answers 503.
+/// The health read is `auth_fn`, then `perm_fn` for `OutboundConnection:Read` and for
+/// `OutboundRequest:Read` (its counts cover every submitter's requests), then `health_fn`; an
+/// empty or failing `health_fn` answers 503.
 ///
 /// AUDIT: reads write no row. A mutation writes `outbound.connection.<create|update|delete|
 /// pause|resume>`: an `attempted` row first (no row, no change: 503), then the outcome row
@@ -32,6 +37,7 @@
 #include "audited_write.hpp" // WriteGate
 #include "http_route_sink.hpp"
 #include "outbound_connection_admin.hpp"
+#include "outbound_connection_health.hpp" // outbound::HealthFn
 
 namespace yuzu::server {
 
@@ -70,6 +76,9 @@ public:
         net::LookupFn lookup;
         /// Null = a pool of kHostLookupPoolSize of the routes' own.
         std::shared_ptr<net::ResolverPool> resolver_pool;
+        /// Builds the health report of the health read: connections, queue counts and the
+        /// breaker's snapshot. Empty = not wired: the read answers 503.
+        outbound::HealthFn health_fn;
     };
 
     /// Production overload - wraps `httplib::Server&` in an HttplibRouteSink.

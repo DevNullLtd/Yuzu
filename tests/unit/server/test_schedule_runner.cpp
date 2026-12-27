@@ -153,6 +153,8 @@ struct Harness {
     std::function<void(const std::string&)> on_ledger_read;
     // Runs inside enqueue_fn, i.e. AFTER the runner took its ticket snapshot.
     std::function<void()> on_enqueue_hook;
+    // Four-eyes P2: the refusal the runner's seam answers; unset = not refused.
+    yuzu::server::FourEyesRefusalFn four_eyes_hook;
 
     ScheduleRunner runner;
 
@@ -160,13 +162,12 @@ struct Harness {
     // pre-D7 test's assumption that the schedule fires whenever nothing else
     // blocks it. D7-specific test cases pass `false` or an explicitly empty
     // ScheduleRunner::ArmingCheckFn{} to prove the deny/unset paths.
-    explicit Harness(ScheduleRunner::ArmingCheckFn arming =
-                          [](const std::string&, const std::string&, const std::string&,
-          const std::unordered_map<std::string, std::string>&) {
-                              return true;
-                          },
-                      AuditStore* audit = nullptr, yuzu::MetricsRegistry* metrics_reg = nullptr,
-                      InstructionStore* instruction_store_override = nullptr)
+    explicit Harness(
+        ScheduleRunner::ArmingCheckFn arming =
+            [](const std::string&, const std::string&, const std::string&,
+               const std::unordered_map<std::string, std::string>&) { return true; },
+        AuditStore* audit = nullptr, yuzu::MetricsRegistry* metrics_reg = nullptr,
+        InstructionStore* instruction_store_override = nullptr)
         : runner(ScheduleRunner::Deps{
               .schedule_engine = &engine,
               .instruction_store = instruction_store_override ? instruction_store_override : &is,
@@ -176,9 +177,8 @@ struct Harness {
               .metrics = metrics_reg,
               // WS-3 3.3: records the durable-occurrence request instead of
               // dispatching inline, and returns the test-controlled outcome.
-              .enqueue_fn =
-                  [this](const yuzu::server::OutboxEnqueueRequest& req)
-                      -> yuzu::server::OutboxEnqueueOutcome {
+              .enqueue_fn = [this](const yuzu::server::OutboxEnqueueRequest& req)
+                  -> yuzu::server::OutboxEnqueueOutcome {
                   enqueues.push_back({req.occurrence_id, req.plugin, req.action, req.scope_expr,
                                      req.execution_id, req.principal, req.approval_id,
                                      req.parameters});
@@ -194,8 +194,7 @@ struct Harness {
                   return enqueue_result;
               },
               .arming_check = std::move(arming),
-              .outbox_occurrences_fn =
-                  [this](const std::string& approval_id)
+              .outbox_occurrences_fn = [this](const std::string& approval_id)
                   -> std::expected<std::vector<std::string>, std::string> {
                   ++ledger_calls[approval_id];
                   if (on_ledger_read)
@@ -210,8 +209,8 @@ struct Harness {
                           out.push_back(occ);
                   return out;
               },
-              .outbox_exists_fn = [this](const std::string& occurrence_id)
-                  -> std::expected<bool, std::string> {
+              .outbox_exists_fn =
+                  [this](const std::string& occurrence_id) -> std::expected<bool, std::string> {
                   ++exists_calls;
                   if (outbox_read_throws)
                       throw std::runtime_error("ledger boom");
@@ -219,9 +218,12 @@ struct Harness {
                       return std::unexpected("ledger unavailable");
                   return outbox_rows.contains(occurrence_id);
               },
+              .four_eyes_refusal = [this](const std::string& plugin, const std::string& action)
+                  -> std::optional<yuzu::server::detail::DispatchDenialReason> {
+                  return four_eyes_hook ? four_eyes_hook(plugin, action) : std::nullopt;
+              },
               .should_stop = [this] { return should_stop_hook && should_stop_hook(); },
-              .now_epoch_fn =
-                  [this]() -> std::int64_t {
+              .now_epoch_fn = [this]() -> std::int64_t {
                   if (now_hook)
                       return now_hook();
                   return std::chrono::duration_cast<std::chrono::seconds>(
@@ -2400,4 +2402,200 @@ TEST_CASE("ScheduleRunner: stored parameters that do not decode deny the arming,
         CHECK(h.enqueues.empty());
         CHECK(h.get(id).next_execution_at > 1); // advanced: a poisoned row must not spin
     }
+}
+
+// ── Four-eyes P2 (ADR-1009, owner ruling D2 A): a schedule whose pair four-eyes refuses ──────────
+TEST_CASE("ScheduleRunner: four-eyes P2: a refused pair enqueues nothing, submits no ticket, "
+          "advances, counts and audits the typed cause",
+          "[schedule][runner][four_eyes][pg]") {
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    YUZU_REQUIRE_PG_DB_TPL(db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    AuditStore audit{pool};
+    REQUIRE(audit.is_open());
+    yuzu::MetricsRegistry metrics;
+    Harness h([](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &audit, &metrics);
+    std::vector<std::string> asked;
+    h.four_eyes_hook = [&asked](const std::string& plugin,
+                                const std::string& action) -> std::optional<Reason> {
+        asked.push_back(plugin + "." + action);
+        return Reason::SecondPersonRequired;
+    };
+    const auto auto_id = h.make_due("test.def", "interval");
+    const auto gated_id = h.make_due("test.gated", "interval", /*requires_approval=*/true);
+
+    h.runner.tick();
+
+    CHECK(h.enqueues.empty());
+    CHECK(asked.size() == 2);
+    CHECK(h.get(auto_id).next_execution_at > 1); // advanced: a standing refusal must not spin
+    CHECK(h.get(gated_id).next_execution_at > 1);
+    CHECK(h.approvals.query().empty()); // the approval-gated fire submits no ticket either
+    CHECK(metrics
+              .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                       {{"automation", "schedule"}, {"reason", "second_person_required"}})
+              .value() == 2.0);
+    // One denied instruction.schedule_fired row per refused schedule, naming the typed cause.
+    auto rows = audit.query({.action = "instruction.schedule_fired"});
+    REQUIRE(rows.has_value());
+    int refused_rows = 0;
+    for (const auto& e : *rows)
+        if (e.result == "denied" &&
+            e.detail.rfind(std::string(yuzu::server::kFourEyesScheduleRefused) +
+                               " reason=second_person_required schedule_id=",
+                           0) == 0)
+            ++refused_rows;
+    CHECK(refused_rows == 2);
+}
+
+TEST_CASE("ScheduleRunner: four-eyes P2: an unreadable four-eyes state holds the schedule (not "
+          "advanced, nothing enqueued, not asked again until the hold lapses) and the first ask "
+          "after the state reads fires it",
+          "[schedule][runner][four_eyes][pg]") {
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    YUZU_REQUIRE_PG_DB_TPL(db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    AuditStore audit{pool};
+    REQUIRE(audit.is_open());
+    yuzu::MetricsRegistry metrics;
+    Harness h([](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &audit, &metrics);
+    std::int64_t clock = 1'000'000;
+    h.now_hook = [&] {
+        return clock;
+    };
+    std::optional<Reason> answer = Reason::FourEyesStateUnknown;
+    int asks = 0;
+    h.four_eyes_hook = [&answer, &asks](const std::string&, const std::string&) {
+        ++asks;
+        return answer;
+    };
+    const auto id = h.make_due("test.def", "interval");
+    const auto before = h.get(id).next_execution_at;
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.get(id).next_execution_at == before);
+    // Counted, never audited as a refusal: a failed read is not a verdict on the schedule.
+    CHECK(metrics
+              .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                       {{"automation", "schedule"}, {"reason", "four_eyes_state_unknown"}})
+              .value() == 1.0);
+    auto held = audit.query({.action = "instruction.schedule_fired"});
+    REQUIRE(held.has_value());
+    CHECK(held->empty());
+    CHECK(asks == 1);
+
+    // F5: inside the hold the schedule is skipped unasked, even with the state readable again.
+    answer.reset();
+    clock += 30;
+    h.runner.tick();
+    CHECK(asks == 1);
+    CHECK(h.enqueues.empty());
+    CHECK(h.get(id).next_execution_at == before);
+
+    clock += yuzu::server::kArmingHoldSeconds; // the hold lapses: asked again, readable, fires
+    h.runner.tick();
+    CHECK(asks == 2);
+    CHECK(h.enqueues.size() == 1);
+    CHECK(metrics
+              .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                       {{"automation", "schedule"}, {"reason", "four_eyes_state_unknown"}})
+              .value() == 1.0);
+}
+
+TEST_CASE("ScheduleRunner: four-eyes P2: a four-eyes hold is its own, outside the arming gauge, "
+          "and a demotion clears it",
+          "[schedule][runner][four_eyes][pg]") {
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    yuzu::MetricsRegistry metrics;
+    Harness h([](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              nullptr, &metrics);
+    std::int64_t clock = 1'000'000;
+    h.now_hook = [&] {
+        return clock;
+    };
+    int asks = 0;
+    h.four_eyes_hook = [&asks](const std::string&, const std::string&) -> std::optional<Reason> {
+        ++asks;
+        return Reason::FourEyesStateUnknown;
+    };
+    const auto unknown_count = [&metrics] {
+        return metrics
+            .counter(std::string(yuzu::server::kFourEyesAutomationRefusedMetric),
+                     {{"automation", "schedule"}, {"reason", "four_eyes_state_unknown"}})
+            .value();
+    };
+    const auto id = h.make_due("test.def", "interval");
+    h.runner.tick();
+    REQUIRE(asks == 1);
+    // A second tick inside the hold: the arming hold's skip would count a deferral here, so a
+    // zero deferral count and gauge show the schedule sits in the four-eyes hold, not that one.
+    clock += 30;
+    h.runner.tick();
+    CHECK(asks == 1);
+    CHECK(metrics.gauge("yuzu_schedule_due_held").value() == 0.0);
+    CHECK(metrics.counter("yuzu_schedule_arming_deferred_total").value() == 0.0);
+
+    // The hold lapses with the state still unknown: asked again, held again, counted again.
+    clock += yuzu::server::kArmingHoldSeconds;
+    h.runner.tick();
+    CHECK(asks == 2);
+    CHECK(unknown_count() == 2.0);
+    CHECK(h.enqueues.empty());
+
+    // A held schedule that stops being due is pruned: due again inside what was its hold, it is
+    // asked at once.
+    h.force_due_at(id, 4'000'000'000);
+    clock += 10;
+    h.runner.tick();
+    CHECK(asks == 2);
+    h.force_due(id);
+    clock += 10;
+    h.runner.tick();
+    CHECK(asks == 3);
+
+    h.runner.on_demoted(); // a demoted replica drops the hold: the next leader tick asks at once
+    clock += 10;
+    h.runner.tick();
+    CHECK(asks == 4);
+}
+
+TEST_CASE("ScheduleRunner: four-eyes P2: a backward clock step cannot stretch a hold past its "
+          "own length (G8U-UP-8)",
+          "[schedule][runner][four_eyes][pg]") {
+    using Reason = yuzu::server::detail::DispatchDenialReason;
+    yuzu::MetricsRegistry metrics;
+    Harness h([](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              nullptr, &metrics);
+    std::int64_t clock = 1'000'000;
+    h.now_hook = [&] {
+        return clock;
+    };
+    int asks = 0;
+    h.four_eyes_hook = [&asks](const std::string&, const std::string&) -> std::optional<Reason> {
+        ++asks;
+        return Reason::FourEyesStateUnknown;
+    };
+    const auto id = h.make_due("test.def", "interval");
+    h.runner.tick();
+    REQUIRE(asks == 1); // held until clock + 90
+
+    // The clock steps back an hour. The hold now ends 3690 s away, past its own 90 s: forgotten,
+    // so the schedule is asked at the next tick rather than an hour and a half later.
+    clock -= 3600;
+    h.force_due(id);
+    h.runner.tick();
+    CHECK(asks == 2);
+    // The new hold is an ordinary one: a tick inside it does not ask.
+    clock += 30;
+    h.runner.tick();
+    CHECK(asks == 2);
 }
