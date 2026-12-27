@@ -268,6 +268,11 @@ TEST_CASE("every documented Guardian heartbeat tag is one the emitter actually e
                                      // #7658: the two routine Spark-path volume tags.
                                      .rules_skipped = 1,
                                      .rules_rebuilt_unhealthy = 1});
+    // #10874: metrics.md names the retained-disarm tags (the six capacity-refusal tags are
+    // written there as one brace family, which the scrape below does not match).
+    emit_guardian_health_heartbeat_tags(
+        emitted, GuardianHealthStats{.disarms_retained = 1,
+                                     .arms_expired_behind_retained_disarm = 1});
     // #10475: metrics.md names the valve-forced Reapply tag (an engine-filled GuardianHealthStats
     // field, sparse, so non-zero here).
     emit_guardian_health_heartbeat_tags(emitted,

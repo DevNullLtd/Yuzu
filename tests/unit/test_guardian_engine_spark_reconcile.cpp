@@ -14159,6 +14159,7 @@ TEST_CASE("#10874 live (prefer_spark=false, spark wired): a legacy apply ships n
         tags, r.engine->io_ceiling_rejections(), r.engine->io_arm_capacity_refusals(),
         r.engine->io_disarm_capacity_refusals());
     CHECK(tags.count("yuzu.guardian_disarms_retained") == 0);
+    CHECK(tags.count("yuzu.guardian_arms_expired_behind_retained_disarm") == 0);
     for (const auto& [key, value] : tags)
         CHECK(key.find("_rejected_capacity") == std::string::npos);
 }

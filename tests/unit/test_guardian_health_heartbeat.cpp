@@ -340,6 +340,7 @@ struct FakeClaimRuntime {
     std::uint64_t compensation_deadline_elapsed() const noexcept { return 111; } // #4472
     std::uint64_t disarm_deadline_elapsed() const noexcept { return 112; }       // #5403
     std::uint64_t disarm_retained() const noexcept { return 113; }               // #10874
+    std::uint64_t arms_expired_behind_retained_disarm() const noexcept { return 114; }
 };
 
 } // namespace
@@ -361,7 +362,8 @@ TEST_CASE("health heartbeat: guardian_spark_claim_health_stats binds every runti
     CHECK(s.compensation_deadline_elapsed == 111);
     CHECK(s.disarm_deadline_elapsed == 112); // #5403, folded in so the template is the ONE place
     CHECK(s.disarms_retained == 113); // #10874
-    // Only the runtime's thirteen: every earlier counter and the engine-owned ack_maint_exceptions
+    CHECK(s.arms_expired_behind_retained_disarm == 114);
+    // Only the runtime's fourteen: every earlier counter and the engine-owned ack_maint_exceptions
     // stay 0, so a second emit of this struct adds nothing to the first emit's tags.
     CHECK(s.unhealthy_suppressed == 0);
     CHECK(s.unhealthy_refreshed == 0);
@@ -375,7 +377,8 @@ TEST_CASE("health heartbeat: guardian_spark_claim_health_stats binds every runti
     // Through the emitter, each lands under its own key with its own value.
     std::map<std::string, std::string> tags;
     emit_guardian_health_heartbeat_tags(tags, s);
-    CHECK(tags.size() == 13);
+    CHECK(tags.size() == 14);
+    CHECK(tags.at("yuzu.guardian_arms_expired_behind_retained_disarm") == "114");
     CHECK(tags.at("yuzu.guardian_disarms_retained") == "113"); // #10874
     CHECK(tags.at("yuzu.guardian_disarm_deadline_elapsed") == "112");
     CHECK(tags.at("yuzu.guardian_compensation_deadline_elapsed") == "111");
@@ -428,7 +431,7 @@ TEST_CASE("health heartbeat: collect_guardian_spark_health_tags is the ONE assem
     collect_guardian_spark_health_tags(eng, tags, now);
 
     // 12 runtime counters + the engine-owned ack_maint_exceptions + the two ages.
-    CHECK(tags.size() == 16);
+    CHECK(tags.size() == 17);
     CHECK(tags.at("yuzu.guardian_disarm_deadline_elapsed") == "112");
     CHECK(tags.at("yuzu.guardian_compensation_deadline_elapsed") == "111");
     CHECK(tags.at("yuzu.guardian_orphan_disarms_started") == "101");

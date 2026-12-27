@@ -15,7 +15,7 @@ that freed the slot.
 | `retained_disarm_waiters_` | per-class `deque<weak_ptr<KeyClaim>>` | runtime | weak only (`claims_` owns); stale entries trimmed on push, cleared by `begin_stop()` and by a release while stopping | `registry_mu_` |
 | `class_release_epoch_` | per-class `uint64_t` | runtime | value | `registry_mu_` |
 | `KeyClaim::redrive_queued`, `release_epoch_at_flip` | `bool`, `uint64_t` | claim | with the claim | `registry_mu_` |
-| `disarm_redrives_on_release_`, `arm_capacity_refusals_`, `disarm_capacity_refusals_` | atomics | runtime | value | atomic |
+| `disarm_redrives_on_release_`, `arms_expired_behind_retained_disarm_`, `arm_capacity_refusals_`, `disarm_capacity_refusals_` | atomics | runtime | value | atomic |
 | `disarm_post_submit_hook_for_test_` | `std::function` | runtime | test only; moved out on first fire | `registry_mu_`, run off-lock |
 
 ## Existing resources touched without an ownership change

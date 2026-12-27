@@ -2303,6 +2303,11 @@ public:
     disarm_capacity_refusals() const noexcept {
         return load_counts(disarm_capacity_refusals_);
     }
+    /// #10874: arm claims whose deadline expired while the head of their key was a
+    /// retained disarm. A stop or an exception rollback is not an expiry.
+    [[nodiscard]] std::uint64_t arms_expired_behind_retained_disarm() const noexcept {
+        return arms_expired_behind_retained_disarm_.load(std::memory_order_relaxed);
+    }
     /// #10874: entries (stale ones included) on the retained-disarm waiter deques.
     [[nodiscard]] std::size_t retained_disarm_waiter_depth_for_test() const;
     /// #10874: disarms taken for redrive because a slot of their class freed.
@@ -2636,6 +2641,9 @@ private:
     /// un-parked Queued head (the next redrive pass adopts it), so a taken claim is never
     /// left Dispatching with nothing to complete it. Counts arm_redrives_. Never throws.
     void dispatch_parked_arm_guarded(const std::shared_ptr<KeyClaim>& c) noexcept;
+    /// #10874, registry_mu_ held: call just before abandoning an Arm claim on its deadline.
+    void count_expiry_behind_retained_disarm_locked(const std::string& key,
+                                                    const KeyClaim& claim) noexcept;
     /// #10874, registry_mu_ held. Settle a refused Disarm head: count and retain it, and
     /// queue it for redrive if the refusal is redrivable. Returns true when a slot of its
     /// class freed since the claim was set Dispatching and `may_recheck`: the claim is
@@ -3400,6 +3408,7 @@ private:
     /// claims); a compensating disarm counts as a disarm.
     std::array<std::atomic<std::uint64_t>, kIoClassCount> arm_capacity_refusals_{};
     std::array<std::atomic<std::uint64_t>, kIoClassCount> disarm_capacity_refusals_{};
+    std::atomic<std::uint64_t> arms_expired_behind_retained_disarm_{0};
     std::atomic<std::uint64_t> compensation_deadline_elapsed_{0};
     std::atomic<std::uint64_t> disarm_deadline_elapsed_{0}; ///< #5403: see disarm_deadline_elapsed()
     /// up-2 (#4221, rung 9c PR-5c): a genuinely new claimant refused immediately

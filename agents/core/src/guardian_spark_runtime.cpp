@@ -436,6 +436,8 @@ GuardianSparkRuntime::wait_for_claim(const std::string& key, const std::shared_p
     // No outcome: the deadline elapsed, or begin_stop() flipped stopping_ while this
     // claim is dispatched (begin_stop drops QUEUED claims with an outcome itself).
     // Never dereference the empty optional - abandon under this same acquisition.
+    if (!stopping_)
+        count_expiry_behind_retained_disarm_locked(key, *claim);
     return std::unexpected(abandon_claim_locked(key, claim, stopping_));
 }
 
@@ -682,6 +684,16 @@ void GuardianSparkRuntime::enqueue_retained_disarm_locked(const std::shared_ptr<
         // Still a retained Queued head: redrive_retained_disarms() reaches it.
         claim_drain_failures_.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+void GuardianSparkRuntime::count_expiry_behind_retained_disarm_locked(
+    const std::string& key, const KeyClaim& claim) noexcept {
+    const auto eit = claims_.find(key);
+    if (eit == claims_.end() || eit->second.fifo.empty())
+        return;
+    const auto& head = eit->second.fifo.front();
+    if (head.get() != &claim && head->kind == ClaimKind::Disarm && head->retained_guard)
+        arms_expired_behind_retained_disarm_.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool GuardianSparkRuntime::retain_disarm_locked(const std::shared_ptr<KeyClaim>& claim,
@@ -3073,6 +3085,7 @@ GuardianSparkRuntime::expire_overdue_claims_impl(std::chrono::steady_clock::time
         for (auto& [key, c] : overdue) {
             if (c->outcome || c->commit_exception || c->waiter_abandoned)
                 continue; // a sibling's abandon_claim_locked() call already reached this one
+            count_expiry_behind_retained_disarm_locked(key, *c);
             abandon_claim_locked(key, c, /*stopping=*/false);
             ++expired_count;
         }

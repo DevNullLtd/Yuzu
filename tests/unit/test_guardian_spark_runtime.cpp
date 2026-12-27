@@ -17750,9 +17750,13 @@ struct RedriveRig {
     const RedriveClass& k;
     std::shared_ptr<FakeReader> r = std::make_shared<FakeReader>();
     std::shared_ptr<FakeBackend> b = std::make_shared<FakeBackend>();
-    std::shared_ptr<GuardianSparkRuntime> rt = make_rt(r, b);
+    std::shared_ptr<GuardianSparkRuntime> rt;
 
-    RedriveRig(const RedriveClass& klass, int count) : k(klass) {
+    RedriveRig(const RedriveClass& klass, int count,
+               std::chrono::milliseconds op_deadline = GuardianSparkRuntime::Config{}
+                                                           .backend_op_deadline)
+        : k(klass),
+          rt(make_rt(r, b, GuardianSparkRuntime::Config{.backend_op_deadline = op_deadline})) {
         for (int i = 0; i < count; ++i)
             REQUIRE(rt->attach_rule(id(i), k.spec(i), k.rule(id(i)), true));
         b->hold_disarms.store(true);
@@ -18249,4 +18253,42 @@ TEST_CASE("#10874: the per-class refusal counters add up to the executor's capac
     const auto stats = rt->io_executor_stats_for_test();
     for (std::size_t c = 0; c < kIoClassCount; ++c)
         CHECK(arm[c] + disarm[c] == stats.counters[c].rejected_capacity);
+}
+
+TEST_CASE("#10874: an arm that expires behind a retained disarm is counted, and no other expiry",
+          "[spark][runtime][liveness][10874]") {
+    using RT = GuardianSparkRuntime;
+    const auto& k = kRedriveFile;
+    RedriveRig rig{k, k.quota + 1};
+    rig.fill_quota();
+    rig.refuse_one();
+    const auto later = [] { return std::chrono::steady_clock::now() + std::chrono::seconds(6); };
+    // An arm behind an ADMITTED (held) disarm expires too, and is not counted.
+    const auto admitted = rig.rt->attach_rule(RT::NonWaiting{}, "behind-held", k.spec(0),
+                                              file_exists_rule("behind-held"), true);
+    REQUIRE(admitted.has_value());
+    CHECK(rig.rt->expire_overdue_claims_at_for_test(later()) == 1);
+    CHECK(rig.rt->arms_expired_behind_retained_disarm() == 0);
+    // The attach on the retained key redrives its head; the class is still full, so the
+    // disarm stays retained and the arm waits behind it.
+    const std::string rid = RedriveRig::id(k.quota);
+    const auto res = rig.rt->attach_rule(RT::NonWaiting{}, rid, k.spec(k.quota),
+                                         file_exists_rule_redeployed(rid), true);
+    REQUIRE(res.has_value());
+    REQUIRE(rig.rt->disarm_retained() == 1);
+    CHECK(rig.rt->expire_overdue_claims_at_for_test(later()) == 1);
+    CHECK(rig.rt->arms_expired_behind_retained_disarm() == 1);
+    CHECK(rig.rt->expire_overdue_claims_at_for_test(later()) == 0);
+    CHECK(rig.rt->arms_expired_behind_retained_disarm() == 1);
+}
+
+TEST_CASE("#10874: a blocking attach that times out behind a retained disarm is counted",
+          "[spark][runtime][liveness][10874]") {
+    const auto& k = kRedriveFile;
+    RedriveRig rig{k, k.quota + 1, std::chrono::milliseconds(500)};
+    rig.fill_quota();
+    rig.refuse_one();
+    const std::string rid = RedriveRig::id(k.quota);
+    CHECK_FALSE(rig.rt->attach_rule(rid, k.spec(k.quota), file_exists_rule_redeployed(rid), true));
+    CHECK(rig.rt->arms_expired_behind_retained_disarm() == 1);
 }
