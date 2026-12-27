@@ -94,9 +94,9 @@ struct BaselineLifecycleInput {
     bool acknowledge_empty_rule_set{false};
     /// The `updated_at` token the caller read (the If-Match value). Present means the action is
     /// applied only if the Baseline still carries it (compared against the row read for the
-    /// operation, and again inside the write's own statement); absent means it applies whatever the
-    /// Baseline holds now. The token covers the Baseline row only: editing, disabling or deleting a
-    /// Guard does not move it.
+    /// operation, and again inside the write's own statement); absent means the write compares the
+    /// token of the row the operation read, so a change after that read is still refused. The token
+    /// covers the Baseline row only: editing, disabling or deleting a Guard does not move it.
     std::optional<std::int64_t> expected_updated_at;
     /// Deploy only: the `member_state_sha256` an approval was granted for. Present and different
     /// from the digest of the members as they read now is `MemberSetChanged`.
