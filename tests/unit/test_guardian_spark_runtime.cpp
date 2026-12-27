@@ -18103,11 +18103,13 @@ TEST_CASE("#10874: retained disarms go oldest first, then the parked arm, before
                                        std::chrono::seconds(10)));
         CHECK(rig.b->arm_entries.load() == arms_before);
     }
+    REQUIRE(rig.rt->arms_parked() == 1);
+    CHECK(rig.rt->expire_overdue_claims_at_for_test(t0 + std::chrono::milliseconds(4999)) == 0);
     rig.b->release_disarms(1);
     CHECK(yuzu::test::spin_until(
         [&] { return rig.rt->receipt_status(res->receipt) == RT::ReceiptStatus::Committed; },
         std::chrono::seconds(10)));
-    CHECK(rig.rt->expire_overdue_claims_at_for_test(t0 + std::chrono::milliseconds(4999)) == 0);
+    CHECK(std::chrono::steady_clock::now() < t0 + std::chrono::milliseconds(4999));
     const auto entered = rig.b->disarm_entry_ids();
     const auto armed = rig.b->armed_ids();
     REQUIRE(entered.size() == 4 + kRetained);
@@ -18199,19 +18201,28 @@ TEST_CASE("#10874: releasing only a compensation permit takes a parked arm, neve
     REQUIRE(yuzu::test::spin_until([&] { return b->disarm_entries.load() == 3; },
                                    std::chrono::seconds(10)));
     REQUIRE(rt->retained_disarm_waiter_depth_for_test() == 1);
-    REQUIRE(rt->attach_rule(RT::NonWaiting{}, "parked", file_spec("/parked"),
-                            file_exists_rule("parked"), true));
+    const auto parked = rt->attach_rule(RT::NonWaiting{}, "parked", file_spec("/parked"),
+                                        file_exists_rule("parked"), true);
+    REQUIRE(parked.has_value());
     REQUIRE(rt->arms_parked() == 1);
     const auto redrives_before = rt->arm_redrives(); // parking already retried it once
     rt->detach_rule("hung");
     b->hold_disarms.store(false); // the direct fallback must not block; the held three stay
     rt->set_io_executor_fail_launch_for_test(true); // the compensating disarm is refused
+    // The next arm dispatch is the parked arm's, taken by the permit release: let it launch.
+    rt->set_dispatch_entry_hook_for_test(
+        [&] { rt->set_io_executor_fail_launch_for_test(false); });
+    const auto parked_gate = b->park_next_arm_for_key(spark_key(file_spec("/parked")));
     gate->release();
-    CHECK(
-        yuzu::test::spin_until([&] { return rt->arm_redrives() == redrives_before + 1; }, std::chrono::seconds(10)));
+    // Held inside the backend: admitted, and its own completion has freed no slot yet.
+    REQUIRE(parked_gate->wait_entered(std::chrono::seconds(10)));
+    CHECK(rt->arm_redrives() == redrives_before + 1);
     CHECK(rt->disarm_redrives_on_release() == 0);
     CHECK(rt->retained_disarm_waiter_depth_for_test() == 1);
-    rt->set_io_executor_fail_launch_for_test(false);
+    parked_gate->release();
+    CHECK(yuzu::test::spin_until(
+        [&] { return rt->receipt_status(parked->receipt) == RT::ReceiptStatus::Committed; },
+        std::chrono::seconds(10)));
 }
 
 TEST_CASE("#10874: a claim whose queue entry was dropped as stale can be queued again",
@@ -18319,6 +18330,24 @@ TEST_CASE("#10874: an arm that expires behind a retained disarm is counted, and 
     CHECK(rig.rt->expire_overdue_claims_at_for_test(later()) == 1);
     CHECK(rig.rt->arms_expired_behind_retained_disarm() == 1);
     CHECK(rig.rt->expire_overdue_claims_at_for_test(later()) == 0);
+    CHECK(rig.rt->arms_expired_behind_retained_disarm() == 1);
+}
+
+TEST_CASE("#10874: an expiry behind a retained disarm's admitted redrive is still counted",
+          "[spark][runtime][liveness][10874]") {
+    using RT = GuardianSparkRuntime;
+    const auto& k = kRedriveFile;
+    RedriveRig rig{k, k.quota + 1};
+    rig.fill_quota();
+    rig.refuse_one();
+    rig.b->release_disarms(1);
+    REQUIRE(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == k.quota + 1; },
+                                   std::chrono::seconds(10)));
+    const std::string rid = RedriveRig::id(k.quota);
+    REQUIRE(rig.rt->attach_rule(RT::NonWaiting{}, rid, k.spec(k.quota),
+                                file_exists_rule_redeployed(rid), true));
+    CHECK(rig.rt->expire_overdue_claims_at_for_test(std::chrono::steady_clock::now() +
+                                                    std::chrono::seconds(6)) == 1);
     CHECK(rig.rt->arms_expired_behind_retained_disarm() == 1);
 }
 
