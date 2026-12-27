@@ -4645,9 +4645,10 @@ separate scheduled-approval change (#6096, below) adds a data-only approvals ste
   settled it. It is readable only by SQL; no API returns it. A ticket the outbox showed had already been used by an
   earlier occurrence carries `consumed_by = 'schedule:ledger-spent:<schedule id>:<n>'`; a ticket settled by a normal
   fire or skip carries `schedule:<schedule id>:<n>`; a ticket the person check refused when the schedule fired
-  (four-eyes) carries `schedule:person-mapping-refused:<schedule id>:<n>` and normally ran nothing (only the scheduling leader writes it, under the leadership it held when it read the
-  tickets; an earlier leader's queue of the same ticket, still being written when leadership changed, can still
-  leave it on a ticket that then ran). The value `schedule:legacy-6096` is written only by the v2
+  (four-eyes) carries `schedule:person-mapping-refused:<schedule id>:<n>` and normally ran nothing (only the
+  scheduling leader writes it, under the leadership it held when it read the tickets; an earlier leader's
+  queue of the same ticket, still being written when leadership changed, can still leave it on a ticket that
+  then ran). The value `schedule:legacy-6096` is written only by the v2
   step, so a fresh deployment has none. To list the scheduled tickets and what settled them:
 
   ```sql

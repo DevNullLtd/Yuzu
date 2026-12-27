@@ -271,22 +271,25 @@ already used the ticket (`CommandOutboxStore::occurrences_for_approval`, new `ou
 outbox schema v2) and refuses one used by an earlier occurrence, which closes mixed-version and
 skip-advance re-fires; if the current occurrence is already in the outbox and no ticket is eligible, the
 schedule advances without a fresh ask. Any future outbox reaper must retain rows for at least the 7-day
-ticket life. Apart from the person-mapping refusal retire below, the retire is deliberately not epoch-fenced
-(the only other fenced write is the outbox INSERT) and is safe because, on the enqueue paths, it runs only after
-the outbox row exists, and on the rejected-skip path it is an observed-ids-only CAS from unsettled, so a stale leader can only settle
-tickets it saw (the deny direction). Every retire site settles only observed ids by a CAS from
-unsettled: the enqueue and already-ran sites run after the outbox row exists, the ledger-spent site settles
-tickets whose row belongs to an earlier occurrence, and the rejected-skip and person-mapping refusal sites have
-no outbox row (both only retire, the deny direction). The person-mapping refusal site retires an APPROVED ticket before any outbox row exists, so it
-is fenced in the strict form (`retire_schedule_tickets_fenced` over `LeaderElector::epoch_fence_share_sql`, the
-leader row read `FOR SHARE`; four-eyes P3, owner ruling 2026-12-27) on the leader term the runner read before its
-ticket and ledger reads: after any change of leader since those reads the retire applies nothing and holds the
-occurrence, and a change of leader cannot commit while the retire runs. What remains is the outbox claim's own
-isolation window (`leader_elector.hpp`; that claim uses the non-strict fence): an earlier leader's queue statement
-still in flight across the change of leader can commit after this leader read the ledger, so the ticket runs once
-and its `consumed_by` still reads `person-mapping-refused`; the refusing runner writes no denied row when its second
-ledger read shows that queue. This window is an accepted known risk (owner ruling 2026-12-27): closing it would
-make the outbox claim, which every scheduled run uses, take the strict fence. Retire-ok
+ticket life. Apart from the person-mapping refusal retire below, the retire is deliberately not
+epoch-fenced (the only other fenced write is the outbox INSERT) and is safe because, on the enqueue paths, it
+runs only after the outbox row exists, and on the rejected-skip path it is an observed-ids-only CAS from
+unsettled, so a stale leader can only settle tickets it saw (the deny direction). Every retire site settles
+only observed ids by a CAS from unsettled: the enqueue and already-ran sites run after the outbox row exists,
+the ledger-spent site settles tickets whose row belongs to an earlier occurrence, and the rejected-skip and
+person-mapping refusal sites have no outbox row (both only retire, the deny direction). The person-mapping
+refusal site retires an APPROVED ticket before any outbox row exists, so it is fenced in the strict form
+(`retire_schedule_tickets_fenced` over `LeaderElector::epoch_fence_share_sql`, the leader row read
+`FOR SHARE`; four-eyes P3, owner ruling 2026-12-27) on the leader term the runner read before its ticket and
+ledger reads: after any change of leader since those reads the retire applies nothing and holds the
+occurrence, and a change of leader cannot commit while the retire runs. The outbox claim of an approved
+ticket is fenced on the same term (`OutboxEnqueueRequest::fence_epoch`, non-strict form), so a ticket
+another leader refused after those reads is not queued under a newer term either. What remains is the outbox
+claim's own isolation window (`leader_elector.hpp`): an earlier leader's claim, fenced under its own term
+and not yet committed when leadership changed, can commit after this leader read the ledger, so the ticket
+runs once and its `consumed_by` still reads `person-mapping-refused`; the refusing runner writes no denied
+row when its second ledger read shows that queue. This window is an accepted known risk (owner ruling
+2026-12-27): closing it would make the outbox claim, which every scheduled run uses, take the strict fence. Retire-ok
 with a failed advance burns one approval, accepted. `consume_ticket` still refuses `kSchedule` origins.
 `ScheduleEngine`'s own stamps stay process clock (due-ness bookkeeping, informational for approvals).
 The approvals ladder gains **v2**, a clock-free data migration that retires every pre-upgrade

@@ -863,17 +863,19 @@ diagnostic read, `submit()`'s approved-ticket sweep,
   retired the same way after it skips its occurrence. Every retire site settles only observed ids, by a CAS
   from unsettled: the enqueue site and the already-ran site run after the outbox row exists; the ledger-spent
   site settles tickets whose outbox row belongs to an EARLIER occurrence; the rejected-skip site and the
-  person-mapping refusal site have no outbox row (both only retire, the deny direction). When no ticket is eligible but the occurrence key is
-  already in the outbox (retire ok, advance failed), the runner advances without raising a fresh ask. The
-  retire is deliberately NOT epoch-fenced, except at the person-mapping refusal site (four-eyes P3): there an
-  APPROVED ticket is retired before any outbox row exists, so the retire is fenced in the strict form
-  (`ApprovalManager::retire_schedule_tickets_fenced`, the leader row read `FOR SHARE`) on the term the runner
-  read before its ticket and ledger reads, and after a change of leader it applies nothing and holds (what
-  remains is the outbox claim's own in-flight window, ADR-0065). Otherwise the only fenced write is the outbox
-  INSERT (`ScheduleRunner::tick` is FencedLeaderOnly); on the enqueue paths the retire only runs after the
-  outbox row exists (whoever wrote it); on the rejected-skip path the retire is an observed-ids-only CAS from unsettled, so a stale
-  leader can only settle tickets it saw (the deny direction). `ScheduleEngine`'s own stamps (`created_at`, `last_executed_at`, `next_execution_at`) stay
-  process-clock due-ness bookkeeping and are informational for approvals now; `test_approval_manager.cpp`
+  person-mapping refusal site have no outbox row (both only retire, the deny direction). When no ticket is
+  eligible but the occurrence key is already in the outbox (retire ok, advance failed), the runner advances
+  without raising a fresh ask. The retire is deliberately NOT epoch-fenced, except at the person-mapping
+  refusal site (four-eyes P3): there an APPROVED ticket is retired before any outbox row exists, so the retire
+  is fenced in the strict form (`ApprovalManager::retire_schedule_tickets_fenced`, the leader row read
+  `FOR SHARE`) on the term the runner read before its ticket and ledger reads, and after a change of leader
+  it applies nothing and holds; the outbox claim of an approved ticket is fenced on the same term (what
+  remains is the outbox claim's own window, an earlier leader's claim not yet committed, ADR-0065).
+  Otherwise the only fenced write is the outbox INSERT (`ScheduleRunner::tick` is FencedLeaderOnly); on the
+  enqueue paths the retire only runs after the outbox row exists (whoever wrote it); on the rejected-skip
+  path the retire is an observed-ids-only CAS from unsettled, so a stale leader can only settle tickets it
+  saw (the deny direction). `ScheduleEngine`'s own stamps (`created_at`, `last_executed_at`,
+  `next_execution_at`) stay process-clock due-ness bookkeeping and are informational for approvals now; `test_approval_manager.cpp`
   allow-lists the process-clock reads in `schedule_runner.cpp` (the audit timestamp) and
   `schedule_engine.cpp` (the due-ness stamps) by exact count so a new site fails loudly.
 - **The outbox `approval_id` is now a spent-ticket ledger: any future outbox reaper must retain rows at least
