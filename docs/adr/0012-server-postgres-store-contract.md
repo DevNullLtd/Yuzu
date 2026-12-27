@@ -734,7 +734,8 @@ exception:
 - **Bounded count.** At most `(pool size - 1) / 2` turns are held per replica; a pool of 2 or fewer
   takes no turn and the in-process lock serialises alone. A slot is reserved before a connection is
   leased, so the pinned connections never exceed the cap and a request that cannot get a slot leases
-  nothing. A poll holds its slot only for one try-lock statement and returns it before it sleeps, so
+  nothing. A poll holds its slot while it waits for a connection (up to the pool's read timeout, 1.5
+  seconds, or a connect) and for one try-lock statement, and returns it before it sleeps, so sleeping
   waiters do not occupy the budget. The pinned connection is never used by the handler's own SQL, so
   the handler's work needs the connections the cap leaves free.
 - **Bounded time.** One deadline (5 seconds, from the lock's construction) covers the in-process
@@ -749,7 +750,10 @@ exception:
   therefore degrades a request to a 503, never to a wait with no end.
 - **Fail closed.** The lock statement is sent only behind a noexcept scope guard that unlocks the
   session, or ends it when the unlock fails, if anything between the grant and the owning guard throws
-  or the answer cannot be read. Nothing that allocates runs between a granted lock and its owner.
+  or the answer cannot be read. Constructing the owning guard allocates and can throw; the scope guard
+  stays armed until that construction returns, so the throw releases the lock. Ending the session is
+  best-effort: when both the unlock and the end fail on a live connection, the failure is logged and
+  the connection can return to the pool holding the lock.
 - **Released before the lease returns.** `PgSessionAdvisoryLockGuard` releases the lock, then the
   lease returns, then the slot is freed.
 - **A lost session loses the exclusion, and that is stated.** A failover or a killed backend releases
@@ -762,5 +766,5 @@ exception:
 
 This is not a template: a store that wants a request-wide cross-replica turn needs its own entry here.
 The held-nothing alternative (a claim row under a database-clock lease, or one `pg_advisory_xact_lock`
-transaction through a cross-store query owner, rule 3) removes the exception. It is not yet tracked
-under an issue number; one is to be filed with the change that carries this exception.
+transaction through a cross-store query owner, rule 3) removes the exception. No issue number is
+recorded for it in this update.

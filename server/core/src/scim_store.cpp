@@ -1374,7 +1374,7 @@ std::optional<bool> ScimStore::saml_observation_matches(const std::string& name_
 /// What a held turn owns: the budget slot, the pinned connection and the lock on it. The
 /// destructor body fixes the order: the lock is released BEFORE the connection returns to the pool
 /// (a session lock outlives the statement that took it), and the slot is returned last. `store`
-/// is set only once the slot has been counted, so a State that never counted one returns none.
+/// is set when the slot is reserved, so a State that never reserved one returns none.
 struct ScimStore::UserNameTurn::State {
     ScimStore* store{nullptr};
     pg::PgPool::Lease lease;
@@ -1422,22 +1422,36 @@ bool turn_username_ok(const std::string& u) {
 /// Owns "this session may hold the turn's advisory lock" from the moment the try-lock statement is
 /// sent until a `State` owns it. Armed on construction: the destructor unlocks, and ends the
 /// session when the unlock statement fails, so a granted lock cannot go back to the pool with its
-/// connection (a session lock outlives the statement that took it). noexcept and allocation-free:
-/// the unlock text is built by the caller beforehand, and the guard borrows it. Declare it AFTER
-/// the lease so it runs first. `dismiss()` is for the two cases where no lock is held, or where
-/// `PgSessionAdvisoryLockGuard` has taken over.
+/// connection (a session lock outlives the statement that took it). noexcept and allocation-free
+/// on every path but one: the unlock text is built by the caller beforehand and the guard borrows
+/// it, and only when the unlock fails AND the session is still alive after the end does it log, a bare literal inside a
+/// catch-all (the same failure the shared `PgSessionAdvisoryLockGuard` logs). A temporary cannot
+/// be passed as the unlock text. Declare it AFTER the lease so it runs first. `dismiss()` is for
+/// the two cases where no lock is held, or where `PgSessionAdvisoryLockGuard` has taken over.
 class TurnLockRelease {
 public:
     TurnLockRelease(PGconn* conn, const std::string& unlock_sql) noexcept
         : conn_(conn), unlock_sql_(unlock_sql) {}
+    TurnLockRelease(PGconn*, std::string&&) = delete;
     TurnLockRelease(const TurnLockRelease&) = delete;
     TurnLockRelease& operator=(const TurnLockRelease&) = delete;
     ~TurnLockRelease() {
         if (!armed_)
             return;
         pg::PgResult unlocked{PQexec(conn_, unlock_sql_.c_str())};
-        if (!unlocked.ok()) {
-            pg::PgResult ended{PQexec(conn_, "SELECT pg_terminate_backend(pg_backend_pid())")};
+        if (unlocked.ok())
+            return;
+        // A dead connection took its session, and the lock, with it. Otherwise end the session:
+        // when that works the connection is dead afterwards (the pool discards it).
+        if (PQstatus(conn_) != CONNECTION_OK)
+            return;
+        pg::PgResult ended{PQexec(conn_, "SELECT pg_terminate_backend(pg_backend_pid())")};
+        if (PQstatus(conn_) != CONNECTION_OK)
+            return;
+        try {
+            spdlog::error("ScimStore: the username turn lock could not be released or its session "
+                          "ended; the connection may return to the pool holding it");
+        } catch (...) {
         }
     }
     void dismiss() noexcept { armed_ = false; }
@@ -1464,8 +1478,9 @@ ScimStore::take_username_turn(const std::string& username,
     }
     const std::size_t cap = (size - 1) / 2;
 
-    // Everything that allocates is built BEFORE any lock is taken, so nothing between a granted
-    // lock and its owner can throw. The State exists before a slot is reserved for the same
+    // The key and both SQL texts are built BEFORE any lock is taken. Constructing the owning
+    // guard below still allocates and can throw: `TurnLockRelease` is armed until it returns, so
+    // that throw releases the lock. The State exists before a slot is reserved for the same
     // reason: it returns the slot it reserved.
     auto state = std::make_unique<UserNameTurn::State>();
     static constexpr std::chrono::milliseconds kPoll{50};
@@ -1476,7 +1491,8 @@ ScimStore::take_username_turn(const std::string& username,
 
     // A slot is reserved BEFORE a connection is leased, so the pinned connections never exceed
     // `cap` (not even for the instant between a grant and a count) and a request that cannot get
-    // a slot leases nothing. A poll holds its slot only for the length of one try-lock probe and
+    // a slot leases nothing. A poll holds its slot for its connection wait (at most
+    // `kReadTimeout`, or a connect when the pool has to open one) and one try-lock probe, and
     // returns it before it sleeps, so a burst for a slow name elsewhere cannot fill the budget
     // with sleepers.
     const auto reserve_slot = [&]() -> bool {

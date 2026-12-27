@@ -711,7 +711,8 @@ private:
     pg::PgPool& pool_;
     bool open_{false};
 
-    // Turn-slot budget for `take_username_turn`: how many pinned connections are held now.
+    // Turn-slot budget for `take_username_turn`: how many slots are reserved at this moment: the
+    // held (pinned) turns plus the polls that are leasing or probing.
     std::mutex turn_mu_;
     std::condition_variable turn_cv_;
     std::size_t turns_held_{0};
