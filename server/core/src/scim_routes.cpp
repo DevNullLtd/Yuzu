@@ -192,7 +192,8 @@ void bump_provenance_denied(auth::AuthManager* auth_mgr) {
 /// request was answered with a retryable 503 (for the revive arm: after the guarded undo): the
 /// provenance read of `provenance_ok`, the role read of `deprovision_role_ok` and of a POST
 /// revive (#6836) and the account-state read of the POST pre-checks
-/// (`answer_account_state_unreadable`: the elevated-tombstone and externalId refusals), the SCIM
+/// (`answer_account_state_unreadable`: the elevated-tombstone and externalId refusals) and the
+/// Administrator-grant read of the POST and reactivation pre-checks, the SCIM
 /// token check `require_bearer` (guard "bearer") and the User / Group lookups (guard "resource",
 /// #6835). `guard` is one of `kScimGuardStoreUnavailableGuards` (scim_routes.hpp; server.cpp
 /// pre-seeds exactly that set to 0 at boot); it carries no username or scim_id. This is the signal
@@ -2412,6 +2413,7 @@ bool reactivate(ScimStore* scim_store, ApiTokenStore* token_store, auth::AuthMan
         bump_provenance_denied(auth_mgr);
         return false;
     case ProvisionPrecheck::GrantReadUnavailable:
+        bump_guard_store_unavailable(auth_mgr, kScimGuardRole);
         send_scim_unavailable(res, "temporarily unable to reactivate (authorization store "
                                    "unavailable); retry");
         audit(auth_mgr, audit_store, req, "scim.user.reactivated", "failure", resource.scim_id,
@@ -2716,6 +2718,22 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             return;
         }
         auto source_result = db->get_provisioning_source(input.user_name);
+        if (!source_result.has_value() && is_store_unavailable(source_result.error())) {
+            // A failed read is not "no account": answering as a fresh create would meet an
+            // active unmapped SCIM account (a refused undo leaves one) with a final-looking 409
+            // from the create below, and the IdP would stop retrying. Nothing is created,
+            // undone or swept; the retry meets the provenance it could not read.
+            spdlog::error("ScimRoutes: provenance check (create) - auth store unavailable "
+                          "reading '{}'; answering 503, not a fresh create",
+                          ::yuzu::log_token(input.user_name));
+            bump_guard_store_unavailable(auth_mgr, kScimGuardProvenance);
+            send_scim_unavailable(res, "temporarily unable to provision (authorization store "
+                                       "unavailable); retry");
+            audit(auth_mgr, audit_store, req, "scim.user.provisioned", "failure", input.user_name,
+                  "store_unavailable: provenance check");
+            record_request(auth_mgr, "create", 503);
+            return;
+        }
         if (source_result.has_value() && *source_result != kProvisioningSourceScim) {
             // A local (or otherwise-sourced) account already owns this
             // username — SCIM must never adopt it (S-UNIQUE-DBREAD: this DB
@@ -2795,6 +2813,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             return;
         }
         case ProvisionPrecheck::GrantReadUnavailable:
+            bump_guard_store_unavailable(auth_mgr, kScimGuardRole);
             send_scim_unavailable(res, "temporarily unable to provision (authorization store "
                                        "unavailable); retry");
             audit(auth_mgr, audit_store, req, "scim.user.provisioned", "failure",
