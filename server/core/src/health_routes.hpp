@@ -225,6 +225,7 @@ class EnablementStore;
 class FileSearchJobStore;
 class AppUsageStore;
 class CertificateInventoryStore;
+class ProtectionStore;
 class ProductRegistryStore;
 class SoftwareCollectionSettingsStore;
 class SoftwareLifecycleStore;
@@ -477,6 +478,7 @@ struct Deps {
     EnablementStore* enablement_store{nullptr}; // ADR-3006 (also a /healthz row)
     AppUsageStore* app_usage_store{nullptr}; // Wave 7 PR7.2 (gov Gate 3 sre HIGH finding)
     CertificateInventoryStore* certificate_inventory_store{nullptr}; // slice-2 PR 2a-2a
+    ProtectionStore* protection_store{nullptr};                      // AM-12
     ProductRegistryStore* product_registry_store{nullptr};
     SoftwareCollectionSettingsStore* software_collection_settings_store{nullptr}; // SAM-34
     SoftwareLifecycleStore* software_lifecycle_store{nullptr};                    // SAM-23
