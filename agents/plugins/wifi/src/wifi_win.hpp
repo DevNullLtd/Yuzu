@@ -101,6 +101,12 @@ struct Answer {
 
 namespace detail {
 
+// An SSID is up to 32 raw octets and may hold NUL: the Linux D-Bus leg's encoding, `<hidden>` or
+// `<hex:...>` where the bytes are not printable UTF-8.
+inline std::string display_ssid(const std::string& ssid) {
+    return ssid_bytes_to_display({ssid.begin(), ssid.end()});
+}
+
 inline Status unavailable(std::string provenance) {
     return {YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL, std::move(provenance)};
 }
@@ -151,7 +157,7 @@ inline Answer list_networks_answer(const yuzu::agent::win::WlanRead& read) {
         network_cap = network_cap || wi.truncated;
         for (const auto& n : wi.networks) {
             out.rows.push_back(std::format(
-                "wifi|{}|{}|{}|{}|{}", n.ssid.empty() ? "<hidden>" : yuzu::util::safe_output_field(n.ssid),
+                "wifi|{}|{}|{}|{}|{}", yuzu::util::safe_output_field(detail::display_ssid(n.ssid)),
                 n.signal_quality, auth_algorithm_name(n.auth_algorithm), bss_type_name(n.bss_type),
                 n.connected ? "true" : "false"));
         }
@@ -209,7 +215,7 @@ inline Answer connected_answer(const yuzu::agent::win::WlanRead& read) {
         }
         const auto& c = wi.connection;
         WifiConnectedRow row;
-        row.ssid = c.ssid;
+        row.ssid = detail::display_ssid(c.ssid);
         row.signal = std::to_string(c.signal_quality);
         row.security = auth_algorithm_name(c.auth_algorithm);
         row.bssid = std::format("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", c.bssid[0], c.bssid[1],

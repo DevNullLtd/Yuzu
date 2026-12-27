@@ -213,10 +213,26 @@ TEST_CASE("list_networks_answer: a failed interface beside a cap names the failu
 TEST_CASE("list_networks_answer: an SSID holding a pipe or newline cannot shift a column",
           "[wifi][win]") {
     auto r = completed();
-    r.interfaces.push_back(listed({net("a|b\nc\n", 50, 1)}));
+    r.interfaces.push_back(listed({net("a|b", 50, 1), net("a|b\nc\n", 40, 1)}));
     const auto a = list_networks_answer(r);
-    // The pipe is escaped (the server decoder undoes `\|`), the newlines fold to spaces.
-    CHECK(a.rows == Rows{"wifi|a\\|b c |50|Open|Infrastructure|false"});
+    // The pipe is escaped (the server decoder undoes `\|`); a control byte makes the name hex.
+    CHECK(a.rows == Rows{"wifi|a\\|b|50|Open|Infrastructure|false",
+                         "wifi|<hex:617c620a630a>|40|Open|Infrastructure|false"});
+}
+
+TEST_CASE("an SSID holding a NUL or a non-UTF-8 byte is written whole, as hex, in both actions",
+          "[wifi][win]") {
+    const std::string nul("ab\0cd", 5);
+    auto r = completed();
+    r.interfaces.push_back(listed({net(nul, 50, 1), net("\xff", 40, 1)}));
+    CHECK(list_networks_answer(r).rows ==
+          Rows{"wifi|<hex:6162006364>|50|Open|Infrastructure|false",
+               "wifi|<hex:ff>|40|Open|Infrastructure|false"});
+
+    auto c = completed();
+    c.interfaces.push_back(connected_iface("Intel AX200", nul, 80, 36));
+    CHECK(connected_answer(c).rows ==
+          Rows{"connected|<hex:6162006364>|80|WPA2-PSK|AA:BB:CC:0D:0E:0F|Intel AX200|36|-"});
 }
 
 // ── connected_answer ────────────────────────────────────────────────────
@@ -349,7 +365,7 @@ TEST_CASE("connected_answer: an SSID or adapter name holding a pipe or newline c
           "column",
           "[wifi][win]") {
     auto r = completed();
-    r.interfaces.push_back(connected_iface("Adapter|1\nx", "a|b\nc", 80, 36));
+    r.interfaces.push_back(connected_iface("Adapter|1\nx", "a|b c", 80, 36));
     const auto a = connected_answer(r);
     CHECK(a.rows == Rows{"connected|a\\|b c|80|WPA2-PSK|AA:BB:CC:0D:0E:0F|Adapter\\|1 x|36|-"});
 }

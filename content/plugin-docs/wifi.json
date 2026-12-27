@@ -133,7 +133,7 @@
           ]
         },
         {
-          "description": "The connected network's SSID; sentinel none/unknown when disconnected or undetermined; <ssid-withheld> on macOS when Location Services blocks the read on an otherwise-live association; <hex:...> on the Linux D-Bus leg for a non-UTF-8 SSID. Values: SSID text, none, unknown, <ssid-withheld>, or <hex:...>.",
+          "description": "The connected network's SSID; sentinel none/unknown when disconnected or undetermined; <ssid-withheld> on macOS when Location Services blocks the read on an otherwise-live association; <hex:...> on Windows and the Linux D-Bus leg for an SSID that is not printable UTF-8. Values: SSID text, none, unknown, <ssid-withheld>, or <hex:...>.",
           "example": "none",
           "name": "ssid",
           "platforms": [
@@ -220,7 +220,7 @@
     {
       "columns": [
         {
-          "description": "The network's SSID, or a sentinel discriminator (info/error/ scan_output) when the row is a status line rather than an access point. Values: SSID text, <hidden> (empty SSID), <hex:...> (Linux D-Bus non-UTF-8 SSID), or info/error/scan_output.",
+          "description": "The network's SSID, or a sentinel discriminator (info/error/ scan_output) when the row is a status line rather than an access point. Values: SSID text, <hidden> (empty SSID), <hex:...> (Windows and Linux D-Bus, an SSID that is not printable UTF-8), or info/error/scan_output.",
           "example": "info",
           "name": "ssid",
           "platforms": [
@@ -602,7 +602,7 @@
   "where_the_data_goes": [
     "**Instruction result only.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore at the DSL default 90-day retention (`spec.response.retentionDays` is unset in `wifi.yaml`), queryable at `/api/responses/{id}`.",
     "**Not consumed by** daily-sync inventory, the Echo warehouse, DEX, or metrics. Nothing runs on a schedule: `gather.ttlSeconds: 30` bounds the agent's response deadline, not a recurring interval, and the plugin executes only when an operator or workflow dispatches one of its two definitions.",
-    "**Sensitivity.** `bssid`/`bssid_or_connected` rows carry access-point MAC addresses (device identifiers, not the managed host's own) on Linux and macOS `list_networks` and on `connected` across all three OSes; `ssid` free text can itself identify a person or a specific device (for example a personal hotspot named after its owner, or the `<hex:...>` form of a non-UTF-8 SSID). No column carries the host's own hostname, IP address, or a logged-in username.",
+    "**Sensitivity.** `bssid`/`bssid_or_connected` rows carry access-point MAC addresses (device identifiers, not the managed host's own) on Linux and macOS `list_networks` and on `connected` across all three OSes; `ssid` free text can itself identify a person or a specific device (for example a personal hotspot named after its owner, or the `<hex:...>` form of an SSID that is not printable UTF-8). No column carries the host's own hostname, IP address, or a logged-in username.",
     "**Siblings:** none of this plugin's definitions feed Echo. Echo ships its own independent `netconn` capture source (`agents/plugins/echo/src/echo_netconn.hpp`, Windows-only, on by default) that records Wi-Fi connect, fail and disconnect transitions from the OS event log with a stricter allow-list than this plugin; it never extracts SSID, BSSID or profile names.",
     "**MCP / REST.** Discover: `discover_plugins` (summary), then `yuzu://plugin-docs` (this page as data), then `discover_instructions` / `get_definition(\"device.wifi.connected\")`. Run: `execute_instruction {definition_id, parameters}`. Read: `/api/responses/{id}`."
   ]

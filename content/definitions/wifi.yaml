@@ -45,7 +45,7 @@ spec:
       - name: ssid
         type: string
         description: >-
-          The network's SSID, or a sentinel discriminator (info/error/ scan_output) when the row is a status line rather than an access point. Values: SSID text, <hidden> (empty SSID), <hex:...> (Linux D-Bus non-UTF-8 SSID), or info/error/scan_output.
+          The network's SSID, or a sentinel discriminator (info/error/ scan_output) when the row is a status line rather than an access point. Values: SSID text, <hidden> (empty SSID), <hex:...> (Windows and Linux D-Bus, an SSID that is not printable UTF-8), or info/error/scan_output.
         example: "info"
         platforms: [windows, linux, darwin]
       - name: signal
@@ -139,7 +139,7 @@ spec:
       - name: ssid
         type: string
         description: >-
-          The connected network's SSID; sentinel none/unknown when disconnected or undetermined; <ssid-withheld> on macOS when Location Services blocks the read on an otherwise-live association; <hex:...> on the Linux D-Bus leg for a non-UTF-8 SSID. Values: SSID text, none, unknown, <ssid-withheld>, or <hex:...>.
+          The connected network's SSID; sentinel none/unknown when disconnected or undetermined; <ssid-withheld> on macOS when Location Services blocks the read on an otherwise-live association; <hex:...> on Windows and the Linux D-Bus leg for an SSID that is not printable UTF-8. Values: SSID text, none, unknown, <ssid-withheld>, or <hex:...>.
         example: "none"
         platforms: [windows, linux, darwin]
       - name: signal
