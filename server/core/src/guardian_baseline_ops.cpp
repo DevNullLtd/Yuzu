@@ -174,9 +174,25 @@ void fill_from_probe(BaselineOpResult& r, const BaselineDeployProbe& p) {
     r.member_state_sha256 = p.member_state_sha256;
 }
 
+// SHA-256 over the Guard fields an agent enforces from, each length-prefixed so two different
+// field splits never digest alike: the structured spec, the rendered source, the reserved
+// prerequisites, the scope expression and the OS target. nullopt when the digest provider fails.
+std::optional<std::string> rule_content_sha256(const GuaranteedStateRuleRow& row) {
+    std::string joined;
+    for (const std::string* field :
+         {&row.spec_json, &row.yaml_source, &row.prerequisites, &row.scope_expr, &row.os_target}) {
+        joined += std::to_string(field->size());
+        joined += ':';
+        joined += *field;
+    }
+    return sha256_hex(joined);
+}
+
 // The ONE computation of what a deploy would enforce and whether it needs an approval: resolve each
 // member id against the Guard rows, count the members an agent can arm (the push's own test),
-// decide `observe_only`, and digest the state that decides it. `observe_only` holds when every
+// decide `observe_only`, and digest the state that decides it plus each member's content (its
+// version and a digest of the fields an agent enforces from), so a Guard edited after an approval no
+// longer matches it. `observe_only` holds when every
 // member of the NEW set resolves to a Guard in `audit` mode (enabled or not: a disabled Guard in
 // another mode can be enabled later) and, for a redeploy, every previous snapshot member the new
 // set drops does too (a redeploy that stops enforcing anything fleet-wide is never waived). A
@@ -229,6 +245,7 @@ build_deploy_probe(const BaselineOpsDeps& d, const Baseline& b,
     for (const auto& row : rows)
         by_id.emplace(row.rule_id, &row);
     std::string lines;
+    bool content_digest_failed = false;
     const auto add_line = [&lines](const std::string& line) {
         if (!lines.empty())
             lines += '\n';
@@ -244,7 +261,11 @@ build_deploy_probe(const BaselineOpsDeps& d, const Baseline& b,
             continue;
         }
         const auto& row = *it->second;
-        add_line(id + (row.enabled ? "\t1\t" : "\t0\t") + row.enforcement_mode);
+        const auto content = rule_content_sha256(row);
+        if (!content)
+            content_digest_failed = true;
+        add_line(id + (row.enabled ? "\t1\t" : "\t0\t") + row.enforcement_mode + "\tv" +
+                 std::to_string(row.version) + "\t" + content.value_or(std::string{}));
         if (row.enforcement_mode == "audit") {
             ++p.observing_members;
         } else {
@@ -273,8 +294,11 @@ build_deploy_probe(const BaselineOpsDeps& d, const Baseline& b,
     }
     if (p.previous_snapshot_unreadable)
         add_line("previous_snapshot_unreadable");
-    if (auto digest = sha256_hex(lines))
-        p.member_state_sha256 = std::move(*digest);
+    // A member whose content could not be digested leaves the digest empty: no approval can be
+    // bound and no waiver can be proven.
+    if (!content_digest_failed)
+        if (auto digest = sha256_hex(lines))
+            p.member_state_sha256 = std::move(*digest);
     return p;
 }
 

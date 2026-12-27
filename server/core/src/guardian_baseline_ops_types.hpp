@@ -143,15 +143,17 @@ struct BaselineDeployProbe {
     /// no Guard included, is not observe-only, and a deploy that is not observe-only needs an
     /// approval at a twin that asks for one.
     bool observe_only{false};
-    /// Lower-case SHA-256 hex over the `rule_id TAB enabled TAB enforcement_mode` line of each
-    /// member of the new set (`enabled` is `1` or `0`; a member that names no Guard reads
-    /// `rule_id TAB ? TAB ?`), sorted by rule id, then one `dropped TAB rule_id TAB enabled TAB
-    /// enforcement_mode` line per dropped previous member (the same `?` form when it names no
-    /// Guard) and, when the previous snapshot is unreadable, a `previous_snapshot_unreadable` line,
-    /// all joined by LF. It changes when a member is added or removed, enabled or disabled, or moves
-    /// between modes, and when the previous-snapshot state that decides `observe_only` differs.
-    /// Empty when the digest provider failed (then no digest check can pass and an approval cannot
-    /// be bound).
+    /// Lower-case SHA-256 hex over one line per member of the new set, sorted by rule id: `rule_id
+    /// TAB enabled TAB enforcement_mode TAB v<version> TAB content` (`enabled` is `1` or `0`;
+    /// `content` is the SHA-256 of the Guard's spec, rendered source, prerequisites, scope
+    /// expression and OS target; a member that names no Guard reads `rule_id TAB ? TAB ?`). Then
+    /// one `dropped TAB rule_id TAB enabled TAB enforcement_mode` line per dropped previous member
+    /// (the same `?` form when it names no Guard) and, when the previous snapshot is unreadable,
+    /// a `previous_snapshot_unreadable` line, all joined by LF. It changes when a member is added or
+    /// removed, enabled or disabled, moves between modes or has its definition edited, and when the
+    /// previous-snapshot state that decides `observe_only` differs. An edit to a Guard that is not
+    /// a member (or a dropped member's definition) does not change it. Empty when the digest
+    /// provider failed (then no digest check can pass and an approval cannot be bound).
     std::string member_state_sha256;
 };
 
@@ -213,8 +215,8 @@ struct BaselineOpResult {
     /// changes it never saw. Absent for delete.
     std::optional<std::int64_t> updated_at;
     /// Deploy (also a refusal of a deploy that read the members): the lower-case SHA-256 hex of the
-    /// sorted `rule_id TAB enabled TAB enforcement_mode` lines of the Baseline's members as the
-    /// rule rows read at the moment of the operation (`BaselineDeployProbe::member_state_sha256`).
+    /// Baseline's member state and content as the rule rows read at the moment of the operation
+    /// (`BaselineDeployProbe::member_state_sha256`).
     /// Empty when the digest failed or no member read happened.
     std::string member_state_sha256;
     /// Deploy refusals and successes: the number of Guard rows the store holds, and how many of the

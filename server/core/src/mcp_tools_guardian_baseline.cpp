@@ -1173,7 +1173,7 @@ BaselineGateVerdict evaluate_baseline_lifecycle_gate(std::string_view tool, cons
                      " observing=" + std::to_string(probe.observing_members) +
                      " dropped_enforcing=" + std::to_string(probe.dropped_unaudited) +
                      (probe.previous_snapshot_unreadable ? " previous_snapshot=unreadable" : "") +
-                     "\n";
+                     " binds=member_state_and_content\n";
     return v;
 }
 

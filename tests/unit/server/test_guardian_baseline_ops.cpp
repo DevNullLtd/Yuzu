@@ -1408,6 +1408,57 @@ TEST_CASE("probe_baseline_deploy: a redeploy that drops an enforcing member is n
     }
 }
 
+TEST_CASE("probe_baseline_deploy: the digest binds a member Guard's content, not other Guards'",
+          "[pg][guardian_baseline_ops][deploy][probe][digest_content]") {
+    OpsHarness h;
+    h.seed_armable_guard("a.audit", "audit");
+    h.seed_armable_guard("b.audit", "audit");
+    h.seed_armable_guard("other", "enforce");
+    const auto id = h.seed_baseline("Content", {"a.audit", "b.audit"});
+    const auto base = mixed_digest_of(h, id);
+    REQUIRE(base.size() == 64);
+
+    const auto edit_field = [&](const std::string& rule, auto&& change) {
+        auto read = h.guards->get_rule(rule);
+        REQUIRE((read.has_value() && read->has_value()));
+        auto row = **read;
+        change(row);
+        REQUIRE(h.guards->update_rule(row));
+    };
+
+    // A Guard that is not a member: the digest does not move.
+    edit_field("other", [](GuaranteedStateRuleRow& r) { r.enforcement_mode = "audit"; });
+    CHECK(mixed_digest_of(h, id) == base);
+
+    // Each field an agent enforces from moves it, one at a time.
+    std::string previous = base;
+    const auto expect_moved = [&](const char* what, auto&& change) {
+        INFO(what);
+        edit_field("a.audit", change);
+        const auto now = mixed_digest_of(h, id);
+        CHECK(now != previous);
+        previous = now;
+    };
+    expect_moved("spec_json", [](GuaranteedStateRuleRow& r) {
+        const auto at = r.spec_json.find("\"4\"");
+        REQUIRE(at != std::string::npos);
+        r.spec_json.replace(at, 3, "\"5\"");
+    });
+    expect_moved("scope_expr", [](GuaranteedStateRuleRow& r) { r.scope_expr = "tag:tier == 'prod'"; });
+    expect_moved("os_target", [](GuaranteedStateRuleRow& r) { r.os_target = "linux"; });
+    expect_moved("enforcement_mode", [](GuaranteedStateRuleRow& r) { r.enforcement_mode = "enforce"; });
+
+    // An approval granted for the digest read before the spec edit no longer matches.
+    BaselineLifecycleInput approved;
+    approved.expected_member_digest = base;
+    h.events.clear();
+    CHECK(deploy_baseline(h.deps(), id, approved).status == Status::MemberSetChanged);
+    CHECK(h.events.empty());
+    CHECK(h.baselines->get_baseline(id)->lifecycle == kBaselineDraft);
+    approved.expected_member_digest = previous;
+    CHECK(deploy_baseline(h.deps(), id, approved).status == Status::Ok);
+}
+
 TEST_CASE("deploy_baseline: a waived call that finds the previous members changed is refused",
           "[pg][guardian_baseline_ops][deploy][probe][waiver]") {
     OpsHarness h;
