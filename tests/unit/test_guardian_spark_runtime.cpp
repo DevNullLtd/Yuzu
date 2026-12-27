@@ -18178,3 +18178,61 @@ TEST_CASE("#10874: a claim whose queue entry was dropped as stale can be queued 
     CHECK(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 6; },
                                  std::chrono::seconds(10)));
 }
+
+TEST_CASE("#10874: the per-class refusal counters add up to the executor's capacity refusals",
+          "[spark][runtime][liveness][10874]") {
+    using RT = GuardianSparkRuntime;
+    auto r = std::make_shared<FakeReader>();
+    auto b = std::make_shared<FakeBackend>();
+    auto rt = make_rt(r, b);
+    struct Release {
+        FakeBackend& b;
+        ~Release() {
+            b.release_all_key_gates();
+            b.open_disarms();
+        }
+    } release{*b};
+    for (int i = 0; i < 4; ++i)
+        REQUIRE(rt->attach_rule(RedriveRig::id(i), kRedriveFile.spec(i),
+                                kRedriveFile.rule(RedriveRig::id(i)), true));
+    b->hold_disarms.store(true);
+    const auto gate = b->park_next_arm_for_key(spark_key(file_spec("/hung")));
+    REQUIRE(rt->attach_rule(RT::NonWaiting{}, "hung", file_spec("/hung"),
+                            file_exists_rule("hung"), true));
+    REQUIRE(gate->wait_entered(std::chrono::seconds(10)));
+    for (int i = 0; i < 3; ++i)
+        rt->detach_rule(RedriveRig::id(i));
+    REQUIRE(yuzu::test::spin_until([&] { return b->disarm_entries.load() == 3; },
+                                   std::chrono::seconds(10)));
+    // A refused arm (parked, and refused again by its one-shot retry).
+    REQUIRE(rt->attach_rule(RT::NonWaiting{}, "parked", file_spec("/parked"),
+                            file_exists_rule("parked"), true));
+    const auto file = static_cast<std::size_t>(IoClass::File);
+    CHECK(rt->arm_capacity_refusals()[file] > 0);
+    CHECK(rt->disarm_capacity_refusals()[file] == 0);
+    // The late arm of a withdrawn rule owes a compensating disarm; fill the slot its arm
+    // freed just before that disarm is submitted, so it is refused.
+    bool filled = false;
+    rt->set_drain_gap_hook_for_test([&] {
+        rt->detach_rule(RedriveRig::id(3));
+        filled = yuzu::test::spin_until([&] { return b->disarm_entries.load() == 4; },
+                                        std::chrono::seconds(10));
+        b->hold_disarms.store(false); // the direct fallback must not block
+    });
+    rt->detach_rule("hung");
+    const auto before = rt->disarm_capacity_refusals()[file];
+    gate->release();
+    CHECK(yuzu::test::spin_until(
+        [&] { return rt->disarm_capacity_refusals()[file] == before + 1; },
+        std::chrono::seconds(10)));
+    b->open_disarms();
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return rt->io_executor_stats_for_test().active_total == 0; },
+        std::chrono::seconds(10)));
+    CHECK(filled);
+    const auto arm = rt->arm_capacity_refusals();
+    const auto disarm = rt->disarm_capacity_refusals();
+    const auto stats = rt->io_executor_stats_for_test();
+    for (std::size_t c = 0; c < kIoClassCount; ++c)
+        CHECK(arm[c] + disarm[c] == stats.counters[c].rejected_capacity);
+}

@@ -2295,6 +2295,14 @@ public:
     /// #5168 test seam: total entries across the per-class waiter deques (live and
     /// stale), to pin that they stay bounded.
     [[nodiscard]] std::size_t parked_arm_waiter_depth_for_test() const;
+    /// #10874: see arm_capacity_refusals_. Indexed by io_class_index().
+    [[nodiscard]] std::array<std::uint64_t, kIoClassCount> arm_capacity_refusals() const noexcept {
+        return load_counts(arm_capacity_refusals_);
+    }
+    [[nodiscard]] std::array<std::uint64_t, kIoClassCount>
+    disarm_capacity_refusals() const noexcept {
+        return load_counts(disarm_capacity_refusals_);
+    }
     /// #10874: entries (stale ones included) on the retained-disarm waiter deques.
     [[nodiscard]] std::size_t retained_disarm_waiter_depth_for_test() const;
     /// #10874: disarms taken for redrive because a slot of their class freed.
@@ -2647,6 +2655,19 @@ private:
     take_after_release_locked(IoClass freed, bool slot_freed, bool refill_takes_slot,
                               const KeyClaim* skip) noexcept;
     /// #10874: dispatch what take_after_release_locked() returned, off-lock. Never throws.
+    [[nodiscard]] static std::array<std::uint64_t, kIoClassCount>
+    load_counts(const std::array<std::atomic<std::uint64_t>, kIoClassCount>& a) noexcept {
+        std::array<std::uint64_t, kIoClassCount> out{};
+        for (std::size_t i = 0; i < kIoClassCount; ++i)
+            out[i] = a[i].load(std::memory_order_relaxed);
+        return out;
+    }
+    static void count_capacity_refusal(
+        std::array<std::atomic<std::uint64_t>, kIoClassCount>& a, IoClass c,
+        const IoResult<void>& adm) noexcept {
+        if (!adm && adm.error() == IoFailure::CapacityExhausted)
+            a[io_class_index(c)].fetch_add(1, std::memory_order_relaxed);
+    }
     void dispatch_taken_guarded(const std::shared_ptr<KeyClaim>& c) noexcept;
     void dispatch_retained_disarm_guarded(const std::shared_ptr<KeyClaim>& c) noexcept;
     /// #5168, registry_mu_ held: release `claim`'s compensation permit and, since a
@@ -3374,6 +3395,10 @@ private:
     std::array<std::deque<std::weak_ptr<KeyClaim>>, kIoClassCount> retained_disarm_waiters_;
     std::array<std::uint64_t, kIoClassCount> class_release_epoch_{};
     std::atomic<std::uint64_t> disarm_redrives_on_release_{0};
+    /// #10874: executor CapacityExhausted refusals by class (attempts, not distinct
+    /// claims); a compensating disarm counts as a disarm.
+    std::array<std::atomic<std::uint64_t>, kIoClassCount> arm_capacity_refusals_{};
+    std::array<std::atomic<std::uint64_t>, kIoClassCount> disarm_capacity_refusals_{};
     std::atomic<std::uint64_t> compensation_deadline_elapsed_{0};
     std::atomic<std::uint64_t> disarm_deadline_elapsed_{0}; ///< #5403: see disarm_deadline_elapsed()
     /// up-2 (#4221, rung 9c PR-5c): a genuinely new claimant refused immediately

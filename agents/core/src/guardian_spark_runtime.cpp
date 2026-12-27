@@ -496,6 +496,7 @@ void GuardianSparkRuntime::drive_dispatching_disarm_off_lock(
                     ::yuzu::log_key_token(key), e.what());
             } catch (...) {}
         }
+        count_capacity_refusal(disarm_capacity_refusals_, claim->io_class, adm);
         {
             std::function<void()> hook;
             {
@@ -1296,6 +1297,7 @@ void GuardianSparkRuntime::dispatch_arm_off_lock(const std::string& key,
         } catch (...) {
         }
     }
+    count_capacity_refusal(arm_capacity_refusals_, claim->io_class, adm);
     std::shared_ptr<KeyClaim> parked_refill; // #5168: a parked arm this call admits
     {
         std::unique_lock<std::mutex> lk{registry_mu_};
@@ -2137,6 +2139,7 @@ void GuardianSparkRuntime::on_arm_complete(const std::string& key,
                 } catch (...) {
                 }
             }
+            count_capacity_refusal(disarm_capacity_refusals_, claim->io_class, adm);
             if (!adm) {
                 // Synchronous admission refusal (including Stopped - Astra opine review:
                 // "Stopped cannot silently discard a subscription that the late arm just
