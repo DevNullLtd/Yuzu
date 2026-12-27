@@ -261,9 +261,11 @@ rule_assertion_from_rule(const yuzu::guardian::v1::GuaranteedStateRule& rule) {
     // cadence plus jitter (720s). That window is below the 480s File sweep-gap floor,
     // so a persistently drifted File rule that only sweeps read reports on every sweep
     // (~144/day nominal; idealized band 120-180 from sleep draws of 480-720s, sweep time
-    // not counted; arithmetic from the constants, not measured) instead of every second one
-    // (~72/day). An Event-path emit within 72s
-    // before a sweep folds that sweep. It does not move the sweep.
+    // not counted; the band is arithmetic from the constants, not measured) instead of
+    // every second one (~72/day). One run of the real Windows File mechanism (200 such
+    // rules, 2 hours) gave 12 reports per rule and a mean sweep gap of 611s (~141/day)
+    // over 11 gaps (docs/spark-legacy-delta-registry.md, Ruling 118). An Event-path emit
+    // within 72s before a sweep folds that sweep. It does not move the sweep.
     // Pinned in tests/unit/test_guardian_spark_bridge.cpp and test_guardian_rule_eval.cpp.
     const auto& rem = rule.remediation();
     auto get = [&rem](std::string_view k) -> std::string {
