@@ -33,17 +33,23 @@
     "method": "POST",
     "path": "/fragments/guardian/baseline/{param}/delete",
     "capability_id": "post.fragments-guardian-baseline-param-delete",
-    "rest_v1_twin": null,
+    "rest_v1_twin": {
+      "method": "DELETE",
+      "path": "/api/v1/guaranteed-state/baselines/{baseline_id}"
+    },
     "mcp_twin": null,
-    "status": "planned:#2146"
+    "status": "twinned-rest-only"
   },
   {
     "method": "POST",
     "path": "/fragments/guardian/baseline/{param}/deploy",
     "capability_id": "post.fragments-guardian-baseline-param-deploy",
-    "rest_v1_twin": null,
+    "rest_v1_twin": {
+      "method": "POST",
+      "path": "/api/v1/guaranteed-state/baselines/{baseline_id}/deploy"
+    },
     "mcp_twin": null,
-    "status": "planned:#2146"
+    "status": "twinned-rest-only"
   },
   {
     "method": "GET",
