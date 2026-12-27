@@ -459,7 +459,9 @@ void GuardianSparkRuntime::submit_disarm_off_lock(const std::shared_ptr<KeyClaim
 
 void GuardianSparkRuntime::drive_dispatching_disarm_off_lock(
     const std::shared_ptr<KeyClaim>& claim) {
-    const std::string key = claim->key;
+    // A reference, not a copy: the claim is already Dispatching, so nothing before the try
+    // below may throw.
+    const std::string& key = claim->key;
     // rung 9c PR-2 Unit 3 (Astra opine review Blocker 4): genuinely non-blocking now -
     // submit(), not run(). detach_rule()/detach_all() (this function's only callers
     // besides attach_core()'s own off-lock prior-disarm/retained-head drives) return
@@ -709,6 +711,12 @@ bool GuardianSparkRuntime::retain_disarm_locked(const std::shared_ptr<KeyClaim>&
     claim->dispatch = ClaimDispatch::Queued;
     ++claim->admission_rejections;
     mark_retained_locked(*claim);
+    if (!redrivable && claim->redrive_queued) {
+        // An earlier capacity refusal queued it; this one is for the sweep alone.
+        std::erase_if(retained_disarm_waiters_[io_class_index(claim->io_class)],
+                      [&](const std::weak_ptr<KeyClaim>& w) { return w.lock() == claim; });
+        claim->redrive_queued = false;
+    }
     if (!redrivable || stopping_)
         return false;
     const auto epoch = class_release_epoch_[io_class_index(claim->io_class)];
