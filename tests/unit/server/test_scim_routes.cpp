@@ -10094,6 +10094,71 @@ TEST_CASE("ScimRoutes: the credential sweep after the revive role-check undo fai
     CHECK(partial == 1);
 }
 
+TEST_CASE("ScimStore: a taker that waits for a turn slot wakes when a slot is returned",
+          "[pg][scim][store][serialise]") {
+    using Clock = std::chrono::steady_clock;
+    using Outcome = ScimStore::UserNameTurnOutcome;
+    using namespace std::chrono_literals;
+    Fixture f;
+    const std::size_t cap = (f.auth_db.pool().size() - 1) / 2;
+    REQUIRE(cap >= 1);
+    std::vector<ScimStore::UserNameTurnResult> held;
+    for (std::size_t i = 0; i < cap; ++i) {
+        held.push_back(
+            f.scim_store->take_username_turn("wake" + std::to_string(i), Clock::now() + 2s));
+        REQUIRE(held.back().outcome == Outcome::Held);
+    }
+    ScimStore::UserNameTurnResult waited;
+    Clock::time_point finished{};
+    Clock::time_point dropped{};
+    std::atomic<bool> done{false};
+    {
+        yuzu::test::Workers workers([&] { held.clear(); });
+        workers.add([&] {
+            waited = f.scim_store->take_username_turn("wakex", Clock::now() + 20s);
+            finished = Clock::now();
+            done.store(true);
+        });
+        std::this_thread::sleep_for(300ms);
+        CHECK_FALSE(done.load()); // still waiting for a slot
+        dropped = Clock::now();
+        held.pop_back();
+        workers.join_all();
+    }
+    CHECK(waited.outcome == Outcome::Held);
+    // Woken by the returned slot, not by running out its 20 second deadline.
+    CHECK(finished - dropped < 5s);
+}
+
+TEST_CASE("ScimStore: a taker that is polling for a busy name holds no turn slot while it sleeps",
+          "[pg][scim][store][serialise]") {
+    using Clock = std::chrono::steady_clock;
+    using Outcome = ScimStore::UserNameTurnOutcome;
+    using namespace std::chrono_literals;
+    Fixture f;
+    REQUIRE(f.auth_db.pool().size() > 2);
+    ScimStore replica_b(f.auth_db.pool());
+    REQUIRE(replica_b.is_open());
+    auto holder = f.scim_store->take_username_turn("busy", Clock::now() + 2s);
+    REQUIRE(holder.outcome == Outcome::Held);
+
+    ScimStore::UserNameTurnResult polled;
+    {
+        yuzu::test::Workers workers([&] { holder.turn = ScimStore::UserNameTurn{}; });
+        workers.add([&] { polled = replica_b.take_username_turn("busy", Clock::now() + 1500ms); });
+        std::this_thread::sleep_for(300ms);
+        // The poller has been through several polls, and replica B's own budget (as small as one
+        // slot) is free for a different name.
+        const auto start = Clock::now();
+        auto other = replica_b.take_username_turn("other", Clock::now() + 2s);
+        CHECK(other.outcome == Outcome::Held);
+        CHECK(Clock::now() - start < 1s);
+        workers.join_all();
+    }
+    CHECK(polled.outcome == Outcome::Busy);
+    CHECK_FALSE(polled.turn.held());
+}
+
 // ── #6835: a SCIM-store fault is a retryable 503 on every verb, never 401 / 404 / 409 ───────────
 //
 // Three fault shapes, because they bite different code: a WHOLE-POOL outage fails the bearer check

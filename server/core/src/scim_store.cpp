@@ -18,9 +18,12 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace yuzu::server {
@@ -1377,18 +1380,24 @@ struct ScimStore::UserNameTurn::State {
     pg::PgPool::Lease lease;
     std::optional<pg::PgSessionAdvisoryLockGuard> guard;
 
+    /// Return the slot this State reserved, if any. Idempotent and allocation-free.
+    void release_slot() noexcept {
+        if (!store)
+            return;
+        ScimStore* const s = std::exchange(store, nullptr);
+        {
+            const std::lock_guard<std::mutex> lk(s->turn_mu_);
+            --s->turns_held_;
+        }
+        // notify_all: a waiter that is timing out can absorb a single wakeup, leaving a free
+        // slot with a live waiter asleep.
+        s->turn_cv_.notify_all();
+    }
+
     ~State() {
         guard.reset();
         lease.reset();
-        if (store) {
-            {
-                const std::lock_guard<std::mutex> lk(store->turn_mu_);
-                --store->turns_held_;
-            }
-            // notify_all: a waiter that is timing out can absorb a single wakeup, leaving a free
-            // slot with a live waiter asleep.
-            store->turn_cv_.notify_all();
-        }
+        release_slot();
     }
 };
 
@@ -1410,6 +1419,35 @@ bool turn_username_ok(const std::string& u) {
     });
 }
 
+/// Owns "this session may hold the turn's advisory lock" from the moment the try-lock statement is
+/// sent until a `State` owns it. Armed on construction: the destructor unlocks, and ends the
+/// session when the unlock statement fails, so a granted lock cannot go back to the pool with its
+/// connection (a session lock outlives the statement that took it). noexcept and allocation-free:
+/// the unlock text is built by the caller beforehand, and the guard borrows it. Declare it AFTER
+/// the lease so it runs first. `dismiss()` is for the two cases where no lock is held, or where
+/// `PgSessionAdvisoryLockGuard` has taken over.
+class TurnLockRelease {
+public:
+    TurnLockRelease(PGconn* conn, const std::string& unlock_sql) noexcept
+        : conn_(conn), unlock_sql_(unlock_sql) {}
+    TurnLockRelease(const TurnLockRelease&) = delete;
+    TurnLockRelease& operator=(const TurnLockRelease&) = delete;
+    ~TurnLockRelease() {
+        if (!armed_)
+            return;
+        pg::PgResult unlocked{PQexec(conn_, unlock_sql_.c_str())};
+        if (!unlocked.ok()) {
+            pg::PgResult ended{PQexec(conn_, "SELECT pg_terminate_backend(pg_backend_pid())")};
+        }
+    }
+    void dismiss() noexcept { armed_ = false; }
+
+private:
+    PGconn* conn_;
+    const std::string& unlock_sql_;
+    bool armed_{true};
+};
+
 } // namespace
 
 ScimStore::UserNameTurnResult
@@ -1427,8 +1465,8 @@ ScimStore::take_username_turn(const std::string& username,
     const std::size_t cap = (size - 1) / 2;
 
     // Everything that allocates is built BEFORE any lock is taken, so nothing between a granted
-    // lock and its owner can throw. The State exists before the slot is counted for the same
-    // reason: it returns a slot only once `store` is set.
+    // lock and its owner can throw. The State exists before a slot is reserved for the same
+    // reason: it returns the slot it reserved.
     auto state = std::make_unique<UserNameTurn::State>();
     static constexpr std::chrono::milliseconds kPoll{50};
     const auto key = pg::PgAdvisoryLockKey::single(
@@ -1436,22 +1474,28 @@ ScimStore::take_username_turn(const std::string& username,
     const std::string try_sql = key.try_lock_sql();
     const std::string unlock_sql = key.unlock_sql();
 
-    // A turn pins one connection for the whole request, so `cap` bounds the PINNED turns. A poller
-    // holds no connection while it sleeps and is not counted: a burst for slow names elsewhere
-    // cannot fill the budget with waiters.
-    const auto wait_for_slot = [&]() -> bool {
+    // A slot is reserved BEFORE a connection is leased, so the pinned connections never exceed
+    // `cap` (not even for the instant between a grant and a count) and a request that cannot get
+    // a slot leases nothing. A poll holds its slot only for the length of one try-lock probe and
+    // returns it before it sleeps, so a burst for a slow name elsewhere cannot fill the budget
+    // with sleepers.
+    const auto reserve_slot = [&]() -> bool {
         std::unique_lock<std::mutex> lk(turn_mu_);
-        return turn_cv_.wait_until(lk, deadline, [&] { return turns_held_ < cap; });
+        if (!turn_cv_.wait_until(lk, deadline, [&] { return turns_held_ < cap; }))
+            return false;
+        ++turns_held_;
+        state->store = this;
+        return true;
     };
 
     for (;;) {
-        if (!wait_for_slot()) {
+        if (!reserve_slot()) {
             out.outcome = UserNameTurnOutcome::Busy;
             return out;
         }
         const auto now = Clock::now();
         if (now >= deadline) {
-            out.outcome = UserNameTurnOutcome::Busy;
+            out.outcome = UserNameTurnOutcome::Busy; // ~State returns the slot
             return out;
         }
         const auto remaining =
@@ -1459,52 +1503,32 @@ ScimStore::take_username_turn(const std::string& username,
         // Round a sub-millisecond remainder up, so the last poll is not a zero-length wait that
         // reports the pool as unavailable.
         const auto wait = std::min<std::chrono::milliseconds>(
-            kReadTimeout, std::max<std::chrono::milliseconds>(remaining, std::chrono::milliseconds{1}));
+            kReadTimeout,
+            std::max<std::chrono::milliseconds>(remaining, std::chrono::milliseconds{1}));
         auto lease = pool_.try_acquire_for(wait);
         if (!lease)
-            return out; // Unavailable
-        pg::PgResult probe = pg::exec_params(lease.get(), try_sql.c_str(), std::vector<std::string>{});
+            return out; // Unavailable; ~State returns the slot
+        // Armed before the statement is sent: if the answer is unreadable, or anything below
+        // throws, the lock may be held on this session and the destructor releases it.
+        TurnLockRelease release{lease.get(), unlock_sql};
+        pg::PgResult probe =
+            pg::exec_params(lease.get(), try_sql.c_str(), std::vector<std::string>{});
         if (probe.status() != PGRES_TUPLES_OK || PQntuples(probe.get()) != 1 ||
             PQgetisnull(probe.get(), 0, 0)) {
-            // The answer is unreadable, so the lock may have been granted: release if held.
-            pg::PgSessionAdvisoryLockGuard release_if_held{lease.get(), key, "ScimStore username turn"};
-            return out; // Unavailable
+            return out; // Unavailable; `release` unlocks, ~State returns the slot
         }
         if (to_bool(PQgetvalue(probe.get(), 0, 0))) {
-            // The lock is granted. Own it at once: if the guard cannot be built, unlock with the
-            // precomputed statement (or end the session) before the connection can reach the pool.
-            try {
-                state->guard.emplace(lease.get(), key, "ScimStore username turn");
-            } catch (...) {
-                pg::PgResult unlocked{PQexec(lease.get(), unlock_sql.c_str())};
-                if (!unlocked.ok()) {
-                    pg::PgResult ended{
-                        PQexec(lease.get(), "SELECT pg_terminate_backend(pg_backend_pid())")};
-                }
-                throw;
-            }
+            // The lock is granted. `release` stays armed until the guard owns it.
+            state->guard.emplace(lease.get(), key, "ScimStore username turn");
+            release.dismiss();
             state->lease = std::move(lease);
-            bool counted = false;
-            {
-                const std::lock_guard<std::mutex> lk(turn_mu_);
-                if (turns_held_ < cap) {
-                    ++turns_held_;
-                    state->store = this;
-                    counted = true;
-                }
-            }
-            if (counted) {
-                out.turn.state_ = std::move(state);
-                out.outcome = UserNameTurnOutcome::Held;
-                return out;
-            }
-            // Another taker filled the budget between the wait and the grant: give the lock and
-            // the connection back and wait for a slot again.
-            state->guard.reset();
-            state->lease.reset();
-            continue;
+            out.turn.state_ = std::move(state);
+            out.outcome = UserNameTurnOutcome::Held;
+            return out;
         }
-        lease.reset(); // not granted: the poll holds no connection while it sleeps
+        release.dismiss(); // not granted: nothing is held
+        lease.reset();     // a sleeping poll holds no connection and no slot
+        state->release_slot();
         const auto left = deadline - Clock::now();
         if (left <= Clock::duration::zero())
             continue;

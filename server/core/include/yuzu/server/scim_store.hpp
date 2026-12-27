@@ -656,7 +656,9 @@ public:
     /// A held turn for one userName. Destroying it releases the turn. Move-only; a default
     /// constructed one holds nothing. The turn is a Postgres SESSION advisory lock on one
     /// pinned pool connection, so it excludes a create for the same userName on EVERY server
-    /// replica that shares the database, for as long as the object lives.
+    /// replica that shares the database, for as long as the object lives. LIFETIME: a held turn
+    /// refers to the `ScimStore` that issued it (it returns its slot there) and to that store's
+    /// pool, so it must be destroyed BEFORE the store. Keep it a local of the request that took it.
     class UserNameTurn {
     public:
         UserNameTurn() noexcept;
@@ -679,7 +681,8 @@ public:
         Unavailable, ///< The store could not answer (closed, no connection in time, a failed
                      ///< statement, or an unusable userName). Nothing is held.
         Held,        ///< The turn is held: the caller owns the userName until it drops the turn.
-        Busy,        ///< Another holder kept the turn until `deadline`. Nothing is held.
+        Busy,        ///< Another holder kept the turn until `deadline`, or no turn slot came free
+                     ///< before it (the per-replica cap). Nothing is held.
         Skipped,     ///< The pool is too small to pin a connection for a turn and still leave
                      ///< the handler its own (size 2 or less). Nothing is held: the caller falls
                      ///< back to its in-process serialisation only. A production pool is 16.
@@ -690,15 +693,16 @@ public:
     };
 
     /// Take the cross-replica turn for `username` (1-64 chars of `[A-Za-z0-9._-]`; anything else
-    /// is `Unavailable`), polling until `deadline`. The wait holds no connection: each poll
-    /// leases one, tries the lock without blocking (`pg_try_advisory_lock`) and returns it. Only
-    /// a granted turn keeps its connection, and the number of turns HELD (pinned) at once is
-    /// capped at `(pool size - 1) / 2`, which leaves the pool at least half its connections for
-    /// everything else (the handler's own store calls, REST, SSE, gRPC); pollers are not counted.
-    /// A request over the cap waits for a slot until `deadline` and then reports `Busy`, as it
-    /// does when another holder keeps the lock. A lost session (a replica that dies, a failover)
-    /// releases the turn with it. The turn is a bounded exception to the rule against holding a
-    /// pool lease across a request (ADR-0012 §2 Update 2026-12-26).
+    /// is `Unavailable`), polling until `deadline`. A poll reserves a turn slot, leases a
+    /// connection, tries the lock without blocking (`pg_try_advisory_lock`) and returns both. Only
+    /// a granted turn keeps its connection and its slot. The number of turns HELD (pinned) at
+    /// once is capped at `(pool size - 1) / 2`: the slot is reserved before the connection is
+    /// leased, so the cap is never exceeded, and a request that finds none free leases nothing.
+    /// A request that cannot get a slot, or the lock, by `deadline` reports `Busy`. A lost session
+    /// (a replica that dies, a failover) releases the turn with it. The `deadline` bounds the
+    /// acquisition: a statement or connect already in flight can run past it by the pool's own
+    /// timeouts. The turn is a bounded exception to the rule against holding a pool lease across
+    /// a request (ADR-0012, "Update (2026-12-26)").
     [[nodiscard]] UserNameTurnResult
     take_username_turn(const std::string& username,
                        std::chrono::steady_clock::time_point deadline);
