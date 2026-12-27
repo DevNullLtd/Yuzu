@@ -2383,7 +2383,9 @@ ApprovalManager::retire_schedule_core(const std::string& schedule_id,
         return std::unexpected("approval store temporarily unavailable (retire failed)");
     }
     if (std::string_view(PQgetvalue(res.get(), 0, 0)) != "t")
-        return std::unexpected("fenced out: the leader term changed or this server is not the leader (retire not applied)");
+        return std::unexpected(
+            "fenced out: the leader term changed or this server is not the leader (retire not "
+            "applied)");
     return std::atoi(PQgetvalue(res.get(), 0, 1));
 }
 

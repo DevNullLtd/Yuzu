@@ -138,8 +138,9 @@ public:
     /// (OutboxEnqueueRequest::fence_epoch), so a ticket another leader refused after those reads
     /// is not queued. Both except the outbox claim's own window (an earlier leader's claim not
     /// yet committed across the change of leader, stated at the retire). Wired, nullopt or a
-    /// throw holds the occurrence (fail closed) for the leader; unwired (unit tests that do not
-    /// model leadership) leaves both writes unfenced by the runner.
+    /// throw holds the occurrence (fail closed) for the leader. Unwired (unit tests that do not
+    /// model leadership): the refusal retire still holds (leader_fence() answers an error) and
+    /// the claim carries no term, so only the claim is unfenced by the runner.
     using LeaderFenceFn = std::function<std::optional<ScheduleRetireFence>()>;
 
     struct Deps {
@@ -153,7 +154,7 @@ public:
         ArmingCheckFn arming_check;                      // fail-closed when unset — see above
         OutboxOccurrencesFn outbox_occurrences_fn;       // #6096 ledger; fail-closed when unset
         OutboxExistsFn outbox_exists_fn;                 // #6096 ledger; fail-closed when unset
-        LeaderFenceFn leader_fence_fn;                   // refusal retire fence; fail-closed when unset
+        LeaderFenceFn leader_fence_fn; // retire + approved-claim fence; unset: retire holds
         // Four-eyes P2: the refusal a fire of plugin.action meets while four-eyes is enforcing
         // (four_eyes_automation.hpp). Unset = never asked; the chokepoint still refuses at send.
         yuzu::server::FourEyesRefusalFn four_eyes_refusal;

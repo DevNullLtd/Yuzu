@@ -21959,7 +21959,8 @@ private:
                           "Scheduled occurrences skipped or failed (unknown/disabled definition, "
                           "dispatch failure, no agents in scope, approval submit failure, or an "
                           "approval ticket that could not be settled or whose outbox ledger could "
-                          "not be read, which holds the occurrence for a retry)",
+                          "not be read, or an approval-gated fire with no leader term, which holds "
+                          "the occurrence for a retry)",
                           "counter");
         metrics_.describe("yuzu_schedule_approvals_submitted_total",
                           "Approval tickets submitted by the schedule runner for approval-gated "
@@ -22113,8 +22114,9 @@ private:
                     return std::unexpected("command outbox not available");
                 return command_outbox_store_->occurrence_exists(occurrence_id);
             },
-            // The person-mapping refusal retire is epoch-fenced on the same lock and epoch as
-            // the enqueue_fn claim above; nullopt (no elector, or not the leader) holds it.
+            // The leader term an approval-gated fire reads before its ticket reads: the
+            // person-mapping refusal retire and the approved ticket's enqueue_fn claim above are
+            // both fenced on it (same lock); nullopt (no elector, or not the leader) holds both.
             .leader_fence_fn = [this]() -> std::optional<yuzu::server::ScheduleRetireFence> {
                 if (!leader_elector_)
                     return std::nullopt;

@@ -2939,7 +2939,7 @@ TEST_CASE("ScheduleRunner: a change of leader after the tick read the tickets fe
     CHECK(denied_details(runner_audit).size() == 1);
 }
 
-TEST_CASE("ScheduleRunner: an approval-gated claim is fenced on the term read before the tick's reads",
+TEST_CASE("ScheduleRunner: an approval-gated claim is fenced on the term read first",
           "[schedule][runner][approval][pg]") {
     Harness h;
     h.model_outbox = true;
@@ -2948,7 +2948,7 @@ TEST_CASE("ScheduleRunner: an approval-gated claim is fenced on the term read be
     const std::string p1 = h.only_pending();
     REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
 
-    SECTION("an approval-gated fire carries the term; an auto fire carries none") {
+    SECTION("an approval-gated fire carries the term") {
         h.runner.tick();
         REQUIRE(h.enqueues.size() == 1);
         CHECK(h.enqueues[0].approval_id == p1);
@@ -2987,6 +2987,15 @@ TEST_CASE("ScheduleRunner: an approval-gated claim is fenced on the term read be
         CHECK(h.approvals.get(p1)->consumed_at == 0);
         CHECK(h.get(id).next_execution_at == 1);
     }
+}
+
+TEST_CASE("ScheduleRunner: an auto fire's claim carries no leader term", "[schedule][runner][pg]") {
+    Harness h;
+    h.make_due("test.def", "interval", /*requires_approval=*/false);
+    h.runner.tick();
+    REQUIRE(h.enqueues.size() == 1);
+    CHECK(h.enqueues[0].approval_id.empty());
+    CHECK_FALSE(h.enqueues[0].fence_epoch.has_value());
 }
 
 TEST_CASE("ScheduleRunner: a throwing leader fence seam holds the refused ticket",
@@ -3061,8 +3070,9 @@ TEST_CASE("ApprovalManager::retire_schedule_tickets_fenced: applies only under t
         {
             yuzu::server::pg::PgResult b{PQexec(other.get(), "BEGIN")};
             REQUIRE(b.status() == PGRES_COMMAND_OK);
-            const std::string bump = "UPDATE leader_elector.leader_state SET current_leader_epoch = " +
-                                     std::to_string(kHarnessLeaderEpoch + 1);
+            const std::string bump =
+                "UPDATE leader_elector.leader_state SET current_leader_epoch = " +
+                std::to_string(kHarnessLeaderEpoch + 1);
             yuzu::server::pg::PgResult u{PQexec(other.get(), bump.c_str())};
             REQUIRE(u.status() == PGRES_COMMAND_OK);
         }
