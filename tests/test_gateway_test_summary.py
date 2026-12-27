@@ -160,6 +160,35 @@ class RequireTestsExecuted(unittest.TestCase):
                 self.assertEqual(gts.require_tests_executed(text, 'eunit', 0), 1)
 
 
+class ShardHarnessTests(unittest.TestCase):
+    # #10979: an eunit shard always runs one prelude test ahead of its modules,
+    # and it always passes. Left in the count, it would let a shard whose own
+    # modules ran nothing report "1 tests executed" and pass, the #4800 false
+    # green. The wrapper passes harness_tests for shard runs.
+
+    def test_a_shard_that_ran_only_its_prelude_fails(self):
+        for text in ('  Test passed.', 'All 1 tests passed.'):
+            with self.subTest(text=text):
+                code, level, message = gts.strict_verdict(text, 0, harness_tests=1)
+                self.assertEqual((code, level), (1, 'error'))
+                self.assertIn('ZERO tests', message)
+                self.assertIn('harness', message)
+                self.assertEqual(
+                    gts.require_tests_executed(text, 'eunit shard 1/3', 0, harness_tests=1), 1)
+
+    def test_nothing_at_all_still_fails_with_a_harness_count(self):
+        self.assertEqual(gts.strict_verdict('There were no tests to run.', 0,
+                                            harness_tests=1)[0], 1)
+
+    def test_a_shard_whose_modules_ran_passes(self):
+        self.assertEqual(gts.strict_verdict('  2 tests passed.', 0, harness_tests=1),
+                         (0, None, '2 tests executed.'))
+
+    def test_the_default_counts_every_test(self):
+        # Callers that add no harness test (ct, the whole-suite run) are unchanged.
+        self.assertEqual(gts.strict_verdict('  Test passed.', 0)[0], 0)
+
+
 class FailureDiagnostics(unittest.TestCase):
 
     def report(self, output, code, **kwargs):

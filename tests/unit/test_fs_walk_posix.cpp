@@ -2582,6 +2582,27 @@ TEST_CASE("fs_walk_posix: a refused mount given with a trailing or a doubled sla
     }
 }
 
+TEST_CASE("fs_walk_posix: a respelled entry the mount list does not name is a gap, and nothing under it is opened",
+          "[runtime][fs_walk][fs_posix]") {
+    Tree t;
+    for (const char* n : {"b", "plain"}) {
+        REQUIRE(fs::create_directories(t.root / n / "inner"));
+    }
+    const std::string root = t.root.string();
+    PosixFsOptions opts;
+    opts.respelled = {root + "/b"};
+    std::vector<std::string> log;
+    const PosixFs fs({}, [&log](const std::string& p) { log.push_back(p); }, opts);
+    const auto listing = fs.list(root, 100);
+    REQUIRE_FALSE(listing.error);
+    REQUIRE(listing.entries.size() == 2);
+    for (const auto& e : listing.entries)
+        CHECK(e.gap == (e.name == "b" ? std::optional{fsr::GapCause::other_device} : std::nullopt));
+    CHECK(fs.list(root + "/b", 100).error);
+    CHECK(fs.list(root + "/b/inner", 100).error);
+    CHECK(std::ranges::none_of(log, [&](const std::string& p) { return p == root + "/b" || p.starts_with(root + "/b/"); }));
+}
+
 TEST_CASE("fs_walk_posix: a folded mount given with a trailing slash is the hop refusal and a network_mount gap",
           "[runtime][fs_walk][fs_posix]") {
     Tree t;

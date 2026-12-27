@@ -259,7 +259,7 @@ python3 scripts/test_gateway.py gateway eunit --shard 1/3   # one EUnit shard, a
 python3 scripts/test_gateway.py gateway ct
 ```
 
-It is the wrapper Meson's gateway `test()` targets call, and CI runs it that way (`meson test --suite gateway`); invoke it directly only for local debugging. Meson runs EUnit as three shards, `gateway eunit shard A`, `B` and `C` (`--shard 1/3` to `3/3`), each in its own `REBAR_BASE_DIR` and with cover off; between them they run exactly what the whole-suite run does (`docs/erlang-gateway-build.md`). `ct` runs use a minimised performance profile.
+It is the wrapper Meson's gateway `test()` targets call, and CI runs it that way (`meson test --suite gateway`); invoke it directly only for local debugging. Meson runs EUnit as three shards, `gateway eunit shard A`, `B` and `C` (`--shard 1/3` to `3/3`), each in its own `REBAR_BASE_DIR` and with cover off; between them they run the same tests as the whole-suite run, in a different order, plus one warm-up test per shard (`docs/erlang-gateway-build.md`, #10979). `ct` runs use a minimised performance profile.
 
 ## MCP Integration Testing
 

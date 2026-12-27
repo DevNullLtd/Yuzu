@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -72,7 +73,7 @@ bool same_entry(const sh::MountEntry& a, const sh::MountEntry& b) {
 }
 
 bool same_table(const sh::MountTable& a, const sh::MountTable& b) {
-    if (a.malformed != b.malformed || a.entries.size() != b.entries.size())
+    if (a.malformed != b.malformed || a.entries.size() != b.entries.size() || a.covered_network != b.covered_network)
         return false;
     for (std::size_t i = 0; i < a.entries.size(); ++i)
         if (!same_entry(a.entries[i], b.entries[i]))
@@ -80,32 +81,61 @@ bool same_table(const sh::MountTable& a, const sh::MountTable& b) {
     return true;
 }
 
+/// What a mount-table read keeps: the entries and the covered points.
+struct Expected {
+    std::vector<sh::MountEntry> entries;
+    std::set<std::string> covered;
+};
+
 /// The kept table of a mount-table read, worked out the plain way and independently of keep_mounts (no index map): the
 /// entries in order, each `keep` accepts replacing an earlier one at its mount point in place or joining at the end, one
-/// `keep` refuses removing the earlier one it covers, and options kept for an overlay only. nullopt when a mount point
-/// would make more than `max_kept` kept.
-std::optional<std::vector<sh::MountEntry>> expected_kept(const std::vector<sh::MountEntry>& entries,
-                                                         const sh::fs_walk::MountKeep& keep, std::size_t max_kept) {
-    std::vector<sh::MountEntry> out;
+/// `keep` refuses removing the earlier one it covers, and options kept for an overlay only. A kept network mount (no
+/// autofs trigger) or overlay leaves its point once when a refused entry covers it, whatever that entry's type, or when
+/// a kept entry covers it that is not a network type or is an autofs trigger; a covered autofs trigger leaves none.
+/// nullopt when the entries and the covered points together would pass `max_kept`.
+std::optional<Expected> expected_kept(const std::vector<sh::MountEntry>& entries, const sh::fs_walk::MountKeep& keep,
+                                      std::size_t max_kept) {
+    Expected out;
     const auto find = [&out](const std::string& point) {
-        return std::find_if(out.begin(), out.end(), [&](const sh::MountEntry& e) { return e.mount_point == point; });
+        return std::find_if(out.entries.begin(), out.entries.end(),
+                            [&](const sh::MountEntry& e) { return e.mount_point == point; });
+    };
+    const auto network = [](const sh::MountEntry& e) {
+        return sh::is_network_mount_fstype(e.fstype) || sh::is_strict_network_fstype(e.fstype);
+    };
+    const auto full = [&out, max_kept] { return out.entries.size() + out.covered.size() >= max_kept; };
+    const auto leave = [&](const sh::MountEntry& gone) {
+        const bool leaves = gone.fstype == "overlay" || (gone.fstype != "autofs" && network(gone));
+        if (!leaves || out.covered.contains(gone.mount_point))
+            return true;
+        if (full())
+            return false;
+        out.covered.insert(gone.mount_point);
+        return true;
     };
     for (const auto& e : entries) {
         const auto at = find(e.mount_point);
         if (keep && !keep(e)) {
-            if (at != out.end())
-                out.erase(at);
+            if (at != out.entries.end()) {
+                const sh::MountEntry gone = *at;
+                out.entries.erase(at);
+                if (!leave(gone))
+                    return std::nullopt;
+            }
             continue;
         }
         sh::MountEntry kept = e;
         if (kept.fstype != "overlay")
             kept.super_options.clear();
-        if (at != out.end())
+        if (at != out.entries.end()) {
+            if ((e.fstype == "autofs" || !network(e)) && !leave(*at))
+                return std::nullopt;
             *at = std::move(kept);
-        else if (out.size() >= max_kept)
+        } else if (full()) {
             return std::nullopt;
-        else
-            out.push_back(std::move(kept));
+        } else {
+            out.entries.push_back(std::move(kept));
+        }
     }
     return out;
 }
@@ -186,9 +216,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                 require(listed_uncut.has_value() == (want.has_value() && !whole.entries.empty()));
                 if (listed_uncut) {
                     require(listed_uncut->malformed == whole.malformed);
-                    require(listed_uncut->entries.size() == want->size());
-                    for (std::size_t k = 0; k < want->size(); ++k)
-                        require(same_entry(listed_uncut->entries[k], (*want)[k]));
+                    require(listed_uncut->covered_network == want->covered);
+                    require(listed_uncut->entries.size() == want->entries.size());
+                    for (std::size_t k = 0; k < want->entries.size(); ++k)
+                        require(same_entry(listed_uncut->entries[k], want->entries[k]));
                 }
             }
             if (size <= sh::fs_walk::kMaxOverlayOptionBytes) {
@@ -197,11 +228,12 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
                     sh::fs_walk::keep_mounts(kept, a, keep, bound) && sh::fs_walk::keep_mounts(kept, b, keep, bound);
                 require(ok == want.has_value());
                 if (ok) {
-                    require(kept.table.malformed == whole.malformed && kept.table.entries.size() == want->size());
-                    require(kept.at.size() == want->size());
-                    for (std::size_t k = 0; k < want->size(); ++k) {
-                        require(same_entry(kept.table.entries[k], (*want)[k]));
-                        const auto it = kept.at.find((*want)[k].mount_point);
+                    require(kept.table.malformed == whole.malformed && kept.table.entries.size() == want->entries.size());
+                    require(kept.table.covered_network == want->covered);
+                    require(kept.at.size() == want->entries.size());
+                    for (std::size_t k = 0; k < want->entries.size(); ++k) {
+                        require(same_entry(kept.table.entries[k], want->entries[k]));
+                        const auto it = kept.at.find(want->entries[k].mount_point);
                         require(it != kept.at.end() && it->second == k);
                     }
                 }
