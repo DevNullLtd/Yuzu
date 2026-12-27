@@ -2711,7 +2711,7 @@ groups:
             {{ $labels.guard }} check and answered 503 with Retry-After
             instead of acting. guard=bearer is the SCIM token check (the
             request could not be authenticated, so no SCIM verb was served),
-            guard=resource is a User or Group lookup, guard=provenance and
+            guard=resource is a User or Group lookup (or the externalId holder read of a POST), guard=provenance and
             guard=role are the deprovision and revive guards (the role guard
             includes the role re-check of a POST that revives a removed
             account, the account-state read of a POST's elevated-tombstone
@@ -2725,6 +2725,7 @@ groups:
             /readyz, the yuzu_pg_* pool and connect alerts, and the server
             ERROR log lines "ScimRoutes: bearer validation", "ScimRoutes: user
             lookup", "ScimRoutes: group lookup", "ScimRoutes: provenance check" (and "provenance check (create)"),
+            "ScimRoutes: externalId check (create)" (and "externalId check (create, revive)"),
             "ScimRoutes: deprovision role check", "ScimRoutes: revive role
             check", "ScimRoutes: elevated-tombstone refusal" and "ScimRoutes:
             externalId refusal"; then confirm in the IdP's provisioning log that the retries
