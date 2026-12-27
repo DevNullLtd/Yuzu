@@ -346,6 +346,12 @@
     },
     {
       "completeness": "PARTIAL",
+      "provenance": "`wifi:iwlist_output_truncated`",
+      "status": "`CONSTRAINED`",
+      "when": "Linux `list_networks`: an `iwlist scan` exited zero after its output passed the runner's byte cap; the rows read are kept, with a row saying the output was cut short"
+    },
+    {
+      "completeness": "PARTIAL",
       "provenance": "`wifi:no_wireless_tools`",
       "status": "`UNAVAILABLE`",
       "when": "Linux `list_networks`: neither nmcli nor `iw` answered and no runner-level failure was already forwarded"
@@ -377,7 +383,7 @@
     {
       "completeness": "PARTIAL",
       "provenance": "`wifi:wlan:<cause>`",
-      "status": "`CONSTRAINED` / `UNAVAILABLE`",
+      "status": "`CONSTRAINED`",
       "when": "Windows, both actions: the bounded agent-core read did not complete (timed out, busy, abandoned or rejected)"
     },
     {
