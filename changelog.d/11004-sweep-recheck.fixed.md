@@ -1,0 +1,1 @@
+- **The result-set cleanup and the stale concurrency-claim release re-test a row before they change it (#11004).** A result set whose pin or use takes effect before the cleanup deletes it is kept with its members. A concurrency claim whose renewal or release takes effect before the stale-claim pass releases it keeps the result of that renewal or release.

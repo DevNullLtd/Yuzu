@@ -452,8 +452,8 @@ struct PosixFsOptions {
     // Mount spellings no hop, listed entry or match may name, compared in the judged spelling (NFC and case folded on
     // macOS), on top of the `network_mounts`, which are compared in their collapsed spelling.
     std::vector<std::string> folded_mounts;
-    // Entries of `network_mounts` (file_search::Unit::respelled) a listing names as a gap instead of as the mount, in
-    // the same collapsed spelling.
+    // Mount spellings (file_search::Unit::respelled) the walk's hop and entry tests refuse whether or not
+    // `network_mounts` names them, and which a listing names as a gap instead of as the mount.
     std::vector<std::string> respelled;
 };
 
@@ -592,8 +592,10 @@ public:
             mounts_.insert(posix_detail::kept_spelling(m));
         for (const auto& m : opts_.folded_mounts)
             folded_.insert(posix_detail::judged_spelling(posix_detail::kept_spelling(m)));
-        for (const auto& m : opts_.respelled)
+        for (const auto& m : opts_.respelled) {
             respelled_.insert(posix_detail::kept_spelling(m));
+            mounts_.insert(posix_detail::kept_spelling(m));
+        }
     }
 
     // Opens `path` (absolute) one component at a time from "/". Never a path-string open below "/".
@@ -1125,10 +1127,10 @@ private:
     // kMaxPositionDepth + 1 in all (a Position names at most kMaxPositionDepth directories).
     static constexpr std::size_t kMaxHeld = yuzu::shared::file_search::kMaxPositionDepth;
 
-    std::unordered_set<std::string> mounts_; // the network mounts, collapsed (kept_spelling): the hop and entry tests of the walk
-    std::vector<std::string> judged_;        // the same, in the spelling open_checked judges a path in
+    std::unordered_set<std::string> mounts_; // network_mounts and options.respelled, collapsed (kept_spelling): the hop and entry tests
+    std::vector<std::string> judged_;        // network_mounts alone, in the spelling open_checked judges a path in
     std::unordered_set<std::string> folded_; // options.folded_mounts, judged: the hop and entry tests of the walk
-    std::unordered_set<std::string> respelled_; // options.respelled: listed as a gap, never entered (in mounts_)
+    std::unordered_set<std::string> respelled_; // options.respelled: listed as a gap, never entered (also in mounts_)
     AccessLog log_;
     PosixFsOptions opts_;
     mutable std::vector<Held> stack_;
@@ -1160,7 +1162,8 @@ private:
 /// `network` is the unit's network spellings (file_search::Unit::network): refused at every hop and entry in the
 /// judged spelling, so a share is not reached by a path that spells it in another case or normalisation.
 ///
-/// `respelled` is the unit's Unit::respelled, each also in `prune`: never entered, and named in the listing as a gap.
+/// `respelled` is the unit's Unit::respelled: never entered, whether or not `prune` names it, and named in the listing
+/// as a gap.
 ///
 /// The descriptor stack is on: sibling and child directories open only the components the previous one
 /// did not already hold, at most file_search::kMaxPositionDepth + 1 descriptors in all. Not thread-safe:

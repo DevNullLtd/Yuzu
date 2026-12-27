@@ -45856,6 +45856,9 @@ static std::map<std::string, nlohmann::json> gated_minimal_instances() {
         {"rotate_api_token", nlohmann::json::parse(R"({"token_id":"t1"})")},
         {"confirm_api_token_rotation", nlohmann::json::parse(R"({"token_id":"t1","secret":"s"})")},
         {"push_guardian_rules", nlohmann::json::parse(R"({})")},
+        {"create_guardian_baseline", nlohmann::json::parse(R"({"name":"n"})")},
+        {"update_guardian_baseline",
+         nlohmann::json::parse(R"({"baseline_id":"0123456789ab","name":"n"})")},
         {"create_guardian_rule", nlohmann::json::parse(R"({"rule_id":"r1","name":"n"})")},
         {"update_guardian_rule", nlohmann::json::parse(R"({"rule_id":"r1"})")},
         {"set_dex_score_policy", nlohmann::json::parse(R"({"document":{},"if_match":"default"})")},
@@ -45889,6 +45892,13 @@ static std::map<std::string, nlohmann::json> gated_minimal_instances() {
         {"resolve_outbound_request",
          nlohmann::json::parse(
              R"({"id":"0b0c4f60-1111-4222-8333-000000000001","action":"abandon","expected_attempt_no":1})")},
+        // PR 2.4: replay_outbound_request and preview_outbound_request are OutboundRequest:Write,
+        // gated the same way (the preview is read-only but is not on kApprovalExemptTools).
+        {"replay_outbound_request",
+         nlohmann::json::parse(
+             R"({"id":"0b0c4f60-1111-4222-8333-000000000001","expected_attempt_no":1,"preview_token":"0123456789abcdef0123456789abcdef"})")},
+        {"preview_outbound_request",
+         nlohmann::json::parse(R"({"id":"0b0c4f60-1111-4222-8333-000000000001"})")},
     };
 }
 
@@ -57989,6 +57999,7 @@ namespace {
 struct SyncToolRig {
     int dispatches = 0;
     std::vector<std::string> dispatched;
+    std::string dispatched_source;
     std::int64_t wall = 1'700'000'000;
 
     std::shared_ptr<yuzu::server::software_sync::Runner> runner() {
@@ -58002,9 +58013,10 @@ struct SyncToolRig {
             return r;
         };
         e.dispatch = [this](const yuzu::server::auth::Session&, const std::vector<std::string>& ids,
-                            std::int64_t, const std::string&, const ss::RunTargets&) {
+                            std::int64_t, const std::string&, const ss::RunTargets& run) {
             ++dispatches;
             dispatched = ids;
+            dispatched_source = run.source;
             return ss::DispatchResult{ids.size(), "__sync__-mcp-test"};
         };
         e.caller_unfiltered = [](const yuzu::server::auth::Session&) { return true; };
@@ -58102,6 +58114,34 @@ TEST_CASE("MCP sync_hardware_software: a group or the fleet without confirm is i
     auto device = ts.call(std::string(kSyncCall) + R"({"scope":"host-01"}}})");
     REQUIRE(device);
     CHECK(nlohmann::json::parse(device->body).contains("result"));
+}
+
+TEST_CASE("MCP sync_hardware_software: source protection runs for one device and is refused for a fan-out",
+          "[mcp][integration][sync_fanout]") {
+    SyncToolRig rig;
+    McpTestServer ts;
+    ts.software_sync_runner_for_test = rig.runner();
+    ts.start("");
+
+    auto one = ts.call(std::string(kSyncCall) + R"({"scope":"d0","source":"protection"}}})");
+    REQUIRE(one);
+    auto body = nlohmann::json::parse(one->body);
+    REQUIRE(body.contains("result"));
+    CHECK(nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>())["source"] ==
+          "protection");
+    CHECK(rig.dispatches == 1);
+    CHECK(rig.dispatched_source == "protection");
+
+    for (const char* args : {R"({"scope":"__all__","confirm":true,"source":"protection"}}})",
+                             R"({"scope":"group:g","confirm":true,"source":"protection"}}})"}) {
+        INFO(args);
+        auto res = ts.call(std::string(kSyncCall) + args);
+        REQUIRE(res);
+        auto refused = nlohmann::json::parse(res->body);
+        REQUIRE(refused.contains("error"));
+        CHECK(refused["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(rig.dispatches == 1);
+    }
 }
 
 TEST_CASE("MCP sync_hardware_software: refuses a service-scoped token, bad arguments and an unwired runner",
@@ -60837,9 +60877,12 @@ TEST_CASE("MCP cancel_execution: the exempt list is closed, in the metric seedin
     CHECK_FALSE(tool_exempt_from_approval("record_execution_rerun"));
     CHECK_FALSE(tool_exempt_from_approval("execute_instruction"));
     // The other two names are the file search job create and cancel (owner ruling 2026-12-11);
-    // the closed list is exactly these three.
+    // the closed list is exactly these three. The outbound request preview and replay are not on
+    // it: both need an approval ticket at the supervised tier.
     CHECK(tool_exempt_from_approval("create_file_search_job"));
     CHECK(tool_exempt_from_approval("cancel_file_search_job"));
+    CHECK_FALSE(tool_exempt_from_approval("preview_outbound_request"));
+    CHECK_FALSE(tool_exempt_from_approval("replay_outbound_request"));
     CHECK(kApprovalExemptTools.size() == 3);
     // The pair itself is still approval-gated for every other tool; only the named tool is exempt.
     CHECK(requires_approval("supervised", "Execution", "Execute"));

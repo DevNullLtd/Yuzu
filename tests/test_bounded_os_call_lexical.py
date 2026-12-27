@@ -40,12 +40,15 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       timeout of their own, so a plugin reaches them through the bounded agent-core function and a second caller
       is added to ALLOWED here, on purpose, in the change that adds it;
   (i) no spelling of `hash_file_handle_bounded` (agents/core/include/yuzu/agent/win_file_hash.hpp), of
-      `hash_held_file_on_worker` (agents/core/src/win_held_file.hpp) or of `hash_open_descriptor`
+      `hash_held_file_on_worker` (agents/core/src/win_held_file.hpp), of `hash_open_descriptor` or of
+      `new_descriptor_hash_action_token` (the token a caller scopes that hash's digest cache with)
       (agents/core/include/yuzu/agent/open_descriptor_hash.hpp) in a plugin: the first hashes a handle the caller
       already holds, bounded and cancellable, and no plugin names it (agent core's walk_read.cpp calls it); the
       second is the body the descriptor hash shares with it and only agent core calls it; the third hashes the
-      file behind a descriptor of another process and no plugin names it yet; so ALLOWED holds no entry for any
-      of them; a plugin that first does adds its file here, on purpose, in the change that adds the consumer;
+      file behind a descriptor of another process and the fourth gives one action its digest cache's token; the
+      first two have no entry in ALLOWED, and the last two have one, the processes plugin's `open_files` action
+      (processes/src/processes_plugin.cpp); a plugin that first names one adds its file here, on purpose, in the
+      change that adds the consumer;
   (j) over agent-core's own win_file_hash.hpp, win_file_hash.cpp and win_held_file.hpp (not plugins): the
       unit enables no privilege (no FILE_FLAG_BACKUP_SEMANTICS, AdjustTokenPrivileges, SeBackupPrivilege or its
       relatives), moves no file pointer (no SetFilePointer(Ex): reads are positioned), spells no
@@ -95,8 +98,9 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       DUPLICATE_SAME_ACCESS);
   (m) no spelling of `read_volume_names` (agents/core/include/yuzu/agent/win_volumes.hpp) in a plugin except
       files/src/file_search_win.cpp (the listing of every Windows volume for the all-volumes root) and
-      certificates/src/certificates_scan_win.cpp (the volume behind each drive letter, for the walk's units), which a
-      plugin reaches only through the bounded agent-core function;
+      certificates/src/certificates_scan_win.cpp (the volume behind each drive letter, for the walk's units) and
+      processes/src/processes_plugin.cpp (the NT device name behind each drive letter, for the paths of `open_files`),
+      which a plugin reaches only through the bounded agent-core function;
   (n) no spelling of `read_macos_firmlinks` (agents/core/include/yuzu/agent/macos_firmlinks_read.hpp) in a plugin
       except files/src/file_search_posix.cpp, the one caller: the verified macOS firmlink list that lets the
       search of the root or of every volume search the Data volume once, which a plugin reaches only through the
@@ -183,10 +187,15 @@ ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("certificates/src/protocols_reader.cpp", "read_file_content_chunk"),
            # the one consumer of the bounded firmware variable read (ADR-3010 D5: the Secure Boot and MOK sources of `discover` on Linux)
            ("certificates/src/certificates_discover_linux.cpp", "read_efi_variable"),
-           # the two consumers of the bounded Windows volume-names listing: the all-volumes root of file_search, and the
-           # Windows facts of the certificates walk (the volume behind each drive letter)
+           # the three consumers of the bounded Windows volume-names listing: the all-volumes root of file_search, the
+           # Windows facts of the certificates walk (the volume behind each drive letter), and the drive-letter paths
+           # of the processes plugin's `open_files` action
            ("files/src/file_search_win.cpp", "read_volume_names"),
            ("certificates/src/certificates_scan_win.cpp", "read_volume_names"),
+           ("processes/src/processes_plugin.cpp", "read_volume_names"),
+           # the one consumer of the descriptor hash and of its digest-cache token: the processes plugin's `open_files`
+           ("processes/src/processes_plugin.cpp", "hash_open_descriptor"),
+           ("processes/src/processes_plugin.cpp", "new_descriptor_hash_action_token"),
            # the one consumer of the bounded macOS firmlink read (the all-volumes and root `/` searches on macOS)
            ("files/src/file_search_posix.cpp", "read_macos_firmlinks"),
            # the digest a search takes of a matched file, one bounded chunk per call, once in each OS shell
@@ -321,7 +330,8 @@ WRITE_ACTIONS = "files/src/files_actions.cpp"
 DIRECT_WRITE = re.compile(
     r"\b(ofstream|write_file_atomic\w*|(?:fs|std::filesystem)::(?:rename|remove\w*|create_director\w*|copy\w*))")
 ONE_CALLER_READ = re.compile(r"\b(read_efi_variable|read_volume_names|read_macos_firmlinks)\b")
-HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded|hash_held_file_on_worker|hash_open_descriptor)\b")
+HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded|hash_held_file_on_worker|hash_open_descriptor|"
+                         r"new_descriptor_hash_action_token)\b")
 # (o): a shared atomic made in a plugin's own text. Only the Imprint plugin hands such a flag to an agent-core worker.
 PLUGIN_FLAG_DIRS = ("imprint/",)
 SHARED_FLAG = re.compile(r"\b(?:make_shared|allocate_shared)\s*<\s*(?:const\s+)?(?:std::)?atomic\b"
@@ -888,6 +898,7 @@ class BoundedOsCall(unittest.TestCase):
     def test_selftest_planted_violations_are_caught(self):
         new = "shares/src/planted.cpp"
         processes = "processes/src/processes_plugin.cpp"
+        other_processes = "processes/src/processes_open_files_answer.hpp"
         power = "power_health/src/power_health_plugin.cpp"
         wrapper = "installed_apps/src/installed_apps_pkgdb_read.hpp"
         for name, line, needle in (
@@ -941,7 +952,10 @@ class BoundedOsCall(unittest.TestCase):
             (new, "auto r = yuzu::agent::win::detail::hash_file_handle_with_cache_for_test(s, o, 1, d, c, k);",
              "seam for test binaries"),
             (new, "auto r = yuzu::agent::hash_open_descriptor(q, d);", "names hash_open_descriptor"),
-            (processes, "auto r = hash_open_descriptor(q, d);", "names hash_open_descriptor"),
+            (other_processes, "auto r = hash_open_descriptor(q, d);", "names hash_open_descriptor"),
+            (other_processes, "auto t = yuzu::agent::new_descriptor_hash_action_token();",
+             "names new_descriptor_hash_action_token"),
+            (other_processes, "auto r = yuzu::agent::win::read_volume_names(d);", "names read_volume_names"),
             ("imprint/src/imprint_plugin.cpp", "auto r = yuzu::agent::hash_open_descriptor(q, d);",
              "names hash_open_descriptor"),
             (new, "auto r = yuzu::agent::hash_open_descriptor_for_test(s, b, q, d);", "seam for test binaries"),
@@ -1091,20 +1105,22 @@ class BoundedOsCall(unittest.TestCase):
             with self.subTest(file=other):
                 self.assert_flagged(other, "names read_efi_variable", edits=self.append(other, line))
 
-    def test_selftest_the_volume_names_read_has_two_allowed_callers(self):
+    def test_selftest_the_volume_names_read_has_three_allowed_callers(self):
         win = "files/src/file_search_win.cpp"
         facts = "certificates/src/certificates_scan_win.cpp"
-        for allowed in (win, facts):
+        open_files = "processes/src/processes_plugin.cpp"
+        for allowed in (win, facts, open_files):
             self.assertIn(allowed, self.srcs)  # else the allowance below is vacuous
         line = "auto r = yuzu::agent::win::read_volume_names(d);"
         self.assertEqual(self.run_gate(edits=self.append(win, line)), [])
         self.assertEqual(self.run_gate(edits=self.append(facts, line)), [])
+        self.assertEqual(self.run_gate(edits=self.append(open_files, line)), [])
         # the same line anywhere else in the plugin tree is the planted extra caller
         for other in ("files/src/file_search_posix.cpp", "disk_actions/src/disk_actions_win.cpp",
                       "certificates/src/certificates_walk_win.cpp"):
             with self.subTest(file=other):
                 self.assert_flagged(other, "names read_volume_names", edits=self.append(other, line))
-        for allowed in (win, facts):
+        for allowed in (win, facts, open_files):
             with self.subTest(file=allowed):
                 self.assert_flagged(allowed, "seam for test binaries",
                                     edits=self.append(allowed, "auto r = yuzu::agent::win::read_volume_names_for_test(d, l, f);"))

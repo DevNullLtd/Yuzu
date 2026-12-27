@@ -51,6 +51,7 @@
 #include "openapi_spec_access.hpp"      // openapi_spec_json() (discover_routes tool)
 #include "outbound_url_policy.hpp"       // url_audit_detail: audit rows never carry a destination URL in full
 #include "outbound_submit_ticket.hpp" // submit_outbound_request: the approval gate's own checks and ticket subject
+#include "guardian_baseline_ops.hpp" // baseline_id_is_wellformed: the one 12-hex check
 #include "guardian_order_json.hpp"       // UP-14: the shared JSON of a device's ordering block (REST twin)
 #include "guardian_rule_body_shape.hpp" // SG-5: the one rule type table and value sets
 #include "guardian_rule_spec.hpp"        // #2146 Batch B1: derive_rule_spec / dangerous_enforce_in_spec (create/update)
@@ -1013,7 +1014,8 @@ static const ToolDef kTools[] = {
      "For the typed installed-software inventory (name/version/publisher per device, "
      "fleet-queryable), use query_installed_software instead. The typed daily-sync sources "
      "(installed_software, app_perf, device_ci, software_licensing, app_usage, "
-     "certificate_inventory) are never returned here; use their typed tools. Paging is by cursor: "
+     "certificate_inventory, protection) are never returned here; use their typed tools where "
+     "they exist. Paging is by cursor: "
      "`limit` is 1..1000 (default 100), above 1000 is clamped to 1000, below 1 or not an integer "
      "is an error; pass the previous page's `next_cursor` back unchanged as `cursor` until it is "
      "null (a cursor is valid only with the same `agent_id`, `plugin`, `since` and `until`, "
@@ -2239,7 +2241,7 @@ static const ToolDef kTools[] = {
      "service-scoped API token are refused. A degraded store is an internal error with "
      "retry_after_ms, never not-found or a partial detail; the same retryable error is also "
      "answered when the Baseline is edited or re-deployed while the detail is being read (the "
-     "check compares updated_at and deployed_at at one-second resolution); an unknown baseline_id is an "
+     "check compares updated_at, which moves forward on every write, and deployed_at); an unknown baseline_id is an "
      "invalid-params error (not found). Mirrors GET "
      "/api/v1/guaranteed-state/baselines/{baseline_id}.",
      R"({"type":"object","properties":{"baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$","minLength":12,"maxLength":12}},"required":["baseline_id"],"additionalProperties":false})",
@@ -4653,7 +4655,7 @@ static const ToolDef kTools[] = {
     // lockout lifecycle; this is the first. New "Account lockout" family in
     // mcp_orientation.cpp.
     {"unlock_account",
-     "Clear a local account's failed-login lockout counter AND its second-factor (MFA) failure lock (SOC 2 CC6.3 operability path — the "
+     "Clear a local account's failed-login lockouts (the account's and every source address's) AND its second-factor (MFA) failure lock (SOC 2 CC6.3 operability path — the "
      "lockout also auto-expires on its own after the lockout window). Self-target is permitted: "
      "clearing your own lockout is recoverable. Requires the Postgres auth store (AuthDB) — "
      "answers 'lockout subsystem unavailable' if it is not wired, same as the REST route. "
@@ -5642,7 +5644,8 @@ static const ToolDef kTools[] = {
      "last_synced_before keeps only devices whose "
      "last accepted report is older than that epoch second (skipped_fresh counts the rest); a "
      "failed freshness read refuses the run, it never treats everything as stale. Devices you may "
-     "not see are dropped, never reported. Service-scoped API tokens are denied. execution_id is "
+     "not see are dropped, never reported. source is installed_software (the default) or, for one "
+     "agent id only and without last_synced_before, protection. Service-scoped API tokens are denied. execution_id is "
      "the run's tracker row for get_software_sync_status (null when the run could not be "
      "tracked). Every accepted request is audited before anything is sent (inventory.sync.request; "
      "a whole-fleet run under software_estate.sync.fleet_wide). Mirrors POST /api/v1/hardware/sync. "
@@ -5652,7 +5655,7 @@ static const ToolDef kTools[] = {
      R"j("scope_expression":{"type":"string","minLength":1,"maxLength":1024,"description":"A scope DSL expression (alternative to scope)"},)j"
      R"j("confirm":{"type":"boolean","description":"Required true for a whole group or the whole fleet"},)j"
      R"j("last_synced_before":{"type":"integer","minimum":0,"description":"Only devices whose last accepted report is older than this epoch second"},)j"
-     R"j("source":{"type":"string","enum":["installed_software"],"default":"installed_software"})j"
+     R"j("source":{"type":"string","enum":["installed_software","protection"],"default":"installed_software","description":"protection is for one agent id only, with no last_synced_before"})j"
      R"j(}})j",
      R"j({"type":"object","properties":{)j"
      R"j("requested":{"type":"integer"},"agents_reached":{"type":"integer"},"skipped_offline":{"type":"integer"},"skipped_version":{"type":"integer"},"skipped_fresh":{"type":"integer"},)j"
@@ -8291,7 +8294,8 @@ std::span<const ToolRecord> registered_tool_records() {
         std::vector<ToolRecord> all;
         for (const auto span : {discovery_tool_records(), hardware_tool_records(),
                                 containment_tool_records(), crypto_tool_records(),
-                                dex_tool_records(), outbound_tool_records()})
+                                dex_tool_records(), outbound_tool_records(),
+                                guardian_baseline_tool_records()})
             all.insert(all.end(), span.begin(), span.end());
         return all;
     }();
@@ -10439,10 +10443,10 @@ McpServer::HandlerFn McpServer::build_handler(
             // rows. They go through the session-bound writer (`ToolDeps::audit_as_session_fn`,
             // the one REST binds its session-bound rows to) with the session this call resolved
             // at the top of the handler and the role taken from it ONCE, here, so every row of
-            // one call carries the same principal and role. server.cpp binds the writer only
-            // where the runtime-config store is open (the DEX score policy tools' deps, whose
-            // tripwire pins that wiring); with none wired (that deployment, tests) they use
-            // mg_audit, whose row re-resolves the session. Any exception from the writer is
+            // one call carries the same principal and role. server.cpp binds the writer
+            // unconditionally (the DEX score policy tools and the Guardian Baseline write tools
+            // share it; the score policy tripwire pins that wiring); with none wired (tests) they
+            // use mg_audit, whose row re-resolves the session. Any exception from the writer is
             // caught like mg_audit's.
             auto mg_audit_bound = [&, role = auth::role_to_string(auth::effective_role(*session))](
                                       const char* action, const char* result_status,
@@ -11785,12 +11789,15 @@ McpServer::HandlerFn McpServer::build_handler(
                     // only, never a value or the key), which binds the payload digest, the caller
                     // key and the lifetime; the mint and the recall both reach this line, so both
                     // compute the same string.
-                    // cancel_outbound_request and resolve_outbound_request (PR 1.9): RBAC before
-                    // any ticket is minted, the same order, so a token without
+                    // cancel_outbound_request, resolve_outbound_request,
+                    // replay_outbound_request and preview_outbound_request (PR 1.9, PR 2.4): RBAC
+                    // before any ticket is minted, the same order, so a token without
                     // OutboundRequest:Write creates no approval row for an approver to see. The
                     // handler repeats the check after the ticket is consumed.
                     if (tool_name == "cancel_outbound_request" ||
-                        tool_name == "resolve_outbound_request") {
+                        tool_name == "resolve_outbound_request" ||
+                        tool_name == "replay_outbound_request" ||
+                        tool_name == "preview_outbound_request") {
                         if (!perm_fn(req, res, "OutboundRequest", "Write"))
                             return;
                         // The ticket's subject is the dedicated text of
@@ -12634,19 +12641,23 @@ McpServer::HandlerFn McpServer::build_handler(
 
                     // What a minted ticket tells the caller. submit_outbound_request names its
                     // approvers (a second administrator with MFA, holding OutboundRequest:Execute).
-                    // cancel_outbound_request and resolve_outbound_request (PR 1.9) name theirs too:
-                    // the approval covers this one action on this request, with these arguments.
+                    // cancel_outbound_request, resolve_outbound_request,
+                    // replay_outbound_request and preview_outbound_request name theirs too: the
+                    // approval covers this one action on this request, with these arguments.
                     const std::string mint_remediation =
                         tool_name == "submit_outbound_request"
                             ? std::string{yuzu::server::outbound::kApproverRemediation}
                         : (tool_name == "cancel_outbound_request" ||
-                           tool_name == "resolve_outbound_request")
+                           tool_name == "resolve_outbound_request" ||
+                           tool_name == "replay_outbound_request" ||
+                           tool_name == "preview_outbound_request")
                             ? std::string{
                                   "a second administrator must approve this approval_id (see "
                                   "status_url), with MFA; the person who made the call cannot "
                                   "approve it. Then call again with the SAME arguments plus "
                                   "approval_id. The approval covers this one action on this "
-                                  "request; a call without approval_id mints a new approval"}
+                                  "request; a call without approval_id returns the pending ticket "
+                                  "for the same arguments, or mints a new one"}
                             : std::string{
                                   "an admin must approve this approval_id (see status_url), then "
                                   "re-call this tool with the approval_id argument to execute"};
@@ -22350,11 +22361,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 const std::string baseline_id = param_str(args, "baseline_id");
                 // A Baseline id is 12 lowercase hex characters (server-generated). Checked before
-                // anything is audited, so an attacker-shaped id never reaches an audit row.
-                const bool id_ok = baseline_id.size() == 12 &&
-                                   std::all_of(baseline_id.begin(), baseline_id.end(), [](char c) {
-                                       return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-                                   });
+                // anything is audited, so a caller-supplied id never reaches an audit row.
+                const bool id_ok = guardian::baseline_id_is_wellformed(baseline_id);
                 // Defence in depth, same posture as REST GET
                 // /guaranteed-state/baselines/{baseline_id}. Unreachable while this tool's
                 // service-scope class stays `denied`: the generic default-deny gate refuses a
@@ -25301,7 +25309,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // top of the handler (the role taken from it once), so a credential revoked
                 // mid-call still leaves rows that name the principal who made the request; the
                 // re-resolving `audit_fn` would stamp a blank one. With no session writer wired
-                // (a deployment without the runtime-config store, tests) the rows fall back to it.
+                // (tests) the rows fall back to it.
                 const auto domain_row = [&, role = auth::role_to_string(auth::effective_role(*session))](
                                             const char* result, const std::string& why) -> bool {
                     const std::string row_detail = why + " cid=" + cid;
@@ -26200,9 +26208,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 // The domain row of the call's own verb, target the device, written AS the session
                 // this call resolved at the top of the handler (so a credential revoked mid-call still
                 // leaves rows that name the principal who made the request). `why` is a closed token
-                // (or a closed token plus one), never caller text. With no session writer wired (a
-                // deployment without the runtime-config store, tests) the rows fall back to
-                // `audit_fn`.
+                // (or a closed token plus one), never caller text. With no session writer wired
+                // (tests) the rows fall back to `audit_fn`.
                 const std::string verb(spec.audit_verb);
                 const auto domain_row = [&, role = auth::role_to_string(auth::effective_role(*session))](
                                             const char* result, const std::string& why) -> bool {
