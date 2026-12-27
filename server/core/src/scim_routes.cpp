@@ -191,13 +191,15 @@ void bump_provenance_denied(auth::AuthManager* auth_mgr) {
 /// #6836 / #6835: bumped wherever a store read FAILED (a store fault, not a refusal) and the
 /// request was answered with a retryable 503 (for the revive arm: after the guarded undo): the
 /// provenance read of `provenance_ok`, the role read of `deprovision_role_ok` and of a POST
-/// revive (#6836), the SCIM token check `require_bearer` (guard "bearer") and the User / Group
-/// lookups (guard "resource", #6835). `guard` is one of `kScimGuardStoreUnavailableGuards`
-/// (scim_routes.hpp; server.cpp pre-seeds exactly that set to 0 at boot); it carries no username
-/// or scim_id. This is the signal `YuzuScimGuardStoreUnavailable` keys on: unlike an audit row
-/// (written to the same store that is failing) it survives an outage, and it is deliberately NOT
-/// `yuzu_scim_provenance_denied_total` or `yuzu_scim_auth_failures_total`, which mean "SCIM tried
-/// to touch an account it does not own" and "a token was compared and rejected".
+/// revive (#6836) and the account-state read of the POST pre-checks
+/// (`answer_account_state_unreadable`: the elevated-tombstone and externalId refusals), the SCIM
+/// token check `require_bearer` (guard "bearer") and the User / Group lookups (guard "resource",
+/// #6835). `guard` is one of `kScimGuardStoreUnavailableGuards` (scim_routes.hpp; server.cpp
+/// pre-seeds exactly that set to 0 at boot); it carries no username or scim_id. This is the signal
+/// `YuzuScimGuardStoreUnavailable` keys on: unlike an audit row (written to the same store that is
+/// failing) it survives an outage, and it is deliberately NOT `yuzu_scim_provenance_denied_total`
+/// or `yuzu_scim_auth_failures_total`, which mean "SCIM tried to touch an account it does not own"
+/// and "a token was compared and rejected".
 void bump_guard_store_unavailable(auth::AuthManager* auth_mgr, std::string_view guard) {
     if (!auth_mgr)
         return;
@@ -2304,6 +2306,27 @@ bool revoke_before_reactivation(const std::optional<std::vector<std::string>>& p
     return true;
 }
 
+/// The retryable answer of a POST /Users pre-check that could not read whether an account is
+/// active (`AuthManager::account_is_active` returned nullopt): 503 with `Retry-After: 2`, one
+/// `guard="role"` count, a `store_unavailable: account state check` failure row and an ERROR line
+/// naming the arm. Nothing is swept, undone or revoked and no denial is written, so the IdP
+/// retries and the retry meets the account state it could not read. A final-looking 404 or 409
+/// would end the retries while a credential minted in the undo window is still live. `where`
+/// names the arm in the log line only.
+void answer_account_state_unreadable(auth::AuthManager* auth_mgr, AuditStore* audit_store,
+                                     const httplib::Request& req, httplib::Response& res,
+                                     const std::string& username, std::string_view where) {
+    spdlog::error("ScimRoutes: {} - auth store unavailable reading whether '{}' is active; "
+                  "answering 503, nothing swept or undone",
+                  where, ::yuzu::log_token(username));
+    bump_guard_store_unavailable(auth_mgr, kScimGuardRole);
+    send_scim_unavailable(res, "temporarily unable to provision (account state unavailable); "
+                               "retry");
+    audit(auth_mgr, audit_store, req, "scim.user.provisioned", "failure", username,
+          "store_unavailable: account state check");
+    record_request(auth_mgr, "create", 503);
+}
+
 /// The second credential sweep for an UNMAPPED account (ADR-2001 §3; the counterpart of
 /// `post_removal_sweep_or_respond`, which needs a mapping this account lacks). A session cached on
 /// another replica can mint a human API token after the first revoke, and such a token
@@ -2431,7 +2454,6 @@ bool reactivate(ScimStore* scim_store, ApiTokenStore* token_store, auth::AuthMan
     return true;
 }
 
-
 /// Serialises the POST /Users create handler per userName, on this process and across every
 /// replica that shares the database.
 ///
@@ -2454,8 +2476,8 @@ bool reactivate(ScimStore* scim_store, ApiTokenStore* token_store, auth::AuthMan
 ///
 /// BOUND: both tiers and the wait for a turn slot share ONE deadline, `kWait` from construction
 /// (the turn is handed the remainder, not a fresh `kWait`). It bounds acquisition only: a statement
-/// or connect already in flight can run past it by the pool's own timeouts. A holder parked behind a
-/// slow store (or an IdP retry storm for one userName) would otherwise pin one httplib worker per
+/// or connect already in flight can run past it by the pool's own timeouts. A holder parked behind
+/// a slow store (or an IdP retry storm for one userName) would otherwise pin one httplib worker per
 /// queued request with no limit, and the pool is shared with REST and SSE; a request that cannot
 /// take its turn in time is answered 503 with nothing changed (`result()` is not `Acquired`). A
 /// fixed stripe array bounds memory; two userNames that share a stripe wait for each other, so the
@@ -2751,19 +2773,14 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             // fails (500, plus its own `partial` row) still leaves the refusal on record.
             const auto active = auth_mgr->account_is_active(input.user_name);
             if (!active.has_value()) {
-                bump_guard_store_unavailable(auth_mgr, kScimGuardRole);
-                send_scim_unavailable(res, "temporarily unable to provision (account state "
-                                           "unavailable); retry");
-                audit(auth_mgr, audit_store, req, "scim.user.provisioned", "failure",
-                      input.user_name, "store_unavailable: account state check");
-                record_request(auth_mgr, "create", 503);
+                answer_account_state_unreadable(auth_mgr, audit_store, req, res, input.user_name,
+                                                "elevated-tombstone refusal");
                 return;
             }
             std::string sweep_detail;
-            const bool swept = *active ||
-                               sweep_unmapped_account_credentials(scim_store, token_store, auth_mgr,
-                                                                  audit_store, req, res,
-                                                                  input.user_name, sweep_detail);
+            const bool swept = *active || sweep_unmapped_account_credentials(
+                                              scim_store, token_store, auth_mgr, audit_store, req,
+                                              res, input.user_name, sweep_detail);
             audit(auth_mgr, audit_store, req, "scim.user.provenance_denied", "denied",
                   input.user_name,
                   "tombstone role is not 'user' for username=" + input.user_name +
@@ -2830,7 +2847,9 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     // deprovisioned through SCIM while this 409 keeps answering. Run the guarded
                     // undo the collision branch below runs, so the 409 leaves the account down.
                     // An account that is already inactive (the ordinary tombstone) is left alone,
-                    // and an unreadable state skips the undo and answers the 409.
+                    // and an unreadable state answers a retryable 503 and undoes and sweeps
+                    // nothing (a 409 would end the IdP's retries while the account is still
+                    // active, or a credential minted in the undo window is still live).
                     //
                     // Order: re-read the mapping, revoke credentials, then undo. The revoke
                     // keeps this deactivation on the ADR-2001 chokepoint: a human API token
@@ -2845,10 +2864,11 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     const auto active = auth_mgr->account_is_active(input.user_name);
                     bool healed = false;
                     if (!active.has_value()) {
-                        spdlog::warn("SCIM: could not read whether '{}' is active before the "
-                                     "externalId refusal; no undo attempted",
-                                     ::yuzu::log_key_token(input.user_name));
-                    } else if (*active) {
+                        answer_account_state_unreadable(auth_mgr, audit_store, req, res,
+                                                        input.user_name, "externalId refusal");
+                        return;
+                    }
+                    if (*active) {
                         const auto mapped = scim_store->get_by_username_checked(input.user_name);
                         if (mapped.has_value() && mapped->has_value()) {
                             // A concurrent request mapped it since step 1: its account.
@@ -2891,10 +2911,8 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     }
                     // The account is down (undone just now, or found inactive): sweep what a
                     // session cached on another replica may have minted since the first revoke.
-                    // An unreadable state skips it, as it skips the undo.
                     std::string sweep_detail;
-                    if (active.has_value() &&
-                        !sweep_unmapped_account_credentials(scim_store, token_store, auth_mgr,
+                    if (!sweep_unmapped_account_credentials(scim_store, token_store, auth_mgr,
                                                             audit_store, req, res, input.user_name,
                                                             sweep_detail)) {
                         record_request(auth_mgr, "create", res.status);

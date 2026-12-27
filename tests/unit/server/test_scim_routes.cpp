@@ -7479,27 +7479,47 @@ TEST_CASE("ScimRoutes: the externalId pre-check answers 500 when its undo does n
     CHECK(retry->status == 409);
 }
 
-TEST_CASE("ScimRoutes: the externalId pre-check leaves an account alone when it cannot read "
-          "whether it is active",
-          "[pg][scim][routes][compensation][revive]") {
+TEST_CASE(
+    "ScimRoutes: the externalId pre-check answers a retryable 503 and changes nothing when it "
+    "cannot read whether the account is active",
+    "[pg][scim][routes][compensation][revive][store-error]") {
     Fixture f;
     make_unmapped_active_account(f);
-    yuzu::test::IsActiveColumnFault fault{f.auth_db.pool()};
-    fault.arm();
-
-    const auto res = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
-    fault.repair();
+    const double role_before =
+        f.metrics.counter("yuzu_scim_guard_store_unavailable_total", {{"guard", "role"}}).value();
+    const double provenance_before =
+        f.metrics.counter("yuzu_scim_guard_store_unavailable_total", {{"guard", "provenance"}})
+            .value();
+    std::unique_ptr<httplib::Response> res;
+    {
+        yuzu::test::IsActiveColumnFault fault{f.auth_db.pool()};
+        fault.arm();
+        res = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
+        fault.repair();
+    }
     REQUIRE(res);
-    // The 409 stands (the externalId is held), and nothing was undone or revoked on a guess.
-    CHECK(res->status == 409);
+    // A 409 would end the IdP's retries with the account still active. Nothing is undone, swept or
+    // revoked on a guess, and no denial is written.
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "2");
     CHECK(f.auth_mgr.get_user_role("ivo").has_value());
     CHECK(audit_rows(f, "scim.user.compensation_failed", "ivo").empty());
-    const auto denied = audit_rows(f, "scim.user.provisioned", "ivo");
-    REQUIRE_FALSE(denied.empty());
-    CHECK(denied.back().result == "denied");
-    CHECK(denied.back().detail.find("unmapped active account deactivated") == std::string::npos);
-    CHECK(denied.back().detail.find("credentials_revoked") == std::string::npos);
-    CHECK(denied.back().detail.find("post_undo") == std::string::npos);
+    const auto rows = audit_rows(f, "scim.user.provisioned", "ivo");
+    REQUIRE_FALSE(rows.empty());
+    CHECK(rows.back().result == "failure");
+    CHECK(rows.back().detail.find("store_unavailable: account state check") != std::string::npos);
+    CHECK(rows.back().detail.find("unmapped active account deactivated") == std::string::npos);
+    CHECK(
+        f.metrics.counter("yuzu_scim_guard_store_unavailable_total", {{"guard", "role"}}).value() ==
+        role_before + 1);
+    CHECK(f.metrics.counter("yuzu_scim_guard_store_unavailable_total", {{"guard", "provenance"}})
+              .value() == provenance_before);
+
+    // Once the store answers, the retry heals the account and answers the 409.
+    const auto retry = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
+    REQUIRE(retry);
+    CHECK(retry->status == 409);
+    CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
 }
 
 TEST_CASE("ScimRoutes: the externalId pre-check sweeps credentials again after the undo",
@@ -9953,6 +9973,15 @@ TEST_CASE("ScimRoutes: classify_role_read maps every AuthDB role-read outcome (#
 
 namespace {
 
+/// A name interpolated into fault DDL: restricted to [a-z0-9_-] so a test cannot build a
+/// malformed or injected statement.
+const std::string& checked_ident(const std::string& s) {
+    REQUIRE_FALSE(s.empty());
+    for (char c : s)
+        REQUIRE(((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'));
+    return s;
+}
+
 /// A STATEFUL one-shot read fault for the POST-revive role re-check. `AuthManager::reactivate_user`
 /// re-reads the reactivated row with the SAME `get_user` query immediately before the revive role
 /// check, so no schema-level fault can fail only the second read. This one counts instead:
@@ -9972,7 +10001,7 @@ public:
               "CREATE TABLE public.yuzu_test_revive_ctl (target text NOT NULL, armed boolean NOT "
               "NULL); "
               "INSERT INTO public.yuzu_test_revive_ctl VALUES ('" +
-                  target +
+                  checked_ident(target) +
                   "', false); "
                   "CREATE SEQUENCE public.yuzu_test_revive_hits; "
                   "CREATE FUNCTION public.yuzu_test_revive_gate(p_user text) RETURNS boolean "
@@ -10100,15 +10129,6 @@ TEST_CASE("ScimRoutes: the credential sweep after the revive role-check undo fai
 // ── The post-undo credential sweep, at every site that runs it ─────────────────────────────────
 
 namespace {
-
-/// A name interpolated into fault DDL: restricted to [a-z0-9_-] so a test cannot build a
-/// malformed or injected statement.
-const std::string& checked_ident(const std::string& s) {
-    REQUIRE_FALSE(s.empty());
-    for (char c : s)
-        REQUIRE(((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'));
-    return s;
-}
 
 /// Elevates `target` to 'admin' in the same statement that reactivates it, so a revive's pre-check
 /// reads role 'user' and the role re-check after the reactivation reads 'admin': the role-refusal
@@ -10383,6 +10403,8 @@ TEST_CASE("ScimRoutes: an unreadable account state at the elevated-tombstone pre
     Fixture f;
     make_elevated_account(f, "hal", /*deactivated=*/true);
     const double before = provenance_denied_count(f);
+    const double role_before = guard_unavailable(f, "role");
+    const double provenance_before = guard_unavailable(f, "provenance");
     std::unique_ptr<httplib::Response> res;
     {
         yuzu::test::IsActiveColumnFault fault{f.auth_db.pool()};
@@ -10395,12 +10417,13 @@ TEST_CASE("ScimRoutes: an unreadable account state at the elevated-tombstone pre
     CHECK(res->get_header_value("Retry-After") == "2");
     CHECK(live_token_rows(f, "hal") == 1); // nothing is revoked on a guess
     CHECK(provenance_denied_count(f) == before);
+    CHECK(guard_unavailable(f, "role") == role_before + 1);
+    CHECK(guard_unavailable(f, "provenance") == provenance_before);
     CHECK(audit_rows(f, "scim.user.provenance_denied", "hal").empty());
     const auto rows = audit_rows(f, "scim.user.provisioned", "hal");
     REQUIRE_FALSE(rows.empty());
     CHECK(rows.back().result == "failure");
-    CHECK(rows.back().detail.find("store_unavailable: account state check") !=
-          std::string::npos);
+    CHECK(rows.back().detail.find("store_unavailable: account state check") != std::string::npos);
 
     // Once the store answers, the retry meets the refusal and sweeps.
     const auto retry = f.post("/scim/v2/Users", {{"userName", "hal"}});
