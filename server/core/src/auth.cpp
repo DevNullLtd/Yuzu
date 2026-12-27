@@ -2822,7 +2822,7 @@ std::optional<bool> AuthManager::account_is_active(const std::string& username) 
     if (!active) {
         spdlog::warn("AuthManager::account_is_active('{}'): account state read failed "
                      "(AuthDB error {})",
-                     username, static_cast<int>(active.error()));
+                     ::yuzu::log_key_token(username), static_cast<int>(active.error()));
         return std::nullopt;
     }
     return *active;
