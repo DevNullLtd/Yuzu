@@ -8,8 +8,8 @@
   hand-set person, a live link and the two differ. The mapping lives in a new PostgreSQL store
   (`account_person_store`) whose construction fails closed. Every change raises a mapping version
   drawn from one sequence, and every SCIM link change is recorded in a
-  never-pruned `link_change_history` table by four `ENABLE ALWAYS` triggers on the SCIM link
-  tables, which also refuse a `TRUNCATE` of either table (the server has no update or delete path on it; a database role with write privilege
+  never-pruned `link_change_history` table by two `ENABLE ALWAYS` row triggers on the SCIM link
+  tables, and two more refuse a `TRUNCATE` of either table (the server has no update or delete path on the history; a database role with write privilege
   can still change it, and a guard trigger is a possible later hardening); the server refuses to start when a trigger, a table, the sequence or a function is
   missing or a trigger is not `ENABLE ALWAYS` (a restore with `pg_restore --disable-triggers`
   does this: see "Account-to-person store: link triggers" in the server administration guide).

@@ -776,10 +776,11 @@ fresh approval instead (see [An ambiguous account link](server-admin.md#an-ambig
   by hand read as two people after the identity provider moves that identity to another SCIM user Y (the
   identity's link person becomes `scim:Y`, which no longer equals `scim:X`). The move is recorded in
   `link_change_history`, and it is closed only by setting both accounts by hand to one person.
-- **A mapping change during a decision is not seen by it.** Each check reads the mapping and then the
-  approve, the reject, the MCP or file search redemption, or the queueing of a schedule's run writes on
-  its own. A mapping change that commits between the read and that write is not seen by that decision, so
-  a ticket can be approved or spent on a check that was already out of date. Holding the mapping to the
+- **A mapping change during a decision is not seen by it.** Each decision (approve, reject, an MCP or file
+  search redemption, the cover of a later slice of an approved read, the queueing of a schedule's run)
+  first reads the mapping and then writes in a separate step. A mapping change that commits between the
+  read and that write is not seen by that decision, so a ticket can be approved or spent on a check that
+  was already out of date. Holding the mapping to the
   decision (mapping version pins that refuse the ticket when the mapping changed) is planned (step P5 of
   the four-eyes work, no date).
 
