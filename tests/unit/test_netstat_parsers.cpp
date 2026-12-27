@@ -47,3 +47,27 @@ TEST_CASE("escape_pipes: pipes and control characters combined in one field",
          "[agent][netstat_parsers]") {
     CHECK(escape_pipes("a|b\nc\rd|e") == "a\\|b_c_d\\|e");
 }
+
+// A listener has no peer: whatever the OS left in the row's remote fields, the row answers the zero
+// address of its family and port 0. Any other state keeps the row's own peer.
+TEST_CASE("windows_peer: a listening row reports no peer, in either family",
+          "[agent][netstat_parsers]") {
+    constexpr std::uint32_t kListen = 2, kEstablished = 5;
+    const auto v4 = windows_peer(kListen, Family::v4, "10.1.2.3", 4433);
+    CHECK(v4.addr == "0.0.0.0");
+    CHECK(v4.port == 0);
+    const auto v6 = windows_peer(kListen, Family::v6, "fe80::1", 4433);
+    CHECK(v6.addr == "::");
+    CHECK(v6.port == 0);
+}
+
+TEST_CASE("windows_peer: any other state passes the row's peer through", "[agent][netstat_parsers]") {
+    for (const std::uint32_t state : {0u, 1u, 3u, 5u, 11u, 12u, 99u}) {
+        const auto peer = windows_peer(state, Family::v4, "10.1.2.3", 4433);
+        CHECK(peer.addr == "10.1.2.3");
+        CHECK(peer.port == 4433);
+    }
+    const auto v6 = windows_peer(5, Family::v6, "fe80::1", 80);
+    CHECK(v6.addr == "fe80::1");
+    CHECK(v6.port == 80);
+}
