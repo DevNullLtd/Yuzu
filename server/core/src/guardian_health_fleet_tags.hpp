@@ -295,9 +295,9 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
     {"yuzu.guardian_arms_expired_behind_retained_disarm",
      "yuzu_fleet_guardian_arms_expired_behind_retained_disarm",
      "Fleet sum of Spark arm claims whose deadline expired while the head of their key was "
-     "a retained disarm (#10874). A cumulative per-agent counter; an expiry behind a disarm "
-     "that was admitted and is still running is not counted. MONITOR-ONLY, no alert on its "
-     "rate"},
+     "a retained disarm (#10874). A cumulative per-agent counter. A disarm stays retained "
+     "until it completes, so an expiry during its redrive counts; one behind a disarm that "
+     "was never retained does not. MONITOR-ONLY, no alert on its rate"},
     {"yuzu.guardian_disarms_retained", "yuzu_fleet_guardian_disarms_retained",
      "Fleet sum of Spark disarms currently retained (#10874): refused by the arm/disarm "
      "executor or failed on its worker, and not yet completed (one being redriven still "

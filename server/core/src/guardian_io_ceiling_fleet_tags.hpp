@@ -123,7 +123,7 @@ inline constexpr const char* kGuardianIoCeilingTagRejectedGauge =
 inline constexpr const char* kGuardianIoCeilingTagRejectedHelp =
     "yuzu.guardian_io_* tags from this family PRESENT on a heartbeat this sweep "
     "but rejected by the forged-value parse. Published every sweep INCLUDING 0. "
-    "> 0 means some agent is shipping malformed io-ceiling telemetry";
+    "> 0 means some agent is shipping a malformed tag of this family";
 
 inline constexpr std::size_t kMaxIoCeilingTokenDigits = 10;
 

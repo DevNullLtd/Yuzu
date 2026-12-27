@@ -42,3 +42,4 @@ M7 and M12 survived or crashed on the first run; the tests were tightened and bo
 - A hand-back throwing while the runtime is stopping.
 - The permit-only route on the arm-callback-already-ran path in `dispatch_arm_off_lock`.
 - The ceiling refusal is pinned through `is_redrivable_refusal` only.
+- A throw between the Dispatching flip and the disarm drive's `try` is pinned by a source tripwire only: an allocation failure there is not injectable from the agent test binary.
