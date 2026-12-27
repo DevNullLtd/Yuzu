@@ -282,116 +282,156 @@ path (`POST /login`). OIDC delegates throttling to the IdP; the MFA
 code-verification path has its own per-token failure rate-limit — neither is in
 scope here.
 
-- **State** lives in three columns on `auth.users` (Postgres schema `auth` —
-  originally SQLite `auth.db` migration v3, carried unchanged into the
-  single-migration Postgres schema, ADR-0006): `failed_login_count`,
-  `last_failed_login_at`, `locked_until` (`NULL` = not locked). A non-existent
-  username has no row, so spraying random usernames neither locks a
-  non-existent account nor grows storage (anti-enumeration). All three
-  login-path accessors (`AuthDB::reserve_password_attempt` /
-  `refund_password_attempt`) are parameterised via `pg::exec_params` (the
-  reserve is one CTE statement, the refund one UPDATE); `lockout_status`,
-  `record_failed_login` and `clear_failed_logins` are test-only / admin seams
-  with no login-route caller (`clear_account_lockouts` is the operator unlock).
-  No `sqlite3_changes()` race (#1033) applies on Postgres.
+- **Two tiers (#10879).** Each attempt is counted twice:
+  - per **(account, source)**, in `auth.login_source_attempts` (auth migration
+    v6). The source is the resolved login client key (see "One login client
+    key": canonical IPv4, IPv6 /64, a declared proxy's `X-Forwarded-For` entry,
+    or `unattributed`). The source threshold locks that source out of the
+    account.
+  - per **account**, in `auth.users.failed_login_count` /
+    `last_failed_login_at` / `locked_until`. The account threshold refuses every
+    source the account does not recognise.
+
+  A non-existent username has no row in either, so spraying random usernames
+  neither locks a non-existent account nor grows storage (anti-enumeration).
+- **Recognised addresses.** A source that completed a password sign-in to the
+  account (the session mint, after MFA where MFA applies) is recognised for 30
+  days; up to 16 are kept per account. An account lock does not refuse a
+  recognised source, which is still bound by the source threshold.
+  `unattributed` is never recognised.
 - **Policy** is config, not schema, so operators retune without a migration:
   - `--auth-lockout-threshold` (`YUZU_AUTH_LOCKOUT_THRESHOLD`, default `5`,
-    `0` disables) — consecutive failures before lock.
+    `0` disables both tiers): failures from one source before it is locked.
+  - `--auth-lockout-account-threshold`
+    (`YUZU_AUTH_LOCKOUT_ACCOUNT_THRESHOLD`, default `100`): failures on one
+    account, from all sources, before unrecognised sources are refused. Boot
+    fails when it is below the source threshold while that is above 0.
   - `--auth-lockout-window-secs` (`YUZU_AUTH_LOCKOUT_WINDOW_SECS`, default
-    `900`) — lock duration. The lock **auto-expires** after the window; it is
-    never permanent, so it cannot be weaponised to permanently DoS a
-    legitimate principal. The posture is logged once at boot for CC6.3
-    evidence.
-- **Flow** in `auth_routes.cpp` `POST /login`:
-  - *Pre-check* (before PBKDF2): if the account is currently locked, reject
-    with the **same generic 401** as a bad password — no `Retry-After`, no
-    "locked" wording, so the response body is not a username-enumeration /
-    lock-state **content** oracle. `verify_password` is skipped entirely, so the
-    ~100 ms PBKDF2 is never burned on a locked account. Fail-open on a read error
-    (lockout protects against *wrong* passwords; `verify_password` is still the
-    real gate). *Accepted residue:* skipping PBKDF2 makes the locked path
-    measurably faster than a known-user wrong-password 401, so response **timing**
-    is a weak lock-*state* oracle (it reveals that an account is locked, never a
-    credential). This is an accepted trade-off — adding a constant-time floor to
-    the locked path would re-introduce the PBKDF2-cost DoS the skip exists to
-    avoid.
-- **Concurrency — the attempt is reserved in the database before it is verified
-  (#8215, PR A).** A *check-then-act* flow (read the lock, verify, record the
-  failure) would let a **synchronized burst** for one username all observe
-  `locked=false` and each verify a password before any sibling recorded its
-  failure, so the effective single-burst guess budget would be the in-flight
-  concurrency rather than `auth_lockout_threshold` (the per-IP `login_rate_limit`
-  does **not** bound a distributed botnet firing one request per IP). The
-  attempt is therefore **reserved first**: `AuthDB::reserve_password_attempt`
-  (`kReservePasswordAttemptSql`, the password twin of the MFA budget's
-  `kReserveMfaAttemptSql`) is ONE row-locked statement on `auth.users` that
-  reads the PRE-update lock state (`reserved = NOT was_locked`, never a
-  timestamp comparison), leaves a live lock untouched, otherwise counts the
-  attempt (restarting at 1 when a lock that was set has expired) and arms
-  `locked_until` at the threshold, every time from the database `now()`
-  (#3715). Correct across replicas: at most `threshold` attempts per account
-  reach the hash before the lock arms (for an account with no owner successes in
-  between; see below) (covered by a concurrent route test over
-  two connection pools). `verify_password_with_lockout` order is: sso-only gate,
-  PBKDF2 lane slot, reserve, verify, refund. A locked account answers the
-  uniform `401` with no hash and no strike; an unknown or inactive name returns
-  zero rows and takes the dummy-hash path; **a reserve error is fail CLOSED
-  (`503`, nothing verified)**, where the pre-reservation code failed open on a
-  lockout read error. The reserve's row-lock wait is bounded by a
-  transaction-scoped `lock_timeout` (150 ms, mapped to `RowLockTimeout`, whose 503 degrade label is `row_lock_timeout`, distinct from `pool_acquire_timeout`), because the
-  pool's own 10 s `lock_timeout` would pin a PBKDF2 slot and a worker. There is
-  no per-process lock, so nothing waits on another request for the same name.
-  **Refund:** a verified password subtracts the count the reserve returned
-  (never resets, so failures reserved afterwards stay counted), clamped at 0,
-  lifting the lock only when the result is under the threshold; a transient
-  verify failure refunds exactly 1 (also a store error returned AFTER the
-  hash matched: reachable only after a match, so accounting leniency). The guard
-  is resolved BEFORE the refund, so a refund that throws after its SQL committed
-  is never refunded a second time; a correct password retries a failed refund
-  once (StoreBusy / RowLockTimeout, no sleep). `auth.lockout.applied` (audit,
-  event, metric) is emitted after the verify of the attempt that armed the lock
-  has FAILED, or (marker `refund failed, lock stands`) when that attempt's
-  password was correct but its refund failed and the lock is therefore in force;
-  a correct password on the threshold-th attempt whose refund succeeds writes no
-  lock row; `auth.lockout.cleared` only when the returned count was above 1.
-  An exception between the reserve and the verdict refunds exactly 1 through a
-  scope guard (`ReservationGuard`); a verified wrong password keeps its strike.
-  **Residuals:** a failed refund (reason `lockout_refund_failed`), or a crash
-  between reserve and refund, leaves a correct-password attempt counted (and an
-  arming attempt whose refund fails on the success or the transient exit does
-  write its `applied` row with the marker `refund failed, lock stands`; a lock
-  with no `applied` row remains on three exits: (a) a crash or kill between the
-  arming reserve and the write, (b) an exception unwind through the guard
-  destructor whose refund fails (a noexcept destructor cannot emit), (c) a failed
-  audit write, logged at error), so a database brownout can lock an account
-  with no wrong password sent; a success racing the arming failure lifts the lock
-  its failure armed. Per-source lane budgets (`Pbkdf2Budget`) stay per process.
-  The "at most threshold attempts reach the hash" bound holds for an account with
-  no owner successes in between: an owner success refunds a count that includes
-  an attacker's earlier failures, so interleaving buys up to about threshold more
-  guesses per owner login (the exposure the old clear-on-success had).
-  Denial of an account from any address still works (the counter is per account;
-  the `(user, source)` tier is PR B of #8215). `login_rate_limit` remains the
-  companion control for the distributed vector.
-  - *On failure*: the reservation (above) already incremented the counter and
-    armed `locked_until` on the threshold-th attempt. A window that has **fully
-    expired** starts a fresh attempt budget (the waited-out user gets their
-    attempts back).
-  - *On success*: `refund_password_attempt` subtracts the count the reserve
-    returned (never a reset; clamped at 0; the lock lifts only if the result is
-    under the threshold), covering all three success exits — no-MFA mint, MFA
-    challenge, enforced enrollment.
-- **Admin unlock** — `POST /api/v1/users/<name>/unlock`, gated by
-  `UserManagement:Write` and the MFA step-up gate. Self-target is permitted
-  (recoverable, same reasoning as session self-revoke). The operability path
-  for an operator who can't wait out the window.
-- **Audit** — `auth.lockout.applied` (once, on the threshold crossing),
-  `auth.lockout.cleared` (success reset or admin unlock, actor recorded). A
-  blocked attempt while already locked is counted via the metric, **not**
-  audited per-attempt (flood-amplification, same rationale as the MFA pending
-  load-shed).
-- **Metrics** — `yuzu_auth_lockout_applied_total`,
-  `yuzu_auth_lockout_blocked_total`.
+    `900`): the lock duration of both tiers, the idle time after which a source
+    count restarts, and the length of the account window. A lock **auto-expires**; it is never permanent. The
+    posture is logged once at boot for CC6.3 evidence.
+- **Concurrency: the attempt is reserved in the database before it is verified
+  (#8215).** A *check-then-act* flow would let a synchronized burst for one
+  username all pass a stale check. `AuthDB::reserve_password_attempt` instead
+  runs one transaction: `SELECT ... FOR UPDATE` on the `auth.users` row, then
+  one CTE statement (`kReservePasswordAttemptSql`) that reads the source row,
+  decides, writes both tiers and evicts, all on the database `now()` (#3715).
+  A live source lock refuses. A live account lock refuses an unrecognised
+  source. Otherwise both counters go up, each arming its lock at its threshold
+  and each restarting at 1 when its lock expired. The source count also restarts
+  when its last attempt is older than the window. The account count restarts
+  when it is 0 or its first counted attempt is older than the window
+  (`auth.users.failed_login_window_started_at`), so the account threshold means
+  that many within one window. A live account lock is never extended.
+  `verify_password_with_lockout` order is: sso-only gate, PBKDF2 lane slot,
+  reserve, verify, refund. A refused attempt answers the uniform `401` with no
+  hash and no strike; an unknown or inactive name writes nothing and takes the
+  dummy-hash path; **a reserve error is fail CLOSED (`503`, nothing verified)**.
+  The row-lock wait is bounded by a transaction-scoped `lock_timeout` (150 ms,
+  mapped to `RowLockTimeout`, 503 degrade label `row_lock_timeout`). There is no
+  per-process lock.
+- **Refund.** A verified password subtracts the source count the reserve
+  returned from the source row, and what the source row lost from the account,
+  clamped at 0, lifting a lock only when its count is under its threshold. A
+  transient verify failure or an exception between reserve and verdict (the
+  `ReservationGuard`) refunds exactly 1 from both. A correct password retries a
+  failed refund once (StoreBusy / RowLockTimeout, no sleep).
+- **Skipped entirely** for the sso-only break-glass account (no read or write in
+  either tier) and when the source threshold is 0.
+
+### What bounds guessing, and what denial remains
+
+Defaults T = 5 (source), A = 100 (account), up to 16 recognised addresses.
+
+- A locked source adds nothing to the account counter, so one address
+  contributes at most T per window while no sign-in from it succeeds. A success
+  gives back that address's attempts, so a guesser sharing an address with a
+  user who keeps signing in gets up to T - 1 more after each sign-in.
+- Unrecognised sources together get at most A attempts, then the account refuses
+  them all for one window.
+- Each recognised source gets at most T per window, and becoming recognised
+  needs the password (and the second factor where MFA applies).
+- So one account sees about **A + 16 x T = 180 guesses per window**, whatever
+  the number of addresses. A one-tier lock at T allows 5; this design allows
+  about 20 times that (100 + 16 x 5 against 5), in exchange for moving the
+  denial off the account.
+  The account window is fixed from its first attempt, so a burst that straddles
+  two windows can reach about 2 x A from unrecognised sources in a shorter span.
+- A success gives back only its own source's strikes. Where the two counters
+  restarted at different times, the account can also lose up to T - 1 strikes
+  that other sources made, per success.
+- **Denial is moved, not removed.** Users behind one shared address (NAT, a VPN
+  egress, a proxy that is not declared) share one source, and 5 wrong passwords
+  from there lock that address out of the account. A source the account has not
+  recognised can be refused by 100 failures within 15 minutes of the first,
+  which takes at least 20 source keys (an IPv6 /64 is one key, so one larger allocation supplies many). A guesser can stay just under 100 in every
+  window and never lock the account. A password reset forgets every recognised address, so until the
+  owner signs in again they are one more unrecognised source.
+
+### Rows, retention and eviction
+
+- Rows are created only for existing active accounts, and only for an admitted
+  attempt or a completed sign-in.
+- Each admitted attempt keeps the newest A unrecognised rows of the account
+  (deleting at most 64 per attempt); a sign-in keeps the newest 16 recognised.
+  An account therefore holds at most A + 16 rows.
+- Every password attempt on an account, admitted or refused, deletes that
+  account's rows whose last attempt and recognition are both older than 30 days
+  and which hold no live lock. No background job deletes rows, so an account
+  nobody signs in to keeps its rows until a password reset or change, or
+  deactivation. With lockout off (`--auth-lockout-threshold=0`) no attempt is
+  recorded and none is deleted by age.
+- That age delete carries no `docs/clock-guarded-retention.md` guard, by
+  decision: it reaches one account's bounded set of throttle rows. A forward
+  database clock step ends locks early and makes an account forget its
+  recognised addresses.
+- A source is recognised only while the password its sign-in verified is still
+  the account's, so a reset that commits during a sign-in is not undone.
+- A self-service password change forgets every source except the one making the
+  change, which stays recognised. An administrative reset forgets every one.
+- A success can lift a live account lock: it gives back that source's own
+  attempts, and the count can then be under the threshold again.
+- Every replica must run the same `--auth-lockout-*` and trusted-proxy settings.
+- Evicting a locked source row is harmless: its next attempts still count
+  against the account threshold.
+
+### Standing invariants
+
+1. **Every write to `auth.login_source_attempts` happens under the account's
+   `auth.users` row lock** (reserve, refund, recognised-address trim, eviction,
+   every clear). Lock order: users row, then source rows. The SQL that writes
+   the table lives in `auth_db_sql_helpers.hpp`.
+2. The reserve is the lock statement followed by ONE statement. No client-side
+   branching decides anything under the lock.
+3. Recognition is set at the session mint, or by a self-service password change
+   for the address making it; never at the password step, and never for
+   `unattributed`.
+4. Every path that clears a lockout reaches the source rows: admin unlock
+   (counts and locks, recognition kept); password reset, reactivation and soft
+   delete (rows deleted); self-change (every row deleted but the one for the
+   address making it).
+
+### Evidence
+
+- **Admin unlock**: `POST /api/v1/users/<name>/unlock`, gated by
+  `UserManagement:Write` and the MFA step-up gate. Self-target is permitted.
+- **Audit**: `auth.lockout.applied` once per lock, detail
+  `threshold=<N> window_secs=<S> scope=source|account source=<key>`, written
+  after the arming attempt's password failed, or with `lock stands` /
+  `refund failed, lock stands` when it did not fail and the lock is still in
+  force. `auth.lockout.cleared` when a success gave back earlier failures
+  (detail ends `scope=source source=<key>`, also when that success lifted the
+  account lock), or on admin unlock and password reset. A refused attempt is counted in the metric, **not** audited
+  (flood amplification).
+- **Metrics**: `yuzu_auth_lockout_applied_total{scope}` and
+  `yuzu_auth_lockout_blocked_total{scope}`, `scope` = `source` or `account`.
+- **Residuals**: a failed refund (reason `lockout_refund_failed`) or a crash
+  between reserve and refund leaves a correct-password attempt counted. A lock
+  can exist with no `applied` row after (a) a crash between the arming reserve
+  and the write, (b) an exception unwind whose refund fails, (c) a failed audit
+  write, logged at error. The second-factor budget is separate and per account:
+  someone who holds the password can lock the second factor for one window from
+  any address.
 
 ## Local password change and reset (#5342, #5274)
 
@@ -432,14 +472,16 @@ non-local identity or provisioning source → `409 not_local`; the self route's
 verified hash (`VerifiedCredential::hash_hex`, from the lockout-accounted
 `verify_password` — no second PBKDF2) no longer the stored one → `409
 conflict`. Then one guarded `UPDATE auth.users` (new hash/salt, `updated_at`,
-the provisional TOTP secret wiped, and — admin reset only — the lockout
-columns cleared); `DELETE FROM session_store.sessions WHERE username=$1`
+the provisional TOTP secret wiped, and, on an admin reset, the account lockout
+columns cleared); the account's `auth.login_source_attempts` rows are deleted
+(a reset deletes all; a self-change keeps the one for the address making it); `DELETE FROM session_store.sessions WHERE username=$1`
 (`session_store_sql_helpers.hpp`, the ONE copy, shared with
 `SessionStore::invalidate_user` and `MfaDisableOwner`); the success audit row(s) via
 `AuditStore::log_in_txn` — `user.password_change` / `user.password_reset`
 (detail `sessions_revoked=N provisional_mfa_cleared=…`) and, for an admin reset
-of an account that had a lockout (`locked_until` set — even if the lock has
-since expired — or a non-zero failure count), `auth.lockout.cleared` (detail
+of an account that had a lockout, on the account or on any address
+(`locked_until` set — even if the lock has since expired — or a non-zero
+failure count), `auth.lockout.cleared` (detail
 `password_reset`); and LAST the `session_meta` write-generation bump (same
 helper file). An
 audit INSERT failure aborts everything → `503 audit_unavailable` +
@@ -789,15 +831,15 @@ Full design: `docs/auth-mfa-design.md`. Summary:
 - **Step-up on high-risk surfaces** — `cfg.mfa_step_up_window_secs` (300 s
   default) controls how long after a TOTP proof high-risk endpoints
   accept the session as "stepped up." PR 2 introduced the gate on 11
-  sites and the `/login/mfa/stepup` proof route; it now covers 52 mutating
-  routes (51 enforced by the chokepoint plus the 3 JIT-elevation routes) (user delete and role change, token, session, engine-principal,
+  sites and the `/login/mfa/stepup` proof route; it covers 55 mutating
+  routes (52 enforced by the chokepoint plus the 3 JIT-elevation routes) (user delete and role change, token, session, engine-principal,
   RBAC-assignment and enforcement-toggle lifecycle, password reset and
   unlock, Guardian rule write / push / policy-generation raise and guard update / delete,
   removals-feed epoch bump, outbound request submit,
   software-package write, software-deploy start, approval approve and reject
   (`POST /api/approvals/{id}/approve|reject`), MFA recovery-code
-  regeneration and MFA disable, JIT elevation). 51 are enforced by the
-  central chokepoint described under "MFA step-up chokepoint" below (49
+  regeneration and MFA disable, JIT elevation). 52 are enforced by the
+  central chokepoint described under "MFA step-up chokepoint" below (50
   `kRequired` rows and the 2 `kFactorCredential` rows, MFA recovery-code
   regeneration and MFA disable); the three JIT-elevation routes apply their
   own stricter gate in the handler.
@@ -836,11 +878,11 @@ by each handler.
 - **One table.** `step_up_policy.hpp`'s `kStepUpPolicy` classifies every
   mutating (`POST`/`PUT`/`PATCH`/`DELETE`) route by its exact `(method,
   registered pattern)`; there are no prefixes or wildcards. The classes are
-  `kRequired` (a fresh proof is needed; 49 rows), `kFactorCredential` (the two
+  `kRequired` (a fresh proof is needed; 50 rows), `kFactorCredential` (the two
   rows that issue or retire a second factor, recovery-code regeneration and MFA
   disable: a fresh proof bound to the current factor, a local interactive
   session only, and never the window-0 hatch; a `static_assert` closes the class
-  to those two rows, which together with the 49 are the 51 enforced routes),
+  to those two rows, which together with the 50 are the 52 enforced routes),
   `kOwnGate` (the three JIT-elevation routes,
   whose handler applies a stricter gate that the chokepoint leaves alone),
   `kExempt` (a recorded reason: pre-session, self-service, read-shaped,
@@ -848,7 +890,7 @@ by each handler.
   class (`kPendingRuling`) for routes whose classification is still being
   decided, which the chokepoint treats as exempt: 73 REST rows today, a count
   pinned in a `static_assert` (`kPendingRulingMax`) that can only shrink. The
-  table has 277 mutating REST rows: 49 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
+  table has 278 mutating REST rows: 50 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
   150 `kExempt` and 73 `kPendingRuling`. Policy fragment create and re-approve, the two routes
   that store a fragment's authorised-pair record, are exempt under their own class
   (`kPolicySnapshotApproval`, owner ruling 2026-12-02); the rest of the policy routes are
@@ -922,10 +964,10 @@ by each handler.
   (`result=denied`, detail `engine_session_denied`) and its older body text
   are no longer produced there, so SIEM rules keyed on them need updating.
   `--mfa-step-up-window-secs 0` (or less) disables the stale-proof requirement and
-  the binding check on the 49 `kRequired` rows, but neither the engine denial nor
+  the binding check on the 50 `kRequired` rows, but neither the engine denial nor
   the null-store check below. The escape hatch precedes the SAML denial and the
   store read in `decide_step_up`, so at a window of 0 or less SAML sessions pass
-  all 49 `kRequired` routes and the authentication store is not read; no stale
+  all 50 `kRequired` routes and the authentication store is not read; no stale
   proof is refused (so none is recorded), while engine denials and unwired-store
   refusals are still recorded. The two `kFactorCredential` rows ignore the hatch:
   they always use the approver window (`min(window, 300)`, and 300 when the
@@ -1019,7 +1061,7 @@ by each handler.
   calls may be deleted once handlers consume the centrally resolved session or the
   repeated resolves are removed (#6200); the pin stays until then. Until then
   the in-handler calls remain
-  as defence in depth (53 distinct labels: one per enforced row, 51 (49
+  as defence in depth (54 distinct labels: one per enforced row, 52 (50
   `kRequired` and 2 `kFactorCredential`), plus the two the elevation path uses).
 - **Audit.** Refusals written by the chokepoint go through
   `AuthRoutes::audit_log`, so the actor is the resolved session. Every row is
@@ -1109,13 +1151,13 @@ by each handler.
   server's route table is sealed: a later mutating registration through the
   route sink that has no row is not registered, is logged as critical and
   makes the sink throw. Adding a mutating route therefore means adding a row.
-- **Scope.** A fresh MFA proof is required on 51 named high-risk routes (plus
+- **Scope.** A fresh MFA proof is required on 52 named high-risk routes (plus
   the three JIT-elevation routes, whose handlers apply their own gate) for
   MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`;
   un-enrolled accounts and API/MCP tokens pass (except on the two
   `kFactorCredential` rows, which refuse every non-local session); engine
   principals are denied.
-  "High-risk" names these 51 routes; it is not a completeness claim. Other
+  "High-risk" names these 52 routes; it is not a completeness claim. Other
   mutating routes and all MCP tools are not MFA-step-up gated in this release:
   73 REST rows are still `kPendingRuling` (among them CA revoke and
   issue-code-signing, and `PUT /api/config/*`), and MCP is governed by the MCP tier
@@ -1195,7 +1237,7 @@ gate applied.
   starts at `0` ("never assigned") and the trigger assigns a value from the next enrolment change, so an enrolled account in a database an earlier build
   wrote (unsupported) reads generation `0`, is refused `503` (audit `reason=mfa_proof_unavailable`), and
   must have its factor cleared with `yuzu-server --mfa-reset <user>` (under `--mfa-enforcement=required`, or `admin-only` for an administrator, the user enrols again at next sign-in).
-- **Decisions are not re-checked under the row lock.** The approve and reject decision, the 49 ordinary
+- **Decisions are not re-checked under the row lock.** The approve and reject decision, the 50 ordinary
   step-up routes and the JIT elevation routes compare the generation once, at the gate read; only the
   factor-changing operations (Settings disable, recovery-code regeneration, the sign-in stamp) compare it
   again under the `auth.users` row lock. A clear that commits between the gate read and the decision lets
@@ -1458,7 +1500,7 @@ Consequences, each deliberate:
   in #6098).
 - **`--mfa-step-up-window-secs=0` no longer lowers approval assurance.** The approver window is 300
   seconds when the setting is `0`, so approvals keep their enrolled-factor and fresh-proof requirement
-  while the 49 `kRequired` step-up endpoints are switched off (the two `kFactorCredential` rows keep the same 300-second
+  while the 50 `kRequired` step-up endpoints are switched off (the two `kFactorCredential` rows keep the same 300-second
   window and their binding check). Decisions recorded before this control existed (including
   any made with the setting at `0`) gain no retroactive assurance; see
   `docs/user-manual/upgrading.md`.
@@ -2908,18 +2950,18 @@ applies to these two flags).
 ### MFA enforcement with SAML
 
 **MFA step-up is not supported for SAML sessions in this release.** A SAML
-session hitting any step-up-gated route (the 51 listed in the REST API
+session hitting any step-up-gated route (the 52 listed in the REST API
 reference under "Step-up envelope on high-risk endpoints": token, session,
 engine-principal and RBAC lifecycle, Guardian rule and guard writes, software
 deploy, approval approve/reject, user delete/role change, MFA recovery-code regeneration and disable),
-or any of the three JIT-elevation routes (53 routes in all; the elevation routes apply the same check in their own handler),
+or any of the three JIT-elevation routes (55 routes in all; the elevation routes apply the same check in their own handler),
 receives a `403` with `"MFA step-up is not available for SAML sessions in this
 release"`, regardless of `--mfa-enforcement` mode (the one exception is a disabled window: with
-`--mfa-step-up-window-secs` at `0` or less, SAML sessions pass the 49 `kRequired` routes enforced by the
+`--mfa-step-up-window-secs` at `0` or less, SAML sessions pass the 50 `kRequired` routes enforced by the
 central check, but not the three JIT-elevation routes, which own their gate and substitute a
 300 s window, so those still deny SAML, and not the two `kFactorCredential` rows, which refuse every
 non-local session whatever the window, with their own `403` `managing an account's second factor
-requires a local interactive session`). Approval approve/reject are among the 49 `kRequired` central
+requires a local interactive session`). Approval approve/reject are among the 50 `kRequired` central
 routes, so with the window enabled the central check answers a SAML session first with this
 generic 403, and the handler never runs. They also carry their own, stricter approver gate
 (#6079), which refuses a SAML session in every configuration; the typed
@@ -4618,7 +4660,7 @@ ADR-0041, currently at v3).
 
 ### Outbound requests
 
-`OutboundRequest` (`/api/v1/outbound/requests*`, the MCP tools `submit_outbound_request`, `list_outbound_requests` and `get_outbound_request`) is seeded to `Administrator` only. `Read` is in the authorization topology floor. The REST submit is a `kRequired` step-up row; the MCP submit is a `kPendingRuling` row (data only, not MFA enforcement) and is held for an approval ticket on the supervised tier, whose approver must hold `OutboundRequest:Execute`. A supervised tier token on the REST submit is refused with `403` `approval_required`; operator and readonly tier tokens are refused by the tier policy. A federated principal (an id containing a colon) cannot submit, on REST or MCP; the sender ends a queued request from one `dead` (`submitter_not_permitted`). At send time, with RBAC enforcement on, the sender asks the same RBAC check whether the stored submitter still holds `OutboundRequest:Execute` (a store error holds the request); with it off, it asks whether the account's local role is still admin, the role record submit admission reads. For a local user it also checks that the account is active. `OutboundRequest:Write` (PR 1.9) gates the cancel and resolve routes (`POST /api/v1/outbound/requests/{id}/cancel` and `.../resolve`, both `kRequired` step-up rows) and the MCP tools `cancel_outbound_request` and `resolve_outbound_request` (both `kPendingRuling` rows, held for an approval ticket on the supervised tier, whose approver must hold `OutboundRequest:Write`); a supervised or lower tier token on the REST routes is refused with `403`, and a federated principal holding the permission may act. API tokens are step-up exempt and need no approval: protect them like administrator credentials.
+`OutboundRequest` (`/api/v1/outbound/requests*`, the MCP tools `submit_outbound_request`, `list_outbound_requests` and `get_outbound_request`) is seeded to `Administrator` only. `Read` is in the authorization topology floor. The REST submit is a `kRequired` step-up row; the MCP submit is a `kPendingRuling` row (data only, not MFA enforcement) and is held for an approval ticket on the supervised tier, whose approver must hold `OutboundRequest:Execute`. A supervised tier token on the REST submit is refused with `403` `approval_required`; operator and readonly tier tokens are refused by the tier policy. A federated principal (an id containing a colon) cannot submit, on REST or MCP; the sender ends a queued request from one `dead` (`submitter_not_permitted`). At send time, with RBAC enforcement on, the sender asks the same RBAC check whether the stored submitter still holds `OutboundRequest:Execute` (a store error holds the request); with it off, it asks whether the account's local role is still admin, the role record submit admission reads. For a local user it also checks that the account is active. `OutboundRequest:Write` gates the cancel, resolve and replay routes (`POST /api/v1/outbound/requests/{id}/cancel`, `.../resolve` and `.../replay`, all `kRequired` step-up rows), the preview route (`GET /api/v1/outbound/requests/{id}/preview`, a read with no step-up that needs `Write` because it shows rendered values the read views never show) and the MCP tools `cancel_outbound_request`, `resolve_outbound_request` and `replay_outbound_request` (all `kPendingRuling` rows) and `preview_outbound_request` (step-up exempt, a read), each held for an approval ticket on the supervised tier, whose approver must hold `OutboundRequest:Write`; a supervised or lower tier token on the REST routes is refused with `403`, and a federated principal holding the permission may act. API tokens are step-up exempt and need no approval: protect them like administrator credentials.
 
 ## Enforcement-state read (#6033)
 

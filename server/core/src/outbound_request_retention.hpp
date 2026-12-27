@@ -4,7 +4,10 @@
 /// Retention of the outbound request store: three clock-guarded passes, all through the shared
 /// pg::run_clock_guarded_prune (docs/clock-guarded-retention.md has the register entry and the
 /// reasoning for each of the seven parts). The windows run from the moment a request ended
-/// (delivered, dead, cancelled, expired or abandoned):
+/// (delivered, dead, cancelled, expired or abandoned), except that a `dead` request that carries an
+/// ordering key has not ended for this purpose: it holds its key until an operator releases it
+/// (cancel), so no pass selects it, at any age. Once released it is `cancelled`, and its windows
+/// run from the release:
 ///
 ///  - the payload pass, 30 days after it ended, empties the variable values of the request and
 ///    stamps `payload_dropped_at`. It is an UPDATE through the helper's update mode: the row, its

@@ -42,8 +42,12 @@ std::string render_deployments_list(const std::vector<DeploymentRow>& rows,
 
 /// The read-only detail for one deployment: summary, exact counts from the run row,
 /// and the device grid (a note says so when it shows fewer rows than `dep.total`).
+/// `four_eyes_note` (four-eyes P2) is the hold message (`deployment_four_eyes_message`) when
+/// four-eyes holds the run, shown above the grid; empty when nothing holds it. No default, so a
+/// caller cannot drop the hold the REST and MCP twins report.
 std::string render_deployment_detail(const DeploymentRow& dep,
-                                     const std::vector<DeploymentDeviceRow>& devices);
+                                     const std::vector<DeploymentDeviceRow>& devices,
+                                     const std::string& four_eyes_note);
 
 /// A store fault: never an empty table. `what` is fixed server text, not user input.
 std::string render_deployments_failbox(const std::string& what);

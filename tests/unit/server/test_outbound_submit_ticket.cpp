@@ -46,6 +46,7 @@ struct FakePorts {
     bool throws = false;
     std::string seen_principal;
     std::string seen_caller_key;
+    std::optional<std::string> seen_ordering_key;
     std::chrono::seconds seen_ttl{0};
 
     ob::OutboundRequestPorts ports() {
@@ -56,6 +57,7 @@ struct FakePorts {
             ++calls;
             seen_principal = r.submitter;
             seen_caller_key = r.caller_key.value_or("");
+            seen_ordering_key = r.ordering_key;
             seen_ttl = r.ttl.value_or(0s);
             if (throws)
                 throw std::runtime_error("port threw");
@@ -103,6 +105,34 @@ TEST_CASE("submit ticket: the arguments parse, and the caller key is mandatory",
     const auto t = ob::parse_submit_arguments(with_ticket);
     REQUIRE(t.has_value());
     CHECK(t->approval_id == "abc123");
+}
+
+TEST_CASE("submit ticket: the ordering key is optional, and one the store would refuse is refused",
+          "[outbound_submit_ticket][outbound_ordering]") {
+    const auto plain = ob::parse_submit_arguments(good_args());
+    REQUIRE(plain.has_value());
+    CHECK_FALSE(plain->ordering_key.has_value());
+
+    auto keyed = good_args();
+    keyed["ordering_key"] = "record:42";
+    const auto ok = ob::parse_submit_arguments(keyed);
+    REQUIRE(ok.has_value());
+    CHECK(ok->ordering_key == "record:42");
+    CHECK(ob::make_submit_request(*ok, "alice", "corr", "", 60s).ordering_key == "record:42");
+    CHECK_FALSE(ob::make_submit_request(*plain, "alice", "corr", "", 60s).ordering_key.has_value());
+
+    for (const json& bad : {json("has space"), json(""), json(std::string(129, 'k')), json(5),
+                            json(true), json(nullptr), json::array(), json::object()}) {
+        INFO(bad.dump());
+        auto a = good_args();
+        a["ordering_key"] = bad;
+        const auto r = ob::parse_submit_arguments(a);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().reason == "bad_ordering_key");
+        // The fixed text names the field, never the value.
+        CHECK(r.error().message.find("ordering_key") != std::string_view::npos);
+        CHECK(r.error().message.find("has space") == std::string_view::npos);
+    }
 }
 
 TEST_CASE("submit ticket: a malformed argument is refused with a fixed token and no value",
@@ -259,6 +289,33 @@ TEST_CASE("submit ticket: the subject is deterministic and binds payload, key an
                                     digest_of(0x11)) != base);
 }
 
+TEST_CASE("submit ticket: the subject shows an ordering key as present and binds it twice over",
+          "[outbound_submit_ticket][outbound_ordering]") {
+    const auto plain_args = *ob::parse_submit_arguments(good_args());
+    const auto plain = *ob::build_ticket_subject(plain_args, digest_of(0x11));
+    // Without a key the subject has no such line.
+    CHECK(plain.find("ordering_key") == std::string::npos);
+
+    auto a = good_args();
+    a["ordering_key"] = "ORDER-MARKER-A";
+    const auto keyed_args = *ob::parse_submit_arguments(a);
+    const auto keyed = *ob::build_ticket_subject(keyed_args, digest_of(0x11));
+    CHECK(keyed.find("caller_key: present\nordering_key: present") != std::string::npos);
+    CHECK(keyed.find("ORDER-MARKER") == std::string::npos);
+    CHECK(keyed != plain);
+    CHECK(*ob::build_ticket_subject(keyed_args, digest_of(0x11)) == keyed);
+
+    // Another ordering key differs even when the payload digest passed in is the same: the key is
+    // bound in the subject's own binding line, not only through the digest.
+    auto b = good_args();
+    b["ordering_key"] = "ORDER-MARKER-B";
+    const auto other = *ob::build_ticket_subject(*ob::parse_submit_arguments(b), digest_of(0x11));
+    CHECK(other != keyed);
+    CHECK(other.find("ORDER-MARKER") == std::string::npos);
+    // And the payload digest, which covers the key in a real submit, still moves the subject.
+    CHECK(*ob::build_ticket_subject(keyed_args, digest_of(0x12)) != keyed);
+}
+
 TEST_CASE("submit ticket: control bytes in a shown name are folded and a long name is cut",
           "[outbound_submit_ticket]") {
     auto a = good_args();
@@ -327,7 +384,95 @@ TEST_CASE("operator ticket subject: shows ids and lengths, binds note and refere
                     .has_value());
     CHECK(ob::is_operator_tool("cancel_outbound_request"));
     CHECK(ob::is_operator_tool("resolve_outbound_request"));
+    CHECK(ob::is_operator_tool("replay_outbound_request"));
+    CHECK(ob::is_operator_tool("preview_outbound_request"));
     CHECK_FALSE(ob::is_operator_tool("submit_outbound_request"));
+}
+
+TEST_CASE("operator ticket subject of a replay: the action reads replay and the preview token is "
+          "bound by digest, never shown",
+          "[outbound_submit_ticket]") {
+    const json replay{{"id", "0b0c4f60-1111-4222-8333-000000000001"},
+                      {"expected_attempt_no", 2},
+                      {"preview_token", "0123456789abcdef0123456789abcdef"},
+                      {"note", "NOTE-TEXT-MARKER"}};
+    const auto subject = ob::build_operator_ticket_subject("replay_outbound_request", replay);
+    REQUIRE(subject.has_value());
+    CHECK(subject->rfind(std::string{ob::kOperatorSubjectHeader}, 0) == 0);
+    CHECK(subject->find("tool: replay_outbound_request") != std::string::npos);
+    CHECK(subject->find("id: 0b0c4f60-1111-4222-8333-000000000001") != std::string::npos);
+    CHECK(subject->find("action: replay") != std::string::npos);
+    CHECK(subject->find("expected_attempt_no: 2") != std::string::npos);
+    CHECK(subject->find("preview_token: present") != std::string::npos);
+    CHECK(subject->find("0123456789abcdef") == std::string::npos);
+    CHECK(subject->find("NOTE-TEXT-MARKER") == std::string::npos);
+
+    const auto base = *subject;
+    CHECK(*ob::build_operator_ticket_subject("replay_outbound_request", replay) == base);
+    // The approval id is control-plane.
+    auto with_ticket = replay;
+    with_ticket["approval_id"] = "ap-1";
+    CHECK(*ob::build_operator_ticket_subject("replay_outbound_request", with_ticket) == base);
+    // A call with another preview token is another approval, and so is any other bound argument.
+    const auto differs = [&](const char* key, const json& value) {
+        auto changed = replay;
+        changed[key] = value;
+        return *ob::build_operator_ticket_subject("replay_outbound_request", changed) != base;
+    };
+    CHECK(differs("preview_token", "0123456789abcdef0123456789abcdee"));
+    CHECK(differs("expected_attempt_no", 3));
+    CHECK(differs("id", "0b0c4f60-1111-4222-8333-000000000002"));
+    CHECK(differs("note", "NOTE-TEXT-MARKEX"));
+    auto without_token = replay;
+    without_token.erase("preview_token");
+    const auto bare = ob::build_operator_ticket_subject("replay_outbound_request", without_token);
+    REQUIRE(bare.has_value());
+    CHECK(*bare != base);
+    CHECK(bare->find("preview_token") == std::string::npos);
+    // The same arguments under another tool do not match.
+    CHECK(*ob::build_operator_ticket_subject("resolve_outbound_request", replay) != base);
+}
+
+TEST_CASE("operator ticket subject of a preview: the action reads preview and another request is "
+          "another approval",
+          "[outbound_submit_ticket]") {
+    const json preview{{"id", "0b0c4f60-1111-4222-8333-000000000001"}};
+    const auto subject = ob::build_operator_ticket_subject("preview_outbound_request", preview);
+    REQUIRE(subject.has_value());
+    CHECK(subject->rfind(std::string{ob::kOperatorSubjectHeader}, 0) == 0);
+    CHECK(subject->find("tool: preview_outbound_request") != std::string::npos);
+    CHECK(subject->find("id: 0b0c4f60-1111-4222-8333-000000000001") != std::string::npos);
+    CHECK(subject->find("action: preview") != std::string::npos);
+    const auto base = *subject;
+    // The approval id is control-plane.
+    auto with_ticket = preview;
+    with_ticket["approval_id"] = "ap-1";
+    CHECK(*ob::build_operator_ticket_subject("preview_outbound_request", with_ticket) == base);
+    auto other = preview;
+    other["id"] = "0b0c4f60-1111-4222-8333-000000000002";
+    CHECK(*ob::build_operator_ticket_subject("preview_outbound_request", other) != base);
+    // The same arguments under another tool do not match.
+    CHECK(*ob::build_operator_ticket_subject("cancel_outbound_request", preview) != base);
+}
+
+TEST_CASE("operator ticket subject: a resolve with a preview token binds it, one without shows "
+          "no token line",
+          "[outbound_submit_ticket]") {
+    const json plain{{"id", "0b0c4f60-1111-4222-8333-000000000001"},
+                     {"action", "send_again"},
+                     {"expected_attempt_no", 2},
+                     {"confirm_duplicate_risk", true}};
+    auto with_token = plain;
+    with_token["preview_token"] = "0123456789abcdef0123456789abcdef";
+    const auto a = *ob::build_operator_ticket_subject("resolve_outbound_request", plain);
+    const auto b = *ob::build_operator_ticket_subject("resolve_outbound_request", with_token);
+    CHECK(a != b);
+    CHECK(a.find("preview_token") == std::string::npos);
+    CHECK(b.find("preview_token: present") != std::string::npos);
+    CHECK(b.find("0123456789abcdef") == std::string::npos);
+    auto other = with_token;
+    other["preview_token"] = "ffffffffffffffffffffffffffffffff";
+    CHECK(*ob::build_operator_ticket_subject("resolve_outbound_request", other) != b);
 }
 
 TEST_CASE("submit gate: a federated principal is refused before anything else runs",
@@ -359,6 +504,39 @@ TEST_CASE("submit gate: bad arguments are refused before the service is asked",
     CHECK(g.retry_after_ms < 0);
     CHECK(g.remediation.find("no approval was created or consumed") != std::string::npos);
     CHECK(fake.calls == 0);
+}
+
+TEST_CASE("submit gate: a bad ordering key is refused before the service is asked; a good one "
+          "reaches it and the subject",
+          "[outbound_submit_ticket][outbound_ordering]") {
+    FakePorts bad;
+    auto a = good_args();
+    a["ordering_key"] = "has space";
+    const auto refused = ob::evaluate_submit_gate(a, "alice", bad.ports());
+    const auto& g = refusal_of(refused);
+    CHECK(g.code == ob::GateCode::InvalidParams);
+    CHECK(g.reason == "bad_ordering_key");
+    CHECK(g.caller_fault);
+    CHECK(g.retry_after_ms < 0);
+    CHECK(g.remediation.find("no approval was created or consumed") != std::string::npos);
+    CHECK(bad.calls == 0);
+
+    FakePorts fake;
+    fake.digest = digest_of(0x42);
+    a["ordering_key"] = "record:42";
+    const auto r = ob::evaluate_submit_gate(a, "alice", fake.ports());
+    REQUIRE(std::holds_alternative<ob::GateProceed>(r));
+    CHECK(fake.seen_ordering_key == "record:42");
+    const auto expected = ob::build_ticket_subject(*ob::parse_submit_arguments(a), digest_of(0x42));
+    REQUIRE(expected.has_value());
+    CHECK(std::get<ob::GateProceed>(r).subject == *expected);
+    CHECK(std::get<ob::GateProceed>(r).subject.find("ordering_key: present") != std::string::npos);
+
+    // The dry run's own refusal for a key conflict is passed on like any other.
+    FakePorts conflict;
+    conflict.error = ob::RequestError::KeyConflict;
+    const auto c = ob::evaluate_submit_gate(a, "alice", conflict.ports());
+    CHECK(refusal_of(c).reason == "key_conflict");
 }
 
 TEST_CASE("submit gate: the dry run's refusals are caller faults or carry the fixed wait",
@@ -471,13 +649,14 @@ TEST_CASE("submit ticket: the approver table names the one extra permission",
     CHECK(ob::approver_permission_for("mcp.execute_instruction") == nullptr);
     CHECK(ob::approver_permission_for("submit_outbound_request") == nullptr);
     CHECK(ob::approver_permission_for("") == nullptr);
-    for (const char* id : {"mcp.cancel_outbound_request", "mcp.resolve_outbound_request"}) {
+    for (const char* id : {"mcp.cancel_outbound_request", "mcp.resolve_outbound_request",
+                           "mcp.replay_outbound_request", "mcp.preview_outbound_request"}) {
         const auto* w = ob::approver_permission_for(id);
         REQUIRE(w != nullptr);
         CHECK(w->securable == "OutboundRequest");
         CHECK(w->operation == "Write");
     }
-    CHECK(std::size(ob::kApproverPermissions) == 3);
+    CHECK(std::size(ob::kApproverPermissions) == 5);
 }
 
 TEST_CASE("submit ticket: the answers a ticket gives are fixed text that names no value",

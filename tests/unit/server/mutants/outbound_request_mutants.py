@@ -105,8 +105,8 @@ MUTANTS = [
         ("failure(res, \"read failed\"));\n        count_degrade(metrics_, kReasonQueryError);",
          "failure(res, \"read failed\"));")]),
     ("25-enqueue-does-not-set-the-submit-flag", "outbound_request_store.cpp", [
-        ('"now() + make_interval(secs => $12::double precision), $13, true) "',
-         '"now() + make_interval(secs => $12::double precision), $13, false) "')]),
+        ('"now() + make_interval(secs => $12::double precision), $13, true, $14::text, "',
+         '"now() + make_interval(secs => $12::double precision), $13, false, $14::text, "')]),
     ("26-submit-clear-lowers-the-sender-flag", "outbound_request_store.cpp", [
         ('"UPDATE outbound_request_store.request SET submit_audit_owed = false WHERE id = "',
          '"UPDATE outbound_request_store.request SET audit_owed = false WHERE id = "')]),

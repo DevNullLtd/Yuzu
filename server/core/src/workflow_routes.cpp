@@ -2669,6 +2669,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                                     cmd_dispatch, cmd_dispatch_concurrency,
                                                     caller_fn, approval_manager,
                                                     capability_registry, metrics,
+                                                    four_eyes_precheck = deps.four_eyes_refusal,
+                                                    authorize_step = deps.authorize_dispatch,
                                                     stream_budget = deps.stream_budget,
                                                     draining = deps.draining,
                                                     run_budget = deps.workflow_run_budget](  // BR2-001/BR3-001
@@ -2795,14 +2797,22 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                         blocked = true; // unknown mode — fail closed
                     }
                     if (blocked) {
+                        // Audited and typed as the four-eyes refusal below is, so a refused run
+                        // leaves a row whichever check stopped it.
+                        audit_fn(
+                            req, "workflow.execute", "denied", "workflow", workflow_id,
+                            "reason=approval_required step=" + audit_token(step.instruction_id) +
+                                " action=" + audit_token(step_def.plugin) + "." +
+                                audit_token(step_def.action) + " sent=none");
                         res.status = 403;
                         res.set_content(
                             detail::a4_error(
-                                res, "workflow step '" + step.label +
-                                        "' references instruction '" + step.instruction_id +
-                                        "' which requires approval (mode: " +
-                                        step_def.approval_mode +
-                                        "). Submit each instruction individually for approval."),
+                                res,
+                                "workflow step '" + step.label + "' references instruction '" +
+                                    step.instruction_id +
+                                    "' which requires approval (mode: " + step_def.approval_mode +
+                                    "). Submit each instruction individually for approval.",
+                                {.reason = "approval_required"}),
                             "application/json");
                         return;
                     }
@@ -2886,6 +2896,69 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     if (!*step_def_result)
                         continue;
                     const auto& step_def = **step_def_result;
+                    // Four-eyes P2 (ADR-1009, owner ruling D2 A): while four-eyes is
+                    // enforcing, a workflow with ANY step that changes a device is refused
+                    // whole, here, before the execution row and before step one, as the v1
+                    // and MCP twins' pre-check (`prepare_workflow_execute`) refuses it.
+                    // Without this, the steps ahead of the refused one were sent first (the
+                    // send-time answer below).
+                    if (const auto four_eyes_refused = yuzu::server::ask_four_eyes(
+                        four_eyes_precheck, step_def.plugin, step_def.action)) {
+                        // The caller's own answer for the step first, as the shared chokepoint
+                        // orders it (permission before four-eyes): a caller who may not run the
+                        // step is told that, not that a second person is needed. Asked only when
+                        // four-eyes refuses, so the cascade below is untouched otherwise.
+                        yuzu::server::detail::DispatchDenial denial{
+                            *four_eyes_refused, {}, yuzu::server::authz::Operation::Execute};
+                        if (authorize_step) {
+                            if (auto decision =
+                                    authorize_step(caller, step_def.plugin, step_def.action);
+                                !decision)
+                                denial = decision.error();
+                        }
+                        const auto refused = std::optional{denial.reason};
+                        const auto text =
+                            describe_dispatch_denial(*refused, step_def.plugin, step_def.action,
+                                                     denial, DenialSurface::kRest);
+                        const bool retryable = yuzu::server::zero_reach_denial(*refused).retryable;
+                        const std::string token(yuzu::server::detail::to_string(*refused));
+                        // Counted as the chokepoint and the v1/MCP pre-check count a refusal.
+                        if (metrics) {
+                            try {
+                                metrics
+                                    ->counter("yuzu_server_dispatch_denied_total",
+                                              {{"reason", token}})
+                                    .increment();
+                            } catch (...) { // NOLINT(bugprone-empty-catch)
+                                // observability must never fail the request
+                            }
+                        }
+                        audit_fn(req, "workflow.execute", "denied", "workflow", workflow_id,
+                                 "reason=" + token + " step=" + audit_token(step.instruction_id) +
+                                     " action=" + audit_token(step_def.plugin) + "." +
+                                     audit_token(step_def.action) + " sent=none");
+                        const int denial_status = denial_http_status(text.cls);
+                        res.set_header("HX-Trigger",
+                                       nlohmann::json({{"showToast", {{"message", text.message},
+                                                                      {"level", "error"}}}})
+                                           .dump());
+                        res.status = denial_status;
+                        res.set_content(
+                            nlohmann::json(
+                                {{"error",
+                                 {{"code", denial_status},
+                                  {"message", text.message},
+                                  {"remediation", text.remediation},
+                                  {"reason", token},
+                                  {"retry_after_ms",
+                                   retryable ? nlohmann::json(kRetryableDenialRetryAfterMs)
+                                             : nlohmann::json(nullptr)},
+                                  {"correlation_id", detail::ensure_correlation_id(res)}}},
+                                 {"meta", {{"api_version", "v1"}}}})
+                                .dump(),
+                            "application/json");
+                        return;
+                    }
                     // SAME chokepoint dispatch_fn's own per-step gate below
                     // uses — evaluate_destructive_targeting from
                     // dispatch_destructive_gate.hpp, not a copy. scope_key_present
@@ -4814,9 +4887,181 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         // `forbidden`, ...), so a pack refused for it answers with `error.reason`. install() runs
         // install_fn synchronously below and reports only a string error, whose prefix keeps the class.
         std::string authz_refusal_reason;
+        // #10614: the authorization a pack's PolicyFragment and Policy documents need. The pack's
+        // pre-check asks it for every document before anything is stored, so a refusal stores
+        // nothing; install_fn asks it again as each document is stored, which catches an answer
+        // that changed in between (the store then removes what this install stored). A refusal
+        // writes its audit row once: a pre-check refusal ends the install before install_fn runs.
+        // Returns the fragment's pair snapshot ("" when it names no instruction). With
+        // `precheck`, an unknown instruction (a document error, not an authorization one) is
+        // returned unaudited, for install_fn to report.
+        const auto authorize_fragment =
+            [&](const std::string& yaml_source,
+                bool precheck) -> std::expected<std::string, std::string> {
+            // WP06 F4: a pack's PolicyFragment is authorized exactly like
+            // POST /api/policy-fragments: the installing principal must be authorized for the
+            // pair of every instruction it names (resolved NOW, so an instruction that exists
+            // is seen), and the answers are stored as the snapshot, two fields each. Unwired
+            // is refused. The error's prefix carries the HTTP class through the pack's
+            // string-typed error (product_pack_error_status): 403 refused, 503 unavailable,
+            // and an UNKNOWN instruction (400) is a plain validation error, never 403.
+            nlohmann::json pairs = nlohmann::json::object();
+            const auto named = PolicyStore::peek_fragment_instructions(yaml_source);
+            // Every refused fragment leaves its own audit row, named by the fragment, with the
+            // same result and reason token the fragment route records (an outage is `error`,
+            // never `denied`). The pack's own row only counts the failures.
+            const auto audit_refused = [&](std::string_view result, const std::string& detail) {
+                if (audit_fn)
+                    audit_fn(req, "policy_fragment.create", std::string(result), "policy_fragment",
+                             PolicyStore::peek_fragment_name(yaml_source),
+                             detail + " source=product_pack");
+            };
+            if (!named.empty() && !authorize_instruction_fn) {
+                audit_refused("error", "reason=authorize_unwired");
+                return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
+                                       "instruction authorization is not available");
+            }
+            for (const auto& n : named) {
+                if (pairs.contains(n.id))
+                    continue; // one id named by two sections is authorized once
+                const auto a = authorize_instruction_fn(req, n.id);
+                if (!a.ok) {
+                    const std::string what = "policy fragment " + n.role + " instruction " + n.id;
+                    const std::string reason = a.message.empty() ? "refused" : a.message;
+                    const auto cls = classify_authority_refusal(a.status == 0 ? 403 : a.status);
+                    std::string detail = "reason=" + std::string(cls.reason) + " role=" + n.role;
+                    if (!a.denial_reason.empty())
+                        detail += " dispatch_reason=" + audit_token(a.denial_reason);
+                    if (!(precheck && a.status == 400)) // the store loop reports and audits it
+                        audit_refused(cls.result, detail);
+                    if (a.status == 503)
+                        return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
+                                               what + " could not be authorized: " + reason);
+                    if (a.status == 400) // unknown instruction: validation, not authorization
+                        return std::unexpected(what + ": " + reason);
+                    if (authz_refusal_reason.empty())
+                        authz_refusal_reason = a.denial_reason;
+                    // fjarvis-3: word the refusal by its dispatch reason. Only `forbidden`
+                    // (or no reason) is about the installer's grants; a gate refusal is not.
+                    const char* why = " is not authorized for the installing principal: ";
+                    if (a.denial_reason == "approval_required")
+                        why = " needs an approval this install does not carry: ";
+                    else if (a.denial_reason == "kill_switched")
+                        why = " is switched off by its kill switch: ";
+                    else if (a.denial_reason == "second_person_required")
+                        why = " needs a second person's approval, which no grant lifts while "
+                              "four-eyes is enforcing: ";
+                    else if (a.denial_reason == "unclassified" || a.denial_reason == "ambiguous")
+                        why = " is not an action policy evaluation can dispatch: ";
+                    return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) + what + why +
+                                           reason);
+                }
+                if (a.plugin.empty() || a.action.empty()) {
+                    audit_refused("error", "reason=authorize_no_pair role=" + n.role);
+                    return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
+                                           "instruction authorization returned no plugin and "
+                                           "action for " +
+                                           n.id);
+                }
+                pairs[n.id] = nlohmann::json{{"plugin", a.plugin}, {"action", a.action}};
+            }
+            return pairs.empty() ? std::string{} : pairs.dump();
+        };
+        // A Policy bound to a fragment with pairs is asked the Forensics:Read decision over them
+        // (#9402). `name` is the policy's, for the audit row and the error.
+        const auto authorize_policy_pairs =
+            [&](const std::string& name,
+                const std::string& instruction_pairs) -> std::expected<void, std::string> {
+            if (instruction_pairs.empty())
+                return {};
+            const auto audit_refused = [&](std::string_view result, const std::string& detail) {
+                if (audit_fn)
+                    audit_fn(req, "policy.create", std::string(result), "policy", name,
+                             detail + " source=product_pack");
+            };
+            if (!policy_binding_refusal_fn) {
+                audit_refused("error", "reason=authorize_unwired");
+                return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
+                                       "policy authorization is not available");
+            }
+            const auto refusal = policy_binding_refusal_fn(req, instruction_pairs);
+            if (!refusal)
+                return {};
+            const auto cls = classify_authority_refusal(refusal->status);
+            std::string detail = "reason=" + std::string(cls.reason);
+            if (!refusal->denial_reason.empty())
+                detail += " dispatch_reason=" + audit_token(refusal->denial_reason);
+            audit_refused(cls.result, detail);
+            if (refusal->status == 503)
+                return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) + "policy " +
+                                       name + " could not be authorized: " + refusal->message);
+            // The same `error.reason` the fragment arm gives: the first refusal's dispatch token
+            // (`second_person_required`, `forbidden`, ...).
+            if (authz_refusal_reason.empty())
+                authz_refusal_reason = refusal->denial_reason;
+            return std::unexpected(
+                std::string(kProductPackAuthzDeniedPrefix) + "policy " + name +
+                " is not authorized for the installing principal: " + refusal->message);
+        };
+        // The pre-check (#10614): every authorization the pack needs, before the first document is
+        // stored. Only an authorization answer (a refusal, an outage, a misconfiguration) stops the
+        // install here; any other fault of a document is left to install_fn, which reports it as
+        // that document's error (#3479). A Policy whose fragment is in the pack is asked
+        // over the pairs the pre-check just authorized for it (a fragment's id is its YAML `id:`;
+        // a fragment with none gets a generated id no Policy can name).
+        std::unordered_map<std::string, std::string> pack_fragment_pairs;
+        const auto is_authz_error = [](std::string_view e) {
+            return e.starts_with(kProductPackAuthzDeniedPrefix) ||
+                   e.starts_with(kProductPackAuthzUnavailablePrefix) ||
+                   e.starts_with(kProductPackAuthzMisconfiguredPrefix);
+        };
+        ItemPrecheckFn precheck_fn =
+            [&](const std::string& kind,
+                const std::string& yaml_source) -> std::expected<void, std::string> {
+            if (kind == "PolicyFragment") {
+                auto pairs = authorize_fragment(yaml_source, /*precheck=*/true);
+                if (!pairs)
+                    return is_authz_error(pairs.error()) ? std::unexpected(std::move(pairs.error()))
+                                                         : std::expected<void, std::string>{};
+                if (const auto id = PolicyStore::peek_fragment_id(yaml_source); !id.empty())
+                    pack_fragment_pairs.emplace(id, std::move(*pairs));
+                return {};
+            }
+            if (kind == "Policy") {
+                const auto fragment_ref = PolicyStore::peek_policy_fragment(yaml_source);
+                if (fragment_ref.empty())
+                    return {};
+                std::string instruction_pairs;
+                if (const auto in_pack = pack_fragment_pairs.find(fragment_ref);
+                    in_pack != pack_fragment_pairs.end()) {
+                    instruction_pairs = in_pack->second;
+                } else {
+                    if (!policy_store || !policy_store->is_open())
+                        return {};
+                    const auto frag = policy_store->get_fragment(fragment_ref);
+                    if (!frag) {
+                        // A failed read is an authorization that could not be checked: refused
+                        // here, before anything is stored, with the row install_fn would write.
+                        const auto name = PolicyStore::peek_fragment_name(yaml_source);
+                        if (audit_fn)
+                            audit_fn(req, "policy.create", "error", "policy", name,
+                                     "reason=authorization_unavailable source=product_pack");
+                        return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
+                                               "policy " + name +
+                                               ": its fragment could not be read");
+                    }
+                    if (!*frag)
+                        return {}; // unknown: install_fn answers it
+                    instruction_pairs = (*frag)->instruction_pairs;
+                }
+                return authorize_policy_pairs(PolicyStore::peek_fragment_name(yaml_source),
+                                              instruction_pairs);
+            }
+            return {};
+        };
         auto install_fn =
-            [instruction_store, policy_store, workflow_engine, authorize_instruction_fn,
-             policy_binding_refusal_fn, &audit_fn, &installer, &req, &authz_refusal_reason](
+            [instruction_store, policy_store, workflow_engine, &audit_fn, &installer, &req,
+             &authorize_fragment, &authorize_policy_pairs](
                 const std::string& kind,
                 const std::string& yaml_source) -> std::expected<std::string, std::string> {
             if (kind == "InstructionDefinition") {
@@ -4854,76 +5099,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             } else if (kind == "PolicyFragment") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");
-                // WP06 F4: a pack's PolicyFragment is authorized exactly like
-                // POST /api/policy-fragments: the installing principal must be authorized for the
-                // pair of every instruction it names (resolved NOW, so an instruction that exists
-                // is seen), and the answers are stored as the snapshot, two fields each. Unwired
-                // is refused. The error's prefix carries the HTTP class through the pack's
-                // string-typed error (product_pack_error_status): 403 refused, 503 unavailable,
-                // and an UNKNOWN instruction (400) is a plain validation error, never 403.
-                nlohmann::json pairs = nlohmann::json::object();
-                const auto named = PolicyStore::peek_fragment_instructions(yaml_source);
-                // Every refused fragment leaves its own audit row, named by the fragment, with the
-                // same result and reason token the fragment route records (an outage is `error`,
-                // never `denied`). The pack's own row only counts the failures.
-                const auto audit_refused = [&](std::string_view result, const std::string& detail) {
-                    if (audit_fn)
-                        audit_fn(req, "policy_fragment.create", std::string(result),
-                                 "policy_fragment", PolicyStore::peek_fragment_name(yaml_source),
-                                 detail + " source=product_pack");
-                };
-                if (!named.empty() && !authorize_instruction_fn) {
-                    audit_refused("error", "reason=authorize_unwired");
-                    return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
-                                           "instruction authorization is not available");
-                }
-                for (const auto& n : named) {
-                    if (pairs.contains(n.id))
-                        continue; // one id named by two sections is authorized once
-                    const auto a = authorize_instruction_fn(req, n.id);
-                    if (!a.ok) {
-                        const std::string what =
-                            "policy fragment " + n.role + " instruction " + n.id;
-                        const std::string reason = a.message.empty() ? "refused" : a.message;
-                        const auto cls = classify_authority_refusal(a.status == 0 ? 403 : a.status);
-                        std::string detail =
-                            "reason=" + std::string(cls.reason) + " role=" + n.role;
-                        if (!a.denial_reason.empty())
-                            detail += " dispatch_reason=" + audit_token(a.denial_reason);
-                        audit_refused(cls.result, detail);
-                        if (a.status == 503)
-                            return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
-                                                   what + " could not be authorized: " + reason);
-                        if (a.status == 400) // unknown instruction: validation, not authorization
-                            return std::unexpected(what + ": " + reason);
-                        if (authz_refusal_reason.empty())
-                            authz_refusal_reason = a.denial_reason;
-                        // fjarvis-3: word the refusal by its dispatch reason. Only `forbidden`
-                        // (or no reason) is about the installer's grants; a gate refusal is not.
-                        const char* why = " is not authorized for the installing principal: ";
-                        if (a.denial_reason == "approval_required")
-                            why = " needs an approval this install does not carry: ";
-                        else if (a.denial_reason == "kill_switched")
-                            why = " is switched off by its kill switch: ";
-                        else if (a.denial_reason == "second_person_required")
-                            why = " needs a second person's approval, which no grant lifts while "
-                                  "four-eyes is enforcing: ";
-                        else if (a.denial_reason == "unclassified" || a.denial_reason == "ambiguous")
-                            why = " is not an action policy evaluation can dispatch: ";
-                        return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) + what +
-                                               why + reason);
-                    }
-                    if (a.plugin.empty() || a.action.empty()) {
-                        audit_refused("error", "reason=authorize_no_pair role=" + n.role);
-                        return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
-                                               "instruction authorization returned no plugin and "
-                                               "action for " + n.id);
-                    }
-                    pairs[n.id] = nlohmann::json{{"plugin", a.plugin}, {"action", a.action}};
-                }
-                return policy_store->create_fragment(yaml_source,
-                                                     pairs.empty() ? std::string{} : pairs.dump(),
-                                                     installer);
+                auto pairs = authorize_fragment(yaml_source, /*precheck=*/false);
+                if (!pairs)
+                    return std::unexpected(std::move(pairs.error()));
+                return policy_store->create_fragment(yaml_source, *pairs, installer);
             } else if (kind == "Policy") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");
@@ -4937,46 +5116,19 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 if (const auto fragment_ref = PolicyStore::peek_policy_fragment(yaml_source);
                     !fragment_ref.empty()) {
                     const auto name = PolicyStore::peek_fragment_name(yaml_source);
-                    const auto audit_refused = [&](std::string_view result, const std::string& detail) {
-                        if (audit_fn)
-                            audit_fn(req, "policy.create", std::string(result), "policy", name,
-                                     detail + " source=product_pack");
-                    };
                     const auto frag = policy_store->get_fragment(fragment_ref);
                     if (!frag) {
-                        audit_refused("error", "reason=authorization_unavailable");
+                        if (audit_fn)
+                            audit_fn(req, "policy.create", "error", "policy", name,
+                                     "reason=authorization_unavailable source=product_pack");
                         return std::unexpected(std::string(kProductPackDbErrorPrefix) +
                                                "policy " + name + ": its fragment could not be read");
                     }
                     if (!*frag)
                         return std::unexpected("fragment '" + fragment_ref + "' not found");
-                    if (!(*frag)->instruction_pairs.empty()) {
-                        if (!policy_binding_refusal_fn) {
-                            audit_refused("error", "reason=authorize_unwired");
-                            return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
-                                                   "policy authorization is not available");
-                        }
-                        if (const auto refusal =
-                                policy_binding_refusal_fn(req, (*frag)->instruction_pairs)) {
-                            const auto cls = classify_authority_refusal(refusal->status);
-                            std::string detail = "reason=" + std::string(cls.reason);
-                            if (!refusal->denial_reason.empty())
-                                detail += " dispatch_reason=" + audit_token(refusal->denial_reason);
-                            audit_refused(cls.result, detail);
-                            if (refusal->status == 503)
-                                return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
-                                                       "policy " + name + " could not be authorized: " +
-                                                       refusal->message);
-                            // The same `error.reason` the fragment arm gives: the first refusal's
-                            // dispatch token (`second_person_required`, `forbidden`, ...).
-                            if (authz_refusal_reason.empty())
-                                authz_refusal_reason = refusal->denial_reason;
-                            return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) +
-                                                   "policy " + name +
-                                                   " is not authorized for the installing principal: " +
-                                                   refusal->message);
-                        }
-                    }
+                    if (auto authorized = authorize_policy_pairs(name, (*frag)->instruction_pairs);
+                        !authorized)
+                        return std::unexpected(std::move(authorized.error()));
                 }
                 return policy_store->create_policy(yaml_source);
             } else if (kind == "Workflow") {
@@ -4999,7 +5151,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         // silently drops which ones and why behind a bare "installed" response.
         InstallPartialResult partial_result;
         auto result = product_pack_store->install(yaml_bundle, install_fn, compensate_fn,
-                                                  idempotency_key, &partial_result);
+                                                  idempotency_key, &partial_result, precheck_fn);
         if (!result) {
             // gov W7.4 R1 UP-1 / compliance CC6.7 / sre B2: SOC 2 CC6.7
             // requires "all access decisions logged". The pack-install
@@ -5029,9 +5181,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 yuzu::server::is_generic_db_error(result.error()) ||
                 std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix) ||
                 std::string_view(result.error()).starts_with(kProductPackAuthzMisconfiguredPrefix);
-            audit_fn(req, "product_pack.install", outage ? "error" : "denied",
-                     "ProductPack", "",
-                     yuzu::server::genericize_db_error("product_pack.install", result.error()));
+            audit_fn(req, "product_pack.install", outage ? "error" : "denied", "ProductPack", "",
+                     yuzu::server::is_generic_db_error(result.error())
+                         ? product_pack_db_error_text("product_pack.install", result.error())
+                         : result.error());
             res.status = product_pack_error_status(result.error());
             detail::A4ErrorOpts opts;
             if (std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix)) {
