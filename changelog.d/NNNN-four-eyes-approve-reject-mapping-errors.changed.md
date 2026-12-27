@@ -15,7 +15,7 @@
   multi-slice read also refuses a reviewer the mapping places on the submitter's person, and an
   unreadable mapping is the retryable store error. A cover refused because the mapping can never be
   decided is counted and its MCP audit row adds `person_mapping_undecidable=<cause>`. A schedule
-  firing an approved ticket applies the same check: a ticket that fails it does not fire, the
+  firing an approved ticket applies the same check: a ticket that fails it is retired without firing, the
   occurrence writes an `instruction.schedule_fired` `denied` row (detail
   `approval_person_mapping_refused`) and asks for a fresh approval, and a mapping that cannot be
   read holds the occurrence. A client that retried every failure unchanged

@@ -744,8 +744,8 @@ Four-eyes asks whether the reviewer is the same human as the submitter (and, whe
 excluded reviewers, as any of them). Yuzu answers it from a mapping of accounts to people, so that one
 human with two accounts is not counted as two reviewers. The same question is asked when an approved
 request is redeemed through MCP or a file search job, when a schedule fires an approved ticket, and by the Approvals page when
-it decides which buttons to show. A schedule ticket that fails it does not fire: the occurrence asks for a fresh approval
-instead (see [An ambiguous account link](server-admin.md#an-ambiguous-account-link)).
+it decides which buttons to show. A schedule ticket that fails it is retired without firing, and the occurrence asks for a
+fresh approval instead (see [An ambiguous account link](server-admin.md#an-ambiguous-account-link)).
 
 - **A mapped account is compared by person, an unmapped account by account name.** Two accounts are the
   same human when any person id of one equals any person id of the other. An account with no person is the
