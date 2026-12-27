@@ -28283,6 +28283,45 @@ private:
                     ops.guards = guaranteed_state_store_.get();
                     return guardian::read_baseline_view(ops, baseline_id);
                 };
+                // deploy_guardian_baseline / delete_guardian_baseline: the same operations the REST
+                // twins and the dashboard buttons run. The push is the REST route's own: the plain
+                // literal `false` for emit_verdicts (#5718), so a deploy or delete cannot ask an agent
+                // for verdicts. guardian_push_fn_ is read when called, never at registration.
+                const auto lifecycle_deps = [this]() {
+                    guardian::BaselineOpsDeps ops;
+                    ops.baselines = baseline_store_.get();
+                    ops.guards = guaranteed_state_store_.get();
+                    ops.push_fn = [this](const std::string& push_scope, bool push_full_sync) -> int {
+                        return guardian_push_fn_ ? guardian_push_fn_(push_scope, push_full_sync, false, {})
+                                                 : -1;
+                    };
+                    return ops;
+                };
+                tool_deps.guardian_baseline_lifecycle_fn =
+                    [lifecycle_deps](guardian::BaselineLifecycleAction action,
+                                     const std::string& baseline_id,
+                                     const guardian::BaselineLifecycleInput& input,
+                                     const std::string& actor, std::function<bool()> attempt) {
+                        if (!attempt) {
+                            guardian::BaselineOpResult refused;
+                            refused.status = guardian::BaselineOpStatus::AuditRefused;
+                            refused.error = "attempt audit row not recorded";
+                            return refused;
+                        }
+                        auto ops = lifecycle_deps();
+                        ops.actor_fn = [&actor]() -> std::optional<std::string> { return actor; };
+                        ops.attempt_fn = std::move(attempt);
+                        return action == guardian::BaselineLifecycleAction::Deploy
+                                   ? guardian::deploy_baseline(ops, baseline_id, input)
+                                   : guardian::delete_baseline(ops, baseline_id, input);
+                    };
+                tool_deps.guardian_baseline_precheck_fn =
+                    [lifecycle_deps](guardian::BaselineLifecycleAction action,
+                                     const std::string& baseline_id,
+                                     const guardian::BaselineLifecycleInput& input) {
+                        return guardian::precheck_baseline_lifecycle(lifecycle_deps(), action,
+                                                                     baseline_id, input);
+                    };
             }
             // The registry path carries no session, and the two dashboard-layout tools key the
             // caller's OWN layout on the session username: re-resolve it from the request, the

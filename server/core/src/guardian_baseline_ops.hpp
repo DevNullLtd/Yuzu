@@ -98,46 +98,6 @@ BaselineOpResult update_baseline(const BaselineOpsDeps& deps, const std::string&
 /// dashboard's wording of its deploy confirmation.
 [[nodiscard]] bool baseline_member_is_armable(const GuaranteedStateRuleRow& row);
 
-/// What a deploy reads about the Baseline's members before it writes, computed in ONE place
-/// (`probe_baseline_deploy`, and inside `deploy_baseline` from the same reads), so the deploy, the
-/// approval gate of a twin and the refusals all see the same figures.
-struct BaselineDeployProbe {
-    std::string name;
-    bool was_deployed{false};
-    /// The Baseline row's `updated_at` as read.
-    std::int64_t updated_at{0};
-    std::size_t member_count{0};
-    /// The Guard rows the store holds.
-    std::size_t rules_total{0};
-    /// Members an agent can arm: enabled, a valid rule id, a spec within the depth cap and a
-    /// structured spec with a recognised spark and assertion that fit together (the full-sync
-    /// push's own test, `push_row_is_deliverable` plus `push_row_has_armable_spec`). Zero is an
-    /// empty rule set.
-    std::size_t effective_rules{0};
-    /// Enabled members that name no Guard, or whose enforcement mode is not `audit`; and enabled
-    /// members in `audit` mode. A disabled member counts in neither.
-    std::size_t enforcing_members{0};
-    std::size_t observing_members{0};
-    /// True when every enabled member resolves to a Guard in `audit` mode (vacuously true with no
-    /// enabled member). Anything else, a member that names no Guard included, is not observe-only.
-    bool observe_only{false};
-    /// Lower-case SHA-256 hex over the members' `rule_id TAB enabled TAB enforcement_mode` lines
-    /// (`enabled` is `1` or `0`; a member that names no Guard reads `rule_id TAB ? TAB ?`), sorted
-    /// by rule id and joined by LF. It changes when a member is added or removed, enabled or
-    /// disabled, or moves between modes. Empty when the digest provider failed (then no digest
-    /// check can pass and an approval cannot be bound).
-    std::string member_state_sha256;
-};
-
-/// What `precheck_baseline_lifecycle` found: the figures a gate or a handler needs about a deploy
-/// or a delete before any write. `probe` is filled for a deploy only.
-struct BaselineLifecyclePrecheck {
-    std::string name;
-    bool was_deployed{false};
-    std::int64_t updated_at{0};
-    BaselineDeployProbe probe;
-};
-
 /// The reads of a deploy, no write: the Baseline, its members (degrade-distinguishable) and the Guard
 /// rows those members resolve against. A refusal carries `StoreUnavailable`, `ReadDegraded`,
 /// `NotFound` or `MemberReadDegraded` exactly as `deploy_baseline` would. With members to resolve

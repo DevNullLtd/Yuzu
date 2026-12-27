@@ -344,14 +344,40 @@ inline constexpr std::array<std::string_view, 3> kApprovalExemptTools = {
     return false;
 }
 
-/// `requires_approval()` for a named tool: false for the tools on `kApprovalExemptTools`.
+/// MCP tools that need an approval ticket although their (securable, operation) pair is not one
+/// `requires_approval()` gates. CLOSED LIST, name-keyed for the reason `kApprovalExemptTools` is:
+/// `AuthRoutes::require_permission` mirrors the pair-keyed rule on every non-MCP transport, so a
+/// pair-level entry would also gate every REST route that shares the pair. The entry is read ONLY
+/// through `requires_approval_for_tool()`, so the REST mirror is untouched.
+///
+///   deploy_guardian_baseline (GuaranteedState:Push): a deploy replaces what every agent enforces,
+///     so the MCP tool needs a ticket bound to the exact member set and each member's enforcement
+///     mode. The tool's own gate waives the ticket for ONE call when every enabled member Guard is
+///     in audit (observe-only) mode, decided per call from a fresh read and re-checked inside the
+///     deploy at snapshot time (mcp_baseline_lifecycle_gate.hpp). The REST twin has no ticket; it
+///     refuses an MCP-tier credential instead.
+inline constexpr std::array<std::string_view, 1> kApprovalForcedTools = {"deploy_guardian_baseline"};
+
+[[nodiscard]] constexpr bool tool_forced_approval(std::string_view tool) {
+    for (const auto t : kApprovalForcedTools) {
+        if (t == tool)
+            return true;
+    }
+    return false;
+}
+
+/// `requires_approval()` for a named tool: false for the tools on `kApprovalExemptTools`, true for
+/// the tools on `kApprovalForcedTools` at every tier that reaches the gate.
 /// Every MCP-side consumer of the approval rule (the C8 gate, the boot validator, the metric
-/// pre-seeding list) goes through this one function so they cannot disagree about an exempt tool.
+/// pre-seeding list) goes through this one function so they cannot disagree about an exempt or a
+/// forced tool.
 [[nodiscard]] inline bool requires_approval_for_tool(std::string_view mcp_tier,
                                                      std::string_view tool,
                                                      std::string_view securable_type,
                                                      std::string_view operation) {
-    return !tool_exempt_from_approval(tool) && requires_approval(mcp_tier, securable_type, operation);
+    if (tool_exempt_from_approval(tool))
+        return false;
+    return tool_forced_approval(tool) || requires_approval(mcp_tier, securable_type, operation);
 }
 
 } // namespace yuzu::server::mcp
