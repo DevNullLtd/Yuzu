@@ -769,5 +769,5 @@ exception:
 
 This is not a template: a store that wants a request-wide cross-replica turn needs its own entry here.
 The held-nothing alternative (a claim row under a database-clock lease, or one `pg_advisory_xact_lock`
-transaction through a cross-store query owner, rule 3) removes the exception. No issue number is
-recorded for it in this update.
+transaction through a cross-store query owner, rule 3) removes the exception. It is tracked in
+#11041.
