@@ -492,6 +492,7 @@ agent_test_exe = executable(
     'unit/test_wifi_corewlan.cpp',
     'unit/test_wifi_parsers.cpp',           # PKG-WIFI: pure nmcli/iw/iwlist/iwconfig/airport/
                                               # system_profiler text parsers + NM D-Bus AP-tuple helpers
+    'unit/test_wifi_win.cpp',               # PR14.6: pure Windows list_networks / connected decisions over an injected WLAN read
     'unit/test_wifi_local_dispatcher.cpp',  # PKG-WIFI remediation: real wifi.dylib/.so driven
                                               # end to end via LocalDispatcher (POSIX-only; a no-op
                                               # TU on Windows via the file's own #ifndef _WIN32 guard),
@@ -747,6 +748,7 @@ agent_test_exe = executable(
     'unit/test_win_directory_read.cpp',         # agent-core bounded computer-DN and directory-site reads (injected readers, own test slots)
     'unit/test_device_identity_win.cpp',        # device_identity Windows decisions
     'unit/test_win_adapter_list.cpp',           # agent-core bounded network adapter list
+    'unit/test_win_wlan.cpp',                   # agent-core bounded WLAN network and connection reads
     'unit/test_win_etw_sessions.cpp',           # agent-core bounded ETW session read
     'unit/test_win_physical_drives.cpp',        # agent-core bounded physical-drive bus and seek-penalty read
     'unit/test_win_file_hash.cpp',              # agent-core bounded, cancellable SHA-256 of a held file handle
@@ -4997,6 +4999,15 @@ test('components definition columns',
 test('middleware definition columns',
   _python3_test,
   args: [files('test_middleware_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# device.wifi.connected (content/definitions/wifi.yaml): row_kind first with the discriminator, then the seven cells
+# format_connected_row writes.
+test('wifi definition columns',
+  _python3_test,
+  args: [files('test_wifi_definition.py')],
   suite: 'docs',
   timeout: 30,
 )
