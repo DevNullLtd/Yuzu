@@ -452,7 +452,9 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
         if (!queued_for_this_occurrence) {
             // The integrity check consume_ticket makes (four-eyes P3): the person mapping can have
             // changed since the approval, so the reviewer may no longer be a second person. A check
-            // that decided nothing HOLDS the occurrence, like an unreadable liveness.
+            // that decided nothing HOLDS the occurrence, like an unreadable liveness. The check is
+            // a pooled read and is not held to the claim below: a mapping change that commits in
+            // between is not seen (approval_integrity_fault; version pins are the plan's P5).
             const auto verdict = d_.approval_manager->schedule_redemption_check(a);
             if (!verdict) {
                 // A mapping outage holds every waiting schedule on every tick: one warn per

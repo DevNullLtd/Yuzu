@@ -496,7 +496,10 @@ std::optional<IntegrityFault> request_binding_fault(const std::string& request_j
 // `held`: the caller's connection on the held redemption path (the mapping rows are read
 // on it, locked FOR SHARE after the approval row, so no second lease is taken), or null on the
 // pooled paths (consume_ticket without a caller connection, and schedule_redemption_check),
-// which hold no lease at this point.
+// which hold no lease at this point. On a pooled path the mapping is read on its own snapshot and
+// is not held to the spend that follows (the consume CAS, or the schedule's outbox claim): a
+// mapping change that commits between this check and the spend is not seen, as on the review
+// path. Holding the decision to the spend (mapping version pins) is the plan's P5.
 std::optional<IntegrityFault> approval_integrity_fault(const Approval& a,
                                                        const HumanRootResolver& resolver,
                                                        pg_conn* held) {

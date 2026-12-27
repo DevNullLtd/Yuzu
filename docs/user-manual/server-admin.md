@@ -5268,7 +5268,7 @@ The helper is **non-fatal when no local cluster is found** (prints install hints
 
 ### Account-to-person store: link triggers
 
-The four-eyes account-to-person store (schema `account_person_store`) records every change a SCIM link makes to an identity's person (see [Who counts as the same person](instructions.md#who-counts-as-the-same-person)). It does so with four triggers it owns on the SCIM link tables, `scim_store.identity_links` and `scim_store.saml_identity_links`. At boot the server checks that its three tables and sequence (`principal_version`, `link_change_history`, `mapping_version_seq`), both trigger functions (`bump_link_version`, `bump_truncated_links`) and all four triggers exist, and that every trigger is `ENABLE ALWAYS`. If any is missing, or enabled in another state, the server does not start: without them a link change would not raise a mapping version or write its history row.
+The four-eyes account-to-person store (schema `account_person_store`) records every change a SCIM link makes to an identity's person (see [Who counts as the same person](instructions.md#who-counts-as-the-same-person)). It does so with four triggers it owns on the SCIM link tables, `scim_store.identity_links` and `scim_store.saml_identity_links`: on each table a row trigger that records every link change (`account_person_link_version`) and a statement trigger that refuses a `TRUNCATE` (`account_person_link_no_truncate`). At boot the server checks that its three tables and sequence (`principal_version`, `link_change_history`, `mapping_version_seq`), both trigger functions (`bump_link_version`, `refuse_link_truncate`) and all four triggers exist, and that every trigger is `ENABLE ALWAYS`. If any is missing, or enabled in another state, the server does not start: without them a link change would not raise a mapping version or write its history row.
 
 **What you see.** The server logs `[PG] Refusing to start: account-to-person mapping store failed to open (<reason>)` and stops. `<reason>` is one of:
 
@@ -5295,9 +5295,9 @@ ORDER BY 1, 2;
 
 ```sql
 ALTER TABLE scim_store.identity_links      ENABLE ALWAYS TRIGGER account_person_link_version;
-ALTER TABLE scim_store.identity_links      ENABLE ALWAYS TRIGGER account_person_link_truncate;
+ALTER TABLE scim_store.identity_links      ENABLE ALWAYS TRIGGER account_person_link_no_truncate;
 ALTER TABLE scim_store.saml_identity_links ENABLE ALWAYS TRIGGER account_person_link_version;
-ALTER TABLE scim_store.saml_identity_links ENABLE ALWAYS TRIGGER account_person_link_truncate;
+ALTER TABLE scim_store.saml_identity_links ENABLE ALWAYS TRIGGER account_person_link_no_truncate;
 ```
 
 **Remedy: a trigger is missing** (a restore or a change to the SCIM store dropped or recreated a link table, which removes its triggers). Recreate it, then mark it `ENABLE ALWAYS` as above (the statements are the ones the migration ran; repeat for `saml_identity_links` with the same names):
@@ -5306,12 +5306,12 @@ ALTER TABLE scim_store.saml_identity_links ENABLE ALWAYS TRIGGER account_person_
 CREATE TRIGGER account_person_link_version
   AFTER INSERT OR UPDATE OR DELETE ON scim_store.identity_links
   FOR EACH ROW EXECUTE FUNCTION account_person_store.bump_link_version();
-CREATE TRIGGER account_person_link_truncate
-  AFTER TRUNCATE ON scim_store.identity_links
-  FOR EACH STATEMENT EXECUTE FUNCTION account_person_store.bump_truncated_links();
+CREATE TRIGGER account_person_link_no_truncate
+  BEFORE TRUNCATE ON scim_store.identity_links
+  FOR EACH STATEMENT EXECUTE FUNCTION account_person_store.refuse_link_truncate();
 ```
 
-A link change made while the triggers were missing or disabled has no history row and did not raise a version. Approval decisions are not affected, because they read the link rows at the moment of the decision; what is missing is the record of the change, so note the window in the change ticket.
+A link change made while the triggers were missing or disabled has no history row and did not raise a version, and a `TRUNCATE` made then was not refused. Approval decisions are not affected, because they read the link rows at the moment of the decision; what is missing is the record of the change, so note the window in the change ticket.
 
 **If a table, the sequence or a function is missing,** restore the `account_person_store` schema from the backup taken with the rest of the database. Do not drop the schema to start over: every administrator-set person and the whole link history are in it, and a restart would not recreate it, because the applied migration version stays recorded in `public.schema_meta`. If no backup exists, stop and keep the database as it is until the maintainers have advised.
 
@@ -5331,7 +5331,7 @@ If one of the two identities must lose access, disable it at its identity provid
 
 Too many `#` characters (`too_many_splits`) and a name over 2048 bytes or holding a NUL byte (`name_invalid`) are faults of the account name itself; no link change clears them.
 
-Do **not** `TRUNCATE` a link table either: it is a change to the link tables like any other, and on a running server it can also deadlock with a locking read of the person mapping, where Postgres may abort either side (an aborted read answers a retryable `503`).
+A `TRUNCATE` of either link table is refused: Postgres answers `account_person_store: scim_store.<table> cannot be truncated` (SQLSTATE `23000`) and nothing is removed. A `TRUNCATE` names no rows, so the store could not record which links it removed. Do not disable the trigger to get past it: the boot check then refuses to start, and the removed links leave no history.
 
 ### Backing up PostgreSQL state
 
