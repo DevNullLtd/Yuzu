@@ -266,6 +266,12 @@ std::string render_baseline_form(const std::vector<std::string>& guard_names,
     const std::string title = editing ? "Edit Baseline" : "New Baseline";
     const std::string submit = editing ? "Save changes" : "Create Baseline (draft)";
     const std::string name_val = editing ? (" value=\"" + html_escape(edit.name) + "\"") : "";
+    // The version token is an integer formatted here, never caller text.
+    const std::string version_field =
+        (editing && edit.updated_at)
+            ? ("<input type=\"hidden\" name=\"expected_updated_at\" value=\"" +
+               std::to_string(*edit.updated_at) + "\">")
+            : std::string{};
 
     std::string h =
         "<div class=\"gs-modal-card\">"
@@ -274,7 +280,7 @@ std::string render_baseline_form(const std::vector<std::string>& guard_names,
         "<div class=\"gs-modal-header\"><h3>" + title + "</h3>"
         "<button type=\"button\" class=\"gs-modal-close\" onclick=\"guardianCloseModal()\" "
         "aria-label=\"Close\">&times;</button></div>"
-        "<div class=\"gs-modal-body\">"
+        "<div class=\"gs-modal-body\">" + version_field +
         "<label>Name</label><input name=\"name\" placeholder=\"CIS Windows L1\"" + name_val +
         " required>"
         "<div class=\"gs-hint\">Device targeting (included / excluded management groups) and deploy "
