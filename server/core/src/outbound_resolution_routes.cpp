@@ -1,6 +1,6 @@
 /// @file outbound_resolution_routes.cpp
-/// `/api/v1/outbound/requests/{id}/cancel` and `/resolve` - see outbound_resolution_routes.hpp for
-/// the gate, body, answer and audit contract.
+/// `/api/v1/outbound/requests/{id}/cancel`, `/resolve`, `/replay` and `/preview` - see
+/// outbound_resolution_routes.hpp for the gate, body, answer and audit contract.
 
 #include "outbound_resolution_routes.hpp"
 
@@ -24,11 +24,14 @@ namespace {
 
 using json = nlohmann::json;
 
-// The pre-routing cap of /api/v1/outbound/requests is the outer bound of these two POSTs; the
+// The pre-routing cap of /api/v1/outbound/requests is the outer bound of these three POSTs; the
 // handler's own, tighter cap is kResolutionBodyMaxBytes.
 static_assert(resolve_body_cap("POST", "/api/v1/outbound/requests/abc/resolve").max_body_bytes >=
                   ob::kResolutionBodyMaxBytes,
               "the pre-routing body cap must not be tighter than the resolve handler's");
+static_assert(resolve_body_cap("POST", "/api/v1/outbound/requests/abc/replay").max_body_bytes >=
+                  ob::kResolutionBodyMaxBytes,
+              "the pre-routing body cap must not be tighter than the replay handler's");
 
 const std::string kTargetType{ob::kRequestTargetType};
 
@@ -97,6 +100,17 @@ std::expected<std::optional<std::string>, ob::ResolutionBodyFault> note_of(const
     return std::optional<std::string>{*text};
 }
 
+/// The `preview_token` of `doc`: a fault for a wrong type or a token the service would not look at.
+std::expected<std::string, ob::ResolutionBodyFault> preview_token_of(const json& value) {
+    const auto* text = value.get_ptr<const std::string*>();
+    if (text == nullptr)
+        return fault("preview_token must be a string");
+    if (!ob::valid_preview_token(*text))
+        return fault(
+            "preview_token must be 32 lower-case hexadecimal digits, as the preview gave it");
+    return *text;
+}
+
 } // namespace
 
 namespace outbound {
@@ -110,7 +124,7 @@ std::expected<ResolveBody, ResolutionBodyFault> parse_resolve_body(std::string_v
     for (const auto& item : doc.items()) {
         const std::string_view key = item.key();
         if (key != "action" && key != "expected_attempt_no" && key != "external_ref" &&
-            key != "confirm_duplicate_risk" && key != "note")
+            key != "confirm_duplicate_risk" && key != "preview_token" && key != "note")
             return fault("the body holds an unknown field");
     }
 
@@ -153,6 +167,51 @@ std::expected<ResolveBody, ResolutionBodyFault> parse_resolve_body(std::string_v
             return fault("confirm_duplicate_risk applies to the action send_again only");
     }
 
+    if (const auto it = doc.find("preview_token"); it != doc.end()) {
+        if (out.action != ResolveAction::SendAgain)
+            return fault("preview_token is accepted only with the action send_again");
+        auto token = preview_token_of(*it);
+        if (!token)
+            return std::unexpected(token.error());
+        out.preview_token = std::move(*token);
+    }
+
+    auto note = note_of(doc);
+    if (!note)
+        return std::unexpected(note.error());
+    out.note = std::move(*note);
+    return out;
+}
+
+std::expected<ReplayBody, ResolutionBodyFault> parse_replay_body(std::string_view body) {
+    auto parsed = parse_strict(body, kResolutionBodyMaxBytes);
+    if (!parsed || !parsed->is_object())
+        return fault(kNotObject);
+    const json& doc = *parsed;
+
+    for (const auto& item : doc.items()) {
+        const std::string_view key = item.key();
+        if (key != "expected_attempt_no" && key != "preview_token" && key != "note")
+            return fault("the body holds an unknown field");
+    }
+
+    ReplayBody out;
+    const auto attempt_it = doc.find("expected_attempt_no");
+    const auto attempt = attempt_it == doc.end()
+                             ? std::nullopt
+                             : integer_in(*attempt_it, 1, std::numeric_limits<std::int32_t>::max());
+    if (!attempt)
+        return fault("expected_attempt_no is required and must be a positive integer");
+    out.expected_attempt_no = static_cast<std::int32_t>(*attempt);
+
+    const auto token_it = doc.find("preview_token");
+    if (token_it == doc.end())
+        return fault("preview_token is required: read the preview of the request first");
+    auto token = preview_token_of(*token_it);
+    if (!token)
+        return std::unexpected(token.error());
+    out.preview_token = std::move(*token);
+
     auto note = note_of(doc);
     if (!note)
         return std::unexpected(note.error());
@@ -176,15 +235,50 @@ parse_cancel_body(std::string_view body) {
 }
 
 std::string state_remediation(const ResolutionFailure& failure) {
-    if (!failure.current_state)
+    const bool has_refusal = failure.error == ResolutionError::NotReplayable && failure.refusal;
+    if (!failure.current_state && !has_refusal)
         return {};
     const auto refusal = resolution_refusal_of(failure.error);
     std::string out{refusal.remediation};
-    if (!out.empty())
-        out += "; ";
-    out += "the request is now ";
-    out += state_name(*failure.current_state);
+    if (has_refusal) {
+        if (!out.empty())
+            out += "; ";
+        out += "a send would be refused as ";
+        out += preview_refusal_name(*failure.refusal);
+    }
+    if (failure.current_state) {
+        if (!out.empty())
+            out += "; ";
+        out += "the request is now ";
+        out += state_name(*failure.current_state);
+    }
     return out;
+}
+
+json preview_view(const ReplayPreview& preview) {
+    json headers = json::array();
+    for (const auto& h : preview.headers) {
+        // A credential header is named, never valued, whatever the preview held.
+        headers.push_back(json{{"name", h.name},
+                               {"value", h.credential ? std::string{"[credential]"} : h.value},
+                               {"credential", h.credential}});
+    }
+    json masked = json::array();
+    for (const auto& variable : preview.masked)
+        masked.push_back(variable);
+    return json{{"request_id", preview.request_id},
+                {"state", std::string{state_name(preview.state)}},
+                {"next_generation", preview.next_generation},
+                {"guarantee", std::string{name(preview.guarantee)}},
+                {"method", preview.method},
+                {"url", preview.url},
+                {"headers", std::move(headers)},
+                {"content_type", preview.content_type},
+                {"body", preview.body},
+                {"body_shown", preview.body_shown},
+                {"masked", std::move(masked)},
+                {"paused", preview.paused},
+                {"preview_token", preview.preview_token}};
 }
 
 } // namespace outbound
@@ -208,10 +302,12 @@ void OutboundResolutionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         rest_error(res, status, message, reason);
     };
 
-    // The gates both routes share, in the order of the file comment. Returns the session, or
-    // nullopt when a gate wrote the answer.
-    const auto gate = [this](const httplib::Request& req, httplib::Response& res,
-                                             const char* verb, const std::string& id) -> std::optional<auth::Session> {
+    // The gates the routes share, in the order of the file comment. Returns the session, or
+    // nullopt when a gate wrote the answer. `write` is false for the preview, a read: it has no
+    // same-site check.
+    const auto gate = [this](const httplib::Request& req, httplib::Response& res, const char* verb,
+                             const std::string& id,
+                             bool write = true) -> std::optional<auth::Session> {
         prepare(res);
         if (!deps_.auth_fn || !deps_.perm_fn) {
             rest_error(res, 503, "service unavailable"); // a wiring fault lasts until a restart
@@ -228,7 +324,7 @@ void OutboundResolutionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         // MCP-tier token, and tells a supervised MCP-tier token to use the MCP tool.
         if (!deps_.perm_fn(req, res, kTargetType, "Write"))
             return std::nullopt;
-        if (deps_.write_gate.refuse_cross_site(deps_.audit_fn, req, res, verb))
+        if (write && deps_.write_gate.refuse_cross_site(deps_.audit_fn, req, res, verb))
             return std::nullopt;
         return session;
     };
@@ -342,9 +438,73 @@ void OutboundResolutionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                   command.expected_attempt_no = body->expected_attempt_no;
                   command.external_ref = std::move(body->external_ref);
                   command.confirm_duplicate_risk = body->confirm_duplicate_risk;
+                  command.preview_token = std::move(body->preview_token);
                   command.note = std::move(body->note);
                   answer(res, deps_.resolve_fn(actor_of(req, *session, res), command));
               });
+
+    sink.Post(
+        R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/replay)",
+        [this, gate, gate_tail, refuse_audited, actor_of, answer](const httplib::Request& req,
+                                                                  httplib::Response& res) {
+            const std::string id = req.matches[1].str();
+            const auto session = gate(req, res, "outbound.request.replay", id);
+            if (!session)
+                return;
+            if (deps_.step_up_fn &&
+                !deps_.step_up_fn(req, res, *session, "POST /api/v1/outbound/requests/{id}/replay"))
+                return;
+            if (!gate_tail(req, res))
+                return;
+            auto body = ob::parse_replay_body(req.body);
+            if (!body) {
+                refuse_audited(req, res, "outbound.request.replay", id, 400, body.error().message,
+                               "bad_body");
+                return;
+            }
+            if (!deps_.replay_fn) {
+                rest_error(res, 503, "service unavailable");
+                return;
+            }
+            ob::ReplayCommand command;
+            command.id = id;
+            command.expected_attempt_no = body->expected_attempt_no;
+            command.preview_token = std::move(body->preview_token);
+            command.note = std::move(body->note);
+            answer(res, deps_.replay_fn(actor_of(req, *session, res), command));
+        });
+
+    // The preview is a read of what the next send would be: no step-up, no same-site check, no
+    // body, and no `outbound.request.*` audit row of its own except the denied row an engine
+    // principal's refused call writes in `gate` (a permission refusal also writes the standard
+    // `auth.permission_required` row, or `auth.approval_required` for a supervised MCP-tier token;
+    // the service counts the preview).
+    sink.Get(
+        R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/preview)",
+        [this, gate, gate_tail, actor_of](const httplib::Request& req, httplib::Response& res) {
+            const std::string id = req.matches[1].str();
+            const auto session = gate(req, res, "outbound.request.preview", id, /*write=*/false);
+            if (!session)
+                return;
+            if (!gate_tail(req, res))
+                return;
+            if (!deps_.preview_fn) {
+                rest_error(res, 503, "service unavailable");
+                return;
+            }
+            const auto preview = deps_.preview_fn(actor_of(req, *session, res), id);
+            if (!preview) {
+                const auto refusal = ob::resolution_refusal_of(preview.error().error);
+                const auto remediation = ob::state_remediation(preview.error());
+                rest_error(res, refusal.status, refusal.message, refusal.reason,
+                           remediation.empty() ? refusal.remediation
+                                               : std::string_view{remediation},
+                           refusal.retry_after_seconds);
+                return;
+            }
+            res.status = 200;
+            res.set_content(ok_json(ob::preview_view(*preview)), "application/json");
+        });
 }
 
 } // namespace yuzu::server

@@ -95,21 +95,16 @@ namespace {
 
 #if defined(__APPLE__)
 /// The verified firmlinks of the host, in ONE bounded agent-core call (yuzu::agent::read_macos_firmlinks), asked for
-/// only when a search of `/`, of every volume or of a root on the Data volume sees that volume in its table
-/// (fsr::plan_reads_firmlinks): a search of any other root never walks the Data tree. Only a Completed answer
+/// only when fsr::firmlink_probe_for gives the mount paths: a search of `/`, of every volume or of a root on the Data
+/// volume whose table holds a local mount at `/` and at the Data volume's mount point. Only a Completed answer
 /// with a parsed list gives one; a timeout, a busy or abandoned slot, an unreadable list and a rejected admission all
 /// leave it absent, and the plan then reads the Data volume as firmlinks_only.
 [[nodiscard]] std::optional<std::vector<yuzu::shared::Firmlink>>
 verified_firmlinks_of(const std::string& root, const yuzu::shared::MountTable& table) {
-    if (!yuzu::shared::file_search::plan_reads_firmlinks(root))
+    auto mounts = yuzu::shared::file_search::firmlink_probe_for(root, table);
+    if (!mounts)
         return std::nullopt;
-    const std::string data_volume = yuzu::shared::macos_mount_fold(yuzu::shared::kMacosDataVolume);
-    if (std::ranges::none_of(table.entries, [&](const yuzu::shared::MountEntry& e) {
-            return yuzu::shared::macos_mount_fold(e.mount_point) == data_volume;
-        }))
-        return std::nullopt;
-    auto answer = yuzu::agent::read_macos_firmlinks(yuzu::shared::file_search::firmlink_probe_mounts(table),
-                                                    yuzu::agent::kFirmlinksReadDeadline);
+    auto answer = yuzu::agent::read_macos_firmlinks(std::move(*mounts), yuzu::agent::kFirmlinksReadDeadline);
     if (answer.status != yuzu::agent::BoundedStatus::Completed)
         return std::nullopt;
     return std::move(answer.verified);
@@ -119,15 +114,21 @@ verified_firmlinks_of(const std::string& root, const yuzu::shared::MountTable& t
 } // namespace
 
 /// The host's mount table (fsw::read_mount_table: /proc/<pid>/mountinfo on Linux, getmntinfo_r_np on macOS), streamed
-/// through the keep rule: the table is never held whole. nullopt when it cannot be had in full. On macOS, a table
-/// for `/`, for every volume or for a root on the Data volume also carries the verified firmlinks when the bounded read
-/// answered them.
+/// through the keep rule: the table is never held whole. nullopt when it cannot be had in full, and when `stop` answers
+/// true before the table read or, on macOS, before the firmlink read (a read in flight runs to its own end). On macOS, a
+/// table for `/`, for every volume or for a root on the Data volume also carries the verified firmlinks when the bounded
+/// read answered them.
 std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root,
-                                                       const std::function<bool()>& /*stop*/, bool /*depth_limited*/) {
+                                                       const std::function<bool()>& stop, bool /*depth_limited*/) {
+    if (stop && stop())
+        return std::nullopt;
     auto table = fsw::read_mount_table(keep_for(root));
 #if defined(__APPLE__)
-    if (table)
+    if (table) {
+        if (stop && stop())
+            return std::nullopt;
         table->firmlinks = verified_firmlinks_of(root, *table);
+    }
 #endif
     return table;
 }
