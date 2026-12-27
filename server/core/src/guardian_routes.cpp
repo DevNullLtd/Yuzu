@@ -1696,12 +1696,14 @@ constexpr const char* kDeleteAckConfirm =
     " This Baseline is deployed: confirming also acknowledges that every Guard only this "
     "Baseline delivers stops being enforced on all in-scope agents.";
 
-// A deploy or a delete the shared operation refused for want of the acknowledgement. The buttons
-// that send the request are htmx (a swap that drops the body) or a fetch that shows a failed
-// request's short body as a toast, so the answer is a 400 with a short plain-text message and the
-// same text as a toast trigger. Nothing was changed.
-void refuse_lifecycle_unacknowledged(httplib::Response& res, const std::string& message) {
-    res.status = 400;
+// A deploy or a delete the shared operation refused for want of the acknowledgement (400), or
+// because the Baseline changed after the operation read it (409). The buttons that send the
+// request are htmx (a swap that drops the body) or a fetch that shows a failed request's short
+// body as a toast, so the answer is a short plain-text message with the same text as a toast
+// trigger. Nothing was changed.
+void refuse_lifecycle_unacknowledged(httplib::Response& res, const std::string& message,
+                                     int status = 400) {
+    res.status = status;
     nlohmann::json toast;
     toast["showToast"] = {{"message", message}, {"level", "warning"}};
     res.set_header("HX-Trigger", toast.dump());
@@ -1843,6 +1845,17 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
             res, "Deploy refused: none of this Baseline's Guards can be armed by an agent. "
                  "Reload the page, then confirm the deploy again.");
         return;
+    case guardian::BaselineOpStatus::PreconditionFailed:
+        // The write compares the version token of the row the deploy read, so a Baseline that
+        // changed after that read is refused and nothing is deployed.
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
+                                            "denied", "GuaranteedState", baseline_id,
+                                            "baseline changed since it was read");
+        refuse_lifecycle_unacknowledged(
+            res, "Deploy refused: the Baseline changed while the deploy was being prepared. "
+                 "Nothing was deployed. Reload the page, review the Baseline, then deploy again.",
+            409);
+        return;
     case guardian::BaselineOpStatus::StoreUnavailable:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.deploy",
                                             "denied", "GuaranteedState", baseline_id,
@@ -1878,14 +1891,13 @@ void GuardianRoutes::deploy_baseline(const httplib::Request& req, httplib::Respo
         return;
     case guardian::BaselineOpStatus::ActorUnavailable:
         return; // 401 written: the gate's credential is gone, so nothing is deployed
-    // The dashboard attaches no attempt hook, and a deploy has no input to refuse or collide, so
-    // the statuses after StoreFailure cannot occur here; they are named so a new status is a
+    // The dashboard attaches no attempt hook, sends no version token and has no input to refuse or
+    // collide, so the statuses after StoreFailure cannot occur here; they are named so a new status is a
     // compile error rather than a silent fall-through.
     case guardian::BaselineOpStatus::StoreFailure:
     case guardian::BaselineOpStatus::Invalid:
     case guardian::BaselineOpStatus::Conflict:
     case guardian::BaselineOpStatus::AuditRefused:
-    case guardian::BaselineOpStatus::PreconditionFailed:
     case guardian::BaselineOpStatus::PreconditionRequired:
     case guardian::BaselineOpStatus::MemberSetChanged:
     case guardian::BaselineOpStatus::ApprovalNowRequired:
@@ -2056,6 +2068,15 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
             res, "Delete refused: the Baseline is deployed. Reload the page, then confirm the "
                  "delete again.");
         return;
+    case guardian::BaselineOpStatus::PreconditionFailed:
+        (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
+                                            "denied", "GuaranteedState", baseline_id,
+                                            "baseline changed since it was read");
+        refuse_lifecycle_unacknowledged(
+            res, "Delete refused: the Baseline changed while the delete was being prepared. "
+                 "Nothing was deleted. Reload the page, review the Baseline, then delete again.",
+            409);
+        return;
     case guardian::BaselineOpStatus::StoreUnavailable:
         (void)detail::emit_behavioral_audit(audit_fn_, req, res, "guaranteed_state.baseline.delete",
                                             "denied", "GuaranteedState", baseline_id,
@@ -2078,7 +2099,6 @@ void GuardianRoutes::delete_baseline_action(const httplib::Request& req, httplib
     case guardian::BaselineOpStatus::Conflict:
     case guardian::BaselineOpStatus::ActorUnavailable:
     case guardian::BaselineOpStatus::AuditRefused:
-    case guardian::BaselineOpStatus::PreconditionFailed:
     case guardian::BaselineOpStatus::PreconditionRequired:
     case guardian::BaselineOpStatus::MemberSetChanged:
     case guardian::BaselineOpStatus::ApprovalNowRequired:

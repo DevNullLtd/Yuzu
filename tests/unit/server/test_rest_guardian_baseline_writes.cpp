@@ -2255,6 +2255,42 @@ TEST_CASE("baseline REST delete: a change that lands after the read is caught by
     CHECK(h.audit[1].detail == "precondition failed");
 }
 
+TEST_CASE("baseline REST deploy and delete: with no If-Match a change after the read is still a 412",
+          "[guardian][baseline_lifecycle][rest][ifmatch][pg]") {
+    // The operations compare the version token of the row they read, so a caller that sent no
+    // If-Match is refused the same way when the Baseline changes between the read and the write.
+    Harness h;
+    h.seed_armable_guard("g.a");
+    h.seed_armable_guard("g.b");
+    const auto draft = h.seed_baseline("B", {"g.a"});
+    h.after_attempt = [&] {
+        REQUIRE(h.baselines->set_members(draft, {"g.a", "g.b"}).has_value());
+        h.after_attempt = nullptr;
+    };
+    auto r = h.deploy(draft);
+    CHECK(r.status == 412);
+    CHECK(h.baselines->get_baseline(draft)->lifecycle == "draft");
+    CHECK(h.push_calls == 0);
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].result == "attempted");
+    CHECK(h.audit[1].result == "denied");
+    CHECK(h.audit[1].detail == "precondition failed");
+
+    // A draft delete refused the same way keeps the row.
+    h.audit.clear();
+    const auto other = h.seed_baseline("C", {"g.a"});
+    h.after_attempt = [&] {
+        REQUIRE(h.baselines->set_members(other, {"g.b"}).has_value());
+        h.after_attempt = nullptr;
+    };
+    auto d = h.del(other);
+    CHECK(d.status == 412);
+    CHECK(h.baselines->get_baseline(other).has_value());
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[1].result == "denied");
+    CHECK(h.audit[1].detail == "precondition failed");
+}
+
 TEST_CASE(
     "baseline REST delete: unknown id is a 404 with a denied row, a malformed id a 400 with no row",
     "[guardian][baseline_lifecycle][rest][pg]") {

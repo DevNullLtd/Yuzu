@@ -453,7 +453,11 @@ BaselineOpResult deploy_baseline(const BaselineOpsDeps& d, const std::string& ba
     // rule_id strings, parsed back in baseline_store.cpp.
     const std::string snapshot = nlohmann::json(*members).dump();
     std::int64_t written_at = 0;
-    if (auto m = d.baselines->mark_deployed(baseline_id, snapshot, *actor, in.expected_updated_at,
+    // The write compares the version token of the row this operation read (or the caller's own
+    // token, which the refusal above has already matched to it), so a Baseline that changed after
+    // the read is refused as stale, never deployed from the earlier reading.
+    if (auto m = d.baselines->mark_deployed(baseline_id, snapshot, *actor,
+                                            in.expected_updated_at.value_or(b->updated_at),
                                             &written_at);
         !m)
         return write_refused(std::move(m.error()));
@@ -495,7 +499,10 @@ BaselineOpResult delete_baseline(const BaselineOpsDeps& d, const std::string& ba
     if (!actor)
         return std::move(actor.error());
 
-    if (auto m = d.baselines->delete_baseline(baseline_id, in.expected_updated_at); !m)
+    // As a deploy's: the write compares the token of the row that was read.
+    if (auto m = d.baselines->delete_baseline(baseline_id,
+                                              in.expected_updated_at.value_or(b->updated_at));
+        !m)
         return write_refused(std::move(m.error()));
 
     BaselineOpResult r;

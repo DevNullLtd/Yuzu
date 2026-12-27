@@ -4771,3 +4771,77 @@ TEST_CASE("baseline buttons carry the acknowledgement only where the action will
                              "enforced on all in-scope agents.',go:'/guardian'") !=
           std::string::npos);
 }
+
+TEST_CASE("baseline deploy (fragment): a Baseline that changes after the read is refused whole",
+          "[pg][guardian_routes][baseline][deploy][precondition]") {
+    // The dashboard sends no If-Match, and the write still compares the version token of the row the
+    // deploy read: a member edit that lands before the write leaves the Baseline a draft and the
+    // fleet untouched, and the operator is told to review it again.
+    Harness h;
+    h.seed_rule(armable_rule("g1", "GuardOne"));
+    h.seed_rule(armable_rule("g2", "GuardTwo"));
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    const auto gen_before = generation(h);
+    // The handler resolves the caller after its reads and before the write: change the Baseline there.
+    h.on_auth_call = [&](int n) {
+        if (n == 2)
+            REQUIRE(h.baselines->set_members("bl1", {"g1", "g2"}).has_value());
+    };
+
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 409);
+    CHECK(res->get_header_value("Content-Type").starts_with("text/plain"));
+    CHECK(res->body.find("Deploy refused: the Baseline changed") != std::string::npos);
+    CHECK(res->body.find("Nothing was deployed.") != std::string::npos);
+    CHECK(res->get_header_value("HX-Trigger").find("\"level\":\"warning\"") != std::string::npos);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == kDeployVerb);
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].target_id == "bl1");
+    CHECK(h.audit_log[0].detail == "baseline changed since it was read");
+    CHECK(h.baselines->get_baseline("bl1")->lifecycle == kBaselineDraft);
+    CHECK(h.pushes.empty());
+    CHECK(generation(h) == gen_before);
+
+    // The edit that caused it was the test's own, one mutation; a second deploy reads the new token.
+    h.on_auth_call = nullptr;
+    h.audit_log.clear();
+    auto again = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    REQUIRE(again != nullptr);
+    CHECK(again->status == 200);
+    CHECK(h.baselines->get_baseline("bl1")->lifecycle == kBaselineDeployed);
+}
+
+TEST_CASE("baseline delete (fragment): a Baseline that changes after the read is refused whole",
+          "[pg][guardian_routes][baseline][delete][precondition]") {
+    // A delete reads one row and writes with that row's version token. A row the write does not
+    // match (the trigger here skips the delete, which is what the statement sees when the row's
+    // token moved after the read) is a refusal: the Baseline stays and the fleet is not converged.
+    Harness h;
+    h.seed_rule(armable_rule("g1", "GuardOne"));
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy") != nullptr);
+    h.audit_log.clear();
+    h.pushes.clear();
+    h.baseline_mutations = 0;
+    baseline_db_exec(h,
+                     "CREATE FUNCTION baseline_store.yuzu_test_skip() RETURNS trigger "
+                     "LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$");
+    baseline_db_exec(h, "CREATE TRIGGER yuzu_test_skip_trg BEFORE DELETE ON baseline_store.baselines "
+                        "FOR EACH ROW EXECUTE FUNCTION baseline_store.yuzu_test_skip()");
+    const auto gen_before = generation(h);
+
+    auto res = post_form(h, std::string("/fragments/guardian/baseline/bl1/delete") + kAckQueryForTest);
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 409);
+    CHECK(res->get_header_value("Content-Type").starts_with("text/plain"));
+    CHECK(res->body.find("Delete refused: the Baseline changed") != std::string::npos);
+    CHECK(res->body.find("Nothing was deleted.") != std::string::npos);
+    CHECK(res->get_header_value("HX-Trigger").find("\"level\":\"warning\"") != std::string::npos);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == kDeleteVerb);
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].detail == "baseline changed since it was read");
+    check_refusal_changed_nothing(h, "bl1", gen_before, kBaselineDeployed);
+}

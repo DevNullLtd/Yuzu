@@ -164,9 +164,11 @@ precheck_baseline_lifecycle(const BaselineOpsDeps& deps, BaselineLifecycleAction
 /// `input.acknowledge_empty_rule_set`. The checks run in this order, all before the hooks and the
 /// first write: the reads, the version token (`PreconditionFailed`), the digest
 /// (`MemberSetChanged`) and observe-only (`ApprovalNowRequired`) conditions, then the interlock.
-/// With `input.expected_updated_at` the write also carries the compare inside its own statement
-/// (a stale token is `PreconditionFailed`, a removed row a `StoreFailure` starting
-/// `kBaselineRowGonePrefix`). The result carries the `updated_at` the write produced.
+/// The write always carries the version compare inside its own statement: the caller's
+/// `input.expected_updated_at` when it sent one, otherwise the `updated_at` of the row the operation
+/// read, so a Baseline that changed after that read is `PreconditionFailed` (a removed row is a
+/// `StoreFailure` starting `kBaselineRowGonePrefix`). The result carries the `updated_at` the write
+/// produced.
 BaselineOpResult deploy_baseline(const BaselineOpsDeps& deps, const std::string& baseline_id,
                                  const BaselineLifecycleInput& input = {});
 

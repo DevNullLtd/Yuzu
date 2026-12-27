@@ -1379,6 +1379,74 @@ TEST_CASE("deploy_baseline: a Guard edit does not move the version token",
     CHECK(deploy_baseline(h.deps(), id, in).status == Status::Ok);
 }
 
+TEST_CASE("deploy_baseline and delete_baseline: a change between the read and the write is a stale "
+          "refusal even when the caller sent no token",
+          "[pg][guardian_baseline_ops][deploy][delete][precondition]") {
+    OpsHarness h;
+    h.seed_armable_guard("live");
+    h.seed_armable_guard("other");
+
+    // A deploy: the member list changes after the operation read it, so the snapshot it was about
+    // to store is not the Baseline's members any more. The write compares the token it read.
+    const auto draft = h.seed_baseline("Core", {"live"});
+    auto d = h.deps();
+    d.attempt_fn = [&] {
+        REQUIRE(h.baselines->set_members(draft, {"live", "other"}).has_value());
+        return true;
+    };
+    h.pushes.clear();
+    const auto gen = h.generation();
+    const auto deployed = deploy_baseline(d, draft);
+    CHECK(deployed.status == Status::PreconditionFailed);
+    CHECK(deployed.error.starts_with(kBaselineStalePrefix));
+    CHECK(h.baselines->get_baseline(draft)->lifecycle == kBaselineDraft);
+    CHECK(h.pushes.empty());
+    CHECK(h.generation() == gen);
+    // The same classification on both transports.
+    for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
+        const auto f = baseline_lifecycle_failure(surface, BaselineLifecycleAction::Deploy, draft,
+                                                  deployed);
+        REQUIRE(f.has_value());
+        CHECK(f->kind == BaselineFailureKind::PreconditionFailed);
+    }
+    // Read again, the deploy applies the members it now sees.
+    CHECK(deploy_baseline(h.deps(), draft).status == Status::Ok);
+
+    // A delete of a deployed Baseline: acknowledged, but the row changed after it was read, so it
+    // stays and nothing is converged.
+    const auto live = h.seed_baseline("Live", {"live"});
+    REQUIRE(h.baselines->mark_deployed(live, "[\"live\"]", "bob").has_value());
+    auto dd = h.deps();
+    dd.attempt_fn = [&] {
+        REQUIRE(h.baselines->set_members(live, {"live", "other"}).has_value());
+        return true;
+    };
+    h.pushes.clear();
+    const auto gen2 = h.generation();
+    const auto removed = delete_baseline(dd, live, acked());
+    CHECK(removed.status == Status::PreconditionFailed);
+    CHECK(removed.error.starts_with(kBaselineStalePrefix));
+    CHECK(h.baselines->get_baseline(live).has_value());
+    CHECK(h.pushes.empty());
+    CHECK(h.generation() == gen2);
+    for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
+        const auto f = baseline_lifecycle_failure(surface, BaselineLifecycleAction::Delete, live,
+                                                  removed);
+        REQUIRE(f.has_value());
+        CHECK(f->kind == BaselineFailureKind::PreconditionFailed);
+    }
+    // A Baseline removed after the read is a row-gone refusal on both operations, token or not.
+    const auto vanish = h.seed_baseline("Vanish", {"live"});
+    auto dv = h.deps();
+    dv.attempt_fn = [&] {
+        REQUIRE(h.baselines->delete_baseline(vanish).has_value());
+        return true;
+    };
+    const auto gone = deploy_baseline(dv, vanish);
+    CHECK(gone.status == Status::StoreFailure);
+    CHECK(gone.error.starts_with(kBaselineRowGonePrefix));
+}
+
 TEST_CASE("delete_baseline: a deployed Baseline needs the acknowledgement, a draft does not",
           "[pg][guardian_baseline_ops][delete][interlock]") {
     OpsHarness h;
