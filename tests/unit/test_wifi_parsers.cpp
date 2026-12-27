@@ -647,3 +647,88 @@ TEST_CASE("wifi: rung_deadline grants nothing once under one whole second is lef
     CHECK_FALSE(rung_deadline(45s, 45s, 20s).has_value());     // spent
     CHECK_FALSE(rung_deadline(90s, 45s, 20s).has_value());     // overspent
 }
+
+// ── sweep_iwlist: the per-interface scan loop (fake clock and runner) ─────
+
+TEST_CASE("wifi: an iwlist scan that times out after an empty answer is never a complete result",
+          "[wifi]") {
+    using namespace std::chrono_literals;
+    using yuzu::agent::SubprocessResult;
+    struct Run {
+        std::string output;
+        SubprocessResult res;
+    };
+    SubprocessResult exited;
+    exited.termination_reason = yuzu::agent::TerminationReason::exited;
+    exited.exit_code = 0;
+    SubprocessResult timed_out;
+    timed_out.termination_reason = yuzu::agent::TerminationReason::deadline;
+
+    // The first radio answers with no rows; the second starts with 3 s left and times out.
+    std::chrono::milliseconds elapsed{25s};
+    std::vector<std::chrono::milliseconds> granted;
+    const auto sweep = yuzu::wifi::sweep_iwlist(
+        std::vector<std::string>{"wlan0", "wlan1"},
+        [&elapsed] { return yuzu::wifi::rung_deadline(elapsed, 45s, 20s); },
+        [&](const std::string& iface, std::chrono::milliseconds deadline) {
+            granted.push_back(deadline);
+            elapsed += 17s;
+            return Run{"", iface == "wlan0" ? exited : timed_out};
+        });
+
+    CHECK(granted == std::vector<std::chrono::milliseconds>{20s, 3s});
+    CHECK(sweep.answered == 1);
+    CHECK_FALSE(sweep.budget_spent);
+    REQUIRE(sweep.failure.has_value());
+    CHECK(sweep.failure->termination_reason == yuzu::agent::TerminationReason::deadline);
+    CHECK(sweep.note_row() ==
+          "wifi|info|Wi-Fi scan incomplete; some interfaces did not answer|0|0|none");
+}
+
+TEST_CASE("wifi: an iwlist sweep keeps rows, and says which way it was short", "[wifi]") {
+    using namespace std::chrono_literals;
+    using yuzu::agent::SubprocessResult;
+    struct Run {
+        std::string output;
+        SubprocessResult res;
+    };
+    SubprocessResult exited;
+    exited.termination_reason = yuzu::agent::TerminationReason::exited;
+    exited.exit_code = 0;
+    SubprocessResult refused = exited;
+    refused.exit_code = 1;
+    const std::vector<std::string> two{"wlan0", "wlan1"};
+    const auto unbounded = [] { return std::optional<std::chrono::milliseconds>{20s}; };
+    const auto run = [&](const std::string& first, const SubprocessResult& second) {
+        return yuzu::wifi::sweep_iwlist(
+            two, unbounded, [&](const std::string& iface, std::chrono::milliseconds) {
+                return iface == "wlan0" ? Run{first, exited} : Run{"", second};
+            });
+    };
+
+    const auto empty = run("", exited);
+    CHECK(empty.note_row() ==
+          "wifi|info|Wi-Fi scan completed on every discovered interface; no networks visible"
+          "|0|0|none");
+
+    const auto whole = run("          ESSID:\"lab\"", exited);
+    CHECK(whole.blobs.size() == 1);
+    CHECK(whole.note_row().empty());
+
+    const auto partial = run("          ESSID:\"lab\"", refused);
+    CHECK(partial.blobs.size() == 1);
+    CHECK(partial.note_row() ==
+          "wifi|info|Wi-Fi scan incomplete; some interfaces did not answer|0|0|none");
+
+    const auto none = yuzu::wifi::sweep_iwlist(
+        two, unbounded,
+        [&](const std::string&, std::chrono::milliseconds) { return Run{"", refused}; });
+    CHECK(none.answered == 0);
+    CHECK(none.note_row().starts_with("wifi|error|Wi-Fi scan failed on every"));
+
+    const auto cut = yuzu::wifi::sweep_iwlist(
+        two, [] { return std::optional<std::chrono::milliseconds>{}; },
+        [&](const std::string&, std::chrono::milliseconds) { return Run{"", exited}; });
+    CHECK(cut.budget_spent);
+    CHECK(cut.note_row().find("some interfaces were not scanned") != std::string_view::npos);
+}

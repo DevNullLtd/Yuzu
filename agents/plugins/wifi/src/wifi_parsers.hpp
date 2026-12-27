@@ -38,6 +38,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include <yuzu/string_utils.hpp> // yuzu::util::safe_output_field (plg-H1)
@@ -764,6 +765,56 @@ template <typename SubprocessResultT>
 inline WifiToolVerdict wifi_tool_answered(const SubprocessResultT& r) {
     using RT = decltype(r.termination_reason);
     return WifiToolVerdict{r.termination_reason == RT::exited && r.exit_code == 0};
+}
+
+// ── the `iwlist` rung: one scan per discovered interface ──────────────────
+
+template <typename ResultT>
+struct IwlistSweep {
+    std::vector<std::string> blobs; // filtered scan text, one per interface that printed some
+    std::size_t answered = 0;       // interfaces whose run answered (wifi_tool_answered)
+    std::optional<ResultT> failure; // the first run that did not answer
+    bool budget_spent = false;      // an interface was not started at all
+
+    // The row that keeps a short or empty sweep from reading as a complete one; empty when the
+    // blobs are the whole answer.
+    std::string_view note_row() const {
+        if (budget_spent)
+            return "wifi|info|Wi-Fi scan stopped at the action time budget; some interfaces were "
+                   "not scanned|0|0|none";
+        if (failure && answered == 0)
+            return "wifi|error|Wi-Fi scan failed on every discovered interface (NetworkManager "
+                   "unreachable; nmcli and iwlist both failed)|0|0|none";
+        if (failure)
+            return "wifi|info|Wi-Fi scan incomplete; some interfaces did not answer|0|0|none";
+        if (blobs.empty())
+            return "wifi|info|Wi-Fi scan completed on every discovered interface; no networks "
+                   "visible|0|0|none";
+        return {};
+    }
+};
+
+// `next_deadline()` is the action clock; `run_scan(iface, deadline)` answers {output, res}.
+template <typename NextDeadline, typename RunScan>
+auto sweep_iwlist(const std::vector<std::string>& ifaces, NextDeadline&& next_deadline,
+                  RunScan&& run_scan) {
+    using Outcome = std::invoke_result_t<RunScan&, const std::string&, std::chrono::milliseconds>;
+    IwlistSweep<decltype(Outcome::res)> sweep;
+    for (const auto& iface : ifaces) {
+        const auto deadline = next_deadline();
+        if (!deadline) {
+            sweep.budget_spent = true;
+            break;
+        }
+        auto run = run_scan(iface, *deadline);
+        if (wifi_tool_answered(run.res).answered)
+            ++sweep.answered;
+        else if (!sweep.failure)
+            sweep.failure = run.res;
+        if (auto text = filter_iwlist_scan_lines(run.output); !text.empty())
+            sweep.blobs.push_back(std::move(text));
+    }
+    return sweep;
 }
 
 // Assembles a list_networks row from one AP's raw properties, applying the

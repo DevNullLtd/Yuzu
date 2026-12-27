@@ -53,9 +53,9 @@ flowchart TD
   E -- "yes" --> F["Rows from nmcli, or an info row if none"]
   E -- "no" --> G{"iw dev lists interfaces?"}
   G -- "yes" --> H["iwlist scan per interface, 45 s budget between scans"]
-  H --> I{"Did any scan exit 0?"}
+  H --> I{"Did every scan exit 0?"}
   I -- "yes" --> J["scan_output rows, or an info row"]
-  I -- "no" --> K["Error row, UNAVAILABLE wifi:iwlist_scan_failed"]
+  I -- "no" --> K["PARTIAL: rows from the scans that answered, plus a row naming the gap"]
   G -- "no" --> L["Error row, or info row if iw ran and found none"]
 ```
 
@@ -131,7 +131,7 @@ Rows are pipe-delimited. `list_networks` emits zero or more `wifi|...` rows, or 
 | `OK` | FULL | `wifi:nm_dbus_fallthrough` | Linux, both actions: the NetworkManager D-Bus rung did not answer and the action fell through to nmcli. This is provenance, not a failure, because the next rung answers in full. |
 | `CONSTRAINED` | PARTIAL | `wifi:action_budget_exhausted` | Linux, both actions: the 45 second budget was spent before a rung could start (`list_networks` with a status row; `connected` with a `connected\|unknown` row) |
 | `CONSTRAINED` | PARTIAL | `wifi:macos_scan_requires_location_services` | macOS `list_networks`: neither `airport` nor `system_profiler` produced rows |
-| `UNAVAILABLE` | PARTIAL | `wifi:iwlist_scan_failed` | Linux `list_networks`: interfaces were discovered but no `iwlist scan` exited zero |
+| `UNAVAILABLE` / `CONSTRAINED` | PARTIAL | `wifi:iwlist_scan_failed` | Linux `list_networks`: an `iwlist scan` did not exit zero and the runner names no cause: `UNAVAILABLE` when no interface answered, `CONSTRAINED` when some did (their rows are kept, with a row saying some interfaces did not answer). A scan stopped at its deadline or never spawned carries `subprocess_runner:<cause>` instead |
 | `UNAVAILABLE` | PARTIAL | `wifi:no_wireless_tools` | Linux `list_networks`: neither nmcli nor `iw` answered and no runner-level failure was already forwarded |
 | `UNAVAILABLE` | PARTIAL | `wifi:wlan_open_handle_failed` / `wifi:wlan_enum_interfaces_failed` | Windows, both actions: the WLAN handle or the interface enumeration failed |
 | `UNAVAILABLE` / `CONSTRAINED` | PARTIAL | `wifi:wlan_query_interface_failed` | Windows `connected`: a connected interface could not be queried (`CONSTRAINED` when another interface answered) |

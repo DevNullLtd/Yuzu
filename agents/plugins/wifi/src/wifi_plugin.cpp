@@ -771,63 +771,24 @@ int do_list_networks(yuzu::CommandContext& ctx) {
         // (per-interface raw scan text; one spawn per discovered iface)
         auto iwlist_path =
             yuzu::agent::probe_tool_path({"/usr/sbin/iwlist", "/sbin/iwlist", "/usr/bin/iwlist"});
-        bool any_scan_answered = false;
-        bool emitted_scan_output = false;
-        bool status_forwarded = false;
-        bool budget_spent = false;
-        for (auto& iface : ifaces) {
-            const auto scan_deadline = clock.next_deadline();
-            if (!scan_deadline) {
-                // Out of aggregate budget with interfaces still unscanned.
-                // Emit an explicit record: a short scan that silently stops is
-                // read as a complete one.
-                declare_budget_spent(ctx);
-                ctx.write_output("wifi|info|Wi-Fi scan stopped at the action time budget; "
-                                 "some interfaces were not scanned|0|0|none");
-                budget_spent = true;
-                break;
-            }
-            auto scan_res =
-                run_tool(yuzu::wifi::iwlist_scan_argv(iwlist_path, iface), *scan_deadline);
-            const bool this_answered = yuzu::wifi::wifi_tool_answered(scan_res.res).answered;
-            if (this_answered)
-                any_scan_answered = true;
-            // Only forward a FAILURE from an interface that did not answer, and
-            // only while nothing has answered yet. First-wins latching stamped
-            // a failed radio's UNAVAILABLE onto a later interface's good scan
-            // -- the same "stale status latched onto a good answer" defect
-            // already fixed for macOS airport, not carried across at the time.
-            if (!this_answered && !any_scan_answered && !status_forwarded)
-                status_forwarded = yuzu::agent::forward_runner_failure(ctx, scan_res.res);
-            auto filtered = yuzu::wifi::filter_iwlist_scan_lines(scan_res.output);
-            if (!filtered.empty()) {
-                emitted_scan_output = true;
-                ctx.write_output(std::format("wifi|scan_output|{}", sof(filtered)));
-            }
+        const auto sweep = yuzu::wifi::sweep_iwlist(
+            ifaces, [&clock] { return clock.next_deadline(); },
+            [&iwlist_path](const std::string& iface, std::chrono::milliseconds deadline) {
+                return run_tool(yuzu::wifi::iwlist_scan_argv(iwlist_path, iface), deadline);
+            });
+        for (const auto& blob : sweep.blobs)
+            ctx.write_output(std::format("wifi|scan_output|{}", sof(blob)));
+        // An interface that was not started or did not answer makes the whole scan partial,
+        // whatever the others said.
+        if (sweep.budget_spent) {
+            declare_budget_spent(ctx);
+        } else if (sweep.failure && !yuzu::agent::forward_runner_failure(ctx, *sweep.failure)) {
+            ctx.set_result_status(sweep.answered == 0 ? YUZU_RESULT_STATUS_UNAVAILABLE
+                                                      : YUZU_RESULT_STATUS_CONSTRAINED,
+                                  YUZU_RESULT_COMPLETENESS_PARTIAL, "wifi:iwlist_scan_failed");
         }
-        // A spent budget is already declared: neither "every scan failed" nor "no
-        // networks visible" is known of a scan that did not finish.
-        if (budget_spent)
-            return 0;
-        // Interfaces exist but not one iwlist run succeeded: the scan failed,
-        // it did not observe an empty airspace. Say so instead of returning
-        // silently, which a consumer reads as "no networks".
-        if (!any_scan_answered) {
-            if (!status_forwarded) {
-                ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE,
-                                      YUZU_RESULT_COMPLETENESS_PARTIAL, "wifi:iwlist_scan_failed");
-            }
-            ctx.write_output("wifi|error|Wi-Fi scan failed on every discovered interface "
-                             "(NetworkManager unreachable; nmcli and iwlist both failed)|0|0|none");
-        } else if (!emitted_scan_output) {
-            // Every iwlist run SUCCEEDED and none reported a network. That is a
-            // real observation of an empty airspace, so say so -- the reachable-NM
-            // branch above emits an explicit record for exactly this case, and
-            // returning silently here would leave the two siblings disagreeing
-            // about what "nothing found" looks like on the wire.
-            ctx.write_output("wifi|info|Wi-Fi scan completed on every discovered interface; "
-                             "no networks visible|0|0|none");
-        }
+        if (const auto note = sweep.note_row(); !note.empty())
+            ctx.write_output(std::string{note});
         return 0;
     }
 
