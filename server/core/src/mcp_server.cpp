@@ -5798,9 +5798,11 @@ static const ToolDef kTools[] = {
      "changed) and a store fault are retryable (retry_after_ms 5000). A store fault says which case "
      "it is: nothing was changed (no commit was asked for; repeat the call), or the change may or "
      "may not have been applied (read list_account_persons to confirm before repeating); repeating "
-     "a call that already landed changes nothing. At the supervised tier the approval ticket "
-     "is spent before this tool runs and is not restored when the call then fails, so every retry "
-     "needs a new approval. Administrator only in both RBAC states (a durable Administrator role; not "
+     "a call that already landed changes nothing. At the supervised tier the Administrator check "
+     "runs first: a caller that is not an Administrator, or a check that cannot be answered "
+     "(retryable), creates and spends no approval ticket. Past that check the ticket is spent "
+     "before this tool runs and is not restored when the call then fails, so every retry needs a "
+     "new approval. Administrator only in both RBAC states (a durable Administrator role; not "
      "grantable); needs an MCP-tier token (supervised tier: approval-gated). Mirrors PUT "
      "/api/v1/account-persons.",
      R"j({"type":"object","properties":{"principal":{"type":"string","minLength":1,"maxLength":255,"description":"A local username, or the exact lower-case oidc: or saml: principal id"},"person_id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._@+:-]{1,128}$","description":"The person this account belongs to; case-sensitive (Alice and alice are different persons)"},"approval_id":{"type":"string","minLength":1,"maxLength":64,"description":"Approval ticket id (32 hex characters) from a prior approval_required response; supply it after the approval to execute"}},"required":["principal","person_id"],"additionalProperties":false})j",
@@ -5819,7 +5821,9 @@ static const ToolDef kTools[] = {
      "(retry_after_ms 5000). A store fault says which case it is: nothing was changed (no commit was "
      "asked for; repeat the call), or the change may or may not have been applied (read "
      "list_account_persons to confirm before repeating); repeating a call that already landed changes "
-     "nothing. At the supervised tier the approval ticket is spent before this tool runs and is not "
+     "nothing. At the supervised tier the Administrator check runs first: a caller that is not an "
+     "Administrator, or a check that cannot be answered (retryable), creates and spends no "
+     "approval ticket. Past that check the ticket is spent before this tool runs and is not "
      "restored when the call then fails, so every retry needs a new approval. Administrator only in "
      "both RBAC states (a durable Administrator role; not grantable); needs an MCP-tier token "
      "(supervised tier: approval-gated). Mirrors POST /api/v1/account-persons/clear.",
@@ -15999,9 +16003,14 @@ McpServer::HandlerFn McpServer::build_handler(
                     if (decision.outcome == rs::AdminDecision::Outcome::kUnavailable) {
                         spdlog::warn("{}: {} (user={})", tool_name, decision.audit_reason,
                                      session->username);
-                        res.set_content(a4_error(kInternalError, decision.message, "retry shortly",
-                                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
-                                        "application/json");
+                        // The check before the ticket answered, so at the supervised tier the
+                        // ticket was spent before this second check failed.
+                        res.set_content(
+                            a4_error(kInternalError, decision.message,
+                                     "retry shortly; at the supervised tier the approval ticket "
+                                     "was already used, so the retry needs a new approval",
+                                     /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                            "application/json");
                     } else {
                         res.set_content(a4_error(kPermissionDenied, decision.message),
                                         "application/json"); // retry-hint-exempt: permission denial

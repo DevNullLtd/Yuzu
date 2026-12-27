@@ -414,6 +414,51 @@ TEST_CASE("account person MCP twins: an administrator sets, lists and clears thr
     }
 }
 
+// An Administrator mints and a second person approves; the caller then loses the Administrator role
+// and recalls the ticket. The check before the ticket refuses the recall, so the approved ticket is
+// not spent and the mapping is unchanged (adversarial review CODEX-03).
+TEST_CASE("account person MCP twins: a caller demoted after the approval does not spend the ticket",
+          "[server][mcp][account_person][pg]") {
+    for (const bool rbac_on : {false, true}) {
+        INFO("rbac_on=" << rbac_on);
+        Fx fx;
+        fx.h.mcp.set_account_person_store(&*fx.people, [](const httplib::Request&,
+                                                           const auth::Session&,
+                                                           const std::string&,
+                                                           const std::string&,
+                                                           const std::string&,
+                                                           const std::string&,
+                                                           const std::string&) {
+            return AuditEvent{};
+        });
+        fx.h.make_caller_admin(rbac_on);
+        const json args{{"principal", "alice"}, {"person_id", "p-alice"}};
+        const std::string approval_id = fx.h.mcp_mint_and_approve("set_account_person", args);
+        // With RBAC on the caller's authority is its Administrator grant and its local role is
+        // user, so turning enforcement off demotes it (this harness has no session store, which
+        // unassign_role needs). With RBAC off a second Administrator goes in first, so the
+        // last-Administrator guard lets the local role change.
+        if (rbac_on) {
+            REQUIRE(fx.h.rbac->set_rbac_enabled(false).has_value());
+        } else {
+            REQUIRE(fx.h.auth_db->upsert_user("other-admin", "hash", "salt", auth::Role::admin)
+                        .has_value());
+            REQUIRE(fx.h.auth_db->update_role(fx.h.session_user, auth::Role::user).has_value());
+        }
+        json recall = args;
+        recall["approval_id"] = approval_id;
+        const auto body = mcp_body(fx.h.mcp_call_tool("set_account_person", recall));
+        INFO(body.dump());
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == mcp::kPermissionDenied);
+        const auto ticket = fx.h.appr->get(approval_id);
+        REQUIRE(ticket.has_value());
+        CHECK(ticket->status == "approved");
+        CHECK(ticket->consumed_by.empty());
+        CHECK(fx.root("alice").kind == HumanRootKind::kUnmapped);
+    }
+}
+
 TEST_CASE("account person MCP twins: a non-administrator is refused every tool before any approval "
           "ticket, and a write without an MCP tier is refused",
           "[server][mcp][account_person][pg]") {
@@ -450,13 +495,16 @@ TEST_CASE("account person MCP twins: a non-administrator is refused every tool b
         CHECK(clear["error"]["code"] == mcp::kPermissionDenied);
         CHECK(fx.h.appr->pending_count() == 0);
         CHECK(fx.root("alice").person_id == "p-alice");
-        bool denied_row = false;
-        for (const auto& row : fx.h.audit_log)
-            denied_row = denied_row || (row.action == AccountPersonStore::kSetAction &&
-                                        row.result == "denied" &&
-                                        row.detail.find("(before the approval ticket)") !=
-                                            std::string::npos);
-        CHECK(denied_row);
+        for (const auto* action :
+             {AccountPersonStore::kSetAction, AccountPersonStore::kClearAction}) {
+            INFO(action);
+            bool denied_row = false;
+            for (const auto& row : fx.h.audit_log)
+                denied_row = denied_row || (row.action == action && row.result == "denied" &&
+                                            row.detail.find("(before the approval ticket)") !=
+                                                std::string::npos);
+            CHECK(denied_row);
+        }
     }
     SECTION("an administrator with no MCP tier") {
         Fx fx;

@@ -831,7 +831,9 @@ TEST_CASE("account_person: a TRUNCATE under an older REPEATABLE READ snapshot is
     run("SELECT count(*) FROM account_person_store.principal_version"); // takes the snapshot
     REQUIRE(fx.scim.upsert_link("https://idp", "late", a));             // commits after it
     CHECK(failure_sqlstate(old_snapshot.get(), "TRUNCATE scim_store.identity_links") == "23000");
-    run("ROLLBACK");
+    // COMMIT, not ROLLBACK: after the refusal it rolls back, but if a TRUNCATE ever succeeded
+    // here the removal would really commit and the checks below would see it.
+    run("COMMIT");
     old_snapshot = {};
     CHECK(fx.root("oidc:https://idp#late").person_id == scim_person_id(a));
     CHECK(history_of(fx.pool, "oidc:https://idp#late") == "insert:-" + std::string(">") + a);
