@@ -7,15 +7,31 @@
 #include "../command_capability.hpp"
 
 /// @file plugin_action_catalogue_app_usage.hpp
-/// One fragment of the command capability catalogue: `app_usage`'s three
+/// One fragment of the command capability catalogue: `app_usage`'s four
 /// actions (`agents/plugins/app_usage/src/app_usage_plugin.cpp`).
 /// Classified by READING the implementation, per this package's spec.
 ///
-/// All three actions (`summary`, `last_used`, `foreground`) are
-/// ReadOnly/None — the plugin opens echo.db with
-/// `SQLITE_OPEN_READONLY|SQLITE_OPEN_NOMUTEX` plus `PRAGMA query_only=1`
-/// and never mutates anything on any platform; `foreground` never even
-/// opens the database (it is an unconditional CONSTRAINED line).
+/// Three actions (`summary`, `last_used`, `foreground`) are ReadOnly/None —
+/// the plugin opens echo.db with `SQLITE_OPEN_READONLY|SQLITE_OPEN_NOMUTEX`
+/// plus `PRAGMA query_only=1` and never mutates anything on any platform;
+/// `foreground` never opens the database: on Windows the agent daemon answers
+/// it from the day records the foreground collector stored (ADR-3020, through
+/// the user-session bridge), elsewhere it is an unconditional CONSTRAINED line.
+///
+/// The fourth, `foreground_switch`, is the one switch of that collector
+/// (`state=on|off`). It is Mutating, because it starts or stops the collection
+/// in every active session of the device, and Reversible, because the opposite
+/// call undoes it (the rows already stored stay until the 30-day purge, and a
+/// read of them is `foreground`). It takes `Forensics:Write` at `Medium`, the
+/// lowest tier `authz::min_risk_tier_for` allows a write, with
+/// `AdminOrApproval`: collection is OFF until an operator sends `state=on`, and
+/// the `Forensics` securable already requires one explicit device
+/// (`dispatch_destructive_gate.hpp`'s `kForensicsSecurable`) on every
+/// interactive surface, and a schedule or queued occurrence is refused at its
+/// arming (`schedule_arming_permitted`, `forensics_write_names_one_device`),
+/// so a switch is never fleet-wide. A policy cannot dispatch it (`policy_dispatch.hpp` refuses
+/// every gated row). Its stored-row tier needs no flag: the plugin is already
+/// on the `Forensics` securable, so every `app_usage` row is Forensics-tier.
 ///
 /// Grouped under a freshly-minted `Forensics` securable — the string MUST
 /// equal P0's seed literal byte-for-byte (server/core/src/rbac_store.cpp's
@@ -38,7 +54,7 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 3> kPluginActionCatalogueAppUsage{{
+inline constexpr std::array<CommandCapability, 4> kPluginActionCatalogueAppUsage{{
     {
         .plugin = "app_usage",
         .action = "summary",
@@ -72,6 +88,17 @@ inline constexpr std::array<CommandCapability, 3> kPluginActionCatalogueAppUsage
         .system_reserved = false,
         .execute_gate = ExecuteGate::AdminOrApproval,
     },
+    {
+        .plugin = "app_usage",
+        .action = "foreground_switch",
+        .dispatch_class = DispatchClass::Mutating,
+        .mutability = Mutability::Reversible,
+        .securable = "Forensics",
+        .operation = authz::Operation::Write,
+        .risk_tier = authz::RiskTier::Medium,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::AdminOrApproval,
+    },
 }};
 
 // #1398: every row in kPluginActionCatalogueAppUsage must author
@@ -85,7 +112,7 @@ static_assert(
 
 // The Forensics securable is P0's seed string, not this package's own —
 // this static_assert only pins that this fragment's literal matches ITSELF
-// across all three rows (a copy/paste divergence within the fragment); the
+// across all four rows (a copy/paste divergence within the fragment); the
 // cross-package byte-for-byte match against rbac_store.cpp's seeded
 // `types[]` entry is what test_capability_catalogue's
 // kSeededSecurableTypes check verifies at wave-1 integration, after P0
@@ -93,8 +120,10 @@ static_assert(
 static_assert(kPluginActionCatalogueAppUsage[0].securable ==
                   kPluginActionCatalogueAppUsage[1].securable &&
               kPluginActionCatalogueAppUsage[1].securable ==
-                  kPluginActionCatalogueAppUsage[2].securable,
-              "app_usage's three rows must share one securable literal");
+                  kPluginActionCatalogueAppUsage[2].securable &&
+              kPluginActionCatalogueAppUsage[2].securable ==
+                  kPluginActionCatalogueAppUsage[3].securable,
+              "app_usage's four rows must share one securable literal");
 
 } // namespace detail
 
