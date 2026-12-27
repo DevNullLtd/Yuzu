@@ -7443,6 +7443,16 @@ void make_unmapped_active_account(Fixture& f) {
     REQUIRE_FALSE(f.scim_store->get_by_username("ivo").has_value());
 }
 
+/// Step 2: the `auth.users.provisioning_source` column moved aside, so
+/// `AuthDB::get_provisioning_source` fails while `get_user` (role) still answers.
+class ProvisioningSourceFault : public yuzu::test::SqlFault {
+public:
+    explicit ProvisioningSourceFault(yuzu::server::pg::PgPool& pool)
+        : SqlFault(pool,
+                   "ALTER TABLE auth.users RENAME COLUMN provisioning_source TO prov_src_gone",
+                   "ALTER TABLE auth.users RENAME COLUMN prov_src_gone TO provisioning_source") {}
+};
+
 } // namespace
 
 TEST_CASE("ScimRoutes: the externalId pre-check answers 500 when its undo does not complete",
@@ -7485,6 +7495,9 @@ TEST_CASE(
     "[pg][scim][routes][compensation][revive][store-error]") {
     Fixture f;
     make_unmapped_active_account(f);
+    const auto survivor = f.token_store->create_token("survivor", "ivo");
+    REQUIRE(survivor.has_value());
+    REQUIRE(live_token_rows(f, "ivo") == 1);
     const double role_before =
         f.metrics.counter("yuzu_scim_guard_store_unavailable_total", {{"guard", "role"}}).value();
     const double provenance_before =
@@ -7503,6 +7516,7 @@ TEST_CASE(
     CHECK(res->status == 503);
     CHECK(res->get_header_value("Retry-After") == "2");
     CHECK(f.auth_mgr.get_user_role("ivo").has_value());
+    CHECK(live_token_rows(f, "ivo") == 1); // nothing swept on a guess
     CHECK(audit_rows(f, "scim.user.compensation_failed", "ivo").empty());
     const auto rows = audit_rows(f, "scim.user.provisioned", "ivo");
     REQUIRE_FALSE(rows.empty());
@@ -7520,6 +7534,50 @@ TEST_CASE(
     REQUIRE(retry);
     CHECK(retry->status == 409);
     CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
+    CHECK(live_token_rows(f, "ivo") == 0);
+}
+
+TEST_CASE("ScimRoutes: a create answers a retryable 503 and changes nothing when the "
+          "provisioning source cannot be read",
+          "[pg][scim][routes][compensation][revive][store-error]") {
+    Fixture f;
+    make_unmapped_active_account(f);
+    const auto survivor = f.token_store->create_token("survivor", "ivo");
+    REQUIRE(survivor.has_value());
+    const auto counter = [&](const char* guard) {
+        return f.metrics.counter("yuzu_scim_guard_store_unavailable_total", {{"guard", guard}})
+            .value();
+    };
+    const double provenance_before = counter("provenance");
+    const double role_before = counter("role");
+    std::unique_ptr<httplib::Response> res;
+    {
+        ProvisioningSourceFault fault{f.auth_db.pool()};
+        fault.arm();
+        res = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
+        fault.repair();
+    }
+    REQUIRE(res);
+    // Read as "no row", the create would meet the active unmapped account and answer a final 409
+    // that leaves it active.
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "2");
+    CHECK(f.auth_mgr.get_user_role("ivo").has_value());
+    CHECK(live_token_rows(f, "ivo") == 1);
+    CHECK_FALSE(f.scim_store->get_by_username("ivo").has_value());
+    CHECK(audit_rows(f, "scim.user.compensation_failed", "ivo").empty());
+    const auto rows = audit_rows(f, "scim.user.provisioned", "ivo");
+    REQUIRE_FALSE(rows.empty());
+    CHECK(rows.back().result == "failure");
+    CHECK(rows.back().detail == "store_unavailable: provenance check");
+    CHECK(counter("provenance") == provenance_before + 1);
+    CHECK(counter("role") == role_before);
+
+    const auto retry = f.post("/scim/v2/Users", {{"userName", "ivo"}, {"externalId", "ext-heal"}});
+    REQUIRE(retry);
+    CHECK(retry->status == 409);
+    CHECK_FALSE(f.auth_mgr.get_user_role("ivo").has_value());
+    CHECK(live_token_rows(f, "ivo") == 0);
 }
 
 TEST_CASE("ScimRoutes: the externalId pre-check sweeps credentials again after the undo",
@@ -8315,16 +8373,6 @@ public:
                    "ALTER TABLE scim_store.scim_resources_gone RENAME TO scim_resources") {}
 };
 
-/// Step 2: the `auth.users.provisioning_source` column moved aside, so
-/// `AuthDB::get_provisioning_source` fails while `get_user` (role) still answers.
-class ProvisioningSourceFault : public yuzu::test::SqlFault {
-public:
-    explicit ProvisioningSourceFault(yuzu::server::pg::PgPool& pool)
-        : SqlFault(pool,
-                   "ALTER TABLE auth.users RENAME COLUMN provisioning_source TO prov_src_gone",
-                   "ALTER TABLE auth.users RENAME COLUMN prov_src_gone TO provisioning_source") {}
-};
-
 /// Step 3: `scim_store.scim_group_members` moved aside AT THE COMMIT of a Group DELETE, i.e. after
 /// the delete is durable but before the recompute reads the members' groups
 /// (`list_group_display_names_for_user`). No plain rename can do this, because the Group handlers
@@ -8721,6 +8769,9 @@ TEST_CASE("ScimRoutes: provisioning answers a retryable 503 when the Administrat
           "[pg][scim][routes][lastadmin][precheck][storefailure]") {
     Fixture f;
     SECTION("grant read unavailable: 503 + Retry-After, nothing created") {
+        const double role_before =
+            f.metrics.counter("yuzu_scim_guard_store_unavailable_total", {{"guard", "role"}})
+                .value();
         yuzu::test::GrantReadFault fault(f.auth_db.pool());
         fault.arm();
         auto res = f.post("/scim/v2/Users", {{"userName", "gr1"}});
@@ -8735,6 +8786,8 @@ TEST_CASE("ScimRoutes: provisioning answers a retryable 503 when the Administrat
         REQUIRE(rows.size() == 1);
         CHECK(rows[0].detail == "administrator grant check unavailable");
         CHECK(lifecycle_failures(f, "grant_read") == 1.0);
+        CHECK(f.metrics.counter("yuzu_scim_guard_store_unavailable_total", {{"guard", "role"}})
+                  .value() == role_before + 1);
     }
     SECTION("tombstone role unreadable: 500, never revived") {
         auto created = json::parse(f.post("/scim/v2/Users", {{"userName", "tr1"}})->body);
@@ -8787,6 +8840,8 @@ TEST_CASE("ScimRoutes: PATCH/PUT active:true applies the same pre-checks as a PO
         expect_status = 503;
         expect_detail = "administrator grant check unavailable";
         CHECK(res->get_header_value("Retry-After") == "2");
+        CHECK(f.metrics.counter("yuzu_scim_guard_store_unavailable_total", {{"guard", "role"}})
+                  .value() == 1.0);
     }
     REQUIRE(res);
     CHECK(res->status == expect_status);
