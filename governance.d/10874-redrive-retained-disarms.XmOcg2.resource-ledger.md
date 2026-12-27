@@ -40,6 +40,9 @@ M7 and M12 survived or crashed on the first run; the tests were tightened and bo
 ## Not covered by a test
 
 - A hand-back throwing while the runtime is stopping.
-- The permit-only route on the arm-callback-already-ran path in `dispatch_arm_off_lock`.
+- The permit-only route on the arm-callback-already-ran path in `dispatch_arm_off_lock`. It needs a refused arm submit and the claim removed before the re-lock. From reading the callers that remove a claim, none was found that removes a Dispatching arm claim outside a stop, where no parked arm is taken; this was not proven, and a test would need a new fault point.
 - The ceiling refusal is pinned through `is_redrivable_refusal` only.
-- A throw between the Dispatching flip and the disarm drive's `try` is pinned by a source tripwire only: an allocation failure there is not injectable from the agent test binary.
+
+## Allocation failure
+
+`yuzu_guardian_disarm_alloc_tests` (Linux, unsanitised builds only) fails each allocation of a detach and of a retained disarm sweep in turn, then requires the key to arm again. With the disarm drive's key copied by value again, both cases fail.
