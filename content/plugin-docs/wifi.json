@@ -318,7 +318,7 @@
       "completeness": "UNKNOWN",
       "provenance": "(empty)",
       "status": "`UNDECLARED` (default)",
-      "when": "Windows `list_networks` when every interface answered (its rows, or the `No wireless interfaces found` row for a host with none), Windows `connected` when its read completed without a failure (connected rows, `Not connected` or `No wireless interface`), macOS `connected`, and every Linux or macOS result that completed without a degrade. The plugin sets no status on these paths."
+      "when": "Windows `list_networks` when every interface answered (its rows, or the `No wireless interfaces found` row for a host with none), Windows `connected` when its read completed without a failure (connected rows with a channel, `Not connected` or `No wireless interface`), macOS `connected` except a connected row with no channel, and every Linux or macOS result that completed without a degrade. The plugin sets no status on these paths."
     },
     {
       "completeness": "FULL",
