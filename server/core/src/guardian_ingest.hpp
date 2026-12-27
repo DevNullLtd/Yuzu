@@ -42,13 +42,34 @@ namespace yuzu::server::detail {
 
 namespace pb = ::yuzu::agent::v1;
 
+/// What one ingest did with a frame. The caller reads it to decide the answer the GATEWAY path
+/// sends back (`ForwardGuardianMessage`); the direct Subscribe path ignores it. Exactly ONE value
+/// asks for a re-send: `StoreFault`, a fault of the store that no device can cause (a pool wait
+/// that timed out, a failed BEGIN, SAVEPOINT, INSERT or COMMIT, an aborted transaction, a store
+/// that is not open). Every other value means the frame is DONE and is acknowledged: a retry could
+/// not change it, or it is already stored.
+///   Stored       the event was inserted.
+///   Redelivered  the event was already stored with the same fields (a re-send, or a repair of a
+///                stored event that met a store fault, which is logged and counted by the store).
+///   Conflict     the same event id is stored with DIFFERENT fields (counted by the store on
+///                `events_dropped_total`, once per report: acknowledged, so it is never re-sent).
+///   Refused      the frame can never be stored: unparseable, an empty rule id, or a permanent
+///                store failure (`EventInsertResult::permanent`). Counted on
+///                `kGuardianEventsRejectedMetric` under its reason.
+///   StoreFault   see above; the only retryable value.
+///   Ignored      not an "event" action (the channel is generic); counted as `not_event_action`.
+/// This type deliberately names no gRPC status: the handler owns the wire answer
+/// (tests/test_guardian_forward_no_invalid_argument_lexical.py pins that).
+enum class GuardianIngestOutcome { Stored, Redelivered, Conflict, Refused, StoreFault, Ignored };
+
 /// Ingest one Guardian side-channel CommandResponse. The caller must have
 /// already verified `resp.plugin() == "__guard__"`. Dispatches by `action`:
 ///   "event" → parse the GuaranteedStateEvent from `payload`, enrich severity
 ///             from the rule store, insert into the events table.
 ///   other   → logged and dropped (the channel is generic; a future "status"
 ///             message must not crash this path).
-/// Never touches the response store / executions drawer.
+/// Never touches the response store / executions drawer. Returns what happened
+/// (`GuardianIngestOutcome`); it never throws on a store failure.
 ///
 /// `blast_radius` (optional): fed each successfully-inserted RULELESS
 /// observation so fleet-wide incident detection sees both the direct and the
@@ -61,14 +82,20 @@ namespace pb = ::yuzu::agent::v1;
 ///
 /// `metrics` (optional): when non-null, times exactly the `insert_event_classified`
 /// store call and observes it into `kGuardianEventStoreDurationMetric` under the
-/// event's outcome `status` label (inserted|redelivered|conflict|error). Threaded
+/// event's outcome `status` label (inserted|redelivered|conflict|error), and counts the
+/// refusals above on `kGuardianEventsRejectedMetric`. Threaded
 /// through this one chokepoint so the direct and gateway paths time identically.
-/// nullptr disables timing (tests / metrics-less configs).
-void ingest_guardian_response(GuaranteedStateStore& store, const std::string& agent_id,
-                              const pb::CommandResponse& resp,
-                              BlastRadiusDetector* blast_radius = nullptr,
-                              DexAlertRouter* alert_router = nullptr,
-                              yuzu::MetricsRegistry* metrics = nullptr);
+/// nullptr disables timing and counting (tests / metrics-less configs).
+///
+/// Per ATTEMPT on the gateway path: the gateway re-sends a `StoreFault` report, so
+/// `events_ingest_errors_total` and the histogram's `error` series count each attempt, not each
+/// report. The refusal reasons and `events_dropped_total` count each report once.
+GuardianIngestOutcome ingest_guardian_response(GuaranteedStateStore& store,
+                                               const std::string& agent_id,
+                                               const pb::CommandResponse& resp,
+                                               BlastRadiusDetector* blast_radius = nullptr,
+                                               DexAlertRouter* alert_router = nullptr,
+                                               yuzu::MetricsRegistry* metrics = nullptr);
 
 /// The agent's wire timestamp as nanoseconds since the epoch, or nullopt when it cannot be used.
 /// The wire field is untrusted protobuf input: it must be present, `nanos` must be in [0, 1e9)
@@ -79,11 +106,22 @@ void ingest_guardian_response(GuaranteedStateStore& store, const std::string& ag
 [[nodiscard]] std::optional<std::int64_t> agent_stamp_ns(bool has_timestamp, std::int64_t seconds,
                                                          std::int32_t nanos) noexcept;
 
-/// Counter of events the ingest boundary refuses before they reach the store, by `reason`
-/// (today only `empty_rule_id`: an event with no rule id cannot be projected or matched and is
-/// not stored). Warm-created at startup (server.cpp) so the series reads 0, not absent.
+/// Counter of frames the ingest boundary does not store, by `reason`, one count per report:
+///   empty_rule_id           an event with no rule id cannot be projected or matched.
+///   unparseable             the payload is not a GuaranteedStateEvent.
+///   permanent_store_error   the store failed in a way a re-send can never fix (an embedded NUL,
+///                           an index entry too large, an invalid byte sequence: see
+///                           `is_permanent_insert_sqlstate`). A device can cause it, so it never
+///                           counts on `events_ingest_errors_total`.
+///   not_event_action        an action other than "event" on the channel.
+/// Every one is acknowledged to the gateway, never retried. The set is CLOSED and each value is a
+/// fixed token (never a wire value): `kGuardianRejectReasons`, pre-seeded at 0 by
+/// `preseed_guardian_events_rejected_metric` (server.cpp) so the series read 0, not absent.
 inline constexpr char kGuardianEventsRejectedMetric[] =
     "yuzu_server_guardian_events_rejected_total";
+inline constexpr const char* kGuardianRejectReasons[] = {
+    "empty_rule_id", "unparseable", "permanent_store_error", "not_event_action"};
+void preseed_guardian_events_rejected_metric(yuzu::MetricsRegistry& metrics);
 
 /// The limits on a wire pair (`kPairValueLimit`, `kEmitSeqCeiling`, `kEpochSkewSeconds`) are
 /// defined once in `guardian_pair_mode.hpp` (included above), with their rationale: the store reads

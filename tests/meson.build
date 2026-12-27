@@ -2501,6 +2501,7 @@ if build_server
       'unit/server/test_census_pair_order.cpp', # #5690 UP-14 PR B: census order decision on the agent's (boot_epoch, emit_seq) pair
       'unit/server/test_census_pair_harness.cpp', # #5690 UP-14 PR B (B4): randomised schedule exploration of that decision against the plan model
       'unit/server/test_guardian_ingest.cpp',
+      'unit/server/test_gateway_guardian_forward.cpp', # what ForwardGuardianMessage answers per class of frame (gateway store-error fix)
       'unit/server/test_guardian_insert_permanent.cpp', # store `permanent` flag + SQLSTATE classifier (gateway store-error fix)
       'unit/server/test_baseline_store.cpp',
       'unit/server/test_guardian_push_builder.cpp',
@@ -6182,11 +6183,12 @@ test('agent guardian sender-refusal wiring lexical gate (#5690)',
   timeout: 30,
 )
 
-# PR 3 gate (docs/yuzu-guardian-design-v1.1.md 7.4, owner ruling 2026-12-20): the server's
-# ForwardGuardianMessage handler may not answer INVALID_ARGUMENT until a mass-rejection rule has
-# shipped and been proven on the rig. Lexical over gateway_service_impl.cpp and guardian_ingest.*;
-# carries its own in-memory mutation self-test. No build required.
-test('guardian forward never answers INVALID_ARGUMENT lexical gate (PR 3 gate)',
+# Guardian forward wire answer (docs/yuzu-guardian-design-v1.1.md 7.4, ruling 119): the server's
+# ForwardGuardianMessage handler never answers INVALID_ARGUMENT, answers in one place, asks for a
+# retry (acknowledged=false) at exactly the two ruled sites, and guardian_ingest.* names no gRPC
+# status. Lexical over gateway_service_impl.cpp and guardian_ingest.*; carries its own in-memory
+# mutation self-test. No build required.
+test('guardian forward never answers INVALID_ARGUMENT lexical gate',
   _python3_test,
   args: [files('test_guardian_forward_no_invalid_argument_lexical.py')],
   suite: 'docs',

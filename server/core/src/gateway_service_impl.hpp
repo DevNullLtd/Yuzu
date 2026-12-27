@@ -54,6 +54,28 @@ namespace yuzu::server::detail {
 namespace gw = ::yuzu::gateway::v1;
 namespace pb = ::yuzu::agent::v1;
 
+/// What `ForwardGuardianMessage` answered, per call (gateway path only; the direct Subscribe path
+/// answers nothing). Counted per replica, never per agent. The label set is CLOSED and every value
+/// a fixed token; `preseed_guardian_forward_answers_metric` creates all of them at 0 at boot.
+///   acknowledged                 `acknowledged=true`: the report is stored or already stored.
+///   acknowledged_refused         `acknowledged=true` for a frame that was NOT stored and never
+///                                will be: a mislabelled frame, an unparseable or permanently
+///                                unstorable report, an event-id collision, a non-event action.
+///                                The reason is on `yuzu_server_guardian_events_rejected_total`
+///                                or `events_dropped_total`.
+///   unacknowledged_store_fault   `acknowledged=false`: a store fault no device causes. The
+///                                gateway holds the report and sends it again. Under-reads the
+///                                gateway's `retried{unacknowledged}` in a database outage: a dark
+///                                database reads there as a deadline, which this server never gets
+///                                to answer.
+///   unacknowledged_no_store      `acknowledged=false`: no guaranteed-state store is wired.
+inline constexpr char kGuardianForwardAnswersMetric[] =
+    "yuzu_server_guardian_forward_answers_total";
+inline constexpr const char* kGuardianForwardAnswers[] = {
+    "acknowledged", "acknowledged_refused", "unacknowledged_store_fault",
+    "unacknowledged_no_store"};
+void preseed_guardian_forward_answers_metric(yuzu::MetricsRegistry& metrics);
+
 // HA WS-4 4.3: `StreamStatusNotification.cluster_id` is gateway-asserted,
 // untrusted input — see gateway_service_impl.cpp's ingest-clamp comment at
 // its NotifyStreamStatus CONNECTED use for the full rationale. Declared here

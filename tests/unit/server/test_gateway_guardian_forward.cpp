@@ -1,0 +1,260 @@
+/**
+ * test_gateway_guardian_forward.cpp - what ForwardGuardianMessage ANSWERS, per class of frame.
+ *
+ * The gateway treats `acknowledged=false` as a counted retry, so the server answers it ONLY for a
+ * fault no device can cause (a store or pool failure, no store wired). Everything else, including
+ * a frame a device can make unstorable (an event-id collision, an embedded NUL, a mislabelled
+ * frame), is acknowledged: otherwise a device could keep the gateway retrying it. The status is
+ * always OK (never INVALID_ARGUMENT, never an error status), and every answer is counted on
+ * `yuzu_server_guardian_forward_answers_total{answer}`.
+ *
+ * The handler is called directly with a null ServerContext, as test_gateway_peer_guard.cpp does.
+ */
+
+#include "gateway_service_impl.hpp"
+
+#include "agent_registry.hpp"
+#include "event_bus.hpp"
+#include "guaranteed_state_store.hpp"
+#include "guardian_ingest.hpp"
+#include "pg/pg_pool.hpp"
+#include "pg/pg_raii.hpp"
+#include "guaranteed_state.pb.h"
+#include "../test_helpers.hpp"
+
+#include <yuzu/metrics.hpp>
+#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auto_approve.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <libpq-fe.h>
+
+#include <atomic>
+#include <string>
+
+using namespace yuzu::server;
+using yuzu::server::detail::AgentRegistry;
+using yuzu::server::detail::EventBus;
+using yuzu::server::detail::GatewayUpstreamServiceImpl;
+using yuzu::server::detail::kGuardianEventsRejectedMetric;
+using yuzu::server::detail::kGuardianForwardAnswersMetric;
+using yuzu::server::pg::PgPool;
+namespace gw = ::yuzu::gateway::v1;
+namespace gpb = ::yuzu::guardian::v1;
+namespace apb = ::yuzu::agent::v1;
+namespace pg = yuzu::server::pg;
+
+namespace {
+
+yuzu::test::PgTestTemplate forward_tpl{"guardianstate", [](const std::string& dsn) {
+    PgPool pool{{.conninfo = dsn, .size = 1}};
+    GuaranteedStateStore store{pool};
+    if (!store.is_open())
+        throw std::runtime_error("guardianstate template: store failed to migrate");
+}};
+
+gw::ForwardGuardianRequest make_request(const std::string& agent, const std::string& event_id,
+                                        const std::string& detected = "stopped",
+                                        const std::string& rule_id = "rule-fwd") {
+    gpb::GuaranteedStateEvent ev;
+    ev.set_event_id(event_id);
+    ev.set_rule_id(rule_id);
+    ev.set_event_type("service.stopped");
+    ev.set_severity("high");
+    ev.set_detected_value(detected);
+    ev.set_expected_value("running");
+    ev.mutable_timestamp()->set_seconds(1718000000);
+    gw::ForwardGuardianRequest req;
+    req.set_agent_id(agent);
+    auto* r = req.mutable_response();
+    r->set_plugin("__guard__");
+    r->set_action("event");
+    r->set_payload(ev.SerializeAsString());
+    return req;
+}
+
+struct Harness {
+    yuzu::MetricsRegistry metrics;
+    EventBus bus;
+    AgentRegistry registry{bus, metrics};
+    yuzu::server::auth::AuthManager auth_mgr;
+    yuzu::server::auth::AutoApproveEngine auto_approve;
+    GatewayUpstreamServiceImpl svc{registry, bus, auth_mgr, auto_approve, &metrics};
+
+    Harness() {
+        detail::preseed_guardian_forward_answers_metric(metrics);
+        detail::preseed_guardian_events_rejected_metric(metrics);
+    }
+
+    // Calls the handler and returns {status ok, acknowledged}. Always with a null context.
+    std::pair<bool, bool> forward(const gw::ForwardGuardianRequest& req) {
+        gw::ForwardGuardianAck ack;
+        const grpc::Status s = svc.ForwardGuardianMessage(nullptr, &req, &ack);
+        return {s.ok() && s.error_code() == grpc::StatusCode::OK, ack.acknowledged()};
+    }
+    double answers(const char* answer) {
+        return metrics.counter(kGuardianForwardAnswersMetric, {{"answer", answer}}).value();
+    }
+    double rejected(const char* reason) {
+        return metrics.counter(kGuardianEventsRejectedMetric, {{"reason", reason}}).value();
+    }
+};
+
+} // namespace
+
+TEST_CASE("ForwardGuardianMessage: the answer counter series are pre-seeded at 0",
+          "[guardian][gateway][forward][answers]") {
+    Harness h;
+    for (const char* a : yuzu::server::detail::kGuardianForwardAnswers)
+        CHECK(h.answers(a) == 0.0);
+    for (const char* r : yuzu::server::detail::kGuardianRejectReasons)
+        CHECK(h.rejected(r) == 0.0);
+    CHECK(std::size(yuzu::server::detail::kGuardianForwardAnswers) == 4);
+    CHECK(std::size(yuzu::server::detail::kGuardianRejectReasons) == 4);
+}
+
+TEST_CASE("ForwardGuardianMessage: with no store wired the answer is acknowledged=false",
+          "[guardian][gateway][forward][answers]") {
+    Harness h; // guaranteed_state_store_ is never set
+    const auto [ok, acked] = h.forward(make_request("agent-A", "e1"));
+    CHECK(ok);
+    CHECK_FALSE(acked);
+    CHECK(h.answers("unacknowledged_no_store") == 1.0);
+    CHECK(h.answers("acknowledged") == 0.0);
+}
+
+TEST_CASE("ForwardGuardianMessage: a mislabelled frame is acknowledged and never ingested",
+          "[pg][guardian][gateway][forward][answers]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, forward_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    Harness h;
+    h.svc.set_guaranteed_state_store(&store);
+
+    SECTION("another plugin") {
+        auto req = make_request("agent-A", "e1");
+        req.mutable_response()->set_plugin("not-guard");
+        const auto [ok, acked] = h.forward(req);
+        CHECK(ok);
+        CHECK(acked);
+    }
+    SECTION("a solicited reply (command_id set)") {
+        auto req = make_request("agent-A", "e1");
+        req.mutable_response()->set_command_id("cmd-1");
+        const auto [ok, acked] = h.forward(req);
+        CHECK(ok);
+        CHECK(acked);
+    }
+    CHECK(h.answers("acknowledged_refused") == 1.0);
+    CHECK(h.answers("acknowledged") == 0.0);
+    CHECK(store.event_count() == 0); // never reached the store
+}
+
+TEST_CASE("ForwardGuardianMessage: every class of frame answers as ruled",
+          "[pg][guardian][gateway][forward][answers]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, forward_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    Harness h;
+    h.svc.set_guaranteed_state_store(&store);
+
+    SECTION("a first delivery and its redelivery: acknowledged") {
+        const auto req = make_request("agent-A", "e1");
+        auto [ok1, ack1] = h.forward(req);
+        CHECK(ok1);
+        CHECK(ack1);
+        auto [ok2, ack2] = h.forward(req);
+        CHECK(ok2);
+        CHECK(ack2);
+        CHECK(h.answers("acknowledged") == 2.0);
+        CHECK(h.answers("acknowledged_refused") == 0.0);
+        CHECK(store.event_count() == 1);
+        CHECK(store.events_redelivered_total() == 1);
+    }
+    SECTION("an event-id collision with different fields: acknowledged (ruling 123), counted once") {
+        REQUIRE(h.forward(make_request("agent-A", "e1", "stopped")).second);
+        const auto [ok, acked] = h.forward(make_request("agent-A", "e1", "a different value"));
+        CHECK(ok);
+        CHECK(acked);
+        CHECK(h.answers("acknowledged") == 1.0);
+        CHECK(h.answers("acknowledged_refused") == 1.0);
+        CHECK(store.events_dropped_total() == 1);
+        CHECK(store.event_count() == 1);
+    }
+    SECTION("an embedded NUL (permanent): acknowledged, counted as a rejection, not an ingest error") {
+        const auto [ok, acked] = h.forward(make_request("agent-A", "e-nul", std::string("a\0b", 3)));
+        CHECK(ok);
+        CHECK(acked);
+        CHECK(h.answers("acknowledged_refused") == 1.0);
+        CHECK(h.rejected("permanent_store_error") == 1.0);
+        CHECK(store.events_ingest_errors_total() == 0);
+        CHECK(store.event_count() == 0);
+    }
+    SECTION("an unparseable payload: acknowledged and counted") {
+        auto req = make_request("agent-A", "e1");
+        req.mutable_response()->set_payload(
+            std::string("\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff", 11));
+        const auto [ok, acked] = h.forward(req);
+        CHECK(ok);
+        CHECK(acked);
+        CHECK(h.answers("acknowledged_refused") == 1.0);
+        CHECK(h.rejected("unparseable") == 1.0);
+    }
+    SECTION("an empty rule id: acknowledged and counted") {
+        const auto [ok, acked] = h.forward(make_request("agent-A", "e1", "stopped", ""));
+        CHECK(ok);
+        CHECK(acked);
+        CHECK(h.answers("acknowledged_refused") == 1.0);
+        CHECK(h.rejected("empty_rule_id") == 1.0);
+    }
+    SECTION("a non-event action: acknowledged and counted") {
+        auto req = make_request("agent-A", "e1");
+        req.mutable_response()->set_action("status");
+        const auto [ok, acked] = h.forward(req);
+        CHECK(ok);
+        CHECK(acked);
+        CHECK(h.answers("acknowledged_refused") == 1.0);
+        CHECK(h.rejected("not_event_action") == 1.0);
+    }
+}
+
+TEST_CASE("ForwardGuardianMessage: a store fault is acknowledged=false and a retry then stores once",
+          "[pg][guardian][gateway][forward][answers][retry]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, forward_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    Harness h;
+    h.svc.set_guaranteed_state_store(&store);
+    const auto req = make_request("agent-A", "e-retry");
+
+    std::atomic<int> reached{0};
+    store.set_pre_commit_hook_for_test([&](void* conn) {
+        reached.fetch_add(1);
+        const pg::PgResult aborted{PQexec(static_cast<PGconn*>(conn), "SELECT 1/0")};
+    });
+    const auto [ok1, ack1] = h.forward(req);
+    REQUIRE(reached.load() == 1); // the abort path was taken
+    CHECK(ok1);                   // OK status, never an error status
+    CHECK_FALSE(ack1);
+    CHECK(h.answers("unacknowledged_store_fault") == 1.0);
+    CHECK(store.events_ingest_errors_total() == 1);
+    CHECK(store.event_count() == 0);
+
+    // The cause is gone: the gateway's re-send of the SAME frame is stored, once.
+    store.set_pre_commit_hook_for_test(nullptr);
+    const auto [ok2, ack2] = h.forward(req);
+    CHECK(ok2);
+    CHECK(ack2);
+    CHECK(store.event_count() == 1);
+    const auto [ok3, ack3] = h.forward(req); // and a further re-send is a redelivery
+    CHECK(ok3);
+    CHECK(ack3);
+    CHECK(store.event_count() == 1);
+    CHECK(store.events_redelivered_total() == 1);
+    CHECK(h.answers("acknowledged") == 2.0);
+    CHECK(h.answers("unacknowledged_store_fault") == 1.0);
+}

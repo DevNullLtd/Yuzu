@@ -352,15 +352,40 @@ void report_pair_reject(PairReject reject, const GuaranteedStateEventRow& row,
     }
 }
 
-void ingest_guardian_response(GuaranteedStateStore& store, const std::string& agent_id,
-                              const pb::CommandResponse& resp, BlastRadiusDetector* blast_radius,
-                              DexAlertRouter* alert_router, yuzu::MetricsRegistry* metrics) {
+void preseed_guardian_events_rejected_metric(yuzu::MetricsRegistry& metrics) {
+    for (const char* reason : kGuardianRejectReasons)
+        metrics.counter(kGuardianEventsRejectedMetric, {{"reason", reason}});
+}
+
+namespace {
+/// One refusal on `yuzu_server_guardian_events_rejected_total{reason}`. `reason` is always one of
+/// `kGuardianRejectReasons` (a fixed token, never a wire value). Best-effort: this runs on the gRPC
+/// ingest thread, which has no catch-all above it, so the observation never propagates.
+void count_rejected(yuzu::MetricsRegistry* metrics, const char* reason) {
+    if (!metrics)
+        return;
+    try {
+        metrics->counter(kGuardianEventsRejectedMetric, {{"reason", reason}}).increment();
+    } catch (...) {
+    }
+}
+} // namespace
+
+GuardianIngestOutcome ingest_guardian_response(GuaranteedStateStore& store,
+                                               const std::string& agent_id,
+                                               const pb::CommandResponse& resp,
+                                               BlastRadiusDetector* blast_radius,
+                                               DexAlertRouter* alert_router,
+                                               yuzu::MetricsRegistry* metrics) {
     if (resp.action() == "event") {
         ::yuzu::guardian::v1::GuaranteedStateEvent ev;
         if (!ev.ParseFromString(resp.payload())) {
             spdlog::warn("Guardian: failed to parse GuaranteedStateEvent from agent {}",
                          log_id_token(agent_id));
-            return; // a malformed frame never reaches the store - not a timed ingest
+            // A malformed frame never reaches the store - not a timed ingest. It parses the same
+            // way on every re-send, so it is refused (acknowledged, never retried) and counted.
+            count_rejected(metrics, "unparseable");
+            return GuardianIngestOutcome::Refused;
         }
         // A guard event without a rule id is unprojectable and unmatchable (ruleless
         // observations carry the reserved kObservationRuleId, never an empty id), so it is
@@ -369,14 +394,8 @@ void ingest_guardian_response(GuaranteedStateStore& store, const std::string& ag
         if (ev.rule_id().empty()) {
             spdlog::warn("Guardian: dropping event with an empty rule_id from agent {} event {}",
                          log_id_token(agent_id), log_id_token(ev.event_id()));
-            if (metrics) {
-                try { // best-effort metric; never propagate onto the ingest thread
-                    metrics->counter(kGuardianEventsRejectedMetric, {{"reason", "empty_rule_id"}})
-                        .increment();
-                } catch (...) {
-                }
-            }
-            return;
+            count_rejected(metrics, "empty_rule_id");
+            return GuardianIngestOutcome::Refused;
         }
         // #4606 criterion-10 T_server waypoint: server receipt, captured before
         // store.insert_event_classified so store latency is not folded in.
@@ -487,13 +506,24 @@ void ingest_guardian_response(GuaranteedStateStore& store, const std::string& ag
                           "event_id={} agent={} rule={}",
                           log_id_token(ev_row.event_id), log_id_token(agent_id),
                           log_id_token(ev_row.rule_id));
-            return;
+            // A redelivery of an event that is ALREADY stored whose repair step hit a store fault
+            // (counted by the store on events_ingest_errors_total) comes back Redelivered with the
+            // fault text; the report is acknowledged, so the fault is logged here and nowhere else.
+            if (!res.error.empty())
+                spdlog::warn("Guardian: redelivered event acknowledged, but its repair hit a "
+                             "store fault (agent={}, rule={}): {}",
+                             log_id_token(agent_id), log_id_token(ev_row.rule_id),
+                             log_key_token(res.error));
+            return GuardianIngestOutcome::Redelivered;
         case EventInsertOutcome::Conflict:
+            // Acknowledged, not retried: the same id with different fields stays a collision on
+            // every re-send, so a retry would only repeat it (and count it again). It counts once
+            // per report on events_dropped_total (store).
             spdlog::warn("Guardian: event_id collision with MISMATCHED fields (possible "
                          "forged-id pre-claim / seq-reset) event_id={} agent={} rule={}",
                          log_id_token(ev_row.event_id), log_id_token(agent_id),
                          log_id_token(ev_row.rule_id));
-            return;
+            return GuardianIngestOutcome::Conflict;
         case EventInsertOutcome::Error:
             // res.error is server-constructed (fixed strings plus libpq error text such as
             // "insert failed: " + PQresultErrorMessage, guaranteed_state_store.cpp), not an
@@ -511,7 +541,15 @@ void ingest_guardian_response(GuaranteedStateStore& store, const std::string& ag
             spdlog::warn("Guardian: event ingest error (agent={}, rule={}): {}",
                          log_id_token(agent_id), log_id_token(ev_row.rule_id),
                          log_key_token(res.error));
-            return;
+            // PERMANENT (the same bytes can never be stored): refused, acknowledged, counted on
+            // its own series (the store did not count it on events_ingest_errors_total, since a
+            // device can cause it). Anything else is a store fault no device causes: the caller
+            // answers `acknowledged=false` so the gateway holds the report and sends it again.
+            if (res.permanent) {
+                count_rejected(metrics, "permanent_store_error");
+                return GuardianIngestOutcome::Refused;
+            }
+            return GuardianIngestOutcome::StoreFault;
         }
         if (ev_row.rule_id != kObservationRuleId) {
             // #4606 criterion-10 T_server: benchmark-diagnostic latency waypoint, always-on at
@@ -596,15 +634,18 @@ void ingest_guardian_response(GuaranteedStateStore& store, const std::string& ag
                 }
             }
         }
-        return;
+        return GuardianIngestOutcome::Stored;
     }
     // action "status" ingest lands with the status slice; any other action is
     // logged and dropped — the "__guard__" channel is generic, so a future
     // status message (or a malformed one) must not crash this path. Never
-    // enters the response store / executions drawer.
+    // enters the response store / executions drawer. Acknowledged and counted: the same frame is
+    // ignored the same way on every re-send.
     spdlog::debug("Guardian: ignoring __guard__ action '{}' from agent {} (only 'event' ingested "
                   "in A1)",
                   log_id_token(resp.action()), log_id_token(agent_id));
+    count_rejected(metrics, "not_event_action");
+    return GuardianIngestOutcome::Ignored;
 }
 
 } // namespace yuzu::server::detail
