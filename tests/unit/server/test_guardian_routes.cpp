@@ -4524,3 +4524,250 @@ TEST_CASE("baseline delete (fragment): a lost audit row sets Sec-Audit-Failed an
     CHECK(h.audit_attempts == 1);
     CHECK(res->body == lists_oob(h));
 }
+
+// ── the empty-rule-set acknowledgement on the Baseline deploy and delete actions ──────────────────
+
+namespace {
+
+constexpr const char* kAckQueryForTest = "?acknowledge_empty_rule_set=true";
+
+
+// What a refused action must leave: the Baseline as it was, no fan-out, no generation move.
+void check_refusal_changed_nothing(Harness& h, const std::string& id, std::uint64_t gen_before,
+                                   const std::string& lifecycle) {
+    const auto bl = h.baselines->get_baseline(id);
+    REQUIRE(bl.has_value());
+    CHECK(bl->lifecycle == lifecycle);
+    CHECK(h.pushes.empty());
+    CHECK(generation(h) == gen_before);
+    CHECK(h.baseline_mutations == 0);
+}
+
+} // namespace
+
+TEST_CASE("baseline deploy (fragment): a Baseline with no member an agent can arm needs the "
+          "acknowledgement",
+          "[pg][guardian_routes][baseline][deploy][interlock]") {
+    // An empty Baseline, one whose only member has no structured spec and one whose only member is
+    // disabled all arm nothing: the deploy is refused until it is acknowledged.
+    Harness h;
+    h.seed_guard("plain", "Plain");
+    auto off = armable_rule("off", "Off");
+    off.enabled = false;
+    h.seed_rule(off);
+    h.seed_baseline("empty", "Empty", {});
+    h.seed_baseline("plainbl", "PlainBl", {"plain"});
+    h.seed_baseline("offbl", "OffBl", {"off"});
+    const auto gen_before = generation(h);
+
+    for (const std::string id : {"empty", "plainbl", "offbl"}) {
+        INFO(id);
+        h.audit_log.clear();
+        auto res = post_form(h, "/fragments/guardian/baseline/" + id + "/deploy");
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 400);
+        CHECK(res->get_header_value("Content-Type").starts_with("text/plain"));
+        CHECK(res->body.find("Deploy refused") != std::string::npos);
+        CHECK(res->body.size() < 200); // the page action shows a short failure body as its toast
+        CHECK(res->get_header_value("HX-Trigger").find("\"showToast\"") != std::string::npos);
+        CHECK(res->get_header_value("HX-Trigger").find("\"level\":\"warning\"") !=
+              std::string::npos);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].action == kDeployVerb);
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].target_id == id);
+        CHECK(h.audit_log[0].detail.starts_with("empty rule set not acknowledged rules="));
+        check_refusal_changed_nothing(h, id, gen_before, kBaselineDraft);
+    }
+    // Only the value true acknowledges; a false or a stray value does not.
+    for (const std::string v : {"false", "1", "yes", ""}) {
+        auto res = post_form(h, "/fragments/guardian/baseline/empty/deploy?acknowledge_empty_rule_set=" + v);
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 400);
+    }
+    check_refusal_changed_nothing(h, "empty", gen_before, kBaselineDraft);
+}
+
+TEST_CASE("baseline deploy (fragment): an acknowledged empty Baseline deploys an empty snapshot",
+          "[pg][guardian_routes][baseline][deploy][interlock]") {
+    // The deploy of a Baseline that arms nothing is the same action once acknowledged, whether the
+    // acknowledgement rides the query or the form body.
+    for (const bool in_body : {false, true}) {
+        Harness h;
+        h.seed_baseline("bl1", "BL1", {});
+        std::unique_ptr<httplib::Response> res;
+        if (in_body)
+            res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy",
+                                  "acknowledge_empty_rule_set=true", kFormType);
+        else
+            res = post_form(h, std::string("/fragments/guardian/baseline/bl1/deploy") +
+                                   kAckQueryForTest);
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 200);
+        CHECK(res->get_header_value("HX-Trigger") == kDeployedToast);
+        auto bl = h.baselines->get_baseline("bl1");
+        REQUIRE(bl.has_value());
+        CHECK(bl->lifecycle == kBaselineDeployed);
+        CHECK(bl->deployed_snapshot == "[]");
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "success");
+        CHECK(h.audit_log[0].detail == "BL1 deployed fleet-wide (agents=1, members=0)");
+        CHECK(h.pushes.size() == 1);
+    }
+}
+
+TEST_CASE("baseline deploy (fragment): a Baseline with an armable member deploys without the "
+          "acknowledgement",
+          "[pg][guardian_routes][baseline][deploy][interlock]") {
+    Harness h;
+    h.seed_rule(armable_rule("g1", "GuardOne"));
+    h.seed_guard("g2", "GuardTwo"); // a plain member beside it does not matter
+    h.seed_baseline("bl1", "BL1", {"g1", "g2"});
+    auto res = post_form(h, "/fragments/guardian/baseline/bl1/deploy");
+    REQUIRE(res != nullptr);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("HX-Trigger") == kDeployedToast);
+    CHECK(h.baselines->get_baseline("bl1")->lifecycle == kBaselineDeployed);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].detail == "BL1 deployed fleet-wide (agents=1, members=2)");
+}
+
+TEST_CASE("baseline deploy (fragment): an unreadable Guard list refuses the deploy",
+          "[pg][guardian_routes][baseline][deploy][interlock][degraded]") {
+    Harness h;
+    h.seed_rule(armable_rule("g1", "GuardOne"));
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    const auto gen_before = generation(h);
+    h.gs_db_pg->drop_now();
+    // Acknowledged or not, a Guard list that cannot be read is a failure, not an empty set.
+    for (const char* q : {"", "?acknowledge_empty_rule_set=true"}) {
+        auto res = post_form(h, std::string("/fragments/guardian/baseline/bl1/deploy") + q);
+        REQUIRE(res != nullptr);
+        CHECK(h.baselines->get_baseline("bl1")->lifecycle == kBaselineDraft);
+    }
+    CHECK(h.pushes.empty());
+    CHECK(h.baseline_mutations == 0);
+    (void)gen_before;
+}
+
+TEST_CASE("baseline delete (fragment): a deployed Baseline needs the acknowledgement, a draft does not",
+          "[pg][guardian_routes][baseline][delete][interlock]") {
+    Harness h;
+    h.seed_rule(armable_rule("g1", "GuardOne"));
+    h.seed_baseline("bl1", "BL1", {"g1"});
+    h.seed_baseline("draft", "Draft", {"g1"});
+    REQUIRE(post_form(h, "/fragments/guardian/baseline/bl1/deploy") != nullptr);
+    h.audit_log.clear();
+    h.pushes.clear();
+    h.baseline_mutations = 0;
+    const auto gen_before = generation(h);
+
+    auto refused = post_form(h, "/fragments/guardian/baseline/bl1/delete");
+    REQUIRE(refused != nullptr);
+    CHECK(refused->status == 400);
+    CHECK(refused->get_header_value("Content-Type").starts_with("text/plain"));
+    CHECK(refused->body.find("Delete refused") != std::string::npos);
+    CHECK(refused->body.size() < 200);
+    CHECK(refused->get_header_value("HX-Trigger").find("\"showToast\"") != std::string::npos);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].action == kDeleteVerb);
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].detail == "deployed baseline delete not acknowledged");
+    check_refusal_changed_nothing(h, "bl1", gen_before, kBaselineDeployed);
+    CHECK(h.baselines->get_members("bl1").size() == 1);
+
+    // A value other than true is no acknowledgement.
+    auto not_true = post_form(h, "/fragments/guardian/baseline/bl1/delete?acknowledge_empty_rule_set=false");
+    REQUIRE(not_true != nullptr);
+    CHECK(not_true->status == 400);
+    CHECK(h.baselines->get_baseline("bl1").has_value());
+
+    // A draft is removed with no acknowledgement and no fan-out.
+    h.audit_log.clear();
+    auto draft = post_form(h, "/fragments/guardian/baseline/draft/delete");
+    REQUIRE(draft != nullptr);
+    CHECK(draft->status == 200);
+    CHECK(draft->get_header_value("HX-Trigger") == kDeletedToast);
+    CHECK_FALSE(h.baselines->get_baseline("draft").has_value());
+    CHECK(h.pushes.empty());
+
+    // The acknowledged delete of the deployed Baseline converges the fleet, as it always did.
+    h.audit_log.clear();
+    h.push_result = 2;
+    auto ok = post_form(h, std::string("/fragments/guardian/baseline/bl1/delete") + kAckQueryForTest);
+    REQUIRE(ok != nullptr);
+    CHECK(ok->status == 200);
+    CHECK(ok->get_header_value("HX-Trigger") == kDeletedToast);
+    CHECK_FALSE(h.baselines->get_baseline("bl1").has_value());
+    REQUIRE(h.pushes.size() == 1);
+    CHECK(generation(h) == gen_before + 1);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "success");
+    CHECK(h.audit_log[0].detail == "BL1 (was deployed; reconciled agents=2)");
+}
+
+TEST_CASE("baseline buttons carry the acknowledgement only where the action will need it",
+          "[pg][guardian_routes][baseline][confirm][interlock]") {
+    Harness h;
+    h.seed_rule(armable_rule("live", "Live"));
+    h.seed_guard("plain", "Plain");
+    h.seed_baseline("armed", "Armed", {"live"});
+    h.seed_baseline("emptybl", "EmptyBl", {});
+    h.seed_baseline("plainbl", "PlainBl", {"plain"});
+
+    // The list: a Baseline with an armable member keeps the button as it was; one that arms
+    // nothing posts with the acknowledgement and its confirmation says what that acknowledges.
+    auto list = h.sink.Get(kBaselinesPath);
+    REQUIRE(list != nullptr);
+    const auto tag_of = [&](const std::string& id) {
+        const auto at = list->body.find("hx-post=\"/fragments/guardian/baseline/" + id + "/deploy");
+        REQUIRE(at != std::string::npos);
+        return list->body.substr(at, list->body.find("</button>", at) - at);
+    };
+    const auto armed = tag_of("armed");
+    CHECK(armed.find("/deploy\" hx-swap=\"none\"") != std::string::npos);
+    CHECK(armed.find("acknowledge_empty_rule_set") == std::string::npos);
+    CHECK(armed.find("Confirming acknowledges") == std::string::npos);
+    for (const std::string id : {"emptybl", "plainbl"}) {
+        const auto tag = tag_of(id);
+        INFO(id);
+        CHECK(tag.find("/deploy?acknowledge_empty_rule_set=true\" hx-swap=\"none\"") !=
+              std::string::npos);
+        // The usual confirmation is kept, with the acknowledgement's wording after it.
+        CHECK(tag.find("hx-confirm=\"Deploy this Baseline? This changes what every in-scope agent "
+                       "enforces: the fleet enforces the union of all deployed Baselines.") !=
+              std::string::npos);
+        CHECK(tag.find("None of this Baseline's Guards can be armed by an agent") !=
+              std::string::npos);
+        CHECK(tag.find("Confirming acknowledges this.") != std::string::npos);
+    }
+
+    // The Baseline page: the same rule for the deploy button, and a deployed Baseline's delete
+    // button carries the acknowledgement while a draft's does not.
+    const auto page_of = [&](const std::string& id) {
+        auto p = h.sink.Get("/fragments/guardian/baseline/" + id + "/page");
+        REQUIRE(p != nullptr);
+        return p->body;
+    };
+    const auto armed_page = page_of("armed");
+    CHECK(armed_page.find("/deploy',{confirm:'Deploy this Baseline?") != std::string::npos);
+    CHECK(armed_page.find("/delete',{confirm:'Delete this baseline?") != std::string::npos);
+    CHECK(armed_page.find("acknowledge_empty_rule_set") == std::string::npos);
+    const auto empty_page = page_of("emptybl");
+    CHECK(empty_page.find("/deploy?acknowledge_empty_rule_set=true',{confirm:'Deploy this "
+                          "Baseline?") != std::string::npos);
+    CHECK(empty_page.find("Confirming acknowledges this.") != std::string::npos);
+    CHECK(empty_page.find("/delete',{confirm:'Delete this baseline?") != std::string::npos);
+
+    REQUIRE(post_form(h, std::string("/fragments/guardian/baseline/armed/deploy")) != nullptr);
+    const auto deployed_page = page_of("armed");
+    CHECK(deployed_page.find("/delete?acknowledge_empty_rule_set=true',{confirm:'Delete this "
+                             "baseline? Guards it uniquely delivers will be removed from agents on "
+                             "the next reconcile. This Baseline is deployed: confirming also "
+                             "acknowledges") != std::string::npos);
+    // The row buttons of every Baseline stay free of quote characters that would end the script
+    // string or the attribute early.
+    CHECK(deployed_page.find("acknowledges that every Guard only this Baseline delivers stops being "
+                             "enforced on all in-scope agents.',go:'/guardian'") !=
+          std::string::npos);
+}
