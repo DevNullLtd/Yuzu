@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <future>
 #include <memory>
 #include <set>
@@ -35,16 +36,24 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include <open_descriptors_model.hpp> // kMountInfoCap
+#include <posix_secure_read.hpp>      // read_file_no_follow
+#include <proc_visibility.hpp>
+#endif
 #ifdef __APPLE__
+#include <mach-o/dyld.h> // _NSGetExecutablePath
 #include <sys/sysctl.h>
 #endif
 
 using namespace std::chrono_literals;
 using yuzu::agent::BoundedStatus;
 using yuzu::agent::kProcessDetailDeadline;
+using yuzu::agent::kProcessImagePathDeadline;
 using yuzu::agent::ProcessDetailRead;
 using yuzu::agent::read_process_details;
 using yuzu::agent::read_process_details_for_test;
+using yuzu::agent::read_process_image_path;
 namespace sh = yuzu::shared;
 
 namespace {
@@ -105,11 +114,11 @@ TEST_CASE("a default ProcessDetailRead is not a listing",
 // The driver's spent-budget rule: no wait, no reader, and the production slot stays free.
 TEST_CASE("read_process_details with a spent deadline lists nothing and keeps its slot free",
           "[process_detail][bounded_os_call][agent]") {
-    const auto spent = read_process_details(0ms);
+    const auto spent = read_process_details(std::nullopt, 0ms);
     CHECK(spent.status == BoundedStatus::TimedOut);
     CHECK_FALSE(spent.list.listed);
     CHECK(spent.list.rows.empty());
-    CHECK(read_process_details(kProcessDetailDeadline).status == BoundedStatus::Completed);
+    CHECK(read_process_details(std::nullopt, kProcessDetailDeadline).status == BoundedStatus::Completed);
 }
 
 TEST_CASE("a reader that throws is a completed read with fault exception and no rows",
@@ -199,7 +208,7 @@ TEST_CASE("a read beside a healthy one is Busy when its own deadline ends first"
 
 TEST_CASE("the real listing holds this process",
           "[process_detail][process_detail_real][bounded_os_call][agent]") {
-    const auto self = own_row(read_process_details(kProcessDetailDeadline));
+    const auto self = own_row(read_process_details(std::nullopt, kProcessDetailDeadline));
     CHECK(self.start_token.has_value());
     // This process started within the last day: a wrong unit or a missing boot offset is outside it.
     REQUIRE(self.start_unix_ms.has_value());
@@ -255,45 +264,85 @@ TEST_CASE("the real listing holds this process",
 #endif
 }
 
+TEST_CASE("a named pid is read alone",
+          "[process_detail][process_detail_real][bounded_os_call][agent]") {
+    const auto read = read_process_details(own_pid(), kProcessDetailDeadline);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.listed);
+    CHECK_FALSE(read.list.truncated);
+    REQUIRE(read.list.rows.size() == 1);
+    CHECK(read.list.rows[0].pid == own_pid());
+}
+
+TEST_CASE("a pid that cannot exist is a completed read with no row of a live process",
+          "[process_detail][process_detail_real][bounded_os_call][agent]") {
+    // 0x7fffffff stays positive through the signed pid of macOS.
+    constexpr std::uint32_t kNoSuchPid = 0x7fffffffu;
+    const auto read = read_process_details(kNoSuchPid, kProcessDetailDeadline);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.listed);
+    // Where /proc may hide other accounts' processes, "no such file" says nothing about a live one,
+    // so the answer is an unidentified row and never an exited pid. The host's own mount table is
+    // judged here with the judge the reader uses.
+    bool may_hide = false;
+#if defined(__linux__)
+    const auto mounts = sh::read_file_no_follow("/proc/self/mountinfo", sh::kMountInfoCap);
+    may_hide = !mounts.ok() || sh::proc_visibility(mounts.data) != sh::ProcVisibility::visible;
+#endif
+    if (may_hide) {
+        REQUIRE(read.list.rows.size() == 1);
+        CHECK(read.list.rows[0].pid == kNoSuchPid);
+        CHECK(read.list.unidentified == 1);
+        CHECK(read.list.exited == 0);
+    } else {
+        CHECK(read.list.rows.empty());
+        CHECK(read.list.exited == 1);
+    }
+}
+
 #ifndef _WIN32
-// An allocated table size, in place of a count of open descriptors, fails both comparisons.
-TEST_CASE("the handle count follows this process's real descriptors",
-          "[process_detail][process_detail_fd][bounded_os_call][agent]") {
+// An allocated table size, in place of a count of open descriptors, fails both comparisons. The case
+// is hidden from every shard (its tag starts with [.]) and runs alone through its own meson entry:
+// no other test thread of the process opens or closes a descriptor between the three reads, so the
+// counts are exact.
+TEST_CASE("the handle count follows this process's real descriptors", "[.][process_detail_fd]") {
     const yuzu::agent::ScopedFd base{::open("/dev/null", O_RDONLY | O_CLOEXEC)};
     REQUIRE(base.valid());
     const auto handles = [] {
-        const auto self = own_row(read_process_details(kProcessDetailDeadline));
+        const auto self = own_row(read_process_details(own_pid(), kProcessDetailDeadline));
         REQUIRE(self.handles.has_value());
         return *self.handles;
     };
-    // Other threads of this process open and close descriptors too, so a measurement counts only
-    // when the listings on both sides of it agree. A reader that leaks a descriptor, or closes one
-    // it does not own, moves the count on every attempt: that fails.
-    constexpr int kAttempts = 5;
-    int rose = 0;
-    std::set<std::int64_t> deltas;
-    for (int attempt = 0; attempt < kAttempts; ++attempt) {
-        const std::uint64_t before = handles();
-        std::uint64_t during = 0;
-        {
-            std::array<yuzu::agent::ScopedFd, 8> extra;
-            for (auto& fd : extra) {
-                fd = yuzu::agent::ScopedFd{::dup(base.get())};
-                REQUIRE(fd.valid());
-            }
-            during = handles();
+    const std::uint64_t before = handles();
+    std::uint64_t during = 0;
+    {
+        std::array<yuzu::agent::ScopedFd, 8> extra;
+        for (auto& fd : extra) {
+            fd = yuzu::agent::ScopedFd{::dup(base.get())};
+            REQUIRE(fd.valid());
         }
-        const auto delta = static_cast<std::int64_t>(handles() - before);
-        if (delta == 0) {
-            CHECK(during == before + 8);
-            return;
-        }
-        rose += delta > 0 ? 1 : 0;
-        deltas.insert(delta);
+        during = handles();
     }
-    CAPTURE(rose, deltas.size(), *deltas.begin(), *deltas.rbegin());
-    REQUIRE(rose < kAttempts);
-    REQUIRE(deltas.size() > 1);
-    SKIP("this process's descriptor count did not hold still for one measurement");
+    CHECK(during == before + 8);
+    CHECK(handles() == before);
 }
 #endif
+
+TEST_CASE("read_process_image_path answers this process's own executable",
+          "[process_detail][bounded_os_call][agent]") {
+    const auto spent = read_process_image_path(own_pid(), 0ms);
+    CHECK(spent.status == BoundedStatus::TimedOut);
+    CHECK(spent.path.empty());
+
+    const auto read = read_process_image_path(own_pid(), kProcessImagePathDeadline);
+    REQUIRE(read.status == BoundedStatus::Completed);
+#ifdef __APPLE__
+    std::array<char, 4096> self{};
+    auto size = static_cast<std::uint32_t>(self.size());
+    REQUIRE(::_NSGetExecutablePath(self.data(), &size) == 0);
+    CHECK(std::filesystem::equivalent(read.path, self.data()));
+#else
+    CHECK(read.path.empty());
+#endif
+}
+

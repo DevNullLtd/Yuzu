@@ -51,6 +51,7 @@
 #include "openapi_spec_access.hpp"      // openapi_spec_json() (discover_routes tool)
 #include "outbound_url_policy.hpp"       // url_audit_detail: audit rows never carry a destination URL in full
 #include "outbound_submit_ticket.hpp" // submit_outbound_request: the approval gate's own checks and ticket subject
+#include "guardian_baseline_ops.hpp" // baseline_id_is_wellformed: the one 12-hex check
 #include "guardian_order_json.hpp"       // UP-14: the shared JSON of a device's ordering block (REST twin)
 #include "guardian_rule_body_shape.hpp" // SG-5: the one rule type table and value sets
 #include "guardian_rule_spec.hpp"        // #2146 Batch B1: derive_rule_spec / dangerous_enforce_in_spec (create/update)
@@ -783,7 +784,7 @@ static_assert(kMaxFacetValueBytes == 2048,
 // nine result-set outputSchemas inside kTools[], so the nine copies cannot drift. They sit above the
 // array because scripts/ci/check-api-parity.py refuses a preprocessor line inside it; both are
 // #undef'd right after it.
-#define YUZU_MCP_RESULT_SET_ROW_PROPS R"j("id":{"type":"string"},"name":{"type":"string"},"owner_principal":{"type":"string"},"created_at":{"type":"integer"},"ttl_at":{"type":"integer"},"last_used_at":{"type":"integer"},"pinned":{"type":"boolean"},"parent_id":{"type":"string"},"source_kind":{"type":"string"},"status":{"type":"string","description":"pending, materialized or failed. failed: the fill was abandoned because the execution stored more than 100000 response rows; the set then reads device_count 0, agents_failed 0 and partial false, and the reason is in the server log only"},"source_execution_id":{"type":"string"},"device_count":{"type":"integer"},"agents_failed":{"type":"integer","description":"Agents that answered with a failure (or without the matcher's column, or with a constrained, partly completed answer when the definition sets partialWhenConstrained and the matcher's column is one it declares) and never matched; they are absent from the membership. Agents that never answered are counted in agents_unanswered. 0 for a failed set"},"agents_unanswered":{"type":"integer","description":"Targeted agents absent from the membership because they never answered before the set was filled, or because their answer was not fully stored; a set made from an inventory query also counts the devices left out of that read for the per-device limit (with a parent_id, only members of the parent, or all of them when more than 100 were left out), and each device whose version_gte or version_lte value could not be compared and that no condition matched. 1 can mean not known complete rather than an exact count. 0 for a failed set"},"partial":{"type":"boolean","description":"True when agents_failed or agents_unanswered is above zero: the set may be missing devices. A set created from a parent's members carries the parent's counters, summed along a lineage, so partial is the reliable signal. False for a failed set"})j"
+#define YUZU_MCP_RESULT_SET_ROW_PROPS R"j("id":{"type":"string"},"name":{"type":"string"},"owner_principal":{"type":"string"},"created_at":{"type":"integer"},"ttl_at":{"type":"integer"},"last_used_at":{"type":"integer"},"pinned":{"type":"boolean"},"parent_id":{"type":"string"},"source_kind":{"type":"string"},"status":{"type":"string","description":"pending, materialized or failed. failed: the fill was abandoned because the execution stored more than 100000 response rows; the set then reads device_count 0, agents_failed 0 and partial false, and the reason is in the server log only"},"source_execution_id":{"type":"string"},"device_count":{"type":"integer"},"agents_failed":{"type":"integer","description":"Agents that answered with a failure (or without the matcher's column, or with a constrained, unavailable or permission_denied answer when the definition sets partialWhenConstrained and the matcher's column is one it declares) and never matched; they are absent from the membership. Agents that never answered are counted in agents_unanswered. 0 for a failed set"},"agents_unanswered":{"type":"integer","description":"Targeted agents absent from the membership because they never answered before the set was filled, or because their answer was not fully stored; a set made from an inventory query also counts the devices left out of that read for the per-device limit (with a parent_id, only members of the parent, or all of them when more than 100 were left out), and each device whose version_gte or version_lte value could not be compared and that no condition matched. 1 can mean not known complete rather than an exact count. 0 for a failed set"},"partial":{"type":"boolean","description":"True when agents_failed or agents_unanswered is above zero: the set may be missing devices. A set created from a parent's members carries the parent's counters, summed along a lineage, so partial is the reliable signal. False for a failed set"})j"
 #define YUZU_MCP_RESULT_SET_ROW_REQUIRED R"j("id","name","owner_principal","created_at","ttl_at","last_used_at","pinned","parent_id","source_kind","status","source_execution_id","device_count","agents_failed","agents_unanswered","partial")j"
 static const ToolDef kTools[] = {
     {"list_agents",
@@ -2235,7 +2236,7 @@ static const ToolDef kTools[] = {
      "service-scoped API token are refused. A degraded store is an internal error with "
      "retry_after_ms, never not-found or a partial detail; the same retryable error is also "
      "answered when the Baseline is edited or re-deployed while the detail is being read (the "
-     "check compares updated_at and deployed_at at one-second resolution); an unknown baseline_id is an "
+     "check compares updated_at, which moves forward on every write, and deployed_at); an unknown baseline_id is an "
      "invalid-params error (not found). Mirrors GET "
      "/api/v1/guaranteed-state/baselines/{baseline_id}.",
      R"({"type":"object","properties":{"baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$","minLength":12,"maxLength":12}},"required":["baseline_id"],"additionalProperties":false})",
@@ -8267,7 +8268,8 @@ std::span<const ToolRecord> registered_tool_records() {
         std::vector<ToolRecord> all;
         for (const auto span : {discovery_tool_records(), hardware_tool_records(),
                                 containment_tool_records(), crypto_tool_records(),
-                                dex_tool_records(), outbound_tool_records()})
+                                dex_tool_records(), outbound_tool_records(),
+                                guardian_baseline_tool_records()})
             all.insert(all.end(), span.begin(), span.end());
         return all;
     }();
@@ -10403,10 +10405,10 @@ McpServer::HandlerFn McpServer::build_handler(
             // rows. They go through the session-bound writer (`ToolDeps::audit_as_session_fn`,
             // the one REST binds its session-bound rows to) with the session this call resolved
             // at the top of the handler and the role taken from it ONCE, here, so every row of
-            // one call carries the same principal and role. server.cpp binds the writer only
-            // where the runtime-config store is open (the DEX score policy tools' deps, whose
-            // tripwire pins that wiring); with none wired (that deployment, tests) they use
-            // mg_audit, whose row re-resolves the session. Any exception from the writer is
+            // one call carries the same principal and role. server.cpp binds the writer
+            // unconditionally (the DEX score policy tools and the Guardian Baseline write tools
+            // share it; the score policy tripwire pins that wiring); with none wired (tests) they
+            // use mg_audit, whose row re-resolves the session. Any exception from the writer is
             // caught like mg_audit's.
             auto mg_audit_bound = [&, role = auth::role_to_string(auth::effective_role(*session))](
                                       const char* action, const char* result_status,
@@ -22203,11 +22205,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 const std::string baseline_id = param_str(args, "baseline_id");
                 // A Baseline id is 12 lowercase hex characters (server-generated). Checked before
-                // anything is audited, so an attacker-shaped id never reaches an audit row.
-                const bool id_ok = baseline_id.size() == 12 &&
-                                   std::all_of(baseline_id.begin(), baseline_id.end(), [](char c) {
-                                       return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-                                   });
+                // anything is audited, so a caller-supplied id never reaches an audit row.
+                const bool id_ok = guardian::baseline_id_is_wellformed(baseline_id);
                 // Defence in depth, same posture as REST GET
                 // /guaranteed-state/baselines/{baseline_id}. Unreachable while this tool's
                 // service-scope class stays `denied`: the generic default-deny gate refuses a
@@ -25155,7 +25154,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // top of the handler (the role taken from it once), so a credential revoked
                 // mid-call still leaves rows that name the principal who made the request; the
                 // re-resolving `audit_fn` would stamp a blank one. With no session writer wired
-                // (a deployment without the runtime-config store, tests) the rows fall back to it.
+                // (tests) the rows fall back to it.
                 const auto domain_row = [&, role = auth::role_to_string(auth::effective_role(*session))](
                                             const char* result, const std::string& why) -> bool {
                     const std::string row_detail = why + " cid=" + cid;
@@ -26054,9 +26053,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 // The domain row of the call's own verb, target the device, written AS the session
                 // this call resolved at the top of the handler (so a credential revoked mid-call still
                 // leaves rows that name the principal who made the request). `why` is a closed token
-                // (or a closed token plus one), never caller text. With no session writer wired (a
-                // deployment without the runtime-config store, tests) the rows fall back to
-                // `audit_fn`.
+                // (or a closed token plus one), never caller text. With no session writer wired
+                // (tests) the rows fall back to `audit_fn`.
                 const std::string verb(spec.audit_verb);
                 const auto domain_row = [&, role = auth::role_to_string(auth::effective_role(*session))](
                                             const char* result, const std::string& why) -> bool {

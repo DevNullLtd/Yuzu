@@ -1,7 +1,8 @@
 #pragma once
 
 /**
- * process_detail_read_seam.hpp -- the test seam of read_process_details. No plugin may name it. Same
+ * process_detail_read_seam.hpp -- the test seam of read_process_details (the whole read, named pid
+ * included, is replaced by the reader). No plugin may name it. Same
  * driver and the same process-wide slot as the production function; the injected reader replaces
  * the whole read, and it must own everything it touches.
  */
