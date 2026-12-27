@@ -24,8 +24,10 @@ neither trips nor satisfies it):
   3. Every `return` in the body is `return s;` (the on-behalf enforcement result, which is a
      CANCELLED or OK status) or `return grpc::Status::OK;`, and there is exactly ONE
      `return grpc::Status::OK;`: the handler answers in one place.
-  4. The body calls `set_acknowledged(false)` exactly once: `acknowledged=false` is the gateway's
-     counted retry, and the one site is the one reviewed (a store fault, no store).
+  4. `acknowledged=false` is the gateway's counted retry. The body assigns `acknowledged = false`
+     exactly twice (a store fault, no store wired), and `set_acknowledged(false)` appears at most
+     once (the handler names none today: it calls `set_acknowledged(acknowledged)` in its one
+     answer).
   5. guardian_ingest.hpp and guardian_ingest.cpp name no `grpc::Status`, no `StatusCode`, and no
      INVALID_ARGUMENT spelling, and `ingest_guardian_response` returns `GuardianIngestOutcome`.
 

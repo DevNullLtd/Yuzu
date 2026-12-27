@@ -5251,18 +5251,23 @@ public:
         detail::preseed_guardian_events_rejected_metric(metrics_);
         metrics_.describe(detail::kGuardianForwardAnswersMetric,
                           "What this server answered to a gateway-forwarded Guardian report, per "
-                          "call (the gateway path only), per replica. acknowledged: stored or "
-                          "already stored. acknowledged_refused: acknowledged without being "
-                          "stored and never to be (a mislabelled frame, an unparseable or "
-                          "permanently unstorable report, an event-id collision, a non-event "
-                          "action; see yuzu_server_guardian_events_rejected_total). "
+                          "call (the gateway path only), per replica, by result. A call refused "
+                          "before the handler body (a peer-guard denial, an on-behalf rejection) "
+                          "is not counted here. acknowledged: stored or already stored. "
+                          "acknowledged_refused: acknowledged without being stored and never to "
+                          "be: a mislabelled frame (counted only here, with a warning in the "
+                          "log), or an unparseable report, an empty rule id, a permanently "
+                          "unstorable report or a non-event action (each counted on "
+                          "yuzu_server_guardian_events_rejected_total under its reason), or an "
+                          "event-id collision (counted on "
+                          "yuzu_server_guardian_events_dropped_total). "
                           "unacknowledged_store_fault: acknowledged=false because of a store or "
-                          "pool fault no device can cause, so the gateway holds the report and "
-                          "sends it again; it under-reads the gateway's retried{unacknowledged} "
-                          "in a database outage, because a dark database reads at the gateway as "
-                          "a deadline, not as this answer. unacknowledged_no_store: "
-                          "acknowledged=false because no guaranteed-state store is wired. Resets "
-                          "on server restart.",
+                          "pool fault no device can cause, so a gateway that carries the "
+                          "Guardian hold holds the report and sends it again; it under-reads the "
+                          "gateway's retried{unacknowledged} in a database outage, because a "
+                          "blackholed database can read at the gateway as a deadline, not as "
+                          "this answer. unacknowledged_no_store: acknowledged=false because no "
+                          "guaranteed-state store is wired. Resets on server restart.",
                           "counter");
         detail::preseed_guardian_forward_answers_metric(metrics_);
         metrics_.describe(detail::kGuardianPairRejectedMetric,

@@ -50,7 +50,8 @@ namespace pb = ::yuzu::agent::v1;
 /// not change it, or it is already stored.
 ///   Stored       the event was inserted.
 ///   Redelivered  the event was already stored with the same fields (a re-send, or a repair of a
-///                stored event that met a store fault, which is logged and counted by the store).
+///                stored event that met a store fault: the store counts the fault and the ingest
+///                logs it; the store also logs the census savepoint case itself).
 ///   Conflict     the same event id is stored with DIFFERENT fields (counted by the store on
 ///                `events_dropped_total`, once per report: acknowledged, so it is never re-sent).
 ///   Refused      the frame can never be stored: unparseable, an empty rule id, or a permanent
@@ -69,7 +70,8 @@ enum class GuardianIngestOutcome { Stored, Redelivered, Conflict, Refused, Store
 ///   other   → logged and dropped (the channel is generic; a future "status"
 ///             message must not crash this path).
 /// Never touches the response store / executions drawer. Returns what happened
-/// (`GuardianIngestOutcome`); it never throws on a store failure.
+/// (`GuardianIngestOutcome`); a store failure is returned as an outcome, never thrown
+/// (allocation failure aside).
 ///
 /// `blast_radius` (optional): fed each successfully-inserted RULELESS
 /// observation so fleet-wide incident detection sees both the direct and the

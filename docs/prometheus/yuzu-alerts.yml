@@ -5937,10 +5937,11 @@ groups:
             server answers acknowledged=false to a store fault, so the gateway sends the
             report again and each send counts, and a rise can be one report re-sent. A
             permanent failure of one report (a NUL byte, an oversize field) is not counted
-            here; see yuzu_server_guardian_events_rejected_total. While this persists, an event_id conflict cannot be
-            classified redelivery-vs-collision, so a genuine forged-id collision can
-            escape yuzu_server_guardian_events_dropped_total. Check the server logs and
-            the guaranteed-state DB health (disk pressure, corruption, lock contention).
+            here; see yuzu_server_guardian_events_rejected_total. While this persists, an
+            event_id conflict cannot be classified redelivery-vs-collision, so a genuine
+            forged-id collision can escape yuzu_server_guardian_events_dropped_total.
+            Check the server logs and the guaranteed-state DB health (disk pressure,
+            corruption, lock contention).
           runbook_url: "https://docs.yuzu.io/runbooks/guardian-ingest-errors"
 
       # #2663 review: the retention reaper's declined_no_anchor result value was

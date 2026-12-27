@@ -1214,10 +1214,10 @@ way today); the exemption ends when the agent build that keeps one is released, 
 `docs/user-manual/gateway.md` "Returned and lost".
 (Owner decision, 2026-12-17: these two reasons are lost, not returned.)
 
-### 7.4 ForwardGuardianMessage: the server contract (PR 3)
+### 7.4 ForwardGuardianMessage: the server contract
 
 The gateway ends a held report on the server's answer, so its classifier leans on four rules the
-server must meet. They bind PR 3 (the server side); the gateway side pins its classifier for every
+server must meet. They bind the server side; the gateway side pins its classifier for every
 status 0 to 16 (`classification_of_every_status` in the forward tests) and states the rules in the
 banner of `yuzu_gw_upstream.erl`.
 
@@ -1235,22 +1235,22 @@ banner of `yuzu_gw_upstream.erl`.
 **What the server answers (the store-error fix, owner rulings 119, 123 to 125, 2026-12-27).**
 `GatewayUpstreamServiceImpl::ForwardGuardianMessage` (`gateway_service_impl.cpp`) maps the typed result
 of `ingest_guardian_response` (`GuardianIngestOutcome`, `guardian_ingest.hpp`) to ONE answer, with an
-`OK` status every time. `acknowledged = false` is sent ONLY for a fault no device can cause (a store or
+`OK` status on every path past the on-behalf check. `acknowledged = false` is sent ONLY for a fault no device can cause (a store or
 pool failure, no store wired); a frame a device can make unstorable is acknowledged, or a device could
 keep the gateway retrying it. `INVALID_ARGUMENT` is never sent, so `lost{rejected}` stays at 0.
-Each answer counts on `yuzu_server_guardian_forward_answers_total{answer}`.
+Each answer counts on `yuzu_server_guardian_forward_answers_total{result}`.
 
 | Case at the server | Stored? | Answer |
 |---|---|---|
 | New event | yes | `acknowledged = true` |
 | Same event id, identical fields (a redelivery) | already | `acknowledged = true` (rule 3) |
-| The payload cannot be parsed | no | `acknowledged = true`, counted on `events_rejected_total{reason="unparseable"}` |
-| Empty rule id | no | `acknowledged = true`, counted on `events_rejected_total{reason="empty_rule_id"}` |
-| A permanent store failure: an embedded NUL, or an INSERT failing with SQLSTATE class 22 or `54000` (an indexed field too large) | no | `acknowledged = true`, counted on `events_rejected_total{reason="permanent_store_error"}`; NOT on `events_ingest_errors_total` (a device can cause it) |
-| A `__guard__` frame whose action is not `event` | no | `acknowledged = true`, counted on `events_rejected_total{reason="not_event_action"}` |
+| The payload cannot be parsed | no | `acknowledged = true` (answer label `acknowledged_refused`), counted on `events_rejected_total{reason="unparseable"}` |
+| Empty rule id | no | `acknowledged = true` (answer label `acknowledged_refused`), counted on `events_rejected_total{reason="empty_rule_id"}` |
+| A permanent store failure: an embedded NUL, or an INSERT failing with SQLSTATE class 22 or `54000` (an indexed field too large) | no | `acknowledged = true` (answer label `acknowledged_refused`), counted on `events_rejected_total{reason="permanent_store_error"}`; NOT on `events_ingest_errors_total` (a device can cause it) |
+| A `__guard__` frame whose action is not `event` | no | `acknowledged = true` (answer label `acknowledged_refused`), counted on `events_rejected_total{reason="not_event_action"}` |
 | A mislabelled frame (plugin is not `__guard__`, or a command id is set) | no | `acknowledged = true`, counted as `acknowledged_refused` (the gateway never sends one, so reaching this is a gateway bug) |
 | A store or pool fault no device causes (pool wait timeout, BEGIN, SAVEPOINT, INSERT with another SQLSTATE or none, COMMIT, an aborted transaction, a first-delivery census or agent-step savepoint abandoned) | no | `acknowledged = false` (rule 1), counted on `events_ingest_errors_total` per attempt |
-| Same event id, DIFFERENT fields (a collision) | no | `acknowledged = true` (ruling 123; **departs from this table's earlier `false`**: a device can author a collision, and a retry only repeats it), counted once per report on `events_dropped_total`, with a WARN |
+| Same event id, DIFFERENT fields (a collision) | no | `acknowledged = true` (answer label `acknowledged_refused`; ruling 123; **departs from this table's earlier `false`**: a device can author a collision, and a retry only repeats it), counted once per report on `events_dropped_total`, with a WARN |
 | No guaranteed-state store wired | no | `acknowledged = false`: a deployment state, not a property of the report, so the gateway retries and returns it (unreachable in production: boot refuses without an open store) |
 | The detail field is too large | yes, with the field cleared | `acknowledged = true` |
 | A redelivery of a stored event whose census repair hit a store fault | already | `acknowledged = true` (`Redelivered`); the fault still counts on `events_ingest_errors_total` and logs a WARN |
@@ -1262,14 +1262,22 @@ and returned). Owner ruling 123 changed it to `acknowledged = true`: only faults
 answer `false`, because a device that can author the collision could otherwise make the gateway retry
 it, and the retry can never succeed. The collision is counted once per report, no longer once per retry.
 
-**What the fix recovers, exactly.** A report is held to the TTL (`hold_ttl_ms`, 600000) only when the
-failure is shared (two or more failing heads) or nothing upstream succeeded in the last 30000 ms. A
-lone failing report while any upstream call still succeeds is charged, and ends as `attempts` after 8
-tries (backoff 500 ms doubling to 15000 ms); with no agent custody that is `lost{no_custody}`. So the
-fix recovers an outage shorter than the 8-try backoff for a lone report, and shorter than the TTL when
-several agents are failing; a longer outage still ends counted-lost. A dark database path reads at the
-gateway as a deadline, not as `false`, so the server's `unacknowledged_store_fault` under-reads the
-gateway's `retried{unacknowledged}` in an outage.
+**What the fix recovers, exactly.** Only a gateway that carries the Guardian hold re-sends: a gateway
+built before it (every tag through v0.16.0) ignores the answer and counts the report delivered, and a
+directly connected agent gets no recovery either (the server does not pass the outcome of its Guardian
+events back to it). For a gateway with the hold, a report is held to the TTL
+(`guardian_hold_ttl_ms`, 600000) only when the failure is shared (two or more failing heads) or
+nothing upstream succeeded in the last 30000 ms. A lone failing report while any upstream call still
+succeeds is charged, and ends as `returned{attempts}` after 8 tries (or `returned{poison}` when other
+agents' reports were delivered meanwhile); both are returned, the agent is owed a replay, and with no
+agent custody that is a loss. A lone report is recovered only if the store is back within about 23 s to
+45 s of its first failure: seven waits of 0.5, 1, 2, 4, 8, 15 and 15 s, each cut by up to half by
+jitter, plus up to 5 s of call time per try (read from the gateway code, not measured on a rig). The
+fix recovers an outage shorter than that for a lone report, and shorter than the TTL when several
+agents are failing; a longer outage still ends counted-lost. A blackholed database can read at the
+gateway as a deadline, not as `false` (a refused or stopped database answers `false` quickly after a
+failed connect), so the server's `unacknowledged_store_fault` can under-read the gateway's
+`retried{unacknowledged}` in an outage.
 
 **The PR 3 gate (owner ruling, 2026-12-20; SKIPPED by owner ruling 119, 2026-12-27).** The server now
 never sends `INVALID_ARGUMENT`, so the gate below has nothing to guard and is kept only as the record
@@ -1320,13 +1328,13 @@ sends INVALID_ARGUMENT on this call and no released agent keeps a copy to send a
   server does not refuse); in a lasting fault the agents with full tails replay about every 10
   minutes, a load estimated, not measured: for 5,000 agents about 8 agents a second, against the 21 to 31
   agents a second the replay path was measured to serve with 384-frame tails (`docs/user-manual/gateway.md`,
-  "What was measured"); and it changes the rule above that `INVALID_ARGUMENT` ends a single device's report as lost. The rule is decided in PR 3,
-  with PR 4 built and measured; any rule should keep its state in the per-agent owed row, not in the
-  upstream client process.
+  "What was measured"); and it changes the rule above that `INVALID_ARGUMENT` ends a single device's report as lost. The rule was to be decided in PR 3,
+  with PR 4 built and measured; PR 3's gate was skipped (2026-12-27) because the status is not sent. Any
+  rule should keep its state in the per-agent owed row, not in the upstream client process.
 
-Until PR 3 the gateway counts every "no" row as `delivered`, so `delivered` is an upper bound on what
-the server holds (`docs/user-manual/gateway.md` "What can still be lost"). The proto comment is a
-proto edit, so it belongs to PR 3 and not to the gateway hold change.
+`delivered` is an upper bound on what the server holds: a report the server can never store is
+acknowledged and counted delivered (`docs/user-manual/gateway.md` "What can still be lost"). The proto
+comment was corrected in the store-error fix.
 
 ---
 

@@ -2682,7 +2682,7 @@ read "What can still be lost" below before you rely on it.
   own copy of its recent Guardian reports can send a returned report again; an agent build that does
   not (no released build does yet) cannot, and for such an agent a returned report is as gone as a
   lost one, so read `returned` as a loss until your agents keep that copy. **Lost** means sending the
-  same report again cannot work: `rejected` (the server answered `INVALID_ARGUMENT`, its own statement that the report can never be stored, or the gateway cannot encode it; the server never answers `INVALID_ARGUMENT` on this call (owner ruling 119), so `rejected` can only be a request the gateway could not encode, see "Delivered means" below),
+  same report again cannot work: `rejected` (the server answered `INVALID_ARGUMENT`, its own statement that the report can never be stored, or the gateway cannot encode it; the server never answers `INVALID_ARGUMENT` on this call, so `rejected` can only be a request the gateway could not encode, see "Delivered means" below),
   `too_large` (over the 128 KiB cap), `unavailable` (the hold table does not exist: a defect), and
   `no_custody` / `no_custody_refused` (the agent answered a gateway signal with a failure, so it
   keeps no copy: what the gateway gives up for it from then on is gone; `no_custody` ends an
@@ -2908,14 +2908,11 @@ read "What can still be lost" below before you rely on it.
   one at a time. Nothing triggers that: the server answers `acknowledged` (true, or false for a
   store fault) on this call and never `INVALID_ARGUMENT`. It is not to send the status until a
   mass-rejection rule has shipped and a rig run has shown that a server that rejects everything
-  for an hour and is then fixed loses nothing (design doc 7.4, "The PR 3 gate", which owner
-  ruling 119 skipped by never sending the status; a lexical test enforces that).
-  Today a rise of `rejected` can only be a request the gateway could not encode: look at the
-  `Upstream RPC <Method> raised` row of the log table (`code="encode"`). Once the server change
-  sends the status, a rise is the server's statement about a report, and the gateway cannot tell a
-  bad report from a server that rejects good ones: look at the server's log and its Guardian store
-  first. A restart of the gateway does not help and discards every held report and owed row (see
-  "What can still be lost").
+  for an hour and is then fixed loses nothing (design doc 7.4, "The PR 3 gate", which an owner decision of
+  2026-12-27 skipped because the server never sends the status; a lexical test enforces that).
+  A rise of `rejected` is a request the gateway could not encode: look at the
+  `Upstream RPC <Method> raised` row of the log table (`code="encode"`). A restart of the gateway
+  does not help and discards every held report and owed row (see "What can still be lost").
 - **Limits on retrying.** Only the 10 minute TTL limits a retry after a failure that says nothing
   about the event (a refused or lost connection, a stream limit). After 8 tries that ended in a
   timeout, an `acknowledged=false` answer, or an error status other than `INVALID_ARGUMENT`, `UNAVAILABLE` and
@@ -3134,26 +3131,44 @@ written by the VM, and whether it contains the held frames has not been checked.
   The gateway counts these as `delivered`, so `delivered_total` is an upper bound on what the server
   holds. Each refusal is counted on the server (`yuzu_server_guardian_events_rejected_total{reason}`,
   `events_dropped_total` for a collision) and every answer on
-  `yuzu_server_guardian_forward_answers_total{answer}`; the table of cases is section 7.4 of the
+  `yuzu_server_guardian_forward_answers_total{result}`; the table of cases is section 7.4 of the
   Guardian design document. The server never answers `INVALID_ARGUMENT` on this call.
-- **A server store fault is recovered only within the hold's bounds.** An `acknowledged=false` answer is
-  a counted retry (backoff 500 ms doubling to 15 s). A report is held to the TTL (`hold_ttl_ms`, 10
-  minutes) only when the failure is shared (two or more failing agents' reports) or nothing upstream
-  succeeded in the last 30 s. A LONE failing report while any upstream call, a heartbeat included,
-  still succeeds ends as `returned{attempts}` after 8 tries, and for an agent that keeps no copy of
-  its reports that is `lost{no_custody}`. So the fix recovers a store outage shorter than the 8-try
-  backoff for a lone report, and shorter than the TTL when several agents are failing; a longer outage
-  still ends as counted-lost or returned. Sparse reports make the lone case the usual one. A dark
-  database reads at the gateway as a deadline, not as `false`, so the server's
-  `unacknowledged_store_fault` answers under-read the gateway's `retried{unacknowledged}` during an
-  outage. After a long outage, resync the census as in "Reports lost to a server store fault" in the
+- **A server store fault is recovered only within the hold's bounds, and only by a gateway that
+  carries the Guardian hold.** A gateway built before the hold (every tag through v0.16.0) forwards a
+  report once and ignores the answer, and a directly connected agent (no gateway) gets no recovery
+  either: the server does not pass it the outcome of its Guardian events. For a gateway with the hold,
+  an `acknowledged=false` answer is a counted retry (backoff 500 ms doubling to 15 s). A report is held
+  to the TTL (`guardian_hold_ttl_ms`, 10 minutes) only when the failure is shared (two or more failing
+  agents' reports) or nothing upstream succeeded in the last 30 s. A LONE failing report while any
+  upstream call, a heartbeat included, still succeeds ends as `returned{attempts}`, or
+  `returned{poison}` when other agents' reports were delivered meanwhile. Both are returned and the
+  agent is owed a replay. Treat both as lost until your agents keep a copy. A lone report is recovered
+  only if the store is back within about 23 s to 45 s of its first failure. That is seven waits of 0.5,
+  1, 2, 4, 8, 15 and 15 s, each cut by up to half by jitter, plus up to 5 s of call time per try. These
+  figures are read from the gateway code, not measured on a rig. The fix recovers a store outage
+  shorter than that for a lone report, and shorter than the TTL when several agents are failing; a
+  longer outage still ends as counted-lost or returned. Sparse reports make the lone case the usual
+  one. A blackholed database can read at the gateway as a deadline, not as `false` (a refused or
+  stopped database answers `false` quickly after a failed connect), so the server's
+  `unacknowledged_store_fault` answers can under-read the gateway's `retried{unacknowledged}` during
+  an outage. After a long outage, resync the census as in "Reports lost to a server store fault" in the
   [Guaranteed State guide](guaranteed-state.md#reports-lost-to-a-server-store-fault).
-- **A replica with a persistent local store fault is never avoided.** `acknowledged=false` is not
-  charged to the endpoint's circuit breaker, so a server replica whose own store is failing keeps its
-  share of traffic. A retry is a fresh call: with several server endpoints it usually, but not always,
-  lands on another closed endpoint, and an entry that fails on the faulty replica while another
-  delivers can end as `poison` after 8 tries. Nothing server-side can fix this without a wire change; a
-  gateway follow-up is tracked on #10849 and #10802.
+- **A replica with a persistent local store fault is never avoided.** An `acknowledged=false` answer is
+  not charged to the endpoint's circuit breaker (a deadline on a first send is charged, so a
+  blackholed replica can open its breaker), so a server replica whose own store keeps answering
+  `false` keeps its share of traffic. A retry is a fresh call: with several server endpoints it
+  usually, but not always, lands on another closed endpoint, and an entry that fails on the faulty
+  replica while another delivers can end as `poison` after 8 tries. If one server replica answers
+  `unacknowledged_store_fault` while the others do not (compare the series per replica), stop that
+  replica (or remove its endpoint from the gateway upstream list) and repair its database access. The
+  gateway never avoids a replica that answers `false`, and the server's `/readyz` does not steer the gateway. While
+  it keeps answering, the gateway's shared Guardian window shrinks to about 2(N-1) slots for one faulty
+  replica of N (2 slots with two replicas, 4 with three; capped at the window maximum; derived from the
+  code, not measured), so every agent behind that gateway delivers Guardian reports more slowly under
+  load. A quiet fleet may see nothing. Watch `yuzu_gw_guardian_forward_window`,
+  `yuzu_gw_guardian_forward_oldest_age_seconds` and `yuzu_gw_guardian_forward_retried_total{reason="unacknowledged"}`.
+  Nothing server-side can fix this without a wire change; a gateway follow-up is tracked on #10849
+  and #10802.
 - An event the agent has already handed to the gateway is gone from the agent. Nothing in the agent
   re-sends it after the gateway node dies; that is not covered by the hold.
 
@@ -3284,7 +3299,7 @@ conclude that a report was delivered before step 1 has ruled out a restart**.
 6. **Still nothing, and steps 1 to 5 found no cause?** The report may have been accepted and counted
    delivered (`..._delivered_total`). "Delivered" means the server answered `acknowledged=true`, which
    is not proof that it stored the event (a report it can never store is acknowledged and counted as a
-   refusal), so continue on the server: read `yuzu_server_guardian_forward_answers_total{answer}` and
+   refusal), so continue on the server: read `yuzu_server_guardian_forward_answers_total{result}` and
    `yuzu_server_guardian_events_rejected_total{reason}` for what it refused.
 
 #### Pilot residuals
@@ -3321,8 +3336,8 @@ What the first deployment of the hold and replay should expect, stated plainly:
   keeps a copy is released.
 - **Mass rejection is not defended** (see "Mass rejection is not defended at the gateway yet"):
   if the server ever answered `INVALID_ARGUMENT` for valid reports, the gateway would end them one
-  at a time as `lost{rejected}`. It cannot happen today, because the server never sends the status
-  on this call; the server change may not send it until a rule against it has shipped.
+  at a time as `lost{rejected}`. It cannot happen: the server never sends the status
+  on this call and is not to until a rule against it has shipped.
 
 ### TLS posture (M1)
 

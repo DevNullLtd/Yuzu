@@ -3317,10 +3317,13 @@ GuaranteedStateStore::insert_event_classified(const GuaranteedStateEventRow& row
                     count_projection(metrics_, ProjectionSource::Repair, repaired);
                     count_decision(metrics_, decision);
                     note_refusal(decision, row, census_refusals_, census_refusal_last_ts_);
-                    // A fault from here on leaves the event stored and its evidence pending, so
-                    // a retry has nothing to add: each return is `Redelivered`, like the shed and
-                    // Failed Repair above, never an `Error` (which answers `acknowledged=false`
-                    // and would send a stored report round again). The fault is still a real
+                    // A fault from here on leaves the event stored and its evidence pending. A
+                    // re-send of a stored pending event is exactly what triggers a Repair, so
+                    // acknowledging it leaves that evidence for a later redelivery or a resync
+                    // (the stranded class of #7147); this is owner decision N2, and the report is
+                    // not retried. Each return is `Redelivered`, like the shed and Failed Repair
+                    // above, never an `Error` (which answers `acknowledged=false` and would send
+                    // a stored report round again). The fault is still a real
                     // store fault that no device causes: it counts on `events_ingest_errors_`
                     // and keeps its text for the ingest's log. The outcome-labelled duration
                     // histogram reads `redelivered` for it (the metric's help says so).

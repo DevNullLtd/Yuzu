@@ -198,7 +198,9 @@ enum class EventInsertOutcome { Inserted, Redelivered, Conflict, Error };
 enum class AgentStepGap { EnsureToDecide, BeforeRetryEnsure, RetryEnsureToDecide };
 struct EventInsertResult {
     EventInsertOutcome outcome{EventInsertOutcome::Error};
-    std::string error; // set for Conflict (mismatch detail) + Error (db message); empty otherwise
+    std::string error; // set for Conflict (mismatch detail) + Error (db message); empty otherwise,
+                       // except that a Redelivered result can carry the fault text of a Repair that
+                       // met a store fault (the ingest logs it)
     std::int64_t committed_wall_ns{0}; ///< Application-observed wall-clock instant (ns since the
                                         ///< Unix epoch) captured immediately after a successful
                                         ///< COMMIT, for `Inserted` only — 0 for every other

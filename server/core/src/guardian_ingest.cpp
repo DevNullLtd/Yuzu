@@ -508,7 +508,8 @@ GuardianIngestOutcome ingest_guardian_response(GuaranteedStateStore& store,
                           log_id_token(ev_row.rule_id));
             // A redelivery of an event that is ALREADY stored whose repair step hit a store fault
             // (counted by the store on events_ingest_errors_total) comes back Redelivered with the
-            // fault text; the report is acknowledged, so the fault is logged here and nowhere else.
+            // fault text; the report is acknowledged, so the fault is logged here (the store also
+            // logs the census savepoint case itself).
             if (!res.error.empty())
                 spdlog::warn("Guardian: redelivered event acknowledged, but its repair hit a "
                              "store fault (agent={}, rule={}): {}",

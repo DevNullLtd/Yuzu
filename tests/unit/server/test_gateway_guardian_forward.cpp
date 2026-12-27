@@ -6,7 +6,7 @@
  * a frame a device can make unstorable (an event-id collision, an embedded NUL, a mislabelled
  * frame), is acknowledged: otherwise a device could keep the gateway retrying it. The status is
  * always OK (never INVALID_ARGUMENT, never an error status), and every answer is counted on
- * `yuzu_server_guardian_forward_answers_total{answer}`.
+ * `yuzu_server_guardian_forward_answers_total{result}`.
  *
  * The handler is called directly with a null ServerContext, as test_gateway_peer_guard.cpp does.
  */
@@ -31,7 +31,10 @@
 #include <libpq-fe.h>
 
 #include <atomic>
+#include <iterator>
+#include <stdexcept>
 #include <string>
+#include <utility>
 
 using namespace yuzu::server;
 using yuzu::server::detail::AgentRegistry;
@@ -93,8 +96,8 @@ struct Harness {
         const grpc::Status s = svc.ForwardGuardianMessage(nullptr, &req, &ack);
         return {s.ok() && s.error_code() == grpc::StatusCode::OK, ack.acknowledged()};
     }
-    double answers(const char* answer) {
-        return metrics.counter(kGuardianForwardAnswersMetric, {{"answer", answer}}).value();
+    double answers(const char* result) {
+        return metrics.counter(kGuardianForwardAnswersMetric, {{"result", result}}).value();
     }
     double rejected(const char* reason) {
         return metrics.counter(kGuardianEventsRejectedMetric, {{"reason", reason}}).value();
@@ -105,11 +108,23 @@ struct Harness {
 
 TEST_CASE("ForwardGuardianMessage: the answer counter series are pre-seeded at 0",
           "[guardian][gateway][forward][answers]") {
-    Harness h;
-    for (const char* a : yuzu::server::detail::kGuardianForwardAnswers)
-        CHECK(h.answers(a) == 0.0);
-    for (const char* r : yuzu::server::detail::kGuardianRejectReasons)
-        CHECK(h.rejected(r) == 0.0);
+    // A FRESH registry, and only the preseed functions: `counter()` is get-or-create, so reading a
+    // series (or a Harness that preseeds) could never tell a missing pre-seed from a present one.
+    // The serialised text can: a series that was never created is absent from it.
+    yuzu::MetricsRegistry metrics;
+    detail::preseed_guardian_forward_answers_metric(metrics);
+    detail::preseed_guardian_events_rejected_metric(metrics);
+    const std::string text = metrics.serialize();
+    for (const char* a : yuzu::server::detail::kGuardianForwardAnswers) {
+        INFO(a);
+        CHECK(text.find(std::string(kGuardianForwardAnswersMetric) + "{result=\"" + a +
+                        "\"} 0\n") != std::string::npos);
+    }
+    for (const char* r : yuzu::server::detail::kGuardianRejectReasons) {
+        INFO(r);
+        CHECK(text.find(std::string(kGuardianEventsRejectedMetric) + "{reason=\"" + r +
+                        "\"} 0\n") != std::string::npos);
+    }
     CHECK(std::size(yuzu::server::detail::kGuardianForwardAnswers) == 4);
     CHECK(std::size(yuzu::server::detail::kGuardianRejectReasons) == 4);
 }
@@ -257,4 +272,9 @@ TEST_CASE("ForwardGuardianMessage: a store fault is acknowledged=false and a ret
     CHECK(store.events_redelivered_total() == 1);
     CHECK(h.answers("acknowledged") == 2.0);
     CHECK(h.answers("unacknowledged_store_fault") == 1.0);
+    // A store fault is no refusal of the report: no reason counter moves, on the fault or after it.
+    for (const char* r : yuzu::server::detail::kGuardianRejectReasons) {
+        INFO(r);
+        CHECK(h.rejected(r) == 0.0);
+    }
 }

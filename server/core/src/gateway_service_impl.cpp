@@ -2988,6 +2988,9 @@ GatewayUpstreamServiceImpl::ForwardGuardianMessage(grpc::ServerContext* context,
         answer = "acknowledged_refused";
     } else if (guaranteed_state_store_) {
         // Shared one-true-path ingest (same fn the direct Subscribe loop uses).
+        // No `default:` on purpose, so -Wswitch flags a new GuardianIngestOutcome enumerator here.
+        // An out-of-range value falls through with the initial `acknowledged = true`, the safe
+        // direction: it never starts a retry loop.
         switch (ingest_guardian_response(*guaranteed_state_store_, agent_id, resp,
                                          blast_radius_detector_, dex_alert_router_, metrics_)) {
         case GuardianIngestOutcome::Stored:
@@ -3013,7 +3016,7 @@ GatewayUpstreamServiceImpl::ForwardGuardianMessage(grpc::ServerContext* context,
 
     if (metrics_) {
         try { // best-effort: never propagate onto the gRPC thread (no catch-all above it)
-            metrics_->counter(kGuardianForwardAnswersMetric, {{"answer", answer}}).increment();
+            metrics_->counter(kGuardianForwardAnswersMetric, {{"result", answer}}).increment();
         } catch (...) {
         }
     }
@@ -3023,7 +3026,7 @@ GatewayUpstreamServiceImpl::ForwardGuardianMessage(grpc::ServerContext* context,
 
 void preseed_guardian_forward_answers_metric(yuzu::MetricsRegistry& metrics) {
     for (const char* answer : kGuardianForwardAnswers)
-        metrics.counter(kGuardianForwardAnswersMetric, {{"answer", answer}});
+        metrics.counter(kGuardianForwardAnswersMetric, {{"result", answer}});
 }
 
 // -- session_count ------------------------------------------------------------
