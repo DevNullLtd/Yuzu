@@ -1514,42 +1514,40 @@ ScimStore::take_username_turn(const std::string& username,
     }
     const std::size_t cap = (size - 1) / 2;
 
-    // The key and both SQL texts are built BEFORE any lock is taken. Constructing the owning
-    // guard below still allocates and can throw: `TurnLockRelease` is armed until it returns, so
-    // that throw releases the lock. The State exists before a slot is reserved for the same
-    // reason: it returns the slot it reserved.
-    auto state = std::make_unique<UserNameTurn::State>();
+    // The key and both SQL texts are built BEFORE any lock is taken.
     static constexpr std::chrono::milliseconds kPoll{50};
     const auto key = pg::PgAdvisoryLockKey::single(
         "hashtextextended('scim_store:create:" + username + "', 0)");
     const std::string try_sql = key.try_lock_sql();
     const std::string unlock_sql = key.unlock_sql();
 
+    enum class Poll { Granted, NotGranted, Busy, Unavailable };
+
+    // ONE poll, in its own scope. Everything a poll acquires belongs to a local that releases it
+    // on every path out: the `State` (its slot, then its lease, then its lock guard, in the
+    // order its destructor fixes) and `TurnLockRelease` (the lock itself, until the owning
+    // guard has it). Only a granted poll hands its `State` out, and the caller then holds the
+    // slot, the connection and the lock. Constructing the owning guard allocates and can throw:
+    // `TurnLockRelease` is armed until it returns, so that throw releases the lock.
+    //
     // A slot is reserved BEFORE a connection is leased, so the pinned connections never exceed
     // `cap` (not even for the instant between a grant and a count) and a request that cannot get
     // a slot leases nothing. A poll holds its slot for its connection wait (at most
     // `kReadTimeout`, or a connect when the pool has to open one) and one try-lock probe, and
-    // returns it before it sleeps, so a burst for a slow name elsewhere cannot fill the budget
-    // with sleepers.
-    const auto reserve_slot = [&]() -> bool {
-        std::unique_lock<std::mutex> lk(turn_mu_);
-        if (!turn_cv_.wait_until(lk, deadline, [&] { return turns_held_ < cap; }))
-            return false;
-        ++turns_held_;
-        state->store = this;
-        return true;
-    };
-
-    for (;;) {
-        if (!reserve_slot()) {
-            out.outcome = UserNameTurnOutcome::Busy;
-            return out;
+    // frees it when it returns, so a burst for a slow name elsewhere cannot fill the budget with
+    // sleepers.
+    const auto poll_once = [&](std::unique_ptr<UserNameTurn::State>& held) -> Poll {
+        auto state = std::make_unique<UserNameTurn::State>();
+        {
+            std::unique_lock<std::mutex> lk(turn_mu_);
+            if (!turn_cv_.wait_until(lk, deadline, [&] { return turns_held_ < cap; }))
+                return Poll::Busy;
+            ++turns_held_;
+            state->store = this;
         }
         const auto now = Clock::now();
-        if (now >= deadline) {
-            out.outcome = UserNameTurnOutcome::Busy; // ~State returns the slot
-            return out;
-        }
+        if (now >= deadline)
+            return Poll::Busy; // ~State returns the slot
         const auto remaining =
             std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
         // Round a sub-millisecond remainder up, so the last poll is not a zero-length wait that
@@ -1559,7 +1557,7 @@ ScimStore::take_username_turn(const std::string& username,
             std::max<std::chrono::milliseconds>(remaining, std::chrono::milliseconds{1}));
         auto lease = pool_.try_acquire_for(wait);
         if (!lease)
-            return out; // Unavailable; ~State returns the slot
+            return Poll::Unavailable; // ~State returns the slot
         // Armed before the statement is sent: if the answer is unreadable, or anything below
         // throws, the lock may be held on this session and the destructor releases it.
         TurnLockRelease release{lease.get(), unlock_sql};
@@ -1567,20 +1565,35 @@ ScimStore::take_username_turn(const std::string& username,
             pg::exec_params(lease.get(), try_sql.c_str(), std::vector<std::string>{});
         if (probe.status() != PGRES_TUPLES_OK || PQntuples(probe.get()) != 1 ||
             PQgetisnull(probe.get(), 0, 0)) {
-            return out; // Unavailable; `release` unlocks, ~State returns the slot
+            return Poll::Unavailable; // `release` unlocks; ~State returns the slot
         }
-        if (to_bool(PQgetvalue(probe.get(), 0, 0))) {
-            // The lock is granted. `release` stays armed until the guard owns it.
-            state->guard.emplace(lease.get(), key, "ScimStore username turn");
-            release.dismiss();
-            state->lease = std::move(lease);
-            out.turn.state_ = std::move(state);
+        if (!to_bool(PQgetvalue(probe.get(), 0, 0))) {
+            release.dismiss();       // not granted: nothing is held
+            return Poll::NotGranted; // the lease returns, then ~State returns the slot
+        }
+        // Granted. `release` stays armed until the guard owns the lock.
+        state->guard.emplace(lease.get(), key, "ScimStore username turn");
+        release.dismiss();
+        state->lease = std::move(lease);
+        held = std::move(state);
+        return Poll::Granted;
+    };
+
+    for (;;) {
+        std::unique_ptr<UserNameTurn::State> held;
+        switch (poll_once(held)) {
+        case Poll::Granted:
+            out.turn.state_ = std::move(held);
             out.outcome = UserNameTurnOutcome::Held;
             return out;
+        case Poll::Busy:
+            out.outcome = UserNameTurnOutcome::Busy;
+            return out;
+        case Poll::Unavailable:
+            return out; // Unavailable
+        case Poll::NotGranted:
+            break;
         }
-        release.dismiss(); // not granted: nothing is held
-        lease.reset();     // a sleeping poll holds no connection and no slot
-        state->release_slot();
         const auto left = deadline - Clock::now();
         if (left <= Clock::duration::zero())
             continue;
