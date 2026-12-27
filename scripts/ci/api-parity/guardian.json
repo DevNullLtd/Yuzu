@@ -37,8 +37,8 @@
       "method": "DELETE",
       "path": "/api/v1/guaranteed-state/baselines/{baseline_id}"
     },
-    "mcp_twin": null,
-    "status": "twinned-rest-only"
+    "mcp_twin": "delete_guardian_baseline",
+    "status": "twinned"
   },
   {
     "method": "POST",
@@ -48,8 +48,8 @@
       "method": "POST",
       "path": "/api/v1/guaranteed-state/baselines/{baseline_id}/deploy"
     },
-    "mcp_twin": null,
-    "status": "twinned-rest-only"
+    "mcp_twin": "deploy_guardian_baseline",
+    "status": "twinned"
   },
   {
     "method": "GET",

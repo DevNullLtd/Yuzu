@@ -1,13 +1,17 @@
 // Registry-resident Guardian Baseline write tools (see mcp_tool_registry.hpp): the MCP twins of
-// POST /api/v1/guaranteed-state/baselines and PUT /api/v1/guaranteed-state/baselines/{baseline_id}.
-// Two tools, `create_guardian_baseline` and `update_guardian_baseline`.
+// POST /api/v1/guaranteed-state/baselines, PUT /api/v1/guaranteed-state/baselines/{baseline_id},
+// POST .../baselines/{baseline_id}/deploy and DELETE .../baselines/{baseline_id}.
+// Four tools: `create_guardian_baseline`, `update_guardian_baseline`, `deploy_guardian_baseline`
+// and `delete_guardian_baseline`.
 //
-// ONE write path. Both tools call ToolDeps::guardian_baseline_write_fn, a pure forward of
-// guardian::create_baseline / update_baseline (guardian_baseline_ops.hpp): the same functions the
-// REST twin and the dashboard form call, so there is no second member-id check, no second
-// uniqueness rule and no second store sequence. The refusal text, the closing audit rows and the
-// view the tools answer with come from the same shared functions the REST twin uses
-// (baseline_failure, baseline_success_detail, baseline_view_json, parse_baseline_write).
+// ONE write path. The create and update tools call ToolDeps::guardian_baseline_write_fn, the
+// deploy and delete tools ToolDeps::guardian_baseline_lifecycle_fn; each is a pure forward of the
+// matching guardian_baseline_ops.hpp function: the same functions the REST twin and the dashboard
+// call, so there is no second member-id check, no second uniqueness rule, no second deploy
+// sequence and no second push. The refusal text, the closing audit rows and the view the tools
+// answer with come from the same shared functions the REST twin uses (baseline_failure,
+// baseline_lifecycle_failure, baseline_success_detail, baseline_deploy_audit, baseline_fan_out,
+// baseline_view_json, parse_baseline_write).
 //
 // Posture, which differs from REST in the places named here:
 //   * Both tools are supervised-tier only: GuaranteedState:Write is not an operator-tier
@@ -15,8 +19,18 @@
 //     ServiceScopeClass::denied, so the central gate refuses a service-scoped token before the
 //     handler runs; the handler repeats the tier check and then asks ctx.perm_fn (the loud pair
 //     tier_allows + perm_fn, never probe_permission).
-//   * Neither tool is approval-gated (GuaranteedState:Write is not on requires_approval's list)
-//     and neither applies the MFA step-up the REST routes apply.
+//   * Neither create nor update is approval-gated (GuaranteedState:Write is not on
+//     requires_approval's list) and neither applies the MFA step-up the REST routes apply.
+//   * deploy_guardian_baseline (GuaranteedState:Push) and delete_guardian_baseline
+//     (GuaranteedState:Delete) are supervised-tier only too. Delete is approval-gated by the
+//     generic Delete rule. Deploy is on mcp_policy.hpp's kApprovalForcedTools: it needs a ticket
+//     unless every enabled member Guard is in audit mode. The approval gate in mcp_server.cpp asks
+//     evaluate_baseline_lifecycle_gate (below; mcp_baseline_lifecycle_gate.hpp) before it mints,
+//     recalls or spends anything, and hands the handler the member digest the call may deploy
+//     (ToolCallContext::approval_effect_digest) and whether a ticket was consumed
+//     (approval_ticket_consumed). The shared deploy checks the digest (a ticketed call) or the
+//     observe-only condition (a waived call) against the members as it reads them at snapshot
+//     time, so a member change after the approval or after a waiver is refused.
 //   * An update's absent `member_rule_ids` keeps the members and a present one replaces them;
 //     the dashboard form differs on purpose (there an absent guard list clears all members).
 //   * An update that sends `member_rule_ids` must carry `if_match` (the shared operation answers
@@ -44,6 +58,7 @@
 #include "mcp_tool_registry.hpp"
 
 #include "guardian_baseline_ops.hpp" // the shared operations, parse and failure description
+#include "mcp_baseline_lifecycle_gate.hpp" // the approval gate of the two lifecycle tools
 #include "mcp_jsonrpc.hpp"           // kInvalidParams, kInternalError, kTierDenied, success_response
 #include "mcp_policy.hpp"            // tier_allows
 #include "mcp_retry.hpp"             // kMcpStoreFaultRetryMs
@@ -85,6 +100,38 @@ constexpr const char* kOutputSchema =
     R"j("audit_persisted":{"type":"boolean","description":"Present and false only when an audit row failed to persist; the change stands"})j"
     R"j(},"required":["baseline_id","name","description","lifecycle","updated_at","member_rule_ids","members_changed_since_deploy","redeploy_required"]})j";
 
+// deploy_guardian_baseline: the Baseline as stored after the deploy (the same keys as above) plus the
+// `deploy` block the REST twin answers with.
+constexpr const char* kDeployOutputSchema =
+    R"j({"type":"object","properties":{)j"
+    R"j("baseline_id":{"type":"string","description":"The 12 lower-case hex characters that name the Baseline"},)j"
+    R"j("name":{"type":"string"},)j"
+    R"j("description":{"type":"string"},)j"
+    R"j("lifecycle":{"type":"string","enum":["draft","deployed"],"description":"deployed after a successful deploy"},)j"
+    R"j("updated_at":{"type":"integer","description":"The Baseline's version token after the deploy (epoch seconds, but a write within the same second of the last still moves it forward, so it is not a reliable time of day). Send it as if_match on a later update, deploy or delete to apply that call only if nothing changed since"},)j"
+    R"j("member_rule_ids":{"type":"array","items":{"type":"string"},"description":"The Guards in the Baseline now, sorted"},)j"
+    R"j("members_changed_since_deploy":{"type":"boolean","description":"False straight after a deploy"},)j"
+    R"j("redeploy_required":{"type":"boolean","description":"False straight after a deploy"},)j"
+    R"j("deploy":{"type":"object","properties":{)j"
+    R"j("was_deployed":{"type":"boolean","description":"True when the Baseline was already deployed before this call (a redeploy)"},)j"
+    R"j("member_count":{"type":"integer","description":"How many Guards were in the Baseline's member list at the snapshot"},)j"
+    R"j("fan_out":{"type":"string","enum":["dispatched","not_dispatched","deferred"],"description":"What became of the fleet push after the deploy was recorded. dispatched: sent to every connected agent (agents = how many); not_dispatched: no push ran or it failed, the Baseline is still deployed and agents converge when they next reconcile; deferred: a store read degraded, the reconcile converges"},)j"
+    R"j("agents":{"type":["integer","null"],"description":"The number of agents the push reached when fan_out is dispatched, otherwise null"})j"
+    R"j(},"required":["was_deployed","member_count","fan_out","agents"]},)j"
+    R"j("audit_persisted":{"type":"boolean","description":"Present and false only when an audit row failed to persist; the deploy stands"})j"
+    R"j(},"required":["baseline_id","name","description","lifecycle","updated_at","member_rule_ids","members_changed_since_deploy","redeploy_required","deploy"]})j";
+
+// delete_guardian_baseline: what was removed and what became of the fleet push.
+constexpr const char* kDeleteOutputSchema =
+    R"j({"type":"object","properties":{)j"
+    R"j("baseline_id":{"type":"string","description":"The 12 lower-case hex characters that named the Baseline"},)j"
+    R"j("name":{"type":"string","description":"The Baseline's name as read before the delete"},)j"
+    R"j("was_deployed":{"type":"boolean","description":"True when the Baseline was deployed: the policy generation was raised and a fleet push followed"},)j"
+    R"j("fan_out":{"type":"string","enum":["dispatched","not_dispatched","deferred","not_applicable"],"description":"What became of the fleet push after a delete of a deployed Baseline. not_applicable: a draft was deleted and nothing needed to converge"},)j"
+    R"j("agents":{"type":["integer","null"],"description":"The number of agents the push reached when fan_out is dispatched, otherwise null"},)j"
+    R"j("audit_persisted":{"type":"boolean","description":"Present and false only when an audit row failed to persist; the delete stands"})j"
+    R"j(},"required":["baseline_id","name","was_deployed","fan_out","agents"]})j";
+
 constexpr std::string_view kAttemptRefusedMessage =
     "the audit log could not record the attempt; nothing was changed";
 
@@ -98,8 +145,8 @@ void refuse_params(const ToolCallContext& ctx, const std::string& message,
 
 /// The handler's own tier check (the generic gate has already run; this is the defence in depth
 /// every registry handler repeats). False = the answer is written.
-bool tier_admits(const ToolCallContext& ctx) {
-    if (tier_allows(ctx.tier, "GuaranteedState", "Write"))
+bool tier_admits(const ToolCallContext& ctx, const char* operation = "Write") {
+    if (tier_allows(ctx.tier, "GuaranteedState", operation))
         return true;
     (void)ctx.audit("denied", "tier does not allow this operation");
     answer(ctx, ctx.a4_error(kTierDenied, "MCP tier does not allow this operation",
@@ -132,13 +179,16 @@ bool deny_fleet_wide_service_scoped(const ToolCallContext& ctx) {
 class DomainRows {
 public:
     DomainRows(const ToolCallContext& ctx, auth::Session session, std::string action)
-        : ctx_(ctx), session_(std::move(session)), role_(auth::role_to_string(auth::effective_role(session_))),
-          action_(std::move(action)),
-          bound_([this](const httplib::Request& request, const std::string& verb,
-                        const std::string& outcome, const std::string& type_name,
-                        const std::string& target_id, const std::string& text) {
-              return ctx_.deps->audit_as_session_fn(request, session_, role_, verb, outcome,
-                                                    type_name, target_id, text);
+        : DomainRows(ctx.req, *ctx.deps, std::move(session), std::move(action)) {}
+    DomainRows(const httplib::Request& req, const ToolDeps& deps, auth::Session session,
+               std::string action)
+        : req_(req), session_(std::move(session)),
+          role_(auth::role_to_string(auth::effective_role(session_))), action_(std::move(action)),
+          bound_([this, &deps](const httplib::Request& request, const std::string& verb,
+                               const std::string& outcome, const std::string& type_name,
+                               const std::string& target_id, const std::string& text) {
+              return deps.audit_as_session_fn(request, session_, role_, verb, outcome, type_name,
+                                              target_id, text);
           }) {}
     DomainRows(const DomainRows&) = delete;
     DomainRows& operator=(const DomainRows&) = delete;
@@ -146,7 +196,7 @@ public:
     /// Write one row. A throwing writer is caught by the shared kernel and counts as dropped.
     bool write(const std::string& result, const std::string& target, const std::string& detail) {
         const bool ok = yuzu::server::detail::try_persist_audit(
-            bound_, ctx_.req, action_, result, std::string(kTargetType), target, detail);
+            bound_, req_, action_, result, std::string(kTargetType), target, detail);
         if (!ok)
             persisted_ = false;
         return ok;
@@ -155,7 +205,7 @@ public:
     [[nodiscard]] const std::string& username() const noexcept { return session_.username; }
 
 private:
-    const ToolCallContext& ctx_;
+    const httplib::Request& req_;
     auth::Session session_;
     std::string role_;
     std::string action_;
@@ -166,11 +216,12 @@ private:
 };
 
 /// The check that follows the `attempted` row, which can wait on the audit pool: the tier, the
-/// caller's session (the same account) and GuaranteedState:Write are looked at again, so a token
+/// caller's session (the same account) and GuaranteedState:<operation> are looked at again, so a token
 /// revoked or a grant withdrawn in that window changes nothing. False = the request is over: one
 /// closing `denied` row and the generic row are written and the answer is written (by perm_fn
 /// for a missing permission).
-bool authority_still_held(const ToolCallContext& ctx, DomainRows& rows, const std::string& target) {
+bool authority_still_held(const ToolCallContext& ctx, DomainRows& rows, const std::string& target,
+                          const char* operation = "Write") {
     // Everything is judged on the session as it resolves now, not on the one the call started with.
     const auto fresh = ctx.deps->session_fn(ctx.req);
     if (!fresh || fresh->username != rows.username()) {
@@ -180,14 +231,14 @@ bool authority_still_held(const ToolCallContext& ctx, DomainRows& rows, const st
                                  "authenticate again and repeat the call", -1, {}, audited)); // retry-hint-exempt: the credential no longer resolves; resending as sent fails identically
         return false;
     }
-    if (!tier_allows(fresh->mcp_tier, "GuaranteedState", "Write")) {
+    if (!tier_allows(fresh->mcp_tier, "GuaranteedState", operation)) {
         const bool row_ok = rows.write("denied", target, "tier no longer allows this operation");
         const bool audited = ctx.audit("denied", "tier does not allow this operation") && row_ok;
         answer(ctx, ctx.a4_error(kTierDenied, "MCP tier does not allow this operation",
                                  kTierRemediation, -1, {}, audited)); // retry-hint-exempt: the token's tier never changes
         return false;
     }
-    if (!ctx.perm_fn(ctx.req, ctx.res, "GuaranteedState", "Write")) { // loud: writes its own 403
+    if (!ctx.perm_fn(ctx.req, ctx.res, "GuaranteedState", operation)) { // loud: writes its own 403
         (void)rows.write("denied", target, "permission no longer held");
         return false;
     }
@@ -206,6 +257,8 @@ struct Run {
     Phase phase{Phase::Answered};
     std::optional<guardian_ops::BaselineFailure> failure;
     std::optional<guardian_ops::BaselineView> view;
+    /// A deploy or delete: what the operation returned (the fan-out and the counts come from it).
+    guardian_ops::BaselineOpResult result;
     std::string baseline_id;
     /// Every row this request wrote persisted (the generic row included). On an AttemptRefused
     /// run the refused attempted row is not counted: it is the reason for the answer.
@@ -471,14 +524,339 @@ void handle_update_guardian_baseline(const ToolCallContext& ctx) {
     }
 }
 
+// ── deploy_guardian_baseline / delete_guardian_baseline ───────────────────────────────────
+//
+// The arguments, read the same way by the approval gate (evaluate_baseline_lifecycle_gate) and by
+// the handler. The gate runs BEFORE the tool's schema check on a call that needs no ticket, so the
+// handler is where an unreadable argument is refused: a gate that cannot read the arguments hands
+// the call on (`Passthrough`) and the handler, or the schema check ahead of a ticket, refuses it.
+struct LifecycleArgs {
+    std::string baseline_id;
+    guardian_ops::BaselineLifecycleInput input; // acknowledgement and version token only
+};
+
+enum class LifecycleParse { Ok, Malformed, IfMatchInvalid };
+
+/// `why` is a fixed literal for Malformed and the parser's own text for IfMatchInvalid.
+LifecycleParse parse_lifecycle_args(const nlohmann::json& args, LifecycleArgs& out,
+                                    std::string& why) {
+    if (!args.is_object()) {
+        why = "arguments must be a JSON object";
+        return LifecycleParse::Malformed;
+    }
+    for (const auto& [key, value] : args.items()) {
+        if (key == "baseline_id" || key == "if_match" || key == "acknowledge_empty_rule_set" ||
+            key == "approval_id")
+            continue;
+        why = "unknown argument";
+        return LifecycleParse::Malformed;
+    }
+    const auto id = args.find("baseline_id");
+    if (id == args.end() || !id->is_string() ||
+        !guardian_ops::baseline_id_is_wellformed(id->get_ref<const std::string&>())) {
+        why = "baseline_id must be the 12 lower-case hex characters that name a Baseline";
+        return LifecycleParse::Malformed;
+    }
+    out.baseline_id = id->get<std::string>();
+    if (const auto a = args.find("approval_id"); a != args.end() && !a->is_string()) {
+        why = "approval_id must be a string";
+        return LifecycleParse::Malformed;
+    }
+    if (const auto a = args.find("acknowledge_empty_rule_set"); a != args.end()) {
+        if (!a->is_boolean()) {
+            why = "acknowledge_empty_rule_set must be a boolean";
+            return LifecycleParse::Malformed;
+        }
+        out.input.acknowledge_empty_rule_set = a->get<bool>();
+    }
+    if (const auto m = args.find("if_match"); m != args.end()) {
+        if (!m->is_string()) {
+            why = "if_match must be a string";
+            return LifecycleParse::Malformed;
+        }
+        auto precondition = guardian_ops::parse_baseline_if_match(m->get<std::string>(), "if_match");
+        if (!precondition) {
+            why = precondition.error();
+            return LifecycleParse::IfMatchInvalid;
+        }
+        out.input.expected_updated_at = *precondition;
+    }
+    return LifecycleParse::Ok;
+}
+
+constexpr std::string_view kIfMatchRemediation =
+    "send the updated_at that get_guardian_baseline returned as a string of digits, or omit if_match";
+constexpr std::string_view kBaselineIdRemediation =
+    "pass the baseline_id returned by create_guardian_baseline or list_guardian_baselines";
+
+const char* lifecycle_domain_action(guardian_ops::BaselineLifecycleAction action) {
+    return action == guardian_ops::BaselineLifecycleAction::Deploy ? "guaranteed_state.baseline.deploy"
+                                                                  : "guaranteed_state.baseline.delete";
+}
+
+/// The failure kinds that are the server's fault or an unconfirmed outcome (-32603); every other
+/// kind refuses the request (-32602).
+int lifecycle_failure_code(const guardian_ops::BaselineFailure& f) {
+    return f.retryable || is_internal_failure(f.kind) ? kInternalError : kInvalidParams;
+}
+
+/// Everything before the final answer of a deploy or a delete: gates, the arguments, the one write
+/// path and the audit rows. The approval gate has already settled the ticket (see
+/// mcp_baseline_lifecycle_gate.hpp); this handler re-checks what it can no longer trust: a deploy
+/// carries the member digest the call was allowed to deploy and, when no ticket was consumed, must
+/// still find every enabled member observe-only, both checked by the operation against the
+/// members as it reads them at snapshot time.
+Run run_baseline_lifecycle(const ToolCallContext& ctx, guardian_ops::BaselineLifecycleAction action) {
+    const bool deploy = action == guardian_ops::BaselineLifecycleAction::Deploy;
+    const char* const operation = deploy ? "Push" : "Delete";
+    const std::string tool = deploy ? "deploy_guardian_baseline" : "delete_guardian_baseline";
+    Run run;
+
+    if (!tier_admits(ctx, operation))
+        return run;
+    if (!ctx.perm_fn(ctx.req, ctx.res, "GuaranteedState", operation))
+        return run; // loud: the gate wrote its own 403
+
+    if (ctx.deps == nullptr || !ctx.deps->guardian_baseline_lifecycle_fn ||
+        !ctx.deps->guardian_baseline_read_fn || !ctx.deps->session_fn ||
+        !ctx.deps->audit_as_session_fn) {
+        answer_unwired(ctx, "service unavailable", "guardian baseline provider unwired; nothing changed",
+                       {},
+                       tool + ": lifecycle, read, session or session-bound audit closure unwired - "
+                              "misconfigured call site; failing closed, nothing changed");
+        return run;
+    }
+    auto session = ctx.deps->session_fn(ctx.req);
+    if (!session || session->username.empty()) {
+        spdlog::error("{}: the caller's session could not be resolved - failing closed, nothing "
+                      "changed",
+                      tool);
+        const bool audited = ctx.audit("failure", "caller identity unresolved; nothing changed");
+        answer(ctx, ctx.a4_error(kInternalError, "service unavailable", {}, -1, {}, audited)); // retry-hint-exempt: the caller's credential no longer resolves; resending as sent fails identically
+        return run;
+    }
+    DomainRows rows(ctx, std::move(*session), lifecycle_domain_action(action));
+
+    LifecycleArgs la;
+    std::string why;
+    const auto parsed = parse_lifecycle_args(ctx.args, la, why);
+    if (parsed != LifecycleParse::Ok) {
+        // The audit detail is a fixed literal: the parse text can echo a caller's value.
+        const bool row_ok = rows.write("denied", la.baseline_id,
+                                       parsed == LifecycleParse::IfMatchInvalid ? "invalid if_match"
+                                                                                : "invalid request body");
+        const bool audited = ctx.audit("denied", "invalid arguments") && row_ok;
+        answer(ctx, ctx.a4_error(kInvalidParams, why,
+                                 std::string(parsed == LifecycleParse::IfMatchInvalid
+                                                 ? kIfMatchRemediation
+                                                 : kBaselineIdRemediation),
+                                 -1, {}, audited)); // retry-hint-exempt: caller-input rejection
+        return run;
+    }
+
+    auto input = la.input;
+    if (deploy) {
+        if (ctx.approval_effect_digest.empty()) {
+            // Only a call that bypassed the approval gate reaches here with no digest: fail closed
+            // rather than deploy members nobody saw.
+            spdlog::error("{}: no approved member digest reached the handler - failing closed, "
+                          "nothing changed",
+                          tool);
+            const bool row_ok = rows.write("failure", la.baseline_id, "member digest missing");
+            const bool audited = ctx.audit("failure", "member digest missing; nothing changed") && row_ok;
+            answer(ctx, ctx.a4_error(kInternalError, "service unavailable", {}, -1, {}, audited)); // retry-hint-exempt: a call that bypassed the approval gate; resending as sent fails identically
+            return run;
+        }
+        // A ticket covers exactly the members it was approved for; a waived call has no approval to
+        // match and is held to the observe-only condition instead.
+        if (ctx.approval_ticket_consumed)
+            input.expected_member_digest = ctx.approval_effect_digest;
+        input.require_observe_only = !ctx.approval_ticket_consumed;
+    }
+
+    std::string summary = guardian_ops::baseline_lifecycle_request_summary(input);
+    if (summary.empty())
+        summary = "no preconditions";
+    if (deploy)
+        summary += ctx.approval_ticket_consumed ? " approval=ticket" : " approval=waived_observe_only";
+    // Set by the attempt hook when it ends the request itself (authority lost after the row).
+    bool authority_lost = false;
+    const auto result = ctx.deps->guardian_baseline_lifecycle_fn(
+        action, la.baseline_id, input, rows.username(),
+        [&ctx, &rows, &la, &summary, &authority_lost, operation]() {
+            if (!rows.write("attempted", la.baseline_id, summary))
+                return false;
+            authority_lost = !authority_still_held(ctx, rows, la.baseline_id, operation);
+            return !authority_lost;
+        });
+
+    if (authority_lost)
+        return run; // authority_still_held wrote the closing rows and the answer
+    if (result.status == guardian_ops::BaselineOpStatus::AuditRefused) {
+        run.phase = Run::Phase::AttemptRefused;
+        run.audited = ctx.audit("failure", "attempted audit row refused; nothing changed");
+        return run;
+    }
+    if (auto failure = guardian_ops::baseline_lifecycle_failure(guardian_ops::BaselineSurface::Mcp,
+                                                                action, la.baseline_id, result)) {
+        if (failure->kind == guardian_ops::BaselineFailureKind::StoreFault ||
+            failure->kind == guardian_ops::BaselineFailureKind::OutcomeUnconfirmed)
+            spdlog::warn("{}: {} ({})", tool, guardian_ops::baseline_op_status_name(result.status),
+                         ::yuzu::log_key_token(result.error));
+        const bool row_ok = rows.write(failure->audit_result, failure->audit_target,
+                                       failure->audit_detail);
+        const bool generic_ok = ctx.audit(failure->audit_result, failure->audit_detail);
+        run.phase = Run::Phase::Failed;
+        run.audited = row_ok && generic_ok;
+        run.failure = std::move(failure);
+        return run;
+    }
+
+    run.result = result;
+    run.baseline_id = la.baseline_id;
+    const auto closing = deploy ? guardian_ops::baseline_deploy_audit(result, /*with_member_digest=*/true)
+                                : guardian_ops::baseline_delete_audit(result);
+    const bool row_ok = rows.write(closing.result, la.baseline_id, closing.detail);
+    if (deploy) {
+        // The answer is the Baseline as stored now, carrying the token the deploy itself produced.
+        auto view = ctx.deps->guardian_baseline_read_fn(la.baseline_id);
+        if (!view || !*view) {
+            spdlog::warn("{}: read-back after the deploy failed", tool);
+            run.phase = Run::Phase::ReadBackFailed;
+            const bool generic_ok = ctx.audit("failure", "read-back after the change failed");
+            run.audited = row_ok && generic_ok;
+            return run;
+        }
+        run.view = std::move(**view);
+        guardian_ops::stamp_write_token(*run.view, result);
+    }
+    run.phase = Run::Phase::Done;
+    const bool generic_ok = ctx.audit(
+        "success", "baseline_id=" + la.baseline_id +
+                       (deploy ? (ctx.approval_ticket_consumed ? " approval=ticket"
+                                                               : " approval=waived_observe_only")
+                               : std::string{}));
+    run.audited = row_ok && generic_ok;
+    return run;
+}
+
+nlohmann::ordered_json fan_out_json(guardian_ops::BaselineLifecycleAction action, const Run& run) {
+    const auto fan = guardian_ops::baseline_fan_out(action, run.result);
+    nlohmann::ordered_json out;
+    out["fan_out"] = std::string(fan.token);
+    out["agents"] = fan.agents ? nlohmann::ordered_json(*fan.agents) : nlohmann::ordered_json(nullptr);
+    return out;
+}
+
+constexpr std::string_view kLifecycleReadBackRemediation =
+    "read the Baseline with get_guardian_baseline; the deploy is applied, and repeating it deploys again";
+
+// ── deploy_guardian_baseline ──────────────────────────────────────────────────────────────
+void handle_deploy_guardian_baseline(const ToolCallContext& ctx) {
+    using Phase = Run::Phase;
+    if (deny_fleet_wide_service_scoped(ctx))
+        return;
+    const auto run = run_baseline_lifecycle(ctx, guardian_ops::BaselineLifecycleAction::Deploy);
+    switch (run.phase) {
+    case Phase::Answered:
+        return;
+    case Phase::AttemptRefused:
+        answer(ctx, ctx.a4_error(kInternalError, kAttemptRefusedMessage, "retry shortly",
+                                 /*retry_after_ms=*/static_cast<long>(kMcpStoreFaultRetryMs), {},
+                                 run.audited));
+        return;
+    case Phase::ReadBackFailed:
+        answer(ctx, ctx.a4_error(kInternalError,
+                                 "the Baseline was deployed (baseline_id " + run.baseline_id +
+                                     ") but could not be read back",
+                                 std::string(kLifecycleReadBackRemediation), -1, {}, run.audited)); // retry-hint-exempt: the deploy is applied; a repeat deploys again, so the caller reads first
+        return;
+    case Phase::Failed: {
+        const auto& f = *run.failure;
+        if (f.retryable) {
+            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation,
+                                     /*retry_after_ms=*/static_cast<long>(kMcpStoreFaultRetryMs),
+                                     {}, run.audited));
+        } else if (lifecycle_failure_code(f) == kInternalError) {
+            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves, or the outcome is not confirmed (the caller reads the Baseline first)
+        } else {
+            answer(ctx, ctx.a4_error(kInvalidParams, f.message, f.remediation, -1, {},
+                                     run.audited)); // retry-hint-exempt: no such Baseline, a missing
+                                                    // acknowledgement, a stale if_match, or members that
+                                                    // changed since the approval; resending fails identically
+        }
+        return;
+    }
+    case Phase::Done: {
+        auto out = guardian_ops::baseline_view_json(*run.view);
+        nlohmann::ordered_json block = fan_out_json(guardian_ops::BaselineLifecycleAction::Deploy, run);
+        block["was_deployed"] = run.result.was_deployed;
+        block["member_count"] = run.result.member_count;
+        out["deploy"] = std::move(block);
+        if (!run.audited)
+            out["audit_persisted"] = false;
+        answer(ctx, success_response(ctx.id, ctx.tool_result(dump_replace(out), kDeployOutputSchema)));
+        return;
+    }
+    }
+}
+
+// ── delete_guardian_baseline ──────────────────────────────────────────────────────────────
+void handle_delete_guardian_baseline(const ToolCallContext& ctx) {
+    using Phase = Run::Phase;
+    if (deny_fleet_wide_service_scoped(ctx))
+        return;
+    const auto run = run_baseline_lifecycle(ctx, guardian_ops::BaselineLifecycleAction::Delete);
+    switch (run.phase) {
+    case Phase::Answered:
+        return;
+    case Phase::AttemptRefused:
+        answer(ctx, ctx.a4_error(kInternalError, kAttemptRefusedMessage, "retry shortly",
+                                 /*retry_after_ms=*/static_cast<long>(kMcpStoreFaultRetryMs), {},
+                                 run.audited));
+        return;
+    case Phase::ReadBackFailed: // a delete reads nothing back
+        answer(ctx, ctx.a4_error(kInternalError, "service unavailable", {}, -1, {}, run.audited)); // retry-hint-exempt: unreachable for a delete
+        return;
+    case Phase::Failed: {
+        const auto& f = *run.failure;
+        if (f.retryable) {
+            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation,
+                                     /*retry_after_ms=*/static_cast<long>(kMcpStoreFaultRetryMs),
+                                     {}, run.audited));
+        } else if (lifecycle_failure_code(f) == kInternalError) {
+            answer(ctx, ctx.a4_error(kInternalError, f.message, f.remediation, -1, {}, run.audited)); // retry-hint-exempt: the acting principal no longer resolves, or the outcome is not confirmed (the caller reads the Baseline first)
+        } else {
+            answer(ctx, ctx.a4_error(kInvalidParams, f.message, f.remediation, -1, {},
+                                     run.audited)); // retry-hint-exempt: no such Baseline, a missing
+                                                    // acknowledgement or a stale if_match; resending
+                                                    // fails identically
+        }
+        return;
+    }
+    case Phase::Done: {
+        nlohmann::ordered_json out;
+        out["baseline_id"] = run.baseline_id;
+        out["name"] = run.result.name;
+        out["was_deployed"] = run.result.was_deployed;
+        const auto fan = fan_out_json(guardian_ops::BaselineLifecycleAction::Delete, run);
+        out["fan_out"] = fan["fan_out"];
+        out["agents"] = fan["agents"];
+        if (!run.audited)
+            out["audit_persisted"] = false;
+        answer(ctx, success_response(ctx.id, ctx.tool_result(dump_replace(out), kDeleteOutputSchema)));
+        return;
+    }
+    }
+}
+
 // Positional initialisation only (no designated initialisers): the lexical CI gates
 // (check-api-parity.py, check-mcp-retry-hints.py) read this slice.
 constexpr ToolRecord kToolRecords[] = {
     {"create_guardian_baseline",
      "Create a draft Guardian Baseline: a named set of Guards (rules) that can later be deployed "
      "to the whole fleet as one unit. Creating a Baseline changes nothing on any device: only a "
-     "deploy makes agents enforce a Baseline, and a deploy is not available over MCP yet (use the "
-     "Guardian dashboard). The answer is the Baseline as stored: baseline_id, name, description, "
+     "deploy makes agents enforce a Baseline (deploy_guardian_baseline). The answer is the Baseline as stored: baseline_id, name, description, "
      "lifecycle (draft), member_rule_ids, members_changed_since_deploy and redeploy_required "
      "(both false for a draft). name is required: leading and trailing spaces are removed and "
      "the trimmed name is the one stored, which must be 1 to 200 bytes of valid UTF-8 with no "
@@ -520,9 +898,8 @@ constexpr ToolRecord kToolRecords[] = {
      "Update a Guardian Baseline's name, description and members. At least one of name, "
      "description and member_rule_ids must be given besides baseline_id. This edits the stored "
      "Baseline only and never changes what agents enforce: a deployed Baseline keeps enforcing the "
-     "snapshot taken at its last deploy until it is deployed again (a deploy is not available over "
-     "MCP yet; use the Guardian dashboard), and the answer's redeploy_required says when the live "
-     "members have drifted from that snapshot. An ABSENT member_rule_ids leaves the members as "
+     "snapshot taken at its last deploy until it is deployed again (deploy_guardian_baseline), and "
+     "the answer's redeploy_required says when the live members have drifted from that snapshot. An ABSENT member_rule_ids leaves the members as "
      "they are; a PRESENT one replaces the whole member set (an empty array clears it), so send "
      "the full list you want. An absent name or description is kept. Each member rule id must name "
      "an existing Guard (unknown ids are refused; the message lists the first ten); duplicates "
@@ -576,6 +953,121 @@ constexpr ToolRecord kToolRecords[] = {
      R"j(},"required":["baseline_id"],"additionalProperties":false})j",
      kOutputSchema, "GuaranteedState", "Write", ServiceScopeClass::denied, ToolEffect::Destructive,
      false, "Update a Guardian Baseline", &handle_update_guardian_baseline},
+
+    {"deploy_guardian_baseline",
+     "Deploy a Guardian Baseline to the whole fleet: snapshot its enabled member Guards as the "
+     "set every agent enforces, mark the Baseline deployed, raise the policy generation and push "
+     "the set to every connected agent. Use it after create_guardian_baseline or "
+     "update_guardian_baseline; read the Baseline and its members first (get_guardian_baseline, "
+     "list_guardian_rules), because a deploy replaces what the fleet enforces from this Baseline. "
+     "A deployed Baseline keeps enforcing the snapshot taken at its last deploy: editing the "
+     "Baseline afterwards changes nothing on a device until it is deployed again, and the answer's "
+     "lifecycle says deployed. To stop enforcing a Baseline use delete_guardian_baseline. "
+     "baseline_id is required. if_match is optional: the updated_at that get_guardian_baseline or an "
+     "earlier answer returned, as digits; when given the deploy is applied only if the Baseline "
+     "still carries it, otherwise -32602 and nothing is deployed. When omitted the deploy compares "
+     "the version of the Baseline it read itself, so a change made after that read is still "
+     "refused. The version token covers the Baseline row (its name, description and member "
+     "list); editing, disabling or deleting a Guard does not move it, and the approval below is what "
+     "covers a Guard's mode. acknowledge_empty_rule_set is required (true) when the Baseline has no "
+     "enabled member an agent can arm, an empty member list included: the deploy then makes agents "
+     "enforce nothing from this Baseline, and without the acknowledgement the call is -32602 and "
+     "nothing is deployed. Approval: a deploy needs an approval ticket (approval_id) UNLESS every "
+     "enabled member Guard is in audit mode (observe-only), which is decided per call from the "
+     "members as they read now: a Baseline with no enabled member is vacuously observe-only, so "
+     "only the acknowledgement applies. Otherwise the first call answers approval required "
+     "(-32006) with an approval_id; a second administrator approves it, then repeat the SAME call "
+     "with approval_id. The ticket is bound to the Baseline, its enabled member rule ids and each "
+     "member's enforcement mode as read when it was requested (shown to the approver as "
+     "members_sha256 with the enforcing and observing counts), so it covers exactly that member "
+     "state: the approval is point-in-time on the member modes. If a member was added, removed, "
+     "enabled, disabled or moved between modes since, the repeated call no longer matches the "
+     "ticket (the ticket is untouched: call without approval_id for a new one), and a deploy "
+     "that finds the members changed between the check and the snapshot is refused -32602 and the "
+     "ticket stays spent. A call refused for a missing acknowledgement, a stale if_match, no such "
+     "Baseline or a degraded read mints and spends no ticket. The answer is the Baseline as stored "
+     "after the deploy (baseline_id, name, description, lifecycle, updated_at, member_rule_ids, "
+     "members_changed_since_deploy, redeploy_required) plus deploy: was_deployed (true for a "
+     "redeploy), member_count and fan_out, the fleet push outcome: dispatched (agents = how many "
+     "agents it reached), not_dispatched (no push ran or it failed: the Baseline is deployed and "
+     "agents converge when they reconcile) or deferred (a store read degraded; the reconcile "
+     "converges). A deploy whose push did not run is still a successful deploy. NOT idempotent: a "
+     "repeat deploys the same members again, raises the policy generation again and pushes again, "
+     "and moves updated_at, so after a lost answer read the Baseline (get_guardian_baseline) "
+     "before calling again; a repeat that carries the old if_match is refused as stale. Fleet-wide "
+     "configuration: requires GuaranteedState:Push held outright (a management-group-scoped grant "
+     "alone does not pass) at the supervised MCP tier, and is denied outright to a service-scoped "
+     "API token. REST's twin POST /api/v1/guaranteed-state/baselines/{baseline_id}/deploy takes no "
+     "ticket, refuses an MCP-tier credential and applies an MFA step-up check; MCP applies none. "
+     "Errors: -32602 (not retryable) for an unknown argument, a baseline_id that is not 12 "
+     "lower-case hex characters, no such Baseline, a malformed or stale if_match, a missing "
+     "acknowledgement, or members that changed since the approval; -32006 approval required; "
+     "-32603 with retry_after_ms for an unavailable Baseline or Guard store and for an audit store "
+     "that refused the attempted row (nothing was deployed); -32603 without retry_after_ms for a "
+     "deploy that was applied but could not be read back (read it with get_guardian_baseline; do "
+     "not repeat the deploy blindly). A deploy is one write: the snapshot, the lifecycle and the "
+     "version token change together or not at all. audit_persisted:false appears only when an audit "
+     "row failed to persist: on a success the deploy stands and a row after it is missing; on an "
+     "error answer the row recording that refusal was not stored. Audited as "
+     "guaranteed_state.baseline.deploy (an attempted row first: if it cannot be written nothing is "
+     "deployed), plus the generic mcp.deploy_guardian_baseline row.",
+     R"j({"type":"object","properties":{)j"
+     R"j("baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$","minLength":12,"maxLength":12,"description":"The Baseline to deploy (create_guardian_baseline or list_guardian_baselines returns it): 12 lower-case hex characters"},)j"
+     R"j("if_match":{"type":"string","maxLength":24,"description":"The updated_at that get_guardian_baseline (or an earlier answer) returned, as digits. Optional: the deploy is applied only if the Baseline still carries it; a stale value is refused and nothing is deployed. When omitted the deploy compares the version of the Baseline it read itself. A Guard edit does not move it"},)j"
+     R"j("acknowledge_empty_rule_set":{"type":"boolean","description":"Set true to deploy a Baseline that has no enabled member an agent can arm (an empty member list included), which makes agents enforce nothing from it. Required in that case; ignored otherwise"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"Approval ticket id from a prior approval-required answer; repeat the same call with it once a second administrator has approved. Not needed when every enabled member Guard is in audit mode"})j"
+     R"j(},"required":["baseline_id"],"additionalProperties":false})j",
+     kDeployOutputSchema, "GuaranteedState", "Push", ServiceScopeClass::denied,
+     ToolEffect::Destructive, false, "Deploy a Guardian Baseline", &handle_deploy_guardian_baseline},
+
+    {"delete_guardian_baseline",
+     "Delete a Guardian Baseline. A draft is removed and nothing changes on any device. A DEPLOYED "
+     "Baseline is removed, the policy generation is raised and a full push goes to every connected "
+     "agent: Guards that only this Baseline delivered stop being enforced once the fleet converges "
+     "(Guards themselves are not deleted, and other deployed Baselines keep delivering theirs). "
+     "Irreversible: a deleted Baseline cannot be restored, only created again under a new "
+     "baseline_id. Use update_guardian_baseline to change a Baseline instead; use "
+     "get_guardian_baseline to see its lifecycle (draft or deployed) and updated_at first. "
+     "baseline_id is required. acknowledge_empty_rule_set is required (true) when the Baseline is "
+     "deployed, and is not needed for a draft: without it a delete of a deployed Baseline is "
+     "-32602 and nothing is deleted (the field name is shared with deploy_guardian_baseline; here "
+     "it acknowledges that the Guards this Baseline delivers stop being enforced). if_match is "
+     "optional: the updated_at that get_guardian_baseline returned, as digits; when given the "
+     "delete is applied only if the Baseline still carries it, otherwise -32602 and nothing is "
+     "deleted; when omitted the delete compares the version of the Baseline it read itself, so a "
+     "change made after that read is still refused. A Guard edit does not move the token. "
+     "Approval: a delete needs an approval ticket (approval_id) at the supervised tier. The first "
+     "call answers approval required (-32006) with an approval_id; a second administrator "
+     "approves it, then repeat the SAME call with approval_id. A call refused for a missing "
+     "acknowledgement, a stale if_match or no such Baseline mints and spends no ticket. The "
+     "answer is baseline_id, name, was_deployed and fan_out, the fleet push outcome after a delete "
+     "of a deployed Baseline: dispatched (agents = how many agents it reached), not_dispatched (no "
+     "push ran or it failed; the Baseline is deleted and agents converge when they reconcile), "
+     "deferred (a store read degraded; the reconcile converges) or not_applicable (a draft: "
+     "nothing to converge). Idempotent in effect but not in answer: after a successful delete a "
+     "repeat answers -32602 no such Baseline, so after a lost answer call get_guardian_baseline or "
+     "list_guardian_baselines to see whether it is gone. Fleet-wide configuration: requires "
+     "GuaranteedState:Delete held outright (a management-group-scoped grant alone does not pass) at "
+     "the supervised MCP tier, and is denied outright to a service-scoped API token. REST's twin "
+     "DELETE /api/v1/guaranteed-state/baselines/{baseline_id} takes the acknowledgement as a query "
+     "parameter, takes no ticket, refuses an MCP-tier credential and applies an MFA step-up check; "
+     "MCP applies none. Errors: -32602 (not retryable) for an unknown argument, a baseline_id that "
+     "is not 12 lower-case hex characters, no such Baseline, a malformed or stale if_match or a "
+     "missing acknowledgement; -32006 approval required; -32603 with retry_after_ms for an "
+     "unavailable Baseline or Guard store and for an audit store that refused the attempted row "
+     "(nothing was deleted). A delete is one write. audit_persisted:false appears only when an "
+     "audit row failed to persist: on a success the delete stands and a row after it is missing; "
+     "on an error answer the row recording that refusal was not stored. Audited as "
+     "guaranteed_state.baseline.delete (an attempted row first: if it cannot be written nothing is "
+     "deleted), plus the generic mcp.delete_guardian_baseline row.",
+     R"j({"type":"object","properties":{)j"
+     R"j("baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$","minLength":12,"maxLength":12,"description":"The Baseline to delete (list_guardian_baselines returns it): 12 lower-case hex characters"},)j"
+     R"j("if_match":{"type":"string","maxLength":24,"description":"The updated_at that get_guardian_baseline returned, as digits. Optional: the delete is applied only if the Baseline still carries it; a stale value is refused and nothing is deleted. When omitted the delete compares the version of the Baseline it read itself. A Guard edit does not move it"},)j"
+     R"j("acknowledge_empty_rule_set":{"type":"boolean","description":"Set true to delete a DEPLOYED Baseline, acknowledging that the Guards only this Baseline delivers stop being enforced once the fleet converges. Required for a deployed Baseline; ignored for a draft"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"Approval ticket id from a prior approval-required answer; repeat the same call with it once a second administrator has approved"})j"
+     R"j(},"required":["baseline_id"],"additionalProperties":false})j",
+     kDeleteOutputSchema, "GuaranteedState", "Delete", ServiceScopeClass::denied,
+     ToolEffect::Destructive, true, "Delete a Guardian Baseline", &handle_delete_guardian_baseline},
 };
 
 static_assert(records_well_formed(kToolRecords),
@@ -583,6 +1075,104 @@ static_assert(records_well_formed(kToolRecords),
               "name, effect/operation mismatch) or two records share a name; see record_defect()");
 
 } // namespace
+
+BaselineGateVerdict evaluate_baseline_lifecycle_gate(std::string_view tool, const nlohmann::json& args,
+                                                     const httplib::Request& req,
+                                                     const ToolDeps& deps) {
+    using Verdict = BaselineGateVerdict;
+    Verdict v;
+    if (!is_baseline_lifecycle_tool(tool))
+        return v;
+    const bool deploy = tool == "deploy_guardian_baseline";
+    const auto action = deploy ? guardian_ops::BaselineLifecycleAction::Deploy
+                               : guardian_ops::BaselineLifecycleAction::Delete;
+    v.kind = Verdict::Kind::Passthrough;
+
+    LifecycleArgs la;
+    std::string why;
+    const auto parsed = parse_lifecycle_args(args, la, why);
+    if (parsed == LifecycleParse::Malformed)
+        return v; // the schema check ahead of a ticket (or the handler) refuses it
+
+    const auto refuse = [&v](int code, std::string message, std::string remediation, long retry_ms,
+                             std::string audit_result, std::string audit_detail) {
+        v.kind = Verdict::Kind::Refuse;
+        v.code = code;
+        v.message = std::move(message);
+        v.remediation = std::move(remediation);
+        v.retry_after_ms = retry_ms;
+        v.audit_result = std::move(audit_result);
+        v.audit_detail = std::move(audit_detail);
+    };
+    if (!deps.guardian_baseline_precheck_fn || !deps.session_fn || !deps.audit_as_session_fn) {
+        spdlog::error("{}: precheck, session or session-bound audit closure unwired - misconfigured "
+                      "call site; failing closed, nothing changed",
+                      tool);
+        refuse(kInternalError, "service unavailable", {}, -1, "failure",
+               "guardian baseline provider unwired; nothing changed");
+        return v;
+    }
+    auto session = deps.session_fn(req);
+    if (!session || session->username.empty()) {
+        spdlog::error("{}: the caller's session could not be resolved - failing closed, nothing "
+                      "changed",
+                      tool);
+        refuse(kInternalError, "service unavailable", {}, -1, "failure",
+               "caller identity unresolved; nothing changed");
+        return v;
+    }
+    DomainRows rows(req, deps, std::move(*session), lifecycle_domain_action(action));
+
+    if (parsed == LifecycleParse::IfMatchInvalid) {
+        refuse(kInvalidParams, why, std::string(kIfMatchRemediation), -1, "denied", "invalid arguments");
+        v.domain_row_persisted = rows.write("denied", la.baseline_id, "invalid if_match");
+        return v;
+    }
+
+    const auto pre = deps.guardian_baseline_precheck_fn(action, la.baseline_id, la.input);
+    if (!pre) {
+        auto failure = guardian_ops::baseline_lifecycle_failure(guardian_ops::BaselineSurface::Mcp,
+                                                                action, la.baseline_id, pre.error());
+        if (!failure) {
+            // Ok or AuditRefused from a precheck cannot happen; refuse rather than guess.
+            refuse(kInternalError, "service unavailable", {}, -1, "failure",
+                   "precheck returned no refusal text; nothing changed");
+            return v;
+        }
+        if (failure->kind == guardian_ops::BaselineFailureKind::StoreFault ||
+            failure->kind == guardian_ops::BaselineFailureKind::OutcomeUnconfirmed)
+            spdlog::warn("{}: {} ({})", tool, guardian_ops::baseline_op_status_name(pre.error().status),
+                         ::yuzu::log_key_token(pre.error().error));
+        refuse(lifecycle_failure_code(*failure), failure->message, failure->remediation,
+               failure->retryable ? static_cast<long>(kMcpStoreFaultRetryMs) : -1,
+               failure->audit_result, failure->audit_detail);
+        v.domain_row_persisted =
+            rows.write(failure->audit_result, failure->audit_target, failure->audit_detail);
+        return v;
+    }
+
+    v.kind = Verdict::Kind::Bind;
+    if (!deploy)
+        return v; // a delete is ticketed by the generic Delete rule and carries no digest
+    const auto& probe = pre->probe;
+    if (probe.member_state_sha256.empty()) {
+        // No digest means an approval cannot be bound to the members and a waiver cannot be proven.
+        refuse(kInternalError, "the Baseline's member state could not be read; nothing was changed",
+               "retry shortly", static_cast<long>(kMcpStoreFaultRetryMs), "failure",
+               "member digest unavailable");
+        v.domain_row_persisted = rows.write("failure", la.baseline_id, "member digest unavailable");
+        return v;
+    }
+    v.digest = probe.member_state_sha256;
+    if (probe.observe_only) {
+        v.kind = Verdict::Kind::Waive;
+        return v;
+    }
+    v.canon_prefix = "baseline=" + la.baseline_id + " members_sha256=" + probe.member_state_sha256 +
+                     " enforcing=" + std::to_string(probe.enforcing_members) +
+                     " observing=" + std::to_string(probe.observing_members) + "\n";
+    return v;
+}
 
 std::span<const ToolRecord> guardian_baseline_tool_records() {
     return kToolRecords;

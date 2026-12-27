@@ -656,7 +656,26 @@ TEST_CASE("submit ticket: the approver table names the one extra permission",
         CHECK(w->securable == "OutboundRequest");
         CHECK(w->operation == "Write");
     }
-    CHECK(std::size(ob::kApproverPermissions) == 5);
+    // The Guardian Baseline lifecycle tools: the approver holds the permission the call needs.
+    const auto* deploy = ob::approver_permission_for("mcp.deploy_guardian_baseline");
+    REQUIRE(deploy != nullptr);
+    CHECK(deploy->securable == "GuaranteedState");
+    CHECK(deploy->operation == "Push");
+    const auto* del = ob::approver_permission_for("mcp.delete_guardian_baseline");
+    REQUIRE(del != nullptr);
+    CHECK(del->securable == "GuaranteedState");
+    CHECK(del->operation == "Delete");
+    CHECK(ob::approver_permission_for("deploy_guardian_baseline") == nullptr);
+    CHECK(ob::kBaselineDeployApproverRemediation.find("GuaranteedState:Push") !=
+          std::string_view::npos);
+    CHECK(ob::kBaselineDeployApproverRemediation.find("members_sha256") != std::string_view::npos);
+    CHECK(ob::kBaselineDeleteApproverRemediation.find("GuaranteedState:Delete") !=
+          std::string_view::npos);
+    for (const auto text : {ob::kBaselineDeployApproverRemediation, ob::kBaselineDeleteApproverRemediation}) {
+        CHECK(text.find("second administrator") != std::string_view::npos);
+        CHECK(text.find("MFA") != std::string_view::npos);
+    }
+    CHECK(std::size(ob::kApproverPermissions) == 7);
 }
 
 TEST_CASE("submit ticket: the answers a ticket gives are fixed text that names no value",

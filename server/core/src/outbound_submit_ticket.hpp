@@ -258,6 +258,11 @@ inline constexpr ApproverPermission kApproverPermissions[] = {
     {"mcp.resolve_outbound_request", "OutboundRequest", "Write"},
     {"mcp.replay_outbound_request", "OutboundRequest", "Write"},
     {"mcp.preview_outbound_request", "OutboundRequest", "Write"},
+    // The Guardian Baseline lifecycle tools: the approver of a fleet-wide deploy or delete holds
+    // the permission the call itself needs, so a ticket cannot be decided by someone who could
+    // not have made the call.
+    {"mcp.deploy_guardian_baseline", "GuaranteedState", "Push"},
+    {"mcp.delete_guardian_baseline", "GuaranteedState", "Delete"},
 };
 
 /// The row of `definition_id`, or nullptr when a ticket of it needs no permission beyond
@@ -269,6 +274,23 @@ approver_permission_for(std::string_view definition_id) noexcept {
             return &row;
     return nullptr;
 }
+
+/// The remediation of the approval-required answer of `deploy_guardian_baseline` and
+/// `delete_guardian_baseline`: who may approve and what the approval covers.
+inline constexpr std::string_view kBaselineDeployApproverRemediation =
+    "a second administrator must approve this approval_id (see status_url), with MFA; the approver "
+    "needs GuaranteedState:Push, and the person who made the call cannot approve it. The approval "
+    "covers deploying this Baseline with exactly the member Guards and enforcement modes shown in "
+    "the request (members_sha256, enforcing and observing counts); if a member or a mode changes "
+    "before the call is repeated, a new approval is needed. Then call again with the SAME arguments "
+    "plus approval_id. A call without approval_id returns the pending approval for the same "
+    "arguments, or mints a new one";
+inline constexpr std::string_view kBaselineDeleteApproverRemediation =
+    "a second administrator must approve this approval_id (see status_url), with MFA; the approver "
+    "needs GuaranteedState:Delete, and the person who made the call cannot approve it. The approval "
+    "covers deleting this one Baseline with these arguments. Then call again with the SAME "
+    "arguments plus approval_id. A call without approval_id returns the pending approval for the "
+    "same arguments, or mints a new one";
 
 /// The remediation of the approval-required answer of this tool: it says who may approve.
 inline constexpr std::string_view kApproverRemediation =

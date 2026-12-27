@@ -576,7 +576,9 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # .../baselines/{baseline_id}/deploy and DELETE .../baselines/{baseline_id}) as `twinned-rest-only`; they
 # leave the generic placeholder, so BASELINE_GENERIC_PLANNED moves by two, and they count as twinned once
 # the MCP tools join them.
-BASELINE_UNTWINNED = 190
+# 190 -> 188 (Guardian baseline deploy and delete MCP twins): deploy_guardian_baseline and
+# delete_guardian_baseline join the two REST routes above, so both rows become `twinned`.
+BASELINE_UNTWINNED = 188
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific

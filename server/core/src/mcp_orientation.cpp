@@ -242,6 +242,10 @@ constexpr std::string_view kDiscovery[] = {"discover_permissions", "discover_ins
 // list_guardian_baselines / get_guardian_baseline read the Baseline catalogue and one Baseline's
 // raw census; the census can differ from the dashboard percentage. create_guardian_baseline /
 // update_guardian_baseline edit the stored Baseline only; they never change what agents enforce.
+// deploy_guardian_baseline makes agents enforce a Baseline's member Guards fleet-wide and
+// delete_guardian_baseline removes one (a deployed one stops delivering its Guards): both are
+// fleet-wide changes of what agents enforce, and both need an approval ticket (a deploy of
+// observe-only members needs none).
 constexpr std::string_view kGuardian[] = {
     "get_guardian_status",         "list_guardian_rules",
     "get_guardian_rule_status",    "list_guardian_events",
@@ -251,7 +255,8 @@ constexpr std::string_view kGuardian[] = {
     "get_guardian_agent_status",   "get_guardian_device_compliance",
     "raise_guardian_policy_generation", "get_guardian_policy_generation",
     "list_guardian_baselines",      "get_guardian_baseline",
-    "create_guardian_baseline",     "update_guardian_baseline"};
+    "create_guardian_baseline",     "update_guardian_baseline",
+    "deploy_guardian_baseline",     "delete_guardian_baseline"};
 // #4036 (api-parity Batch A) — the /auto pre-flight ASSESS + deploy ACT
 // stages' read twins. Own family, distinct from Fleet & agents / Live
 // execution: these are owner-scoped readiness/preview reads over the
