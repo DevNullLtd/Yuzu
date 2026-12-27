@@ -734,8 +734,8 @@ exception:
 - **Bounded count.** At most `(pool size - 1) / 2` turns are held per replica; a pool of 2 or fewer
   takes no turn and the in-process lock serialises alone. A slot is reserved before a connection is
   leased, so the pinned connections never exceed the cap and a request that cannot get a slot leases
-  nothing. A poll holds its slot while it waits for a connection (up to `ScimStore::kReadTimeout`, 1.5
-  seconds, or a connect) and for one try-lock statement, and returns it before it sleeps, so sleeping
+  nothing. A poll holds its slot while it waits for a connection (up to the SCIM store's 1.5 second read
+  timeout, `kReadTimeout` in `scim_store.cpp`, or a connect) and for one try-lock statement, and returns it before it sleeps, so sleeping
   waiters do not occupy the budget. The pinned connection is never used by the handler's own SQL, so
   the handler's work needs the connections the cap leaves free.
 - **Bounded time.** One deadline (5 seconds, from the lock's construction) covers the in-process

@@ -2714,15 +2714,17 @@ groups:
             guard=resource is a User or Group lookup, guard=provenance and
             guard=role are the deprovision and revive guards (the role guard
             includes the role re-check of a POST that revives a removed
-            account, and the account-state read of a POST's elevated-tombstone
-            and externalId refusals). Nothing was refused and the failed read changed nothing,
+            account, the account-state read of a POST's elevated-tombstone
+            and externalId refusals, and the Administrator-grant read of a
+            POST or reactivation pre-check; guard=provenance also covers the
+            provisioning-source read of a POST create). Nothing was refused and the failed read changed nothing,
             but the IdP has to retry for the work to complete, so a sustained
             rate means provisioning, and above all leavers' deactivations, are
             running late. This is not a credential failure or a provenance
             denial (YuzuScimProvenanceDenied is the refusal signal). Check
             /readyz, the yuzu_pg_* pool and connect alerts, and the server
             ERROR log lines "ScimRoutes: bearer validation", "ScimRoutes: user
-            lookup", "ScimRoutes: group lookup", "ScimRoutes: provenance check",
+            lookup", "ScimRoutes: group lookup", "ScimRoutes: provenance check" (and "provenance check (create)"),
             "ScimRoutes: deprovision role check", "ScimRoutes: revive role
             check", "ScimRoutes: elevated-tombstone refusal" and "ScimRoutes:
             externalId refusal"; then confirm in the IdP's provisioning log that the retries
