@@ -23,8 +23,10 @@
 //     requires_approval's list) and neither applies the MFA step-up the REST routes apply.
 //   * deploy_guardian_baseline (GuaranteedState:Push) and delete_guardian_baseline
 //     (GuaranteedState:Delete) are supervised-tier only too. Delete is approval-gated by the
-//     generic Delete rule. Deploy is on mcp_policy.hpp's kApprovalForcedTools: it needs a ticket
-//     unless every enabled member Guard is in audit mode. The approval gate in mcp_server.cpp asks
+//     generic Delete rule; its ticket is bound to the Baseline's lifecycle, version token and
+//     snapshot digest. Deploy is on mcp_policy.hpp's kApprovalForcedTools: it needs a ticket
+//     unless every member Guard (enabled or not) is in audit mode and, for a redeploy, so is every
+//     previously deployed member the deploy drops. The approval gate in mcp_server.cpp asks
 //     evaluate_baseline_lifecycle_gate (below; mcp_baseline_lifecycle_gate.hpp) before it mints,
 //     recalls or spends anything, and hands the handler the member digest the call may deploy
 //     (ToolCallContext::approval_effect_digest) and whether a ticket was consumed
@@ -604,7 +606,8 @@ int lifecycle_failure_code(const guardian_ops::BaselineFailure& f) {
 /// path and the audit rows. The approval gate has already settled the ticket (see
 /// mcp_baseline_lifecycle_gate.hpp); this handler re-checks what it can no longer trust: a deploy
 /// carries the member digest the call was allowed to deploy and, when no ticket was consumed, must
-/// still find every enabled member observe-only, both checked by the operation against the
+/// still find the deploy observe-only (every member, and every dropped previous member, in audit
+/// mode), both checked by the operation against the
 /// members as it reads them at snapshot time.
 Run run_baseline_lifecycle(const ToolCallContext& ctx, guardian_ops::BaselineLifecycleAction action) {
     const bool deploy = action == guardian_ops::BaselineLifecycleAction::Deploy;
@@ -955,8 +958,8 @@ constexpr ToolRecord kToolRecords[] = {
      false, "Update a Guardian Baseline", &handle_update_guardian_baseline},
 
     {"deploy_guardian_baseline",
-     "Deploy a Guardian Baseline to the whole fleet: snapshot its enabled member Guards as the "
-     "set every agent enforces, mark the Baseline deployed, raise the policy generation and push "
+     "Deploy a Guardian Baseline to the whole fleet: snapshot its member Guards as the "
+     "set every agent enforces (an agent arms the enabled ones), mark the Baseline deployed, raise the policy generation and push "
      "the set to every connected agent. Use it after create_guardian_baseline or "
      "update_guardian_baseline; read the Baseline and its members first (get_guardian_baseline, "
      "list_guardian_rules), because a deploy replaces what the fleet enforces from this Baseline. "
@@ -968,23 +971,29 @@ constexpr ToolRecord kToolRecords[] = {
      "still carries it, otherwise -32602 and nothing is deployed. When omitted the deploy compares "
      "the version of the Baseline it read itself, so a change made after that read is still "
      "refused. The version token covers the Baseline row (its name, description and member "
-     "list); editing, disabling or deleting a Guard does not move it, and the approval below is what "
-     "covers a Guard's mode. acknowledge_empty_rule_set is required (true) when the Baseline has no "
+     "list); editing, enabling, disabling or deleting a Guard does not move it, and the approval "
+     "below is what covers a Guard's mode and definition. acknowledge_empty_rule_set is required (true) when the Baseline has no "
      "enabled member an agent can arm, an empty member list included: the deploy then makes agents "
      "enforce nothing from this Baseline, and without the acknowledgement the call is -32602 and "
-     "nothing is deployed. Approval: a deploy needs an approval ticket (approval_id) UNLESS every "
-     "enabled member Guard is in audit mode (observe-only), which is decided per call from the "
-     "members as they read now: a Baseline with no enabled member is vacuously observe-only, so "
-     "only the acknowledgement applies. Otherwise the first call answers approval required "
-     "(-32006) with an approval_id; a second administrator approves it, then repeat the SAME call "
-     "with approval_id. The ticket is bound to the Baseline, its enabled member rule ids and each "
-     "member's enforcement mode as read when it was requested (shown to the approver as "
-     "members_sha256 with the enforcing and observing counts), so it covers exactly that member "
-     "state: the approval is point-in-time on the member modes. If a member was added, removed, "
-     "enabled, disabled or moved between modes since, the repeated call no longer matches the "
-     "ticket (the ticket is untouched: call without approval_id for a new one), and a deploy "
-     "that finds the members changed between the check and the snapshot is refused -32602 and the "
-     "ticket stays spent. A call refused for a missing acknowledgement, a stale if_match, no such "
+     "nothing is deployed. Approval: a deploy needs an approval ticket (approval_id) UNLESS it is "
+     "observe-only: every member Guard, enabled or not, is in audit mode (a disabled Guard in "
+     "another mode can be enabled later, so it needs approval) and, when the Baseline is already "
+     "deployed, every member of the previously deployed snapshot that this deploy drops is in "
+     "audit mode too (a Guard that no longer exists, or a snapshot that cannot be read, needs "
+     "approval). This is decided per call from the members as they read now: a Baseline with no "
+     "member is vacuously observe-only, so only the acknowledgement applies. Otherwise the first "
+     "call answers approval required (-32006) with an approval_id; a second administrator "
+     "approves it, then repeat the SAME call with approval_id. The ticket is bound to the "
+     "Baseline, every member rule id (enabled or not) with its enabled flag, enforcement mode, "
+     "version and definition (spec, source, scope expression and OS target), and for a redeploy "
+     "the dropped previous members, as read when it was requested (shown to the approver as "
+     "members_sha256 with the enforcing, observing and dropped_enforcing counts), so it covers "
+     "exactly that member state and content: the approval is point-in-time. If a member was "
+     "added, removed, enabled, disabled, moved between modes or had its definition edited since, "
+     "or a dropped previous member changed, the repeated call no longer matches the ticket (the "
+     "ticket is untouched: call without approval_id for a new one), and a deploy that finds the "
+     "members changed between the check and the snapshot is refused -32602 and the ticket stays "
+     "spent. A call refused for a missing acknowledgement, a stale if_match, no such "
      "Baseline or a degraded read mints and spends no ticket. The answer is the Baseline as stored "
      "after the deploy (baseline_id, name, description, lifecycle, updated_at, member_rule_ids, "
      "members_changed_since_deploy, redeploy_required) plus deploy: was_deployed (true for a "
@@ -1001,7 +1010,7 @@ constexpr ToolRecord kToolRecords[] = {
      "ticket, refuses an MCP-tier credential and applies an MFA step-up check; MCP applies none. "
      "Errors: -32602 (not retryable) for an unknown argument, a baseline_id that is not 12 "
      "lower-case hex characters, no such Baseline, a malformed or stale if_match, a missing "
-     "acknowledgement, or members that changed since the approval; -32006 approval required; "
+     "acknowledgement, or members or member Guards that changed since the approval; -32006 approval required; "
      "-32603 with retry_after_ms for an unavailable Baseline or Guard store and for an audit store "
      "that refused the attempted row (nothing was deployed); -32603 without retry_after_ms for a "
      "deploy that was applied but could not be read back (read it with get_guardian_baseline; do "
@@ -1015,7 +1024,7 @@ constexpr ToolRecord kToolRecords[] = {
      R"j("baseline_id":{"type":"string","pattern":"^[0-9a-f]{12}$","minLength":12,"maxLength":12,"description":"The Baseline to deploy (create_guardian_baseline or list_guardian_baselines returns it): 12 lower-case hex characters"},)j"
      R"j("if_match":{"type":"string","maxLength":24,"description":"The updated_at that get_guardian_baseline (or an earlier answer) returned, as digits. Optional: the deploy is applied only if the Baseline still carries it; a stale value is refused and nothing is deployed. When omitted the deploy compares the version of the Baseline it read itself. A Guard edit does not move it"},)j"
      R"j("acknowledge_empty_rule_set":{"type":"boolean","description":"Set true to deploy a Baseline that has no enabled member an agent can arm (an empty member list included), which makes agents enforce nothing from it. Required in that case; ignored otherwise"},)j"
-     R"j("approval_id":{"type":"string","maxLength":128,"description":"Approval ticket id from a prior approval-required answer; repeat the same call with it once a second administrator has approved. Not needed when every enabled member Guard is in audit mode"})j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"Approval ticket id from a prior approval-required answer; repeat the same call with it once a second administrator has approved. Not needed when every member Guard, enabled or not, is in audit mode and, for a redeploy, so is every previously deployed member the deploy drops"})j"
      R"j(},"required":["baseline_id"],"additionalProperties":false})j",
      kDeployOutputSchema, "GuaranteedState", "Push", ServiceScopeClass::denied,
      ToolEffect::Destructive, false, "Deploy a Guardian Baseline", &handle_deploy_guardian_baseline},
@@ -1038,8 +1047,12 @@ constexpr ToolRecord kToolRecords[] = {
      "change made after that read is still refused. A Guard edit does not move the token. "
      "Approval: a delete needs an approval ticket (approval_id) at the supervised tier. The first "
      "call answers approval required (-32006) with an approval_id; a second administrator "
-     "approves it, then repeat the SAME call with approval_id. A call refused for a missing "
-     "acknowledgement, a stale if_match or no such Baseline mints and spends no ticket. The "
+     "approves it, then repeat the SAME call with approval_id. The ticket is bound to the Baseline "
+     "as read when it was requested: its id, name, lifecycle (draft or deployed), updated_at and a "
+     "digest of its deployed snapshot, so an approval given for a draft does not delete the "
+     "Baseline once it is deployed or edited (call without approval_id for a new one). A call "
+     "refused for a missing acknowledgement, a stale if_match or no such Baseline mints and "
+     "spends no ticket. The "
      "answer is baseline_id, name, was_deployed and fan_out, the fleet push outcome after a delete "
      "of a deployed Baseline: dispatched (agents = how many agents it reached), not_dispatched (no "
      "push ran or it failed; the Baseline is deleted and agents converge when they reconcile), "

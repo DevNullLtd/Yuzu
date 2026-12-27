@@ -280,15 +280,18 @@ approver_permission_for(std::string_view definition_id) noexcept {
 inline constexpr std::string_view kBaselineDeployApproverRemediation =
     "a second administrator must approve this approval_id (see status_url), with MFA; the approver "
     "needs GuaranteedState:Push, and the person who made the call cannot approve it. The approval "
-    "covers deploying this Baseline with exactly the member Guards and enforcement modes shown in "
-    "the request (members_sha256, enforcing and observing counts); if a member or a mode changes "
-    "before the call is repeated, a new approval is needed. Then call again with the SAME arguments "
+    "covers deploying this Baseline with exactly the member Guards, enforcement modes and Guard "
+    "definitions shown in the request (members_sha256, the enforcing, observing and "
+    "dropped_enforcing counts, and for a redeploy the members it drops); if a member, a mode or a "
+    "member Guard's definition changes before the call is repeated, a new approval is needed. Then call again with the SAME arguments "
     "plus approval_id. A call without approval_id returns the pending approval for the same "
     "arguments, or mints a new one";
 inline constexpr std::string_view kBaselineDeleteApproverRemediation =
     "a second administrator must approve this approval_id (see status_url), with MFA; the approver "
     "needs GuaranteedState:Delete, and the person who made the call cannot approve it. The approval "
-    "covers deleting this one Baseline with these arguments. Then call again with the SAME "
+    "covers deleting this one Baseline as the request shows it (its lifecycle, draft or deployed, "
+    "and its version) with these arguments; if the Baseline is deployed or edited before the call "
+    "is repeated, a new approval is needed. Then call again with the SAME "
     "arguments plus approval_id. A call without approval_id returns the pending approval for the "
     "same arguments, or mints a new one";
 

@@ -1628,13 +1628,14 @@ TEST_CASE("guardian baseline mcp: deploy and delete are served with their securi
     const std::string ddesc = t.tool_listing("deploy_guardian_baseline")["description"];
     for (const char* needle :
          {"snapshot", "approval ticket", "observe-only", "members_sha256", "point-in-time",
+          "enabled or not", "dropped_enforcing", "definition", "previously deployed",
           "acknowledge_empty_rule_set", "if_match", "NOT idempotent", "fan_out", "dispatched",
           "not_dispatched", "deferred", "retry_after_ms", "-32006", "service-scoped",
           "GuaranteedState:Push", "update_guardian_baseline", "delete_guardian_baseline"})
         CHECK(ddesc.find(needle) != std::string::npos);
     const std::string xdesc = t.tool_listing("delete_guardian_baseline")["description"];
     for (const char* needle : {"Irreversible", "DEPLOYED", "acknowledge_empty_rule_set", "if_match",
-                               "approval ticket", "not_applicable", "GuaranteedState:Delete",
+                               "approval ticket", "lifecycle (draft or deployed)", "not_applicable", "GuaranteedState:Delete",
                                "-32006", "service-scoped", "update_guardian_baseline"})
         CHECK(xdesc.find(needle) != std::string::npos);
     // The create and update descriptions point at the deploy tool.
@@ -1645,7 +1646,7 @@ TEST_CASE("guardian baseline mcp: deploy and delete are served with their securi
     }
 }
 
-TEST_CASE("deploy_guardian_baseline: every enabled member in audit mode needs no ticket; the "
+TEST_CASE("deploy_guardian_baseline: every member in audit mode needs no ticket; the "
           "deploy snapshots the members, audits attempted then success and answers the Baseline",
           "[mcp][guardian_baseline_mcp][baseline_lifecycle]") {
     Twin t;
@@ -1874,7 +1875,7 @@ TEST_CASE("deploy_guardian_baseline: members that change between the gate and th
         t.before_lifecycle = [&t] { t.set_mode("g1", "audit"); };
         t.clear_audit();
         const json r = t.call("deploy_guardian_baseline", deploy_args(id, {{"approval_id", approval_id}}));
-        check_a4_refusal(r, "members changed after the approval");
+        check_a4_refusal(r, "changed after the approval");
         CHECK(t.baselines->get_baseline(id)->lifecycle == "draft");
         CHECK(t.pushes.empty());
         CHECK(t.ticket_of(approval_id)->consumed_at != 0);
@@ -2451,7 +2452,7 @@ TEST_CASE("deploy_guardian_baseline and delete_guardian_baseline: every operatio
         {S::PreconditionRequired, "", mcp::kInvalidParams, false, "if_match is required"},
         {S::OutcomeUnconfirmed, "x", mcp::kInternalError, false, "not confirmed"},
         {S::EmptyRuleSetNotAcknowledged, "", mcp::kInvalidParams, false, "no enabled Guard"},
-        {S::MemberSetChanged, "", mcp::kInvalidParams, false, "members changed after the approval"},
+        {S::MemberSetChanged, "", mcp::kInvalidParams, false, "changed after the approval"},
         {S::ApprovalNowRequired, "", mcp::kInvalidParams, false, "needs an approval"},
     };
     for (const char* tool : {"deploy_guardian_baseline", "delete_guardian_baseline"}) {

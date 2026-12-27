@@ -11480,8 +11480,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 // operation would refuse anyway, BEFORE any ticket is minted, recalled or spent
                 // (order: tier -> RBAC -> probe -> mint, as execute_workflow below). A refused call
                 // mints and spends nothing and a caller without the permission learns nothing about
-                // the Baseline. A deploy whose enabled members are all observe-only is waived: no
-                // ticket for this call.
+                // the Baseline. A deploy that is observe-only (every member and every dropped
+                // previous member in audit mode) is waived: no ticket for this call.
                 if (is_baseline_lifecycle_tool(tool_name)) {
                     if (!perm_fn(req, res, std::string(sec_type), std::string(sec_op)))
                         return;

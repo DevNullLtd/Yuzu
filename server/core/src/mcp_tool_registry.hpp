@@ -204,7 +204,7 @@ struct ToolCallContext {
     // what the approval gate settled before the handler ran. `approval_effect_digest` is the
     // member-state digest (guardian_baseline_ops.hpp, BaselineDeployProbe::member_state_sha256)
     // the call is allowed to deploy: the digest the consumed ticket was bound to, or the digest the
-    // gate read when it waived the ticket because every enabled member is observe-only. Empty for
+    // gate read when it waived the ticket because the deploy is observe-only. Empty for
     // every other call, and for a delete (which has no digest). `approval_ticket_consumed` is true
     // only after the gate consumed an approved ticket for this call.
     std::string approval_effect_digest{};

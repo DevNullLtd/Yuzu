@@ -192,8 +192,7 @@ std::optional<std::string> rule_content_sha256(const GuaranteedStateRuleRow& row
 // member id against the Guard rows, count the members an agent can arm (the push's own test),
 // decide `observe_only`, and digest the state that decides it plus each member's content (its
 // version and a digest of the fields an agent enforces from), so a Guard edited after an approval no
-// longer matches it. `observe_only` holds when every
-// member of the NEW set resolves to a Guard in `audit` mode (enabled or not: a disabled Guard in
+// longer matches it. `observe_only` holds when every member of the NEW set resolves to a Guard in `audit` mode (enabled or not: a disabled Guard in
 // another mode can be enabled later) and, for a redeploy, every previous snapshot member the new
 // set drops does too (a redeploy that stops enforcing anything fleet-wide is never waived). A
 // member that names no Guard, and a previous snapshot that cannot be read, are never observe-only.
@@ -329,7 +328,8 @@ std::optional<BaselineOpResult> lifecycle_refusal(BaselineLifecycleAction action
             (probe->member_state_sha256.empty() ||
              *in.expected_member_digest != probe->member_state_sha256))
             return refused(BaselineOpStatus::MemberSetChanged,
-                           "the Baseline's members changed after the approval was granted");
+                           "the Baseline's members, or a member Guard, changed after the approval was "
+                           "granted");
         if (in.require_observe_only && !probe->observe_only)
             return refused(BaselineOpStatus::ApprovalNowRequired,
                            "this deploy would enforce, or stop enforcing, a Guard that is not in audit mode");
@@ -1092,17 +1092,18 @@ std::optional<BaselineFailure> baseline_lifecycle_failure(BaselineSurface surfac
         return f;
     case BaselineOpStatus::MemberSetChanged:
         f.kind = BaselineFailureKind::InvalidInput;
-        f.message = "the Baseline's members changed after the approval was granted; nothing was "
-                    "changed";
+        f.message = "the Baseline's members, or a member Guard, changed after the approval was "
+                    "granted; nothing was changed";
         f.remediation = "call again without approval_id to request an approval for the current "
-                        "members";
+                        "members and their definitions";
         f.audit_result = "denied";
         f.audit_detail = "member set changed since approval";
         return f;
     case BaselineOpStatus::ApprovalNowRequired:
         f.kind = BaselineFailureKind::InvalidInput;
-        f.message = "the Baseline's members now include a Guard that is not in audit mode, so "
-                    "this deploy needs an approval; nothing was changed";
+        f.message = "this deploy would enforce, or stop enforcing, a Guard that is not in audit "
+                    "mode (a member of the new set, or a previously deployed member it drops), "
+                    "so it needs an approval; nothing was changed";
         f.remediation = "call again to request an approval for the current members";
         f.audit_result = "denied";
         f.audit_detail = "approval now required";

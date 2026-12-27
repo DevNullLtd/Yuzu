@@ -11,11 +11,14 @@
 //      `acknowledge_empty_rule_set`, a stale `if_match`, a degraded read. A refused call mints no
 //      ticket and spends none, so a second administrator's approval is never wasted on a call that
 //      cannot run. The answer and the audit rows are the ones the handler would give.
-//   2. For a deploy, say whether the call needs a ticket. Every enabled member Guard in `audit`
-//      mode (and no member that cannot be resolved) waives the ticket for THIS call; anything else
-//      binds the ticket to the member state it read (`canon_prefix`), so an approval covers exactly
-//      the Baseline, member set and member modes the approver saw. The digest is handed to the
-//      handler, which checks it again against the members as it reads them at snapshot time.
+//   2. For a deploy, say whether the call needs a ticket. Every member Guard, enabled or not, in
+//      `audit` mode (no member that cannot be resolved), and for a redeploy every dropped previous
+//      member in `audit` mode too (and a readable previous snapshot), waives the ticket for THIS
+//      call; anything else binds the ticket to the member state and content it read
+//      (`canon_prefix`), so an approval covers exactly the Baseline, member set, member modes and
+//      member definitions the approver saw. The digest is handed to the handler, which checks it
+//      again against the members as it reads them at snapshot time. A delete is bound to the
+//      Baseline's id, name, lifecycle, version token and snapshot digest.
 //
 // The check is advisory in the sense that a pass is no promise the write succeeds: the operation
 // repeats every check against fresh reads, and that run is authoritative.
@@ -34,8 +37,8 @@ struct BaselineGateVerdict {
         NotApplicable, ///< not one of the two tools: the approval gate runs as it always does
         Passthrough,   ///< arguments the gate cannot read: the in-gate schema check refuses them
         Refuse,        ///< answer with `code`/`message`/`remediation` and write the generic row
-        Bind,          ///< a ticket is needed; `canon_prefix` binds it to the member state (deploy)
-        Waive,         ///< a deploy that needs no ticket: every enabled member is observe-only
+        Bind,          ///< a ticket is needed; `canon_prefix` binds it to the Baseline (deploy: member state and content)
+        Waive,         ///< a deploy that needs no ticket: it is observe-only
     };
     Kind kind{Kind::NotApplicable};
 

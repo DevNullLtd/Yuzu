@@ -351,9 +351,10 @@ inline constexpr std::array<std::string_view, 3> kApprovalExemptTools = {
 /// through `requires_approval_for_tool()`, so the REST mirror is untouched.
 ///
 ///   deploy_guardian_baseline (GuaranteedState:Push): a deploy replaces what every agent enforces,
-///     so the MCP tool needs a ticket bound to the exact member set and each member's enforcement
-///     mode. The tool's own gate waives the ticket for ONE call when every enabled member Guard is
-///     in audit (observe-only) mode, decided per call from a fresh read and re-checked inside the
+///     so the MCP tool needs a ticket bound to the exact member set, each member's enforcement
+///     mode and definition, and for a redeploy the dropped previous members. The tool's own gate
+///     waives the ticket for ONE call when every member Guard (enabled or not) and every dropped
+///     previous member is in audit (observe-only) mode, decided per call from a fresh read and re-checked inside the
 ///     deploy at snapshot time (mcp_baseline_lifecycle_gate.hpp). The REST twin has no ticket; it
 ///     refuses an MCP-tier credential instead.
 inline constexpr std::array<std::string_view, 1> kApprovalForcedTools = {"deploy_guardian_baseline"};

@@ -552,8 +552,8 @@ TEST_CASE("baseline lifecycle REST: deploy needs Push and delete needs Delete, e
 }
 
 // A token that carries an MCP tier is refused on both routes whatever it is granted: the MCP tools
-// are its path, and a deploy there needs an approval ticket unless every enabled member is
-// audit-only.
+// are its path, and a deploy there needs an approval ticket unless every member (and, for a
+// redeploy, every dropped previous member) is in audit mode.
 TEST_CASE("baseline lifecycle REST: a token with an MCP tier is refused on deploy and delete",
           "[guardian][baseline_lifecycle][authz][audit][pg]") {
     YUZU_REQUIRE_PG_DB_TPL(db, bl_write_tpl);
