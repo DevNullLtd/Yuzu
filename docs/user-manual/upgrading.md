@@ -4644,7 +4644,8 @@ separate scheduled-approval change (#6096, below) adds a data-only approvals ste
 - **Where the used marker lives (#6096).** A ticket's `consumed_by` in `approval_manager.approvals` records what
   settled it. It is readable only by SQL; no API returns it. A ticket the outbox showed had already been used by an
   earlier occurrence carries `consumed_by = 'schedule:ledger-spent:<schedule id>:<n>'`; a ticket settled by a normal
-  fire or skip carries `schedule:<schedule id>:<n>`. The value `schedule:legacy-6096` is written only by the v2
+  fire or skip carries `schedule:<schedule id>:<n>`; a ticket the person check refused when the schedule fired
+  (four-eyes) carries `schedule:person-mapping-refused:<schedule id>:<n>` and ran nothing. The value `schedule:legacy-6096` is written only by the v2
   step, so a fresh deployment has none. To list the scheduled tickets and what settled them:
 
   ```sql
