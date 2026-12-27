@@ -2419,7 +2419,12 @@ if $RUN_GATEWAY_CT; then
     fi
     log ""
     log "Test Category: gateway real-upstream Common Test suite"
-    mkdir -p "$WORK_DIR/ct-logs"
+    # Under Meson the HTML reports are kept with the other gateway reports, pass or fail.
+    CT_LOG_DIR="$WORK_DIR/ct-logs"
+    [[ -z "${YUZU_GATEWAY_TEST_LOG_DIR:-}" ]] \
+        || CT_LOG_DIR=$(python3 -I -c 'import runpy, sys; print(runpy.run_path(sys.argv[1])["fresh_report_dir"](sys.argv[2], "real_server_ct"))' \
+            "$SCRIPT_DIR/gateway_test_artifacts.py" "$YUZU_GATEWAY_TEST_LOG_DIR")
+    mkdir -p "$CT_LOG_DIR"
     CT_ENV=(
         "YUZU_UPSTREAM_HOST=127.0.0.1"
         "YUZU_UPSTREAM_PORT=$SERVER_GW_PORT"
@@ -2472,13 +2477,16 @@ if $RUN_GATEWAY_CT; then
     if (cd "$GATEWAY_DIR" && env "${CT_ENV[@]}" rebar3 as test ct \
             --dir apps/yuzu_gw/integration_test \
             --suite "$CT_SUITES" \
-            --logdir "$WORK_DIR/ct-logs") > "$WORK_DIR/ct.log" 2>&1; then
+            --logdir "$CT_LOG_DIR") > "$WORK_DIR/ct.log" 2>&1; then
         pass "$CT_SUITES passed against the real server and gateway"
         grep -E "All [0-9]+ tests passed|tests passed" "$WORK_DIR/ct.log" | tail -1 || true
     else
         fail "$CT_SUITES failed (see $WORK_DIR/ct.log)"
         echo "--- ct.log (last 80 lines) ---"
         tail -80 "$WORK_DIR/ct.log"
+        echo "--- full log of each failed case, ct:log included (reports: $CT_LOG_DIR) ---"
+        python3 -I -c 'import runpy, sys; print(runpy.run_path(sys.argv[1])["ct_failure_details"](sys.argv[2]))' \
+            "$SCRIPT_DIR/gateway_test_artifacts.py" "$CT_LOG_DIR" || true
     fi
 fi
 

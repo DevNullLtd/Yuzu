@@ -30,9 +30,16 @@
 %%
 %% SCRIPT is bound by rebar3 to this file's path; CONFIG (the terms of a
 %% sibling `eunit_shard.config`, which does not exist) is ignored.
-Base = case file:consult(filename:join(filename:dirname(SCRIPT), "rebar.config")) of
-           {ok, Terms} -> Terms;
-           {error, Reason} -> erlang:error({eunit_shard_config, rebar_config_unreadable, Reason})
+Shared = case file:consult(filename:join(filename:dirname(SCRIPT), "rebar.config")) of
+             {ok, Terms} -> Terms;
+             {error, Reason} -> erlang:error({eunit_shard_config, rebar_config_unreadable, Reason})
+         end,
+%% The surefire XML goes to this shard's own report directory (meson-logs/ under
+%% Meson) instead of the one _build/test/eunit every shard would share.
+Base = case os:getenv("YUZU_GW_EUNIT_REPORT_DIR", "") of
+           "" -> Shared;
+           Dir -> lists:keystore(eunit_opts, 1, Shared,
+                                 {eunit_opts, [verbose, {report, {eunit_surefire, [{dir, Dir}]}}]})
        end,
 Mods = [list_to_atom(M)
         || M <- string:lexemes(os:getenv("YUZU_GW_EUNIT_SHARD_MODULES", ""), ",")],

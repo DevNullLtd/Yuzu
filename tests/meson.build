@@ -3442,7 +3442,7 @@ if build_server
   # F 234s, G 200s, D 194s, O 194s, L 170s, N 168s, H 165s, M 148s, I 136s,
   # J 133s, K 115s, B 113s; P 100s in the final run). Merged priorities
   # (all distinct): A 260, F 250, I 245, E 240, D 230, G 220, O 210, H 200,
-  # L 190, B 186, M 185, N 180, C 170, K 160; the old values 150 (J), 140 (I),
+  # L 190, B 186, M 185, N 180, C 170, K 215 (160 until the 2026-12-25 move from F); the old values 150 (J), 140 (I),
   # 130 (P) and 110 (M) are gone (B moved from 120 to 186 on 2026-10-22, see below). Sparse scale, above the non-pg shards'
   # 20-50. Re-rank from fresh measurements of the merged layout when a shard
   # is rebalanced; priority only orders starts, it moves no case.
@@ -3756,8 +3756,11 @@ if build_server
   # so F is now [mcp]~[dex] and no longer admits every [dex] case; the
   # "(dex+mcp)" and "every [dex]/[mcp] case" wording above is the 2026-09-28
   # state, kept as history.
+  # 2026-12-25: F took 606 s alone and passed 700 s with four shards running (Rocky 9, 16 threads), so its
+  # [integration] cases moved to shard K (103 s, the lightest). Both clauses are F's old clause with that one tag
+  # required or excluded, so no other shard changes and the count stays at 14.
   test('server pg unit tests shard F', server_test_exe,
-       args: ['[pg][mcp]~[dex]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[golden]~[catalogue]',
+       args: ['[pg][mcp]~[dex]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[golden]~[catalogue]~[integration]',
               '--allow-running-no-tests', '--durations=yes'],
        suite: ['server', 'server-pg'], timeout: 700, priority: 250)
   # server pg unit tests shard K — carved from shard C 2026-08-28 (Windows CI
@@ -3773,8 +3776,8 @@ if build_server
   # re-verified against what actually shipped; the real binary has always
   # partitioned 640 = 320 + 320 for the filters below.)
   test('server pg unit tests shard K', server_test_exe,
-       args: ['[pg][policy_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][instruction_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][ca_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][device_token]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][tag_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][bundle]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][pki]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][offload_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][webhook_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][baseline_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]', '--durations=yes'],
-       suite: ['server', 'server-pg'], timeout: 700, priority: 160)
+       args: ['[pg][mcp][integration]~[dex]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[golden]~[catalogue],[pg][policy_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][instruction_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][ca_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][device_token]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][tag_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][bundle]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][pki]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][offload_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][webhook_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][baseline_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]', '--durations=yes'],
+       suite: ['server', 'server-pg'], timeout: 700, priority: 215)
   # server pg unit tests shard L — carved from shard C 2026-08-30 (ADR-0065
   # instruction-cluster migration, PR 5): seven tags newly heavy after
   # ExecutionTracker/ApprovalManager/ScheduleEngine moved to Postgres and
@@ -6647,7 +6650,7 @@ test('access reviews production wiring lexical gate',
   _python3_test,
   args: [files('test_access_reviews_wiring_lexical.py')],
   suite: 'docs',
-  timeout: 30,
+  timeout: 120, # 29 s alone on a 16-thread Rocky 9 host (2026-12-25)
 )
 
 # #5678: static lexical gate pinning that BOTH disconnect paths (direct Subscribe in
@@ -7708,4 +7711,124 @@ if get_option('build_contract_tests')
       args: [_contract_adapter, 'case', '--id', 'pg.retention.cutoff-boundary', '--binary', server_test_exe],
       depends: [server_test_exe], suite: 'contracts', timeout: 120)
   endif
+endif
+
+# ── Script tests that only a workflow step, or nothing, used to run ───────────
+test('gateway test artifacts', _python3_test,
+  args: [files('test_gateway_test_artifacts.py')], suite: 'docs', timeout: 30)
+test('run hidden catch2', _python3_test,
+  args: [files('test_run_hidden_catch2.py')], suite: 'docs', timeout: 30)
+_script_tests = {
+  'api token count': files('test_api_token_count.py'),
+  'ha two replica probe contract': files('test_ha_two_replica_probe_contract.py'),
+  'runner health check': files('../scripts/ci/test_runner_health_check.py'),
+}
+if host_machine.system() != 'windows'
+  # They check the server's objects and sources, and compare paths with forward slashes.
+  _script_tests += {
+    'core presentation link selftest': files('test_core_presentation_link_selftest.py'),
+    'seam closure selftest': files('test_seam_closure_selftest.py'),
+  }
+endif
+if host_machine.system() == 'linux'
+  # Its fixture is a file name that is not UTF-8, which APFS refuses.
+  _script_tests += {'governance ledger check selftest': files('test_governance_ledger_check_selftest.py')}
+endif
+foreach _name, _file : _script_tests
+  test(_name, _python3_test, args: [_file], suite: 'docs', timeout: 120)
+endforeach
+if _bash_test.found() and host_machine.system() != 'windows'
+  _shell_tests = ['check_compose_versions', 'cla_environment', 'detect_code_change',
+                  'fork_dynamic_review_validate', 'ghcr_auth', 'release_guard',
+                  'review_driver_substitution', 'trusted_fork_purge',
+                  'trusted_fork_validate_approval', 'trusted_inputs_validate']
+  if host_machine.system() == 'linux'
+    # GNU timeout, bash 4 on the system PATH, date %N, or ELF binutils.
+    _shell_tests += ['check_elf_floor', 'codegate_push', 'linux_concurrent_step',
+                     'release_legs_issue', 'release_tag_sha', 'vcpkg_baseline_bump']
+  endif
+  foreach _name : _shell_tests
+    test('shell ' + _name.replace('_', ' '), _bash_test,
+      args: [files('shell/test_' + _name + '.sh')], suite: 'docs', timeout: 240)
+  endforeach
+endif
+
+# The six contract scripts that drive the real yuzu-server against Postgres. Without a
+# test DSN they are skipped (77), not passed: each prints SKIP but exits 0 by itself.
+if _bash_test.found() and meson.can_run_host_binaries() and build_server
+  foreach _name : ['enrollment_import_relative_config', 'first_admin_bootstrap_refusal',
+                   'gateway_peer_boot_refusal', 'generate_tokens', 'metrics_preauth_live',
+                   'mfa_reset']
+    test('live ' + _name.replace('_', ' '), _bash_test,
+      args: ['-c', '[ -n "${YUZU_TEST_POSTGRES_DSN:-}" ] || { echo "SKIP: YUZU_TEST_POSTGRES_DSN unset"; exit 77; }; exec bash "$0"',
+             files('shell/test_' + _name + '.sh')],
+      env: ['YUZU_SERVER_BIN=' + yuzu_server_exe.full_path()],
+      depends: [yuzu_server_exe], suite: 'server-live', timeout: 300)
+  endforeach
+endif
+
+# ── Hidden Catch2 cases ───────────────────────────────────────────────────────
+# Hidden Catch2 cases that need no more than a real host. They are hidden for their time or because they
+# start a real tool, so no shard selects them and each family is its own entry. Still not entries: the
+# `*-child` and `*_helper` cases, which their parent case starts by name.
+_hidden_agent_tests = {
+  'outbox drain stress': ['[drain][.stress]', 180],
+  'outbox drain chaos': ['[drain][.chaos]', 120],
+  'fs walk big directory': ['[.fs_walk_bigdir]', 180],
+}
+if host_machine.system() != 'windows'
+  _hidden_agent_tests += {'live tools': ['[.live_tools]', 180]}
+else
+  test('echo process version live capture', echo_test_exe,
+    args: ['[procperf][live]', '--durations=yes'], suite: 'echo', timeout: 60)
+endif
+foreach _name, _spec : _hidden_agent_tests
+  test('agent ' + _name, _python3_test,
+    args: [files('run_hidden_catch2.py'), '-', agent_test_exe, _spec[0], '--durations=yes'],
+    suite: 'agent', timeout: _spec[1], depends: agent_shard_deps,
+    env: {'MESON_BUILD_ROOT': meson.project_build_root()})
+endforeach
+
+# Hidden cases that run only when the named variable is set: they need a file or volume of the host, are
+# quarantined, or (firewall) change the machine's own firewall. Unset is a skip (77), never a pass.
+_optin_agent_tests = {
+  'firewall quarantine live': ['YUZU_FIREWALL_QUARANTINE_LIVE', '[firewall_quarantine_live]', 1800],
+}
+if host_machine.system() == 'darwin'
+  _optin_agent_tests += {'keychain probe': ['YUZU_KEYCHAIN_PROBE_PATH', '[keychain-probe]', 60]}
+elif host_machine.system() == 'windows'
+  _optin_agent_tests += {
+    'cloud placeholder read': ['YUZU_TEST_CLOUD_PLACEHOLDER', '[.fs_read_placeholder]', 60],
+    'file tag attribute volume': ['YUZU_TEST_FILE_EA_DIR', '[win_file_ea_volume]', 60],
+    'file guard rename quarantined (#4086)': ['YUZU_RUN_FLAKY_4086', '[flaky-4086]', 120],
+  }
+endif
+foreach _name, _spec : _optin_agent_tests
+  test('agent ' + _name, _python3_test,
+    args: [files('run_hidden_catch2.py'), _spec[0], agent_test_exe, _spec[1], '--durations=yes'],
+    suite: 'agent', timeout: _spec[2], depends: agent_shard_deps,
+    is_parallel: _name != 'firewall quarantine live',
+    env: {'MESON_BUILD_ROOT': meson.project_build_root()})
+endforeach
+
+# Measurements, not gates: their figures depend on the machine, so they run only under
+# `meson test --benchmark`.
+if host_machine.system() == 'windows'
+  benchmark('file tag attribute rate', agent_test_exe, args: ['[win_file_ea_measure]'],
+    suite: 'agent', timeout: 600)
+  benchmark('file hash rate', agent_test_exe, args: ['[win_file_hash_measure]'],
+    suite: 'agent', timeout: 3600)
+endif
+
+# Hidden server cases (see the agent ones above). The fault cases run once per row, the first pass their file
+# header asks for; raise YUZU_TEST_OUTBOUND_PARTB_N by hand for the full one. One malloc arena, because they
+# bound VmSize growth and a second glibc arena reserves 64 MiB whenever two threads contend.
+if build_server
+  test('outbound transport faults', server_test_exe,
+    args: ['[outbound_transport_partb]', '--durations=yes'],
+    suite: ['server', 'server-live'], timeout: 180,
+    env: {'YUZU_TEST_OUTBOUND_PARTB_N': '1', 'MALLOC_ARENA_MAX': '1'})
+  benchmark('mfa arm refusal timing', _python3_test,
+    args: [files('run_hidden_catch2.py'), 'YUZU_TEST_POSTGRES_DSN', server_test_exe, '[mfa-arm-timing-measure]'],
+    depends: [server_test_exe], suite: 'server', timeout: 120)
 endif

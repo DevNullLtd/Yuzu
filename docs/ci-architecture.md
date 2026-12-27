@@ -5551,11 +5551,19 @@ direct-child change of the node every chain shares (the exception is the first c
 notes on shard F above record that sibling writers under `HKCU\Software` have broken exact-count checks, so this is not
 a new class of exposure, but the entry has not been run concurrently with the other shards.
 
-Two shared-walker cases are hidden from every shard and run by hand on a Windows host (#10389). No scheduled job runs
-them, because the first needs an NTFS volume and a fixed entry count, and the second needs a cloud sync root that
-a CI runner does not have.
+The other hidden `[.]` cases have entries at the end of `tests/meson.build`. Suite `agent`, so every CI leg that
+selects it runs them: `agent outbox drain stress`, `agent outbox drain chaos`, `agent fs walk big directory`, `agent live
+tools` (Linux and macOS). `echo process version live capture` (Windows) is in suite `echo`.
+Opt-in, reported as SKIP until the named variable is set: `agent firewall quarantine live`
+(`YUZU_FIREWALL_QUARANTINE_LIVE`; it changes the host's firewall), `agent keychain probe`, `agent cloud placeholder
+read`, `agent file tag attribute volume` and the quarantined `#4086` case. The outbound fault cases (`outbound transport
+faults`) and the two real-server Common Test suites (`gateway real server ct`) are in suite `server-live`, which no CI
+step selects. Pure measurements are Meson benchmarks: `meson test --benchmark`. The `*-child` and `*_helper` cases have
+no entry on purpose: their parent case starts them.
 
-- `yuzu_agent_tests.exe "[.fs_walk_bigdir]"` creates a directory of `YUZU_TEST_BIGDIR_ENTRIES` empty files (default
+Two of the shared-walker cases (#10389) on a Windows host:
+
+- `yuzu_agent_tests.exe "[.fs_walk_bigdir]"` (entry `agent fs walk big directory`) creates a directory of `YUZU_TEST_BIGDIR_ENTRIES` empty files (default
   50001) on the volume that holds the temporary directory and walks it completely across slices. On a volume without
   stable listing ids the case skips itself. Measured, with scope: one Windows host, NTFS system volume, debug build of
   `933e020ee2` (not a CI runner), the default entry count: 1 case, 15 assertions, passed, 14 s wall.
