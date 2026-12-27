@@ -289,7 +289,7 @@ TEST_CASE("mcp step-up policy: the pending rows are the baseline plus the post-b
     CHECK(pending_rows() == 57);
     CHECK(baseline_pending_rows() + second_list_pending_rows() == pending_rows());
     CHECK(second_list_pending_rows() == kMcpPendingBecauseRestTwinRequired.size());
-    // The MCP table shape: 96 rows, 40 exempt, 56 pending (#6087 added the two DEX score policy
+    // The MCP table shape: 98 rows, 41 exempt, 57 pending (#6087 added the two DEX score policy
     // write twins, both exempt kOperationalData; #2146 batch B added the two
     // execution twins, both exempt: cancel_execution kCancelsRecord, record_execution_rerun
     // kCreatesRerunRecord; and execute_instruction_definition and execute_workflow, both exempt

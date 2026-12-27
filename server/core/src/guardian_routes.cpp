@@ -44,6 +44,7 @@
 #include <cstdint>
 #include <exception>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1625,25 +1626,31 @@ FormVersionToken parse_form_version_token(const httplib::Request& req) {
 // is resolved to its rule_id through the Guard store. An unknown name (free-typed, not from the
 // datalist) is reported rather than silently dropped. With no open Guard store no name can be
 // resolved, so a create that posted any name is refused, and so is every update (`replaces`): an
-// update stores the resolved list as the Baseline's members, and the edit form shows no member
-// chips without the store, so an empty list there would erase every member.
+// update stores the resolved list as the Baseline's members, and without the store the edit form
+// can show its member chips only as raw rule ids, which no name lookup can resolve, so the posted
+// list cannot stand for the members. A Guard list that cannot be read from an open store is
+// refused the same way: reading it as empty would report every posted name as unknown.
 std::expected<std::vector<std::string>, std::string>
 resolve_posted_guard_names(const httplib::Request& req, GuaranteedStateStore* store, bool replaces) {
     std::vector<std::string> member_ids;
-    if (!store || !store->is_open()) {
-        const size_t posted = req.get_param_value_count("guards");
+    const size_t n = req.get_param_value_count("guards");
+    std::optional<std::vector<GuaranteedStateRuleRow>> rules;
+    if (store && store->is_open()) {
+        if (auto read = store->list_rules())
+            rules = std::move(*read);
+    }
+    if (!rules) {
         bool any_name = false;
-        for (size_t i = 0; i < posted && !any_name; ++i)
+        for (size_t i = 0; i < n && !any_name; ++i)
             any_name = !req.get_param_value("guards", i).empty();
         if (replaces || any_name)
             return std::unexpected(std::string("Guard store unavailable. Try again later."));
         return member_ids;
     }
     std::unordered_map<std::string, std::string> name_to_id;
-    for (const auto& r : store->list_rules().value_or(std::vector<GuaranteedStateRuleRow>{}))
+    for (const auto& r : *rules)
         name_to_id.emplace(r.name, r.rule_id);
     std::string unknown;
-    const size_t n = req.get_param_value_count("guards");
     for (size_t i = 0; i < n; ++i) {
         const std::string gname = req.get_param_value("guards", i);
         if (gname.empty())

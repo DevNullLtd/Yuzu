@@ -893,8 +893,9 @@ TEST_CASE("update_baseline_from_form without Read refuses before the form can be
 
 TEST_CASE("update_baseline_from_form with no Guard store refuses and keeps the members",
           "[pg][guardian_routes][baseline][update]") {
-    // With no open Guard store no posted name can be resolved, and the edit form shows no member
-    // chips, so an empty resolved list would replace every stored member with nothing.
+    // With no open Guard store no posted name can be resolved, and the edit form can show its member
+    // chips only as raw rule ids, so an empty resolved list would replace every stored member with
+    // nothing.
     Harness h{/*with_metrics=*/true, /*with_push=*/true, /*with_baseline_store=*/true,
               /*with_guard_store=*/false};
     h.seed_guard("g1", "GuardOne");
@@ -907,7 +908,8 @@ TEST_CASE("update_baseline_from_form with no Guard store refuses and keeps the m
                                    std::to_string(before->updated_at),
                                "", "application/x-www-form-urlencoded");
     REQUIRE(res != nullptr);
-    CHECK(res->body.find("Guard store unavailable") != std::string::npos);
+    CHECK(res->status == 200); // htmx inline-banner convention
+    CHECK(res->body.find("Guard store unavailable. Try again later.") != std::string::npos);
     auto bl = h.baselines->get_baseline("bl1");
     REQUIRE(bl.has_value());
     CHECK(bl->name == "BL1");
@@ -917,8 +919,21 @@ TEST_CASE("update_baseline_from_form with no Guard store refuses and keeps the m
     auto created = h.sink.dispatch("POST", std::string(kBaselinesPath) + "?name=BL2&guards=GuardOne",
                                    "", "application/x-www-form-urlencoded");
     REQUIRE(created != nullptr);
-    CHECK(created->body.find("Guard store unavailable") != std::string::npos);
+    CHECK(created->status == 200);
+    CHECK(created->body.find("Guard store unavailable. Try again later.") != std::string::npos);
     CHECK(h.baselines->list_baselines().size() == 1);
+
+    // A create that names no Guard, or only a blank one, needs no name lookup and succeeds with no
+    // members.
+    auto none = h.sink.dispatch("POST", std::string(kBaselinesPath) + "?name=BL3", "",
+                                "application/x-www-form-urlencoded");
+    REQUIRE(none != nullptr);
+    CHECK(none->body.find("Guard store unavailable") == std::string::npos);
+    auto blank = h.sink.dispatch("POST", std::string(kBaselinesPath) + "?name=BL4&guards=", "",
+                                 "application/x-www-form-urlencoded");
+    REQUIRE(blank != nullptr);
+    CHECK(blank->body.find("Guard store unavailable") == std::string::npos);
+    CHECK(h.baselines->list_baselines().size() == 3);
 }
 
 TEST_CASE("create_baseline_from_form rejects an unknown member Guard name",
