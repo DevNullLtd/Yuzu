@@ -18028,7 +18028,10 @@ TEST_CASE("#10874: a disarm re-refused at launch loses its place in the release 
     REQUIRE(yuzu::test::spin_until(
         [&] { return rig.rt->io_executor_stats_for_test().counters[0].launch_failures == 1; },
         std::chrono::seconds(10)));
-    CHECK(rig.rt->redrive_retained_disarms() == 2); // both are refused at launch
+    // q4 is back to Queued a moment after that count; once it is, the sweep takes both and
+    // both are refused at launch.
+    REQUIRE(yuzu::test::spin_until([&] { return rig.rt->redrive_retained_disarms() == 2; },
+                                   std::chrono::seconds(10)));
     rig.rt->set_io_executor_fail_launch_for_test(false);
     CHECK(rig.rt->retained_disarm_waiter_depth_for_test() == 0);
     REQUIRE(release_one_and_settle(rig, 4, 2));
