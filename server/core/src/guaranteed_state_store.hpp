@@ -206,7 +206,29 @@ struct EventInsertResult {
                                         ///< database's internal commit instant: it is a
                                         ///< benchmark-diagnostic field on this in-memory result
                                         ///< only (#4606 criterion-10 T_server). Never persisted.
+    /// True only on `Error`, and only when the failure is PERMANENT for this report: sending the
+    /// same bytes again can never succeed, so a caller that would otherwise ask for a re-send
+    /// must not. Set at exactly two sites, the embedded-NUL early return and an INSERT that failed
+    /// with a SQLSTATE `is_permanent_insert_sqlstate` accepts; every other `Error` (pool wait,
+    /// BEGIN, SAVEPOINT, COMMIT, an aborted transaction, no SQLSTATE) is retryable and leaves this
+    /// false. LAST in the struct so the shorter aggregate initialisers (`{outcome, error}`,
+    /// `{outcome, error, committed_wall_ns}`) stay valid. A permanent failure does NOT count on
+    /// `events_ingest_errors_` (a device can cause it, so it must not drive the ingest-error alert).
+    bool permanent{false};
 };
+
+/// Whether an INSERT of one event that failed with this SQLSTATE can never succeed on a re-send of
+/// the same report: SQLSTATE class 22 (data exception: invalid encoding, malformed text, value out
+/// of range) and exactly `54000` (program limit exceeded: an index entry too large for its btree
+/// page, which the unbounded, device-authored `event_id`, `rule_id` and `severity` columns can
+/// reach). Everything else is RETRYABLE: other 54xxx (`54001` statement too complex, `54011` too
+/// many columns, `54023` too many arguments) are not caused by one report's bytes, and so are
+/// `23505` (handled as a redelivery or a sequence collision), `40001`/`40P01` (serialisation and
+/// deadlock), `53xxx` (resources), `57xxx` (shutdown, cancel), `08xxx` (connection), `25P02` (an
+/// aborted transaction), `XX000` and class 42 (a server or schema fault). An empty, short, long or
+/// non-alphanumeric string (libpq gave no SQLSTATE: a client-made error) is retryable too: an
+/// unknown cause must never read as permanent. Pure; the one place this rule is written.
+[[nodiscard]] bool is_permanent_insert_sqlstate(std::string_view sqlstate) noexcept;
 
 // GuaranteedStateReadError (the type-distinguishable single-object read
 // error surface for `get_rule`) was relocated to "guardian_types.hpp" too —
