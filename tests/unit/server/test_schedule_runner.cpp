@@ -2698,6 +2698,115 @@ TEST_CASE("ScheduleRunner: an approved ticket whose reviewer is now the submitte
     CHECK(h.approvals.get(p2)->consumed_at != 0);
 }
 
+TEST_CASE("ScheduleRunner: a ticket already queued for this occurrence is settled as ran, never "
+          "recorded as refused",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+
+    h.block_retire();
+    h.runner.tick(); // enqueued, the retire fails: held
+    CHECK(h.outbox_rows.size() == 1);
+    CHECK(h.approvals.get(p1)->consumed_at == 0);
+    h.unblock_retire();
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+
+    h.runner.tick();
+    CHECK(h.outbox_rows.size() == 1); // still exactly one run
+    const auto settled = h.approvals.get(p1);
+    REQUIRE(settled.has_value());
+    CHECK(settled->consumed_at != 0);
+    CHECK_FALSE(settled->consumed_by.starts_with("schedule:person-mapping-refused:"));
+    CHECK(h.get(id).execution_count == 1);
+    CHECK(denied_details(runner_audit).empty());
+    CHECK(h.approvals.query({.status = "pending"}).empty());
+}
+
+TEST_CASE("ScheduleRunner: a failed retire of a refused ticket holds the occurrence and writes "
+          "nothing until it succeeds",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+
+    h.block_retire();
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.get(id).next_execution_at == 1); // held, not advanced
+    CHECK(h.approvals.get(p1)->consumed_at == 0);
+    CHECK(h.approvals.query({.status = "pending"}).empty()); // no fresh ask yet
+    CHECK(denied_details(runner_audit).empty());
+
+    h.unblock_retire();
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.approvals.get(p1)->consumed_at != 0);
+    CHECK(h.only_pending() != p1);
+    CHECK(denied_details(runner_audit).size() == 1);
+}
+
+TEST_CASE("ScheduleRunner: a refused ticket is audited even when a pending ask already holds the "
+          "occurrence",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    const auto first = h.approvals.get(p1);
+    REQUIRE(first.has_value());
+    // A second ask for the same schedule, still pending: step 2 returns before step 4.
+    const auto p2 = h.approvals.submit(first->definition_id, first->submitted_by,
+                                       first->scope_expression, id, ApprovalOrigin::kSchedule,
+                                       first->target_plugin, first->target_action);
+    REQUIRE(p2.has_value());
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.approvals.get(p1)->consumed_at != 0);
+    const auto denied = denied_details(runner_audit);
+    REQUIRE(denied.size() == 1);
+    CHECK(denied[0] == "approval_person_mapping_refused approval_id=" + p1 +
+                           " schedule_id=" + id + " reason=same_person");
+    h.runner.tick(); // retired: never audited again
+    CHECK(denied_details(runner_audit).size() == 1);
+}
+
 TEST_CASE("ScheduleRunner: an approved ticket whose submitter can never be resolved to a person "
           "does not fire",
           "[schedule][runner][approval][pg][account_person]") {

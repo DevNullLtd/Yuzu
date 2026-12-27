@@ -212,9 +212,10 @@ private:
                             const std::string& action, const std::string& approval_id);
 
     // #6096: settle (retire) the tickets observed this tick after an occurrence is queued or
-    // skipped. false = hold the occurrence (store error or exception).
-    // `key` is the occurrence key stored as `consumed_by` ("ledger-spent:<key>" marks tickets
-    // the outbox ledger showed were used by an earlier occurrence).
+    // skipped, or one ticket the person check refused. false = hold the occurrence (store error
+    // or exception). `key` is the occurrence key stored as `consumed_by` ("ledger-spent:<key>"
+    // marks tickets the outbox ledger showed were used by an earlier occurrence,
+    // "person-mapping-refused:<key>" a ticket retired without a run).
     bool settle_tickets(const InstructionSchedule& s, const std::vector<std::string>& observed,
                         const std::string& decided_by, const std::string& key);
     std::expected<std::vector<std::string>, std::string>

@@ -37,7 +37,7 @@ std::string occurrence_key(const InstructionSchedule& s) {
 // The audit row's timestamp is the ONE process-clock read in this file. No approval
 // decision depends on a clock any more (#6096): a ticket is eligible while its
 // `consumed_at` is 0 and is retired by a guarded database transition after it settles an
-// occurrence (ApprovalManager::retire_schedule_tickets).
+// occurrence, or when the person check refuses it (ApprovalManager::retire_schedule_tickets).
 int64_t now_epoch() {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
@@ -345,8 +345,6 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
     // is not new information (step 2 below already suppresses the
     // resubmission that would otherwise duplicate-ask).
     std::string mismatch_audit_detail;
-    // Same one-shot shape for a ticket the redemption integrity check refused.
-    std::string refused_audit_detail;
 
     // The approved tickets of THIS schedule this tick OBSERVED unsettled, whatever happens to
     // them below (matched, mismatch-skipped, expired-unswept, outbox-spent). The retire is
@@ -438,52 +436,62 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
             }
             continue;
         }
-        // The integrity check consume_ticket makes (four-eyes P3): the person mapping can have
-        // changed since the approval, so the reviewer may no longer be a second person. A check
-        // that decided nothing HOLDS the occurrence, like an unreadable liveness.
-        const auto verdict = d_.approval_manager->schedule_redemption_check(a);
-        if (!verdict) {
-            // A mapping outage holds every waiting schedule on every tick: one warn per ticket per
-            // minute, the rest at debug.
-            static RefusalLogThrottle hold_throttle;
-            if (hold_throttle.should_warn(a.id))
-                spdlog::warn("schedule_runner: schedule '{}' (id={}) approval {} integrity could "
-                             "not be checked ({}); holding the occurrence",
-                             s.name, s.id, a.id, verdict.error().message);
-            else
-                spdlog::debug("schedule_runner: schedule '{}' (id={}) approval {} still held",
-                              s.name, s.id, a.id);
-            return false;
-        }
-        if (verdict->refusal) {
-            const bool undecidable = *verdict->refusal == RedemptionRefusal::kUndecidable;
-            const std::string reason =
-                undecidable ? "undecidable"
-                : *verdict->refusal == RedemptionRefusal::kSamePerson ? "same_person"
-                                                                      : "integrity";
-            // The refused ticket stays approved until the occurrence is decided, so every tick
-            // meets it again while the fresh ask waits: one warn per ticket per minute.
-            static RefusalLogThrottle refused_throttle;
-            if (refused_throttle.should_warn(a.id))
-                spdlog::warn("schedule_runner: schedule '{}' (id={}) approval {} refused ({}: {}); "
-                             "not firing it",
-                             s.name, s.id, a.id, reason, verdict->cause);
-            else
-                spdlog::debug("schedule_runner: schedule '{}' (id={}) approval {} still refused ({})",
-                              s.name, s.id, a.id, reason);
-            // Retired now, never left approved: a later mapping change must not let it fire beside
-            // (or after) the fresh ask raised below. A retire failure holds the occurrence and the
-            // next tick checks and retires again (the retire is idempotent).
-            if (!settle_tickets(s, {a.id}, "person-mapping",
-                                "person-mapping-refused:" + occurrence_key(s)))
+        // A ticket the ledger shows THIS occurrence already queued (an earlier tick enqueued it and
+        // then its retire failed, or the process stopped) was used: it goes on to the idempotent
+        // enqueue and the normal settle below, never re-judged, so it is never recorded as refused.
+        const bool queued_for_this_occurrence = !spent->empty();
+        if (!queued_for_this_occurrence) {
+            // The integrity check consume_ticket makes (four-eyes P3): the person mapping can have
+            // changed since the approval, so the reviewer may no longer be a second person. A check
+            // that decided nothing HOLDS the occurrence, like an unreadable liveness.
+            const auto verdict = d_.approval_manager->schedule_redemption_check(a);
+            if (!verdict) {
+                // A mapping outage holds every waiting schedule on every tick: one warn per
+                // ticket per minute, the rest at debug.
+                static RefusalLogThrottle hold_throttle;
+                if (hold_throttle.should_warn(a.id))
+                    spdlog::warn("schedule_runner: schedule '{}' (id={}) approval {} integrity "
+                                 "could not be checked ({}); holding the occurrence",
+                                 s.name, s.id, a.id, verdict.error().message);
+                else
+                    spdlog::debug("schedule_runner: schedule '{}' (id={}) approval {} still held",
+                                  s.name, s.id, a.id);
                 return false;
-            if (refused_audit_detail.empty()) {
-                refused_audit_detail = "approval_person_mapping_refused approval_id=" + a.id +
-                                       " schedule_id=" + s.id + " reason=" + reason;
-                if (undecidable)
-                    refused_audit_detail += " cause=" + verdict->cause;
             }
-            continue;
+            if (verdict->refusal) {
+                const bool undecidable = *verdict->refusal == RedemptionRefusal::kUndecidable;
+                const std::string reason =
+                    undecidable ? "undecidable"
+                    : *verdict->refusal == RedemptionRefusal::kSamePerson ? "same_person"
+                                                                          : "integrity";
+                // A retire that fails below is retried, and this line repeated, on every tick: one
+                // warn per ticket per minute.
+                static RefusalLogThrottle refused_throttle;
+                if (refused_throttle.should_warn(a.id))
+                    spdlog::warn("schedule_runner: schedule '{}' (id={}) approval {} refused "
+                                 "({}: {}); not firing it",
+                                 s.name, s.id, a.id, reason, verdict->cause);
+                else
+                    spdlog::debug("schedule_runner: schedule '{}' (id={}) approval {} still "
+                                  "refused ({})",
+                                  s.name, s.id, a.id, reason);
+                // Retired now, never left approved: a later mapping change must not let it fire
+                // beside (or after) the fresh ask raised below. A retire failure holds the
+                // occurrence and the next tick checks and retires again (the retire is
+                // idempotent).
+                if (!settle_tickets(s, {a.id}, "person-mapping",
+                                    "person-mapping-refused:" + occurrence_key(s)))
+                    return false;
+                // Audited here, once per retired ticket (a retired ticket is never examined again),
+                // so every later exit of this tick (another ticket fires, a pending ask holds, a
+                // ledger read fails) still leaves the row.
+                std::string detail = "approval_person_mapping_refused approval_id=" + a.id +
+                                     " schedule_id=" + s.id + " reason=" + reason;
+                if (undecidable)
+                    detail += " cause=" + verdict->cause;
+                audit(s, "instruction.schedule_fired", "denied", detail);
+                continue;
+            }
         }
         // WS-3 3.3: enqueue instead of inline dispatch. Propagate the enqueue
         // outcome as the settle signal; a degraded enqueue returns false so the
@@ -573,8 +581,6 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
     //    is genuinely the one requesting fresh review for the mismatch.
     if (!mismatch_audit_detail.empty())
         audit(s, "instruction.schedule_fired", "denied", mismatch_audit_detail);
-    if (!refused_audit_detail.empty())
-        audit(s, "instruction.schedule_fired", "denied", refused_audit_detail);
     auto submitted = d_.approval_manager->submit(s.definition_id, s.created_by, s.scope_expression,
                                                  s.id, ApprovalOrigin::kSchedule, plugin, action);
     if (!submitted) {
