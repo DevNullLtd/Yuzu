@@ -133,7 +133,7 @@ planning document that is not in this repository; the `met` rows describe the tr
   (`four_eyes_state_unknown`); a failed read is retried every 10 s. Migration v6 adds the database
   guard described below. Full rules: `server/core/src/four_eyes_state.hpp`.
 * The gate (rulings R-1, R-2, D1): `requires_second_person` (`command_capability.hpp`) is every
-  Mutating or Destructive row except the three system-reserved ones, 49 operator-reachable rows.
+  Mutating or Destructive row except the three system-reserved ones, 50 operator-reachable rows.
   While enforcing, `classify_and_authorize_dispatch` refuses them for every caller, system callers
   included (checked before the system early return). The one admission is
   `ApprovalProvenance::StoredContainmentReplay`, stamped only by the quarantine reconciler's
@@ -165,7 +165,7 @@ These are written here so a reader of this ADR is not told more than the build d
   row that cannot be read (the error includes the database error), and so does a failed
   acknowledge-disable. The runbook is `docs/user-manual/four-eyes.md`, "Recovery".
 * **The three system-reserved rows are named gaps.** Ruling D1 says "no exceptions: every Mutating
-  or Destructive row needs a second person". The gate refuses 49 operator-reachable rows and exempts
+  or Destructive row needs a second person". The gate refuses 50 operator-reachable rows and exempts
   `__guard__.push_rules`, `asset_tags.sync` and `__sync__.settings`, which only the server sends.
   The plan (section 2) names the three as exempt gaps: the Guardian rule push is protective
   (refusing it would stop enforcement) and its content is closed by M2; the tag and collection-setting

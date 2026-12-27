@@ -61,7 +61,7 @@ spec:
       - name: remote_addr
         type: string
         description: >-
-          The connection's remote IP address. UDP sockets report the literal '*' on macOS and Windows (no fixed peer); Linux instead parses the real value from /proc/net/udp* (normally 0.0.0.0). Values: free text (IPv4 or IPv6 address) or "*".
+          The connection's remote IP address. UDP sockets report the literal '*' on macOS and Windows (no fixed peer); Linux instead parses the real value from /proc/net/udp* (normally 0.0.0.0). A listening TCP row has no peer: it reports the zero address of its family (0.0.0.0 or ::) and port 0. Values: free text (IPv4 or IPv6 address) or "*".
         example: "198.51.100.121"
         platforms: [windows, linux, darwin]
       - name: remote_port
@@ -72,7 +72,7 @@ spec:
       - name: state
         type: string
         description: >-
-          TCP connection state name; always empty for UDP rows (never a fabricated LISTEN). The exact name set differs slightly per OS. Values: ESTABLISHED, SYN_SENT, SYN_RECV, FIN_WAIT1, FIN_WAIT2, TIME_WAIT, CLOSE_WAIT, LAST_ACK, LISTEN, CLOSING, UNKNOWN, CLOSE (Linux only), CLOSED/DELETE_TCB (Windows only), or empty (UDP).
+          TCP connection state name; always empty for UDP rows (never a fabricated LISTEN). The exact name set differs slightly per OS; the Windows names are one table shared with the other agent code that reads Windows TCP state. Values: ESTABLISHED, SYN_SENT, SYN_RECV, FIN_WAIT1, FIN_WAIT2, TIME_WAIT, CLOSE_WAIT, LAST_ACK, LISTEN, CLOSING, UNKNOWN, CLOSE (Linux only), CLOSED/DELETE_TCB (Windows only), or empty (UDP).
         example: "ESTABLISHED"
         platforms: [windows, linux, darwin]
       - name: pid
