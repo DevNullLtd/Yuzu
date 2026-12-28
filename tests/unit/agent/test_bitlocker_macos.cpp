@@ -65,15 +65,11 @@ TEST_CASE("parse_diskutil_apfs_list parses a realistic two-volume transcript",
 
     const auto& data = volumes[0];
     CHECK(data.disk_id == "disk3s1");
-    CHECK(data.name == "Macintosh HD - Data (Case-insensitive)");
-    CHECK(data.mount_point == "/System/Volumes/Data");
     CHECK(data.role == "Data");
     CHECK(data.encrypted_state == "encrypted");
 
     const auto& preboot = volumes[1];
     CHECK(preboot.disk_id == "disk3s6");
-    CHECK(preboot.name == "Preboot");
-    CHECK(preboot.mount_point == "Not Mounted");
     CHECK(preboot.role == "Preboot");
     CHECK(preboot.encrypted_state == "not_encrypted");
 }

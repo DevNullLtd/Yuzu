@@ -34,8 +34,6 @@ namespace yuzu::bitlocker::macos {
 /// One APFS volume's encryption posture, as reported by `diskutil apfs list`.
 struct ApfsVolumeStatus {
     std::string disk_id;         // e.g. "disk3s1"
-    std::string name;            // e.g. "Macintosh HD - Data" (may be empty)
-    std::string mount_point;     // e.g. "/System/Volumes/Data", or "Not Mounted"
     std::string role;            // e.g. "Data", "System", "Preboot" (raw case)
     std::string encrypted_state; // "encrypted" | "not_encrypted" | "unknown"
 };
@@ -164,11 +162,7 @@ inline std::vector<ApfsVolumeStatus> parse_diskutil_apfs_list(const std::string&
         if (!detail::split_key_value(trimmed, key, value))
             continue;
 
-        if (key == "Name") {
-            current.name = value;
-        } else if (key == "Mount Point") {
-            current.mount_point = value;
-        } else if (key.find("Role") != std::string::npos) {
+        if (key.find("Role") != std::string::npos) {
             // "APFS Volume Disk (Role):   disk3s1 (Data)" — pull the role.
             auto role = detail::extract_parenthetical(value);
             if (!role.empty())
