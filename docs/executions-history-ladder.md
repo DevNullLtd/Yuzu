@@ -883,7 +883,8 @@ It covers the three held-open execution streams: `GET /api/v1/events`, the dashb
 as the same principal with the same fleet-read scope. Any difference closes it. The check is the
 existing `require_fleet_read` gate run unchanged, so a future change to what that gate admits changes
 what keeps a stream open; nothing here copies its logic. The owning account of a human API token is
-not checked, because a fresh request with that token is not checked against it either.
+not checked, because a fresh request with that token is not checked against it either. The exception
+is a service-scoped token: the gate requires its creating account to be active.
 
 **One credential per attach.** A request can carry a session cookie and an API token at once, and the
 server takes the first that still works. A stream uses one of them: the session its fleet-read gate
@@ -923,8 +924,8 @@ wire, in the audit row and on the counter. The event name of the final frame fol
 
 | Reason | Cause |
 |---|---|
-| `credential_revoked` | The token is revoked, expired or rebound; the cookie session is signed out, wiped, past its absolute expiry or past its idle window; the account was deactivated or deleted; an engine principal was disabled or deleted. |
-| `authority_changed` | The gate's answer or its scope differs from the one the stream attached with: a grant removed, a group membership change, an agent retagged out of a service scope, JIT elevation lapsed or revoked, RBAC enforcement switched in a way that changes the gate's answer (a caller whose answer stays the same stays connected), or the scope **grew**. Growth closes too, so the reconnect replays under the new scope rather than a stream mixing two. The scope of a confined caller is a set of agent ids, so ordinary fleet activity that changes it (enrolment, removal, retag, a dynamic group refresh) closes the stream the same way. An invariant violation, or a gate answer the watch cannot interpret, also closes as `authority_changed` (`cause=invariant`). |
+| `credential_revoked` | The token is revoked, expired or rebound; the cookie session is signed out, wiped, past its absolute expiry or past its idle window; the account was deactivated or deleted; an engine principal was disabled or deleted. A service-scoped token whose creating account is deactivated or deleted through SCIM or the dashboard has its tokens revoked, so it closes here; if the account is inactive while the token is still live it closes as `authority_changed`. |
+| `authority_changed` | The gate's answer or its scope differs from the one the stream attached with: a service-scoped token's creating account inactive while the token is still live (`cause=forbidden`), a grant removed, a group membership change, an agent retagged out of a service scope, JIT elevation lapsed or revoked, RBAC enforcement switched in a way that changes the gate's answer (a caller whose answer stays the same stays connected), or the scope **grew**. Growth closes too, so the reconnect replays under the new scope rather than a stream mixing two. The scope of a confined caller is a set of agent ids, so ordinary fleet activity that changes it (enrolment, removal, retag, a dynamic group refresh) closes the stream the same way. An invariant violation, or a gate answer the watch cannot interpret, also closes as `authority_changed` (`cause=invariant`). |
 | `auth_unavailable` | A recheck could not be completed for longer than the outage grace: a store could not answer, or the stale RBAC view above. A failed re-read of an idle-looking cookie session counts here, not as a revocation. During the grace the stream keeps its attach-time scope and never widens. Nothing was found wrong with the caller, so the final frame is `stream-renew`. |
 | `lifetime_expired` | The stream reached the maximum lifetime. Nothing about the caller changed, so the final frame is `stream-renew`. |
 
@@ -1096,7 +1097,7 @@ The counter is `yuzu_server_sse_stream_closes_total{surface,reason}`: `surface` 
 `dashboard_exec` or `legacy_events`, and `reason` is the four wire reasons plus `client_disconnect`, which
 exists on the counter only (never on the wire, never audited). It counts each close the server decides,
 before the frame is written, and each client departure that a failed write notices; a departure that is
-not noticed, and a stream ended by server shutdown, are not counted. No alert rule ships for it. The
+not noticed, and a stream ended by server shutdown, are not counted. Only `reason="auth_unavailable"` has an alert, `YuzuSseStreamAuthUnavailable` (any increase within 10 minutes, held for 5); the other reasons have none. The
 design of the row suppression and of the session injection behind it is recorded in
 `docs/security-reviews/sse-stream-revalidation-injection-2026-12.md`.
 

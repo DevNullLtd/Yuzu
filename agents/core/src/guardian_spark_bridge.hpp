@@ -203,6 +203,22 @@ spark_spec_from_rule(const yuzu::guardian::v1::GuaranteedStateRule& rule) {
     }
 }
 
+/// Default drift debounce for a Spark File rule (owner ruling 118, 2026-12-23): the Registry
+/// default (lane cadence + one jitter span = 72s), deliberately NOT derived from the 600s File
+/// lane cadence. It is below the 480s File sweep-gap floor (cadence - jitter span), so, with no
+/// other emit inside the window, every sweep of a persistently drifted File rule reports. Tied
+/// to the Registry constants on purpose so File and Registry stay equal; a test pins File ==
+/// Registry == Service. It does not move the File sweep: that is
+/// ConvergenceScheduler::Config::file_cadence_ms.
+inline constexpr std::uint64_t kGuardianFileDriftDebounceMs =
+    kGuardianRegistryLaneCadenceMs +
+    guardian_jitter_span_ms(kGuardianRegistryLaneCadenceMs, kGuardianLaneJitterPct);
+static_assert(kGuardianFileDriftDebounceMs <
+                  kGuardianFileLaneCadenceMs -
+                      guardian_jitter_span_ms(kGuardianFileLaneCadenceMs, kGuardianLaneJitterPct),
+              "ruling 118: the File drift debounce must stay below the shortest File sweep "
+              "gap, or a persistently drifted File rule stops reporting on every sweep");
+
 /// Build the proto-free RuleAssertion the spark evaluators (guardian_rule_eval.hpp)
 /// compare live state against. Returns an error for: an unrecognized spark type
 /// (see spark_type_from_token); an assertion `type()` that does not match the
@@ -232,19 +248,25 @@ rule_assertion_from_rule(const yuzu::guardian::v1::GuaranteedStateRule& rule) {
     // driven model (no scheduled re-evaluation). Spark's convergence scheduler
     // re-evaluates every armed rule on a fixed per-type cadence, so a 1000ms
     // debounce expires before every single sweep, and a persistently-drifted
-    // rule re-emits drift.detected on every sweep of its lane - jitter-adjusted
-    // worst case ~1800/day on the 60s service/registry lanes, ~180/day on the
-    // 600s file lane (naive no-jitter figures of 1440/144 understate the worst
-    // case; full jitter-floor derivation in docs/spark-legacy-delta-registry.md's
-    // D3 row).
+    // rule re-emits drift.detected on every sweep of its lane.
     // Interim fix (owner decision, pending a possible full M1-shaped
-    // edge+refresh redesign later): default to the rule's own lane
-    // cadence plus the scheduler's own jitter span, so debounce reliably
-    // survives at least one full sweep even at the jitter-shortened extreme -
-    // roughly halves steady-state re-emission frequency. Reuses the SAME
-    // cadence/jitter constants AND the same jitter-span formula the convergence
-    // scheduler itself uses (guardian_jitter_span_ms, spark.hpp), so the two
-    // can't silently drift apart on either axis.
+    // edge+refresh redesign later): Registry and Service default to the rule's
+    // own lane cadence plus the scheduler's own jitter span, so debounce
+    // survives at least one full sweep even at the jitter-shortened extreme.
+    // Reuses the SAME cadence/jitter constants AND the same jitter-span formula
+    // the convergence scheduler itself uses (guardian_jitter_span_ms, spark.hpp),
+    // so the two can't silently drift apart on either axis.
+    // File is the deliberate exception (owner ruling 118, 2026-12-23): it takes the
+    // Registry default (kGuardianFileDriftDebounceMs, 72s), NOT its own 600s lane
+    // cadence plus jitter (720s). That window is below the 480s File sweep-gap floor,
+    // so a persistently drifted File rule that only sweeps read reports on every sweep
+    // (~144/day nominal; idealized band 120-180 from sleep draws of 480-720s, sweep time
+    // not counted; the band is arithmetic from the constants, not measured) instead of
+    // every second one (~72/day). One run of the real Windows File mechanism (200 such
+    // rules, 2 hours) gave 12 reports per rule and a mean sweep gap of 611s (~141/day)
+    // over 11 gaps (docs/spark-legacy-delta-registry.md, Ruling 118). An Event-path emit
+    // within 72s before a sweep folds that sweep. It does not move the sweep.
+    // Pinned in tests/unit/test_guardian_spark_bridge.cpp and test_guardian_rule_eval.cpp.
     const auto& rem = rule.remediation();
     auto get = [&rem](std::string_view k) -> std::string {
         const auto it = rem.params().find(std::string(k));
@@ -260,9 +282,7 @@ rule_assertion_from_rule(const yuzu::guardian::v1::GuaranteedStateRule& rule) {
     std::optional<std::uint64_t> default_debounce_ms;
     switch (*spark_type) {
     case SparkType::File:
-        default_debounce_ms =
-            kGuardianFileLaneCadenceMs + guardian_jitter_span_ms(kGuardianFileLaneCadenceMs,
-                                                                 kGuardianLaneJitterPct);
+        default_debounce_ms = kGuardianFileDriftDebounceMs;
         break;
     case SparkType::Registry:
         default_debounce_ms =
