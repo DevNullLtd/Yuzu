@@ -728,7 +728,9 @@ can still wait for the sweep: the taker is refused for another reason, or the sa
 refill that was to use the slot is parked or does not use it. Other refusals
 (launch failure, key already running, worker threw, a throw while building the
 submission) are left to a same-key event or `redrive_retained_disarms()`. A release serves
-a retained disarm BEFORE a parked arm (a same-class refill arm keeps the slot), and a
+a retained disarm BEFORE a parked arm (a release does not offer the slot to a disarm when a
+same-class refill arm is due it, but a new detach, a retry, the sweep, or a disarm rechecking
+after an earlier release can still be admitted first, and the arm then parks), and a
 release of a compensation permit alone admits only a parked arm. The trade-off is
 deliberate: a standing disarm backlog in a class delays that class's parked arms, which
 keep their deadline, and `arms_expired_behind_retained_disarm` counts only an arm

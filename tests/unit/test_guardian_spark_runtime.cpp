@@ -18209,7 +18209,7 @@ TEST_CASE("#10874: a refusal does not recheck into a slot set aside for a refill
                                  std::chrono::seconds(10)));
 }
 
-TEST_CASE("#10874: retries that settle out of order keep first-refusal order",
+TEST_CASE("#10874: retries that settle out of order keep first-queueing order",
           "[spark][runtime][liveness][10874]") {
     using RT = GuardianSparkRuntime;
     const auto& k = kRedriveFile;
@@ -18250,7 +18250,56 @@ TEST_CASE("#10874: retries that settle out of order keep first-refusal order",
     CHECK(rig.b->disarm_entry_ids()[5] == rig.b->armed_ids()[4]);
 }
 
-TEST_CASE("#10874: a redrive that throws before submitting goes back to the front",
+TEST_CASE("#10874: a retry that settles between two waiters is queued between them",
+          "[spark][runtime][liveness][10874]") {
+    using RT = GuardianSparkRuntime;
+    const auto& k = kRedriveFile;
+    RedriveRig rig{k, 8};
+    rig.fill_quota();
+    rig.rt->detach_rule(RedriveRig::id(4)); // A
+    rig.rt->detach_rule(RedriveRig::id(5)); // B
+    REQUIRE(rig.rt->retained_disarm_waiter_depth_for_test() == 2);
+    const auto retry = [&](int i) {
+        const std::string rid = "again" + std::to_string(i);
+        return rig.rt->attach_rule(RT::NonWaiting{}, rid, k.spec(i), file_exists_rule(rid), true)
+            .has_value();
+    };
+    // Both retries are in flight when a release pops their entries; C is queued then. A
+    // settles first and goes ahead of C, then B has to land between the two.
+    bool older = false, newer = false, ready = false;
+    rig.rt->set_disarm_post_submit_hook_for_test([&] {
+        rig.rt->set_disarm_post_submit_hook_for_test([&] {
+            rig.b->release_disarms(1);
+            ready = yuzu::test::spin_until(
+                [&] { return rig.rt->retained_disarm_waiter_depth_for_test() == 0; },
+                std::chrono::seconds(10));
+            rig.rt->detach_rule(RedriveRig::id(6)); // takes the freed slot
+            ready =
+                ready && yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == 5; },
+                                                std::chrono::seconds(10));
+            rig.rt->detach_rule(RedriveRig::id(7)); // C
+            ready = ready && rig.rt->retained_disarm_waiter_depth_for_test() == 1;
+        });
+        older = retry(4);
+    });
+    newer = retry(5);
+    REQUIRE(older);
+    REQUIRE(newer);
+    REQUIRE(ready);
+    REQUIRE(rig.rt->retained_disarm_waiter_depth_for_test() == 3);
+    for (int taken = 6; taken <= 8; ++taken) {
+        rig.b->release_disarms(1);
+        REQUIRE(yuzu::test::spin_until([&] { return rig.b->disarm_entries.load() == taken; },
+                                       std::chrono::seconds(10)));
+    }
+    const auto entered = rig.b->disarm_entry_ids();
+    const auto armed = rig.b->armed_ids();
+    CHECK(entered[5] == armed[4]);
+    CHECK(entered[6] == armed[5]);
+    CHECK(entered[7] == armed[7]);
+}
+
+TEST_CASE("#10874: a redrive that throws before submitting keeps its place",
           "[spark][runtime][liveness][10874]") {
     RedriveRig rig{kRedriveFile, 6};
     rig.fill_quota();

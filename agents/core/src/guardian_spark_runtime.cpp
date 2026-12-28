@@ -680,7 +680,7 @@ void GuardianSparkRuntime::enqueue_retained_disarm_locked(
         claim->redrive_seq = ++last_redrive_seq_;
     try {
         fault_here_for_test(11); // test seam: the deque push failing
-        // Ordered by first refusal, whatever order the retries settle in. The usual new
+        // Ordered by first queueing, whatever order the retries settle in. The usual new
         // claim is the newest, so the back is checked before searching.
         const auto newer = [&](const std::weak_ptr<KeyClaim>& w) {
             const auto c = w.lock();
