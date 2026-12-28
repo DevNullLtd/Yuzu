@@ -755,6 +755,32 @@ TEST_CASE("the listed read at the kept-mount cap: 16,384 network mounts are whol
     CHECK(mixed.mounts == std::vector<std::string>{"/mnt/n0"});
 }
 
+TEST_CASE("the kept-mount bound counts covered points: 16,384 covered shares are read, 16,385 are a failed read",
+          "[mount_table_read][network_mounts]") {
+    // each share is covered by a local mount the network-only keep rule refuses: nothing is kept but its point
+    const auto covered = [](std::size_t count) {
+        std::string text;
+        for (std::size_t i = 0; i < count; ++i) {
+            text += yuzu::test::network_mount_lines(1, i);
+            text += "22 1 8:1 / /mnt/n" + std::to_string(i) + " rw - ext4 /dev/sda1 rw\n";
+        }
+        return text;
+    };
+    const auto at = read_mount_entries_stream(serve(covered(kMaxKeptMounts), 65536), keeps_network_mount);
+    REQUIRE(at.has_value());
+    CHECK(at->entries.size() == 0);
+    CHECK(at->covered_network.size() == kMaxKeptMounts);
+    CHECK_FALSE(read_mount_entries_stream(serve(covered(kMaxKeptMounts + 1), 65536), keeps_network_mount).has_value());
+
+    // a point that is both kept and covered counts twice: one fills a bound of two
+    const std::string twice = kNfs + "22 1 8:1 / /mnt/nfs rw - ext4 /dev/sda1 rw\n";
+    const auto one = read_mount_entries_stream(serve(twice, 4096), {}, kMaxMountTable, 2);
+    REQUIRE(one.has_value());
+    CHECK(one->entries.size() == 1);
+    CHECK(one->covered_network == std::set<std::string>{"/mnt/nfs"});
+    CHECK_FALSE(read_mount_entries_stream(serve(twice + kLocal, 4096), {}, kMaxMountTable, 2).has_value());
+}
+
 TEST_CASE("both stream readers: a row that holds a NUL or a carriage return refuses the table",
           "[mount_table_read][strict]") {
     using namespace std::string_literals;

@@ -46,9 +46,10 @@ inline constexpr std::size_t kMaxMountTable = 256u * 1024 * 1024;
 /// Test seam: one read(2) of the mount table. Bytes read, 0 at end of table, or -1 with errno set.
 using ReadChunk = std::function<ssize_t(char* buf, std::size_t len)>;
 
-/// The most distinct mount points one mount-table read keeps: the entries `keep` accepts (the last entry of a mount
-/// point replacing an earlier one: an overmount shadows what it covers) and the covered points kept beside them
-/// (MountTable::covered_network). A table with more is a failed read, never a truncated one.
+/// The most one mount-table read keeps: the entries `keep` accepts, one per mount point (the last entry of a mount
+/// point replacing an earlier one: an overmount shadows what it covers), PLUS the covered points kept beside them
+/// (MountTable::covered_network). A point that is both kept and covered counts twice, and a read that keeps only
+/// network mounts counts its covered points too. A table with more is a failed read, never a truncated one.
 inline constexpr std::size_t kMaxKeptMounts = 16'384;
 
 /// The most bytes of overlay options one kept table holds for the overlays other than the root's: the layers an
