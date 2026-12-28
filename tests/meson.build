@@ -447,6 +447,7 @@ agent_test_exe = executable(
     'unit/test_netprobe_destination.cpp',      # #8277: netprobe icmp/tcp destination guard via the real plugin (POSIX-only TU guard)
     'unit/test_outbound_sinks_dispatch.cpp',   # #8277: network_actions.ping / wol.check / discovery.scan_subnet guard via the real plugins (POSIX-only)
     'unit/test_antivirus_parsers.cpp',
+    'unit/test_antivirus_legs.cpp',        # antivirus: POSIX leg decisions over an injected runner, exists and mtime; portable
     'unit/test_firewall_parsers.cpp',
     'unit/test_ioc_parsers.cpp',  # #7710: exact hostname-column match of /etc/hosts (pure)
     'unit/test_disk_actions_local_dispatcher.cpp', # Wave 6 PR6.1-a-1: real disk_actions dylib/.so/.dll

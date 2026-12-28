@@ -1,0 +1,221 @@
+#pragma once
+
+/**
+ * antivirus_legs.hpp -- the antivirus plugin's decisions over an injected boundary.
+ *
+ * Every function answers one action as an `Answer`: the level and token of the leading
+ * `status|<action>|...` row (inventory_status_row.hpp), then the schema rows
+ * (protection_row_schema.hpp) and any detail lines. antivirus_plugin.cpp owns the OS calls (the
+ * bounded runner, stat) and writes the Answer; this header owns what they mean, so the POSIX
+ * legs run in the unit suites over fixture runners and file times (RunFn, the
+ * remote_access_audit_legs.hpp precedent). A leg never runs a vendor binary: a product is
+ * `active` when its process runs, `installed` when only its files exist.
+ *
+ * A runner that did not finish (deadline, cancelled, signaled, spawn_error, line_limit) makes the
+ * answer `constrained`; the worst one is forwarded, once, whatever order the tools failed in.
+ */
+
+#include "antivirus_parsers.hpp"
+
+#include <yuzu/agent/runner_status.hpp>
+#include <yuzu/agent/subprocess_runner.hpp>
+
+#include <inventory_status_row.hpp>
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace yuzu::antivirus {
+
+struct Answer {
+    yuzu::shared::StatusLevel level{yuzu::shared::StatusLevel::supported};
+    std::string token;                                      ///< the constraint, empty when none
+    std::vector<std::string> rows;                          ///< schema rows, then detail lines
+    std::optional<yuzu::agent::RunnerFailureStatus> typed;  ///< reported as is when set
+};
+
+using RunFn = std::function<yuzu::agent::SubprocessResult(const std::vector<std::string>& argv,
+                                                          const yuzu::agent::SubprocessOptions&)>;
+
+/// Every OS read a leg makes. `run` takes the tool's absolute path as argv[0].
+struct Host {
+    RunFn run;
+    std::function<bool(const std::string& path)> exists;
+    std::function<std::optional<std::int64_t>(const std::string& path)> mtime; ///< epoch seconds
+    std::string pgrep;                                                          ///< pgrep's path
+};
+
+inline constexpr std::chrono::seconds kToolDeadline{5};
+
+inline constexpr const char* kXProtectInfoPlist =
+    "/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist";
+inline constexpr const char* kXProtectAppInfoPlist =
+    "/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/Info.plist";
+inline constexpr const char* kMrtAppInfoPlist =
+    "/Library/Apple/System/Library/CoreServices/MRT.app/Contents/Info.plist";
+
+inline constexpr std::string_view kTokenProductsTruncated = "antivirus:products_truncated";
+inline constexpr std::string_view kTokenBundleUnreadable = "xprotect:bundle_unreadable";
+
+namespace detail {
+
+/// deadline > cancelled > signaled > spawn_error > line_limit.
+[[nodiscard]] inline int failure_rank(yuzu::agent::TerminationReason r) noexcept {
+    using R = yuzu::agent::TerminationReason;
+    switch (r) {
+    case R::deadline:
+        return 5;
+    case R::cancelled:
+        return 4;
+    case R::signaled:
+        return 3;
+    case R::spawn_error:
+        return 2;
+    case R::line_limit:
+        return 1;
+    case R::exited:
+        break;
+    }
+    return 0;
+}
+
+/// Runs the host's tools and keeps the worst failure seen.
+class Tools {
+public:
+    explicit Tools(const Host& h) : h_(h) {}
+
+    yuzu::agent::SubprocessResult run(std::vector<std::string> argv) {
+        auto res = h_.run(argv, yuzu::agent::SubprocessOptions{.deadline = kToolDeadline});
+        if (const int rank = failure_rank(res.termination_reason); rank > worst_rank_) {
+            if (const auto f = yuzu::agent::classify_runner_failure(res)) {
+                worst_rank_ = rank;
+                worst_ = *f;
+            }
+        }
+        return res;
+    }
+
+    /// The version token of a bundle's Info.plist, empty when unreadable.
+    std::string plist_version(const char* plist) {
+        const auto res =
+            run({"/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", plist});
+        return std::string(parse_plist_version(res.output));
+    }
+
+    [[nodiscard]] const std::optional<yuzu::agent::RunnerFailureStatus>& worst() const noexcept {
+        return worst_;
+    }
+
+private:
+    const Host& h_;
+    int worst_rank_{0};
+    std::optional<yuzu::agent::RunnerFailureStatus> worst_;
+};
+
+struct Probe {
+    std::string_view name;
+    std::string_view process; ///< pgrep pattern; empty when the product has no process probe
+    bool full_cmdline;        ///< pgrep -f rather than -x
+    std::array<std::string_view, 2> paths; ///< install paths; empty entries are unused
+    std::string_view registry_key; ///< macOS: skipped when the extension registry names this
+};
+
+inline constexpr std::array<Probe, 5> kLinuxProbes = {{
+    {"ClamAV", "clamd", false, {}, {}},
+    {"CrowdStrike Falcon", "falcon-sensor", false, {"/opt/CrowdStrike"}, {}},
+    {"Sophos", "sophos", true, {"/opt/sophos-av", "/opt/sophos-spl/bin/wdctl"}, {}},
+    {"SentinelOne", {}, false, {"/opt/sentinelone/bin/sentinelctl"}, {}},
+    {"ESET", {}, false, {"/opt/eset/efs/sbin/lic"}, {}},
+}};
+
+inline constexpr std::array<Probe, 3> kMacosProbes = {{
+    {"CrowdStrike Falcon", "falcond", false, {"/Applications/Falcon.app"}, "falcon"},
+    {"Sophos", "sophos", true, {"/Library/Sophos Anti-Virus"}, "sophos"},
+    {"SentinelOne", {}, false, {"/Library/Sentinel/sentinelctl"}, "sentinel"},
+}};
+
+inline void probe_vendors(const Host& h, Tools& tools, std::span<const Probe> table,
+                          std::string_view registry_names, std::vector<AvProduct>& found) {
+    for (const auto& p : table) {
+        if (!p.registry_key.empty() && contains_insensitive(registry_names, p.registry_key))
+            continue;
+        if (!p.process.empty()) {
+            const auto res = tools.run({h.pgrep, p.full_cmdline ? "-f" : "-x", std::string(p.process)});
+            if (!res.lines.empty()) {
+                found.push_back({std::string(p.name), "active"});
+                continue;
+            }
+        }
+        for (const auto path : p.paths)
+            if (!path.empty() && h.exists(std::string(path))) {
+                found.push_back({std::string(p.name), "installed"});
+                break;
+            }
+    }
+}
+
+/// The products answer: schema rows from the merged products, then the detail lines.
+[[nodiscard]] inline Answer products_answer(const std::vector<AvProduct>& found, const Tools& tools,
+                                            std::vector<std::string> detail) {
+    Answer a;
+    const auto merged = merge_products(found);
+    for (const auto& p : merged.products)
+        if (const auto row = format_av_product_row(p.name, p.state))
+            a.rows.push_back(*row);
+    for (auto& d : detail)
+        a.rows.push_back(std::move(d));
+    if (tools.worst()) {
+        a.level = yuzu::shared::StatusLevel::constrained;
+        a.token = tools.worst()->provenance;
+        a.typed = tools.worst();
+    } else if (merged.truncated) {
+        a.level = yuzu::shared::StatusLevel::constrained;
+        a.token = std::string(kTokenProductsTruncated);
+    }
+    return a;
+}
+
+} // namespace detail
+
+/// Linux `antivirus.products`: process and install-path probes.
+[[nodiscard]] inline Answer linux_products(const Host& h) {
+    detail::Tools tools(h);
+    std::vector<AvProduct> found;
+    detail::probe_vendors(h, tools, detail::kLinuxProbes, {}, found);
+    return detail::products_answer(found, tools, {});
+}
+
+/// macOS `antivirus.products`: the XProtect bundle, the endpoint-security extension registry,
+/// then process and install-path probes for vendors the registry did not name.
+[[nodiscard]] inline Answer macos_products(const Host& h) {
+    detail::Tools tools(h);
+    std::vector<AvProduct> found;
+    std::vector<std::string> detail_rows;
+
+    const std::string xprotect = tools.plist_version(kXProtectInfoPlist);
+    found.push_back({"XProtect", xprotect.empty() ? "unknown" : "active"});
+    if (!xprotect.empty())
+        detail_rows.push_back("xprotect_version|" + xprotect);
+
+    std::string registry_names;
+    const auto res = tools.run({"/usr/bin/systemextensionsctl", "list"});
+    for (const auto& ext : parse_sysext_list(res.output)) {
+        if (!is_endpoint_security(ext))
+            continue;
+        found.push_back({ext.name, std::string(sysext_av_state(ext))});
+        detail_rows.push_back("edr|" + sanitize_field(ext.bundle_id) + "|" + sanitize_field(ext.version));
+        registry_names += ext.name + '|' + ext.bundle_id + '\n';
+    }
+    detail::probe_vendors(h, tools, detail::kMacosProbes, registry_names, found);
+    return detail::products_answer(found, tools, std::move(detail_rows));
+}
+
+} // namespace yuzu::antivirus

@@ -1,0 +1,269 @@
+/**
+ * test_antivirus_legs.cpp -- the antivirus plugin's POSIX decisions (antivirus_legs.hpp) over an
+ * injected host: process probes, install-path probes, runner failures, file times. Portable: no
+ * disk, no process, no clock. The sysext table is format-faithful and constructed.
+ */
+#include <catch2/catch_test_macros.hpp>
+
+#include "antivirus_legs.hpp"
+#include "sync_source_protection.hpp"
+
+#include <algorithm>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace yuzu::antivirus;
+using yuzu::agent::TerminationReason;
+using yuzu::shared::StatusLevel;
+
+namespace {
+
+constexpr const char* kPgrep = "/usr/bin/pgrep";
+
+struct Rig {
+    std::map<std::string, yuzu::agent::SubprocessResult> answers; // joined argv -> answer
+    std::set<std::string> present;                                // existing paths
+    std::map<std::string, std::int64_t> times;                    // path -> epoch seconds
+    std::vector<std::string> calls;                               // every joined argv, in order
+
+    Host host() {
+        Host h;
+        h.pgrep = kPgrep;
+        h.run = [this](const std::vector<std::string>& argv, const yuzu::agent::SubprocessOptions&) {
+            std::string key;
+            for (const auto& a : argv)
+                key += (key.empty() ? "" : " ") + a;
+            calls.push_back(key);
+            if (const auto it = answers.find(key); it != answers.end())
+                return it->second;
+            return exited("", 1); // pgrep finds nothing; a tool with no scripted answer printed nothing
+        };
+        h.exists = [this](const std::string& p) { return present.count(p) > 0; };
+        h.mtime = [this](const std::string& p) -> std::optional<std::int64_t> {
+            const auto it = times.find(p);
+            if (it == times.end())
+                return std::nullopt;
+            return it->second;
+        };
+        return h;
+    }
+
+    static yuzu::agent::SubprocessResult exited(std::string out, int code = 0) {
+        yuzu::agent::SubprocessResult r;
+        r.tool_ran = true;
+        r.exit_code = code;
+        r.termination_reason = TerminationReason::exited;
+        r.output = out;
+        std::size_t pos = 0;
+        while (pos < out.size()) {
+            auto eol = out.find('\n', pos);
+            if (eol == std::string::npos)
+                eol = out.size();
+            r.lines.push_back(out.substr(pos, eol - pos));
+            pos = eol + 1;
+        }
+        return r;
+    }
+    static yuzu::agent::SubprocessResult ended(TerminationReason why) {
+        yuzu::agent::SubprocessResult r;
+        r.termination_reason = why;
+        return r;
+    }
+    void running(const std::string& argv_tail) { answers[std::string(kPgrep) + " " + argv_tail] = exited("4242\n"); }
+    void runs(const std::string& argv, yuzu::agent::SubprocessResult r) { answers[argv] = std::move(r); }
+};
+
+const char* const kXProtectPlist = kXProtectInfoPlist;
+const std::string kPlistBuddy = "/usr/libexec/PlistBuddy -c Print :CFBundleShortVersionString ";
+
+constexpr const char* kEdrSysextList =
+    "2 extension(s)\n"
+    "--- com.apple.system_extension.endpoint_security\n"
+    "enabled\tactive\tteamID\tbundleID (version)\tname\t[state]\n"
+    "*\t*\tX9E956P446\tcom.crowdstrike.falcon.Agent (7.16.0/507.16.0)\tCrowdStrike Falcon\t"
+    "[activated enabled]\n"
+    "\t\t2107VB2A4L\tcom.sophos.endpoint.scanextension (10.7.8/1)\tSophos Scan Extension\t"
+    "[activated waiting for user]\n";
+
+std::vector<std::string> only_pgrep(const Rig& r) {
+    std::vector<std::string> out;
+    for (const auto& c : r.calls)
+        if (c.starts_with(kPgrep))
+            out.push_back(c);
+    return out;
+}
+
+// What the sync reader makes of an answer, written the way the plugin writes it.
+yuzu::agent::ProtectionSection read_back(const Answer& a, const char* section, const char* action) {
+    std::string text = yuzu::shared::format_status_row(action, a.level, a.token) + "\n";
+    for (const auto& r : a.rows)
+        text += r + "\n";
+    return yuzu::agent::parse_protection_rows(section, action, text);
+}
+
+} // namespace
+
+TEST_CASE("linux products: a running daemon is active, an install path alone is installed",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.running("-x clamd");
+    rig.present.insert("/opt/CrowdStrike");
+    const auto a = linux_products(rig.host());
+    CHECK(a.level == StatusLevel::supported);
+    CHECK_FALSE(a.typed.has_value());
+    REQUIRE(a.rows.size() == 2);
+    CHECK(a.rows[0] == "av_product|ClamAV|active");
+    CHECK(a.rows[1] == "av_product|CrowdStrike Falcon|installed");
+    const auto section = read_back(a, "av_product", "products");
+    CHECK(section.level == "ok");
+    CHECK(section.rows.size() == 2);
+}
+
+TEST_CASE("linux products: nothing found is supported with zero rows", "[antivirus][legs]") {
+    Rig rig;
+    const auto a = linux_products(rig.host());
+    CHECK(a.level == StatusLevel::supported);
+    CHECK(a.rows.empty());
+    CHECK(read_back(a, "av_product", "products").level == "ok");
+}
+
+TEST_CASE("linux products: every install path probe yields installed and runs only pgrep",
+          "[antivirus][legs]") {
+    for (const char* path : {"/opt/CrowdStrike", "/opt/sophos-av", "/opt/sophos-spl/bin/wdctl",
+                             "/opt/sentinelone/bin/sentinelctl", "/opt/eset/efs/sbin/lic"}) {
+        CAPTURE(path);
+        Rig rig;
+        rig.present.insert(path);
+        const auto a = linux_products(rig.host());
+        REQUIRE(a.rows.size() == 1);
+        CHECK(a.rows[0].ends_with("|installed"));
+        CHECK(only_pgrep(rig).size() == rig.calls.size()); // no vendor binary was run
+    }
+}
+
+TEST_CASE("linux products: a running process beats a path for the same product", "[antivirus][legs]") {
+    Rig rig;
+    rig.running("-f sophos");
+    rig.present.insert("/opt/sophos-av");
+    const auto a = linux_products(rig.host());
+    REQUIRE(a.rows.size() == 1);
+    CHECK(a.rows[0] == "av_product|Sophos|active");
+}
+
+TEST_CASE("runner failures: the worst one is forwarded once, whatever order they happen in",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.runs(std::string(kPgrep) + " -x clamd", Rig::ended(TerminationReason::spawn_error));
+    rig.runs(std::string(kPgrep) + " -x falcon-sensor", Rig::ended(TerminationReason::deadline));
+    rig.runs(std::string(kPgrep) + " -f sophos", Rig::ended(TerminationReason::line_limit));
+    const auto a = linux_products(rig.host());
+    CHECK(a.level == StatusLevel::constrained);
+    CHECK(a.token == "subprocess_runner:deadline");
+    REQUIRE(a.typed.has_value());
+    CHECK(a.typed->status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(a.typed->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(std::string(a.typed->provenance) == "subprocess_runner:deadline");
+}
+
+TEST_CASE("runner failures: the rank is deadline, cancelled, signaled, spawn_error, line_limit",
+          "[antivirus][legs]") {
+    const std::vector<std::pair<TerminationReason, std::string>> ranked = {
+        {TerminationReason::deadline, "subprocess_runner:deadline"},
+        {TerminationReason::cancelled, "subprocess_runner:cancelled"},
+        {TerminationReason::signaled, "subprocess_runner:signaled"},
+        {TerminationReason::spawn_error, "subprocess_runner:spawn_error"},
+        {TerminationReason::line_limit, "subprocess_runner:line_limit"}};
+    for (std::size_t hi = 0; hi < ranked.size(); ++hi)
+        for (std::size_t lo = hi + 1; lo < ranked.size(); ++lo) {
+            Rig rig;
+            rig.runs(std::string(kPgrep) + " -x clamd", Rig::ended(ranked[lo].first));
+            rig.runs(std::string(kPgrep) + " -x falcon-sensor", Rig::ended(ranked[hi].first));
+            CHECK(linux_products(rig.host()).token == ranked[hi].second);
+        }
+}
+
+TEST_CASE("runner failures: a failed read still reads back as a status-only section",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.present.insert("/opt/CrowdStrike");
+    rig.runs(std::string(kPgrep) + " -x clamd", Rig::ended(TerminationReason::spawn_error));
+    const auto a = linux_products(rig.host());
+    CHECK(a.typed->status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    const auto section = read_back(a, "av_product", "products");
+    CHECK(section.level == "constrained");
+    CHECK(section.rows.empty());
+}
+
+TEST_CASE("macos products: XProtect version readable is active, unreadable is unknown",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.runs(kPlistBuddy + kXProtectPlist, Rig::exited("5351\n"));
+    auto a = macos_products(rig.host());
+    CHECK(a.rows == std::vector<std::string>{"av_product|XProtect|active", "xprotect_version|5351"});
+
+    Rig bare;
+    a = macos_products(bare.host());
+    CHECK(a.level == StatusLevel::supported);
+    CHECK(a.rows == std::vector<std::string>{"av_product|XProtect|unknown"});
+}
+
+TEST_CASE("macos products: endpoint-security extensions, their detail lines and a path-only vendor",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.runs(kPlistBuddy + kXProtectPlist, Rig::exited("5351\n"));
+    rig.runs("/usr/bin/systemextensionsctl list", Rig::exited(kEdrSysextList));
+    rig.present.insert("/Library/Sentinel/sentinelctl");
+    rig.present.insert("/Applications/Falcon.app"); // already named by the extension registry
+    const auto a = macos_products(rig.host());
+    CHECK(a.level == StatusLevel::supported);
+    CHECK(a.rows == std::vector<std::string>{
+                        "av_product|XProtect|active",
+                        "av_product|CrowdStrike Falcon|active",
+                        "av_product|Sophos Scan Extension|installed",
+                        "av_product|SentinelOne|installed",
+                        "xprotect_version|5351",
+                        "edr|com.crowdstrike.falcon.Agent|7.16.0/507.16.0",
+                        "edr|com.sophos.endpoint.scanextension|10.7.8/1",
+                    });
+    // Falcon and Sophos are named by the registry, so neither is probed again.
+    for (const auto& c : rig.calls) {
+        CHECK(c != std::string(kPgrep) + " -x falcond");
+        CHECK(c != std::string(kPgrep) + " -f sophos");
+    }
+    CHECK(read_back(a, "av_product", "products").level == "ok");
+}
+
+TEST_CASE("macos products: a vendor the registry does not name is probed by process, then path",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.running("-x falcond");
+    rig.present.insert("/Library/Sophos Anti-Virus");
+    const auto a = macos_products(rig.host());
+    CHECK(std::count(a.rows.begin(), a.rows.end(), "av_product|CrowdStrike Falcon|active") == 1);
+    CHECK(std::count(a.rows.begin(), a.rows.end(), "av_product|Sophos|installed") == 1);
+}
+
+TEST_CASE("macos products: a deadline in the registry read is the forwarded failure",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.runs("/usr/bin/systemextensionsctl list", Rig::ended(TerminationReason::deadline));
+    const auto a = macos_products(rig.host());
+    CHECK(a.level == StatusLevel::constrained);
+    CHECK(a.token == "subprocess_runner:deadline");
+}
+
+TEST_CASE("every state a leg can emit is in the schema vocabulary", "[antivirus][legs]") {
+    Rig rig;
+    rig.running("-x clamd");
+    rig.present.insert("/opt/CrowdStrike");
+    rig.runs("/usr/bin/systemextensionsctl list", Rig::exited(kEdrSysextList));
+    rig.runs(kPlistBuddy + kXProtectPlist, Rig::exited("5351\n"));
+    rig.present.insert("/Library/Sentinel/sentinelctl");
+    for (const auto& a : {linux_products(rig.host()), macos_products(rig.host())})
+        for (const auto& row : a.rows)
+            if (row.starts_with("av_product|"))
+                CHECK(yuzu::shared::protection_in(yuzu::shared::kProtectionProductStates,
+                                                  std::string_view(row).substr(row.rfind('|') + 1)));
+}
