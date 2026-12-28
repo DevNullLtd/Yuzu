@@ -337,6 +337,53 @@ TEST_CASE("render_results: a files search row shows its declared columns and a s
     CHECK(contains(contents, "<td title=\"12|alpha\">12|alpha</td>"));
 }
 
+TEST_CASE("/fragments/results: a windows_updates installed row shows one cell per declared column",
+          "[pg][server][dashboard][render_results]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_instr, dashboard_cols_instr_tpl);
+    PgPool instr_pool{{.conninfo = db_instr.dsn(), .size = 2}};
+    InstructionStore is{instr_pool};
+    REQUIRE(is.is_open());
+    InstructionDefinition def;
+    def.name = "List Installed Updates";
+    def.version = "1.0.0";
+    def.plugin = "windows_updates";
+    def.action = "installed";
+    def.type = "question";
+    def.description = "Installed updates and packages.";
+    def.enabled = true;
+    def.result_schema =
+        R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+        R"({"name":"identifier","type":"string"},{"name":"description","type":"string"},)"
+        R"({"name":"install_date","type":"string"},{"name":"source","type":"string"}]})";
+    const auto id = is.create_definition(def);
+    REQUIRE(id.has_value());
+
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore rs{pool};
+    StoredResponse r;
+    r.instruction_id = "cmd-installed";
+    r.received_at_ms = 1000;
+    r.status = 0;
+    r.plugin = "windows_updates";
+    r.agent_id = "agent-1";
+    r.output = "package|bash|5.2-1|2026-09-01T10:22:31Z|dpkg";
+    rs.store(r);
+    r.agent_id = "agent-2";
+    r.output = "package|none|no packages reported";
+    rs.store(r);
+
+    DashboardResultsColumnsTestAccess acc;
+    acc.set_stores(&is, &rs);
+    const std::string body = acc.render("cmd-installed", "windows_updates", *id);
+    for (const char* cell : {"package", "bash", "5.2-1", "2026-09-01T10:22:31Z", "dpkg", "none",
+                             "no packages reported"}) {
+        INFO(cell);
+        CHECK(contains(body, std::string("<td title=\"") + cell + "\">" + cell + "</td>"));
+    }
+    CHECK_FALSE(contains(body, "bash|5.2-1")); // never the plugin's two-cell key and remainder
+}
+
 TEST_CASE("/fragments/results: a View's filter on a files search definition selects rows by "
           "declared column",
           "[pg][server][dashboard][render_results]") {
